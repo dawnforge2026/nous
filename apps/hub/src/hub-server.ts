@@ -270,9 +270,11 @@ export class HubServer {
 
   private server: ServerType | null = null;
   private wss: WebSocketServer | null = null;
+  private nodeWss: WebSocketServer | null = null;
   private staleTurnTimer: NodeJS.Timeout | null = null;
   private artifactPruneTimer: NodeJS.Timeout | null = null;
   private browserLeaseSweepTimer: NodeJS.Timeout | null = null;
+  private dbMaintenanceTimer: NodeJS.Timeout | null = null;
   private startedAt = Date.now();
   private boundPort = 0;
 
@@ -286,6 +288,7 @@ export class HubServer {
   private readonly staleInflightTurnTtlMs: number;
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
+  private readonly dbMaintenanceIntervalMs: number;
   private readonly cookieSecret: string;
   private readonly internalRelayDispatchSecret: string;
   private readonly deviceLastSeenTouchAt = new Map<string, number>();
@@ -338,6 +341,7 @@ export class HubServer {
       opts.artifactPruneIntervalMs ?? DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS;
     this.browserLeaseSweepIntervalMs =
       opts.browserLeaseSweepIntervalMs ?? DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS;
+    this.dbMaintenanceIntervalMs = opts.dbMaintenanceIntervalMs ?? 60 * 60_000;
     const browserLeaseIdleTtlMs = Math.max(
       1,
       opts.browserLeaseIdleTtlMs ?? DEFAULT_BROWSER_LEASE_IDLE_TTL_MS,
@@ -452,7 +456,7 @@ export class HubServer {
       redactSecrets,
     });
     this.outbox = new OutboxWorker(this.orchestrator, {
-      pollIntervalMs: opts.outboxPollMs ?? 30,
+      pollIntervalMs: opts.outboxPollMs ?? 300,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
       onCheckpointUnlocked: (sessionId) => {
         if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(sessionId)) {
@@ -485,6 +489,7 @@ export class HubServer {
 
     this.hooks = new HubHookRegistry(this.orchestrator, {
       webhookFetch: opts.hookWebhookFetch,
+      networkBoundary: this.networkBoundary,
     });
 
     if (!this.cloudPortAllowed) {
@@ -506,6 +511,9 @@ export class HubServer {
         allowLocalInsecureWs: parsedRelay.allowLocalInsecureWs,
         proxyUrl: parsedRelay.proxyUrl,
         reconnectIntervalMs: parsedRelay.reconnectIntervalMs,
+        ...(parsedRelay.keepaliveIntervalMs !== undefined
+          ? { keepaliveIntervalMs: parsedRelay.keepaliveIntervalMs }
+          : {}),
         roomId: parsedRelay.roomId,
         identity,
         resolvePeer: (idOrFp) =>
@@ -563,6 +571,9 @@ export class HubServer {
         shouldDeferOneShotJob: (job, now) =>
           this.ctx.services.outboxAndEvents.shouldDeferOneShotWakeup(job, now),
         claimOneShotJob: (id, now) => this.orchestrator.claimOneShotCronJob(id, now),
+        deferOneShotJob: (job, nextRunAt) => {
+          this.orchestrator.restoreClaimedOneShotWakeup(job, nextRunAt);
+        },
         onTrigger: async (job, now) => {
           return await this.ctx.services.outboxAndEvents.executeCronJob(job, now);
         },
@@ -1172,8 +1183,10 @@ export class HubServer {
       );
     }
 
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 1 * 1024 * 1024 });
+    this.nodeWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
     attachWsUpgradeRouter(this.server, this.wss, {
+      nodeWss: this.nodeWss,
       getBoundPort: () => this.boundPort,
       isOriginAllowed: (origin, reqHost) => this.isOriginAllowed(origin, reqHost),
       isControlRequestAuthorized: (headers, queryToken) =>
@@ -1222,6 +1235,20 @@ export class HubServer {
 
     this.nodeBridge.startHealthMonitor();
     this.uiSockets.startHeartbeat();
+    this.browserStream.startHeartbeat();
+    this.ptyProxy.startHeartbeat();
+
+    // Periodic SQLite maintenance (hourly prune of terminal outbox/receipts/hook_runs + PASSIVE WAL checkpoint)
+    if (this.dbMaintenanceIntervalMs > 0) {
+      this.dbMaintenanceTimer = setInterval(() => {
+        try {
+          this.orchestrator.runMaintenance();
+        } catch {
+          // Best-effort periodic DB maintenance
+        }
+      }, this.dbMaintenanceIntervalMs);
+      this.dbMaintenanceTimer.unref?.();
+    }
 
     // Shared Infra #2: prune expired artifacts on startup and periodically (default 10m)
     try {
@@ -1275,6 +1302,10 @@ export class HubServer {
       clearInterval(this.browserLeaseSweepTimer);
       this.browserLeaseSweepTimer = null;
     }
+    if (this.dbMaintenanceTimer) {
+      clearInterval(this.dbMaintenanceTimer);
+      this.dbMaintenanceTimer = null;
+    }
     this.ctx.services.lifecycle.stopTimers();
     this.cron.stop();
     this.outbox.stop();
@@ -1312,6 +1343,10 @@ export class HubServer {
 
     this.nodeBridge.closeAll();
 
+    if (this.nodeWss) {
+      await new Promise<void>((r) => this.nodeWss!.close(() => r()));
+      this.nodeWss = null;
+    }
     if (this.wss) {
       await new Promise<void>((r) => this.wss!.close(() => r()));
       this.wss = null;

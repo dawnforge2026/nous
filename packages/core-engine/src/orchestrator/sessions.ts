@@ -13,7 +13,7 @@ import {
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
-import { cleanSessionPreviewText, deriveAutoSessionTitle } from "./helpers.js";
+import { deriveAutoSessionTitle } from "./helpers.js";
 import type { UpsertSessionWorktreeParams } from "./session-worktrees.js";
 import {
   GuardrailError,
@@ -208,7 +208,6 @@ export class SessionService {
       });
     }
 
-    this.ctx.recordSyncChangeInTx("session", id, "upsert", now);
     return this.getSession(id)!;
   }
 
@@ -448,17 +447,15 @@ export class SessionService {
           )
           .run(now, sessionId);
       }
-      this.ctx.recordSyncChangeInTx("session", sessionId, "upsert", now);
     });
     if (titleEvent) {
       this.ctx.eventBus.emitDurable(titleEvent);
     }
     const updated = this.getSession(sessionId);
     if (!updated) return null;
-    const withPreviews = this.attachSessionPreviews([updated]);
     const withDerived = this.deps.attachDerivedStates
-      ? this.deps.attachDerivedStates(withPreviews)
-      : withPreviews;
+      ? this.deps.attachDerivedStates([updated])
+      : [updated];
     return withDerived[0]!;
   }
 
@@ -644,6 +641,7 @@ export class SessionService {
     const delBatches = this.ctx.coreDb.db.prepare("DELETE FROM delegation_batches WHERE parent_session_id = ?");
     const delTakeovers = this.ctx.coreDb.db.prepare("DELETE FROM browser_takeovers WHERE session_id = ?");
     const delDecisions = this.ctx.coreDb.db.prepare("DELETE FROM decision_requests WHERE session_id = ?");
+    const delApprovals = this.ctx.coreDb.db.prepare("DELETE FROM approval_requests WHERE session_id = ?");
     const delSessionWorktrees = this.ctx.coreDb.db.prepare("DELETE FROM session_worktrees WHERE session_id = ?");
     const delCompletionCallbacks = this.ctx.coreDb.db.prepare(
       "DELETE FROM session_completion_callbacks WHERE session_id = ?",
@@ -668,6 +666,7 @@ export class SessionService {
       delBatches.run(id);
       delTakeovers.run(id);
       delDecisions.run(id);
+      delApprovals.run(id);
       delSessionWorktrees.run(id);
       delCompletionCallbacks.run(id);
       clearArtifacts.run(id);
@@ -678,7 +677,6 @@ export class SessionService {
     for (const id of sessionIds) {
       delSession.run(id);
       this.ctx.clearLiveStepState(id);
-      this.ctx.recordSyncChangeInTx("session", id, "delete");
     }
     // Prune orphaned lane/tree approval grants whose owning sessions no longer exist
     this.ctx.coreDb.db.exec(`
@@ -768,72 +766,6 @@ export class SessionService {
     return updated;
   }
 
-  private extractCleanPreviewFromEvent(kind: string, payloadJson: string, maxChars = 120): string | null {
-    try {
-      const payload = JSON.parse(payloadJson) as Record<string, unknown>;
-      const raw =
-        kind === "assistant_final"
-          ? typeof payload.finalText === "string"
-            ? payload.finalText
-            : ""
-          : typeof payload.text === "string"
-            ? payload.text
-            : "";
-      if (!raw) return null;
-      const cleaned = cleanSessionPreviewText(raw).replace(/\s+/g, " ").trim();
-      if (!cleaned) return null;
-      return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
-    } catch {
-      return null;
-    }
-  }
-
-  private attachSessionPreviews(sessions: SessionRecord[]): SessionRecord[] {
-    if (sessions.length === 0) return sessions;
-
-    const firstBySession = new Map<string, string>();
-    const firstRows = this.ctx.coreDb.db
-      .prepare(
-        `SELECT e.session_id, e.kind, e.payload_json
-         FROM session_events e
-         JOIN (
-           SELECT session_id, MIN(seq) AS min_seq
-           FROM session_events
-           WHERE kind = 'user_msg' AND superseded = 0
-           GROUP BY session_id
-         ) m ON e.session_id = m.session_id AND e.seq = m.min_seq`,
-      )
-      .all() as Array<{ session_id: string; kind: string; payload_json: string }>;
-    for (const r of firstRows) {
-      const preview = this.extractCleanPreviewFromEvent(r.kind, r.payload_json, 120);
-      if (preview) firstBySession.set(r.session_id, preview);
-    }
-
-    const lastBySession = new Map<string, string>();
-    const lastRows = this.ctx.coreDb.db
-      .prepare(
-        `SELECT e.session_id, e.kind, e.payload_json
-         FROM session_events e
-         JOIN (
-           SELECT session_id, MAX(seq) AS max_seq
-           FROM session_events
-           WHERE kind IN ('user_msg', 'assistant_final', 'child_report') AND superseded = 0
-           GROUP BY session_id
-         ) m ON e.session_id = m.session_id AND e.seq = m.max_seq`,
-      )
-      .all() as Array<{ session_id: string; kind: string; payload_json: string }>;
-    for (const r of lastRows) {
-      const preview = this.extractCleanPreviewFromEvent(r.kind, r.payload_json, 120);
-      if (preview) lastBySession.set(r.session_id, preview);
-    }
-
-    return sessions.map((s) => ({
-      ...s,
-      firstUserPreview: firstBySession.get(s.id) ?? null,
-      lastMessagePreview: lastBySession.get(s.id) ?? firstBySession.get(s.id) ?? null,
-    }));
-  }
-
   public getSession(sessionId: string): SessionRecord | null {
     const row = this.ctx.coreDb.db
       .prepare("SELECT * FROM sessions WHERE id = ?")
@@ -865,20 +797,20 @@ export class SessionService {
     const rows = this.ctx.coreDb.db
       .prepare(`SELECT * FROM sessions ${whereClause} ORDER BY pinned DESC, updated_at DESC`)
       .all(...args) as Array<Record<string, unknown>>;
-    const withPreviews = this.attachSessionPreviews(rows.map((r) => this.ctx.mapSessionRow(r)));
+    const mapped = rows.map((r) => this.ctx.mapSessionRow(r));
     return this.deps.attachDerivedStates
-      ? this.deps.attachDerivedStates(withPreviews)
-      : withPreviews;
+      ? this.deps.attachDerivedStates(mapped)
+      : mapped;
   }
 
   public listSessionsByWorkstream(workstreamId: string): SessionRecord[] {
     const rows = this.ctx.coreDb.db
       .prepare("SELECT * FROM sessions WHERE workstream_id = ? ORDER BY pinned DESC, updated_at DESC")
       .all(workstreamId) as Array<Record<string, unknown>>;
-    const withPreviews = this.attachSessionPreviews(rows.map((r) => this.ctx.mapSessionRow(r)));
+    const mapped = rows.map((r) => this.ctx.mapSessionRow(r));
     return this.deps.attachDerivedStates
-      ? this.deps.attachDerivedStates(withPreviews)
-      : withPreviews;
+      ? this.deps.attachDerivedStates(mapped)
+      : mapped;
   }
 
   public listChildSessions(parentSessionId: string): SessionRecord[] {

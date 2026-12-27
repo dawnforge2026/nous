@@ -137,7 +137,6 @@ export class BrowserTakeoverService {
         now,
       );
 
-      this.ctx.recordSyncChangeInTx("takeover", id, "upsert", now);
       return this.getBrowserTakeover(id)!;
     });
 
@@ -158,7 +157,6 @@ export class BrowserTakeoverService {
            WHERE id = ? AND status = 'waiting_human'`,
         )
         .run(now, takeoverId);
-      this.ctx.recordSyncChangeInTx("takeover", takeoverId, "upsert", now);
       return this.getBrowserTakeover(takeoverId);
     });
   }
@@ -221,7 +219,6 @@ export class BrowserTakeoverService {
       }
 
       const takeover = this.getBrowserTakeover(takeoverId)!;
-      this.ctx.recordSyncChangeInTx("takeover", takeoverId, "upsert", now);
       if (supersededReason) {
         return {
           takeover,
@@ -433,7 +430,6 @@ export class BrowserTakeoverService {
         if (Number(info.changes) === 0) continue;
         const record = this.getBrowserTakeover(stale.id);
         if (!record) continue;
-        this.ctx.recordSyncChangeInTx("takeover", stale.id, "upsert", now);
         expiredRecords.push(record);
         affectedSessionIds.add(record.sessionId);
 

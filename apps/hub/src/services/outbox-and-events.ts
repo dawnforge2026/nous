@@ -30,6 +30,7 @@ import {
 } from "@nous/protocol";
 import type {
   HubContext,
+  LiveTextSnapshot,
   LiveThinkingSnapshot,
   OutboxAndEventsServiceFacade,
 } from "../context.js";
@@ -43,6 +44,7 @@ import {
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const MAX_LIVE_THINKING_SNAPSHOT_BYTES = 16 * 1024;
+export const MAX_LIVE_TEXT_SNAPSHOT_BYTES = 64 * 1024;
 export const WAKEUP_BUSY_DEFER_MS = 15_000;
 
 export function broadcastWorkstreamUpdate(
@@ -114,6 +116,14 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
         text: evt.delta.text,
         timestamp: evt.timestamp,
       });
+    } else if (evt.delta.type === "text_delta" && evt.delta.text) {
+      ctx.services.outboxAndEvents.appendLiveTextDelta({
+        sessionId: evt.sessionId,
+        runId: evt.runId,
+        generation: evt.generation,
+        text: evt.delta.text,
+        timestamp: evt.timestamp,
+      });
     }
     const rootSessionId =
       evt.rootSessionId ?? ctx.orchestrator.getSession(evt.sessionId)?.rootSessionId;
@@ -140,6 +150,7 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
         (evt.payload as { state?: unknown }).state === "cancelled")
     ) {
       ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(evt.sessionId);
+      ctx.services.outboxAndEvents.clearLiveTextSnapshot(evt.sessionId);
     }
     if (evt.kind === "browser_takeover_req") {
       ctx.broadcastUi({
@@ -479,6 +490,7 @@ export function enrichApprovalCardMarkdown(
 
 export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
   private readonly liveThinkingSnapshots = new Map<string, LiveThinkingSnapshot>();
+  private readonly liveTextSnapshots = new Map<string, LiveTextSnapshot>();
   private readonly deferredWakeupsBySession = new Map<string, Set<string>>();
   private readonly wakeupDrainInFlight = new Set<string>();
 
@@ -796,6 +808,57 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
   public clearLiveThinkingSnapshot(sessionId: string): void {
     this.liveThinkingSnapshots.delete(sessionId);
+  }
+
+  public appendLiveTextDelta(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    timestamp: number;
+  }): LiveTextSnapshot | null {
+    if (!params.text) return null;
+    const existing = this.liveTextSnapshots.get(params.sessionId);
+    const sameRun =
+      existing &&
+      existing.generation === params.generation &&
+      (!params.runId || !existing.runId || existing.runId === params.runId);
+    const prevText = sameRun ? existing.text : "";
+    const prevBytes = Buffer.byteLength(prevText, "utf-8");
+    let nextText = prevText;
+    if (prevBytes < MAX_LIVE_TEXT_SNAPSHOT_BYTES) {
+      const combined = prevText + params.text;
+      nextText =
+        Buffer.byteLength(combined, "utf-8") <= MAX_LIVE_TEXT_SNAPSHOT_BYTES
+          ? combined
+          : truncateToUtf8Bytes(combined, MAX_LIVE_TEXT_SNAPSHOT_BYTES);
+    }
+    const activeTurnStartedAt = sameRun
+      ? existing.activeTurnStartedAt
+      : (this.ctx.orchestrator.getActiveTurnStartedAt(params.sessionId) ?? params.timestamp);
+    const snapshot: LiveTextSnapshot = {
+      sessionId: params.sessionId,
+      runId: params.runId || existing?.runId || "",
+      generation: params.generation,
+      text: nextText,
+      activeTurnStartedAt,
+      updatedAt: params.timestamp,
+    };
+    if (!this.liveTextSnapshots.has(params.sessionId) && this.liveTextSnapshots.size >= 256) {
+      const oldest = this.liveTextSnapshots.keys().next().value;
+      if (oldest !== undefined) this.liveTextSnapshots.delete(oldest);
+    }
+    this.liveTextSnapshots.set(params.sessionId, snapshot);
+    return { ...snapshot };
+  }
+
+  public getLiveTextSnapshot(sessionId: string): LiveTextSnapshot | null {
+    const snap = this.liveTextSnapshots.get(sessionId);
+    return snap ? { ...snap } : null;
+  }
+
+  public clearLiveTextSnapshot(sessionId: string): void {
+    this.liveTextSnapshots.delete(sessionId);
   }
 
   public sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {

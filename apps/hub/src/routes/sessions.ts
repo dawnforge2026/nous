@@ -65,7 +65,72 @@ function resignEventPayloadArtifacts(
   return changed ? { ...obj, artifacts: refreshed } : payload;
 }
 
+export interface SessionContextMeter {
+  usedTokens: number;
+  windowTokens: number;
+  pct: number;
+  level: "normal" | "warn" | "critical";
+  unknown: boolean;
+}
+
+function computeSessionContextMeter(session: SessionRecord): SessionContextMeter {
+  const peak =
+    session.peakContextTokens > 0
+      ? Math.round(session.peakContextTokens)
+      : Math.max(0, Math.round(session.lastTurnContextTokens ?? 0));
+  const windowTokens =
+    typeof session.contextWindowTokens === "number" &&
+    Number.isFinite(session.contextWindowTokens) &&
+    session.contextWindowTokens > 0
+      ? Math.round(session.contextWindowTokens)
+      : 200_000;
+  const unknown =
+    peak <= 0 && ((session.totalInputTokens ?? 0) > 0 || (session.lastTurnInputTokens ?? 0) > 0);
+  const pct = Math.min(100, Math.max(0, Math.round((peak / windowTokens) * 100)));
+  const level: SessionContextMeter["level"] =
+    pct >= 80 ? "critical" : pct >= 65 ? "warn" : "normal";
+  return { usedTokens: peak, windowTokens, pct, level, unknown };
+}
+
 export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
+  // Unified global search across sessions, messages, workstreams, and workstream docs
+  app.get("/api/v1/search/global", (c) => {
+    const q = c.req.query("q") ?? "";
+    const rawLimit = Number(c.req.query("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 20;
+    const rawTypes = c.req.query("types")?.trim();
+    const allowedTypes = new Set(["sessions", "messages", "workstreams", "docs"]);
+    const types = rawTypes
+      ? (rawTypes
+          .split(",")
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => allowedTypes.has(t)) as Array<
+          "sessions" | "messages" | "workstreams" | "docs"
+        >)
+      : undefined;
+    const rawBotId = c.req.query("botId")?.trim() || undefined;
+    const botId = rawBotId
+      ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
+      : undefined;
+    const workstreamId = c.req.query("workstreamId")?.trim() || undefined;
+    const includeArchivedParam = c.req.query("includeArchived");
+    const includeArchived =
+      includeArchivedParam === "false" || includeArchivedParam === "0"
+        ? false
+        : includeArchivedParam === "true" || includeArchivedParam === "1"
+          ? true
+          : undefined;
+    return c.json({
+      hits: ctx.orchestrator.searchGlobal(q, {
+        limit,
+        ...(types && types.length > 0 ? { types } : {}),
+        ...(botId ? { botId } : {}),
+        ...(workstreamId ? { workstreamId } : {}),
+        ...(includeArchived !== undefined ? { includeArchived } : {}),
+      }),
+    });
+  });
+
   // MUST be registered BEFORE /api/v1/sessions/:id!
   app.get("/api/v1/sessions/search", (c) => {
     const q = c.req.query("q") ?? "";
@@ -140,11 +205,17 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const liveSnapshot = isActiveTurnStatus(session.status)
       ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
       : null;
+    const liveTextSnapshot = isActiveTurnStatus(session.status)
+      ? ctx.services.outboxAndEvents.getLiveTextSnapshot(sessionId)
+      : null;
+    const contextMeter = computeSessionContextMeter(merged);
     return c.json({
       session: {
         ...merged,
         ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
       },
+      contextMeter,
+      ...(liveTextSnapshot?.text ? { liveText: liveTextSnapshot.text } : {}),
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });
@@ -657,6 +728,93 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.post("/api/v1/sessions/:id/retry", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const session = ctx.orchestrator.getSession(sessionId);
+      if (!session) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      if (session.status === "closed") {
+        return c.json({ error: "SESSION_CLOSED", message: `Session "${sessionId}" is closed` }, 400);
+      }
+      if (isActiveTurnStatus(session.status) || ctx.orchestrator.isSessionBusy(sessionId)) {
+        return c.json(
+          { error: "SESSION_BUSY", message: `Session "${sessionId}" already has an active turn` },
+          409,
+        );
+      }
+      const events = ctx.orchestrator.listSessionEvents(sessionId, { tail: 200 });
+      let lastUserPrompt = "";
+      let lastRawArtifacts: unknown[] | undefined;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!;
+        if (ev.kind !== "user_msg") continue;
+        const payload = ev.payload as { text?: unknown; artifacts?: unknown } | null;
+        if (payload && typeof payload.text === "string" && payload.text.trim()) {
+          lastUserPrompt = payload.text;
+          if (Array.isArray(payload.artifacts)) {
+            lastRawArtifacts = payload.artifacts;
+          }
+          break;
+        }
+      }
+      if (!lastUserPrompt) {
+        return c.json(
+          { error: "NO_USER_TURN_TO_RETRY", message: "No previous user prompt found to retry" },
+          400,
+        );
+      }
+      const body = (await c.req.json().catch(() => ({}))) as {
+        cwd?: string;
+        useSandbox?: boolean;
+      };
+      const bot = ctx.orchestrator.getBot(session.botId);
+      const cwd =
+        (typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined) ??
+        ctx.sessionLastCwd.get(sessionId) ??
+        (session.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        ctx.defaultCwd ??
+        process.cwd();
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        lastRawArtifacts,
+        reqBaseUrl,
+        { skipUnknown: true },
+      );
+      const callerId = c.req.header("x-caller-id") ?? "http:retry";
+      const requestId = c.req.header("idempotency-key") ?? `retry_${randomUUID()}`;
+      const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId,
+        requestId,
+        sessionId,
+        userPrompt: lastUserPrompt,
+        cwd,
+        ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+        useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+      });
+      const safeReceipt = receipt.continuityBrief
+        ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
+        : receipt;
+      return c.json(safeReceipt, 202);
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions/:id/cancel", async (c) => {
     const sessionId = c.req.param("id");
     const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
@@ -759,12 +917,19 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const liveSnapshot = isRunningSession
       ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
       : null;
-    const safeSession = rawSession
+    const liveTextSnapshot = isRunningSession
+      ? ctx.services.outboxAndEvents.getLiveTextSnapshot(sessionId)
+      : null;
+    const mergedSession = rawSession
+      ? ctx.services.turnLifecycle.mergeLiveSessionUsage(rawSession)
+      : null;
+    const safeSession = mergedSession
       ? {
-          ...ctx.services.turnLifecycle.mergeLiveSessionUsage(rawSession),
+          ...mergedSession,
           ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
         }
       : null;
+    const contextMeter = mergedSession ? computeSessionContextMeter(mergedSession) : null;
     const reqBaseUrl = ctx.resolveRequestBaseUrl({
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
@@ -794,6 +959,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       session: safeSession,
       events: safeEvents,
       hasMore,
+      ...(contextMeter ? { contextMeter } : {}),
+      ...(liveTextSnapshot?.text ? { liveText: liveTextSnapshot.text } : {}),
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });

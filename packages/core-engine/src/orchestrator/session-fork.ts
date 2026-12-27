@@ -19,6 +19,7 @@ import {
 } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
+import { formatSessionPreviewText } from "./helpers.js";
 import {
   GuardrailError,
   type BotRecord,
@@ -235,6 +236,8 @@ export class SessionForkService {
       let lastTurnContextTokens: number | null = null;
       let peakContextTokens = 0;
       let restoredPlan: SessionPlanSnapshot | null = null;
+      let firstUserPreview: string | null = null;
+      let lastMessagePreview: string | null = null;
 
       for (const row of prefixRows) {
         if (SKIPPED_FORK_EVENT_KINDS.has(row.kind)) continue;
@@ -282,6 +285,22 @@ export class SessionForkService {
 
         const finalPayload = payloadObj ?? parsedPayload;
         const finalPayloadJson = JSON.stringify(finalPayload);
+
+        if (payloadObj) {
+          if (row.kind === "user_msg" && typeof payloadObj.text === "string") {
+            const p = formatSessionPreviewText(payloadObj.text, 120);
+            if (p) {
+              if (!firstUserPreview) firstUserPreview = p;
+              lastMessagePreview = p;
+            }
+          } else if (row.kind === "child_report" && typeof payloadObj.text === "string") {
+            const p = formatSessionPreviewText(payloadObj.text, 120);
+            if (p) lastMessagePreview = p;
+          } else if (row.kind === "assistant_final" && typeof payloadObj.finalText === "string") {
+            const p = formatSessionPreviewText(payloadObj.finalText, 120);
+            if (p) lastMessagePreview = p;
+          }
+        }
 
         if (row.kind === "tool_call") {
           const isSubagent = Boolean(
@@ -437,7 +456,8 @@ export class SessionForkService {
             native_session_ref, generation, status,
             turn_count, step_count, total_input_tokens, total_cached_tokens, total_output_tokens,
             continuity_brief, rolled_over_to, latest_plan_json, effective_tool_groups_json,
-            forked_from_session_id, forked_at_turn, archived, pinned, created_at, updated_at
+            forked_from_session_id, forked_at_turn, first_user_preview, last_message_preview,
+            archived, pinned, created_at, updated_at
           ) VALUES (
             ?, ?, ?, ?, ?, 'fork', ?, ?,
             ?, ?, ?, ?, ?, ?, ?,
@@ -447,7 +467,8 @@ export class SessionForkService {
             ?, 1, 'idle',
             ?, ?, ?, ?, ?,
             ?, NULL, ?, ?,
-            ?, ?, 0, 0, ?, ?
+            ?, ?, ?, ?,
+            0, 0, ?, ?
           )`,
         )
         .run(
@@ -486,6 +507,8 @@ export class SessionForkService {
           JSON.stringify(normalizedToolGroups),
           source.id,
           effectiveTurn,
+          firstUserPreview,
+          lastMessagePreview ?? firstUserPreview,
           now,
           now,
         );

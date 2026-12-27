@@ -13,6 +13,9 @@ import {
 import type { HubContext } from "../context.js";
 
 export const RELAY_TUNNEL_HTTP_CHUNK_BYTES = 256 * 1024; // 256 KiB
+export const MAX_VIRTUAL_WS_PER_PEER = 4;
+export const PENDING_BLOB_TTL_MS = 5 * 60_000;
+export const PENDING_BLOB_SWEEP_INTERVAL_MS = 60_000;
 export const INTERNAL_RELAY_SECRET_HEADER = "x-nous-internal-relay-secret";
 export const INTERNAL_RELAY_PEER_HEADER = "x-nous-internal-relay-peer";
 export const INTERNAL_RELAY_DEVICE_HEADER = "x-nous-internal-relay-device";
@@ -20,8 +23,10 @@ export const INTERNAL_RELAY_DEVICE_HEADER = "x-nous-internal-relay-device";
 interface ActiveVirtualWsEntry {
   peerId: string;
   channelId: string;
+  openedAt: number;
   handleInboundText: (raw: string) => void;
   detach: () => void;
+  closeRemote: (code?: number, reason?: string) => void;
 }
 
 interface PendingBlobUploadState {
@@ -51,6 +56,8 @@ export class RelayTunnelService {
   private readonly virtualWsByKey = new Map<string, ActiveVirtualWsEntry>();
   private readonly pendingBlobsByKey = new Map<string, PendingBlobUploadState>();
   private unsubscribeCloudPort: (() => void) | null = null;
+  private unsubscribePeerReset: (() => void) | null = null;
+  private blobSweepTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly ctx: HubContext,
@@ -65,10 +72,31 @@ export class RelayTunnelService {
         console.error("[nous hub] RelayTunnelService envelope error:", err);
       });
     });
+    this.unsubscribePeerReset = this.ctx.cloudPort.onPeerTunnelReset((peerId, reason) => {
+      if (peerId === "*") {
+        this.purgeAllPeerChannels(reason);
+      } else {
+        this.purgePeerChannelsLocal(peerId);
+      }
+    });
+    this.blobSweepTimer = setInterval(() => {
+      this.sweepAbandonedBlobs();
+    }, PENDING_BLOB_SWEEP_INTERVAL_MS);
+    this.blobSweepTimer.unref?.();
   }
 
-  public disconnectPeerChannels(peerId: string, reason = "PEER_REVOKED"): void {
-    this.ctx.uiSockets.disconnectPeer(peerId, 4001, reason);
+  public sweepAbandonedBlobs(now = Date.now()): number {
+    let evicted = 0;
+    for (const [key, upload] of [...this.pendingBlobsByKey.entries()]) {
+      if (now - upload.createdAt > PENDING_BLOB_TTL_MS) {
+        this.pendingBlobsByKey.delete(key);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  private purgePeerChannelsLocal(peerId: string): void {
     for (const [key, entry] of [...this.virtualWsByKey.entries()]) {
       if (entry.peerId === peerId) {
         this.virtualWsByKey.delete(key);
@@ -82,7 +110,28 @@ export class RelayTunnelService {
     }
   }
 
+  private purgeAllPeerChannels(_reason: string): void {
+    for (const [key, entry] of [...this.virtualWsByKey.entries()]) {
+      this.virtualWsByKey.delete(key);
+      entry.detach();
+    }
+    this.pendingBlobsByKey.clear();
+  }
+
+  public disconnectPeerChannels(peerId: string, reason = "PEER_REVOKED"): void {
+    this.ctx.uiSockets.disconnectPeer(peerId, 4001, reason);
+    this.purgePeerChannelsLocal(peerId);
+  }
+
   public dispose(): void {
+    if (this.blobSweepTimer) {
+      clearInterval(this.blobSweepTimer);
+      this.blobSweepTimer = null;
+    }
+    if (this.unsubscribePeerReset) {
+      this.unsubscribePeerReset();
+      this.unsubscribePeerReset = null;
+    }
     if (this.unsubscribeCloudPort) {
       this.unsubscribeCloudPort();
       this.unsubscribeCloudPort = null;
@@ -331,6 +380,19 @@ export class RelayTunnelService {
       this.virtualWsByKey.delete(mapKey);
     }
 
+    // Cap virtual /ws/ui channels per peer (max 4, evicting oldest)
+    const peerChannels = [...this.virtualWsByKey.entries()]
+      .filter(([, entry]) => entry.peerId === identity.peerId)
+      .sort((a, b) => a[1].openedAt - b[1].openedAt);
+    while (peerChannels.length >= MAX_VIRTUAL_WS_PER_PEER) {
+      const oldest = peerChannels.shift();
+      if (!oldest) break;
+      const [oldKey, oldEntry] = oldest;
+      this.virtualWsByKey.delete(oldKey);
+      oldEntry.closeRemote(1008, "MAX_CHANNELS_EXCEEDED");
+      oldEntry.detach();
+    }
+
     let closed = false;
     await this.ctx.cloudPort.sendToPeer(identity.peerId, {
       type: "ws_opened",
@@ -339,13 +401,25 @@ export class RelayTunnelService {
       timestamp: Date.now(),
     });
 
+    const closeRemote = (code = 1000, reason = "CLOSED") => {
+      if (closed) return;
+      closed = true;
+      this.virtualWsByKey.delete(mapKey);
+      void this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "ws_close",
+        id: channelId,
+        payload: { code, reason },
+        timestamp: Date.now(),
+      });
+    };
+
     const attached = this.ctx.uiSockets.attachVirtualClient(
       {
         id: mapKey,
         peerId: identity.peerId,
         ...(identity.deviceId ? { deviceId: identity.deviceId } : {}),
         isOpen: () => !closed && this.ctx.cloudPort.isEnabled(),
-        bufferedAmount: () => 0,
+        bufferedAmount: () => this.ctx.cloudPort.getBufferedAmount(),
         send: (raw: string) => {
           if (closed) return;
           void this.ctx.cloudPort.sendToPeer(identity.peerId, {
@@ -355,17 +429,7 @@ export class RelayTunnelService {
             timestamp: Date.now(),
           });
         },
-        close: (code = 1000, reason = "CLOSED") => {
-          if (closed) return;
-          closed = true;
-          this.virtualWsByKey.delete(mapKey);
-          void this.ctx.cloudPort.sendToPeer(identity.peerId, {
-            type: "ws_close",
-            id: channelId,
-            payload: { code, reason },
-            timestamp: Date.now(),
-          });
-        },
+        close: closeRemote,
       },
       this.ctx.nodeBridge.listConnectedNodeIds(),
     );
@@ -373,11 +437,13 @@ export class RelayTunnelService {
     this.virtualWsByKey.set(mapKey, {
       peerId: identity.peerId,
       channelId,
+      openedAt: Date.now(),
       handleInboundText: attached.handleInboundText,
       detach: () => {
         closed = true;
         attached.detach();
       },
+      closeRemote,
     });
   }
 
@@ -568,7 +634,8 @@ export class RelayTunnelService {
       sessionId: state.sessionId,
     });
     const token = this.ctx.artifacts.signToken(meta.id);
-    const downloadUrl = `${this.ctx.getBaseUrl()}/api/v1/artifacts/${meta.id}?token=${token}`;
+    const relativeDownloadPath = `/api/v1/artifacts/${encodeURIComponent(meta.id)}?token=${encodeURIComponent(token)}`;
+    const downloadUrl = `${this.ctx.getBaseUrl()}${relativeDownloadPath}`;
 
     await this.ctx.cloudPort.sendToPeer(identity.peerId, {
       type: "blob_result",
@@ -577,6 +644,7 @@ export class RelayTunnelService {
         uploadId,
         artifact: meta,
         token,
+        relativeDownloadPath,
         downloadUrl,
       },
       timestamp: Date.now(),

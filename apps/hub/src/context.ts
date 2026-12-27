@@ -233,6 +233,8 @@ export interface HubServerOptions {
   continuityBriefTimeoutMs?: number;
   /** Interval (ms) for periodic ArtifactStore.pruneExpired() sweep. Default 10 minutes (0 disables periodic timer). */
   artifactPruneIntervalMs?: number;
+  /** Interval (ms) for periodic SQLite maintenance (prune terminal outbox/receipts/hook_runs + PASSIVE WAL checkpoint). Default 1 hour (0 disables). */
+  dbMaintenanceIntervalMs?: number;
   /** Interval (ms) for periodic idle browser lease sweep. Default 60s (0 disables periodic timer). */
   browserLeaseSweepIntervalMs?: number;
   /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
@@ -601,6 +603,15 @@ export interface LiveThinkingSnapshot {
   updatedAt: number;
 }
 
+export interface LiveTextSnapshot {
+  sessionId: string;
+  runId: string;
+  generation: number;
+  text: string;
+  activeTurnStartedAt: number;
+  updatedAt: number;
+}
+
 export interface OutboxAndEventsServiceFacade {
   registerOutboxHandlers(): void;
   wireDurableEventListeners(): () => void;
@@ -624,6 +635,15 @@ export interface OutboxAndEventsServiceFacade {
   getLiveThinkingSnapshot(sessionId: string): LiveThinkingSnapshot | null;
   listLiveThinkingSnapshots(): LiveThinkingSnapshot[];
   clearLiveThinkingSnapshot(sessionId: string): void;
+  appendLiveTextDelta(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    timestamp: number;
+  }): LiveTextSnapshot | null;
+  getLiveTextSnapshot(sessionId: string): LiveTextSnapshot | null;
+  clearLiveTextSnapshot(sessionId: string): void;
 }
 
 export interface FailoverServiceFacade {
@@ -644,6 +664,7 @@ export interface FailoverServiceFacade {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }): {
     accepted: boolean;
     reason?: string;

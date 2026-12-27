@@ -43,7 +43,10 @@ const DEFAULT_LANES: OutboxLane[] = ["control", "turn", "checkpoint", "channel"]
 export class OutboxWorker {
   private readonly handlers = new Map<string, OutboxHandler>();
   private readonly timers = new Map<OutboxLane, NodeJS.Timeout>();
+  private readonly notifyTimers = new Map<OutboxLane, NodeJS.Timeout>();
   private readonly activeByLane = new Map<OutboxLane, boolean>();
+  private readonly pendingNotifyByLane = new Map<OutboxLane, boolean>();
+  private unsubscribeEnqueued: (() => void) | null = null;
   private running = false;
   private readonly pollIntervalMs: number;
   private readonly baseRetryDelayMs: number;
@@ -54,7 +57,7 @@ export class OutboxWorker {
     private readonly orchestrator: CoreOrchestrator,
     opts: OutboxWorkerOptions = {},
   ) {
-    this.pollIntervalMs = opts.pollIntervalMs ?? 50;
+    this.pollIntervalMs = opts.pollIntervalMs ?? 300;
     this.baseRetryDelayMs = opts.baseRetryDelayMs ?? 500;
     this.lanes = opts.lanes ?? DEFAULT_LANES;
     this.onCheckpointUnlocked = opts.onCheckpointUnlocked;
@@ -64,11 +67,38 @@ export class OutboxWorker {
     this.handlers.set(effectType, handler);
   }
 
+  /**
+   * Event-driven wakeup called right after an outbox enqueue transaction commits
+   * so active work drains within milliseconds without aggressive idle polling
+   * and without starving inbound socket I/O in the current event-loop poll phase.
+   */
+  public notify(lane: OutboxLane): void {
+    if (!this.running || !this.lanes.includes(lane)) return;
+    if (this.activeByLane.get(lane)) {
+      this.pendingNotifyByLane.set(lane, true);
+      return;
+    }
+    if (this.notifyTimers.has(lane)) return;
+    const delayMs = lane === "control" ? 1 : 5;
+    const t = setTimeout(() => {
+      this.notifyTimers.delete(lane);
+      if (this.running) {
+        void this.drainLane(lane);
+      }
+    }, delayMs);
+    t.unref?.();
+    this.notifyTimers.set(lane, t);
+  }
+
   public start(): void {
     if (this.running) return;
     this.running = true;
+    this.unsubscribeEnqueued = this.orchestrator.onOutboxEnqueued((lane) => {
+      this.notify(lane);
+    });
     for (const lane of this.lanes) {
-      const interval = lane === "control" ? Math.min(20, this.pollIntervalMs) : this.pollIntervalMs;
+      const interval =
+        lane === "control" ? Math.min(250, this.pollIntervalMs) : this.pollIntervalMs;
       const timer = setInterval(() => {
         void this.drainLane(lane);
       }, interval);
@@ -79,6 +109,15 @@ export class OutboxWorker {
 
   public stop(): void {
     this.running = false;
+    if (this.unsubscribeEnqueued) {
+      this.unsubscribeEnqueued();
+      this.unsubscribeEnqueued = null;
+    }
+    this.pendingNotifyByLane.clear();
+    for (const timer of this.notifyTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.notifyTimers.clear();
     for (const timer of this.timers.values()) {
       clearInterval(timer);
     }
@@ -154,6 +193,14 @@ export class OutboxWorker {
       );
     } finally {
       this.activeByLane.set(lane, false);
+      if (this.running && this.pendingNotifyByLane.get(lane)) {
+        this.pendingNotifyByLane.delete(lane);
+        setImmediate(() => {
+          if (this.running) {
+            void this.drainLane(lane);
+          }
+        });
+      }
     }
     return processed;
   }

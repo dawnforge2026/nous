@@ -435,7 +435,7 @@ export class SessionCompletionCallbackService {
         ? params.prUrl.trim()
         : undefined;
 
-    return this.ctx.coreDb.transaction(() => {
+    const enqueued = this.ctx.coreDb.transaction(() => {
       const activeRows = this.ctx.coreDb.db
         .prepare(
           `SELECT * FROM session_completion_callbacks
@@ -540,6 +540,10 @@ export class SessionCompletionCallbackService {
 
       return enqueuedIds;
     });
+    if (enqueued.length > 0) {
+      this.ctx.notifyOutboxEnqueued("channel");
+    }
+    return enqueued;
   }
 
   /**
@@ -567,7 +571,7 @@ export class SessionCompletionCallbackService {
         ? params.prUrl.trim()
         : undefined;
 
-    return this.ctx.coreDb.transaction(() => {
+    const enqueued = this.ctx.coreDb.transaction(() => {
       const activeRows = this.ctx.coreDb.db
         .prepare(
           `SELECT * FROM session_completion_callbacks
@@ -661,5 +665,9 @@ export class SessionCompletionCallbackService {
 
       return enqueuedIds;
     });
+    if (enqueued.length > 0) {
+      this.ctx.notifyOutboxEnqueued("channel");
+    }
+    return enqueued;
   }
 }

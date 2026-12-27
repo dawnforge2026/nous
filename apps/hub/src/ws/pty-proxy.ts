@@ -1,15 +1,88 @@
 import type { WebSocket } from "ws";
 import type { NodeTransportBridge } from "./node-bridge.js";
 
+export const PTY_WS_PING_INTERVAL_MS = 30_000;
+export const PTY_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB
+
 /**
  * Bidirectional interactive PTY WebSocket proxy (`/ws/pty/:nodeId/:name`):
- * streams real terminal bytes (`output`/`exit`) and forwards keyboard input (`input`) & `resize` to the Node.
+ * streams real terminal bytes (`output`/`exit`) and forwards keyboard input (`input`) & `resize` to the Node,
+ * with per-device revocation close (`4001`), 30s ping/pong eviction, and 4 MiB bufferedAmount guard.
  */
 export class PtyWsProxy {
   /** Key: `${nodeId}::${name}` -> set of interactive PTY WebSocket clients */
   private readonly ptyClients = new Map<string, Set<WebSocket>>();
+  private readonly clientDeviceIds = new WeakMap<WebSocket, string>();
+  private readonly clientAlive = new WeakMap<WebSocket, boolean>();
+  private readonly pingIntervalMs: number;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly nodeBridge: NodeTransportBridge) {}
+  constructor(
+    private readonly nodeBridge: NodeTransportBridge,
+    opts?: { pingIntervalMs?: number },
+  ) {
+    this.pingIntervalMs = opts?.pingIntervalMs ?? PTY_WS_PING_INTERVAL_MS;
+  }
+
+  public startHeartbeat(): void {
+    if (this.heartbeatTimer || this.pingIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      for (const set of [...this.ptyClients.values()]) {
+        for (const ws of [...set]) {
+          if (ws.readyState !== ws.OPEN) {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          if (this.clientAlive.get(ws) === false) {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          this.clientAlive.set(ws, false);
+          try {
+            ws.ping();
+          } catch {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }, this.pingIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  public stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  public disconnectDevice(deviceId: string, code = 4001, reason = "DEVICE_REVOKED"): number {
+    let closed = 0;
+    for (const set of [...this.ptyClients.values()]) {
+      for (const ws of [...set]) {
+        if (this.clientDeviceIds.get(ws) !== deviceId) continue;
+        closed += 1;
+        try {
+          ws.close(code, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return closed;
+  }
 
   public deliverOutput(nodeId: string, name: string, data: string): void {
     const key = `${nodeId}::${name}`;
@@ -17,7 +90,10 @@ export class PtyWsProxy {
     if (!clients || clients.size === 0) return;
     const payload = JSON.stringify({ type: "output", data });
     for (const clientWs of clients) {
-      if (clientWs.readyState === clientWs.OPEN) {
+      if (
+        clientWs.readyState === clientWs.OPEN &&
+        clientWs.bufferedAmount <= PTY_WS_MAX_BUFFERED_BYTES
+      ) {
         clientWs.send(payload);
       }
     }
@@ -39,7 +115,7 @@ export class PtyWsProxy {
     ws: WebSocket,
     nodeId: string,
     name: string,
-    opts: { cols?: number; rows?: number; cwd?: string; autoStart?: boolean },
+    opts: { cols?: number; rows?: number; cwd?: string; autoStart?: boolean; deviceId?: string },
   ): Promise<void> {
     if (!this.nodeBridge.isNodeConnected(nodeId)) {
       ws.send(JSON.stringify({ type: "error", message: `Node ${nodeId} is offline` }));
@@ -54,8 +130,16 @@ export class PtyWsProxy {
       this.ptyClients.set(key, clients);
     }
     clients.add(ws);
+    if (opts.deviceId) {
+      this.clientDeviceIds.set(ws, opts.deviceId);
+    }
+    this.clientAlive.set(ws, true);
+    ws.on("pong", () => {
+      this.clientAlive.set(ws, true);
+    });
 
     ws.on("message", (raw) => {
+      this.clientAlive.set(ws, true);
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
@@ -154,6 +238,7 @@ export class PtyWsProxy {
   }
 
   public closeAll(): void {
+    this.stopHeartbeat();
     for (const set of this.ptyClients.values()) {
       for (const ws of set) ws.close();
     }

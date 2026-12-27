@@ -27,6 +27,16 @@ export const ClientDeviceRecordSchema = z.object({
 });
 export type ClientDeviceRecord = z.infer<typeof ClientDeviceRecordSchema>;
 
+export const UpdateClientDeviceInputSchema = z
+  .object({
+    label: z.string().trim().min(1).max(160).optional(),
+    scopes: z.array(ClientDeviceScopeSchema).min(1).optional(),
+  })
+  .refine((val) => val.label !== undefined || val.scopes !== undefined, {
+    message: "At least one of label or scopes must be provided",
+  });
+export type UpdateClientDeviceInput = z.infer<typeof UpdateClientDeviceInputSchema>;
+
 export const CreatePairingTicketInputSchema = z.object({
   ttlSec: z.number().int().min(15).max(300).default(60),
   scopes: z.array(ClientDeviceScopeSchema).min(1).default(["full"]),
@@ -88,6 +98,7 @@ export const SyncEntityTypeSchema = z.enum([
   "takeover",
   "terminal_attention",
   "job",
+  "draft",
 ]);
 export type SyncEntityType = z.infer<typeof SyncEntityTypeSchema>;
 

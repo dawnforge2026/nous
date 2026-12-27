@@ -358,6 +358,35 @@ export class MobileDevicesSyncService {
     return Number(res.changes ?? 0) > 0;
   }
 
+  public updateClientDevice(
+    deviceId: string,
+    patch: { label?: string; scopes?: ClientDeviceScope[] },
+  ): ClientDeviceRecord | null {
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getClientDevice(deviceId);
+      if (!existing) return null;
+      const nextLabel = patch.label !== undefined ? patch.label.trim() : existing.label;
+      if (!nextLabel) {
+        throw new GuardrailError("INVALID_DEVICE", "Device label must be non-empty");
+      }
+      const nextScopes =
+        patch.scopes !== undefined
+          ? [...new Set(patch.scopes.map((s) => ClientDeviceScopeSchema.parse(s)))]
+          : existing.scopes;
+      if (nextScopes.length === 0) {
+        throw new GuardrailError("INVALID_DEVICE", "At least one scope is required");
+      }
+      this.ctx.coreDb.db
+        .prepare("UPDATE client_devices SET label = ?, scopes_json = ? WHERE device_id = ?")
+        .run(nextLabel, JSON.stringify(nextScopes), deviceId);
+      return {
+        ...existing,
+        label: nextLabel,
+        scopes: nextScopes,
+      };
+    });
+  }
+
   public revokeClientDevice(deviceId: string, now = Date.now()): ClientDeviceRecord | null {
     return this.ctx.coreDb.transaction(() => {
       const existing = this.getClientDevice(deviceId);

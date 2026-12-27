@@ -7,6 +7,7 @@ import {
   CreatePairingTicketInputSchema,
   isLoopbackHostname,
   PairDeviceInputSchema,
+  UpdateClientDeviceInputSchema,
   UpsertDevicePushChannelInputSchema,
   type ClientDeviceScope,
   type PairingQrPayload,
@@ -19,6 +20,7 @@ import {
   INTERNAL_RELAY_PEER_HEADER,
   INTERNAL_RELAY_SECRET_HEADER,
 } from "../services/relay-tunnel.js";
+import { assertSafeOutboundUrl } from "../utils/outbound-url.js";
 import { buildInboxPayload, trimSessionForMobile, trimWorkstreamForMobile } from "./health-bootstrap.js";
 
 interface ActivePairingTicket {
@@ -32,6 +34,7 @@ interface ActivePairingTicket {
 const INBOX_TRIGGER_ENTITY_TYPES = new Set<SyncEntityType>([
   "approval",
   "decision",
+  "draft",
   "takeover",
   "terminal_attention",
   "job",
@@ -310,6 +313,74 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ devices });
   });
 
+  // 3b. Current authenticated caller/device identity (MUST be registered before /:deviceId!)
+  app.get("/api/v1/devices/me", (c) => {
+    const auth = readAuthFromContext(ctx, c.req);
+    if (auth.kind === "device" && auth.deviceId) {
+      const device = ctx.orchestrator.getClientDevice(auth.deviceId);
+      if (!device) {
+        return c.json({ error: "DEVICE_NOT_FOUND", message: `Unknown device: ${auth.deviceId}` }, 404);
+      }
+      return c.json({
+        kind: "device",
+        device,
+        scopes: auth.scopes,
+        push: ctx.orchestrator.getDevicePushChannelSummary(device.deviceId),
+      });
+    }
+    return c.json({
+      kind: auth.kind,
+      device: null,
+      scopes: auth.scopes,
+      push: null,
+    });
+  });
+
+  // 3c. Update paired device metadata (label rename or admin-only scope update)
+  app.patch("/api/v1/devices/:deviceId", async (c) => {
+    const deviceId = c.req.param("deviceId");
+    const auth = readAuthFromContext(ctx, c.req);
+    const admin = isAdminAuth(auth);
+    const isSelf = auth.authorized && auth.kind === "device" && auth.deviceId === deviceId;
+    if (!admin && !isSelf) {
+      return c.json(
+        {
+          error: "FORBIDDEN_DEVICE_ACCESS",
+          message: "Only admins or the device itself may update device metadata",
+        },
+        403,
+      );
+    }
+
+    try {
+      const rawBody = await c.req.json();
+      const patch = UpdateClientDeviceInputSchema.parse(rawBody);
+      if (patch.scopes !== undefined && !admin) {
+        return c.json(
+          {
+            error: "FORBIDDEN_SCOPE",
+            message: "Admin scope is required to modify device scopes",
+          },
+          403,
+        );
+      }
+      const updated = ctx.orchestrator.updateClientDevice(deviceId, patch);
+      if (!updated) {
+        return c.json({ error: "DEVICE_NOT_FOUND", message: `Unknown device: ${deviceId}` }, 404);
+      }
+      return c.json({
+        ok: true,
+        device: updated,
+        push: ctx.orchestrator.getDevicePushChannelSummary(updated.deviceId),
+      });
+    } catch (err) {
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   // 4. Instant device revocation (admin-only)
   app.post("/api/v1/devices/:deviceId/revoke", (c) => {
     const auth = readAuthFromContext(ctx, c.req);
@@ -337,13 +408,21 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       ctx.services.relayTunnel.disconnectPeerChannels(matchingPeer.peerId, "DEVICE_REVOKED");
     }
 
-    // Disconnect all direct & virtual /ws/ui sockets bound to this device with code 4001
+    // Disconnect all direct & virtual /ws/ui, /ws/browser, and /ws/pty sockets bound to this device with code 4001
     const closedUiSockets = ctx.uiSockets.disconnectDevice(deviceId, 4001, "DEVICE_REVOKED");
+    const closedBrowserSockets = ctx.browserStream.disconnectDevice(
+      deviceId,
+      4001,
+      "DEVICE_REVOKED",
+    );
+    const closedPtySockets = ctx.ptyProxy.disconnectDevice(deviceId, 4001, "DEVICE_REVOKED");
 
     return c.json({
       ok: true,
       device: revoked,
       closedUiSockets,
+      closedBrowserSockets,
+      closedPtySockets,
       relayPeerRevoked: Boolean(matchingPeer),
     });
   });
@@ -388,6 +467,12 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     try {
       const rawBody = await c.req.json();
       const input = UpsertDevicePushChannelInputSchema.parse(rawBody);
+      if (input.endpointUrl) {
+        assertSafeOutboundUrl(input.endpointUrl, {
+          networkBoundary: ctx.networkBoundary,
+          label: "Push endpointUrl",
+        });
+      }
       const channel = ctx.orchestrator.upsertDevicePushChannel(deviceId, input);
       return c.json({ ok: true, channel });
     } catch (err) {

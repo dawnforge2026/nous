@@ -197,7 +197,6 @@ export class BotProjectService {
         configJson,
         now,
       );
-    this.ctx.recordSyncChangeInTx("bot", id, "upsert", now);
     return this.getBot(id)!;
   }
 
@@ -427,7 +426,6 @@ export class BotProjectService {
         now,
         existing.id,
       );
-    this.ctx.recordSyncChangeInTx("bot", existing.id, "upsert", now);
 
     return this.getBot(existing.id);
   }
@@ -483,7 +481,6 @@ export class BotProjectService {
         .prepare("DELETE FROM approval_grants WHERE bot_id = ? OR (scope_kind = 'bot' AND scope_id = ?)")
         .run(existing.id, existing.id);
       this.ctx.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
-      this.ctx.recordSyncChangeInTx("bot", existing.id, "delete", now);
     });
 
     return {

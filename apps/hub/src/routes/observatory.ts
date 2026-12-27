@@ -1,4 +1,3 @@
-import { gunzipSync } from "node:zlib";
 import type { Hono } from "hono";
 import { GuardrailError } from "@nous/core-engine";
 import {
@@ -20,7 +19,7 @@ import {
 import type { HubContext } from "../context.js";
 import { getAnomalyService } from "../services/anomaly-service.js";
 import { federationHttpRequest } from "../services/federation.js";
-import { gzipAsync, parseObservatoryQuery } from "../utils/http-helpers.js";
+import { parseObservatoryQuery } from "../utils/http-helpers.js";
 
 export const REMOTE_TRACE_TIMEOUT_MS = 1_500;
 export const REMOTE_TRACE_CACHE_TTL_MS = 15_000;
@@ -442,8 +441,6 @@ export async function enrichTaskTraceWithRemoteSubTraces(
   };
 }
 
-const WORKSTREAM_TRACE_PATH_RE = /^\/api\/v1\/workstreams\/[^/]+\/trace$/;
-
 export function registerObservatoryRoutes(app: Hono, ctx: HubContext): void {
   // ---------- Phase 3 & v0.7.2: Native Observatory & Full-Tree Task Traces ----------
 
@@ -483,62 +480,6 @@ export function registerObservatoryRoutes(app: Hono, ctx: HubContext): void {
     }
     return c.json(result.data);
   });
-
-  // Post-response enrichment for GET /api/v1/workstreams/:id/trace (registered earlier in projects-workstreams)
-  // Preserves auth middleware, CORS headers, and gzip encoding transparently without modifying other route files.
-  const origFetch = app.fetch.bind(app);
-  app.fetch = (async (request: Request, ...rest: unknown[]): Promise<Response> => {
-    const response = await (origFetch as (req: Request, ...args: unknown[]) => Promise<Response>)(
-      request,
-      ...rest,
-    );
-    if (request.method !== "GET" || response.status !== 200) {
-      return response;
-    }
-    let pathname = "";
-    try {
-      pathname = new URL(request.url).pathname;
-    } catch {
-      return response;
-    }
-    if (!WORKSTREAM_TRACE_PATH_RE.test(pathname)) {
-      return response;
-    }
-    const contentType = response.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("application/json")) {
-      return response;
-    }
-
-    const rawBuf = Buffer.from(await response.arrayBuffer());
-    const isGzip = (response.headers.get("content-encoding") ?? "").toLowerCase() === "gzip";
-    try {
-      const jsonText = (isGzip ? gunzipSync(rawBuf) : rawBuf).toString("utf8");
-      const parsed = JSON.parse(jsonText) as TaskTraceResponse;
-      if (!Array.isArray(parsed.externalDelegations) || parsed.externalDelegations.length === 0) {
-        return new Response(rawBuf, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        });
-      }
-      const enriched = await enrichTaskTraceWithRemoteSubTraces(ctx, parsed);
-      const encodedJson = Buffer.from(JSON.stringify(enriched), "utf8");
-      const outBody = isGzip ? await gzipAsync(encodedJson) : encodedJson;
-      const outHeaders = new Headers(response.headers);
-      outHeaders.delete("content-length");
-      return new Response(new Uint8Array(outBody), {
-        status: response.status,
-        statusText: response.statusText,
-        headers: outHeaders,
-      });
-    } catch {
-      return new Response(rawBuf, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
-    }
-  }) as typeof app.fetch;
 
   app.get("/api/v1/observatory", (c) => {
     try {

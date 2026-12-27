@@ -119,6 +119,7 @@ export class ChannelCronDraftService {
          VALUES (?, 'channel', ?, ?, 'channel.send', ?, ?, 'pending', ?, ?)`,
       )
       .run(effId, sessionId, generation, channelId, JSON.stringify(response), now, now);
+    this.ctx.notifyOutboxEnqueued("channel");
     return effId;
   }
 
@@ -642,6 +643,49 @@ export class ChannelCronDraftService {
               .run(targetRunAt, id);
       if (Number(info.changes) === 0) return null;
       return this.getCronJob(id);
+    });
+  }
+
+  /**
+   * Restores a claimed `schedule_mode = 'once'` wakeup after a transient dispatch failure
+   * (handling both `auto_delete = 1` deleted rows and `auto_delete = 0` updated rows).
+   */
+  public restoreClaimedOneShotWakeup(job: CronJob, nextRunAt: number): CronJob | null {
+    if (job.scheduleMode !== "once") return null;
+    const targetRunAt = Math.trunc(nextRunAt);
+    return this.ctx.coreDb.transaction(() => {
+      const updated = this.ctx.coreDb.db
+        .prepare(
+          `UPDATE cron_jobs
+           SET enabled = 1, fired_at = NULL, run_at = ?
+           WHERE id = ? AND schedule_mode = 'once'`,
+        )
+        .run(targetRunAt, job.id);
+      if (Number(updated.changes) === 0) {
+        this.ctx.coreDb.db
+          .prepare(
+            `INSERT OR IGNORE INTO cron_jobs (
+               id, name, schedule_mode, cron_expression, timezone, run_at, auto_delete, fired_at,
+               kind, bot_id, session_id, cwd, prompt, enabled, last_run_at, created_at
+             ) VALUES (?, ?, 'once', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          )
+          .run(
+            job.id,
+            job.name,
+            job.cronExpr,
+            job.timezone ?? null,
+            targetRunAt,
+            job.autoDelete ? 1 : 0,
+            job.kind,
+            job.botId ?? null,
+            job.sessionId ?? null,
+            job.cwd ?? null,
+            job.prompt ?? null,
+            job.lastRunAt ?? null,
+            job.createdAt ?? Date.now(),
+          );
+      }
+      return this.getCronJob(job.id);
     });
   }
 

@@ -4,6 +4,7 @@ import {
   SessionPlanSnapshotSchema,
   type EffortLevel,
   type McpToolGroup,
+  type OutboxLane,
   type SessionPlanSnapshot,
   type SessionStatus,
   type SyncEntityType,
@@ -55,6 +56,7 @@ export class OrchestratorContext {
   private readonly sessionMetricsUpdatedListeners = new Set<
     (info: SessionMetricsUpdatedNotification) => void
   >();
+  private readonly outboxEnqueuedListeners = new Set<(lane: OutboxLane) => void>();
   private syncInsertsSincePrune = 0;
 
   constructor(
@@ -158,6 +160,23 @@ export class OrchestratorContext {
     }
   }
 
+  public onOutboxEnqueued(listener: (lane: OutboxLane) => void): () => void {
+    this.outboxEnqueuedListeners.add(listener);
+    return () => {
+      this.outboxEnqueuedListeners.delete(listener);
+    };
+  }
+
+  public notifyOutboxEnqueued(lane: OutboxLane): void {
+    for (const listener of this.outboxEnqueuedListeners) {
+      try {
+        listener(lane);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
+
   public appendEventInTx(
     sessionId: string,
     turnIndex: number,
@@ -166,14 +185,28 @@ export class OrchestratorContext {
     payload: unknown,
     createdAt: number,
     durationMs?: number,
+    dedup?: { runId?: string; nodeSeq?: number },
   ): DurableEventBroadcast {
     const eventId = `evt_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const runId = dedup?.runId && dedup.nodeSeq && dedup.nodeSeq > 0 ? dedup.runId : null;
+    const nodeSeq = runId && dedup?.nodeSeq && dedup.nodeSeq > 0 ? Math.trunc(dedup.nodeSeq) : null;
     const info = this.coreDb.db
       .prepare(
-        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at, run_id, node_seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(eventId, sessionId, turnIndex, generation, kind, JSON.stringify(payload), durationMs ?? null, createdAt);
+      .run(
+        eventId,
+        sessionId,
+        turnIndex,
+        generation,
+        kind,
+        JSON.stringify(payload),
+        durationMs ?? null,
+        createdAt,
+        runId,
+        nodeSeq,
+      );
 
     return {
       seq: Number(info.lastInsertRowid),
@@ -350,8 +383,11 @@ export class OrchestratorContext {
       effectiveToolGroups,
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
-      firstUserPreview: null,
-      lastMessagePreview: null,
+      firstUserPreview: (row.first_user_preview as string | null) ?? null,
+      lastMessagePreview:
+        (row.last_message_preview as string | null) ??
+        (row.first_user_preview as string | null) ??
+        null,
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };

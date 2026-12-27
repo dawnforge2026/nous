@@ -79,6 +79,7 @@ export class HubFailoverService implements FailoverServiceFacade {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }): {
     accepted: boolean;
     reason?: string;

@@ -20,6 +20,7 @@ import {
   WorkstreamBindSessionBodySchema,
 } from "../utils/http-helpers.js";
 import { isUnderRemoteRoot } from "../utils/path-git.js";
+import { enrichTaskTraceWithRemoteSubTraces } from "./observatory.js";
 
 function mapWorkstreamRouteError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
@@ -290,14 +291,14 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
     });
   });
 
-  app.get("/api/v1/workstreams/:id/trace", (c) => {
+  app.get("/api/v1/workstreams/:id/trace", async (c) => {
     try {
       const id = c.req.param("id");
-      return c.json(
-        ctx.services.turnLifecycle.redactTaskTraceContinuityBriefs(
-          ctx.orchestrator.getWorkstreamTrace(id),
-        ),
+      const redacted = ctx.services.turnLifecycle.redactTaskTraceContinuityBriefs(
+        ctx.orchestrator.getWorkstreamTrace(id),
       );
+      const enriched = await enrichTaskTraceWithRemoteSubTraces(ctx, redacted);
+      return c.json(enriched);
     } catch (err) {
       if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
         return c.json({ error: err.code, message: err.message }, 404);
