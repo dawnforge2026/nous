@@ -364,6 +364,7 @@ struct ConversationDetailView: View {
 
     private var composerBar: some View {
         let isRunning = session?.isActiveTurn ?? false
+        let uploading = isUploadingAttachment
         return VStack(spacing: 6) {
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -390,7 +391,7 @@ struct ConversationDetailView: View {
 
             HStack(alignment: .bottom, spacing: 8) {
                 PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    if isUploadingAttachment {
+                    if uploading {
                         ProgressView()
                             .frame(width: 28, height: 28)
                     } else {
@@ -399,7 +400,7 @@ struct ConversationDetailView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .disabled(isUploadingAttachment)
+                .disabled(uploading)
 
                 TextField(isRunning ? "Steer running turn…" : "Message agent…", text: $composerText, axis: .vertical)
                     .lineLimit(1...5)

@@ -102,7 +102,7 @@ struct QRScannerSheetView: View {
 
 #if canImport(UIKit) && !targetEnvironment(simulator)
 private struct CameraQRScannerView: UIViewControllerRepresentable {
-    let onCodeScanned: (String) -> Void
+    let onCodeScanned: @MainActor (String) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
@@ -113,34 +113,94 @@ private struct CameraQRScannerView: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {}
 }
 
-private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onCodeScanned: ((String) -> Void)?
-    private let captureSession = AVCaptureSession()
-    private var previewLayer: AVCaptureVideoPreviewLayer?
+/// Non-isolated `AVCaptureMetadataOutputObjectsDelegate` bridge safe under Swift 6 strict concurrency.
+private final class QRScannerMetadataCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+    private let lock = NSLock()
     private var didEmit = false
+    private let onCode: @Sendable (String) -> Void
+
+    init(onCode: @escaping @Sendable (String) -> Void) {
+        self.onCode = onCode
+        super.init()
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let text = obj.stringValue else { return }
+        lock.lock()
+        guard !didEmit else {
+            lock.unlock()
+            return
+        }
+        didEmit = true
+        lock.unlock()
+        onCode(text)
+    }
+}
+
+/// Thread-safe wrapper running `AVCaptureSession` start/stop off the main thread without capturing `@MainActor` state.
+private final class QRScannerCaptureRunner: @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "org.nous.ios.qr.capture", qos: .userInitiated)
+
+    func start() {
+        queue.async {
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
+
+    func stop() {
+        queue.async {
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+        }
+    }
+}
+
+@MainActor
+private final class QRScannerViewController: UIViewController {
+    var onCodeScanned: (@MainActor (String) -> Void)?
+    private let captureRunner = QRScannerCaptureRunner()
+    private var metadataCoordinator: QRScannerMetadataCoordinator?
+    private var previewLayer: AVCaptureVideoPreviewLayer?
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        let session = captureRunner.session
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
-              captureSession.canAddInput(input) else { return }
-        captureSession.addInput(input)
+              session.canAddInput(input) else { return }
+        session.addInput(input)
 
         let output = AVCaptureMetadataOutput()
-        guard captureSession.canAddOutput(output) else { return }
-        captureSession.addOutput(output)
-        output.setMetadataObjectsDelegate(self, queue: .main)
+        guard session.canAddOutput(output) else { return }
+        session.addOutput(output)
+
+        let coordinator = QRScannerMetadataCoordinator { [weak self] scannedText in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.captureRunner.stop()
+                self.onCodeScanned?(scannedText)
+            }
+        }
+        self.metadataCoordinator = coordinator
+        output.setMetadataObjectsDelegate(coordinator, queue: .main)
         output.metadataObjectTypes = [.qr]
 
-        let preview = AVCaptureVideoPreviewLayer(session: captureSession)
+        let preview = AVCaptureVideoPreviewLayer(session: session)
         preview.videoGravity = .resizeAspectFill
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         self.previewLayer = preview
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.captureSession.startRunning()
-        }
+        captureRunner.start()
     }
 
     override func viewDidLayoutSubviews() {
@@ -150,22 +210,7 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if captureSession.isRunning {
-            captureSession.stopRunning()
-        }
-    }
-
-    func metadataOutput(
-        _ output: AVCaptureMetadataOutput,
-        didOutput metadataObjects: [AVMetadataObject],
-        from connection: AVCaptureConnection
-    ) {
-        guard !didEmit,
-              let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
-              let text = obj.stringValue else { return }
-        didEmit = true
-        captureSession.stopRunning()
-        onCodeScanned?(text)
+        captureRunner.stop()
     }
 }
 #endif
