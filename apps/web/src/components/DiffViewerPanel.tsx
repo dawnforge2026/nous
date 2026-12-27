@@ -22,7 +22,9 @@ import {
   Loader2,
   MessageSquarePlus,
   MessageSquareText,
+  Minus,
   Pencil,
+  Plus,
   RotateCcw,
   Rows2,
   Send,
@@ -550,6 +552,12 @@ export interface DiffViewerPanelProps {
   reviewContextLabel?: string;
   /** Optional git branch name included in the formatted review prompt. */
   reviewBranchName?: string | null;
+  /** Optional per-file Stage/Unstage actions shown in working_tree / staged modes. */
+  fileStageAction?: {
+    resolveActionForFile: (filePath: string) => "stage" | "unstage" | null;
+    busyPaths?: ReadonlySet<string>;
+    onToggleFile: (filePath: string, action: "stage" | "unstage") => Promise<void> | void;
+  } | null;
   /** Dispatches formatted Markdown review comments to the active Agent session; resolves `true` on success. */
   onSendReviewComments?: (payload: {
     markdown: string;
@@ -578,6 +586,7 @@ export function DiffViewerPanel({
   reviewSessionRunning = false,
   reviewContextLabel,
   reviewBranchName = null,
+  fileStageAction = null,
   onSendReviewComments,
 }: DiffViewerPanelProps) {
   const confirm = useConfirm();
@@ -1502,6 +1511,40 @@ export function DiffViewerPanel({
                       <span>{highlightEnabled ? "关闭语法高亮" : "启用语法高亮"}</span>
                     </button>
                   )}
+
+                  {(() => {
+                    const stageAction = fileStageAction?.resolveActionForFile(file.fileName) ?? null;
+                    if (!fileStageAction || !stageAction) return null;
+                    const stageBusy = Boolean(fileStageAction.busyPaths?.has(file.fileName));
+                    return (
+                      <button
+                        type="button"
+                        data-testid="diff-stage-file-btn"
+                        data-stage-action={stageAction}
+                        data-file-path={file.fileName}
+                        className="ui-btn ui-btn-xs"
+                        disabled={stageBusy}
+                        title={
+                          stageAction === "stage"
+                            ? `暂存 ${file.fileName}`
+                            : `取消暂存 ${file.fileName}`
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void fileStageAction.onToggleFile(file.fileName, stageAction);
+                        }}
+                      >
+                        {stageBusy ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : stageAction === "stage" ? (
+                          <Plus size={11} />
+                        ) : (
+                          <Minus size={11} />
+                        )}
+                        <span>{stageAction === "stage" ? "暂存" : "取消暂存"}</span>
+                      </button>
+                    );
+                  })()}
 
                   <span className="mono" style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 6 }}>
                     {file.isBinary ? (

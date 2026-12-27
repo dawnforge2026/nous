@@ -92,7 +92,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> [--login-pattern /login] [--expected-selector <sel>] --json\`
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\` (\`run\` supports optional \`--cwd\`/\`--cmd\`/\`--mode auto|interactive|herdr\`)
-- \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks)
+- \`nous worktree create|list|remove|status|diff|commits|commit-diff|stage --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks; \`commits\` lists branch commit log; \`commit-diff --sha <sha>\` inspects a single commit patch; \`stage --paths <csv> [--unstage]\` safely stages/unstages files)
 - \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] [--turn <n>] [--ref <refName>] [--chat-only] --json\` (supports non-worktree chat-only rollback, \`--chat-only\` on worktree sessions to leave files untouched, and automatic checkpoint ref lookup when \`--ref\` is omitted; \`--turn 0\` restores \`HEAD\` on worktree sessions)
 
 ## Native Desktop CUA (Opt-In macOS / Windows GUI Control)

@@ -18,19 +18,50 @@ import {
   type SessionWorkspaceOrigin,
   type SessionWorkspaceSummary,
   type SessionWorkspacesResponse,
+  type WorktreeCommitDiffResponse,
+  type WorktreeCommitEntry,
+  type WorktreeCommitLogResponse,
   type WorktreeLiveDiffResponse,
+  type WorktreeStageAction,
+  type WorktreeStatus,
 } from "../../lib/api.js";
 import { resolveCheckpointDiffRefs } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
 import { DiffViewerPanel } from "../DiffViewerPanel.js";
+import {
+  DiffAskBotPrepMenu,
+  DiffCommitLogDrawer,
+  formatRelativeCommitTime,
+} from "./DiffCommitLogDrawer.js";
 import { getPathBasename, type CheckpointItem, type InspectorDiffMode } from "./helpers.js";
 
 const CUSTOM_REF_SENTINEL = "__nous_custom_ref__";
 
 export function workspaceSelectionKey(nodeId: string, worktreePath: string): string {
   return `${nodeId.trim()}::${worktreePath.trim()}`;
+}
+
+/**
+ * Resolves the appropriate Stage / Unstage button action for a file shown in `InspectorDiffPane`.
+ * - `"staged"` mode always offers `"unstage"`.
+ * - `"working_tree"` mode offers `"unstage"` if the file is exclusively staged (no unstaged/untracked changes),
+ *   and `"stage"` otherwise.
+ * - All other modes (`vs_base`, `commits`, `checkpoint`) return `null`.
+ */
+export function resolveFileStageAction(
+  diffMode: InspectorDiffMode,
+  filePath: string,
+  status: WorktreeStatus | null,
+): WorktreeStageAction | null {
+  if (diffMode === "staged") return "unstage";
+  if (diffMode !== "working_tree") return null;
+  const entry = status?.files.find((f) => f.path === filePath);
+  if (entry && !entry.untracked && entry.unstagedStatus.trim() === "" && entry.stagedStatus.trim() !== "") {
+    return "unstage";
+  }
+  return "stage";
 }
 
 export function formatWorkspaceOriginBadge(
@@ -340,7 +371,26 @@ export function InspectorDiffPane({
   const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
+  const [worktreeStatus, setWorktreeStatus] = useState<WorktreeStatus | null>(null);
+  const [stagingPaths, setStagingPaths] = useState<Set<string>>(() => new Set());
+  const [commits, setCommits] = useState<WorktreeCommitEntry[]>([]);
+  const [commitsTotalAhead, setCommitsTotalAhead] = useState(0);
+  const [commitsBaseRef, setCommitsBaseRef] = useState<string | undefined>(undefined);
+  const [commitsLoading, setCommitsLoading] = useState(false);
+  const [commitsError, setCommitsError] = useState<string | null>(null);
+  const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(null);
+  const [selectedCommitMeta, setSelectedCommitMeta] = useState<{
+    commitSha: string;
+    subject: string;
+    authorName: string;
+    authoredAtMs: number;
+    truncated: boolean;
+  } | null>(null);
   const diffReqSeqRef = useRef(0);
+  const commitLogReqSeqRef = useRef(0);
+  const statusReqSeqRef = useRef(0);
+  const selectedCommitShaRef = useRef<string | null>(selectedCommitSha);
+  selectedCommitShaRef.current = selectedCommitSha;
   const workspacesReqSeqRef = useRef(0);
   const loadedDiffTargetRef = useRef<string>("");
   const fromRefRef = useRef(fromRef);
@@ -446,21 +496,31 @@ export function InspectorDiffPane({
     }
   }, [initialDiffMode, initialDiffRange?.toRef, hasSessionCheckpointsSupport]);
 
-  // Clear stale diff, mergeBaseOid, & checkpoints immediately whenever active session or worktree changes
+  // Clear stale diff, mergeBaseOid, commits, status, & checkpoints immediately whenever active session or worktree changes
   useEffect(() => {
     loadedDiffTargetRef.current = "";
     setRawDiff("");
     setLiveDiffMergeBaseOid(null);
     setCheckpoints([]);
+    setWorktreeStatus(null);
+    setCommits([]);
+    setCommitsTotalAhead(0);
+    setCommitsBaseRef(undefined);
+    setCommitsError(null);
+    setSelectedCommitSha(null);
+    setSelectedCommitMeta(null);
     setDiffError(null);
     setFromRef("HEAD");
     setToRef("");
   }, [session?.id, targetNodeId, targetWorktreePath]);
 
-  // Clear cached mergeBaseOid when leaving vs_base mode
+  // Clear cached mergeBaseOid when leaving vs_base mode & commit meta when leaving commits mode
   useEffect(() => {
     if (diffMode !== "vs_base") {
       setLiveDiffMergeBaseOid(null);
+    }
+    if (diffMode !== "commits") {
+      setSelectedCommitMeta(null);
     }
   }, [diffMode]);
 
@@ -560,6 +620,136 @@ export function InspectorDiffPane({
     [hubUrl],
   );
 
+  const loadWorktreeStatus = useCallback(
+    async (nodeIdArg: string, worktreePathArg: string, baseRef?: string) => {
+      const seq = ++statusReqSeqRef.current;
+      try {
+        const qs = new URLSearchParams({ worktreePath: worktreePathArg });
+        if (baseRef && baseRef !== "HEAD") qs.set("baseRef", baseRef);
+        const res = await hubFetch<WorktreeStatus>(
+          hubUrl,
+          `/api/v1/nodes/${encodeURIComponent(nodeIdArg)}/worktrees/status?${qs.toString()}`,
+        );
+        if (seq !== statusReqSeqRef.current) return;
+        setWorktreeStatus(res);
+      } catch {
+        // Non-fatal: stage buttons gracefully default to stage/unstage based on diffMode
+      }
+    },
+    [hubUrl],
+  );
+
+  const loadCommitDiff = useCallback(
+    async (
+      nodeIdArg: string,
+      worktreePathArg: string,
+      commitSha: string,
+      opts?: { silent?: boolean },
+    ) => {
+      const silent = Boolean(opts?.silent);
+      const seq = ++diffReqSeqRef.current;
+      if (silent) {
+        setDiffRefreshing(true);
+      } else {
+        setDiffLoading(true);
+      }
+      setDiffError(null);
+      setLiveDiffMergeBaseOid(null);
+      try {
+        const res = await hubFetch<WorktreeCommitDiffResponse>(
+          hubUrl,
+          `/api/v1/nodes/${encodeURIComponent(nodeIdArg)}/worktrees/commit-diff`,
+          {
+            method: "POST",
+            body: JSON.stringify({ worktreePath: worktreePathArg, commitSha }),
+          },
+        );
+        if (seq !== diffReqSeqRef.current) return;
+        const nextDiff = res.diff ?? "";
+        setRawDiff((prev) => (prev === nextDiff ? prev : nextDiff));
+        setSelectedCommitMeta({
+          commitSha: res.commitSha,
+          subject: res.subject,
+          authorName: res.authorName,
+          authoredAtMs: res.authoredAtMs,
+          truncated: Boolean(res.truncated),
+        });
+      } catch (err) {
+        if (seq !== diffReqSeqRef.current) return;
+        if (!silent) {
+          setRawDiff("");
+          setSelectedCommitMeta(null);
+        }
+        setDiffError(err instanceof Error ? err.message : "读取提交 Diff 失败");
+      } finally {
+        if (seq === diffReqSeqRef.current) {
+          setDiffLoading(false);
+          setDiffRefreshing(false);
+        }
+      }
+    },
+    [hubUrl],
+  );
+
+  const loadCommitLog = useCallback(
+    async (
+      nodeIdArg: string,
+      worktreePathArg: string,
+      baseRef?: string,
+      opts?: { silent?: boolean },
+    ) => {
+      const seq = ++commitLogReqSeqRef.current;
+      setCommitsLoading(true);
+      setCommitsError(null);
+      try {
+        const res = await hubFetch<WorktreeCommitLogResponse>(
+          hubUrl,
+          `/api/v1/nodes/${encodeURIComponent(nodeIdArg)}/worktrees/commit-log`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              worktreePath: worktreePathArg,
+              ...(baseRef && baseRef !== "HEAD" ? { baseRef } : {}),
+              limit: 30,
+            }),
+          },
+        );
+        if (seq !== commitLogReqSeqRef.current) return;
+        const nextCommits = Array.isArray(res.commits) ? res.commits : [];
+        setCommits(nextCommits);
+        setCommitsTotalAhead(res.totalAhead ?? nextCommits.length);
+        setCommitsBaseRef(res.baseRef);
+        const currentSelected = selectedCommitShaRef.current;
+        const chosenSha =
+          currentSelected && nextCommits.some((c) => c.sha === currentSelected)
+            ? currentSelected
+            : (nextCommits[0]?.sha ?? null);
+        setSelectedCommitSha(chosenSha);
+        if (chosenSha) {
+          void loadCommitDiff(nodeIdArg, worktreePathArg, chosenSha, {
+            silent: Boolean(opts?.silent && chosenSha === currentSelected),
+          });
+        } else {
+          setRawDiff("");
+          setSelectedCommitMeta(null);
+        }
+      } catch (err) {
+        if (seq !== commitLogReqSeqRef.current) return;
+        setCommitsError(err instanceof Error ? err.message : "读取提交记录失败");
+        if (!opts?.silent) {
+          setCommits([]);
+          setRawDiff("");
+          setSelectedCommitMeta(null);
+        }
+      } finally {
+        if (seq === commitLogReqSeqRef.current) {
+          setCommitsLoading(false);
+        }
+      }
+    },
+    [hubUrl, loadCommitDiff],
+  );
+
   // Auto-load & silent background refresh ONLY when active session/worktree/mode/baseRef/turnCount/checkpoint changes
   // (NEVER subscribes to global eventTick so activity on other bots/sessions cannot flicker this Diff drawer)
   useEffect(() => {
@@ -576,9 +766,18 @@ export function InspectorDiffPane({
     let cancelled = false;
     const effectiveMode: InspectorDiffMode =
       diffMode === "checkpoint" && !hasSessionCheckpointsSupport ? "working_tree" : diffMode;
-    const targetKey = `${session?.id ?? ""}|${targetNodeId}|${targetWorktreePath}|${effectiveMode}|${effectiveMode === "vs_base" ? activeBaseRef : ""}`;
+    const targetKey = `${session?.id ?? ""}|${targetNodeId}|${targetWorktreePath}|${effectiveMode}|${effectiveMode === "vs_base" || effectiveMode === "commits" ? activeBaseRef : ""}`;
     const silent = loadedDiffTargetRef.current === targetKey;
     loadedDiffTargetRef.current = targetKey;
+
+    void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef);
+
+    if (effectiveMode === "commits") {
+      void loadCommitLog(targetNodeId, targetWorktreePath, activeBaseRef, { silent });
+      return () => {
+        cancelled = true;
+      };
+    }
 
     if (effectiveMode !== "checkpoint") {
       void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, effectiveMode, activeBaseRef, {
@@ -658,7 +857,9 @@ export function InspectorDiffPane({
     hubUrl,
     initialDiffRange,
     loadCheckpointDiff,
+    loadCommitLog,
     loadLiveWorktreeDiff,
+    loadWorktreeStatus,
   ]);
 
   async function handleBindWorkspace(payload: {
@@ -750,8 +951,11 @@ export function InspectorDiffPane({
       void loadSessionWorkspaces(session.id);
     }
     if (!targetWorktreePath || !targetNodeId) return;
+    void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef);
     const silent = loadedDiffTargetRef.current !== "";
-    if (diffMode === "checkpoint" && hasSessionCheckpointsSupport) {
+    if (diffMode === "commits") {
+      void loadCommitLog(targetNodeId, targetWorktreePath, activeBaseRef, { silent });
+    } else if (diffMode === "checkpoint" && hasSessionCheckpointsSupport) {
       if (session && fromRef && toRef) {
         void loadCheckpointDiff(session.id, fromRef, toRef, session.worktreePath, { silent });
       }
@@ -763,6 +967,94 @@ export function InspectorDiffPane({
       });
     }
   }
+
+  const handleToggleStageFile = useCallback(
+    async (filePath: string, action: WorktreeStageAction) => {
+      if (!targetNodeId || !targetWorktreePath) return;
+      setStagingPaths((prev) => {
+        const next = new Set(prev);
+        next.add(filePath);
+        return next;
+      });
+      try {
+        const updatedStatus = await hubFetch<WorktreeStatus>(
+          hubUrl,
+          `/api/v1/nodes/${encodeURIComponent(targetNodeId)}/worktrees/stage`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              worktreePath: targetWorktreePath,
+              paths: [filePath],
+              action,
+            }),
+          },
+        );
+        setWorktreeStatus(updatedStatus);
+        toast.success(action === "stage" ? `已暂存 ${filePath}` : `已取消暂存 ${filePath}`);
+        if (diffMode === "working_tree" || diffMode === "staged") {
+          void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, diffMode, activeBaseRef, {
+            silent: true,
+            sessionId: session?.id ?? null,
+          });
+        }
+        if (session?.id) {
+          void loadSessionWorkspaces(session.id);
+        }
+      } catch (err) {
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : action === "stage"
+              ? `暂存 ${filePath} 失败`
+              : `取消暂存 ${filePath} 失败`,
+        );
+      } finally {
+        setStagingPaths((prev) => {
+          if (!prev.has(filePath)) return prev;
+          const next = new Set(prev);
+          next.delete(filePath);
+          return next;
+        });
+      }
+    },
+    [
+      activeBaseRef,
+      diffMode,
+      hubUrl,
+      loadLiveWorktreeDiff,
+      loadSessionWorkspaces,
+      session?.id,
+      targetNodeId,
+      targetWorktreePath,
+    ],
+  );
+
+  const fileStageAction = useMemo(() => {
+    if ((diffMode !== "working_tree" && diffMode !== "staged") || !targetNodeId || !targetWorktreePath) {
+      return null;
+    }
+    return {
+      resolveActionForFile: (filePath: string) =>
+        resolveFileStageAction(diffMode, filePath, worktreeStatus),
+      busyPaths: stagingPaths,
+      onToggleFile: handleToggleStageFile,
+    };
+  }, [diffMode, handleToggleStageFile, stagingPaths, targetNodeId, targetWorktreePath, worktreeStatus]);
+
+  const prepFileLists = useMemo(() => {
+    const stagedFiles: string[] = [];
+    const unstagedFiles: string[] = [];
+    const untrackedFiles: string[] = [];
+    for (const f of worktreeStatus?.files ?? []) {
+      if (f.untracked) {
+        untrackedFiles.push(f.path);
+      } else {
+        if (f.stagedStatus.trim().length > 0) stagedFiles.push(f.path);
+        if (f.unstagedStatus.trim().length > 0) unstagedFiles.push(f.path);
+      }
+    }
+    return { stagedFiles, unstagedFiles, untrackedFiles };
+  }, [worktreeStatus]);
 
   if (!active) return null;
 
@@ -782,7 +1074,11 @@ export function InspectorDiffPane({
         ? "暂存区 (Staged) 暂无已暂存改动。"
         : diffMode === "vs_base"
           ? `当前分支相对 ${activeBaseRef} 暂无差异。`
-          : "当前两个快照之间无文件变更。";
+          : diffMode === "commits"
+            ? selectedCommitSha
+              ? "该提交无文件变更。"
+              : "请选择上方提交记录以查看具体变更。"
+            : "当前两个快照之间无文件变更。";
 
   const reviewSessionId =
     session && session.status !== "closed" && !session.rolledOverTo ? session.id : null;
@@ -794,9 +1090,13 @@ export function InspectorDiffPane({
         ? "已暂存 (Staged)"
         : diffMode === "vs_base"
           ? `相对 ${activeBaseRef}`
-          : fromRef && toRef
-            ? `快照 ${fromRef} → ${toRef}`
-            : "快照对比";
+          : diffMode === "commits"
+            ? selectedCommitSha
+              ? `提交 ${selectedCommitSha.slice(0, 7)}`
+              : "提交记录"
+            : fromRef && toRef
+              ? `快照 ${fromRef} → ${toRef}`
+              : "快照对比";
 
   const activeOriginBadge = activeWorkspace
     ? formatWorkspaceOriginBadge(activeWorkspace.origin, activeWorkspace.isPrimary)
@@ -1330,8 +1630,15 @@ export function InspectorDiffPane({
                 {(
                   [
                     { id: "working_tree", label: "工作区实时" },
-                    { id: "staged", label: "已暂存" },
+                    {
+                      id: "staged",
+                      label:
+                        (worktreeStatus?.stagedCount ?? 0) > 0
+                          ? `已暂存 (${worktreeStatus?.stagedCount})`
+                          : "已暂存",
+                    },
                     { id: "vs_base", label: `相对 ${activeBaseRef}` },
+                    { id: "commits", label: "提交记录" },
                     ...(hasSessionCheckpointsSupport
                       ? [{ id: "checkpoint" as const, label: `快照 (${checkpoints.length})` }]
                       : []),
@@ -1340,6 +1647,7 @@ export function InspectorDiffPane({
                   <button
                     key={m.id}
                     type="button"
+                    data-testid={`diff-mode-${m.id}`}
                     className="nous-segmented-item"
                     data-active={diffMode === m.id ? "true" : "false"}
                     style={{ fontSize: 11.5, padding: "3px 8px" }}
@@ -1350,17 +1658,35 @@ export function InspectorDiffPane({
                 ))}
               </div>
 
-              <button
-                type="button"
-                className="ui-btn ui-btn-xs"
-                onClick={handleManualRefreshDiff}
-                title="刷新 Diff 与工作区状态"
-              >
-                <RefreshCw
-                  size={12}
-                  className={diffLoading || diffRefreshing || workspacesLoading ? "animate-spin" : ""}
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                <DiffAskBotPrepMenu
+                  sessionId={reviewSessionId}
+                  repoName={activeWorkspace?.repoName}
+                  branchName={liveBranchName}
+                  baseRef={activeBaseRef}
+                  aheadCount={liveAhead}
+                  behindCount={liveBehind}
+                  stagedFiles={prepFileLists.stagedFiles}
+                  unstagedFiles={prepFileLists.unstagedFiles}
+                  untrackedFiles={prepFileLists.untrackedFiles}
+                  recentCommits={commits}
                 />
-              </button>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  onClick={handleManualRefreshDiff}
+                  title="刷新 Diff 与工作区状态"
+                >
+                  <RefreshCw
+                    size={12}
+                    className={
+                      diffLoading || diffRefreshing || workspacesLoading || commitsLoading
+                        ? "animate-spin"
+                        : ""
+                    }
+                  />
+                </button>
+              </div>
             </div>
 
             {/* Worktree path breadcrumb (when inspecting secondary/custom worktree) */}
@@ -1433,6 +1759,70 @@ export function InspectorDiffPane({
             )}
           </div>
 
+          {diffMode === "commits" && (
+            <>
+              <DiffCommitLogDrawer
+                commits={commits}
+                totalAhead={commitsTotalAhead}
+                baseRef={commitsBaseRef ?? activeBaseRef}
+                selectedCommitSha={selectedCommitSha}
+                loading={commitsLoading}
+                error={commitsError}
+                onSelectCommit={(sha) => {
+                  setSelectedCommitSha(sha);
+                  if (targetNodeId && targetWorktreePath) {
+                    void loadCommitDiff(targetNodeId, targetWorktreePath, sha);
+                  }
+                }}
+              />
+              {selectedCommitMeta && (
+                <div
+                  data-testid="diff-selected-commit-banner"
+                  style={{
+                    padding: "6px 12px",
+                    borderBottom: "1px solid var(--border-hairline)",
+                    background: "var(--bg-surface)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: 11.5,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                      {selectedCommitMeta.commitSha.slice(0, 7)}
+                    </span>
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        color: "var(--text-primary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={selectedCommitMeta.subject}
+                    >
+                      {selectedCommitMeta.subject}
+                    </span>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0, color: "var(--text-muted)" }}>
+                    {selectedCommitMeta.authorName && <span>{selectedCommitMeta.authorName}</span>}
+                    {selectedCommitMeta.authoredAtMs > 0 && (
+                      <span>{formatRelativeCommitTime(selectedCommitMeta.authoredAtMs)}</span>
+                    )}
+                    {selectedCommitMeta.truncated && (
+                      <span className="ui-badge ui-badge-warn" style={{ fontSize: 10 }}>
+                        已截断
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
           <div style={{ flex: 1, minHeight: 0 }}>
             <DiffViewerPanel
               rawDiff={rawDiff}
@@ -1452,6 +1842,7 @@ export function InspectorDiffPane({
               reviewSessionRunning={reviewSessionRunning}
               reviewContextLabel={reviewContextLabel}
               reviewBranchName={liveBranchName}
+              fileStageAction={fileStageAction}
               onSendReviewComments={reviewSessionId ? onSendReviewComments : undefined}
             />
           </div>

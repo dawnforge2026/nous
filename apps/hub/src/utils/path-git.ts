@@ -165,7 +165,14 @@ export function classifyNodeFsRpcError(
       return { status: 403, body: { error: "SENSITIVE_FILE_BLOCKED", message: msg } };
     }
     if (
-      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch|reference)|unknown\s+revision|bad\s+revision|ambiguous\s+argument|not\s+a\s+valid\s+object\s+name|not\s+a\s+tree\s+object/i.test(
+      errCode === "READ_ONLY_ROOT" ||
+      errCode === "READONLY_ROOT_FORBIDDEN" ||
+      /\b(?:READ_ONLY_ROOT|READONLY_ROOT_FORBIDDEN)\b/i.test(msg)
+    ) {
+      return { status: 403, body: { error: "READ_ONLY_ROOT", message: msg } };
+    }
+    if (
+      /invalid\s+(?:baseRef|fromRef|toRef|git\s+ref|refName|branch|reference|commitSha)|unknown\s+revision|bad\s+revision|ambiguous\s+argument|not\s+a\s+valid\s+object\s+name|not\s+a\s+tree\s+object/i.test(
         msg,
       )
     ) {

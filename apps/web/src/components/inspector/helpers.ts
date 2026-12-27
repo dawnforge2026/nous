@@ -12,7 +12,7 @@ import { describeToolCall, parseChildReport } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 
 export type InspectorTab = "diff" | "child" | "schedule" | "terminal" | "files" | "web" | "info";
-export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "checkpoint";
+export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "commits" | "checkpoint";
 
 export interface TraceAbortRecoveryInput {
   abortedRootId: string | null;
