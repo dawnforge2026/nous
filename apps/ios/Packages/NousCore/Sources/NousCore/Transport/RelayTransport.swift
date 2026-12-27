@@ -1,0 +1,731 @@
+import CryptoKit
+import Foundation
+
+/// Self-hosted E2EE Blind Relay transport implementing the full Nous E2EE v1 protocol:
+/// 1. Connects WebSocket to `wss://...` (loopback `ws://` ONLY with `allowLocalInsecureWs = true`)
+/// 2. Responds to blind relay `challenge` with Ed25519-signed `nous-relay-reg-v1` registration
+/// 3. Runs Ed25519-authenticated ephemeral X25519 handshake against pinned `hubPublicKeyPem`
+/// 4. Multiplexes `http_req` (+ `http_res_chunk` reassembly), virtual `/ws/ui` (`ws_open`/`ws_frame`/`ws_close`),
+///    chunked 256 KiB `blob_init`/`blob_chunk`/`blob_done` uploads, and 25s `tunnel_ping`/`tunnel_pong` keepalive.
+public actor RelayTransport: HubTransport {
+    public static let blobChunkSizeBytes = 256 * 1024
+
+    public nonisolated let transportKind: ConnectionBadge = .e2eeRelay
+    public nonisolated let endpointDescription: String
+
+    private let relayUrl: URL
+    private let roomId: String
+    private let peerIdentity: NousIdentity
+    private let hubPublicKeyPem: String
+    private let hubFingerprint: String
+    private let keepaliveIntervalSeconds: TimeInterval
+    private let pingTimeoutSeconds: TimeInterval
+    private let onRevoked: (@Sendable (String) -> Void)?
+
+    private var urlSession: URLSession?
+    private var wsTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var keepaliveTask: Task<Void, Never>?
+    private var cipher: E2eeTunnelCipher?
+    private var pendingHandshake: LocalHandshakeState?
+    private var handshakeContinuation: CheckedContinuation<String, Error>?
+
+    private struct PendingHttp {
+        var status: Int = 0
+        var headers: [String: String] = [:]
+        var chunked: Bool = false
+        var chunks: [Int: Data] = [:]
+        let continuation: CheckedContinuation<HubHttpResponse, Error>
+    }
+
+    private struct VirtualWsState {
+        let onFrame: @Sendable (UiWsFrame) -> Void
+        let onClose: @Sendable (Int, String) -> Void
+        var openContinuation: CheckedContinuation<Void, Error>?
+        var closed: Bool = false
+    }
+
+    private var pendingHttp: [String: PendingHttp] = [:]
+    private var virtualWs: [String: VirtualWsState] = [:]
+    private var pendingBlobs: [String: CheckedContinuation<ArtifactUploadResponse, Error>] = [:]
+    private var pendingPings: [String: (sentAt: Date, continuation: CheckedContinuation<Int, Error>)] = [:]
+
+    public init(
+        relayUrl: String,
+        roomId: String?,
+        peerIdentity: NousIdentity,
+        hubPublicKeyPem: String,
+        allowLocalInsecureWs: Bool = false,
+        keepaliveIntervalSeconds: TimeInterval = 25,
+        pingTimeoutSeconds: TimeInterval = 5,
+        onRevoked: (@Sendable (String) -> Void)? = nil
+    ) throws {
+        guard let parsed = URL(string: relayUrl), let scheme = parsed.scheme?.lowercased() else {
+            throw HubTransportError.invalidUrl(relayUrl)
+        }
+        if scheme == "ws" {
+            let host = (parsed.host ?? "").lowercased()
+            let isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1"
+            guard isLoopback && allowLocalInsecureWs else {
+                throw HubTransportError.relayInsecureTransport("Cleartext ws:// requires loopback host and allowLocalInsecureWs=true")
+            }
+        } else if scheme != "wss" {
+            throw HubTransportError.relayInsecureTransport("Unsupported relay scheme: \(scheme)")
+        }
+
+        self.relayUrl = parsed
+        self.endpointDescription = relayUrl
+        self.peerIdentity = peerIdentity
+        self.hubPublicKeyPem = hubPublicKeyPem
+        self.hubFingerprint = try NousIdentity.computePublicKeyFingerprint(publicKeyPem: hubPublicKeyPem)
+        self.roomId = (roomId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? roomId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : self.hubFingerprint
+        self.keepaliveIntervalSeconds = keepaliveIntervalSeconds
+        self.pingTimeoutSeconds = pingTimeoutSeconds
+        self.onRevoked = onRevoked
+    }
+
+    public func connect(timeoutSeconds: TimeInterval = 8) async throws -> String {
+        if let existing = cipher {
+            return existing.sessionId
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.waitsForConnectivity = false
+        let session = URLSession(configuration: config)
+        let task = session.webSocketTask(with: relayUrl)
+        self.urlSession = session
+        self.wsTask = task
+
+        let sessionId: String = try await withCheckedThrowingContinuation { cont in
+            self.handshakeContinuation = cont
+
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                await self?.failHandshakeIfPending(HubTransportError.timeout("E2EE_HANDSHAKE_TIMEOUT"))
+            }
+
+            self.receiveTask = Task { [weak self] in
+                await self?.runReceiveLoop(task: task)
+                timeoutTask.cancel()
+            }
+
+            task.resume()
+        }
+
+        startKeepaliveLoop()
+        return sessionId
+    }
+
+    private func startKeepaliveLoop() {
+        keepaliveTask?.cancel()
+        let interval = keepaliveIntervalSeconds
+        let pingTimeout = pingTimeoutSeconds
+        guard interval > 0 else { return }
+        keepaliveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                if Task.isCancelled { break }
+                guard let self else { break }
+                do {
+                    _ = try await self.ping(timeoutSeconds: pingTimeout)
+                } catch {
+                    await self.handleDisconnect(reason: "TUNNEL_KEEPALIVE_TIMEOUT", revoked: false)
+                    break
+                }
+            }
+        }
+    }
+
+    private func runReceiveLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let message = try await task.receive()
+                let text: String?
+                switch message {
+                case .string(let s): text = s
+                case .data(let d): text = String(data: d, encoding: .utf8)
+                @unknown default: text = nil
+                }
+                if let text {
+                    await handleRawRelayText(text)
+                }
+            } catch {
+                await handleDisconnect(reason: error.localizedDescription, revoked: false)
+                break
+            }
+        }
+    }
+
+    private func sendRawRelayJSON(_ dict: [String: Any]) throws {
+        guard let wsTask else {
+            throw HubTransportError.disconnected("RELAY_NOT_CONNECTED")
+        }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw HubTransportError.disconnected("JSON_ENCODING_FAILED")
+        }
+        Task {
+            try? await wsTask.send(.string(str))
+        }
+    }
+
+    private func sendEncryptedEnvelope(_ envelope: CloudPortEnvelope) throws {
+        guard let cipher, let wsTask else {
+            throw HubTransportError.disconnected("E2EE_PEER_NOT_CONNECTED")
+        }
+        let encoded = try JSONEncoder().encode(envelope)
+        let frame = try cipher.encrypt(encoded)
+        let frameData = try JSONEncoder().encode(frame)
+        guard let frameObj = try JSONSerialization.jsonObject(with: frameData) as? [String: Any] else {
+            throw HubTransportError.disconnected("FRAME_SERIALIZATION_FAILED")
+        }
+        let wrapper: [String: Any] = [
+            "type": "forward",
+            "to": hubFingerprint,
+            "data": frameObj,
+        ]
+        let wire = try JSONSerialization.data(withJSONObject: wrapper)
+        guard let wireStr = String(data: wire, encoding: .utf8) else {
+            throw HubTransportError.disconnected("WIRE_ENCODING_FAILED")
+        }
+        Task {
+            try? await wsTask.send(.string(wireStr))
+        }
+    }
+
+    private func handleRawRelayText(_ text: String) async {
+        guard let data = text.data(using: .utf8),
+              let msg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = msg["type"] as? String else {
+            return
+        }
+
+        if type == "challenge", let nonceB64 = msg["nonceB64"] as? String {
+            do {
+                let sig = try peerIdentity.signRelayRegistration(
+                    role: .peer,
+                    roomId: roomId,
+                    clientId: peerIdentity.fingerprint,
+                    nonceB64: nonceB64
+                )
+                try sendRawRelayJSON([
+                    "type": "register",
+                    "roomId": roomId,
+                    "role": "peer",
+                    "clientId": peerIdentity.fingerprint,
+                    "publicKeyPem": peerIdentity.publicKeyPem,
+                    "signatureB64": sig,
+                ])
+            } catch {
+                failHandshakeIfPending(HubTransportError.handshakeFailed(error.localizedDescription))
+            }
+            return
+        }
+
+        if type == "error" {
+            let code = (msg["code"] as? String) ?? "RELAY_ERROR"
+            failHandshakeIfPending(HubTransportError.handshakeFailed("RELAY_ERROR:\(code)"))
+            return
+        }
+
+        if type == "undeliverable" {
+            let reason = (msg["reason"] as? String) ?? "TARGET_OFFLINE"
+            failHandshakeIfPending(HubTransportError.handshakeFailed("RELAY_UNDELIVERABLE:\(reason)"))
+            return
+        }
+
+        if type == "registered" {
+            do {
+                let localHs = try E2eeHandshake.createSignedHandshakeHello(
+                    identity: peerIdentity,
+                    role: .peer,
+                    roomId: roomId,
+                    expectedPeerFingerprint: hubFingerprint
+                )
+                self.pendingHandshake = localHs
+                let helloData = try JSONEncoder().encode(localHs.hello)
+                let helloObj = try JSONSerialization.jsonObject(with: helloData)
+                try sendRawRelayJSON([
+                    "type": "forward",
+                    "to": hubFingerprint,
+                    "data": helloObj,
+                ])
+            } catch {
+                failHandshakeIfPending(HubTransportError.handshakeFailed(error.localizedDescription))
+            }
+            return
+        }
+
+        guard type == "forward", let innerObj = msg["data"] as? [String: Any],
+              let innerType = innerObj["type"] as? String else {
+            return
+        }
+
+        if innerType == "handshake_reject" {
+            let reason = (innerObj["reason"] as? String) ?? "UNKNOWN"
+            if reason == "PEER_REVOKED" || reason == "DEVICE_REVOKED" {
+                onRevoked?(reason)
+                failHandshakeIfPending(HubTransportError.deviceRevoked(code: 4001, reason: reason))
+            } else {
+                failHandshakeIfPending(HubTransportError.handshakeFailed("HANDSHAKE_REJECTED:\(reason)"))
+            }
+            return
+        }
+
+        if innerType == "peer_disconnected" {
+            let reason = (innerObj["reason"] as? String) ?? "DISCONNECTED"
+            let isRevoked = reason == "DEVICE_REVOKED" || reason == "PEER_REVOKED"
+            await handleDisconnect(reason: reason, revoked: isRevoked)
+            return
+        }
+
+        if innerType == "handshake_hello", let localHs = pendingHandshake {
+            do {
+                let innerData = try JSONSerialization.data(withJSONObject: innerObj)
+                let hubHello = try JSONDecoder().decode(HandshakeHelloMessage.self, from: innerData)
+                let remoteEphPub = try E2eeHandshake.verifySignedHandshakeHello(
+                    hello: hubHello,
+                    expectedRole: .hub,
+                    expectedRoomId: roomId,
+                    expectedLocalFingerprint: peerIdentity.fingerprint,
+                    remoteIdentityPublicKeyPem: hubPublicKeyPem
+                )
+                let keys = try E2eeHandshake.deriveSessionKeys(
+                    localRole: .peer,
+                    roomId: roomId,
+                    hubHello: hubHello,
+                    peerHello: localHs.hello,
+                    localEphemeralPrivateKeyRaw: localHs.ephemeralPrivateKeyRaw,
+                    remoteEphemeralPublicKey: remoteEphPub
+                )
+                let newCipher = E2eeTunnelCipher(keys: keys)
+                self.pendingHandshake = nil
+                self.cipher?.destroy()
+                self.cipher = newCipher
+                if let cont = handshakeContinuation {
+                    handshakeContinuation = nil
+                    cont.resume(returning: newCipher.sessionId)
+                }
+            } catch {
+                failHandshakeIfPending(HubTransportError.handshakeFailed(error.localizedDescription))
+            }
+            return
+        }
+
+        if innerType == "cipher", let activeCipher = cipher {
+            do {
+                let innerData = try JSONSerialization.data(withJSONObject: innerObj)
+                let frame = try JSONDecoder().decode(EncryptedRelayFrame.self, from: innerData)
+                let plain = try activeCipher.decrypt(frame)
+                let envelope = try JSONDecoder().decode(CloudPortEnvelope.self, from: plain)
+                handleDecryptedEnvelope(envelope)
+            } catch {
+                // Drop invalid/tampered/replayed frames silently without desyncing cipher state
+            }
+        }
+    }
+
+    private func handleDecryptedEnvelope(_ envelope: CloudPortEnvelope) {
+        let id = envelope.id ?? ""
+        switch envelope.type {
+        case "tunnel_pong":
+            if let entry = pendingPings.removeValue(forKey: id) {
+                let rtt = max(1, Int(Date().timeIntervalSince(entry.sentAt) * 1000))
+                entry.continuation.resume(returning: rtt)
+            }
+
+        case "http_res":
+            guard var entry = pendingHttp[id] else { return }
+            let status = envelope.payload["status"]?.intValue ?? 500
+            var headers: [String: String] = [:]
+            if let headerObj = envelope.payload["headers"]?.objectValue {
+                for (k, v) in headerObj {
+                    if let str = v.stringValue { headers[k.lowercased()] = str }
+                }
+            }
+            let chunked = envelope.payload["chunked"]?.boolValue ?? false
+            if !chunked {
+                pendingHttp.removeValue(forKey: id)
+                let body = envelope.payload["bodyB64"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? Data()
+                if status == 401 {
+                    onRevoked?("HTTP_401_UNAUTHORIZED")
+                    entry.continuation.resume(throwing: HubTransportError.unauthorized)
+                } else {
+                    entry.continuation.resume(returning: HubHttpResponse(status: status, headers: headers, body: body))
+                }
+            } else {
+                entry.status = status
+                entry.headers = headers
+                entry.chunked = true
+                pendingHttp[id] = entry
+            }
+
+        case "http_res_chunk":
+            guard var entry = pendingHttp[id], entry.chunked else { return }
+            let seq = envelope.payload["seq"]?.intValue ?? 0
+            let chunk = envelope.payload["dataB64"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? Data()
+            entry.chunks[seq] = chunk
+            let isFinal = envelope.payload["final"]?.boolValue ?? false
+            if isFinal {
+                pendingHttp.removeValue(forKey: id)
+                var body = Data()
+                for key in entry.chunks.keys.sorted() {
+                    if let part = entry.chunks[key] { body.append(part) }
+                }
+                if entry.status == 401 {
+                    onRevoked?("HTTP_401_UNAUTHORIZED")
+                    entry.continuation.resume(throwing: HubTransportError.unauthorized)
+                } else {
+                    entry.continuation.resume(returning: HubHttpResponse(status: entry.status, headers: entry.headers, body: body))
+                }
+            } else {
+                pendingHttp[id] = entry
+            }
+
+        case "ws_opened":
+            if var state = virtualWs[id], let cont = state.openContinuation {
+                state.openContinuation = nil
+                virtualWs[id] = state
+                cont.resume(returning: ())
+            }
+
+        case "ws_frame":
+            guard let state = virtualWs[id], !state.closed,
+                  let dataStr = envelope.payload["data"]?.stringValue,
+                  let data = dataStr.data(using: .utf8),
+                  let frame = try? JSONDecoder().decode(UiWsFrame.self, from: data) else {
+                return
+            }
+            state.onFrame(frame)
+
+        case "ws_close":
+            let code = envelope.payload["code"]?.intValue ?? 1000
+            let reason = envelope.payload["reason"]?.stringValue ?? ""
+            if var state = virtualWs.removeValue(forKey: id) {
+                state.closed = true
+                if let cont = state.openContinuation {
+                    state.openContinuation = nil
+                    cont.resume(throwing: HubTransportError.disconnected("VIRTUAL_WS_REJECTED:\(reason)"))
+                }
+                if code == 4001 || reason == "DEVICE_REVOKED" || reason == "PEER_REVOKED" {
+                    onRevoked?(reason.isEmpty ? "DEVICE_REVOKED" : reason)
+                }
+                state.onClose(code, reason)
+            }
+
+        case "blob_result":
+            let uploadId = envelope.payload["uploadId"]?.stringValue ?? id
+            guard let cont = pendingBlobs.removeValue(forKey: uploadId) else { return }
+            do {
+                let raw = try JSONEncoder().encode(envelope.payload)
+                let parsed = try JSONDecoder().decode(RelayTunnelBlobResultPayload.self, from: raw)
+                cont.resume(returning: ArtifactUploadResponse(
+                    artifact: parsed.artifact,
+                    token: parsed.token,
+                    downloadUrl: parsed.downloadUrl
+                ))
+            } catch {
+                cont.resume(throwing: HubTransportError.uploadFailed(error.localizedDescription))
+            }
+
+        case "blob_error":
+            let uploadId = envelope.payload["uploadId"]?.stringValue ?? id
+            if let cont = pendingBlobs.removeValue(forKey: uploadId) {
+                let errCode = envelope.payload["error"]?.stringValue ?? "BLOB_ERROR"
+                let message = envelope.payload["message"]?.stringValue ?? ""
+                cont.resume(throwing: HubTransportError.uploadFailed("\(errCode): \(message)"))
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func failHandshakeIfPending(_ error: Error) {
+        if let cont = handshakeContinuation {
+            handshakeContinuation = nil
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func handleDisconnect(reason: String, revoked: Bool) async {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        cipher?.destroy()
+        cipher = nil
+        pendingHandshake = nil
+
+        let err: HubTransportError = revoked
+            ? .deviceRevoked(code: 4001, reason: reason)
+            : .disconnected(reason)
+
+        failHandshakeIfPending(err)
+
+        for (_, p) in pendingHttp { p.continuation.resume(throwing: err) }
+        pendingHttp.removeAll()
+
+        for (_, cont) in pendingBlobs { cont.resume(throwing: err) }
+        pendingBlobs.removeAll()
+
+        for (_, p) in pendingPings { p.continuation.resume(throwing: err) }
+        pendingPings.removeAll()
+
+        let activeWs = virtualWs
+        virtualWs.removeAll()
+        for (_, state) in activeWs {
+            if let cont = state.openContinuation {
+                cont.resume(throwing: err)
+            }
+            if !state.closed {
+                state.onClose(revoked ? 4001 : 1006, reason)
+            }
+        }
+
+        if revoked {
+            onRevoked?(reason)
+        }
+    }
+
+    // MARK: - HubTransport Conformance
+
+    public func request(
+        method: String,
+        path: String,
+        headers: [String: String] = [:],
+        body: Data? = nil,
+        timeoutSeconds: TimeInterval = 15
+    ) async throws -> HubHttpResponse {
+        if cipher == nil {
+            _ = try await connect(timeoutSeconds: min(timeoutSeconds, 8))
+        }
+        let reqId = "http_\(UUID().uuidString.prefix(12))"
+        var payloadMap: [String: JSONValue] = [
+            "method": .string(method.uppercased()),
+            "path": .string(path),
+        ]
+        if !headers.isEmpty {
+            payloadMap["headers"] = .object(headers.mapValues { .string($0) })
+        }
+        if let body, !body.isEmpty {
+            payloadMap["bodyB64"] = .string(body.base64EncodedString())
+        }
+
+        return try await withCheckedThrowingContinuation { cont in
+            pendingHttp[reqId] = PendingHttp(continuation: cont)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                await self?.timeoutHttp(reqId: reqId, label: "\(method) \(path)")
+            }
+            do {
+                try sendEncryptedEnvelope(CloudPortEnvelope(type: "http_req", id: reqId, payload: .object(payloadMap)))
+            } catch {
+                if let removed = pendingHttp.removeValue(forKey: reqId) {
+                    removed.continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func timeoutHttp(reqId: String, label: String) {
+        if let removed = pendingHttp.removeValue(forKey: reqId) {
+            removed.continuation.resume(throwing: HubTransportError.timeout("TUNNEL_HTTP_TIMEOUT: \(label)"))
+        }
+    }
+
+    public func openUiEventStream(
+        activeSessionId: String?,
+        ephemeralMode: UiWsEphemeralMode = .activeOnly,
+        onFrame: @escaping @Sendable (UiWsFrame) -> Void,
+        onClose: @escaping @Sendable (Int, String) -> Void
+    ) async throws -> UiEventStreamHandle {
+        if cipher == nil {
+            _ = try await connect()
+        }
+        let channelId = "vws_\(UUID().uuidString.prefix(12))"
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            virtualWs[channelId] = VirtualWsState(onFrame: onFrame, onClose: onClose, openContinuation: cont)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                await self?.timeoutWsOpen(channelId: channelId)
+            }
+            do {
+                try sendEncryptedEnvelope(
+                    CloudPortEnvelope(type: "ws_open", id: channelId, payload: .object(["path": .string("/ws/ui")]))
+                )
+            } catch {
+                if let removed = virtualWs.removeValue(forKey: channelId) {
+                    removed.openContinuation?.resume(throwing: error)
+                }
+            }
+        }
+
+        try sendVirtualWsSubscribe(channelId: channelId, activeSessionId: activeSessionId, ephemeralMode: ephemeralMode)
+
+        return UiEventStreamHandle(
+            updateSubscription: { [weak self] nextSid, nextMode in
+                try? await self?.sendVirtualWsSubscribe(channelId: channelId, activeSessionId: nextSid, ephemeralMode: nextMode)
+            },
+            close: { [weak self] in
+                await self?.closeVirtualWs(channelId: channelId)
+            }
+        )
+    }
+
+    private func timeoutWsOpen(channelId: String) {
+        if let removed = virtualWs.removeValue(forKey: channelId), let cont = removed.openContinuation {
+            cont.resume(throwing: HubTransportError.timeout("VIRTUAL_WS_OPEN_TIMEOUT"))
+        }
+    }
+
+    private func sendVirtualWsSubscribe(
+        channelId: String,
+        activeSessionId: String?,
+        ephemeralMode: UiWsEphemeralMode
+    ) throws {
+        let sub = UiWsSubscribeMessage(activeSessionId: activeSessionId, ephemeralMode: ephemeralMode)
+        let encoded = try JSONEncoder().encode(sub)
+        guard let str = String(data: encoded, encoding: .utf8) else { return }
+        try sendEncryptedEnvelope(
+            CloudPortEnvelope(type: "ws_frame", id: channelId, payload: .object(["data": .string(str)]))
+        )
+    }
+
+    private func closeVirtualWs(channelId: String) {
+        guard virtualWs.removeValue(forKey: channelId) != nil else { return }
+        try? sendEncryptedEnvelope(
+            CloudPortEnvelope(
+                type: "ws_close",
+                id: channelId,
+                payload: .object(["code": .number(1000), "reason": .string("CLIENT_CLOSED")])
+            )
+        )
+    }
+
+    public func uploadArtifact(
+        data: Data,
+        mimeType: String,
+        sessionId: String?,
+        filename: String?
+    ) async throws -> ArtifactUploadResponse {
+        if cipher == nil {
+            _ = try await connect()
+        }
+        let uploadId = "blob_\(UUID().uuidString.prefix(12))"
+        let sha256 = NousIdentity.sha256Hex(data)
+        let chunkSize = Self.blobChunkSizeBytes
+
+        return try await withCheckedThrowingContinuation { cont in
+            pendingBlobs[uploadId] = cont
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                await self?.timeoutBlob(uploadId: uploadId)
+            }
+
+            do {
+                var initPayload: [String: JSONValue] = [
+                    "uploadId": .string(uploadId),
+                    "mimeType": .string(mimeType),
+                    "totalBytes": .number(Double(data.count)),
+                    "sha256": .string(sha256),
+                ]
+                if let sessionId { initPayload["sessionId"] = .string(sessionId) }
+                if let filename { initPayload["filename"] = .string(filename) }
+
+                try sendEncryptedEnvelope(CloudPortEnvelope(type: "blob_init", id: uploadId, payload: .object(initPayload)))
+
+                var seq = 0
+                var offset = 0
+                while offset < data.count {
+                    let end = min(data.count, offset + chunkSize)
+                    let slice = data.subdata(in: offset..<end)
+                    try sendEncryptedEnvelope(
+                        CloudPortEnvelope(
+                            type: "blob_chunk",
+                            id: uploadId,
+                            payload: .object([
+                                "uploadId": .string(uploadId),
+                                "seq": .number(Double(seq)),
+                                "dataB64": .string(slice.base64EncodedString()),
+                            ])
+                        )
+                    )
+                    seq += 1
+                    offset = end
+                }
+
+                try sendEncryptedEnvelope(
+                    CloudPortEnvelope(
+                        type: "blob_done",
+                        id: uploadId,
+                        payload: .object([
+                            "uploadId": .string(uploadId),
+                            "totalChunks": .number(Double(seq)),
+                            "sha256": .string(sha256),
+                        ])
+                    )
+                )
+            } catch {
+                if let removed = pendingBlobs.removeValue(forKey: uploadId) {
+                    removed.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func timeoutBlob(uploadId: String) {
+        if let removed = pendingBlobs.removeValue(forKey: uploadId) {
+            removed.resume(throwing: HubTransportError.timeout("BLOB_UPLOAD_TIMEOUT"))
+        }
+    }
+
+    public func ping(timeoutSeconds: TimeInterval = 5) async throws -> Int {
+        if cipher == nil {
+            _ = try await connect(timeoutSeconds: min(timeoutSeconds, 8))
+        }
+        let pingId = "ping_\(UUID().uuidString.prefix(12))"
+        let sentAt = Date()
+        let tsMs = Int64(sentAt.timeIntervalSince1970 * 1000)
+
+        return try await withCheckedThrowingContinuation { cont in
+            pendingPings[pingId] = (sentAt, cont)
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                await self?.timeoutPing(pingId: pingId)
+            }
+            do {
+                try sendEncryptedEnvelope(
+                    CloudPortEnvelope(
+                        type: "tunnel_ping",
+                        id: pingId,
+                        payload: .object(["timestamp": .number(Double(tsMs))]),
+                        timestamp: tsMs
+                    )
+                )
+            } catch {
+                if let removed = pendingPings.removeValue(forKey: pingId) {
+                    removed.continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func timeoutPing(pingId: String) {
+        if let removed = pendingPings.removeValue(forKey: pingId) {
+            removed.continuation.resume(throwing: HubTransportError.timeout("TUNNEL_PING_TIMEOUT"))
+        }
+    }
+
+    public func close() async {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: Data("PEER_CLOSED".utf8))
+        wsTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        await handleDisconnect(reason: "PEER_CLOSED", revoked: false)
+    }
+}

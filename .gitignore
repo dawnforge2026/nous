@@ -21,3 +21,15 @@ Thumbs.db
 coverage/
 apps/desktop-tauri/src-tauri/target/
 apps/desktop-tauri/src-tauri/gen/
+
+# Native iOS local signing & build artifacts (NEVER commit)
+apps/ios/Config/Local.xcconfig
+*.mobileprovision
+*.p12
+*.cer
+*.ipa
+*.dSYM
+apps/ios/.build/
+apps/ios/DerivedData/
+apps/ios/Packages/NousCore/.build/
+apps/ios/Packages/NousCore/.swiftpm/

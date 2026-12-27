@@ -1,0 +1,14 @@
+// Copy this file to Local.xcconfig (which is gitignored) to sign and install
+// NousApp on a physical iOS device without committing personal signing details.
+//
+// Option 1: Automatic signing (Personal Apple ID or Apple Developer Team)
+// NOUS_BUNDLE_ID = com.yourname.nous.ios
+// DEVELOPMENT_TEAM = YOUR_TEAM_ID
+// CODE_SIGN_STYLE = Automatic
+//
+// Option 2: Manual signing with a wildcard provisioning profile
+// NOUS_BUNDLE_ID = com.yourorg.nous.ios
+// DEVELOPMENT_TEAM = YOUR_TEAM_ID
+// CODE_SIGN_STYLE = Manual
+// CODE_SIGN_IDENTITY = Apple Development
+// PROVISIONING_PROFILE_SPECIFIER = Your Wildcard Profile Name
