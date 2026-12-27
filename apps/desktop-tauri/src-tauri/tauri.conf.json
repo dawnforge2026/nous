@@ -65,7 +65,7 @@
   "plugins": {
     "updater": {
       "dangerousInsecureTransportProtocol": true,
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc2OTVDNUZFQzRGREE3OUYKUldTZnAvM0Uvc1dWZHRsME9DdTI2Wmgwdko0MlRYNTFQS0ViL2RiZmlncjZwREJ3L2hndE40WU0K",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcwODgwOUJBREVENkY2NTUKUldSVjl0YmV1Z21JY0RTSFkyNlh1Qm04bDZ1MFNDK3Eyc1J0WTVET1lQUU5qUjRoTm5FaitxbEgK",
       "endpoints": [
         "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json"
       ]
