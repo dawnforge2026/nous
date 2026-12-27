@@ -5,6 +5,23 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run macOS (macos-15) verification job"
+        required: false
+        default: false
+        type: boolean
+      run_windows:
+        description: "Run Windows (windows-latest) verification job"
+        required: false
+        default: false
+        type: boolean
+      run_rust:
+        description: "Run Rust tests (Tauri v2 + native CUA helpers)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -35,6 +52,9 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUN_MACOS: ${{ inputs.run_macos }}
+          INPUT_RUN_WINDOWS: ${{ inputs.run_windows }}
+          INPUT_RUN_RUST: ${{ inputs.run_rust }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -42,18 +62,44 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Push to main (or any non-PR event) unconditionally runs the full 3-OS matrix.
-          if [ "${EVENT_NAME}" != "pull_request" ]; then
+          to_bool() {
+            if [ "${1:-}" = "true" ]; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          # Manual workflow_dispatch: honor explicit opt-in flags (all default to false -> fast Linux-only).
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            run_macos="$(to_bool "${INPUT_RUN_MACOS:-false}")"
+            run_windows="$(to_bool "${INPUT_RUN_WINDOWS:-false}")"
+            run_rust="$(to_bool "${INPUT_RUN_RUST:-false}")"
             {
-              echo "run_macos=true"
-              echo "run_windows=true"
-              echo "run_tauri_rust=true"
-              echo "run_win_cua_rust=true"
-              echo "run_linux_cua_rust=true"
+              echo "run_macos=${run_macos}"
+              echo "run_windows=${run_windows}"
+              echo "run_tauri_rust=${run_rust}"
+              echo "run_win_cua_rust=${run_rust}"
+              echo "run_linux_cua_rust=${run_rust}"
               echo "preview_macos_cua=false"
               echo "preview_win_cua=false"
             } >> "${GITHUB_OUTPUT}"
-            echo "Non-PR event (${EVENT_NAME}): enabling full 3-OS verification matrix."
+            echo "workflow_dispatch decisions: run_macos=${run_macos} run_windows=${run_windows} run_rust=${run_rust}"
+            exit 0
+          fi
+
+          # Push to main (or any non-PR event): fast deterministic Linux-only gate by default.
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            {
+              echo "run_macos=false"
+              echo "run_windows=false"
+              echo "run_tauri_rust=false"
+              echo "run_win_cua_rust=false"
+              echo "run_linux_cua_rust=false"
+              echo "preview_macos_cua=false"
+              echo "preview_win_cua=false"
+            } >> "${GITHUB_OUTPUT}"
+            echo "Non-PR event (${EVENT_NAME}): running fast Linux-only CI gate by default."
             exit 0
           fi
 
@@ -71,49 +117,38 @@ jobs:
           run_linux_cua_rust=false
           preview_macos_cua=false
           preview_win_cua=false
+          touched_macos_cua=false
+          touched_win_cua=false
 
           CHANGED_FILES=""
-          DIFF_OK=true
           if git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
             CHANGED_FILES="$(cat /tmp/changed_files.txt)"
           elif git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" > /tmp/changed_files.txt 2>/dev/null; then
             CHANGED_FILES="$(cat /tmp/changed_files.txt)"
           else
-            DIFF_OK=false
-            echo "::warning::Unable to compute git diff for PR; falling back to full 3-OS matrix."
-            run_macos=true
-            run_windows=true
-            run_tauri_rust=true
-            run_win_cua_rust=true
-            run_linux_cua_rust=true
+            echo "::warning::Unable to compute git diff for PR; keeping fast Linux-only default unless opt-in label is set."
           fi
 
-          if [ "${DIFF_OK}" = "true" ]; then
+          if [ -n "${CHANGED_FILES}" ]; then
             echo "=== Changed files ==="
             echo "${CHANGED_FILES}"
 
             while IFS= read -r file; do
               [ -z "${file}" ] && continue
               case "${file}" in
-                .github/workflows/*|pnpm-lock.yaml|Cargo.lock|*/Cargo.lock)
-                  run_macos=true
-                  run_windows=true
+                apps/desktop-tauri/src-tauri/*)
                   run_tauri_rust=true
-                  run_win_cua_rust=true
-                  run_linux_cua_rust=true
                   ;;
               esac
               case "${file}" in
                 native/nous-cua-macos/*)
-                  run_macos=true
-                  preview_macos_cua=true
+                  touched_macos_cua=true
                   ;;
               esac
               case "${file}" in
                 native/nous-cua-win/*)
-                  run_windows=true
                   run_win_cua_rust=true
-                  preview_win_cua=true
+                  touched_win_cua=true
                   ;;
               esac
               case "${file}" in
@@ -121,45 +156,30 @@ jobs:
                   run_linux_cua_rust=true
                   ;;
               esac
-              case "${file}" in
-                apps/desktop-tauri/*)
-                  run_macos=true
-                  run_windows=true
-                  run_tauri_rust=true
-                  ;;
-              esac
-              case "${file}" in
-                packages/protocol/*)
-                  run_macos=true
-                  run_windows=true
-                  run_win_cua_rust=true
-                  run_linux_cua_rust=true
-                  ;;
-              esac
-              case "${file}" in
-                packages/node-runtimes/*)
-                  run_macos=true
-                  run_windows=true
-                  ;;
-              esac
             done <<< "${CHANGED_FILES}"
           fi
 
-          # Draft PR fast-skip: run fast verify-ubuntu only unless labeled `run-full-ci`.
-          if [ "${PR_DRAFT}" = "true" ]; then
-            has_full_ci_label=false
-            if printf '%s' "${PR_LABELS_JSON:-[]}" | jq -e 'if type == "array" then index("run-full-ci") != null else false end' >/dev/null 2>&1; then
-              has_full_ci_label=true
+          # PR cross-OS opt-in: macOS and Windows runners are only enabled when labeled `run-cross-os-ci`.
+          has_cross_os_label=false
+          if printf '%s' "${PR_LABELS_JSON:-[]}" | jq -e 'if type == "array" then index("run-cross-os-ci") != null else false end' >/dev/null 2>&1; then
+            has_cross_os_label=true
+          fi
+
+          if [ "${has_cross_os_label}" = "true" ]; then
+            run_macos=true
+            run_windows=true
+            run_tauri_rust=true
+            run_win_cua_rust=true
+            run_linux_cua_rust=true
+            if [ "${touched_macos_cua}" = "true" ]; then
+              preview_macos_cua=true
             fi
-            if [ "${has_full_ci_label}" = "false" ]; then
-              run_macos=false
-              run_windows=false
-              preview_macos_cua=false
-              preview_win_cua=false
-              echo "Draft PR without 'run-full-ci' label: fast-skipping macOS/Windows runners (verify-ubuntu still runs)."
-            else
-              echo "Draft PR carries 'run-full-ci' label: honoring full path-filtered 3-OS matrix."
+            if [ "${touched_win_cua}" = "true" ]; then
+              preview_win_cua=true
             fi
+            echo "PR carries 'run-cross-os-ci' label: enabling macOS, Windows, and Rust verification."
+          else
+            echo "PR without 'run-cross-os-ci' label (draft=${PR_DRAFT:-false}): running fast Linux-only CI gate."
           fi
 
           {
@@ -199,7 +219,7 @@ jobs:
         run: pnpm typecheck
 
       - name: Run unit & E2E tests
-        run: pnpm test
+        run: pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
 
       - name: Install Linux Tauri v2 system libraries
         if: needs.changes.outputs.run_tauri_rust == 'true'
@@ -252,11 +272,8 @@ jobs:
       - name: Build all packages and apps
         run: pnpm build
 
-      - name: Typecheck all packages and apps
-        run: pnpm typecheck
-
       - name: Run unit & E2E tests
-        run: pnpm test
+        run: pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
 
       - name: Restore Rust Cargo cache
         if: needs.changes.outputs.run_tauri_rust == 'true'
@@ -317,11 +334,8 @@ jobs:
       - name: Build all packages and apps
         run: pnpm build
 
-      - name: Typecheck all packages and apps
-        run: pnpm typecheck
-
       - name: Run unit & E2E tests
-        run: pnpm test
+        run: pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
 
       - name: Restore Rust Cargo cache
         if: needs.changes.outputs.run_tauri_rust == 'true' || needs.changes.outputs.run_win_cua_rust == 'true'

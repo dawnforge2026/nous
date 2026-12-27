@@ -7,37 +7,123 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing or new Git tag (e.g. v0.4.1) to upload release assets to"
+        description: "Optional existing or new Git tag (e.g. v0.9.1) to upload release assets to"
         required: false
         default: ""
+      targets:
+        description: "Target subset to build ('all' builds all targets and runs publish-release; single targets upload artifacts only)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - desktop-macos
+          - desktop-windows
+          - desktop-linux
+          - runtime
+          - cua-helpers
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    name: Plan Release Targets
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
+      artifact_tag: ${{ steps.plan.outputs.artifact_tag }}
+      desktop_matrix: ${{ steps.plan.outputs.desktop_matrix }}
+      run_desktop: ${{ steps.plan.outputs.run_desktop }}
+      run_runtime: ${{ steps.plan.outputs.run_runtime }}
+      run_cua_helpers: ${{ steps.plan.outputs.run_cua_helpers }}
+      run_publish: ${{ steps.plan.outputs.run_publish }}
+    steps:
+      - name: Resolve release targets and sanitized artifact tag
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+            TARGET="all"
+          else
+            TARGET="${INPUT_TARGETS:-all}"
+          fi
+
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          ARTIFACT_TAG="$(printf '%s' "${RAW_TAG}" | sed -E 's#[/\\]+#-#g; s#[^A-Za-z0-9._-]+#-#g; s#^-+##; s#-+$##')"
+          if [ -z "${ARTIFACT_TAG}" ]; then
+            ARTIFACT_TAG="snapshot"
+          fi
+
+          MACOS_ENTRY='{"label":"macos","os":"macos-15","rust_targets":"aarch64-apple-darwin x86_64-apple-darwin","bundles":"dmg,app"}'
+          WINDOWS_ENTRY='{"label":"windows-x64","os":"windows-latest","rust_targets":"x86_64-pc-windows-msvc","bundles":"msi,nsis"}'
+          LINUX_ENTRY='{"label":"linux-x64","os":"ubuntu-22.04","rust_targets":"x86_64-unknown-linux-gnu","bundles":"deb,appimage"}'
+
+          run_desktop=false
+          run_runtime=false
+          run_cua_helpers=false
+          run_publish=false
+          desktop_matrix='{"include":[]}'
+
+          case "${TARGET}" in
+            all)
+              run_desktop=true
+              run_runtime=true
+              run_cua_helpers=true
+              run_publish=true
+              desktop_matrix="{\"include\":[${MACOS_ENTRY},${WINDOWS_ENTRY},${LINUX_ENTRY}]}"
+              ;;
+            desktop-macos)
+              run_desktop=true
+              desktop_matrix="{\"include\":[${MACOS_ENTRY}]}"
+              ;;
+            desktop-windows)
+              run_desktop=true
+              desktop_matrix="{\"include\":[${WINDOWS_ENTRY}]}"
+              ;;
+            desktop-linux)
+              run_desktop=true
+              desktop_matrix="{\"include\":[${LINUX_ENTRY}]}"
+              ;;
+            runtime)
+              run_runtime=true
+              ;;
+            cua-helpers)
+              run_cua_helpers=true
+              ;;
+            *)
+              echo "::error::Unsupported release targets input: ${TARGET}"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "target=${TARGET}"
+            echo "artifact_tag=${ARTIFACT_TAG}"
+            echo "desktop_matrix=${desktop_matrix}"
+            echo "run_desktop=${run_desktop}"
+            echo "run_runtime=${run_runtime}"
+            echo "run_cua_helpers=${run_cua_helpers}"
+            echo "run_publish=${run_publish}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Release plan: target=${TARGET} artifact_tag=${ARTIFACT_TAG} run_desktop=${run_desktop} run_runtime=${run_runtime} run_cua_helpers=${run_cua_helpers} run_publish=${run_publish}"
+
   build-desktop:
     name: Desktop Installer (${{ matrix.label }})
+    needs: [plan]
+    if: needs.plan.outputs.run_desktop == 'true'
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - label: macos-arm64
-            os: macos-15
-            rust_targets: aarch64-apple-darwin
-            bundles: dmg,app
-          - label: macos-x64
-            os: macos-15-intel
-            rust_targets: x86_64-apple-darwin
-            bundles: dmg,app
-          - label: windows-x64
-            os: windows-latest
-            rust_targets: x86_64-pc-windows-msvc
-            bundles: msi,nsis
-          - label: linux-x64
-            os: ubuntu-22.04
-            rust_targets: x86_64-unknown-linux-gnu
-            bundles: deb,appimage
+      matrix: ${{ fromJson(needs.plan.outputs.desktop_matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -109,9 +195,13 @@ jobs:
           if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
             unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
           fi
+          # Skip duplicate @nous/web build inside `tauri build` because apps/web was already built above.
+          SKIP_WEB_CONF="${RUNNER_TEMP}/tauri.skip-web-build.conf.json"
+          printf '%s\n' '{"build":{"beforeBuildCommand":""}}' > "$SKIP_WEB_CONF"
+          trap 'rm -f "$SKIP_WEB_CONF"' EXIT
           for target in ${{ matrix.rust_targets }}; do
             echo "=== Building Tauri desktop bundle for target: $target ==="
-            pnpm --filter @nous/desktop-tauri exec tauri build --target "$target" --bundles "${{ matrix.bundles }}"
+            pnpm --filter @nous/desktop-tauri exec tauri build --target "$target" --bundles "${{ matrix.bundles }}" --config "$SKIP_WEB_CONF"
           done
 
       - name: Notarize and staple macOS installers (optional)
@@ -202,7 +292,10 @@ jobs:
             throw "Failed to resolve Authenticode signing certificate thumbprint from WINDOWS_SIGN_CERT_BASE64."
           }
           $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_SIGN_TIMESTAMP_URL.Trim() }
-          $signConfig = @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = $timestampUrl; tsp = $true } } } | ConvertTo-Json -Depth 5
+          $signConfig = @{
+            build = @{ beforeBuildCommand = "" }
+            bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = "sha256"; timestampUrl = $timestampUrl; tsp = $true } }
+          } | ConvertTo-Json -Depth 6
           Set-Content -LiteralPath $confPath -Value $signConfig -Encoding utf8NoBOM
           "NOUS_WINDOWS_SIGN_CONFIG=$confPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
           "NOUS_WINDOWS_SIGN_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8NoBOM -Append
@@ -212,13 +305,22 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          CARGO_INCREMENTAL: "0"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:NOUS_WINDOWS_SIGN_CONFIG) -and (Test-Path -LiteralPath $env:NOUS_WINDOWS_SIGN_CONFIG)) {
-            pnpm --filter @nous/desktop-tauri exec tauri build --target "${{ matrix.rust_targets }}" --bundles "${{ matrix.bundles }}" --config "$env:NOUS_WINDOWS_SIGN_CONFIG"
-          } else {
-            pnpm --filter @nous/desktop-tauri exec tauri build --target "${{ matrix.rust_targets }}" --bundles "${{ matrix.bundles }}"
+          # Skip duplicate @nous/web build inside `tauri build` using a JSON config file in RUNNER_TEMP.
+          $skipWebConf = Join-Path $env:RUNNER_TEMP "tauri.skip-web-build.conf.json"
+          $skipWebJson = @{ build = @{ beforeBuildCommand = "" } } | ConvertTo-Json -Depth 4
+          Set-Content -LiteralPath $skipWebConf -Value $skipWebJson -Encoding utf8NoBOM
+          try {
+            if (-not [string]::IsNullOrWhiteSpace($env:NOUS_WINDOWS_SIGN_CONFIG) -and (Test-Path -LiteralPath $env:NOUS_WINDOWS_SIGN_CONFIG)) {
+              pnpm --filter @nous/desktop-tauri exec tauri build --target "${{ matrix.rust_targets }}" --bundles "${{ matrix.bundles }}" --config "$env:NOUS_WINDOWS_SIGN_CONFIG"
+            } else {
+              pnpm --filter @nous/desktop-tauri exec tauri build --target "${{ matrix.rust_targets }}" --bundles "${{ matrix.bundles }}" --config "$skipWebConf"
+            }
+          } finally {
+            Remove-Item -LiteralPath $skipWebConf -Force -ErrorAction SilentlyContinue
           }
 
       - name: Cleanup optional Windows Authenticode signing state
@@ -279,6 +381,8 @@ jobs:
 
   build-runtime-bundle:
     name: Runtime, CLI & AI Skills Bundle
+    needs: [plan]
+    if: needs.plan.outputs.run_runtime == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -296,17 +400,19 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
           pnpm typecheck
-          pnpm test
+          pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2
 
       - name: Package cross-platform Runtime + Web PWA + CLI tarball & AI Skill Pack
         shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
         run: |
           set -euo pipefail
           mkdir -p release-out
-          TAG_NAME="${GITHUB_REF_NAME#refs/tags/}"
-          if [ -n "${{ inputs.release_tag }}" ]; then
-            TAG_NAME="${{ inputs.release_tag }}"
-          fi
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          TAG_NAME="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
+          TAG_NAME="${TAG_NAME//\//-}"
           # 1. Complete compiled runtime + Web PWA + deploy templates + skills
           tar -czf "release-out/nous-runtime-${TAG_NAME}.tar.gz" package.json pnpm-workspace.yaml pnpm-lock.yaml binary-manifest.json README.md deploy skills packages/*/package.json packages/*/dist apps/hub/package.json apps/hub/dist apps/node-agent/package.json apps/node-agent/dist apps/cli/package.json apps/cli/dist apps/web/package.json apps/web/dist
           # 2. Standalone agentskills.io Skill Pack for external AI agents (Claude Code / Codex / Antigravity / Cursor)
@@ -322,6 +428,8 @@ jobs:
 
   build-cua-helpers:
     name: Native Desktop CUA Helper (${{ matrix.label }})
+    needs: [plan]
+    if: needs.plan.outputs.run_cua_helpers == 'true'
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -396,6 +504,7 @@ jobs:
         shell: bash
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
         run: |
           set -euo pipefail
           if [ -n "${NOUS_CUA_APPLE_SIGNING_IDENTITY:-}" ]; then
@@ -403,7 +512,8 @@ jobs:
           else
             unset APPLE_SIGNING_IDENTITY || true
           fi
-          TAG_NAME="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          TAG_NAME="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
           RAW_VERSION="${TAG_NAME#v}"
           if [[ "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
             BUNDLE_VERSION="$RAW_VERSION"
@@ -425,12 +535,15 @@ jobs:
         shell: bash
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          TAG_NAME="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          TAG_NAME="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
+          TAG_NAME="${TAG_NAME//\//-}"
           mkdir -p release-out
 
           missing=()
@@ -494,6 +607,8 @@ jobs:
       - name: Build Windows native CUA helper (x86_64-pc-windows-msvc)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
         run: cargo build --release --manifest-path native/nous-cua-win/Cargo.toml --target ${{ matrix.rust_target }}
 
       - name: Apply optional Windows Authenticode signing to CUA helper
@@ -559,13 +674,17 @@ jobs:
         shell: pwsh
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tagName = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+          $rawTag = if (-not [string]::IsNullOrWhiteSpace($env:PLAN_ARTIFACT_TAG)) {
+            $env:PLAN_ARTIFACT_TAG.Trim()
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
             $env:INPUT_RELEASE_TAG.Trim()
           } else {
             $env:GITHUB_REF_NAME -replace '^refs/tags/', ''
           }
+          $tagName = ($rawTag -replace '[/\\]+', '-')
           $exePath = "native/nous-cua-win/target/${{ matrix.rust_target }}/release/nous-cua-win.exe"
           if (-not (Test-Path -LiteralPath $exePath)) {
             throw "Expected Windows CUA helper binary not found at $exePath"
@@ -592,10 +711,14 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
+          CARGO_INCREMENTAL: "0"
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
         run: |
           set -euo pipefail
-          TAG_NAME="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          TAG_NAME="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
+          TAG_NAME="${TAG_NAME//\//-}"
           cargo build --release --manifest-path native/nous-cua-linux/Cargo.toml --target ${{ matrix.rust_target }}
           BIN_DIR="native/nous-cua-linux/target/${{ matrix.rust_target }}/release"
           if [ ! -f "${BIN_DIR}/nous-cua-linux" ]; then
@@ -615,7 +738,8 @@ jobs:
 
   publish-release:
     name: Checksums & Publish GitHub Release
-    needs: [build-desktop, build-runtime-bundle, build-cua-helpers]
+    needs: [plan, build-desktop, build-runtime-bundle, build-cua-helpers]
+    if: needs.plan.outputs.run_publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -632,12 +756,13 @@ jobs:
 
       - name: Generate Tauri v2 updater manifest (latest.json)
         shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.release_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          TAG="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
           node scripts/generate-updater-manifest.mjs --dir all-artifacts --tag "$TAG" --repo "${{ github.repository }}" --out all-artifacts/latest.json --require-all
           cat all-artifacts/latest.json
 
@@ -645,10 +770,12 @@ jobs:
         shell: bash
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          PLAN_ARTIFACT_TAG: ${{ needs.plan.outputs.artifact_tag }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          RAW_TAG="${INPUT_RELEASE_TAG:-${GITHUB_REF_NAME#refs/tags/}}"
+          TAG="${PLAN_ARTIFACT_TAG:-${RAW_TAG//\//-}}"
           RELEASE_TAG="$TAG" node -e '
             const crypto = require("node:crypto");
             const fs = require("node:fs");
