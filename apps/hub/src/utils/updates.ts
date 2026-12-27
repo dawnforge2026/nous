@@ -2,7 +2,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { GuardrailError } from "@nous/core-engine";
 
-export const HUB_VERSION = "0.8.0";
+export const HUB_VERSION = "0.9.0";
 
 export const DEFAULT_UPDATE_MANIFEST_URL =
   "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json";

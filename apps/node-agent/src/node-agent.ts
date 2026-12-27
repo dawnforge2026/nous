@@ -123,7 +123,7 @@ import { assertPathNotInReadOnlyRoots } from "./readonly-guard.js";
 import { ThinkingTimer } from "./thinking-timer.js";
 
 /** Current NodeAgent package/runtime version reported on `node.register` and `node.heartbeat`. */
-export const NODE_AGENT_VERSION = "0.8.0";
+export const NODE_AGENT_VERSION = "0.9.0";
 
 export interface NodeSandboxAllowlistOptions {
   allowedDomains?: string[];

@@ -17,7 +17,7 @@ import {
   type LocalBinaryUpdateStatus,
 } from "../lib/tauri-bridge.js";
 
-export const WEB_APP_VERSION = "0.8.0";
+export const WEB_APP_VERSION = "0.9.0";
 export const RELEASES_REPO = "dawnforge2026/nous";
 export const LOCAL_BINARY_CHECK_THROTTLE_MS = 30_000;
 const GITHUB_RELEASES_URL = `https://github.com/${RELEASES_REPO}/releases/latest`;
