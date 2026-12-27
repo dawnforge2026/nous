@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  Columns2,
   FolderGit2,
   Globe,
   Inbox,
@@ -42,6 +43,7 @@ import {
   ShortcutCheatSheetModal,
   TOGGLE_SHORTCUT_CHEATSHEET_EVENT,
 } from "./ui/ShortcutCheatSheetModal.js";
+import { dispatchOpenBroadcastModal } from "./MultiBotBroadcastModal.js";
 
 export type CommandPaletteScope = "all" | "commands" | "bots" | "workstreams_projects";
 
@@ -892,6 +894,14 @@ export function CommandPalette({
                         <Plus size={15} /> 新建对话
                       </span>
                       <kbd className="nous-kbd">{formatShortcut("N")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action multi bot broadcast compare ab 多 Bot 并发派发 A-B 对比 分屏对比"
+                      onSelect={() => closeAfter(() => dispatchOpenBroadcastModal())}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Columns2 size={15} color="var(--accent-primary)" /> 多 Bot 并发派发 / A-B 对比
+                      </span>
                     </Command.Item>
                     <Command.Item
                       value="action toggle theme 切换主题 深色 浅色 dark light"

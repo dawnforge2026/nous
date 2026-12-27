@@ -88,6 +88,7 @@ nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
 nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
+nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
 nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 

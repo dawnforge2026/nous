@@ -11,15 +11,19 @@ import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
   RollbackSessionRequestSchema,
+  SessionBroadcastRequestSchema,
   SessionCompletionCallbackInputSchema,
   SessionUpdateInputSchema,
   WorktreeLiveDiffModeSchema,
   type RollbackRestoreSummary,
+  type SessionBroadcastCreatedItem,
+  type SessionBroadcastErrorItem,
+  type SessionBroadcastResponse,
   type WorktreeLiveDiffResult,
   type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
-import { SubmitTurnRequestSchema } from "../utils/http-helpers.js";
+import { sha256Utf8, SubmitTurnRequestSchema } from "../utils/http-helpers.js";
 import {
   assertSafeGitRef,
   classifyNodeFsRpcError,
@@ -66,6 +70,260 @@ function resignEventPayloadArtifacts(
 }
 
 export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
+  const broadcastIdempotencyCache = new Map<
+    string,
+    { payloadHash: string; promise: Promise<SessionBroadcastResponse> }
+  >();
+  const MAX_BROADCAST_IDEMPOTENCY_ENTRIES = 500;
+
+  // MUST be registered BEFORE /api/v1/sessions/:id!
+  app.post("/api/v1/sessions/broadcast", async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch (parseErr) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+        },
+        400,
+      );
+    }
+
+    const parsed = SessionBroadcastRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parsed.error.issues
+            .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const body = parsed.data;
+
+    // Validate all target Bots exist and resolve to unique canonical Bot IDs before mutating state
+    const resolvedBots: Array<{
+      rawId: string;
+      bot: NonNullable<ReturnType<CoreOrchestrator["getBotByNameOrId"]>>;
+    }> = [];
+    const seenCanonicalIds = new Set<string>();
+    for (const rawId of body.botIds) {
+      const bot = ctx.orchestrator.getBotByNameOrId(rawId);
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${rawId}` }, 400);
+      }
+      if (seenCanonicalIds.has(bot.id)) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: `Duplicate target bot after resolution: "${bot.id}"`,
+          },
+          400,
+        );
+      }
+      seenCanonicalIds.add(bot.id);
+      resolvedBots.push({ rawId, bot });
+    }
+
+    // Validate optional Workstream binding
+    if (body.workstreamId) {
+      const ws = ctx.orchestrator.getWorkstream(body.workstreamId);
+      if (!ws) {
+        return c.json(
+          { error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${body.workstreamId}` },
+          400,
+        );
+      }
+      if (ws.status === "archived") {
+        return c.json(
+          { error: "WORKSTREAM_ARCHIVED", message: `Workstream "${ws.title}" is archived` },
+          400,
+        );
+      }
+    }
+
+    // Validate optional Project binding
+    const boundProject = body.projectId ? ctx.orchestrator.getProject(body.projectId) : null;
+    if (body.projectId && !boundProject) {
+      return c.json(
+        { error: "PROJECT_NOT_FOUND", message: `Unknown project: ${body.projectId}` },
+        400,
+      );
+    }
+
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
+    let resolvedArtifacts: ReturnType<HubContext["services"]["turnLifecycle"]["resolveTurnArtifacts"]>;
+    try {
+      resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(body.artifacts, reqBaseUrl);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+
+    const callerId = c.req.header("x-caller-id")?.trim() || "http";
+    const idempotencyKey = c.req.header("idempotency-key")?.trim() || "";
+    const payloadHash = sha256Utf8(
+      JSON.stringify({
+        botIds: resolvedBots.map((entry) => entry.bot.id),
+        prompt: body.prompt,
+        title: body.title ?? null,
+        workstreamId: body.workstreamId ?? null,
+        projectId: body.projectId ?? null,
+        artifacts: resolvedArtifacts.map((a) => a.artifactId),
+        modelOverrides: body.modelOverrides ?? null,
+        permissionLevel: body.permissionLevel ?? null,
+        acpPermissionPolicy: body.acpPermissionPolicy ?? null,
+        useSandbox: body.useSandbox ?? null,
+      }),
+    );
+
+    const cacheKey = idempotencyKey ? `${callerId}:${idempotencyKey}` : "";
+    if (cacheKey) {
+      const existing = broadcastIdempotencyCache.get(cacheKey);
+      if (existing) {
+        if (existing.payloadHash !== payloadHash) {
+          return c.json(
+            {
+              error: "IDEMPOTENCY_CONFLICT",
+              message: `Idempotency-Key "${idempotencyKey}" was already used with a different broadcast payload`,
+            },
+            409,
+          );
+        }
+        const replayed = await existing.promise;
+        return c.json(replayed, 201);
+      }
+    }
+
+    const executeBroadcast = async (): Promise<SessionBroadcastResponse> => {
+      const broadcastId = `bcast_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const baseTitle = (
+        body.title?.trim() || body.prompt.trim().replace(/\s+/g, " ").slice(0, 48)
+      ).trim();
+
+      const perBotResults = await Promise.all(
+        resolvedBots.map(
+          async ({
+            rawId,
+            bot,
+          }): Promise<
+            | { ok: true; item: SessionBroadcastCreatedItem }
+            | { ok: false; item: SessionBroadcastErrorItem }
+          > => {
+            let createdSessionId: string | undefined;
+            try {
+              const override = body.modelOverrides?.[bot.id] ?? body.modelOverrides?.[rawId];
+              const sameNodeProject =
+                boundProject && boundProject.nodeId === bot.defaultNodeId ? boundProject : null;
+              const sessionTitle = `[对比] ${baseTitle} · ${bot.name}`.slice(0, 200);
+              const session = ctx.orchestrator.createSession({
+                botId: bot.id,
+                title: sessionTitle,
+                source: "broadcast",
+                ...(body.workstreamId ? { workstreamId: body.workstreamId } : {}),
+                ...(boundProject ? { projectId: boundProject.id } : {}),
+                ...(sameNodeProject
+                  ? {
+                      worktreePath: sameNodeProject.repoPath,
+                      branchName: sameNodeProject.defaultBranch,
+                    }
+                  : {}),
+                ...(override?.provider ? { provider: override.provider } : {}),
+                ...(override?.model ? { model: override.model } : {}),
+                ...(override?.effort ? { effort: override.effort } : {}),
+              });
+              createdSessionId = session.id;
+              if (session.workstreamId) {
+                ctx.broadcastWorkstreamUpdate(session.workstreamId, "session_created", {
+                  sessionId: session.id,
+                });
+              }
+
+              const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+                callerId,
+                requestId: `${broadcastId}:${bot.id}`,
+                sessionId: session.id,
+                userPrompt: body.prompt,
+                cwd: (sameNodeProject ? sameNodeProject.repoPath : bot.homeDir) || undefined,
+                artifacts: resolvedArtifacts,
+                permissionLevel: body.permissionLevel,
+                acpPermissionPolicy: body.acpPermissionPolicy,
+                useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+              });
+
+              const latestSession = ctx.orchestrator.getSession(receipt.sessionId);
+              return {
+                ok: true,
+                item: {
+                  botId: bot.id,
+                  botName: bot.name,
+                  sessionId: receipt.sessionId,
+                  runId: receipt.runId,
+                  jobId: receipt.jobId,
+                  status: latestSession?.status ?? "running",
+                  title: latestSession?.title ?? sessionTitle,
+                  model: latestSession?.model ?? session.model,
+                  effort: latestSession?.effort ?? session.effort,
+                },
+              };
+            } catch (err) {
+              return {
+                ok: false,
+                item: {
+                  botId: bot.id,
+                  botName: bot.name,
+                  ...(createdSessionId ? { sessionId: createdSessionId } : {}),
+                  error: err instanceof Error ? err.message : String(err),
+                  ...(err instanceof GuardrailError ? { code: err.code } : {}),
+                },
+              };
+            }
+          },
+        ),
+      );
+
+      const created: SessionBroadcastCreatedItem[] = [];
+      const errors: SessionBroadcastErrorItem[] = [];
+      for (const result of perBotResults) {
+        if (result.ok) {
+          created.push(result.item);
+        } else {
+          errors.push(result.item);
+        }
+      }
+      return { broadcastId, created, errors };
+    };
+
+    const runPromise = executeBroadcast();
+    if (cacheKey) {
+      if (broadcastIdempotencyCache.size >= MAX_BROADCAST_IDEMPOTENCY_ENTRIES) {
+        const oldestKey = broadcastIdempotencyCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          broadcastIdempotencyCache.delete(oldestKey);
+        }
+      }
+      broadcastIdempotencyCache.set(cacheKey, { payloadHash, promise: runPromise });
+      runPromise.catch(() => {
+        const cur = broadcastIdempotencyCache.get(cacheKey);
+        if (cur?.promise === runPromise) {
+          broadcastIdempotencyCache.delete(cacheKey);
+        }
+      });
+    }
+
+    const result = await runPromise;
+    return c.json(result, 201);
+  });
+
   // MUST be registered BEFORE /api/v1/sessions/:id!
   app.get("/api/v1/sessions/search", (c) => {
     const q = c.req.query("q") ?? "";

@@ -6,6 +6,7 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FolderGit2,
   GitBranch,
   Globe,
@@ -67,6 +68,7 @@ import "../../styles/desktop-chrome-v2.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 
 export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
 
@@ -781,92 +783,123 @@ export function CockpitSidebar({
           borderBottom: "1px solid var(--border-hairline)",
         }}
       >
-        {/* Prominent + 新建对话 split button */}
-        <div className="nous-new-chat-split" data-testid="sidebar-new-chat-group">
-          <button
-            id="sidebar-new-chat-btn"
-            type="button"
-            className="nous-new-chat-main"
-            onClick={() => {
-              if (primaryNewChatBotId) {
-                void onCreateSessionForBot(primaryNewChatBotId);
-              } else {
-                onOpenCreateBot();
+        {/* Prominent + 新建对话 split button + subtle 多 Bot 对比 trigger */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <div className="nous-new-chat-split" data-testid="sidebar-new-chat-group" style={{ flex: 1, minWidth: 0 }}>
+            <button
+              id="sidebar-new-chat-btn"
+              type="button"
+              className="nous-new-chat-main"
+              onClick={() => {
+                if (primaryNewChatBotId) {
+                  void onCreateSessionForBot(primaryNewChatBotId);
+                } else {
+                  onOpenCreateBot();
+                }
+              }}
+              title={
+                primaryNewChatBot
+                  ? `与 ${primaryNewChatBot.name} 新建对话 (${formatShortcut("N")})`
+                  : "新建 Bot 并开始对话"
               }
-            }}
-            title={
-              primaryNewChatBot
-                ? `与 ${primaryNewChatBot.name} 新建对话 (${formatShortcut("N")})`
-                : "新建 Bot 并开始对话"
-            }
-          >
-            <Plus size={14} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              新建对话
-            </span>
-          </button>
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                className="nous-new-chat-caret"
-                aria-label="选择 Bot 新建对话"
-                title="选择指定 Bot 新建对话"
-              >
-                <ChevronDown size={12} />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={4}>
-                <div
-                  style={{
-                    padding: "4px 8px",
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                  }}
+            >
+              <Plus size={14} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                新建对话
+              </span>
+            </button>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  className="nous-new-chat-caret"
+                  aria-label="选择 Bot 新建对话"
+                  title="选择指定 Bot 新建对话"
                 >
-                  选择 Bot 开始对话
-                </div>
-                {bots.map((b) => {
-                  const bNode = nodeById.get(b.defaultNodeId);
-                  return (
-                    <DropdownMenu.Item
-                      key={b.id}
-                      className="radix-menu-item"
-                      onSelect={() => void onCreateSessionForBot(b.id)}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                        <span
-                          className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
-                          style={{ width: 6, height: 6 }}
-                        />
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {b.name}
-                        </span>
-                      </span>
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                        {b.defaultModel}
-                      </span>
-                    </DropdownMenu.Item>
-                  );
-                })}
-                {bots.length === 0 && (
-                  <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
-                    暂无可用 Bot
+                  <ChevronDown size={12} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={4}>
+                  <div
+                    style={{
+                      padding: "4px 8px",
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    选择 Bot 开始对话
                   </div>
-                )}
-                <DropdownMenu.Separator
-                  style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
-                />
-                <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Plus size={12} /> 新建 Bot
-                  </span>
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+                  {bots.map((b) => {
+                    const bNode = nodeById.get(b.defaultNodeId);
+                    return (
+                      <DropdownMenu.Item
+                        key={b.id}
+                        className="radix-menu-item"
+                        onSelect={() => void onCreateSessionForBot(b.id)}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                          <span
+                            className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
+                            style={{ width: 6, height: 6 }}
+                          />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {b.name}
+                          </span>
+                        </span>
+                        <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                          {b.defaultModel}
+                        </span>
+                      </DropdownMenu.Item>
+                    );
+                  })}
+                  {bots.length === 0 && (
+                    <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
+                      暂无可用 Bot
+                    </div>
+                  )}
+                  <DropdownMenu.Separator
+                    style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                  />
+                  <DropdownMenu.Item
+                    className="radix-menu-item"
+                    onSelect={() => dispatchOpenBroadcastModal()}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Columns2 size={12} color="var(--accent-primary)" /> 多 Bot 对比派发...
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Plus size={12} /> 新建 Bot
+                    </span>
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </div>
+          <button
+            type="button"
+            data-testid="open-broadcast-modal-btn"
+            className="ui-btn ui-btn-ghost"
+            onClick={() => dispatchOpenBroadcastModal()}
+            title="多 Bot 并发派发 / A-B 对比"
+            aria-label="多 Bot 对比"
+            style={{
+              height: 32,
+              padding: "0 8px",
+              flexShrink: 0,
+              fontSize: 11.5,
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              gap: 4,
+              whiteSpace: "nowrap",
+            }}
+          >
+            <Columns2 size={13} color="var(--accent-primary)" />
+            <span>多 Bot 对比</span>
+          </button>
         </div>
 
         {/* Search / Cmd+K bar */}
