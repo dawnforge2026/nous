@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronLeft,
@@ -12,7 +12,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { UploadedArtifactRef } from "../../lib/api.js";
+import { refreshArtifactDownloadUrl, type UploadedArtifactRef } from "../../lib/api.js";
 
 const RASTER_IMAGE_MIMES = new Set([
   "image/png",
@@ -146,6 +146,16 @@ export function appendDownloadQueryParam(url: string, filename?: string): string
   return out;
 }
 
+/**
+ * Appends `#t=0.001` media fragment when a video URL has no hash fragment so WKWebView and
+ * Chromium paint the actual first video frame instead of a black rectangle before play.
+ */
+export function appendVideoFirstFrameFragment(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.includes("#")) return trimmed;
+  return `${trimmed}#t=0.001`;
+}
+
 export function resolveArtifactDownloadUrl(
   art: Pick<UploadedArtifactRef, "artifactId" | "downloadUrl">,
   hubUrl?: string,
@@ -204,7 +214,27 @@ export function ArtifactGallery({
   const { images, videos, files } = useMemo(() => partitionArtifacts(artifacts), [artifacts]);
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
   const [failedVideoIds, setFailedVideoIds] = useState<Record<string, boolean>>({});
+  const [refreshedUrls, setRefreshedUrls] = useState<Record<string, string>>({});
+  const refreshAttemptedRef = useRef<Set<string>>(new Set());
   const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
+
+  const tryRefreshMediaUrl = useCallback(
+    (artifactId: string, onStillFailed: () => void) => {
+      if (!hubUrl?.trim() || refreshAttemptedRef.current.has(artifactId)) {
+        onStillFailed();
+        return;
+      }
+      refreshAttemptedRef.current.add(artifactId);
+      void refreshArtifactDownloadUrl(hubUrl, artifactId).then((fresh) => {
+        if (fresh) {
+          setRefreshedUrls((prev) => ({ ...prev, [artifactId]: fresh }));
+        } else {
+          onStillFailed();
+        }
+      });
+    },
+    [hubUrl],
+  );
 
   const imageCount = images.length;
   const activeImage =
@@ -261,7 +291,9 @@ export function ArtifactGallery({
   if (artifacts.length === 0) return null;
 
   const justifyContent = align === "end" ? "flex-end" : "flex-start";
-  const activeImageUrl = activeImage ? resolveArtifactDownloadUrl(activeImage, hubUrl) : null;
+  const activeImageUrl = activeImage
+    ? (refreshedUrls[activeImage.artifactId] ?? resolveArtifactDownloadUrl(activeImage, hubUrl))
+    : null;
   const activeImageLabel = activeImage?.filename || activeImage?.artifactId || "image";
   const activeSizeLabel = activeImage ? formatArtifactByteSize(activeImage.byteSize) : "";
 
@@ -511,18 +543,40 @@ export function ArtifactGallery({
       {images.length > 0 && (
         <div
           data-testid="artifact-image-grid"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 8,
-            justifyContent,
-          }}
+          data-layout={
+            compact
+              ? "compact"
+              : images.length === 1
+                ? "single"
+                : images.length <= 3
+                  ? "strip"
+                  : "grid"
+          }
+          style={
+            !compact && images.length >= 4
+              ? {
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fill, minmax(112px, 1fr))",
+                  gap: 8,
+                  width: "100%",
+                  maxWidth: 480,
+                  alignSelf: align === "end" ? "flex-end" : "flex-start",
+                }
+              : {
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  justifyContent,
+                }
+          }
         >
           {images.map((art, idx) => {
-            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const url = refreshedUrls[art.artifactId] ?? resolveArtifactDownloadUrl(art, hubUrl);
             const label = art.filename || art.mime || "image";
             const failed = Boolean(failedIds[art.artifactId]) || !url;
             const isSingle = images.length === 1 && !compact;
+            const isStrip = images.length >= 2 && images.length <= 3 && !compact;
+            const isGrid = images.length >= 4 && !compact;
 
             if (failed) {
               return (
@@ -561,6 +615,7 @@ export function ArtifactGallery({
               <button
                 key={art.artifactId}
                 type="button"
+                className="nous-gallery-thumb"
                 data-testid="artifact-image-thumb"
                 onClick={() =>
                   setLightbox((prev) =>
@@ -577,9 +632,28 @@ export function ArtifactGallery({
                   background: "var(--bg-subtle, var(--bg-surface))",
                   cursor: "zoom-in",
                   display: "block",
-                  width: isSingle ? 240 : compact ? 76 : 124,
-                  height: isSingle ? 168 : compact ? 76 : 104,
-                  maxWidth: "100%",
+                  ...(isSingle
+                    ? {
+                        width: "fit-content",
+                        maxWidth: "min(360px, 100%)",
+                        maxHeight: 260,
+                      }
+                    : isStrip
+                      ? {
+                          width: 168,
+                          height: 136,
+                          maxWidth: "100%",
+                        }
+                      : isGrid
+                        ? {
+                            width: "100%",
+                            height: 112,
+                          }
+                        : {
+                            width: 76,
+                            height: 76,
+                            maxWidth: "100%",
+                          }),
                   boxShadow: "var(--shadow-xs)",
                 }}
               >
@@ -589,19 +663,33 @@ export function ArtifactGallery({
                   loading="lazy"
                   decoding="async"
                   onError={() =>
-                    setFailedIds((prev) =>
-                      prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                    tryRefreshMediaUrl(art.artifactId, () =>
+                      setFailedIds((prev) =>
+                        prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                      ),
                     )
                   }
-                  style={{
-                    display: "block",
-                    width: "100%",
-                    height: "100%",
-                    objectFit: isSingle ? "contain" : "cover",
-                  }}
+                  style={
+                    isSingle
+                      ? {
+                          display: "block",
+                          width: "auto",
+                          height: "auto",
+                          maxWidth: "min(360px, 100%)",
+                          maxHeight: 260,
+                          objectFit: "contain",
+                        }
+                      : {
+                          display: "block",
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "cover",
+                        }
+                  }
                 />
                 <span
                   aria-hidden="true"
+                  className="nous-gallery-zoom-badge"
                   style={{
                     position: "absolute",
                     right: 6,
@@ -609,7 +697,7 @@ export function ArtifactGallery({
                     width: 22,
                     height: 22,
                     borderRadius: 6,
-                    background: "rgba(15, 23, 42, 0.62)",
+                    background: "rgba(15, 23, 42, 0.68)",
                     color: "#f8fafc",
                     display: "inline-flex",
                     alignItems: "center",
@@ -636,11 +724,12 @@ export function ArtifactGallery({
           }}
         >
           {videos.map((art) => {
-            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const url = refreshedUrls[art.artifactId] ?? resolveArtifactDownloadUrl(art, hubUrl);
             const label = art.filename || art.mime || art.artifactId;
             const sizeText = formatArtifactByteSize(art.byteSize);
             const downloadHref = url ? appendDownloadQueryParam(url, art.filename) : null;
-            const failed = Boolean(failedVideoIds[art.artifactId]) || !url;
+            const playbackSrc = url ? appendVideoFirstFrameFragment(url) : null;
+            const failed = Boolean(failedVideoIds[art.artifactId]) || !playbackSrc;
 
             if (failed) {
               return (
@@ -657,7 +746,7 @@ export function ArtifactGallery({
                     background: "var(--bg-surface)",
                     color: "var(--text-secondary)",
                     fontSize: 11.5,
-                    maxWidth: 360,
+                    maxWidth: 440,
                   }}
                 >
                   <Film size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
@@ -701,7 +790,7 @@ export function ArtifactGallery({
                 data-testid="artifact-video-card"
                 style={{
                   width: "100%",
-                  maxWidth: 360,
+                  maxWidth: 440,
                   borderRadius: 10,
                   overflow: "hidden",
                   border: "1px solid var(--border-hairline)",
@@ -713,15 +802,27 @@ export function ArtifactGallery({
                   controls
                   preload="metadata"
                   playsInline
-                  src={url}
+                  src={playbackSrc}
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.currentTime === 0 && Number.isFinite(v.duration) && v.duration > 0) {
+                      try {
+                        v.currentTime = Math.min(0.05, v.duration * 0.05);
+                      } catch {
+                        // Ignore seek errors on unbuffered streams
+                      }
+                    }
+                  }}
                   onError={() =>
-                    setFailedVideoIds((prev) =>
-                      prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                    tryRefreshMediaUrl(art.artifactId, () =>
+                      setFailedVideoIds((prev) =>
+                        prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                      ),
                     )
                   }
                   style={{
                     width: "100%",
-                    maxHeight: 240,
+                    maxHeight: 260,
                     display: "block",
                     background: "#090b10",
                   }}

@@ -455,6 +455,26 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
   );
 }
 
+/**
+ * Extracts a clean single-line preview fragment from the latest non-empty line of a
+ * streaming thinking buffer so the collapsed ThinkingBlock header stays single-row.
+ */
+export function extractLatestThinkingFragment(text: string, maxChars = 96): string {
+  if (!text) return "";
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]!
+      .replace(/^[\s>#*\-•`]+/, "")
+      .replace(/[*_`]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned) {
+      return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+    }
+  }
+  return "";
+}
+
 export function ThinkingBlock({
   text,
   durationMs,
@@ -465,101 +485,71 @@ export function ThinkingBlock({
   live?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const expandedBodyRef = useRef<HTMLDivElement | null>(null);
 
-  // Collapse cleanly to single-line disclosure once streaming finishes
+  // Preserve manual expand state when `live` transitions from true -> false (never force-collapse).
+  // When expanded while live, smoothly follow the latest thinking output inside the scrollable body.
   useEffect(() => {
-    if (!live) {
-      setExpanded(false);
-    }
-  }, [live]);
-
-  // Smooth auto-scroll inside the compact live fading viewport
-  useEffect(() => {
-    if (live && !expanded && viewportRef.current) {
-      viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+    if (live && expanded && expandedBodyRef.current) {
+      expandedBodyRef.current.scrollTop = expandedBodyRef.current.scrollHeight;
     }
   }, [text, live, expanded]);
 
-  if (live) {
-    return (
-      <div
-        className="nous-thinking-block"
-        data-testid="thinking-block"
-        data-live="true"
-        data-expanded={expanded ? "true" : "false"}
-      >
-        <button
-          type="button"
-          data-testid="thinking-toggle"
-          className="nous-thinking-live-header"
-          onClick={() => setExpanded((v) => !v)}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, whiteSpace: "nowrap" }}>
-            <Brain size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-            <span style={{ fontWeight: 550, color: "var(--text-primary)" }}>正在深度思考…</span>
-          </span>
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 3,
-              fontSize: 11,
-              color: "var(--text-muted)",
-              flexShrink: 0,
-            }}
-          >
-            <span>{expanded ? "收起预览" : "展开全文"}</span>
-            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          </span>
-        </button>
-
-        {expanded ? (
-          <div className="nous-thinking-expanded-body" data-testid="thinking-expanded-body">
-            {text}
-          </div>
-        ) : (
-          <div
-            ref={viewportRef}
-            className="nous-thinking-live-viewport"
-            data-testid="thinking-live-viewport"
-          >
-            {text}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  const label =
+  const livePreview = live && !expanded ? extractLatestThinkingFragment(text) : "";
+  const completedLabel =
     durationMs && durationMs > 0
-      ? `已思考 ${formatDurationHuman(durationMs)}`
-      : "已思考";
+      ? `已深度思考 · ${formatDurationHuman(durationMs)}`
+      : "已深度思考";
 
   return (
     <div
       className="nous-thinking-block"
       data-testid="thinking-block"
-      data-live="false"
+      data-live={live ? "true" : "false"}
       data-expanded={expanded ? "true" : "false"}
     >
       <button
         type="button"
         data-testid="thinking-toggle"
-        className="nous-thinking-disclosure"
+        className="nous-thinking-header"
         aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
       >
-        <Brain size={12.5} style={{ flexShrink: 0, opacity: 0.78 }} />
-        <span style={{ fontWeight: 500 }}>{label}</span>
-        {expanded ? (
-          <ChevronDown size={12.5} style={{ flexShrink: 0, opacity: 0.72 }} />
-        ) : (
-          <ChevronRight size={12.5} style={{ flexShrink: 0, opacity: 0.72 }} />
-        )}
+        <span className="nous-thinking-header-main">
+          <Brain
+            size={13.5}
+            className={live ? "nous-thinking-brain-live" : "nous-thinking-brain-idle"}
+            style={{ flexShrink: 0 }}
+          />
+          <span className="nous-thinking-header-label">
+            {live ? "正在深度思考…" : completedLabel}
+          </span>
+          {livePreview && (
+            <span
+              className="nous-thinking-inline-preview"
+              data-testid="thinking-inline-preview"
+              title={livePreview}
+            >
+              {livePreview}
+            </span>
+          )}
+        </span>
+        <span className="nous-thinking-header-chevron">
+          <span>{expanded ? "收起" : "展开"}</span>
+          {expanded ? (
+            <ChevronDown size={13} style={{ flexShrink: 0 }} />
+          ) : (
+            <ChevronRight size={13} style={{ flexShrink: 0 }} />
+          )}
+        </span>
       </button>
+
       {expanded && (
-        <div className="nous-thinking-expanded-body" data-testid="thinking-expanded-body">
+        <div
+          ref={expandedBodyRef}
+          className="nous-thinking-expanded-body"
+          data-testid="thinking-expanded-body"
+        >
           {text}
         </div>
       )}

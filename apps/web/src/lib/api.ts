@@ -1976,6 +1976,27 @@ function mapUploadArtifactResponse(
   };
 }
 
+export async function refreshArtifactDownloadUrl(
+  baseUrl: string,
+  artifactId: string,
+): Promise<string | null> {
+  const cleanId = artifactId.trim();
+  const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+  if (!cleanId || !cleanBase) return null;
+  try {
+    const data = await hubFetch<{ downloadUrl?: string }>(
+      cleanBase,
+      `/api/v1/artifacts/${encodeURIComponent(cleanId)}/sign`,
+      { method: "GET" },
+    );
+    return typeof data.downloadUrl === "string" && data.downloadUrl.trim()
+      ? data.downloadUrl.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadArtifact(
   baseUrl: string,
   file: Blob,

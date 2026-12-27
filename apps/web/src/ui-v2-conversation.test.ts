@@ -337,7 +337,7 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
     expect(fatalHtml).toContain("ui-badge-danger");
   });
 
-  it("ThinkingBlock renders compact mask-faded live viewport when streaming and quiet single-line disclosure when done", () => {
+  it("ThinkingBlock renders a unified compact single-row disclosure header in both live and completed states", () => {
     const liveHtml = renderToStaticMarkup(
       createElement(ThinkingBlock, {
         text: "分析第 1 步\n分析第 2 步\n分析第 3 步\n分析第 4 步\n分析第 5 步",
@@ -345,9 +345,11 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
       }),
     );
     expect(liveHtml).toContain('data-live="true"');
-    expect(liveHtml).toContain('data-testid="thinking-live-viewport"');
-    expect(liveHtml).toContain("nous-thinking-live-viewport");
-    expect(liveHtml).toContain("展开全文");
+    expect(liveHtml).toContain("nous-thinking-header");
+    expect(liveHtml).toContain("正在深度思考…");
+    expect(liveHtml).toContain('data-testid="thinking-inline-preview"');
+    expect(liveHtml).toContain("分析第 5 步");
+    expect(liveHtml).not.toContain("nous-thinking-live-viewport");
 
     const doneHtml = renderToStaticMarkup(
       createElement(ThinkingBlock, {
@@ -357,9 +359,9 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
       }),
     );
     expect(doneHtml).toContain('data-live="false"');
-    expect(doneHtml).toContain("nous-thinking-disclosure");
-    expect(doneHtml).toContain("已思考 12s");
-    expect(doneHtml).not.toContain('data-testid="thinking-live-viewport"');
+    expect(doneHtml).toContain("nous-thinking-header");
+    expect(doneHtml).toContain("已深度思考 · 12s");
+    expect(doneHtml).not.toContain('data-testid="thinking-inline-preview"');
     expect(doneHtml).not.toContain("已完成的思考内容");
   });
 

@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CoreDatabase } from "./database.js";
 
+export const DEFAULT_ARTIFACT_TOKEN_TTL_MS = 24 * 60 * 60_000;
+
 export interface StoredArtifact {
   id: string;
   sessionId: string | null;
@@ -105,7 +107,7 @@ export class ArtifactStore {
     return { meta, data: readFileSync(meta.storagePath) };
   }
 
-  public signToken(artifactId: string, ttlMs = 300_000): string {
+  public signToken(artifactId: string, ttlMs = DEFAULT_ARTIFACT_TOKEN_TTL_MS): string {
     const exp = Date.now() + ttlMs;
     const payload = `${artifactId}.${exp}`;
     const sig = createHmac("sha256", this.hmacSecret).update(payload).digest("hex");

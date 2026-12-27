@@ -22,6 +22,7 @@ import {
   Film,
   FolderKanban,
   GitBranch,
+  ImageOff,
   Loader2,
   OctagonX,
   Paperclip,
@@ -37,6 +38,7 @@ import {
 } from "lucide-react";
 import {
   formatNodeDisplay,
+  refreshArtifactDownloadUrl,
   type BotSummary,
   type NodeSummary,
   type PermissionCapability,
@@ -65,7 +67,10 @@ import {
   PERMISSION_RANK,
   type PendingAttachment,
 } from "./helpers.js";
-import { resolveArtifactDownloadUrl } from "./ArtifactGallery.js";
+import {
+  appendVideoFirstFrameFragment,
+  resolveArtifactDownloadUrl,
+} from "./ArtifactGallery.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
@@ -417,25 +422,68 @@ export function ConversationComposer({
     }
   };
 
-  // Image Attachment Lightbox state (zoom + multi-image prev/next + Esc/backdrop close)
+  // Image Attachment Lightbox & self-healing signed URL state (single guarded retry per artifact)
   const [lightboxId, setLightboxId] = useState<string | null>(initialLightboxAttachmentId);
   const [lightboxZoom, setLightboxZoom] = useState<number>(1);
   const [videoPreviewId, setVideoPreviewId] = useState<string | null>(
     initialVideoPreviewAttachmentId,
   );
+  const [refreshedPreviewUrls, setRefreshedPreviewUrls] = useState<Record<string, string>>({});
+  const [failedImageThumbIds, setFailedImageThumbIds] = useState<Record<string, boolean>>({});
+  const [failedVideoThumbIds, setFailedVideoThumbIds] = useState<Record<string, boolean>>({});
+  const refreshAttemptedIdsRef = useRef<Set<string>>(new Set());
+
+  const resolveComposerAttachmentUrl = (att: PendingAttachment): string | null => {
+    const refreshed = refreshedPreviewUrls[att.id];
+    if (refreshed) return refreshed;
+    if (att.previewUrl) return att.previewUrl;
+    if (att.artifact) return resolveArtifactDownloadUrl(att.artifact, hubUrl);
+    return null;
+  };
+
+  const handleComposerMediaError = (
+    att: PendingAttachment,
+    markFailed: () => void,
+  ) => {
+    const artifactId = att.kind === "artifact" ? att.artifact?.artifactId : undefined;
+    if (artifactId && hubUrl?.trim() && !refreshAttemptedIdsRef.current.has(att.id)) {
+      refreshAttemptedIdsRef.current.add(att.id);
+      void refreshArtifactDownloadUrl(hubUrl, artifactId).then((fresh) => {
+        if (fresh) {
+          setRefreshedPreviewUrls((prev) => ({ ...prev, [att.id]: fresh }));
+        } else {
+          markFailed();
+        }
+      });
+      return;
+    }
+    markFailed();
+  };
+
   const imageAttachments = useMemo(
-    () => attachments.filter((att) => isImageAttachment(att) && Boolean(att.previewUrl)),
-    [attachments],
+    () =>
+      attachments.filter(
+        (att) =>
+          isImageAttachment(att) &&
+          Boolean(
+            refreshedPreviewUrls[att.id] ||
+              att.previewUrl ||
+              (att.artifact ? resolveArtifactDownloadUrl(att.artifact, hubUrl) : null),
+          ) &&
+          !failedImageThumbIds[att.id],
+      ),
+    [attachments, refreshedPreviewUrls, failedImageThumbIds, hubUrl],
   );
   const activeVideoPreviewItem = useMemo(() => {
     if (!videoPreviewId) return null;
     const found = attachments.find((a) => a.id === videoPreviewId);
     if (!found || !isVideoAttachment(found)) return null;
     const src =
+      refreshedPreviewUrls[found.id] ||
       found.previewUrl ||
       (found.artifact ? resolveArtifactDownloadUrl(found.artifact, hubUrl) : null);
     return src ? { attachment: found, src } : null;
-  }, [attachments, videoPreviewId, hubUrl]);
+  }, [attachments, videoPreviewId, refreshedPreviewUrls, hubUrl]);
 
   useEffect(() => {
     if (videoPreviewId && !activeVideoPreviewItem) {
@@ -667,13 +715,15 @@ export function ConversationComposer({
           data-rollback-edit={isRollbackEdit ? "true" : "false"}
           data-send-shortcut={activeSendShortcut}
         >
-          {/* Attachment Strip: 64x64 Image Thumbnail Cards + Compact File Chips */}
+          {/* Attachment Strip: 68x68 Image Cards + 116x68 Video Preview Cards + Compact File Chips */}
           {attachments.length > 0 && (
             <div className="nous-composer-attachments-strip" data-testid="composer-attachments-strip">
               {attachments.map((att) => {
                 const status = att.status ?? "ready";
-                const showThumb = isImageAttachment(att) && Boolean(att.previewUrl);
-                if (showThumb) {
+                const resolvedImgSrc = isImageAttachment(att) ? resolveComposerAttachmentUrl(att) : null;
+                const showThumb = isImageAttachment(att) && Boolean(resolvedImgSrc);
+                if (showThumb && resolvedImgSrc) {
+                  const thumbBroken = Boolean(failedImageThumbIds[att.id]);
                   return (
                     <div
                       key={att.id}
@@ -682,49 +732,76 @@ export function ConversationComposer({
                       data-attachment-id={att.id}
                       data-upload-status={status}
                     >
-                      <button
-                        type="button"
-                        className="nous-composer-thumb-trigger"
-                        data-testid="composer-image-thumb-btn"
-                        title={`点击预览 ${att.label}${att.byteSize ? ` (${formatAttachmentBytes(att.byteSize)})` : ""}`}
-                        aria-label={`预览图片 ${att.label}`}
-                        onClick={() => {
-                          setLightboxId(att.id);
-                          setLightboxZoom(1);
-                        }}
-                      >
-                        <img
-                          src={att.previewUrl}
-                          alt={att.label}
-                          className="nous-composer-thumb-img"
-                        />
-                        {status === "uploading" && (
+                      {thumbBroken ? (
+                        <div
+                          className="nous-composer-thumb-fallback"
+                          data-testid="composer-image-fallback"
+                          title={`${att.label}（缩略图不可用）`}
+                        >
+                          <ImageOff size={16} style={{ flexShrink: 0 }} />
                           <span
-                            className="nous-composer-thumb-uploading"
-                            data-testid="composer-thumb-uploading-ring"
-                            aria-label="正在上传图片"
+                            style={{
+                              width: "100%",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
                           >
-                            <Loader2 size={16} className="animate-spin" />
-                            {typeof att.uploadProgressPct === "number" && (
-                              <span
-                                className="mono"
-                                data-testid="composer-upload-progress"
-                                style={{ fontSize: 10, fontWeight: 600 }}
-                              >
-                                {Math.min(100, Math.max(0, Math.round(att.uploadProgressPct)))}%
-                              </span>
-                            )}
-                            <span className="nous-composer-upload-progress-track" aria-hidden="true">
-                              <span
-                                className="nous-composer-upload-progress-fill"
-                                style={{
-                                  width: `${Math.min(100, Math.max(6, att.uploadProgressPct ?? 0))}%`,
-                                }}
-                              />
-                            </span>
+                            {att.label}
                           </span>
-                        )}
-                      </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="nous-composer-thumb-trigger"
+                          data-testid="composer-image-thumb-btn"
+                          title={`点击预览 ${att.label}${att.byteSize ? ` (${formatAttachmentBytes(att.byteSize)})` : ""}`}
+                          aria-label={`预览图片 ${att.label}`}
+                          onClick={() => {
+                            setLightboxId(att.id);
+                            setLightboxZoom(1);
+                          }}
+                        >
+                          <img
+                            src={resolvedImgSrc}
+                            alt={att.label}
+                            className="nous-composer-thumb-img"
+                            onError={() =>
+                              handleComposerMediaError(att, () =>
+                                setFailedImageThumbIds((prev) =>
+                                  prev[att.id] ? prev : { ...prev, [att.id]: true },
+                                ),
+                              )
+                            }
+                          />
+                          {status === "uploading" && (
+                            <span
+                              className="nous-composer-thumb-uploading"
+                              data-testid="composer-thumb-uploading-ring"
+                              aria-label="正在上传图片"
+                            >
+                              <Loader2 size={16} className="animate-spin" />
+                              {typeof att.uploadProgressPct === "number" && (
+                                <span
+                                  className="mono"
+                                  data-testid="composer-upload-progress"
+                                  style={{ fontSize: 10, fontWeight: 600 }}
+                                >
+                                  {Math.min(100, Math.max(0, Math.round(att.uploadProgressPct)))}%
+                                </span>
+                              )}
+                              <span className="nous-composer-upload-progress-track" aria-hidden="true">
+                                <span
+                                  className="nous-composer-upload-progress-fill"
+                                  style={{
+                                    width: `${Math.min(100, Math.max(6, att.uploadProgressPct ?? 0))}%`,
+                                  }}
+                                />
+                              </span>
+                            </span>
+                          )}
+                        </button>
+                      )}
 
                       {status === "error" && (
                         <button
@@ -755,12 +832,158 @@ export function ConversationComposer({
                 }
 
                 const isVideo = isVideoAttachment(att);
-                const videoSrc = isVideo
-                  ? att.previewUrl ||
-                    (att.artifact ? resolveArtifactDownloadUrl(att.artifact, hubUrl) : null)
-                  : null;
-                const canPreviewVideo = isVideo && status === "ready" && Boolean(videoSrc);
+                const videoSrc = isVideo ? resolveComposerAttachmentUrl(att) : null;
                 const progressText = status === "uploading" ? formatUploadProgressLabel(att) : "";
+
+                if (isVideo) {
+                  const canPreviewVideo = status === "ready" && Boolean(videoSrc);
+                  const videoThumbBroken = Boolean(failedVideoThumbIds[att.id]);
+                  const sizeShort = formatAttachmentBytes(att.byteSize);
+                  return (
+                    <div
+                      key={att.id}
+                      className="nous-composer-video-card"
+                      data-testid="composer-video-card"
+                      data-attachment-id={att.id}
+                      data-attachment-kind="video"
+                      data-upload-status={status}
+                      title={att.errorMessage || `${att.label}${sizeShort ? ` (${sizeShort})` : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="nous-composer-video-card-trigger"
+                        data-testid={canPreviewVideo ? "composer-video-preview-btn" : "composer-video-card-body"}
+                        disabled={!canPreviewVideo}
+                        aria-label={`预览视频 ${att.label}`}
+                        onClick={() => {
+                          if (canPreviewVideo) setVideoPreviewId(att.id);
+                        }}
+                      >
+                        {videoSrc && !videoThumbBroken ? (
+                          <video
+                            src={appendVideoFirstFrameFragment(videoSrc)}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="nous-composer-video-thumb"
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              if (v.currentTime === 0 && Number.isFinite(v.duration) && v.duration > 0) {
+                                try {
+                                  v.currentTime = Math.min(0.05, v.duration * 0.05);
+                                } catch {
+                                  // Ignore seek errors on unbuffered streams
+                                }
+                              }
+                            }}
+                            onError={() =>
+                              handleComposerMediaError(att, () =>
+                                setFailedVideoThumbIds((prev) =>
+                                  prev[att.id] ? prev : { ...prev, [att.id]: true },
+                                ),
+                              )
+                            }
+                          />
+                        ) : (
+                          <span
+                            style={{
+                              width: "100%",
+                              height: "100%",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              color: "rgba(248, 250, 252, 0.72)",
+                            }}
+                          >
+                            <Film size={18} />
+                          </span>
+                        )}
+
+                        {status === "ready" && (
+                          <span className="nous-composer-video-play-badge" aria-hidden="true">
+                            <Play size={11} style={{ marginLeft: 1 }} />
+                          </span>
+                        )}
+
+                        {status === "uploading" && (
+                          <span
+                            className="nous-composer-thumb-uploading"
+                            data-testid="composer-video-uploading-ring"
+                            aria-label="正在上传视频"
+                          >
+                            <Loader2 size={15} className="animate-spin" />
+                            {progressText && (
+                              <span
+                                className="mono"
+                                data-testid="composer-upload-progress"
+                                style={{ fontSize: 9.5, fontWeight: 600 }}
+                              >
+                                {progressText}
+                              </span>
+                            )}
+                            <span className="nous-composer-upload-progress-track" aria-hidden="true">
+                              <span
+                                className="nous-composer-upload-progress-fill"
+                                data-indeterminate={att.uploadStage === "reading" ? "true" : "false"}
+                                style={{
+                                  width:
+                                    att.uploadStage === "reading"
+                                      ? "34%"
+                                      : `${Math.min(100, Math.max(4, att.uploadProgressPct ?? 0))}%`,
+                                }}
+                              />
+                            </span>
+                          </span>
+                        )}
+
+                        <span className="nous-composer-video-scrim">
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              minWidth: 0,
+                              flex: 1,
+                              textAlign: "left",
+                            }}
+                          >
+                            {att.label}
+                          </span>
+                          {sizeShort && (
+                            <span className="mono" style={{ opacity: 0.78, flexShrink: 0, fontSize: 9 }}>
+                              {sizeShort}
+                            </span>
+                          )}
+                        </span>
+                      </button>
+
+                      {status === "error" && onRetryAttachment && (
+                        <button
+                          type="button"
+                          className="nous-composer-thumb-error-bar"
+                          data-testid="composer-attachment-retry-btn"
+                          title={att.errorMessage || "上传失败，点击重试"}
+                          aria-label={`重试上传 ${att.label}`}
+                          onClick={() => onRetryAttachment(att.id)}
+                        >
+                          <RotateCcw size={13} />
+                          <span>重试</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="nous-composer-thumb-remove"
+                        data-testid="composer-attachment-remove-btn"
+                        onClick={() => onRemoveAttachment(att.id)}
+                        aria-label={status === "uploading" ? `取消上传 ${att.label}` : `移除附件 ${att.label}`}
+                        title={status === "uploading" ? "取消上传" : "移除附件"}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                }
 
                 return (
                   <div
@@ -768,50 +991,26 @@ export function ConversationComposer({
                     className="nous-composer-file-chip"
                     data-testid="composer-file-chip"
                     data-attachment-id={att.id}
-                    data-attachment-kind={isVideo ? "video" : "file"}
+                    data-attachment-kind="file"
                     data-upload-status={status}
                     title={att.errorMessage || att.localPath || att.label}
                   >
                     {status === "uploading" ? (
                       <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                    ) : isVideo ? (
-                      <Film size={12.5} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
                     ) : (
                       <Paperclip size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                     )}
 
-                    {canPreviewVideo ? (
-                      <button
-                        type="button"
-                        className="nous-composer-video-preview-trigger"
-                        data-testid="composer-video-preview-btn"
-                        onClick={() => setVideoPreviewId(att.id)}
-                        title={`点击预览视频 ${att.label}${att.byteSize ? ` (${formatAttachmentBytes(att.byteSize)})` : ""}`}
-                      >
-                        <span
-                          style={{
-                            maxWidth: 148,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {att.label}
-                        </span>
-                        <Play size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                      </button>
-                    ) : (
-                      <span
-                        style={{
-                          maxWidth: status === "uploading" ? 132 : 168,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {att.label}
-                      </span>
-                    )}
+                    <span
+                      style={{
+                        maxWidth: status === "uploading" ? 132 : 168,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {att.label}
+                    </span>
 
                     {status === "uploading" && progressText && (
                       <span
@@ -1325,7 +1524,7 @@ export function ConversationComposer({
                 </Dialog.Title>
                 <div className="nous-lightbox-stage">
                   <img
-                    src={activeLightboxItem.previewUrl}
+                    src={resolveComposerAttachmentUrl(activeLightboxItem) ?? activeLightboxItem.previewUrl}
                     alt={activeLightboxItem.label}
                     className="nous-lightbox-img"
                     data-testid="composer-lightbox-image"

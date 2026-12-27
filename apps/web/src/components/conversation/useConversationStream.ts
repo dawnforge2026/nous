@@ -219,6 +219,72 @@ export function computePrependRestoredScrollTop(params: {
   return delta > 0 ? params.prevScrollTop + delta : params.prevScrollTop;
 }
 
+export interface RetainedLiveSnapshot {
+  sessionId: string;
+  turnIndex: number | null;
+  text: string;
+  thinking: string;
+}
+
+/**
+ * Resolves the effective live streaming text/thinking during the async handoff window
+ * between WS `assistant_final` clearing live buffers and `fetchSessionEvents` hydrating
+ * the durable `turn.assistantFinal`. Prevents any 1-frame empty collapse or layout jump.
+ */
+export function resolveRetainedLiveBuffers(params: {
+  activeStreamSessionId: string;
+  lastTurn: Pick<
+    ConversationTurn,
+    "turnIndex" | "assistantFinal" | "error" | "cancelled"
+  > | null;
+  hasOptimisticMsg: boolean;
+  liveText: string;
+  liveThinking: string;
+  retained: RetainedLiveSnapshot | null;
+}): { effectiveLiveText: string; effectiveLiveThinking: string; shouldClearRetained: boolean } {
+  const {
+    activeStreamSessionId,
+    lastTurn,
+    hasOptimisticMsg,
+    liveText,
+    liveThinking,
+    retained,
+  } = params;
+
+  const isTurnSettled = Boolean(
+    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+  );
+
+  if (liveText || liveThinking) {
+    return {
+      effectiveLiveText: liveText,
+      effectiveLiveThinking: liveThinking,
+      shouldClearRetained: false,
+    };
+  }
+
+  if (!retained) {
+    return { effectiveLiveText: "", effectiveLiveThinking: "", shouldClearRetained: false };
+  }
+
+  const sameSession = retained.sessionId === activeStreamSessionId;
+  const currentTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+  const turnAdvanced =
+    retained.turnIndex !== null &&
+    currentTurnIdx !== null &&
+    currentTurnIdx !== retained.turnIndex;
+
+  if (!sameSession || hasOptimisticMsg || isTurnSettled || turnAdvanced) {
+    return { effectiveLiveText: "", effectiveLiveThinking: "", shouldClearRetained: true };
+  }
+
+  return {
+    effectiveLiveText: retained.text,
+    effectiveLiveThinking: retained.thinking,
+    shouldClearRetained: false,
+  };
+}
+
 export function useConversationStream({
   hubUrl,
   session,
@@ -277,6 +343,7 @@ export function useConversationStream({
   const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
   const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(null);
   const [replayedLiveThinking, setReplayedLiveThinking] = useState<string>("");
+  const [retainedLive, setRetainedLive] = useState<RetainedLiveSnapshot | null>(null);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
   // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
@@ -295,8 +362,8 @@ export function useConversationStream({
   const isRunningRef = useRef(isRunning);
   isRunningRef.current = isRunning;
 
-  const effectiveLiveThinking = useMemo(
-    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : ""),
+  const rawLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
     [isRunning, replayedLiveThinking, liveThinking],
   );
 
@@ -557,6 +624,7 @@ export function useConversationStream({
     setOptimisticMsg(null);
     setServerActiveTurnStartedAt(null);
     setReplayedLiveThinking("");
+    setRetainedLive(null);
     runningStartRef.current = null;
     onCleanSessionResetRef.current();
     setShowScrollBottomBtn(false);
@@ -962,8 +1030,73 @@ export function useConversationStream({
     });
   }, [loadedPriorSegments, delegationChildSessions]);
 
-  const hasLiveStream = Boolean(effectiveLiveThinking || liveText || isRunning);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const {
+    effectiveLiveText,
+    effectiveLiveThinking,
+    shouldClearRetained,
+  } = useMemo(
+    () =>
+      resolveRetainedLiveBuffers({
+        activeStreamSessionId,
+        lastTurn,
+        hasOptimisticMsg: Boolean(optimisticMsg),
+        liveText,
+        liveThinking: rawLiveThinking,
+        retained: retainedLive,
+      }),
+    [activeStreamSessionId, lastTurn, optimisticMsg, liveText, rawLiveThinking, retainedLive],
+  );
+
+  // Capture live buffers while streaming so turn-completion WS->HTTP handoff has ZERO empty frame
+  useEffect(() => {
+    const isSettled = Boolean(
+      lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+    );
+    if ((liveText || rawLiveThinking) && !isSettled && !optimisticMsg) {
+      const nextTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+      setRetainedLive((prev) => {
+        if (
+          prev &&
+          prev.sessionId === activeStreamSessionId &&
+          prev.turnIndex === nextTurnIdx &&
+          prev.text === liveText &&
+          prev.thinking === rawLiveThinking
+        ) {
+          return prev;
+        }
+        return {
+          sessionId: activeStreamSessionId,
+          turnIndex: nextTurnIdx,
+          text: liveText,
+          thinking: rawLiveThinking,
+        };
+      });
+      return;
+    }
+    if (shouldClearRetained && retainedLive !== null) {
+      setRetainedLive(null);
+    }
+  }, [
+    activeStreamSessionId,
+    lastTurn,
+    liveText,
+    rawLiveThinking,
+    optimisticMsg,
+    shouldClearRetained,
+    retainedLive,
+  ]);
+
+  // Safety guard: never retain stale live buffers indefinitely if durable events were dropped
+  useEffect(() => {
+    if (!retainedLive || isRunning || liveText || rawLiveThinking) return;
+    const timer = window.setTimeout(() => {
+      setRetainedLive(null);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
+  }, [retainedLive, isRunning, liveText, rawLiveThinking]);
+
+  const hasLiveStream = Boolean(effectiveLiveThinking || effectiveLiveText || isRunning);
   const liveAttachesToLastTurn = Boolean(
     hasLiveStream &&
       !optimisticMsg &&
@@ -1146,7 +1279,7 @@ export function useConversationStream({
     if (
       !shouldAutoFollowScroll({
         isRunning,
-        hasLiveText: Boolean(liveText),
+        hasLiveText: Boolean(effectiveLiveText),
         hasLiveThinking: Boolean(effectiveLiveThinking),
         hasOptimisticMsg: Boolean(optimisticMsg),
         userAtBottom: userAtBottomRef.current,
@@ -1158,7 +1291,7 @@ export function useConversationStream({
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [isRunning, liveText, effectiveLiveThinking, optimisticMsg, turns.length]);
+  }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length]);
 
   const effectiveRolloverCount = Math.max(
     rolloverChain?.rolloverCount ?? 0,
@@ -1227,6 +1360,7 @@ export function useConversationStream({
     optimisticMsg,
     setOptimisticMsg,
     runningElapsedMs,
+    effectiveLiveText,
     effectiveLiveThinking,
     flashedTurn,
     scrollContainerRef,

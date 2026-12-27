@@ -169,22 +169,23 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
     // Zero negative breakout hack inside wide `@container conv-stage` rail rules
     const wideRuleIdx = activeCss.indexOf("@container conv-stage (min-width: 1180px)");
     expect(wideRuleIdx).toBeGreaterThan(-1);
-    const wideRuleSlice = activeCss.slice(wideRuleIdx, wideRuleIdx + 2400);
+    const wideRuleEnd = activeCss.indexOf(".nous-md-link-wrap", wideRuleIdx);
+    const wideRuleSlice = activeCss.slice(
+      wideRuleIdx,
+      wideRuleEnd > wideRuleIdx ? wideRuleEnd : wideRuleIdx + 600,
+    );
     expect(wideRuleSlice).not.toContain("margin-left: 50%");
     expect(wideRuleSlice).not.toContain("translateX(-50%)");
 
-    // Clean CSS Grid wide/prose rail + strict WKWebView scroll anchoring disablement
+    // Clean unified prose rail (no jagged wide breakout) + strict WKWebView scroll anchoring disablement
     expect(rawCss).not.toContain("overflow-anchor: auto");
     expect(activeCss).not.toContain("overflow-anchor: auto");
     expect(activeCss).toMatch(/\.nous-stage-scroll\s*\{[^}]*overflow-anchor:\s*none;/);
     expect(activeCss).toMatch(/\.nous-stream-column\s*\{[^}]*overflow-anchor:\s*none;/);
     expect(activeCss).toMatch(/\.nous-turn-item\s*\{[^}]*overflow-anchor:\s*none;/);
-    expect(activeCss).toContain("clamp(760px, 54cqi, 900px)");
-    expect(activeCss).toContain("min(1160px, calc(100cqi - 48px))");
-    expect(activeCss).toContain("[wide-start]");
-    expect(activeCss).toContain("[prose-start]");
-    expect(activeCss).toContain("[prose-end]");
-    expect(activeCss).toContain("[wide-end]");
+    expect(activeCss).toContain("clamp(760px, 64cqi, 960px)");
+    expect(activeCss).not.toContain("[wide-start]");
+    expect(activeCss).not.toContain("[wide-end]");
     expect(activeCss).toContain(".nous-composer-inner");
   });
 
@@ -1308,12 +1309,12 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
               return pad;
             });
 
-            // 0px clipping: turn item has no content-visibility: auto, scroll anchoring disabled everywhere on conversation stream
+            // 0px clipping & flush unified rail alignment: table, codeblock, prose, and composer share ONE rail
             expect(convMetrics.stageOverflowAnchor).toBe("none");
             expect(convMetrics.streamOverflowAnchor).toBe("none");
             expect(convMetrics.turnOverflowAnchor).toBe("none");
             expect(convMetrics.turnContentVisibility).toBe("visible");
-            expect(convMetrics.tableWidth).toBeGreaterThan(convMetrics.proseWidth);
+            expect(Math.abs(convMetrics.tableWidth - convMetrics.proseWidth)).toBeLessThanOrEqual(2);
             expect(convMetrics.tableLeft).toBeGreaterThanOrEqual(convMetrics.turnLeft - 1);
             expect(convMetrics.tableRight).toBeLessThanOrEqual(convMetrics.turnRight + 1);
             expect(convMetrics.tableLeft).toBeGreaterThanOrEqual(convMetrics.stageLeft);
@@ -1329,9 +1330,9 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
             expect(convMetrics.ruleRightDelta).toBeLessThanOrEqual(1);
             expect(convMetrics.scopeRightDelta).toBeLessThanOrEqual(1);
 
-            // 64x64 optimistic thumbnail card dimensions
-            expect(Math.round(convMetrics.thumbWidth)).toBe(64);
-            expect(Math.round(convMetrics.thumbHeight)).toBe(64);
+            // 68x68 refined optimistic thumbnail card dimensions
+            expect(Math.round(convMetrics.thumbWidth)).toBe(68);
+            expect(Math.round(convMetrics.thumbHeight)).toBe(68);
 
             // macOS top-left clearance: 80px non-fullscreen -> 12px fullscreen
             expect(convMetrics.sidebarPadNormal).toBe("80px");

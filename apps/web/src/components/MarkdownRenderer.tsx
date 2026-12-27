@@ -1184,7 +1184,7 @@ function MarkdownRendererInner({
             />
           ) : (
             <ReactMarkdown
-              key={`${eventId}_md_${idx}`}
+              key={`md_${idx}`}
               remarkPlugins={REMARK_PLUGINS}
               urlTransform={markdownUrlTransform}
               rehypePlugins={

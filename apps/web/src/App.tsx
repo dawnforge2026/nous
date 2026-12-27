@@ -551,21 +551,23 @@ function AppShell() {
       {/* Main Workbench Area */}
       <div style={{ flex: 1, minHeight: 0, width: "100%", display: "flex", overflow: "hidden", position: "relative" }}>
         {isMobileViewport ? (
-          <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column" }}>
-            {nav.inspectorOpen ? rightInspectorEl : centerStage}
+          <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", position: "relative" }}>
+            <div
+              aria-hidden={nav.inspectorOpen || undefined}
+              style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", visibility: nav.inspectorOpen ? "hidden" : "visible", pointerEvents: nav.inspectorOpen ? "none" : "auto" }}
+            >
+              {centerStage}
+            </div>
+            {nav.inspectorOpen && (
+              <div style={{ position: "absolute", inset: 0, zIndex: 20, background: "var(--bg-canvas)", display: "flex", flexDirection: "column" }}>
+                {rightInspectorEl}
+              </div>
+            )}
             {mobileDrawerOpen && (
               <div
                 className="nous-mobile-drawer-backdrop"
-                style={{
-                  position: "fixed",
-                  inset: 0,
-                  zIndex: 50,
-                  background: "rgba(15, 23, 42, 0.42)",
-                  display: "flex",
-                }}
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) setMobileDrawerOpen(false);
-                }}
+                style={{ position: "fixed", inset: 0, zIndex: 50, background: "rgba(15, 23, 42, 0.42)", display: "flex" }}
+                onClick={(e) => { if (e.target === e.currentTarget) setMobileDrawerOpen(false); }}
               >
                 <div style={{ width: "min(288px, 84vw)", height: "100%", boxShadow: "var(--shadow-md)" }}>
                   {sidebarContent}
@@ -575,67 +577,70 @@ function AppShell() {
           </div>
         ) : (
           <>
-            {collapsedSidebarRail}
-            <Group orientation="horizontal" style={{ height: "100%", flex: 1, minWidth: 0 }}>
-              {!sidebarHidden && !nav.inspectorMaximized && (
-                <>
-                  <Panel
-                    id="sidebar"
-                    defaultSize={Math.max(isMacOverlay ? 248 : 228, savedPanelSizes.sidebarPx ?? 256)}
-                    minSize={isMacOverlay ? 248 : 228}
-                    maxSize={360}
-                    onResize={(s) => {
-                      if (s.inPixels >= 224) {
-                        savePanelSizePrefs({ sidebarPx: Math.round(s.inPixels) });
-                      }
-                    }}
-                  >
-                    <div className="nous-vibrancy-sidebar-host" style={{ height: "100%", width: "100%" }}>
-                      {sidebarContent}
-                    </div>
-                  </Panel>
-                  <Separator className="cockpit-separator" />
-                </>
-              )}
+            {/* Keep sidebar + CenterStage permanently mounted beneath maximized Inspector (zero DOM/scroll/blob reset) */}
+            <div
+              aria-hidden={nav.inspectorMaximized || undefined}
+              style={{ display: "flex", flex: 1, minWidth: 0, height: "100%", visibility: nav.inspectorMaximized ? "hidden" : "visible", pointerEvents: nav.inspectorMaximized ? "none" : "auto" }}
+            >
+              {collapsedSidebarRail}
+              <Group orientation="horizontal" style={{ height: "100%", flex: 1, minWidth: 0 }}>
+                {!sidebarHidden && (
+                  <>
+                    <Panel
+                      id="sidebar"
+                      defaultSize={Math.max(isMacOverlay ? 248 : 228, savedPanelSizes.sidebarPx ?? 256)}
+                      minSize={isMacOverlay ? 248 : 228}
+                      maxSize={360}
+                      onResize={(s) => { if (s.inPixels >= 224) savePanelSizePrefs({ sidebarPx: Math.round(s.inPixels) }); }}
+                    >
+                      <div className="nous-vibrancy-sidebar-host" style={{ height: "100%", width: "100%" }}>
+                        {sidebarContent}
+                      </div>
+                    </Panel>
+                    <Separator className="cockpit-separator" />
+                  </>
+                )}
 
-              {!nav.inspectorMaximized && (
                 <Panel id="center" minSize={isNarrowDesktop ? 360 : 480}>
                   <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
                     {centerStage}
                   </div>
                 </Panel>
-              )}
 
-              {/* Wide desktop (>= 1160px) docked Inspector panel */}
-              {nav.inspectorOpen && (!isNarrowDesktop || nav.inspectorMaximized) && (
-                <>
-                  {!nav.inspectorMaximized && <Separator className="cockpit-separator" />}
-                  <Panel
-                    id="inspector"
-                    defaultSize={nav.inspectorMaximized ? "100%" : (savedPanelSizes.inspectorPx ?? 460)}
-                    minSize={320}
-                    maxSize={nav.inspectorMaximized ? "100%" : "62%"}
-                    onResize={(s) => {
-                      if (!nav.inspectorMaximized && s.inPixels >= 320) {
-                        savePanelSizePrefs({ inspectorPx: Math.round(s.inPixels) });
-                      }
-                    }}
-                  >
-                    <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
-                      {rightInspectorEl}
-                    </div>
-                  </Panel>
-                </>
-              )}
-            </Group>
+                {/* Wide desktop (>= 1160px) docked Inspector panel */}
+                {nav.inspectorOpen && !isNarrowDesktop && !nav.inspectorMaximized && (
+                  <>
+                    <Separator className="cockpit-separator" />
+                    <Panel
+                      id="inspector"
+                      defaultSize={savedPanelSizes.inspectorPx ?? 460}
+                      minSize={320}
+                      maxSize="62%"
+                      onResize={(s) => { if (s.inPixels >= 320) savePanelSizePrefs({ inspectorPx: Math.round(s.inPixels) }); }}
+                    >
+                      <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
+                        {rightInspectorEl}
+                      </div>
+                    </Panel>
+                  </>
+                )}
+              </Group>
+            </div>
 
-            {/* Narrow desktop (900px..1159px, e.g. 920×620 macOS min window) overlay Inspector drawer (P0-05) */}
+            {nav.inspectorOpen && nav.inspectorMaximized && (
+              <div
+                data-testid="inspector-maximized-layer"
+                className="nous-vibrancy-canvas-host"
+                style={{ position: "absolute", inset: 0, zIndex: 30, background: "var(--bg-canvas)", display: "flex", flexDirection: "column" }}
+              >
+                {rightInspectorEl}
+              </div>
+            )}
+
+            {/* Narrow desktop (900px..1159px) overlay Inspector drawer */}
             {nav.inspectorOpen && isNarrowDesktop && !nav.inspectorMaximized && (
               <>
-                <div
-                  className="nous-inspector-backdrop"
-                  onClick={nav.closeInspectorPanel}
-                />
+                <div className="nous-inspector-backdrop" onClick={nav.closeInspectorPanel} />
                 <div className="nous-inspector-overlay" role="dialog" aria-label="右侧检查器">
                   {rightInspectorEl}
                 </div>

@@ -108,18 +108,200 @@ export function computeCacheHitPercent(inputTokens: number, cachedTokens: number
   return Math.max(0, Math.min(100, Math.round((cachedTokens / denominator) * 100)));
 }
 
+export interface ParsedQuotedChannelMessage {
+  header?: string;
+  title?: string;
+  subtitle?: string;
+  body: string;
+}
+
 export interface ParsedChannelMessage {
   isWrapped: boolean;
   channelLabel?: string;
   senderInfo?: string;
   body: string;
+  quotedMessage?: ParsedQuotedChannelMessage;
   bridgeContext?: string;
+}
+
+function stripRawCardTags(text: string): { title?: string; subtitle?: string; cleanBody: string } {
+  let title: string | undefined;
+  let subtitle: string | undefined;
+  const openTagRe = /<card\b([^>]*)>/gi;
+  const cleaned = text
+    .replace(openTagRe, (_full, attrs: string) => {
+      if (!title) {
+        const tMatch = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+        const val = (tMatch?.[1] ?? tMatch?.[2] ?? "").trim();
+        if (val) title = val;
+      }
+      if (!subtitle) {
+        const sMatch = /\bsubtitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+        const val = (sMatch?.[1] ?? sMatch?.[2] ?? "").trim();
+        if (val) subtitle = val;
+      }
+      return "";
+    })
+    .replace(/<\/card>/gi, "")
+    .replace(/^\s*(?:---+|\*\*\*+|───+)\s*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return {
+    ...(title ? { title } : {}),
+    ...(subtitle ? { subtitle } : {}),
+    cleanBody: cleaned,
+  };
+}
+
+function extractLeadingQuotedBlock(working: string): {
+  quotedMessage?: ParsedQuotedChannelMessage;
+  remainingBody: string;
+} {
+  const normalized = working.replace(/\r\n/g, "\n").trim();
+
+  // Case 1: Chinese channel-bridge quoted header `【...引用...】`
+  const quoteHeaderMatch = /^【([^】]*引用[^】]*)】\s*\n?/.exec(normalized);
+  if (quoteHeaderMatch) {
+    const header = quoteHeaderMatch[1]!.trim();
+    const afterHeader = normalized.slice(quoteHeaderMatch[0].length).trim();
+
+    // 1a. Embedded `<card ...>...</card>` inside quoted preamble
+    const lastCloseCardIdx = afterHeader.toLowerCase().lastIndexOf("</card>");
+    if (lastCloseCardIdx >= 0) {
+      const rawQuoted = afterHeader.slice(0, lastCloseCardIdx + "</card>".length);
+      let trailing = afterHeader
+        .slice(lastCloseCardIdx + "</card>".length)
+        .replace(/^\s*(?:---+|\*\*\*+|───+|===+)\s*(?:\n|$)/, "")
+        .replace(/^\s*(?:【(?:用户回复|当前消息|用户消息|回复内容|新消息)】|(?:用户回复|当前消息|回复内容|回复)[:：])\s*/, "")
+        .trim();
+      if (trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+
+    // 1b. Explicit separator `---` / `───` or `【用户回复】` / `【当前消息】`
+    const explicitReplyMarker =
+      /\n\s*(?:【(?:用户回复|当前消息|用户消息|回复内容|新消息)】|(?:用户回复|当前消息|回复内容)[:：])\s*/.exec(
+        afterHeader,
+      );
+    if (explicitReplyMarker && explicitReplyMarker.index > 0) {
+      const rawQuoted = afterHeader.slice(0, explicitReplyMarker.index).trim();
+      const trailing = afterHeader
+        .slice(explicitReplyMarker.index + explicitReplyMarker[0].length)
+        .trim();
+      if (trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+
+    const sepMatches = [...afterHeader.matchAll(/\n[ \t]*(?:---+|\*\*\*+|───+|===+)[ \t]*\n/g)];
+    if (sepMatches.length > 0) {
+      const lastSep = sepMatches[sepMatches.length - 1]!;
+      const rawQuoted = afterHeader.slice(0, lastSep.index!).trim();
+      const trailing = afterHeader.slice(lastSep.index! + lastSep[0].length).trim();
+      if (rawQuoted && trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+
+    // 1c. Blank-line separation between quoted block and trailing actual user reply
+    const doubleBreakIdx = afterHeader.lastIndexOf("\n\n");
+    if (doubleBreakIdx > 0) {
+      const rawQuoted = afterHeader.slice(0, doubleBreakIdx).trim();
+      const trailing = afterHeader.slice(doubleBreakIdx + 2).trim();
+      if (rawQuoted && trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+  }
+
+  // Case 2: Leading `<card ...>...</card>` block directly before the user's reply
+  if (/^<card\b/i.test(normalized)) {
+    const closeIdx = normalized.toLowerCase().lastIndexOf("</card>");
+    if (closeIdx > 0) {
+      const rawQuoted = normalized.slice(0, closeIdx + "</card>".length);
+      const trailing = normalized
+        .slice(closeIdx + "</card>".length)
+        .replace(/^\s*(?:---+|\*\*\*+|───+|===+)\s*(?:\n|$)/, "")
+        .trim();
+      if (trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header: "引用上一条消息",
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+  }
+
+  // Case 3: ChannelGateway `> Quoted (sender): ...` prefix followed by user message
+  const gatewayQuoteMatch = /^>\s*Quoted\s*\(([^)]*)\):\s*(.+)\n+([\s\S]+)$/i.exec(normalized);
+  if (gatewayQuoteMatch) {
+    const sender = gatewayQuoteMatch[1]!.trim();
+    const quotedText = gatewayQuoteMatch[2]!.trim();
+    const trailing = gatewayQuoteMatch[3]!.trim();
+    if (trailing) {
+      const card = stripRawCardTags(quotedText);
+      return {
+        quotedMessage: {
+          header: sender ? `引用 ${sender} 的消息` : "引用上一条消息",
+          ...(card.title ? { title: card.title } : {}),
+          ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+          body: card.cleanBody,
+        },
+        remainingBody: trailing,
+      };
+    }
+  }
+
+  return { remainingBody: working };
 }
 
 /**
  * Parses historical or bridged channel user messages such as:
- * `【来自主人飞书私聊 ...】\n<human text>\n（执行说明：...）`
- * into a clean human body, source badge label, and collapsible bridge context (P0-11).
+ * `【来自主人飞书私聊 ...】\n[turn:abc123]\n【引用的上一条消息】...\n<human text>\n（执行说明：...）`
+ * into a clean human body, optional collapsible quoted block, source badge label, and collapsible bridge context.
  */
 export function parseChannelMessage(rawText: string): ParsedChannelMessage {
   const trimmed = rawText.trim();
@@ -131,32 +313,52 @@ export function parseChannelMessage(rawText: string): ParsedChannelMessage {
   let senderInfo: string | undefined;
   let isWrapped = false;
 
-  // Strip optional leading [TIER:...] control prefix
-  const tierMatch = /^\[TIER:[^\]]+\]\s*/i.exec(working);
-  if (tierMatch) {
-    contextParts.push(tierMatch[0].trim());
-    working = working.slice(tierMatch[0].length).trimStart();
-    isWrapped = true;
-  }
-
-  // Match leading Chinese channel bridge header `【来自...】`
-  const headerMatch = /^【(来自[^】]{1,120})】\s*\r?\n?/.exec(working);
-  if (headerMatch) {
-    isWrapped = true;
-    const headerContent = headerMatch[1]!.trim();
-    contextParts.push(`【${headerContent}】`);
-    working = working.slice(headerMatch[0].length).trimStart();
-
-    if (/飞书/.test(headerContent)) {
-      channelLabel = /群/.test(headerContent) ? "飞书群聊" : "飞书私聊";
-    } else if (/telegram/i.test(headerContent)) {
-      channelLabel = "Telegram";
-    } else if (/webhook/i.test(headerContent)) {
-      channelLabel = "Webhook";
-    } else {
-      channelLabel = headerContent.replace(/^来自/, "").slice(0, 18).trim() || "外部通道";
+  // Strip repeated leading machine prefixes: `[TIER:*]`, `[turn:*]`, `[NON-OWNER READ-ONLY L0 CONTEXT ...]`
+  for (let i = 0; i < 6; i++) {
+    const tierMatch = /^\[TIER:[^\]]+\]\s*/i.exec(working);
+    if (tierMatch) {
+      contextParts.push(tierMatch[0].trim());
+      working = working.slice(tierMatch[0].length).trimStart();
+      isWrapped = true;
+      continue;
     }
-    senderInfo = headerContent;
+    const turnMatch = /^\[turn:[^\]]+\]\s*/i.exec(working);
+    if (turnMatch) {
+      contextParts.push(turnMatch[0].trim());
+      working = working.slice(turnMatch[0].length).trimStart();
+      isWrapped = true;
+      continue;
+    }
+    const nonOwnerMatch = /^\[NON-OWNER READ-ONLY L0 CONTEXT from ([^\]]+)\]\s*/i.exec(working);
+    if (nonOwnerMatch) {
+      contextParts.push(nonOwnerMatch[0].trim());
+      working = working.slice(nonOwnerMatch[0].length).trimStart();
+      channelLabel = channelLabel ?? `访客只读 · ${nonOwnerMatch[1]!.trim()}`;
+      senderInfo = senderInfo ?? nonOwnerMatch[1]!.trim();
+      isWrapped = true;
+      continue;
+    }
+    // Match leading Chinese channel bridge header `【来自...】`
+    const headerMatch = /^【(来自[^】]{1,120})】\s*\r?\n?/.exec(working);
+    if (headerMatch) {
+      isWrapped = true;
+      const headerContent = headerMatch[1]!.trim();
+      contextParts.push(`【${headerContent}】`);
+      working = working.slice(headerMatch[0].length).trimStart();
+
+      if (/飞书/.test(headerContent)) {
+        channelLabel = /群/.test(headerContent) ? "飞书群聊" : "飞书私聊";
+      } else if (/telegram/i.test(headerContent)) {
+        channelLabel = "Telegram";
+      } else if (/webhook/i.test(headerContent)) {
+        channelLabel = "Webhook";
+      } else {
+        channelLabel = headerContent.replace(/^来自/, "").slice(0, 18).trim() || "外部通道";
+      }
+      senderInfo = headerContent;
+      continue;
+    }
+    break;
   }
 
   // Extract trailing bridge execution instruction block `（执行说明：...）` or `(执行说明：...)`
@@ -169,20 +371,39 @@ export function parseChannelMessage(rawText: string): ParsedChannelMessage {
     working = working.slice(0, instrMatch.index).trimEnd();
   }
 
-  // Also strip optional "消息内容：" / "用户消息：" prefix immediately following bridge header
+  // Strip optional "消息内容：" / "用户消息：" prefix immediately following bridge header
   if (isWrapped) {
     working = working.replace(/^(?:消息内容|用户消息|正文)[:：]\s*/, "").trim();
+    // Strip any stray `[turn:...]` / `[TIER:...]` right after header/label
+    const nestedPrefix = /^\[(?:turn|TIER):[^\]]+\]\s*/i.exec(working);
+    if (nestedPrefix) {
+      contextParts.push(nestedPrefix[0].trim());
+      working = working.slice(nestedPrefix[0].length).trimStart();
+    }
   }
 
-  if (!isWrapped) {
+  // Extract leading quoted-reply block so the actual user instruction surfaces prominently FIRST
+  const { quotedMessage, remainingBody } = extractLeadingQuotedBlock(working);
+  if (quotedMessage) {
+    working = remainingBody;
+    // Strip any stray `[turn:...]` immediately preceding the actual reply after quote block
+    const postQuotePrefix = /^\[(?:turn|TIER):[^\]]+\]\s*/i.exec(working);
+    if (postQuotePrefix) {
+      contextParts.push(postQuotePrefix[0].trim());
+      working = working.slice(postQuotePrefix[0].length).trimStart();
+    }
+  }
+
+  if (!isWrapped && !quotedMessage) {
     return { isWrapped: false, body: rawText };
   }
 
   return {
-    isWrapped: true,
-    channelLabel: channelLabel ?? "通道桥接",
+    isWrapped,
+    ...(isWrapped ? { channelLabel: channelLabel ?? "通道桥接" } : {}),
     ...(senderInfo ? { senderInfo } : {}),
     body: working || trimmed,
+    ...(quotedMessage ? { quotedMessage } : {}),
     ...(contextParts.length > 0 ? { bridgeContext: contextParts.join("\n\n") } : {}),
   };
 }

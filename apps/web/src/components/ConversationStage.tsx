@@ -2,6 +2,7 @@ import { memo, useCallback, useMemo, useRef } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
 import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
+import { isSyntheticSystemTurn } from "../lib/system-turn-envelopes.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
@@ -43,6 +44,7 @@ export {
   computePrependRestoredScrollTop,
   mergeLiveThinkingSnapshot,
   resolveRunningTurnStartMs,
+  resolveRetainedLiveBuffers,
   resolveScrollLockStateOnScroll,
   shouldAutoFollowScroll,
 } from "./conversation/useConversationStream.js";
@@ -172,7 +174,13 @@ function ConversationStageInner({
   const handleQuickEditLastTurn = useCallback(() => {
     for (let i = stream.turns.length - 1; i >= 0; i--) {
       const t = stream.turns[i]!;
-      if (!t.userEvent || parseChildReport(t.userEvent.text).isChildReport) continue;
+      if (
+        !t.userEvent ||
+        parseChildReport(t.userEvent.text).isChildReport ||
+        isSyntheticSystemTurn(t.userEvent.text)
+      ) {
+        continue;
+      }
       actions.startRollbackEdit({ turnIndex: t.turnIndex, text: parseChannelMessage(t.userEvent.text).body, artifacts: t.userEvent.artifacts });
       return;
     }
@@ -241,7 +249,7 @@ function ConversationStageInner({
     liveAttachesToLastTurn: stream.liveAttachesToLastTurn, lastTurnIndex: stream.lastTurn?.turnIndex ?? null,
     latestFinalTurnIndex: stream.latestFinalTurnIndex, isRunning: stream.isRunning,
     sending: actions.sending, rollingBackTurn: actions.rollingBackTurn, forking: actions.forking,
-    runningElapsedMs: stream.runningElapsedMs, liveText, liveThinking: stream.effectiveLiveThinking,
+    runningElapsedMs: stream.runningElapsedMs, liveText: stream.effectiveLiveText, liveThinking: stream.effectiveLiveThinking,
     copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
     busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
     resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
@@ -254,7 +262,7 @@ function ConversationStageInner({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
     stream.activeStreamSessionId, stream.flashedTurn, stream.liveAttachesToLastTurn,
     stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
-    stream.runningElapsedMs, stream.effectiveLiveThinking, liveText, actions.editingTurn,
+    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, actions.editingTurn,
     actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
     actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
     actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
@@ -415,7 +423,7 @@ function ConversationStageInner({
         optimisticMsg={stream.optimisticMsg}
         hasLiveStream={stream.hasLiveStream}
         liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
-        liveText={liveText}
+        liveText={stream.effectiveLiveText}
         liveThinking={stream.effectiveLiveThinking}
         runningElapsedMs={stream.runningElapsedMs}
         onOpenFile={handleOpenFile}

@@ -41,7 +41,9 @@ import {
   parseChildReport,
   type CheckpointSummary,
   type ConversationTurn,
+  type ParsedQuotedChannelMessage,
 } from "../../lib/chat-stream.js";
+import { parseSystemTurnEnvelope } from "../../lib/system-turn-envelopes.js";
 import { DecisionCard } from "../DecisionCard.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { areActiveLinkContextsEqual, MarkdownRenderer } from "../MarkdownRenderer.js";
@@ -61,6 +63,7 @@ import {
   type InspectorOpenContext,
 } from "./helpers.js";
 import { StructuredApprovalCard } from "./StructuredApprovalCard.js";
+import { SystemEventCard } from "./SystemEventCard.js";
 import {
   AcpExtensionChipList,
   ProviderFailoverBanner,
@@ -154,6 +157,120 @@ export function CollapsibleUserMessageBody({
           {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           <span>{expanded ? "收起完整指令" : "展开完整指令"}</span>
         </button>
+      )}
+    </div>
+  );
+}
+
+export function QuotedChannelMessageBlock({
+  quoted,
+}: {
+  quoted: ParsedQuotedChannelMessage;
+}) {
+  const lineCount = useMemo(() => {
+    const lines = quoted.body.replace(/\r\n/g, "\n").split("\n");
+    let count = 0;
+    for (const line of lines) {
+      count += Math.max(1, Math.ceil(line.length / 64));
+    }
+    return count;
+  }, [quoted.body]);
+
+  const isLong = lineCount > 3;
+  const [expanded, setExpanded] = useState(!isLong);
+  const label = quoted.header || "引用上一条消息";
+
+  return (
+    <div
+      className="nous-quoted-reply-box"
+      data-testid="channel-quoted-message"
+      data-expanded={expanded ? "true" : "false"}
+    >
+      <button
+        type="button"
+        data-testid="channel-quoted-toggle"
+        onClick={() => setExpanded((v) => !v)}
+        style={{
+          width: "100%",
+          border: "none",
+          background: "transparent",
+          padding: "5px 9px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          cursor: "pointer",
+          fontSize: 11.5,
+          color: "var(--text-muted)",
+          textAlign: "left",
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            minWidth: 0,
+            flex: 1,
+            overflow: "hidden",
+          }}
+        >
+          <span style={{ fontWeight: 550, flexShrink: 0 }}>{label}</span>
+          {quoted.title && (
+            <span
+              style={{
+                color: "var(--text-secondary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={quoted.title}
+            >
+              · {quoted.title}
+            </span>
+          )}
+          {quoted.subtitle && (
+            <span
+              className="mono"
+              style={{
+                fontSize: 10.5,
+                color: "var(--text-faint)",
+                flexShrink: 0,
+              }}
+            >
+              ({quoted.subtitle})
+            </span>
+          )}
+        </span>
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 2,
+            fontSize: 11,
+            flexShrink: 0,
+          }}
+        >
+          {isLong && <span>{expanded ? "收起" : "展开"}</span>}
+          {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+      </button>
+      {expanded && (
+        <div
+          style={{
+            borderTop: "1px solid var(--border-hairline)",
+            padding: "6px 9px 7px",
+            fontSize: 12,
+            lineHeight: 1.55,
+            color: "var(--text-secondary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: 200,
+            overflowY: "auto",
+          }}
+        >
+          {quoted.body}
+        </div>
       )}
     </div>
   );
@@ -415,8 +532,12 @@ function ConversationTurnBlockInner({
 }: ConversationTurnBlockProps) {
   const userRawText = turn.userEvent?.text ?? "";
   const legacyChildReport = turn.userEvent ? parseChildReport(userRawText) : null;
-  const parsedChannel =
+  const systemEnvelope =
     turn.userEvent && !legacyChildReport?.isChildReport
+      ? parseSystemTurnEnvelope(userRawText)
+      : null;
+  const parsedChannel =
+    turn.userEvent && !legacyChildReport?.isChildReport && !systemEnvelope
       ? parseChannelMessage(userRawText)
       : null;
   const bubbleSource =
@@ -571,8 +692,24 @@ function ConversationTurnBlockInner({
         );
       })}
 
+      {/* Built-In Synthetic System Turn Card (full-rail calm card, never a right-aligned human bubble) */}
+      {turn.userEvent && systemEnvelope ? (
+        <SystemEventCard
+          envelope={systemEnvelope}
+          turnIndex={turn.turnIndex}
+          createdAt={turn.userEvent.createdAt}
+          eventId={turn.userEvent.eventId}
+          theme={theme}
+          copyKey={`${copyPrefix}u_${turn.turnIndex}`}
+          copiedKey={copiedKey}
+          onCopyText={onCopyText}
+          onOpenFile={onOpenFile}
+          linkContext={linkContext}
+        />
+      ) : null}
+
       {/* Human / Delegation / Channel-Bridge User Bubble (PR-B-3 #2) */}
-      {turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport ? (
+      {turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport && !systemEnvelope ? (
         <div
           data-testid="user-message-bubble"
           data-source-kind={bubbleSource?.kind ?? "human"}
@@ -628,6 +765,9 @@ function ConversationTurnBlockInner({
             onOpenFile={onOpenFile}
             linkContext={linkContext}
           />
+          {parsedChannel.quotedMessage && (
+            <QuotedChannelMessageBlock quoted={parsedChannel.quotedMessage} />
+          )}
           {parsedChannel.bridgeContext && (
             <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
           )}
@@ -636,7 +776,7 @@ function ConversationTurnBlockInner({
             <ArtifactGallery
               artifacts={turn.userEvent.artifacts}
               hubUrl={hubUrl}
-              align="end"
+              align="start"
             />
           )}
 
@@ -755,7 +895,7 @@ function ConversationTurnBlockInner({
             <ArtifactGallery
               artifacts={st.artifacts}
               hubUrl={hubUrl}
-              align="end"
+              align="start"
               compact={true}
             />
           )}
@@ -858,12 +998,19 @@ function ConversationTurnBlockInner({
             ) : null}
           </div>
 
-          {/* 1. Thinking Block (live or persisted) */}
-          {isStreamingThisTurn && liveThinking ? (
-            <ThinkingBlock text={liveThinking} live={true} />
-          ) : turn.thinkingText ? (
-            <ThinkingBlock text={turn.thinkingText} durationMs={turn.thinkingDurationMs} />
-          ) : null}
+          {/* 1. Thinking Block (single stable element preserving expanded state across live -> done) */}
+          {(() => {
+            const isThinkingLive = Boolean(isStreamingThisTurn && liveThinking);
+            const activeThinkingText = isThinkingLive ? liveThinking : (turn.thinkingText ?? "");
+            return activeThinkingText ? (
+              <ThinkingBlock
+                key="turn-thinking"
+                text={activeThinkingText}
+                durationMs={turn.thinkingDurationMs}
+                live={isThinkingLive}
+              />
+            ) : null;
+          })()}
 
           {/* 1b. Provider Auto-Failover Banners & ACP Extension Chips (v0.9.0 Wave 2A) */}
           {turn.failovers && turn.failovers.length > 0 && (
@@ -1102,85 +1249,87 @@ function ConversationTurnBlockInner({
             </div>
           )}
 
-          {/* 4. Assistant Text (live streaming OR persisted final Markdown with Quick Reply pills) */}
-          {isStreamingThisTurn ? (
-            liveText ? (
-              <div className="nous-assistant-body">
-                <MarkdownRenderer
-                  content={liveText}
-                  eventId={`live_${activeStreamSessionId}`}
-                  streaming={true}
-                  theme={theme}
-                  onFileClick={onOpenFile}
-                  linkContext={linkContext}
-                />
-              </div>
-            ) : (
-              !liveThinking &&
-              chronologicalBlocks.length === 0 && (
-                <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-                  {bot?.name ?? "Agent"} 正在处理任务…
-                </div>
-              )
-            )
-          ) : turn.assistantFinal && extractedFinal ? (
-            <>
-              {phasedTimeline.shouldShowFinalPhaseAnchor && phasedTimeline.finalPhaseAnchor && (
-                <div
-                  data-testid="phased-narration-anchor"
-                  data-phase-kind="final"
+          {/* 4. Assistant Text (stable in-place Markdown handoff from live streaming -> persisted final) */}
+          {!isStreamingThisTurn &&
+            turn.assistantFinal &&
+            extractedFinal &&
+            phasedTimeline.shouldShowFinalPhaseAnchor &&
+            phasedTimeline.finalPhaseAnchor && (
+              <div
+                data-testid="phased-narration-anchor"
+                data-phase-kind="final"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 11,
+                  color: "var(--text-muted)",
+                }}
+              >
+                <span
                   style={{
-                    display: "flex",
+                    display: "inline-flex",
                     alignItems: "center",
-                    gap: 8,
-                    fontSize: 11,
-                    color: "var(--text-muted)",
+                    gap: 5,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-subtle)",
+                    fontWeight: 500,
+                    whiteSpace: "nowrap",
                   }}
                 >
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      padding: "2px 8px",
-                      borderRadius: 999,
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-subtle)",
-                      fontWeight: 500,
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                    <span>
-                      {phasedTimeline.narrationCount > 0 ? "最终答复" : "阶段回复"}
-                    </span>
-                    {phasedTimeline.finalPhaseAnchor.combined && (
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                        · {phasedTimeline.finalPhaseAnchor.combined}
-                      </span>
-                    )}
-                    {phasedTimeline.toolBurstCount >= 2 && (
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                        · {phasedTimeline.toolBurstCount} 组工具后
-                      </span>
-                    )}
+                  <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                  <span>
+                    {phasedTimeline.narrationCount > 0 ? "最终答复" : "阶段回复"}
                   </span>
-                  <span
-                    aria-hidden="true"
-                    style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
-                  />
-                </div>
-              )}
-              <div className="nous-assistant-body">
-                <MarkdownRenderer
-                  content={extractedFinal.cleanedMarkdown}
-                  eventId={turn.assistantFinal.eventId}
-                  theme={theme}
-                  onFileClick={onOpenFile}
-                  linkContext={linkContext}
+                  {phasedTimeline.finalPhaseAnchor.combined && (
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                      · {phasedTimeline.finalPhaseAnchor.combined}
+                    </span>
+                  )}
+                  {phasedTimeline.toolBurstCount >= 2 && (
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                      · {phasedTimeline.toolBurstCount} 组工具后
+                    </span>
+                  )}
+                </span>
+                <span
+                  aria-hidden="true"
+                  style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
                 />
               </div>
+            )}
 
+          {isStreamingThisTurn && liveText ? (
+            <div key="turn-assistant-body" className="nous-assistant-body">
+              <MarkdownRenderer
+                content={liveText}
+                eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
+                streaming={true}
+                theme={theme}
+                onFileClick={onOpenFile}
+                linkContext={linkContext}
+              />
+            </div>
+          ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal ? (
+            <div key="turn-assistant-body" className="nous-assistant-body">
+              <MarkdownRenderer
+                content={extractedFinal.cleanedMarkdown}
+                eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
+                theme={theme}
+                onFileClick={onOpenFile}
+                linkContext={linkContext}
+              />
+            </div>
+          ) : isStreamingThisTurn && !liveThinking && chronologicalBlocks.length === 0 ? (
+            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+              {bot?.name ?? "Agent"} 正在处理任务…
+            </div>
+          ) : null}
+
+          {!isStreamingThisTurn && turn.assistantFinal && extractedFinal ? (
+            <>
               {turn.assistantFinal.artifacts && turn.assistantFinal.artifacts.length > 0 && (
                 <ArtifactGallery
                   artifacts={turn.assistantFinal.artifacts}
