@@ -1,8 +1,12 @@
+import { useState } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Archive,
+  Columns2,
+  ExternalLink,
   Globe,
   HelpCircle,
-  MessageSquare,
+  MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
@@ -11,14 +15,19 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import {
+  dispatchOpenSplitSession,
+  triggerPopoutRouteWindow,
+} from "../../hooks/useCockpitNavigation.js";
 import type {
   SessionAttentionSummary,
   WorkstreamAttentionSummary,
 } from "../../hooks/useCockpitSessions.js";
 import { getSessionDisplayTitle, type SessionSummary } from "../../lib/api.js";
-import type { MainRoute, SidebarSection } from "../../lib/app-routing.js";
+import { routeToHash, type MainRoute, type SidebarSection } from "../../lib/app-routing.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
+  formatRelativeTime,
   formatRolloverBadge,
   getSessionDerivedStateMeta,
   resolveEffectiveDerivedState,
@@ -141,6 +150,10 @@ export interface SidebarSessionRowProps {
   showBotBadge?: boolean;
   indent?: number;
   active: boolean;
+  /** Currently active primary session ID when viewing a session route (used for split self-guard). */
+  activePrimarySessionId?: string | null;
+  /** True when the primary cockpit route is currently a session view. */
+  isSessionRoute?: boolean;
   botName?: string;
   /** Optional all-type pending attention summary (direct + delegated child rollup). */
   attention?: SessionAttentionSummary | null;
@@ -162,6 +175,8 @@ export function SidebarSessionRow({
   showBotBadge = false,
   indent = 0,
   active,
+  activePrimarySessionId = null,
+  isSessionRoute = false,
   botName,
   attention = null,
   isRenaming,
@@ -175,6 +190,7 @@ export function SidebarSessionRow({
   onArchive,
   onDelete,
 }: SidebarSessionRowProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const renameIme = useImeCompositionGuard();
   const sess = chain.latest;
   const title = getSessionDisplayTitle(sess, botName);
@@ -197,12 +213,44 @@ export function SidebarSessionRow({
             : derivedMeta.label;
 
   const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
+  const relativeTime = formatRelativeTime(sess.updatedAt);
+
+  const metaLeftParts: string[] = [];
+  if (showBotBadge && botName) metaLeftParts.push(botName);
+  if (sess.stageTag) metaLeftParts.push(sess.stageTag);
+  metaLeftParts.push(relativeTime);
+  const metaLeftText = metaLeftParts.join(" · ");
+
+  const isSameAsPrimary = Boolean(
+    activePrimarySessionId &&
+      (sess.id === activePrimarySessionId || chain.allIds.includes(activePrimarySessionId)),
+  );
+
+  const handleOpenInSplit = () => {
+    if (isSameAsPrimary) return;
+    if (isSessionRoute && activePrimarySessionId) {
+      dispatchOpenSplitSession(sess.id);
+    } else {
+      onNavigate({ kind: "session", sessionId: sess.id }, { sidebarSection: section });
+    }
+  };
+
+  const handleOpenInNewWindow = () => {
+    void triggerPopoutRouteWindow(routeToHash({ kind: "session", sessionId: sess.id }), title);
+  };
 
   return (
     <div
       className="sidebar-session-row"
       data-active={active}
+      data-menu-open={menuOpen ? "true" : undefined}
+      data-testid="sidebar-session-row"
       style={{ paddingLeft: indent }}
+      onContextMenu={(e) => {
+        if (isRenaming) return;
+        e.preventDefault();
+        setMenuOpen(true);
+      }}
     >
       {isRenaming ? (
         <form
@@ -211,12 +259,12 @@ export function SidebarSessionRow({
             if (renameIme.isRecentlyComposing()) return;
             void onCommitRename(sess);
           }}
-          style={{ flex: 1, padding: "2px 4px", display: "flex", gap: 4 }}
+          style={{ flex: 1, padding: "4px 6px", display: "flex", gap: 4 }}
         >
           <input
             autoFocus
             className="ui-input"
-            style={{ height: 24, padding: "2px 6px", fontSize: 12 }}
+            style={{ height: 26, padding: "2px 7px", fontSize: 12.5 }}
             value={renameDraft}
             onChange={(e) => onChangeRenameDraft(e.target.value)}
             onBlur={() => void onCommitRename(sess)}
@@ -235,24 +283,32 @@ export function SidebarSessionRow({
         <>
           <button
             type="button"
-            onClick={() =>
+            onClick={(e) => {
+              const wantsSplit = e.metaKey || e.ctrlKey || e.altKey;
+              if (wantsSplit && isSessionRoute && activePrimarySessionId) {
+                e.preventDefault();
+                if (!isSameAsPrimary) {
+                  dispatchOpenSplitSession(sess.id);
+                }
+                return;
+              }
               onNavigate(
                 { kind: "session", sessionId: sess.id },
                 { sidebarSection: section },
-              )
-            }
+              );
+            }}
             style={{
               flex: 1,
               minWidth: 0,
+              width: "100%",
               border: "none",
               background: "transparent",
-              padding: "5px 6px 5px 8px",
-              color: active ? "var(--accent-primary)" : "var(--text-secondary)",
-              fontWeight: active ? 600 : 450,
+              padding: "6px 9px",
+              color: active ? "var(--text-primary)" : "var(--text-secondary)",
               display: "flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 12,
+              flexDirection: "column",
+              alignItems: "stretch",
+              gap: 3,
               cursor: "pointer",
               textAlign: "left",
             }}
@@ -262,120 +318,216 @@ export function SidebarSessionRow({
                 : `${title} · ${statusTooltip}`
             }
           >
-            {sess.pinned ? (
-              <Pin size={11} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-            ) : showStatusDot ? (
+            {/* Line 1: 100% width dedicated strictly to 6px status indicator + full readable title */}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                minWidth: 0,
+                width: "100%",
+              }}
+            >
+              {sess.pinned ? (
+                <Pin
+                  size={11}
+                  style={{ flexShrink: 0, color: "var(--accent-primary)" }}
+                  aria-label="已置顶"
+                />
+              ) : (
+                <span
+                  className={`status-dot ${showStatusDot ? derivedMeta.dotClass : "offline"}`}
+                  style={{
+                    width: 6,
+                    height: 6,
+                    flexShrink: 0,
+                    opacity: showStatusDot ? 1 : 0.45,
+                  }}
+                  title={statusTooltip}
+                />
+              )}
               <span
-                className={`status-dot ${derivedMeta.dotClass}`}
-                style={{ flexShrink: 0 }}
-                title={statusTooltip}
-              />
-            ) : (
-              <MessageSquare size={11} style={{ flexShrink: 0, opacity: 0.7 }} />
-            )}
-            {sess.pinned && showStatusDot && derivedState !== "closed" && (
-              <span
-                className={`status-dot ${derivedMeta.dotClass}`}
-                style={{ flexShrink: 0 }}
-                title={statusTooltip}
-              />
-            )}
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
-              {title}
-            </span>
-            {hasLiveAttention && attention ? (
-              <SidebarAttentionBadge
-                attention={attention}
-                testId="sidebar-attention-badge"
-                derivedStateAttr={derivedState}
-              />
-            ) : showDerivedPill ? (
-              <span
-                data-testid="sidebar-derived-state-pill"
-                data-derived-state={derivedState}
-                className={`ui-badge ${derivedMeta.badgeClass}`}
+                data-testid="sidebar-session-row-title"
                 style={{
-                  padding: "0 5px",
-                  fontSize: 10,
-                  lineHeight: "16px",
-                  flexShrink: 0,
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
+                  fontSize: "var(--font-size-base)",
+                  fontWeight: active ? 600 : 480,
+                  lineHeight: 1.35,
+                  color: active ? "var(--text-primary)" : "var(--text-primary)",
                 }}
-                title={statusTooltip}
               >
-                {derivedMeta.shortLabel}
+                {title}
               </span>
-            ) : null}
-            <PlanMiniBadge sess={sess} />
-            {chain.rolloverCount > 0 && (
+            </div>
+
+            {/* Line 2: Muted metadata on left + compact status/plan/rollover micro-chips on right */}
+            <div
+              data-testid="sidebar-session-row-meta"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                paddingLeft: 13,
+                minWidth: 0,
+                minHeight: 16,
+              }}
+            >
               <span
-                className="ui-badge mono"
-                style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
-                title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontSize: "var(--font-size-xs)",
+                  color: "var(--text-muted)",
+                  lineHeight: 1.3,
+                }}
               >
-                {rolloverBadge}
+                {metaLeftText}
               </span>
-            )}
-            {showBotBadge && botName && (
-              <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>
-                {botName}
+
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                  flexShrink: 0,
+                }}
+              >
+                {hasLiveAttention && attention ? (
+                  <SidebarAttentionBadge
+                    attention={attention}
+                    testId="sidebar-attention-badge"
+                    derivedStateAttr={derivedState}
+                  />
+                ) : showDerivedPill ? (
+                  <span
+                    data-testid="sidebar-derived-state-pill"
+                    data-derived-state={derivedState}
+                    className={`ui-badge ${derivedMeta.badgeClass}`}
+                    style={{
+                      padding: "0 5px",
+                      fontSize: 10,
+                      lineHeight: "16px",
+                      flexShrink: 0,
+                      whiteSpace: "nowrap",
+                    }}
+                    title={statusTooltip}
+                  >
+                    {derivedMeta.shortLabel}
+                  </span>
+                ) : null}
+                <PlanMiniBadge sess={sess} />
+                {chain.rolloverCount > 0 && (
+                  <span
+                    className="ui-badge mono"
+                    style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
+                    title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
+                  >
+                    {rolloverBadge}
+                  </span>
+                )}
               </span>
-            )}
+            </div>
           </button>
 
-          <div className="sidebar-row-actions">
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, width: 20, padding: 0 }}
-              title="重命名"
-              aria-label="重命名会话"
-              onClick={(e) => {
-                e.stopPropagation();
-                onStartRename(sess);
-              }}
-            >
-              <Pencil size={11} />
-            </button>
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, width: 20, padding: 0 }}
-              title={sess.pinned ? "取消置顶" : "置顶"}
-              aria-label={sess.pinned ? "取消置顶" : "置顶会话"}
-              onClick={(e) => {
-                e.stopPropagation();
-                void onTogglePin(sess);
-              }}
-            >
-              {sess.pinned ? <PinOff size={11} /> : <Pin size={11} />}
-            </button>
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, width: 20, padding: 0 }}
-              title="归档"
-              aria-label="归档会话"
-              onClick={(e) => {
-                e.stopPropagation();
-                void onArchive(sess, chain.allIds);
-              }}
-            >
-              <Archive size={11} />
-            </button>
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, width: 20, padding: 0, color: "var(--status-danger)" }}
-              title="删除"
-              aria-label="删除会话"
-              onClick={(e) => {
-                e.stopPropagation();
-                void onDelete(sess, chain.allIds);
-              }}
-            >
-              <Trash2 size={11} />
-            </button>
+          {/* Single hover/focus-within 24x24px '...' Radix action menu (also opened via right-click) */}
+          <div className="sidebar-row-menu-float">
+            <DropdownMenu.Root open={menuOpen} onOpenChange={setMenuOpen}>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  data-testid="sidebar-row-menu-trigger"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ width: 24, height: 24, padding: 0, borderRadius: "var(--radius-sm)" }}
+                  title="会话操作"
+                  aria-label="会话更多操作"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <MoreHorizontal size={13} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  className="radix-menu"
+                  side="bottom"
+                  align="end"
+                  sideOffset={4}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <DropdownMenu.Item
+                    data-testid="sidebar-row-open-split"
+                    className="radix-menu-item"
+                    disabled={isSameAsPrimary}
+                    onSelect={handleOpenInSplit}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <Columns2 size={13} />
+                      <span>在右侧分屏打开</span>
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    data-testid="sidebar-row-open-window"
+                    className="radix-menu-item"
+                    onSelect={handleOpenInNewWindow}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <ExternalLink size={13} />
+                      <span>在新窗口中打开</span>
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator
+                    style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                  />
+                  <DropdownMenu.Item
+                    className="radix-menu-item"
+                    onSelect={() => void onTogglePin(sess)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      {sess.pinned ? <PinOff size={13} /> : <Pin size={13} />}
+                      <span>{sess.pinned ? "取消置顶" : "置顶会话"}</span>
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    className="radix-menu-item"
+                    onSelect={() => onStartRename(sess)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <Pencil size={13} />
+                      <span>重命名</span>
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item
+                    className="radix-menu-item"
+                    onSelect={() => void onArchive(sess, chain.allIds)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <Archive size={13} />
+                      <span>归档会话</span>
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Separator
+                    style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                  />
+                  <DropdownMenu.Item
+                    className="radix-menu-item"
+                    style={{ color: "var(--status-danger)" }}
+                    onSelect={() => void onDelete(sess, chain.allIds)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <Trash2 size={13} />
+                      <span>删除会话</span>
+                    </span>
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
           </div>
         </>
       )}

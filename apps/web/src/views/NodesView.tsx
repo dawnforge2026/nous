@@ -2,11 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Cpu,
   FolderGit2,
+  Globe,
   HardDrive,
   KeyRound,
+  Monitor,
   RefreshCw,
   Server,
   Shield,
@@ -14,6 +18,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import "../styles/views-v2.css";
 import {
   deleteNode,
   formatNodeDisplay,
@@ -46,6 +51,52 @@ function formatMemoryMb(mb: number): string {
   return `${Math.round(mb)} MB`;
 }
 
+export interface MacOsCuaBadgeSummary {
+  status: "ready" | "needs_grant" | "pending";
+  label: "权限已就绪" | "需授权" | "待检查";
+  badgeClass: "ui-badge-ok" | "ui-badge-warn";
+}
+
+/**
+ * Resolves the collapsed macOS Desktop CUA permission badge strictly from live node
+ * heartbeat `capabilities.desktopCua.permissions` so non-macOS clients (Linux/Windows/Web)
+ * display consistent green "权限已就绪" status whenever both TCC grants are present.
+ */
+export function resolveMacOsCuaPermissionBadge(
+  desktopCua: NodeSummary["capabilities"]["desktopCua"] | null | undefined,
+): MacOsCuaBadgeSummary {
+  const perms = desktopCua?.permissions;
+  const ax = perms?.accessibility as string | undefined;
+  const sr = perms?.screenRecording as string | undefined;
+
+  if (ax === "granted" && sr === "granted") {
+    return {
+      status: "ready",
+      label: "权限已就绪",
+      badgeClass: "ui-badge-ok",
+    };
+  }
+
+  if (
+    ax === "denied" ||
+    ax === "not_determined" ||
+    sr === "denied" ||
+    sr === "not_determined"
+  ) {
+    return {
+      status: "needs_grant",
+      label: "需授权",
+      badgeClass: "ui-badge-warn",
+    };
+  }
+
+  return {
+    status: "pending",
+    label: "待检查",
+    badgeClass: "ui-badge-warn",
+  };
+}
+
 export function NodesView({
   hubUrl,
   nodes,
@@ -63,6 +114,7 @@ export function NodesView({
   const [deletingNodeId, setDeletingNodeId] = useState<string | null>(null);
   const [enrollData, setEnrollData] = useState<{ token: string; expiresAt: number; wsNodeUrl: string } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [expandedCuaNodeIds, setExpandedCuaNodeIds] = useState<Record<string, boolean>>({});
   const [, setHeartbeatTick] = useState(0);
 
   // Ref-stabilized callback ensures 60fps streaming re-renders NEVER reset or starve the 15s polling timer (PR-A-P0-8)
@@ -265,42 +317,25 @@ export function NodesView({
             </div>
           )}
 
-          {/* Node Cards Grid — responsive minmax(min(100%, 340px), 1fr) eliminates 960px clipping (P1-15) */}
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 340px), 1fr))",
-              gap: 14,
-            }}
-          >
+          {/* Equal-height balanced responsive Node Cards Grid */}
+          <div className="v2-nodes-grid" data-testid="nodes-grid">
             {nodes.map((node) => {
               const nodeProjects = projects.filter((p) => p.nodeId === node.id);
               const online = node.status === "online";
               const hasCpu = typeof node.cpuLoadPct === "number" && Number.isFinite(node.cpuLoadPct);
               const hasMem = typeof node.memoryUsedMb === "number" && Number.isFinite(node.memoryUsedMb);
+              const cpuPct = hasCpu ? Math.max(0, Math.min(100, Math.round(node.cpuLoadPct!))) : 0;
+              const cpuLevel = cpuPct >= 90 ? "danger" : cpuPct >= 75 ? "warn" : "normal";
+              // Visual memory bar scale against a 16 GB reference baseline when total RAM isn't reported
+              const memVisualPct = hasMem
+                ? Math.max(4, Math.min(100, Math.round((node.memoryUsedMb! / 16384) * 100)))
+                : 0;
               const cleanVersion = node.agentVersion?.trim();
-              const cpuBadgeClass =
-                hasCpu && node.cpuLoadPct! >= 95
-                  ? "ui-badge-danger"
-                  : hasCpu && node.cpuLoadPct! >= 80
-                    ? "ui-badge-warn"
-                    : "";
+              const cuaExpanded = Boolean(expandedCuaNodeIds[node.id]);
+              const cuaBadge = resolveMacOsCuaPermissionBadge(node.capabilities.desktopCua);
 
               return (
-                <div
-                  key={node.id}
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-md)",
-                    padding: 16,
-                    background: "var(--bg-surface)",
-                    boxShadow: "var(--shadow-xs)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 12,
-                    minWidth: 0,
-                  }}
-                >
+                <div key={node.id} className="v2-node-card" data-testid={`node-card-${node.id}`}>
                   <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -345,59 +380,73 @@ export function NodesView({
                     </div>
                   </div>
 
-                  {/* Runtime Telemetry Badges: CPU Load & Memory Usage (PR-C-6) */}
+                  {/* Crisp CPU / Memory Thin Progress Bars */}
                   {(hasCpu || hasMem) && (
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    <div className="v2-node-metrics" data-testid={`node-metrics-${node.id}`}>
                       {hasCpu && (
-                        <span
-                          className={`ui-badge mono ${cpuBadgeClass}`}
-                          title={`CPU 负载 ${node.cpuLoadPct!.toFixed(1)}%`}
-                        >
-                          <Cpu size={11} />
-                          <span>CPU {Math.round(node.cpuLoadPct!)}%</span>
-                        </span>
+                        <div className="v2-node-metric-item" title={`CPU 负载 ${node.cpuLoadPct!.toFixed(1)}%`}>
+                          <div className="v2-node-metric-head">
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <Cpu size={11} /> CPU
+                            </span>
+                            <span className="mono" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                              {cpuPct}%
+                            </span>
+                          </div>
+                          <div className="v2-progress-track">
+                            <div
+                              className="v2-progress-fill"
+                              data-level={cpuLevel}
+                              style={{ width: `${cpuPct}%` }}
+                            />
+                          </div>
+                        </div>
                       )}
                       {hasMem && (
-                        <span
-                          className="ui-badge mono"
-                          title={`内存占用 ${Math.round(node.memoryUsedMb!)} MB`}
-                        >
-                          <HardDrive size={11} />
-                          <span>内存 {formatMemoryMb(node.memoryUsedMb!)}</span>
-                        </span>
+                        <div className="v2-node-metric-item" title={`内存占用 ${Math.round(node.memoryUsedMb!)} MB`}>
+                          <div className="v2-node-metric-head">
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              <HardDrive size={11} /> 内存
+                            </span>
+                            <span className="mono" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                              {formatMemoryMb(node.memoryUsedMb!)}
+                            </span>
+                          </div>
+                          <div className="v2-progress-track">
+                            <div
+                              className="v2-progress-fill"
+                              style={{ width: `${memVisualPct}%`, background: "var(--accent-teal)" }}
+                            />
+                          </div>
+                        </div>
                       )}
                     </div>
                   )}
 
-                  {/* Capabilities */}
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {/* Compact Capability Icon Row */}
+                  <div className="v2-node-cap-row">
                     {node.capabilities.acpProviders.map((p) => (
                       <span key={p} className="ui-badge ui-badge-accent mono">
                         {p}
                       </span>
                     ))}
-                    <span className="ui-badge">
-                      <Shield size={11} /> 沙箱: {node.capabilities.osSandbox}
+                    <span className="ui-badge" title={`OS 沙箱: ${node.capabilities.osSandbox} · CoW: ${node.capabilities.cow}`}>
+                      <Shield size={11} /> {node.capabilities.osSandbox}
                     </span>
-                    <span className="ui-badge">CoW: {node.capabilities.cow}</span>
-                    <span className={`ui-badge ${node.capabilities.herdrCore ? "ui-badge-ok" : ""}`}>
-                      {node.capabilities.herdrCore ? "PTY (hc) 就绪" : "PTY (内置) 就绪"}
+                    <span className={`ui-badge ${node.capabilities.herdrCore ? "ui-badge-ok" : ""}`} title="终端 PTY 能力">
+                      <Terminal size={11} /> {node.capabilities.herdrCore ? "PTY (hc)" : "PTY"}
                     </span>
-                    {node.capabilities.agentBrowser && <span className="ui-badge ui-badge-ok">Browser 就绪</span>}
+                    {node.capabilities.agentBrowser && (
+                      <span className="ui-badge ui-badge-ok" title="远程浏览器接管就绪">
+                        <Globe size={11} /> Browser
+                      </span>
+                    )}
                     {node.capabilities.desktopCua?.available && (
-                      <span className="ui-badge ui-badge-ok">Desktop CUA 就绪</span>
+                      <span className="ui-badge ui-badge-ok" title="桌面自动化 CUA 就绪">
+                        <Monitor size={11} /> CUA
+                      </span>
                     )}
                   </div>
-
-                  {/* macOS Desktop CUA Permission Status & One-Click Guide (hidden on Windows/Linux nodes) */}
-                  {node.platform === "darwin" && (
-                    <MacOsCuaPermissionPanel
-                      hubUrl={hubUrl}
-                      node={node}
-                      compact
-                      onRefreshNodes={onRefreshNodes}
-                    />
-                  )}
 
                   {/* Allowed roots */}
                   {node.allowedRoots && node.allowedRoots.length > 0 && (
@@ -428,7 +477,7 @@ export function NodesView({
                     </div>
                   )}
 
-                  {/* Registered Projects on this node — clickable project chips (P1-15) */}
+                  {/* Registered Projects on this node — clickable project chips */}
                   {nodeProjects.length > 0 && (
                     <div>
                       <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)", marginBottom: 5 }}>
@@ -454,6 +503,48 @@ export function NodesView({
                           ),
                         )}
                       </div>
+                    </div>
+                  )}
+
+                  {/* Collapsible macOS Desktop CUA Permission Drawer — keeps all OS node cards aligned in height */}
+                  {node.platform === "darwin" && (
+                    <div
+                      className="v2-node-cua-accordion"
+                      style={{ marginTop: "auto" }}
+                      data-testid={`node-macos-cua-accordion-${node.id}`}
+                    >
+                      <button
+                        type="button"
+                        className="v2-node-cua-trigger"
+                        aria-expanded={cuaExpanded}
+                        onClick={() =>
+                          setExpandedCuaNodeIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }))
+                        }
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <Monitor size={12} color="var(--accent-primary)" />
+                          <span>macOS 桌面控制权限</span>
+                          <span
+                            data-testid={`node-macos-cua-badge-${node.id}`}
+                            data-cua-status={cuaBadge.status}
+                            className={`ui-badge ${cuaBadge.badgeClass}`}
+                            style={{ fontSize: 10 }}
+                          >
+                            {cuaBadge.label}
+                          </span>
+                        </span>
+                        {cuaExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                      </button>
+                      {cuaExpanded && (
+                        <div style={{ padding: 10, borderTop: "1px solid var(--border-hairline)", background: "var(--bg-surface)" }}>
+                          <MacOsCuaPermissionPanel
+                            hubUrl={hubUrl}
+                            node={node}
+                            compact
+                            onRefreshNodes={onRefreshNodes}
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

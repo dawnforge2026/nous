@@ -1,0 +1,302 @@
+/* ============================================================================
+ * split-view-v2.css — Dual-Pane Split Conversation View & Wave 1 Visual Polish
+ * Imported directly by CenterStage.tsx, SplitSessionPane.tsx, RightInspector.tsx,
+ * and ChildReportCard.tsx so styles load deterministically without editing index.css.
+ * ============================================================================ */
+
+/* ============================================================================
+ * 1. Dual-Pane Split Conversation View
+ * ============================================================================ */
+
+.nous-split-group {
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.nous-split-pane-shell {
+  height: 100%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+/* Subtle active-pane focus indicator only when Split View is open */
+.nous-split-pane-shell[data-split-active="true"]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: transparent;
+  pointer-events: none;
+  z-index: 12;
+  transition: background-color 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-split-pane-shell[data-split-active="true"][data-pane-focused="true"]::before {
+  background: var(--accent-primary);
+}
+
+.nous-split-pane-shell[data-pane="secondary"] {
+  background: var(--bg-canvas);
+}
+
+.nous-split-separator {
+  width: 1px;
+  background: var(--border-strong);
+  position: relative;
+  flex-shrink: 0;
+  outline: none;
+  transition: background-color 140ms ease;
+}
+
+.nous-split-separator::after {
+  content: "";
+  position: absolute;
+  inset: 0 -4px;
+  cursor: col-resize;
+  z-index: 6;
+}
+
+.nous-split-separator:hover,
+.nous-split-separator[data-separator="active"] {
+  background: var(--accent-primary);
+}
+
+/* Slim 34px secondary split pane header strip */
+.nous-split-pane-strip {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-sidebar);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.nous-split-pane-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.nous-split-pane-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.nous-split-pane-bot {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.nous-split-pane-sep {
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.nous-split-pane-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.nous-split-pane-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.nous-split-pane-action-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nous-split-pane-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nous-split-pane-action-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent-primary);
+}
+
+.nous-split-pane-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ============================================================================
+ * 2. Wave 1 Polish — RightInspector 5-Tab Non-Clipping Fit (down to 380px)
+ * ============================================================================ */
+
+.v2-inspector-header.v2-inspector-header-fit {
+  padding-right: 6px;
+  gap: 4px;
+}
+
+.v2-inspector-tablist.v2-inspector-tablist-fit {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.v2-inspector-tablist.v2-inspector-tablist-fit::-webkit-scrollbar {
+  display: none;
+}
+
+.v2-inspector-tab.v2-inspector-tab-fit {
+  flex: 0 0 auto;
+  min-width: auto;
+  overflow: visible;
+  gap: 3px;
+  padding: 0 6px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.v2-inspector-tab.v2-inspector-tab-fit .v2-inspector-tab-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.v2-inspector-tab.v2-inspector-tab-fit .v2-inspector-tab-badge {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-inspector-actions.v2-inspector-actions-fit {
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.v2-inspector-actions.v2-inspector-actions-fit > button {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* ============================================================================
+ * 3. Wave 1 Polish — ChildReportCard Split Action & GFM Table Comfort
+ * ============================================================================ */
+
+.nous-child-report-card {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.nous-child-split-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  color: var(--accent-primary);
+}
+
+.nous-child-split-btn:hover {
+  background: var(--accent-soft);
+}
+
+.nous-child-report-body {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.nous-child-report-body .nous-markdown {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.nous-child-report-body .nous-markdown .md-table-wrap {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.nous-child-report-body .nous-markdown .md-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.nous-child-report-body .nous-markdown table {
+  width: max-content;
+  min-width: 100%;
+  table-layout: auto;
+  border-collapse: collapse;
+}
+
+.nous-child-report-body .nous-markdown th,
+.nous-child-report-body .nous-markdown td {
+  min-width: 96px;
+  max-width: 340px;
+  word-break: normal;
+  overflow-wrap: break-word;
+  hyphens: none;
+  vertical-align: top;
+}
+
+.nous-child-report-body .nous-markdown th {
+  white-space: nowrap;
+}

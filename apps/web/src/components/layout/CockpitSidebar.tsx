@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
   AlertTriangle,
@@ -18,7 +19,6 @@ import {
   Search,
   Server,
   Settings,
-  ShieldAlert,
   Sun,
   X,
 } from "lucide-react";
@@ -40,6 +40,7 @@ import {
   inspectorShortcutLabel,
   macDragRegionProps,
 } from "../../lib/platform.js";
+import { dispatchOpenSplitSession } from "../../hooks/useCockpitNavigation.js";
 import {
   resolveChainAttention,
   type SessionAttentionSummary,
@@ -48,6 +49,7 @@ import {
 import {
   filterActiveFoldedChains,
   foldRolloverChains,
+  formatRelativeTime,
   formatRolloverBadge,
   getSessionDerivedStateMeta,
   getSessionStatusMeta,
@@ -58,6 +60,66 @@ import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+
+export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
+
+export const SIDEBAR_TABS: readonly { id: SidebarTabId; label: string }[] = [
+  { id: "recent", label: "最近" },
+  { id: "workstreams", label: "需求" },
+  { id: "bots", label: "军团" },
+  { id: "projects", label: "项目" },
+];
+
+const SIDEBAR_TAB_STORAGE_KEY = "nous.sidebar.activeTab";
+
+export function readSavedSidebarTab(): SidebarTabId {
+  if (typeof localStorage === "undefined") return "recent";
+  try {
+    const raw = localStorage.getItem(SIDEBAR_TAB_STORAGE_KEY);
+    if (raw === "recent" || raw === "workstreams" || raw === "bots" || raw === "projects") {
+      return raw;
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+  return "recent";
+}
+
+export function saveSidebarTab(tab: SidebarTabId): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(SIDEBAR_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
+/**
+ * Computes deduplicated recent session chains for the "最近" sidebar tab so no logical
+ * lane appears twice when an active workstream is expanded above.
+ */
+export function computeRecentSidebarChains(params: {
+  foldedNonArchivedChains: readonly FoldedSessionChain<SessionSummary>[];
+  tempSessionChains: readonly FoldedSessionChain<SessionSummary>[];
+  excludedLogicalLaneIds?: ReadonlySet<string>;
+}): FoldedSessionChain<SessionSummary>[] {
+  const seen = new Set<string>(params.excludedLogicalLaneIds ?? []);
+  const combined: FoldedSessionChain<SessionSummary>[] = [];
+  const source =
+    params.foldedNonArchivedChains.length > 0
+      ? params.foldedNonArchivedChains
+      : params.tempSessionChains;
+  for (const chain of source) {
+    if (seen.has(chain.logicalLaneId)) continue;
+    seen.add(chain.logicalLaneId);
+    combined.push(chain);
+  }
+  return combined.sort(
+    (a, b) =>
+      Number(Boolean(b.latest.pinned)) - Number(Boolean(a.latest.pinned)) ||
+      b.latest.updatedAt - a.latest.updatedAt,
+  );
+}
 
 /**
  * Pure navigation-mode resolver for the top-left "待你处理" entry:
@@ -139,6 +201,8 @@ export interface CockpitSidebarProps {
   onConnectLocalProfile: (profile: LocalProfileSummary) => Promise<void>;
   onConnectSavedHub: (bookmark: SavedHubBookmark) => Promise<void>;
   onDisconnect: () => Promise<void>;
+  /** Optional override for initial segmented tab (useful for deterministic rendering & tests). */
+  initialTab?: SidebarTabId;
 }
 
 export function CockpitSidebar({
@@ -199,13 +263,14 @@ export function CockpitSidebar({
   onConnectLocalProfile,
   onConnectSavedHub,
   onDisconnect,
+  initialTab,
 }: CockpitSidebarProps) {
+  const [activeTab, setActiveTab] = useState<SidebarTabId>(
+    () => initialTab ?? readSavedSidebarTab(),
+  );
   const [workstreamsExpanded, setWorkstreamsExpanded] = useState(true);
   const [showArchivedWorkstreams, setShowArchivedWorkstreams] = useState(false);
-  const [recentExpanded, setRecentExpanded] = useState(true);
-  const [showAllTempSessions, setShowAllTempSessions] = useState(false);
-  const [botsExpanded, setBotsExpanded] = useState(true);
-  const [projectsExpanded, setProjectsExpanded] = useState(true);
+  const [showAllRecentSessions, setShowAllRecentSessions] = useState(false);
   const [expandedWorkstreamIds, setExpandedWorkstreamIds] = useState<Record<string, boolean>>({});
   const [expandedBotIds, setExpandedBotIds] = useState<Record<string, boolean>>({});
   const [expandedAllBotSessionIds, setExpandedAllBotSessionIds] = useState<Record<string, boolean>>(
@@ -214,12 +279,383 @@ export function CockpitSidebar({
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
 
+  const handleSelectTab = (tab: SidebarTabId) => {
+    setActiveTab(tab);
+    saveSidebarTab(tab);
+  };
+
   const hubNetworkKind = classifyHubNetwork(hubUrl);
   const showPublicHttpWarning =
     hubNetworkKind === "public_http" && httpWarningDismissedFor !== hubUrl;
-  const visibleTempChains = showAllTempSessions
-    ? tempSessionChains
-    : tempSessionChains.slice(0, 6);
+
+  const primaryNewChatBotId = useMemo(() => {
+    if (route.kind === "bot" && bots.some((b) => b.id === route.botId)) {
+      return route.botId;
+    }
+    if (activeSession?.botId && bots.some((b) => b.id === activeSession.botId)) {
+      return activeSession.botId;
+    }
+    return bots[0]?.id ?? null;
+  }, [route, activeSession, bots]);
+
+  const primaryNewChatBot = primaryNewChatBotId ? botById.get(primaryNewChatBotId) ?? null : null;
+
+  // Aggregate Bot attention so the "军团" tab pill surfaces pending attention even on "最近"
+  const aggregateBotsAttention = useMemo(() => {
+    const allBotSessionIds = foldedNonArchivedChains.flatMap((c) => c.allIds);
+    return resolveChainAttention(allBotSessionIds, attentionBySessionId);
+  }, [foldedNonArchivedChains, attentionBySessionId]);
+
+  // Precompute folded chains per active workstream for zero-duplication calculation
+  const workstreamChainsById = useMemo(() => {
+    const map = new Map<string, FoldedSessionChain<SessionSummary>[]>();
+    for (const ws of activeWorkstreams) {
+      const wsRawSessions = nonArchivedSessions.filter((s) => s.workstreamId === ws.id);
+      map.set(ws.id, filterActiveFoldedChains(foldRolloverChains(wsRawSessions)));
+    }
+    return map;
+  }, [activeWorkstreams, nonArchivedSessions]);
+
+  const expandedWorkstreamLaneIds = useMemo(() => {
+    const set = new Set<string>();
+    if (!workstreamsExpanded) return set;
+    for (const ws of activeWorkstreams) {
+      const isActiveSessionWs =
+        route.kind === "session" &&
+        activeSession?.workstreamId === ws.id &&
+        effectiveHighlightedSection === "workstream";
+      const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
+      if (isExpanded) {
+        for (const chain of workstreamChainsById.get(ws.id) ?? []) {
+          set.add(chain.logicalLaneId);
+        }
+      }
+    }
+    return set;
+  }, [
+    workstreamsExpanded,
+    activeWorkstreams,
+    route.kind,
+    activeSession?.workstreamId,
+    effectiveHighlightedSection,
+    expandedWorkstreamIds,
+    workstreamChainsById,
+  ]);
+
+  const recentChains = useMemo(
+    () =>
+      computeRecentSidebarChains({
+        foldedNonArchivedChains,
+        tempSessionChains,
+        excludedLogicalLaneIds: expandedWorkstreamLaneIds,
+      }),
+    [foldedNonArchivedChains, tempSessionChains, expandedWorkstreamLaneIds],
+  );
+
+  const visibleRecentChains = showAllRecentSessions ? recentChains : recentChains.slice(0, 12);
+  const workstreamBadgeCount = totalWorkstreamAttention ?? totalWorkstreamPendingApprovals;
+
+  const renderWorkstreamItem = (ws: WorkstreamSummary) => {
+    const wsChains = workstreamChainsById.get(ws.id) ?? [];
+    const wsAttention = attentionByWorkstreamId?.get(ws.id) ?? null;
+    const wsPendingApprovals = pendingApprovalsByWorkstreamId.get(ws.id) ?? 0;
+    const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
+    const isActiveSessionWs =
+      route.kind === "session" &&
+      activeSession?.workstreamId === ws.id &&
+      effectiveHighlightedSection === "workstream";
+    const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
+    const activeLogicalCount =
+      wsChains.filter((c) => c.latest.status !== "closed").length ||
+      wsChains.length ||
+      ws.activeSessionCount;
+
+    return (
+      <div key={ws.id}>
+        <div
+          className="sidebar-session-row"
+          data-active={isWsActive}
+          style={{ alignItems: "center" }}
+        >
+          {wsChains.length > 0 ? (
+            <button
+              type="button"
+              onClick={() =>
+                setExpandedWorkstreamIds((prev) => ({ ...prev, [ws.id]: !isExpanded }))
+              }
+              aria-label={isExpanded ? `收起 ${ws.title} 阶段会话` : `展开 ${ws.title} 阶段会话`}
+              style={{
+                border: "none",
+                background: "transparent",
+                width: 20,
+                height: 26,
+                padding: 0,
+                cursor: "pointer",
+                color: "var(--text-faint)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+          ) : (
+            <span style={{ width: 20, flexShrink: 0 }} />
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate({ kind: "workstream", workstreamId: ws.id })}
+            title={
+              wsAttention && wsAttention.total > 0
+                ? `${ws.title} · ${wsAttention.breakdownText}`
+                : ws.title
+            }
+            style={{
+              flex: 1,
+              minWidth: 0,
+              border: "none",
+              background: "transparent",
+              padding: "6px 8px 6px 2px",
+              color:
+                isWsActive || isActiveSessionWs ? "var(--text-primary)" : "var(--text-primary)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              fontSize: "var(--font-size-base)",
+              fontWeight: isWsActive ? 600 : isActiveSessionWs ? 550 : 460,
+              cursor: "pointer",
+              textAlign: "left",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+              <Layers
+                size={13}
+                color={
+                  isWsActive || isActiveSessionWs ? "var(--accent-primary)" : "var(--text-muted)"
+                }
+                style={{ flexShrink: 0 }}
+              />
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {ws.title}
+              </span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              {wsAttention && wsAttention.total > 0 ? (
+                <SidebarAttentionBadge
+                  attention={wsAttention}
+                  compact={true}
+                  testId="sidebar-workstream-attention-badge"
+                />
+              ) : wsPendingApprovals > 0 ? (
+                <span
+                  className="ui-badge ui-badge-warn"
+                  style={{
+                    padding: "0 4px",
+                    fontSize: 10,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 2,
+                  }}
+                  title={`${wsPendingApprovals} 条待审批`}
+                >
+                  <span className="status-dot warn" style={{ width: 5, height: 5 }} />
+                  {wsPendingApprovals}
+                </span>
+              ) : null}
+              {activeLogicalCount > 0 && (
+                <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
+                  {activeLogicalCount}
+                </span>
+              )}
+            </span>
+          </button>
+        </div>
+
+        {isExpanded && wsChains.length > 0 && (
+          <div
+            style={{
+              paddingLeft: 14,
+              display: "flex",
+              flexDirection: "column",
+              gap: 1,
+              marginTop: 1,
+            }}
+          >
+            {wsChains.slice(0, 8).map((chain) => {
+              const ss = chain.latest;
+              const active =
+                route.kind === "session" &&
+                effectiveHighlightedSection === "workstream" &&
+                chain.allIds.includes(route.sessionId);
+              const chainAttention = resolveChainAttention(chain.allIds, attentionBySessionId);
+              const hasChainAttention = Boolean(chainAttention && chainAttention.total > 0);
+              const baseDerived = resolveEffectiveDerivedState(ss);
+              const effectiveDerived =
+                hasChainAttention && baseDerived !== "closed" ? "needs_you" : baseDerived;
+              const derivedMeta = getSessionDerivedStateMeta(effectiveDerived);
+              const botName = botById.get(ss.botId)?.name;
+              const hasChainApproval = chain.allIds.some((id) =>
+                pendingApprovalSessionIds.has(id),
+              );
+              const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
+              const wsSessTitle = getSessionDisplayTitle(ss, botName);
+              const statusLabel =
+                hasChainAttention && chainAttention
+                  ? `${derivedMeta.label} (${chainAttention.breakdownText})`
+                  : effectiveDerived === "closed"
+                    ? getSessionStatusMeta(ss.status).label
+                    : derivedMeta.label;
+              const metaParts = [ss.stageTag, botName, formatRelativeTime(ss.updatedAt)].filter(
+                (v): v is string => Boolean(v),
+              );
+
+              return (
+                <button
+                  key={`${ws.id}-${chain.logicalLaneId}`}
+                  type="button"
+                  className="sidebar-nav-item"
+                  data-active={active}
+                  style={{
+                    padding: "5px 8px",
+                    flexDirection: "column",
+                    alignItems: "stretch",
+                    gap: 2,
+                  }}
+                  onClick={(e) => {
+                    if (
+                      (e.metaKey || e.ctrlKey || e.altKey) &&
+                      route.kind === "session" &&
+                      activeSession
+                    ) {
+                      e.preventDefault();
+                      if (!chain.allIds.includes(activeSession.id) && ss.id !== activeSession.id) {
+                        dispatchOpenSplitSession(ss.id);
+                      }
+                      return;
+                    }
+                    onNavigate(
+                      { kind: "session", sessionId: ss.id },
+                      { sidebarSection: "workstream" },
+                    );
+                  }}
+                  title={
+                    chain.rolloverCount > 0
+                      ? `${wsSessTitle} · ${statusLabel} · Gen#${chain.generationIndex} (${rolloverBadge})`
+                      : `${wsSessTitle} · ${statusLabel}`
+                  }
+                >
+                  <span
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                      minWidth: 0,
+                      width: "100%",
+                    }}
+                  >
+                    <span
+                      className={`status-dot ${derivedMeta.dotClass}`}
+                      style={{ width: 6, height: 6, flexShrink: 0 }}
+                      title={statusLabel}
+                    />
+                    <span
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontSize: "var(--font-size-sm)",
+                        fontWeight: active ? 600 : 480,
+                      }}
+                    >
+                      {wsSessTitle}
+                    </span>
+                  </span>
+                  <span
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 4,
+                      paddingLeft: 13,
+                      minWidth: 0,
+                    }}
+                  >
+                    <span
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontSize: "var(--font-size-xs)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      {metaParts.join(" · ")}
+                    </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      {hasChainAttention && chainAttention ? (
+                        <SidebarAttentionBadge
+                          attention={chainAttention}
+                          derivedStateAttr={effectiveDerived}
+                        />
+                      ) : hasChainApproval ? (
+                        <span
+                          className="ui-badge ui-badge-warn"
+                          style={{ padding: "0 4px", fontSize: 10 }}
+                          title="存在待审批操作"
+                        >
+                          待审
+                        </span>
+                      ) : derivedMeta.showPillInSidebar ? (
+                        <span
+                          className={`ui-badge ${derivedMeta.badgeClass}`}
+                          style={{ padding: "0 4px", fontSize: 10 }}
+                          title={statusLabel}
+                        >
+                          {derivedMeta.shortLabel}
+                        </span>
+                      ) : null}
+                      <PlanMiniBadge sess={ss} />
+                      {chain.rolloverCount > 0 && (
+                        <span
+                          className="ui-badge mono"
+                          style={{ padding: "0 4px", fontSize: 10 }}
+                          title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
+                        >
+                          {rolloverBadge}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+            {wsChains.length > 8 && (
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ justifyContent: "flex-start", fontSize: 11, color: "var(--text-muted)" }}
+                onClick={() => onNavigate({ kind: "workstream", workstreamId: ws.id })}
+              >
+                查看全部 {wsChains.length} 条任务链…
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -232,12 +668,12 @@ export function CockpitSidebar({
         minWidth: 0,
       }}
     >
-      {/* Top 48px Brand + Multi-Hub Switcher Popover + Theme/Collapse controls (P1-01, P1-03, PR-C-2) */}
+      {/* Top 48px Brand + Multi-Hub Switcher Popover + Theme/Collapse controls */}
       <div
         className="nous-topbar"
         {...macDragRegionProps(isMacOverlay)}
         style={{
-          paddingLeft: isMacOverlay ? 78 : 10,
+          paddingLeft: isMacOverlay ? 78 : 8,
           paddingRight: 8,
           gap: 4,
         }}
@@ -258,20 +694,20 @@ export function CockpitSidebar({
         />
 
         <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
-          {/* Hide duplicate theme button inside mobile drawer (already in mobile top header, P2-4) */}
           {!isMobileViewport && (
             <>
               <button
                 type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
+                className="nous-icon-btn"
                 onClick={onToggleTheme}
                 title="切换浅色 / 深色主题"
+                aria-label="切换浅色或深色主题"
               >
                 {resolvedTheme === "light" ? <Moon size={14} /> : <Sun size={14} />}
               </button>
               <button
                 type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
+                className="nous-icon-btn"
                 onClick={onHideSidebar}
                 title={`折叠侧边栏 (${formatShortcut("B")})`}
                 aria-label="折叠侧边栏"
@@ -283,7 +719,7 @@ export function CockpitSidebar({
           {isMobileViewport && (
             <button
               type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
+              className="nous-icon-btn"
               onClick={onCloseMobileDrawer}
               aria-label="关闭菜单"
             >
@@ -293,55 +729,140 @@ export function CockpitSidebar({
         </div>
       </div>
 
-      {/* Top Pinned Non-Scrolling Navigation (Search, 待你处理, 需求 / Workstreams) (PR-C-3) */}
+      {/* Top Pinned Controls: + 新建对话, Search / Cmd+K, 待你处理, 4-Tab Segmented Switcher */}
       <div
         style={{
           padding: "8px 8px 8px",
           flexShrink: 0,
           display: "flex",
           flexDirection: "column",
-          gap: 4,
+          gap: 6,
           borderBottom: "1px solid var(--border-hairline)",
         }}
       >
+        {/* Prominent + 新建对话 split button */}
+        <div className="nous-new-chat-split" data-testid="sidebar-new-chat-group">
+          <button
+            id="sidebar-new-chat-btn"
+            type="button"
+            className="nous-new-chat-main"
+            onClick={() => {
+              if (primaryNewChatBotId) {
+                void onCreateSessionForBot(primaryNewChatBotId);
+              } else {
+                onOpenCreateBot();
+              }
+            }}
+            title={
+              primaryNewChatBot
+                ? `与 ${primaryNewChatBot.name} 新建对话 (${formatShortcut("N")})`
+                : "新建 Bot 并开始对话"
+            }
+          >
+            <Plus size={14} style={{ flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              新建对话
+            </span>
+          </button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                className="nous-new-chat-caret"
+                aria-label="选择 Bot 新建对话"
+                title="选择指定 Bot 新建对话"
+              >
+                <ChevronDown size={12} />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={4}>
+                <div
+                  style={{
+                    padding: "4px 8px",
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  选择 Bot 开始对话
+                </div>
+                {bots.map((b) => {
+                  const bNode = nodeById.get(b.defaultNodeId);
+                  return (
+                    <DropdownMenu.Item
+                      key={b.id}
+                      className="radix-menu-item"
+                      onSelect={() => void onCreateSessionForBot(b.id)}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                        <span
+                          className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
+                          style={{ width: 6, height: 6 }}
+                        />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {b.name}
+                        </span>
+                      </span>
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                        {b.defaultModel}
+                      </span>
+                    </DropdownMenu.Item>
+                  );
+                })}
+                {bots.length === 0 && (
+                  <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
+                    暂无可用 Bot
+                  </div>
+                )}
+                <DropdownMenu.Separator
+                  style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                />
+                <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Plus size={12} /> 新建 Bot
+                  </span>
+                </DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
+
+        {/* Search / Cmd+K bar */}
         <button
           id="cmdk-trigger-btn"
           type="button"
           onClick={onOpenCmdk}
           style={{
             width: "100%",
-            height: 32,
-            padding: "0 10px",
+            height: 30,
+            padding: "0 9px",
             borderRadius: "var(--radius-sm)",
             border: "1px solid var(--border-hairline)",
-            background: "var(--bg-surface)",
+            background: "var(--bg-subtle)",
             color: "var(--text-muted)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            fontSize: 12.5,
+            fontSize: "var(--font-size-sm)",
             cursor: "pointer",
-            marginBottom: 2,
+            transition: "border-color var(--duration-fast) ease, background-color var(--duration-fast) ease",
           }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
             <Search size={13} />
-            <span>搜索 / 快捷命令...</span>
+            <span>搜索或命令...</span>
           </span>
-          {!isMobileViewport && (
-            <kbd className="mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
-              {formatShortcut("K")}
-            </kbd>
-          )}
+          {!isMobileViewport && <kbd className="nous-kbd">{formatShortcut("K")}</kbd>}
         </button>
 
-        {/* 待你处理 (Needs You Unified Inbox — opens non-disruptive drawer when inside another route) */}
+        {/* 待你处理 (Needs You Unified Inbox) */}
         <button
           id="nav-inbox"
           type="button"
           className="sidebar-nav-item"
           data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
-          style={{ padding: "6px 10px" }}
+          style={{ padding: "6px 9px" }}
           onClick={() =>
             resolveSidebarInboxClick({
               routeKind: route.kind,
@@ -353,46 +874,61 @@ export function CockpitSidebar({
           }
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-            <Inbox size={15} />
+            <Inbox size={14} style={{ color: "var(--text-muted)" }} />
             <span>待你处理</span>
           </span>
-          {inboxBadgeCount > 0 && <span className="ui-badge ui-badge-danger">{inboxBadgeCount}</span>}
+          {inboxBadgeCount > 0 && (
+            <span className="ui-badge ui-badge-danger" style={{ fontVariantNumeric: "tabular-nums" }}>
+              {inboxBadgeCount}
+            </span>
+          )}
         </button>
 
-        {/* 需求 / Workstreams (Overview & Archive Library) */}
-        <button
-          id="nav-workstreams"
-          type="button"
-          className="sidebar-nav-item"
-          data-active={route.kind === "workstreams"}
-          style={{ padding: "6px 10px" }}
-          onClick={() => onNavigate({ kind: "workstreams" })}
+        {/* 4-Tab Segmented View Switcher: 最近 | 需求 | 军团 | 项目 */}
+        <div
+          className="nous-sidebar-tabs"
+          role="tablist"
+          aria-label="侧边栏视图切换"
+          data-testid="sidebar-view-tabs"
         >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <Layers size={15} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              需求 / Workstreams
-            </span>
-          </span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {(totalWorkstreamAttention ?? totalWorkstreamPendingApprovals) > 0 && (
-              <span
-                className="ui-badge ui-badge-warn"
-                style={{ padding: "0 5px", fontSize: 10.5, display: "inline-flex", alignItems: "center", gap: 2 }}
-                title={`${totalWorkstreamAttention ?? totalWorkstreamPendingApprovals} 条需求相关待你处理`}
+          {SIDEBAR_TABS.map((tab) => {
+            const isSelected = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                data-testid={`sidebar-tab-${tab.id}`}
+                className="nous-segmented-item"
+                data-active={isSelected}
+                onClick={() => handleSelectTab(tab.id)}
               >
-                <ShieldAlert size={10} />
-                {totalWorkstreamAttention ?? totalWorkstreamPendingApprovals}
-              </span>
-            )}
-            <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
-              {activeWorkstreams.length}
-            </span>
-          </span>
-        </button>
+                <span>{tab.label}</span>
+                {tab.id === "workstreams" && workstreamBadgeCount > 0 && (
+                  <span
+                    className="status-dot warn"
+                    style={{ width: 5, height: 5 }}
+                    title={`${workstreamBadgeCount} 条需求待处理`}
+                  />
+                )}
+                {tab.id === "bots" &&
+                  activeTab !== "bots" &&
+                  aggregateBotsAttention &&
+                  aggregateBotsAttention.total > 0 && (
+                    <SidebarAttentionBadge
+                      attention={aggregateBotsAttention}
+                      compact={true}
+                      testId="sidebar-bot-attention-badge"
+                    />
+                  )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      {/* Scrollable Navigation Tree with subtle bottom fade mask (PR-C-3) */}
+      {/* Scrollable Tab Content Area */}
       <div
         className="nous-sidebar-scroll-fade"
         style={{
@@ -404,296 +940,217 @@ export function CockpitSidebar({
           gap: 12,
         }}
       >
-        {/* 1. 进行中需求 (Active Workstreams with folded logical task chains & micro Plan progress) */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "2px 6px 4px",
-              fontSize: 11,
-              fontWeight: 650,
-              color: "var(--text-muted)",
-              letterSpacing: "0.03em",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setWorkstreamsExpanded((v) => !v)}
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                color: "inherit",
-                fontWeight: "inherit",
-                fontSize: "inherit",
-                cursor: "pointer",
-              }}
-            >
-              {workstreamsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <span>进行中需求 ({activeWorkstreams.length})</span>
-            </button>
-            <button
-              id="sidebar-create-workstream-btn"
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, padding: "0 4px" }}
-              onClick={onOpenCreateWorkstream}
-              title="新建需求 / Workstream"
-              aria-label="新建需求 / Workstream"
-            >
-              <Plus size={12} />
-            </button>
-          </div>
-
-          {workstreamsExpanded && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              {activeWorkstreams.map((ws) => {
-                const wsRawSessions = nonArchivedSessions.filter((s) => s.workstreamId === ws.id);
-                const wsChains = filterActiveFoldedChains(foldRolloverChains(wsRawSessions));
-                const wsAttention = attentionByWorkstreamId?.get(ws.id) ?? null;
-                const wsPendingApprovals = pendingApprovalsByWorkstreamId.get(ws.id) ?? 0;
-                const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
-                const isActiveSessionWs =
-                  route.kind === "session" &&
-                  activeSession?.workstreamId === ws.id &&
-                  effectiveHighlightedSection === "workstream";
-                const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
-                const activeLogicalCount =
-                  wsChains.filter((c) => c.latest.status !== "closed").length ||
-                  wsChains.length ||
-                  ws.activeSessionCount;
-
-                return (
-                  <div key={ws.id}>
-                    <div
-                      className="sidebar-session-row"
-                      data-active={isWsActive}
-                      style={{ alignItems: "center" }}
+        {/* TAB 1: 最近 (Active Workstreams compactly + Deduplicated Recent Folded Chains) */}
+        {activeTab === "recent" && (
+          <>
+            {activeWorkstreams.length > 0 && (
+              <div data-testid="sidebar-recent-workstreams">
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    padding: "2px 6px 4px",
+                    fontSize: "var(--font-size-xs)",
+                    fontWeight: 600,
+                    color: "var(--text-muted)",
+                    letterSpacing: "0.02em",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setWorkstreamsExpanded((v) => !v)}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      color: "inherit",
+                      fontWeight: "inherit",
+                      fontSize: "inherit",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {workstreamsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    <span>进行中需求 ({activeWorkstreams.length})</span>
+                  </button>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                    <button
+                      id="nav-workstreams"
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{ height: 20, padding: "0 5px", fontSize: 10.5 }}
+                      onClick={() => onNavigate({ kind: "workstreams" })}
+                      title="查看全部需求总览"
                     >
-                      {wsChains.length > 0 ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedWorkstreamIds((prev) => ({ ...prev, [ws.id]: !isExpanded }))
-                          }
-                          aria-label={isExpanded ? `收起 ${ws.title} 阶段会话` : `展开 ${ws.title} 阶段会话`}
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            width: 19,
-                            height: 24,
-                            padding: 0,
-                            cursor: "pointer",
-                            color: "var(--text-faint)",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        </button>
-                      ) : (
-                        <span style={{ width: 19, flexShrink: 0 }} />
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onNavigate({ kind: "workstream", workstreamId: ws.id })}
-                        title={
-                          wsAttention && wsAttention.total > 0
-                            ? `${ws.title} · ${wsAttention.breakdownText}`
-                            : ws.title
-                        }
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          border: "none",
-                          background: "transparent",
-                          padding: "6px 8px 6px 3px",
-                          color: isWsActive || isActiveSessionWs ? "var(--accent-primary)" : "var(--text-primary)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 6,
-                          fontSize: 13,
-                          fontWeight: isWsActive ? 600 : isActiveSessionWs ? 550 : 450,
-                          cursor: "pointer",
-                          textAlign: "left",
-                        }}
-                      >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                          <Layers
-                            size={13}
-                            color={isWsActive || isActiveSessionWs ? "var(--accent-primary)" : "var(--text-muted)"}
-                            style={{ flexShrink: 0 }}
-                          />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {ws.title}
-                          </span>
-                        </span>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                          {wsAttention && wsAttention.total > 0 ? (
-                            <SidebarAttentionBadge
-                              attention={wsAttention}
-                              compact={true}
-                              testId="sidebar-workstream-attention-badge"
-                            />
-                          ) : wsPendingApprovals > 0 ? (
-                            <span
-                              className="ui-badge ui-badge-warn"
-                              style={{ padding: "0 4px", fontSize: 10, display: "inline-flex", alignItems: "center", gap: 2 }}
-                              title={`${wsPendingApprovals} 条待审批`}
-                            >
-                              <span className="status-dot warn" style={{ width: 5, height: 5 }} />
-                              {wsPendingApprovals}
-                            </span>
-                          ) : null}
-                          {activeLogicalCount > 0 && (
-                            <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
-                              {activeLogicalCount}
-                            </span>
-                          )}
-                        </span>
-                      </button>
-                    </div>
-
-                    {isExpanded && wsChains.length > 0 && (
-                      <div style={{ paddingLeft: 18, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
-                        {wsChains.slice(0, 8).map((chain) => {
-                          const ss = chain.latest;
-                          const active =
-                            route.kind === "session" &&
-                            effectiveHighlightedSection === "workstream" &&
-                            chain.allIds.includes(route.sessionId);
-                          const chainAttention = resolveChainAttention(
-                            chain.allIds,
-                            attentionBySessionId,
-                          );
-                          const hasChainAttention = Boolean(chainAttention && chainAttention.total > 0);
-                          const baseDerived = resolveEffectiveDerivedState(ss);
-                          const effectiveDerived =
-                            hasChainAttention && baseDerived !== "closed" ? "needs_you" : baseDerived;
-                          const derivedMeta = getSessionDerivedStateMeta(effectiveDerived);
-                          const botName = botById.get(ss.botId)?.name;
-                          const hasChainApproval = chain.allIds.some((id) =>
-                            pendingApprovalSessionIds.has(id),
-                          );
-                          const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
-                          const wsSessTitle = getSessionDisplayTitle(ss, botName);
-                          const statusLabel =
-                            hasChainAttention && chainAttention
-                              ? `${derivedMeta.label} (${chainAttention.breakdownText})`
-                              : effectiveDerived === "closed"
-                                ? getSessionStatusMeta(ss.status).label
-                                : derivedMeta.label;
-                          return (
-                            <button
-                              key={`${ws.id}-${chain.logicalLaneId}`}
-                              type="button"
-                              className="sidebar-nav-item"
-                              data-active={active}
-                              style={{ padding: "5px 8px", fontSize: 12, justifyContent: "space-between", gap: 6 }}
-                              onClick={() =>
-                                onNavigate(
-                                  { kind: "session", sessionId: ss.id },
-                                  { sidebarSection: "workstream" },
-                                )
-                              }
-                              title={
-                                chain.rolloverCount > 0
-                                  ? `${wsSessTitle} · ${statusLabel} · Gen#${chain.generationIndex} (${rolloverBadge})`
-                                  : `${wsSessTitle} · ${statusLabel}`
-                              }
-                            >
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                                <span
-                                  className={`status-dot ${derivedMeta.dotClass}`}
-                                  style={{ flexShrink: 0 }}
-                                  title={statusLabel}
-                                />
-                                {ss.stageTag && (
-                                  <span
-                                    className="ui-badge"
-                                    style={{ padding: "0 4px", fontSize: 10, flexShrink: 0 }}
-                                  >
-                                    {ss.stageTag}
-                                  </span>
-                                )}
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                  {wsSessTitle}
-                                </span>
-                              </span>
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                                {hasChainAttention && chainAttention ? (
-                                  <SidebarAttentionBadge
-                                    attention={chainAttention}
-                                    derivedStateAttr={effectiveDerived}
-                                  />
-                                ) : hasChainApproval ? (
-                                  <span
-                                    className="ui-badge ui-badge-warn"
-                                    style={{ padding: "0 4px", fontSize: 10 }}
-                                    title="存在待审批操作"
-                                  >
-                                    待审
-                                  </span>
-                                ) : derivedMeta.showPillInSidebar ? (
-                                  <span
-                                    className={`ui-badge ${derivedMeta.badgeClass}`}
-                                    style={{ padding: "0 4px", fontSize: 10 }}
-                                    title={statusLabel}
-                                  >
-                                    {derivedMeta.shortLabel}
-                                  </span>
-                                ) : null}
-                                <PlanMiniBadge sess={ss} />
-                                {chain.rolloverCount > 0 && (
-                                  <span
-                                    className="ui-badge mono"
-                                    style={{ padding: "0 4px", fontSize: 10 }}
-                                    title={`同 Bot 上下文滚新 ${chain.rolloverCount} 次 · 当前 Gen#${chain.generationIndex}（共 ${chain.segmentCount} 代会话）`}
-                                  >
-                                    {rolloverBadge}
-                                  </span>
-                                )}
-                              </span>
-                            </button>
-                          );
-                        })}
-                        {wsChains.length > 8 && (
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-ghost ui-btn-xs"
-                            style={{ justifyContent: "flex-start", fontSize: 11, color: "var(--text-muted)" }}
-                            onClick={() => onNavigate({ kind: "workstream", workstreamId: ws.id })}
-                          >
-                            查看全部 {wsChains.length} 条任务链…
-                          </button>
-                        )}
-                      </div>
-                    )}
+                      总览
+                    </button>
+                    <button
+                      id="sidebar-create-workstream-btn"
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{ height: 20, width: 20, padding: 0 }}
+                      onClick={onOpenCreateWorkstream}
+                      title="新建需求 / Workstream"
+                      aria-label="新建需求 / Workstream"
+                    >
+                      <Plus size={12} />
+                    </button>
                   </div>
-                );
-              })}
+                </div>
+
+                {workstreamsExpanded && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    {activeWorkstreams.map(renderWorkstreamItem)}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div data-testid="sidebar-recent-sessions">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  padding: "2px 6px 4px",
+                  fontSize: "var(--font-size-xs)",
+                  fontWeight: 600,
+                  color: "var(--text-muted)",
+                  letterSpacing: "0.02em",
+                }}
+              >
+                <span>最近对话 ({recentChains.length})</span>
+                {activeWorkstreams.length === 0 && (
+                  <button
+                    id="sidebar-create-workstream-btn"
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 20, padding: "0 5px", fontSize: 10.5 }}
+                    onClick={onOpenCreateWorkstream}
+                    title="新建需求 / Workstream"
+                    aria-label="新建需求 / Workstream"
+                  >
+                    <Plus size={11} /> 需求
+                  </button>
+                )}
+              </div>
+
+              {visibleRecentChains.length > 0 ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  {visibleRecentChains.map((chain) => {
+                    const sess = chain.latest;
+                    return (
+                      <SidebarSessionRow
+                        key={`recent-${chain.logicalLaneId}`}
+                        chain={chain}
+                        section={sess.workstreamId ? "workstream" : "temp"}
+                        showBotBadge={true}
+                        active={
+                          route.kind === "session" && chain.allIds.includes(route.sessionId)
+                        }
+                        activePrimarySessionId={activeSession?.id ?? null}
+                        isSessionRoute={route.kind === "session"}
+                        botName={botById.get(sess.botId)?.name}
+                        attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
+                        isRenaming={renamingSessionId === sess.id}
+                        renameDraft={renameDraft}
+                        onChangeRenameDraft={onChangeRenameDraft}
+                        onStartRename={onStartRename}
+                        onCancelRename={onCancelRename}
+                        onCommitRename={onCommitRename}
+                        onNavigate={onNavigate}
+                        onTogglePin={onTogglePinSession}
+                        onArchive={onArchiveSession}
+                        onDelete={onDeleteSession}
+                      />
+                    );
+                  })}
+                  {recentChains.length > 12 && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      style={{
+                        justifyContent: "flex-start",
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        paddingLeft: 8,
+                        marginTop: 2,
+                      }}
+                      onClick={() => setShowAllRecentSessions((v) => !v)}
+                    >
+                      {showAllRecentSessions
+                        ? "收起较早对话"
+                        : `展开剩余 ${recentChains.length - 12} 条`}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    padding: "16px 10px",
+                    textAlign: "center",
+                    fontSize: "var(--font-size-sm)",
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  暂无最近对话，点击上方「新建对话」开始
+                </div>
+              )}
+            </div>
+          </>
+        )}
+
+        {/* TAB 2: 需求 (Active + Archived Workstreams + Overview Link) */}
+        {activeTab === "workstreams" && (
+          <div data-testid="sidebar-workstreams-panel" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <button
+                id="nav-workstreams"
+                type="button"
+                className="sidebar-nav-item"
+                data-active={route.kind === "workstreams"}
+                style={{ flex: 1, padding: "6px 9px", fontSize: "var(--font-size-sm)" }}
+                onClick={() => onNavigate({ kind: "workstreams" })}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                  <Layers size={13} />
+                  <span>查看需求总览</span>
+                </span>
+                <span className="ui-badge" style={{ padding: "0 5px", fontSize: 10.5 }}>
+                  {activeWorkstreams.length}
+                </span>
+              </button>
+              <button
+                id="sidebar-create-workstream-btn"
+                type="button"
+                className="nous-icon-btn"
+                onClick={onOpenCreateWorkstream}
+                title="新建需求 / Workstream"
+                aria-label="新建需求 / Workstream"
+              >
+                <Plus size={14} />
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              {activeWorkstreams.map(renderWorkstreamItem)}
 
               {activeWorkstreams.length === 0 && (
                 <button
                   type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  className="ui-btn ui-btn-ghost ui-btn-sm"
                   style={{ justifyContent: "flex-start" }}
                   onClick={onOpenCreateWorkstream}
                 >
-                  <Plus size={12} /> 新建第一个需求
+                  <Plus size={13} /> 新建第一个需求
                 </button>
               )}
 
               {archivedWorkstreams.length > 0 && (
-                <div style={{ marginTop: 2 }}>
+                <div style={{ marginTop: 6 }}>
                   <button
                     type="button"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -713,22 +1170,41 @@ export function CockpitSidebar({
                     {showArchivedWorkstreams ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                   </button>
                   {showArchivedWorkstreams && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 1, marginTop: 2, paddingLeft: 6 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 1,
+                        marginTop: 2,
+                        paddingLeft: 6,
+                      }}
+                    >
                       {archivedWorkstreams.map((ws) => {
-                        const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
+                        const isWsActive =
+                          route.kind === "workstream" && route.workstreamId === ws.id;
                         return (
                           <button
                             key={ws.id}
                             type="button"
                             className="sidebar-nav-item"
                             data-active={isWsActive}
-                            style={{ padding: "5px 8px", fontSize: 12, opacity: isWsActive ? 1 : 0.72 }}
+                            style={{
+                              padding: "5px 8px",
+                              fontSize: 12,
+                              opacity: isWsActive ? 1 : 0.72,
+                            }}
                             onClick={() => onNavigate({ kind: "workstream", workstreamId: ws.id })}
                             title={ws.title}
                           >
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                               <Archive size={11} style={{ flexShrink: 0 }} />
-                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              <span
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
                                 {ws.title}
                               </span>
                             </span>
@@ -740,136 +1216,35 @@ export function CockpitSidebar({
                 </div>
               )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        {/* 2. 临时对话 Section — ONLY unbound (`workstreamId == null`) folded chains (PR-C-3) */}
-        {tempSessionChains.length > 0 && (
-          <div>
+        {/* TAB 3: 军团 (Bots List + Quick New Chat + Expandable Bot Sessions) */}
+        {activeTab === "bots" && (
+          <div data-testid="sidebar-bots-panel" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div
               style={{
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                padding: "2px 6px 4px",
-                fontSize: 11,
-                fontWeight: 650,
+                padding: "2px 6px 2px",
+                fontSize: "var(--font-size-xs)",
+                fontWeight: 600,
                 color: "var(--text-muted)",
-                letterSpacing: "0.03em",
               }}
             >
+              <span>BOTS 军团 ({bots.length})</span>
               <button
                 type="button"
-                onClick={() => setRecentExpanded((v) => !v)}
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  padding: 0,
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 4,
-                  color: "inherit",
-                  fontWeight: "inherit",
-                  fontSize: "inherit",
-                  cursor: "pointer",
-                }}
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 22, padding: "0 5px", fontSize: 11 }}
+                onClick={onOpenCreateBot}
+                title="新建 Bot"
               >
-                {recentExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                <span>临时对话 ({tempSessionChains.length})</span>
+                <Plus size={12} /> 新建
               </button>
             </div>
-            {recentExpanded && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                {visibleTempChains.map((chain) => {
-                  const sess = chain.latest;
-                  return (
-                    <SidebarSessionRow
-                      key={`temp-${chain.logicalLaneId}`}
-                      chain={chain}
-                      section="temp"
-                      showBotBadge={true}
-                      active={
-                        route.kind === "session" &&
-                        effectiveHighlightedSection === "temp" &&
-                        chain.allIds.includes(route.sessionId)
-                      }
-                      botName={botById.get(sess.botId)?.name}
-                      attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
-                      isRenaming={renamingSessionId === sess.id}
-                      renameDraft={renameDraft}
-                      onChangeRenameDraft={onChangeRenameDraft}
-                      onStartRename={onStartRename}
-                      onCancelRename={onCancelRename}
-                      onCommitRename={onCommitRename}
-                      onNavigate={onNavigate}
-                      onTogglePin={onTogglePinSession}
-                      onArchive={onArchiveSession}
-                      onDelete={onDeleteSession}
-                    />
-                  );
-                })}
-                {tempSessionChains.length > 6 && (
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-ghost ui-btn-xs"
-                    style={{ justifyContent: "flex-start", fontSize: 11, color: "var(--text-muted)", paddingLeft: 8 }}
-                    onClick={() => setShowAllTempSessions((v) => !v)}
-                  >
-                    {showAllTempSessions
-                      ? "收起临时对话"
-                      : `展开剩余 ${tempSessionChains.length - 6} 条`}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        )}
 
-        {/* 3. BOTS 军团 Section — folded chains matching BotHub count + expandable overflow (PR-A-P0-3, PR-C-3) */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "2px 6px 4px",
-              fontSize: 11,
-              fontWeight: 650,
-              color: "var(--text-muted)",
-              letterSpacing: "0.03em",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setBotsExpanded((v) => !v)}
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 4,
-                color: "inherit",
-                fontWeight: "inherit",
-                fontSize: "inherit",
-                cursor: "pointer",
-              }}
-            >
-              {botsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <span>BOTS 军团 ({bots.length})</span>
-            </button>
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, padding: "0 4px" }}
-              onClick={onOpenCreateBot}
-              title="新建 Bot"
-            >
-              <Plus size={12} />
-            </button>
-          </div>
-
-          {botsExpanded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {bots.map((bot) => {
                 const bNode = nodeById.get(bot.defaultNodeId);
@@ -879,17 +1254,16 @@ export function CockpitSidebar({
                 ).length;
                 const botAllIds = botChains.flatMap((c) => c.allIds);
                 const botAttention = resolveChainAttention(botAllIds, attentionBySessionId);
-                let attentionChainCount = 0;
+                let waitingCount = 0;
                 for (const chain of botChains) {
                   const chainAttn = resolveChainAttention(chain.allIds, attentionBySessionId);
                   if (
                     (chainAttn && chainAttn.total > 0) ||
                     resolveEffectiveDerivedState(chain.latest) === "needs_you"
                   ) {
-                    attentionChainCount += 1;
+                    waitingCount += 1;
                   }
                 }
-                const waitingCount = attentionChainCount;
                 const interruptedCount = botChains.filter(
                   (c) => c.latest.status === "interrupted_unknown",
                 ).length;
@@ -900,7 +1274,7 @@ export function CockpitSidebar({
                   effectiveHighlightedSection === "bot";
                 const isExpanded = expandedBotIds[bot.id] ?? isActiveSessionBot;
                 const showAllForBot = Boolean(expandedAllBotSessionIds[bot.id]);
-                const displayedBotChains = showAllForBot ? botChains : botChains.slice(0, 5);
+                const displayedBotChains = showAllForBot ? botChains : botChains.slice(0, 6);
                 const dotClass =
                   waitingCount > 0
                     ? "warn"
@@ -929,8 +1303,8 @@ export function CockpitSidebar({
                           style={{
                             border: "none",
                             background: "transparent",
-                            width: 19,
-                            height: 24,
+                            width: 20,
+                            height: 26,
                             padding: 0,
                             cursor: "pointer",
                             color: "var(--text-faint)",
@@ -943,7 +1317,7 @@ export function CockpitSidebar({
                           {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                         </button>
                       ) : (
-                        <span style={{ width: 19, flexShrink: 0 }} />
+                        <span style={{ width: 20, flexShrink: 0 }} />
                       )}
 
                       <button
@@ -957,21 +1331,27 @@ export function CockpitSidebar({
                           minWidth: 0,
                           border: "none",
                           background: "transparent",
-                          padding: "6px 6px 6px 3px",
-                          color: isBotRoute || isActiveSessionBot ? "var(--accent-primary)" : "var(--text-primary)",
+                          padding: "6px 6px 6px 2px",
+                          color: "var(--text-primary)",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: 6,
-                          fontSize: 13,
-                          fontWeight: isBotRoute ? 600 : isActiveSessionBot ? 550 : 450,
+                          fontSize: "var(--font-size-base)",
+                          fontWeight: isBotRoute ? 600 : isActiveSessionBot ? 550 : 460,
                           cursor: "pointer",
                           textAlign: "left",
                         }}
                       >
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                          <span className={`status-dot ${dotClass}`} />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span className={`status-dot ${dotClass}`} style={{ width: 6, height: 6 }} />
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
                             {bot.name}
                           </span>
                         </span>
@@ -1003,7 +1383,7 @@ export function CockpitSidebar({
                         <button
                           type="button"
                           className="ui-btn ui-btn-ghost ui-btn-xs"
-                          style={{ height: 20, width: 20, padding: 0 }}
+                          style={{ height: 24, width: 24, padding: 0 }}
                           title={`与 ${bot.name} 新建对话`}
                           aria-label={`与 ${bot.name} 新建对话`}
                           onClick={(e) => {
@@ -1017,7 +1397,15 @@ export function CockpitSidebar({
                     </div>
 
                     {isExpanded && botChains.length > 0 && (
-                      <div style={{ paddingLeft: 14, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
+                      <div
+                        style={{
+                          paddingLeft: 12,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 2,
+                          marginTop: 2,
+                        }}
+                      >
                         {displayedBotChains.map((chain) => {
                           const sess = chain.latest;
                           return (
@@ -1030,6 +1418,8 @@ export function CockpitSidebar({
                                 effectiveHighlightedSection === "bot" &&
                                 chain.allIds.includes(route.sessionId)
                               }
+                              activePrimarySessionId={activeSession?.id ?? null}
+                              isSessionRoute={route.kind === "session"}
                               botName={botById.get(sess.botId)?.name}
                               attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
                               isRenaming={renamingSessionId === sess.id}
@@ -1045,11 +1435,16 @@ export function CockpitSidebar({
                             />
                           );
                         })}
-                        {botChains.length > 5 && (
+                        {botChains.length > 6 && (
                           <button
                             type="button"
                             className="ui-btn ui-btn-ghost ui-btn-xs"
-                            style={{ justifyContent: "flex-start", fontSize: 11, color: "var(--text-muted)", paddingLeft: 8 }}
+                            style={{
+                              justifyContent: "flex-start",
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              paddingLeft: 8,
+                            }}
                             onClick={() =>
                               setExpandedAllBotSessionIds((prev) => ({
                                 ...prev,
@@ -1057,7 +1452,9 @@ export function CockpitSidebar({
                               }))
                             }
                           >
-                            {showAllForBot ? "收起多余会话" : `展开剩余 ${botChains.length - 5} 条`}
+                            {showAllForBot
+                              ? "收起多余会话"
+                              : `展开剩余 ${botChains.length - 6} 条`}
                           </button>
                         )}
                       </div>
@@ -1069,62 +1466,43 @@ export function CockpitSidebar({
               {bots.length === 0 && (
                 <button
                   type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  className="ui-btn ui-btn-ghost ui-btn-sm"
                   style={{ justifyContent: "flex-start" }}
                   onClick={onOpenCreateBot}
                 >
-                  <Plus size={12} /> 新建第一个 Bot
+                  <Plus size={13} /> 新建第一个 Bot
                 </button>
               )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
-        {/* 4. PROJECTS 项目 Section (equal-width chevron spacer for vertical title alignment, folded sessions) */}
-        <div>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "2px 6px 4px",
-              fontSize: 11,
-              fontWeight: 650,
-              color: "var(--text-muted)",
-              letterSpacing: "0.03em",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setProjectsExpanded((v) => !v)}
+        {/* TAB 4: 项目 (Git Repositories + Expandable Project Sessions) */}
+        {activeTab === "projects" && (
+          <div data-testid="sidebar-projects-panel" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div
               style={{
-                border: "none",
-                background: "transparent",
-                padding: 0,
-                display: "inline-flex",
+                display: "flex",
                 alignItems: "center",
-                gap: 4,
-                color: "inherit",
-                fontWeight: "inherit",
-                fontSize: "inherit",
-                cursor: "pointer",
+                justifyContent: "space-between",
+                padding: "2px 6px 2px",
+                fontSize: "var(--font-size-xs)",
+                fontWeight: 600,
+                color: "var(--text-muted)",
               }}
             >
-              {projectsExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <span>PROJECTS 项目 ({projects.length})</span>
-            </button>
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              style={{ height: 20, padding: "0 4px" }}
-              onClick={onOpenCreateProject}
-              title="添加 Git 项目仓库"
-            >
-              <Plus size={12} />
-            </button>
-          </div>
+              <span>项目仓库 ({projects.length})</span>
+              <button
+                type="button"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 22, padding: "0 5px", fontSize: 11 }}
+                onClick={onOpenCreateProject}
+                title="添加 Git 项目仓库"
+              >
+                <Plus size={12} /> 添加
+              </button>
+            </div>
 
-          {projectsExpanded && (
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
               {projects.map((proj) => {
                 const projChains = filterActiveFoldedChains(
@@ -1157,8 +1535,8 @@ export function CockpitSidebar({
                           style={{
                             border: "none",
                             background: "transparent",
-                            width: 19,
-                            height: 24,
+                            width: 20,
+                            height: 26,
                             padding: 0,
                             cursor: "pointer",
                             color: "var(--text-faint)",
@@ -1171,7 +1549,7 @@ export function CockpitSidebar({
                           {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                         </button>
                       ) : (
-                        <span style={{ width: 19, flexShrink: 0 }} />
+                        <span style={{ width: 20, flexShrink: 0 }} />
                       )}
                       <button
                         type="button"
@@ -1181,14 +1559,14 @@ export function CockpitSidebar({
                           minWidth: 0,
                           border: "none",
                           background: "transparent",
-                          padding: "6px 8px 6px 3px",
-                          color: isProjActive ? "var(--accent-primary)" : "var(--text-primary)",
+                          padding: "6px 8px 6px 2px",
+                          color: "var(--text-primary)",
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: 6,
-                          fontSize: 13,
-                          fontWeight: isProjActive ? 600 : 450,
+                          fontSize: "var(--font-size-base)",
+                          fontWeight: isProjActive ? 600 : 460,
                           cursor: "pointer",
                           textAlign: "left",
                         }}
@@ -1199,7 +1577,13 @@ export function CockpitSidebar({
                             color={nodeOnline ? "var(--accent-teal)" : "var(--text-faint)"}
                             style={{ flexShrink: 0 }}
                           />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
                             {proj.name}
                           </span>
                         </span>
@@ -1226,7 +1610,15 @@ export function CockpitSidebar({
                     </div>
 
                     {isExpanded && projChains.length > 0 && (
-                      <div style={{ paddingLeft: 18, display: "flex", flexDirection: "column", gap: 1, marginTop: 1 }}>
+                      <div
+                        style={{
+                          paddingLeft: 14,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 1,
+                          marginTop: 1,
+                        }}
+                      >
                         {projChains.slice(0, 6).map((chain) => {
                           const ps = chain.latest;
                           const active =
@@ -1237,10 +1629,14 @@ export function CockpitSidebar({
                             chain.allIds,
                             attentionBySessionId,
                           );
-                          const hasChainAttention = Boolean(chainAttention && chainAttention.total > 0);
+                          const hasChainAttention = Boolean(
+                            chainAttention && chainAttention.total > 0,
+                          );
                           const baseDerived = resolveEffectiveDerivedState(ps);
                           const effectiveDerived =
-                            hasChainAttention && baseDerived !== "closed" ? "needs_you" : baseDerived;
+                            hasChainAttention && baseDerived !== "closed"
+                              ? "needs_you"
+                              : baseDerived;
                           const derivedMeta = getSessionDerivedStateMeta(effectiveDerived);
                           const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
                           const projSessLabel = ps.branchName || getSessionDisplayTitle(ps);
@@ -1256,13 +1652,32 @@ export function CockpitSidebar({
                               type="button"
                               className="sidebar-nav-item"
                               data-active={active}
-                              style={{ padding: "5px 8px", fontSize: 12, justifyContent: "space-between", gap: 6 }}
-                              onClick={() =>
+                              style={{
+                                padding: "5px 8px",
+                                fontSize: 12,
+                                justifyContent: "space-between",
+                                gap: 6,
+                              }}
+                              onClick={(e) => {
+                                if (
+                                  (e.metaKey || e.ctrlKey || e.altKey) &&
+                                  route.kind === "session" &&
+                                  activeSession
+                                ) {
+                                  e.preventDefault();
+                                  if (
+                                    !chain.allIds.includes(activeSession.id) &&
+                                    ps.id !== activeSession.id
+                                  ) {
+                                    dispatchOpenSplitSession(ps.id);
+                                  }
+                                  return;
+                                }
                                 onNavigate(
                                   { kind: "session", sessionId: ps.id },
                                   { sidebarSection: "project" },
-                                )
-                              }
+                                );
+                              }}
                               title={
                                 chain.rolloverCount > 0
                                   ? `${projSessLabel} · ${statusLabel} · Gen#${chain.generationIndex} (${rolloverBadge})`
@@ -1272,13 +1687,17 @@ export function CockpitSidebar({
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                                 <span
                                   className={`status-dot ${derivedMeta.dotClass}`}
-                                  style={{ flexShrink: 0 }}
+                                  style={{ width: 6, height: 6, flexShrink: 0 }}
                                   title={statusLabel}
                                 />
                                 <GitBranch size={11} style={{ flexShrink: 0 }} />
                                 <span
                                   className="mono"
-                                  style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                                  style={{
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
                                 >
                                   {projSessLabel}
                                 </span>
@@ -1312,159 +1731,185 @@ export function CockpitSidebar({
 
               <button
                 type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
+                className="ui-btn ui-btn-ghost ui-btn-sm"
                 style={{ justifyContent: "flex-start", marginTop: 2 }}
                 onClick={onOpenCreateProject}
               >
-                <Plus size={12} /> 添加项目 / 仓库
+                <Plus size={13} /> 添加项目 / 仓库
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Contextual Alerts Above Footer (Public HTTP warning, Browser Takeover ONLY when pendingTakeoverCount > 0) */}
+      {(showPublicHttpWarning || pendingTakeoverCount > 0) && (
+        <div
+          style={{
+            padding: "6px 8px 4px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+            flexShrink: 0,
+            borderTop: "1px solid var(--border-hairline)",
+          }}
+        >
+          {showPublicHttpWarning && (
+            <div
+              style={{
+                padding: "4px 6px 4px 8px",
+                borderRadius: "var(--radius-sm)",
+                background: "var(--status-warn-bg)",
+                color: "var(--status-warn)",
+                fontSize: "var(--font-size-xs)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 5,
+              }}
+              title="当前为公网明文 HTTP 连接；建议启用 HTTPS 反代或 Tailscale"
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                <AlertTriangle size={11} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  公网明文 HTTP
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label="关闭明文警告"
+                onClick={() => setHttpWarningDismissedFor(hubUrl)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "inherit",
+                  cursor: "pointer",
+                  padding: 1,
+                  display: "inline-flex",
+                }}
+              >
+                <X size={11} />
               </button>
             </div>
           )}
-        </div>
-      </div>
 
-      {/* Bottom Utility Dock (Browser, Observatory, Nodes Status, Settings — all with active highlight styling) */}
+          {pendingTakeoverCount > 0 && (
+            <button
+              id="nav-browser"
+              type="button"
+              data-testid="sidebar-browser-takeover-alert"
+              data-active={route.kind === "browser"}
+              onClick={() => onNavigate({ kind: "browser" })}
+              title="存在等待人工接管的远端浏览器页面，点击前往处理"
+              style={{
+                width: "100%",
+                height: 28,
+                padding: "0 9px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid color-mix(in srgb, var(--status-warn) 32%, transparent)",
+                background: "var(--status-warn-bg)",
+                color: "var(--status-warn)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                fontSize: "var(--font-size-xs)",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <Globe size={12} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  浏览器待接管
+                </span>
+              </span>
+              <span
+                className="ui-badge ui-badge-warn"
+                style={{ padding: "0 5px", minWidth: 16, textAlign: "center", flexShrink: 0 }}
+              >
+                {pendingTakeoverCount}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Ultra-Clean Single-Row 36px Footer: [● 3/3 节点] + [观测] + [设置] */}
       <div
+        data-testid="sidebar-footer-strip"
         style={{
+          height: 36,
+          minHeight: 36,
           borderTop: "1px solid var(--border-hairline)",
-          padding: "8px 8px 10px",
+          padding: "0 6px",
           display: "flex",
-          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "space-between",
           gap: 4,
           flexShrink: 0,
         }}
       >
-        {/* P1-04: Dismissible warning ONLY for public_http — ZERO permanent orange bar for RFC1918 LAN / Tailscale */}
-        {showPublicHttpWarning && (
-          <div
-            style={{
-              padding: "4px 6px 4px 8px",
-              borderRadius: 7,
-              background: "var(--status-warn-bg)",
-              color: "var(--status-warn)",
-              fontSize: 11,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 5,
-            }}
-            title="当前为公网明文 HTTP 连接；建议启用 HTTPS 反代或 Tailscale"
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-              <AlertTriangle size={11} style={{ flexShrink: 0 }} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                公网明文 HTTP
-              </span>
-            </span>
-            <button
-              type="button"
-              aria-label="关闭明文警告"
-              onClick={() => setHttpWarningDismissedFor(hubUrl)}
-              style={{
-                border: "none",
-                background: "transparent",
-                color: "inherit",
-                cursor: "pointer",
-                padding: 1,
-                display: "inline-flex",
-              }}
-            >
-              <X size={11} />
-            </button>
-          </div>
-        )}
+        <button
+          id="nav-nodes-pill"
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          data-active={route.kind === "nodes"}
+          style={{
+            height: 28,
+            padding: "0 7px",
+            minWidth: 0,
+            justifyContent: "flex-start",
+            background: route.kind === "nodes" ? "var(--bg-active)" : undefined,
+            color: route.kind === "nodes" ? "var(--text-primary)" : "var(--text-secondary)",
+            fontWeight: route.kind === "nodes" ? 600 : 500,
+          }}
+          title={
+            hubNetworkKind === "private_lan"
+              ? `局域网直连 · ${hubUrl}`
+              : `Hub 地址 · ${hubUrl}`
+          }
+          onClick={() => onNavigate({ kind: "nodes" })}
+        >
+          <span
+            className={`status-dot ${wsConnected && onlineNodes > 0 ? "online" : wsConnected ? "warn" : "danger"}`}
+            style={{ width: 6, height: 6 }}
+          />
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {onlineNodes}/{nodes.length} 节点
+          </span>
+        </button>
 
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.35fr) minmax(0, 0.8fr)", gap: 4 }}>
-          <button
-            id="nav-browser"
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
-            data-active={route.kind === "browser"}
-            title="查看远端节点浏览器登录态，或接管 Bot 正在操作的页面完成登录/验证"
-            style={{
-              justifyContent: "flex-start",
-              minWidth: 0,
-              background: route.kind === "browser" ? "var(--bg-active)" : undefined,
-              color: route.kind === "browser" ? "var(--accent-primary)" : undefined,
-              fontWeight: route.kind === "browser" ? 600 : undefined,
-            }}
-            onClick={() => onNavigate({ kind: "browser" })}
-          >
-            <Globe size={13} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              浏览器接管
-            </span>
-            {pendingTakeoverCount > 0 && (
-              <span
-                className="ui-badge ui-badge-warn"
-                style={{ marginLeft: "auto", padding: "0 5px", minWidth: 16, textAlign: "center", flexShrink: 0 }}
-              >
-                {pendingTakeoverCount}
-              </span>
-            )}
-          </button>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
           <button
             id="nav-observatory"
             type="button"
             className="ui-btn ui-btn-ghost ui-btn-xs"
             data-active={route.kind === "observatory"}
             style={{
-              justifyContent: "flex-start",
-              minWidth: 0,
+              height: 28,
+              padding: "0 7px",
               background: route.kind === "observatory" ? "var(--bg-active)" : undefined,
-              color: route.kind === "observatory" ? "var(--accent-primary)" : undefined,
-              fontWeight: route.kind === "observatory" ? 600 : undefined,
+              color: route.kind === "observatory" ? "var(--text-primary)" : "var(--text-secondary)",
+              fontWeight: route.kind === "observatory" ? 600 : 500,
             }}
             onClick={() => onNavigate({ kind: "observatory" })}
+            title="运行观测与定时任务"
           >
             <Activity size={13} style={{ flexShrink: 0 }} />
             <span>观测</span>
-          </button>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          <button
-            id="nav-nodes-pill"
-            type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
-            data-active={route.kind === "nodes"}
-            style={{
-              flex: 1,
-              justifyContent: "flex-start",
-              background: route.kind === "nodes" ? "var(--bg-active)" : undefined,
-              color: route.kind === "nodes" ? "var(--accent-primary)" : undefined,
-              fontWeight: route.kind === "nodes" ? 600 : undefined,
-            }}
-            title={
-              hubNetworkKind === "private_lan"
-                ? `局域网直连 · ${hubUrl}`
-                : `Hub 地址 · ${hubUrl}`
-            }
-            onClick={() => onNavigate({ kind: "nodes" })}
-          >
-            <span
-              className={`status-dot ${wsConnected && onlineNodes > 0 ? "online" : wsConnected ? "warn" : "danger"}`}
-            />
-            <Server size={12} />
-            <span>
-              {onlineNodes}/{nodes.length} 节点在线
-            </span>
           </button>
 
           <button
             id="nav-settings"
             type="button"
-            className="ui-btn ui-btn-ghost ui-btn-xs"
+            className="nous-icon-btn"
             data-active={route.kind === "settings"}
-            style={{
-              background: route.kind === "settings" ? "var(--bg-active)" : undefined,
-              color: route.kind === "settings" ? "var(--accent-primary)" : undefined,
-              fontWeight: route.kind === "settings" ? 600 : undefined,
-            }}
             onClick={() => onNavigate({ kind: "settings" })}
             title={`系统设置与全局规则 (${formatShortcut(",")})`}
+            aria-label="系统设置"
           >
-            <Settings size={13} />
+            <Settings size={14} />
           </button>
         </div>
       </div>
@@ -1538,8 +1983,8 @@ export function CollapsedSidebarRail({
         <button
           id="sidebar-expand-btn"
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          style={{ width: 30, height: 30, padding: 0 }}
+          className="nous-icon-btn"
+          style={{ width: 30, height: 30 }}
           onClick={onExpandSidebar}
           title={`展开侧边栏 (${formatShortcut("B")})`}
           aria-label="展开侧边栏"
@@ -1548,8 +1993,8 @@ export function CollapsedSidebarRail({
         </button>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          style={{ width: 30, height: 30, padding: 0 }}
+          className="nous-icon-btn"
+          style={{ width: 30, height: 30 }}
           onClick={onOpenCmdk}
           title={`搜索 / 快捷命令 (${formatShortcut("K")})`}
           aria-label="搜索"
@@ -1558,18 +2003,9 @@ export function CollapsedSidebarRail({
         </button>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
+          className="nous-icon-btn"
           data-active={route.kind === "inbox" || Boolean(needsYouDrawerOpen)}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            position: "relative",
-            background:
-              route.kind === "inbox" || needsYouDrawerOpen ? "var(--bg-active)" : undefined,
-            color:
-              route.kind === "inbox" || needsYouDrawerOpen ? "var(--accent-primary)" : undefined,
-          }}
+          style={{ width: 30, height: 30, position: "relative" }}
           onClick={() =>
             resolveSidebarInboxClick({
               routeKind: route.kind,
@@ -1597,22 +2033,9 @@ export function CollapsedSidebarRail({
         </button>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
+          className="nous-icon-btn"
           data-active={route.kind === "workstreams" || route.kind === "workstream"}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            position: "relative",
-            background:
-              route.kind === "workstreams" || route.kind === "workstream"
-                ? "var(--bg-active)"
-                : undefined,
-            color:
-              route.kind === "workstreams" || route.kind === "workstream"
-                ? "var(--accent-primary)"
-                : undefined,
-          }}
+          style={{ width: 30, height: 30, position: "relative" }}
           onClick={() => onNavigate({ kind: "workstreams" })}
           title="需求 / Workstreams"
           aria-label="需求"
@@ -1632,24 +2055,17 @@ export function CollapsedSidebarRail({
             />
           )}
         </button>
-        <button
-          type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          data-active={route.kind === "browser"}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            position: "relative",
-            background: route.kind === "browser" ? "var(--bg-active)" : undefined,
-            color: route.kind === "browser" ? "var(--accent-primary)" : undefined,
-          }}
-          onClick={() => onNavigate({ kind: "browser" })}
-          title="浏览器接管 — 查看远端节点浏览器登录态，或接管 Bot 正在操作的页面完成登录/验证"
-          aria-label="浏览器接管"
-        >
-          <Globe size={14} />
-          {pendingTakeoverCount > 0 && (
+        {pendingTakeoverCount > 0 && (
+          <button
+            type="button"
+            className="nous-icon-btn"
+            data-active={route.kind === "browser"}
+            style={{ width: 30, height: 30, position: "relative" }}
+            onClick={() => onNavigate({ kind: "browser" })}
+            title="浏览器接管 — 查看远端节点浏览器登录态，或接管 Bot 正在操作的页面完成登录/验证"
+            aria-label="浏览器接管"
+          >
+            <Globe size={14} />
             <span
               style={{
                 position: "absolute",
@@ -1669,19 +2085,13 @@ export function CollapsedSidebarRail({
             >
               {pendingTakeoverCount > 9 ? "9+" : pendingTakeoverCount}
             </span>
-          )}
-        </button>
+          </button>
+        )}
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
+          className="nous-icon-btn"
           data-active={route.kind === "observatory"}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            background: route.kind === "observatory" ? "var(--bg-active)" : undefined,
-            color: route.kind === "observatory" ? "var(--accent-primary)" : undefined,
-          }}
+          style={{ width: 30, height: 30 }}
           onClick={() => onNavigate({ kind: "observatory" })}
           title="运行观测"
           aria-label="观测"
@@ -1690,16 +2100,9 @@ export function CollapsedSidebarRail({
         </button>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
+          className="nous-icon-btn"
           data-active={route.kind === "nodes"}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            position: "relative",
-            background: route.kind === "nodes" ? "var(--bg-active)" : undefined,
-            color: route.kind === "nodes" ? "var(--accent-primary)" : undefined,
-          }}
+          style={{ width: 30, height: 30, position: "relative" }}
           onClick={() => onNavigate({ kind: "nodes" })}
           title={`主机与节点 (${onlineNodes}/${totalNodes} 在线)`}
           aria-label="节点"
@@ -1715,15 +2118,9 @@ export function CollapsedSidebarRail({
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
+          className="nous-icon-btn"
           data-active={inspectorOpen}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            background: inspectorOpen ? "var(--bg-active)" : undefined,
-            color: inspectorOpen ? "var(--accent-primary)" : undefined,
-          }}
+          style={{ width: 30, height: 30 }}
           onClick={onToggleInspector}
           title={`右侧检查器 (${inspectorShortcutLabel()})`}
           aria-label="切换右侧检查器"
@@ -1732,15 +2129,9 @@ export function CollapsedSidebarRail({
         </button>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
+          className="nous-icon-btn"
           data-active={route.kind === "settings"}
-          style={{
-            width: 30,
-            height: 30,
-            padding: 0,
-            background: route.kind === "settings" ? "var(--bg-active)" : undefined,
-            color: route.kind === "settings" ? "var(--accent-primary)" : undefined,
-          }}
+          style={{ width: 30, height: 30 }}
           onClick={() => onNavigate({ kind: "settings" })}
           title={`系统设置 (${formatShortcut(",")})`}
           aria-label="系统设置"

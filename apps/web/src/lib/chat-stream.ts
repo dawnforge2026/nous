@@ -254,10 +254,21 @@ export interface ExtractedOutboundDrafts {
 }
 
 const OUTBOUND_DRAFT_RE = /<!--\s*OUTBOUND_DRAFT\b([\s\S]*?)-->/g;
+const OUTBOUND_DRAFT_CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
+const PLACEHOLDER_DRAFT_RE =
+  /^(?:\.{2,}|…+|\{\s*(?:\.{2,}|…+)?\s*\}|\[\s*(?:\.{2,}|…+)?\s*\]|<\s*(?:\.{2,}|…+)?\s*>|tbd|todo|placeholder|none|null|n\/a|-+)$/i;
+
+function isPlaceholderDraftValue(val?: string): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  return PLACEHOLDER_DRAFT_RE.test(trimmed);
+}
 
 /**
  * Extracts `<!-- OUTBOUND_DRAFT {...} -->` markers from assistant Markdown so they can be
  * rendered as clean, compact draft preview cards instead of raw HTML comments / JSON (P0-11).
+ * Ignores code spans/fenced code examples and bare placeholder payloads (e.g. `...` or `{}`).
  */
 export function extractOutboundDrafts(rawText: string): ExtractedOutboundDrafts {
   if (!rawText || !rawText.includes("OUTBOUND_DRAFT")) {
@@ -265,39 +276,70 @@ export function extractOutboundDrafts(rawText: string): ExtractedOutboundDrafts 
   }
 
   const drafts: OutboundDraftItem[] = [];
-  const cleanMarkdown = rawText
-    .replace(OUTBOUND_DRAFT_RE, (_full, innerRaw: string) => {
+  const processTextSegment = (segment: string): string =>
+    segment.replace(OUTBOUND_DRAFT_RE, (full, innerRaw: string) => {
       const inner = innerRaw.trim();
-      let data: Record<string, unknown> = {};
-      if (inner) {
-        try {
-          const parsed = JSON.parse(inner) as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            data = parsed as Record<string, unknown>;
-          } else {
-            data = { value: parsed };
-          }
-        } catch {
-          data = { raw: inner };
-        }
+      if (!inner || isPlaceholderDraftValue(inner)) {
+        return full;
       }
+
+      let data: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(inner) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON placeholder or prose explanation like `<!-- OUTBOUND_DRAFT ... -->`: ignore safely
+        return full;
+      }
+
+      if (!data) return full;
+
       const pickStr = (...keys: string[]): string | undefined => {
         for (const k of keys) {
-          const v = data[k];
-          if (typeof v === "string" && v.trim()) return v.trim();
+          const v = data![k];
+          if (typeof v === "string" && !isPlaceholderDraftValue(v)) return v.trim();
         }
         return undefined;
       };
+
+      const channel = pickStr("channel", "platform", "via");
+      const target = pickStr(
+        "target",
+        "to",
+        "recipient",
+        "chatName",
+        "chat_name",
+        "chatId",
+        "chat_id",
+        "receive_id",
+      );
+      const title = pickStr("title", "subject", "summary");
+      const content = pickStr("content", "text", "message", "body", "markdown", "raw");
+
+      // Require at least a real non-placeholder content/title, or a real target paired with meaningful data
+      const hasValidBody = Boolean(content || title);
+      if (!hasValidBody) {
+        return full;
+      }
+
       drafts.push({
         raw: inner,
-        channel: pickStr("channel", "platform", "via"),
-        target: pickStr("target", "to", "recipient", "chatName", "chat_name", "chatId", "chat_id", "receive_id"),
-        title: pickStr("title", "subject", "summary"),
-        content: pickStr("content", "text", "message", "body", "markdown", "raw"),
+        channel,
+        target,
+        title,
+        content,
         data,
       });
       return "";
-    })
+    });
+
+  // Preserve fenced code blocks and inline code spans verbatim so docs mentioning draft syntax never emit cards
+  const parts = rawText.split(OUTBOUND_DRAFT_CODE_FENCE_OR_INLINE_RE);
+  const cleanMarkdown = parts
+    .map((part, idx) => (idx % 2 === 1 ? part : processTextSegment(part)))
+    .join("")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 

@@ -66,6 +66,7 @@ import {
   ThinkingBlock,
   ToolTimelineGroup,
 } from "./ToolTimelineGroup.js";
+import { sanitizeInternalIds } from "./SubagentSwimlanes.js";
 
 export function CollapsibleUserMessageBody({
   body,
@@ -826,12 +827,14 @@ export function ConversationTurnBlock({
                     style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
                   />
                 </div>
-                <MarkdownRenderer
-                  content={block.segment.text}
-                  eventId={`narr_${block.segment.id}`}
-                  theme={theme}
-                  onFileClick={onOpenFile}
-                />
+                <div className="nous-assistant-body">
+                  <MarkdownRenderer
+                    content={block.segment.text}
+                    eventId={`narr_${block.segment.id}`}
+                    theme={theme}
+                    onFileClick={onOpenFile}
+                  />
+                </div>
               </div>
             ) : block.kind === "approval" ? (
               <StructuredApprovalCard
@@ -865,82 +868,153 @@ export function ConversationTurnBlock({
             ),
           )}
 
-          {/* 3. Inline Cross-Bot Delegation Sub-Cards (opens RightInspector 委派协作 focused on Bot + session) */}
-          {turn.delegations.map((child) => {
-            const childBot = botById.get(child.botId);
-            const childNode = nodeById.get(child.nodeId);
-            const childMeta = getSessionStatusMeta(child.status);
-            return (
-              <div
-                key={child.id}
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
-                  padding: "10px 13px",
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
+          {/* 3. Compact 2-Column Delegation Cards (hides raw internal IDs & 0 tokens) */}
+          {turn.delegations.length > 0 && (
+            <div
+              className="nous-delegation-grid"
+              data-testid="delegation-cards-grid"
+              data-multi={turn.delegations.length >= 2 ? "true" : "false"}
+            >
+              {turn.delegations.map((child) => {
+                const childBot = botById.get(child.botId);
+                const childNode = nodeById.get(child.nodeId);
+                const childMeta = getSessionStatusMeta(child.status);
+                const botDisplayName =
+                  childBot?.name || sanitizeInternalIds(child.botId) || "协作成员";
+                const rawTitle = getSessionDisplayTitle(child, childBot?.name);
+                const cleanTitle = sanitizeInternalIds(rawTitle) || `${botDisplayName} 子任务`;
+                const totalTokens = child.totalInputTokens + child.totalOutputTokens;
+                const elapsedMs =
+                  child.updatedAt > child.createdAt ? child.updatedAt - child.createdAt : 0;
+                const stepCount = child.stepCount ?? 0;
+                const metaParts: string[] = [];
+                if (stepCount > 0) {
+                  metaParts.push(`${stepCount} 步`);
+                } else if (child.turnCount > 0) {
+                  metaParts.push(`${child.turnCount} 轮`);
+                }
+                if (elapsedMs > 0) {
+                  metaParts.push(formatDurationHuman(elapsedMs));
+                }
+                if (totalTokens > 0) {
+                  metaParts.push(`${formatCompactNumber(totalTokens)} tokens`);
+                }
+                const nodeDisplay = childNode ? formatNodeDisplay(childNode) : "";
+
+                return (
                   <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 7,
-                      fontSize: 13,
-                      fontWeight: 600,
-                      flexWrap: "wrap",
-                    }}
+                    key={child.id}
+                    className="nous-delegation-card"
+                    data-testid="delegation-sub-card"
                   >
-                    <span className={`status-dot ${childMeta.dotClass}`} />
-                    <Sparkles size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-                    <span style={{ whiteSpace: "nowrap" }}>
-                      跨机委派 · {childBot?.name ?? child.botId}
-                    </span>
-                    <span className={`ui-badge ${childMeta.badgeClass}`}>
-                      {childMeta.shortLabel}
-                    </span>
-                    <span className="ui-badge">
-                      {childNode ? formatNodeDisplay(childNode) : child.nodeId}
-                    </span>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          minWidth: 0,
+                          flex: 1,
+                        }}
+                      >
+                        <span className={`status-dot ${childMeta.dotClass}`} />
+                        <Sparkles size={12.5} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={botDisplayName}
+                        >
+                          {botDisplayName}
+                        </span>
+                      </div>
+                      <span
+                        className={`ui-badge ${childMeta.badgeClass}`}
+                        style={{ fontSize: 10.5, flexShrink: 0 }}
+                      >
+                        {childMeta.shortLabel}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        color: "var(--text-primary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={cleanTitle}
+                    >
+                      {cleanTitle}
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      <span
+                        className="mono"
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          minWidth: 0,
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        {[...metaParts, nodeDisplay].filter(Boolean).join(" · ") || "已派发"}
+                      </span>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ flexShrink: 0, height: 22, padding: "0 7px" }}
+                        onClick={() =>
+                          onOpenInspector("child", {
+                            childSessionId: child.id,
+                            focusBotId: child.botId,
+                          })
+                        }
+                      >
+                        查看详情
+                      </button>
+                    </div>
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
-                    {getSessionDisplayTitle(child, childBot?.name)} · {child.turnCount} 轮 ·{" "}
-                    {formatCompactNumber(child.totalInputTokens + child.totalOutputTokens)} tokens
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  style={{ flexShrink: 0 }}
-                  onClick={() =>
-                    onOpenInspector("child", {
-                      childSessionId: child.id,
-                      focusBotId: child.botId,
-                    })
-                  }
-                >
-                  查看子会话全文
-                </button>
-              </div>
-            );
-          })}
+                );
+              })}
+            </div>
+          )}
 
           {/* 4. Assistant Text (live streaming OR persisted final Markdown with Quick Reply pills) */}
           {isStreamingThisTurn ? (
             liveText ? (
-              <MarkdownRenderer
-                content={liveText}
-                eventId={`live_${activeStreamSessionId}`}
-                streaming={true}
-                theme={theme}
-                onFileClick={onOpenFile}
-              />
+              <div className="nous-assistant-body">
+                <MarkdownRenderer
+                  content={liveText}
+                  eventId={`live_${activeStreamSessionId}`}
+                  streaming={true}
+                  theme={theme}
+                  onFileClick={onOpenFile}
+                />
+              </div>
             ) : (
               !liveThinking &&
               chronologicalBlocks.length === 0 && (
@@ -997,12 +1071,14 @@ export function ConversationTurnBlock({
                   />
                 </div>
               )}
-              <MarkdownRenderer
-                content={extractedFinal.cleanedMarkdown}
-                eventId={turn.assistantFinal.eventId}
-                theme={theme}
-                onFileClick={onOpenFile}
-              />
+              <div className="nous-assistant-body">
+                <MarkdownRenderer
+                  content={extractedFinal.cleanedMarkdown}
+                  eventId={turn.assistantFinal.eventId}
+                  theme={theme}
+                  onFileClick={onOpenFile}
+                />
+              </div>
 
               {turn.assistantFinal.artifacts && turn.assistantFinal.artifacts.length > 0 && (
                 <ArtifactGallery

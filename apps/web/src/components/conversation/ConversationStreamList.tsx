@@ -1,5 +1,13 @@
-import type { RefObject } from "react";
-import { ArrowDown, History, Loader2 } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { ArrowDown, ChevronDown, ChevronUp, History, Loader2, Search, X } from "lucide-react";
 import {
   formatNodeDisplay,
   type BotSummary,
@@ -8,9 +16,9 @@ import {
   type ProjectSummary,
   type RolloverChainGeneration,
   type SessionSummary,
-  type TokenQuadrant,
 } from "../../lib/api.js";
 import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
+import { useImeCompositionGuard } from "../../lib/ime.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import type { LoadedPriorSegment } from "./helpers.js";
 import {
@@ -21,6 +29,137 @@ import {
 } from "./RolloverChapterDivider.js";
 import { ThinkingBlock } from "./ToolTimelineGroup.js";
 import { ConversationTurnBlock, type ConversationTurnBlockProps } from "./TurnBlock.js";
+
+export const TURN_WINDOW_THRESHOLD = 24;
+export const TURN_WINDOW_INITIAL_COUNT = 20;
+export const TURN_WINDOW_EXPAND_STEP = 20;
+export const TURN_WINDOW_AUTO_EXPAND_TOP_PX = 120;
+export const TURN_WINDOW_SETTLED_AWAY_PX = 180;
+
+export interface AutoExpandWindowScrollParams {
+  loadingEvents: boolean;
+  hiddenCount: number;
+  scrollTop: number;
+  prevScrollTop: number;
+  hasScrolledAwayFromTop: boolean;
+  nowMs: number;
+  lastAutoExpandAtMs: number;
+  cooldownMs?: number;
+}
+
+/**
+ * Pure guard for scroll-near-top auto-expansion of progressive turn windowing.
+ * Prevents initial downward smooth scroll-to-bottom (0 -> 40 -> 90 -> ... -> scrollHeight)
+ * from falsely triggering top-edge auto-expansion and aborting initial bottom placement.
+ */
+export function shouldAutoExpandWindowedTurns(params: AutoExpandWindowScrollParams): boolean {
+  const {
+    loadingEvents,
+    hiddenCount,
+    scrollTop,
+    prevScrollTop,
+    hasScrolledAwayFromTop,
+    nowMs,
+    lastAutoExpandAtMs,
+    cooldownMs = 350,
+  } = params;
+  if (loadingEvents || hiddenCount <= 0) return false;
+  if (!hasScrolledAwayFromTop) return false;
+  if (scrollTop >= TURN_WINDOW_AUTO_EXPAND_TOP_PX) return false;
+  if (scrollTop >= prevScrollTop) return false;
+  return nowMs - lastAutoExpandAtMs > cooldownMs;
+}
+
+export interface WindowedTurnSlice<T> {
+  visibleTurns: T[];
+  hiddenCount: number;
+  startIndex: number;
+}
+
+/**
+ * Progressive turn windowing helper for long sessions:
+ * when `turns.length > threshold` (default 24), initially renders only the latest `initialWindow`
+ * (default 20) turns and returns `hiddenCount` so the DOM stays lightweight (< 800 nodes).
+ */
+export function computeWindowedTurnSlice<T>(
+  turns: readonly T[],
+  visibleCount: number = TURN_WINDOW_INITIAL_COUNT,
+  threshold: number = TURN_WINDOW_THRESHOLD,
+  initialWindow: number = TURN_WINDOW_INITIAL_COUNT,
+): WindowedTurnSlice<T> {
+  if (turns.length <= threshold) {
+    return {
+      visibleTurns: [...turns],
+      hiddenCount: 0,
+      startIndex: 0,
+    };
+  }
+  const keep = Math.min(turns.length, Math.max(initialWindow, visibleCount));
+  const startIndex = Math.max(0, turns.length - keep);
+  return {
+    visibleTurns: turns.slice(startIndex),
+    hiddenCount: startIndex,
+    startIndex,
+  };
+}
+
+/**
+ * Extracts searchable plain text from a conversation turn (user prompt, final answer,
+ * narrations, thinking, steers, child reports, errors, and tool labels/details).
+ */
+export function extractTurnSearchableText(turn: ConversationTurn): string {
+  const parts: string[] = [];
+  if (turn.userEvent?.text) parts.push(turn.userEvent.text);
+  if (turn.assistantFinal?.finalText) parts.push(turn.assistantFinal.finalText);
+  if (turn.thinkingText) parts.push(turn.thinkingText);
+  if (turn.narrationSegments) {
+    for (const seg of turn.narrationSegments) {
+      if (seg.text) parts.push(seg.text);
+    }
+  }
+  for (const rep of turn.childReports) {
+    if (rep.botName) parts.push(rep.botName);
+    if (rep.body) parts.push(rep.body);
+  }
+  for (const st of turn.steers) {
+    if (st.text) parts.push(st.text);
+  }
+  for (const tool of turn.tools) {
+    if (tool.label) parts.push(tool.label);
+    if (tool.detail) parts.push(tool.detail);
+  }
+  if (turn.error?.message) parts.push(turn.error.message);
+  return parts.join("\n");
+}
+
+/**
+ * Finds ordered turn keys whose text matches `query` (case-insensitive substring match).
+ */
+export function findMatchingTurnKeys(
+  entries: ReadonlyArray<{ key: string; turn: ConversationTurn }>,
+  query: string,
+): string[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return [];
+  const matches: string[] = [];
+  for (const entry of entries) {
+    if (extractTurnSearchableText(entry.turn).toLowerCase().includes(normalized)) {
+      matches.push(entry.key);
+    }
+  }
+  return matches;
+}
+
+/**
+ * Steps active search match index forward (+1) or backward (-1) with wrap-around.
+ */
+export function stepSearchMatchIndex(currentIndex: number, total: number, delta: 1 | -1): number {
+  if (total <= 0) return -1;
+  if (currentIndex < 0 || currentIndex >= total) {
+    return delta === 1 ? 0 : total - 1;
+  }
+  return (currentIndex + delta + total) % total;
+}
 
 export type SharedTurnBlockProps = Omit<
   ConversationTurnBlockProps,
@@ -90,6 +229,9 @@ export interface ConversationStreamListProps {
   runningElapsedMs: number;
   onOpenFile: (filePath: string) => void;
   sharedTurnProps: SharedTurnBlockProps;
+  /** Optional initial state for in-conversation Cmd/Ctrl+F find bar (useful for tests). */
+  initialFindOpen?: boolean;
+  initialFindQuery?: string;
 }
 
 export function ConversationStreamList({
@@ -130,15 +272,269 @@ export function ConversationStreamList({
   runningElapsedMs,
   onOpenFile,
   sharedTurnProps,
+  initialFindOpen = false,
+  initialFindQuery = "",
 }: ConversationStreamListProps) {
+  // Progressive turn windowing for long sessions (>24 turns -> render latest 20 initially)
+  const [visibleTurnCount, setVisibleTurnCount] = useState<number>(TURN_WINDOW_INITIAL_COUNT);
+  const windowPrependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(
+    null,
+  );
+  const autoExpandCooldownAtRef = useRef<number>(0);
+  const prevScrollTopRef = useRef<number>(0);
+  const hasScrolledAwayFromTopRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    setVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
+    windowPrependAnchorRef.current = null;
+    prevScrollTopRef.current = 0;
+    hasScrolledAwayFromTopRef.current = false;
+  }, [activeStreamSessionId]);
+
+  const windowed = useMemo(
+    () => computeWindowedTurnSlice(turns, visibleTurnCount),
+    [turns, visibleTurnCount],
+  );
+
+  const expandEarlierTurns = useCallback(
+    (minVisibleCount?: number) => {
+      const container = scrollContainerRef.current;
+      if (container) {
+        windowPrependAnchorRef.current = {
+          prevScrollHeight: container.scrollHeight,
+          prevScrollTop: container.scrollTop,
+        };
+      }
+      setVisibleTurnCount((prev) => {
+        const nextStep = prev + TURN_WINDOW_EXPAND_STEP;
+        return Math.min(turns.length, Math.max(nextStep, minVisibleCount ?? nextStep));
+      });
+    },
+    [scrollContainerRef, turns.length],
+  );
+
+  // Preserve exact scroll offset when expanding earlier windowed turns
+  useLayoutEffect(() => {
+    const anchor = windowPrependAnchorRef.current;
+    const container = scrollContainerRef.current;
+    if (!anchor || !container) return;
+    windowPrependAnchorRef.current = null;
+    const delta = container.scrollHeight - anchor.prevScrollHeight;
+    if (delta > 0) {
+      container.scrollTop = anchor.prevScrollTop + delta;
+    }
+  }, [windowed.visibleTurns.length, scrollContainerRef]);
+
+  // In-Conversation Find Bar (`Cmd/Ctrl+F`) — strictly CJK IME safe
+  const findIme = useImeCompositionGuard();
+  const [findOpen, setFindOpen] = useState<boolean>(initialFindOpen);
+  const [findQuery, setFindQuery] = useState<string>(initialFindQuery);
+  const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openFindBar = useCallback(() => {
+    setFindOpen(true);
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+    }
+  }, []);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        openFindBar();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [openFindBar]);
+
+  const allSearchEntries = useMemo(() => {
+    const list: Array<{ key: string; turn: ConversationTurn }> = [];
+    for (const item of priorSegmentTimelines) {
+      for (const t of item.turns) {
+        list.push({ key: `${item.seg.sessionId}:${t.turnIndex}`, turn: t });
+      }
+    }
+    for (const t of turns) {
+      list.push({ key: `${activeStreamSessionId}:${t.turnIndex}`, turn: t });
+    }
+    return list;
+  }, [priorSegmentTimelines, turns, activeStreamSessionId]);
+
+  const matchedTurnKeys = useMemo(
+    () => (findOpen ? findMatchingTurnKeys(allSearchEntries, findQuery) : []),
+    [findOpen, allSearchEntries, findQuery],
+  );
+  const matchedTurnKeySet = useMemo(() => new Set(matchedTurnKeys), [matchedTurnKeys]);
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+  }, [findQuery, activeStreamSessionId]);
+
+  const clampedMatchIdx =
+    matchedTurnKeys.length > 0
+      ? Math.max(0, Math.min(activeMatchIdx, matchedTurnKeys.length - 1))
+      : -1;
+  const activeMatchKey = clampedMatchIdx >= 0 ? (matchedTurnKeys[clampedMatchIdx] ?? null) : null;
+
+  // Auto-expand turn window if active Cmd+F match lives inside collapsed earlier turns, then scroll smoothly to it
+  useEffect(() => {
+    if (!findOpen || !activeMatchKey) return;
+    const prefix = `${activeStreamSessionId}:`;
+    if (activeMatchKey.startsWith(prefix)) {
+      const turnIndex = Number(activeMatchKey.slice(prefix.length));
+      const pos = turns.findIndex((t) => t.turnIndex === turnIndex);
+      if (pos >= 0 && pos < windowed.startIndex) {
+        setVisibleTurnCount((prev) => Math.max(prev, turns.length - pos + 2));
+        return;
+      }
+    }
+    if (typeof window === "undefined") return;
+    const raf = window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const nodes = container.querySelectorAll<HTMLElement>("[data-turn-key]");
+      for (const el of Array.from(nodes)) {
+        if (el.getAttribute("data-turn-key") === activeMatchKey) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          break;
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [findOpen, activeMatchKey, activeStreamSessionId, turns, windowed.startIndex, scrollContainerRef]);
+
+  const handleStepMatch = useCallback(
+    (delta: 1 | -1) => {
+      setActiveMatchIdx((prev) => stepSearchMatchIndex(prev, matchedTurnKeys.length, delta));
+    },
+    [matchedTurnKeys.length],
+  );
+
+  const handleScroll = useCallback(() => {
+    onContainerScroll();
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const currentTop = el.scrollTop;
+    const prevTop = prevScrollTopRef.current;
+    prevScrollTopRef.current = currentTop;
+
+    if (currentTop >= TURN_WINDOW_SETTLED_AWAY_PX) {
+      hasScrolledAwayFromTopRef.current = true;
+    }
+
+    const now = Date.now();
+    if (
+      shouldAutoExpandWindowedTurns({
+        loadingEvents,
+        hiddenCount: windowed.hiddenCount,
+        scrollTop: currentTop,
+        prevScrollTop: prevTop,
+        hasScrolledAwayFromTop: hasScrolledAwayFromTopRef.current,
+        nowMs: now,
+        lastAutoExpandAtMs: autoExpandCooldownAtRef.current,
+      })
+    ) {
+      autoExpandCooldownAtRef.current = now;
+      expandEarlierTurns();
+    }
+  }, [onContainerScroll, scrollContainerRef, loadingEvents, windowed.hiddenCount, expandEarlierTurns]);
+
   return (
     <div style={{ flex: 1, minHeight: 0, position: "relative" }}>
+      {/* Floating In-Conversation Find Bar (Cmd/Ctrl+F) */}
+      {findOpen && (
+        <div
+          className="nous-find-bar"
+          data-testid="conversation-find-bar"
+          role="search"
+          aria-label="在当前对话中查找"
+        >
+          <Search size={13.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+          <input
+            ref={findInputRef}
+            type="text"
+            data-testid="conversation-find-input"
+            className="nous-find-input"
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            placeholder="在当前对话中查找..."
+            aria-label="搜索对话内容"
+            {...findIme.compositionProps}
+            onKeyDown={(e) => {
+              if (findIme.isImeEnterOrComposing(e)) return;
+              if (e.key === "Escape") {
+                e.preventDefault();
+                closeFindBar();
+                return;
+              }
+              if (e.key === "Enter") {
+                e.preventDefault();
+                handleStepMatch(e.shiftKey ? -1 : 1);
+              }
+            }}
+          />
+          <span className="nous-find-counter mono" data-testid="conversation-find-counter">
+            {matchedTurnKeys.length > 0
+              ? `${clampedMatchIdx + 1} / ${matchedTurnKeys.length}`
+              : findQuery.trim()
+                ? "0 / 0"
+                : ""}
+          </span>
+          <button
+            type="button"
+            data-testid="conversation-find-prev"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            disabled={matchedTurnKeys.length === 0}
+            onClick={() => handleStepMatch(-1)}
+            title="上一处匹配 (Shift+Enter)"
+            aria-label="上一处匹配"
+            style={{ width: 24, padding: 0 }}
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            data-testid="conversation-find-next"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            disabled={matchedTurnKeys.length === 0}
+            onClick={() => handleStepMatch(1)}
+            title="下一处匹配 (Enter)"
+            aria-label="下一处匹配"
+            style={{ width: 24, padding: 0 }}
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            data-testid="conversation-find-close"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            onClick={closeFindBar}
+            title="关闭查找 (Esc)"
+            aria-label="关闭查找"
+            style={{ width: 24, padding: 0 }}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
       <div
         ref={scrollContainerRef}
-        onScroll={onContainerScroll}
-        style={{ height: "100%", overflowY: "auto", padding: "22px 16px 32px" }}
+        onScroll={handleScroll}
+        className="nous-stage-scroll"
       >
-        <div style={{ maxWidth: 780, margin: "0 auto", display: "flex", flexDirection: "column", gap: 22 }}>
+        <div className="nous-stream-column">
           {/* Top Lazy-Load Anchor for Earlier Rollover Chapters (§4.2 #1) */}
           {unloadedPriorGenerationsCount > 0 && (
             <div style={{ display: "flex", justifyContent: "center" }}>
@@ -204,17 +600,29 @@ export function ConversationStreamList({
                 data-generation-index={item.seg.generationIndex}
                 style={{ display: "flex", flexDirection: "column", gap: 22 }}
               >
-                {item.turns.map((t) => (
-                  <ConversationTurnBlock
-                    key={`${item.seg.sessionId}:${t.turnIndex}`}
-                    {...sharedTurnProps}
-                    turn={t}
-                    turnEvents={item.eventsByTurn.get(t.turnIndex) ?? []}
-                    segmentSessionId={item.seg.sessionId}
-                    readOnly={true}
-                    isCurrentSegment={false}
-                  />
-                ))}
+                {item.turns.map((t) => {
+                  const turnKey = `${item.seg.sessionId}:${t.turnIndex}`;
+                  const isMatch = matchedTurnKeySet.has(turnKey);
+                  const isActiveMatch = activeMatchKey === turnKey;
+                  return (
+                    <div
+                      key={turnKey}
+                      className="nous-turn-item"
+                      data-turn-key={turnKey}
+                      data-search-match={isMatch ? "true" : undefined}
+                      data-search-active={isActiveMatch ? "true" : undefined}
+                    >
+                      <ConversationTurnBlock
+                        {...sharedTurnProps}
+                        turn={t}
+                        turnEvents={item.eventsByTurn.get(t.turnIndex) ?? []}
+                        segmentSessionId={item.seg.sessionId}
+                        readOnly={true}
+                        isCurrentSegment={false}
+                      />
+                    </div>
+                  );
+                })}
                 <RolloverChapterDivider
                   key={`div:${dividerProps.fromSessionId}->${dividerProps.toSessionId}`}
                   {...dividerProps}
@@ -242,6 +650,21 @@ export function ConversationStreamList({
                   <History size={13} />
                 )}
                 <span>{loadingEarlierEvents ? "正在加载更早消息..." : "加载更早消息"}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Progressive Turn Windowing Sticky Expand Pill (>24 turns) */}
+          {windowed.hiddenCount > 0 && (
+            <div className="nous-window-expand-wrap">
+              <button
+                type="button"
+                data-testid="expand-earlier-turns-btn"
+                className="nous-window-expand-pill"
+                onClick={() => expandEarlierTurns()}
+              >
+                <History size={12.5} />
+                <span>显示更早的 {windowed.hiddenCount} 轮对话</span>
               </button>
             </div>
           )}
@@ -320,18 +743,33 @@ export function ConversationStreamList({
             </div>
           ) : null}
 
-          {/* Active Generation Structured Turns (key isolated by activeStreamSessionId + turnIndex — P1-06) */}
-          {turns.map((turn: ConversationTurn) => (
-            <ConversationTurnBlock
-              key={`${activeStreamSessionId}:${turn.turnIndex}`}
-              {...sharedTurnProps}
-              turn={turn}
-              turnEvents={eventsByTurn.get(turn.turnIndex) ?? []}
-              segmentSessionId={activeStreamSessionId}
-              readOnly={isViewingOlderSegment}
-              isCurrentSegment={true}
-            />
-          ))}
+          {/* Active Generation Structured Turns (progressively windowed for long sessions, key isolated by activeStreamSessionId + turnIndex) */}
+          {windowed.visibleTurns.map((turn: ConversationTurn) => {
+            const turnKey = `${activeStreamSessionId}:${turn.turnIndex}`;
+            const isMatch = matchedTurnKeySet.has(turnKey);
+            const isActiveMatch = activeMatchKey === turnKey;
+            const isStreamingThisTurn =
+              liveAttachesToLastTurn && turn.turnIndex === sharedTurnProps.lastTurnIndex;
+            return (
+              <div
+                key={turnKey}
+                className="nous-turn-item"
+                data-turn-key={turnKey}
+                data-streaming={isStreamingThisTurn ? "true" : undefined}
+                data-search-match={isMatch ? "true" : undefined}
+                data-search-active={isActiveMatch ? "true" : undefined}
+              >
+                <ConversationTurnBlock
+                  {...sharedTurnProps}
+                  turn={turn}
+                  turnEvents={eventsByTurn.get(turn.turnIndex) ?? []}
+                  segmentSessionId={activeStreamSessionId}
+                  readOnly={isViewingOlderSegment}
+                  isCurrentSegment={true}
+                />
+              </div>
+            );
+          })}
 
           {/* Optimistic User Bubble */}
           {optimisticMsg && (
@@ -403,13 +841,15 @@ export function ConversationStreamList({
               </div>
               {liveThinking && <ThinkingBlock text={liveThinking} live={true} />}
               {liveText ? (
-                <MarkdownRenderer
-                  content={liveText}
-                  eventId={`live_${activeStreamSessionId}`}
-                  streaming={true}
-                  theme={theme}
-                  onFileClick={onOpenFile}
-                />
+                <div className="nous-assistant-body">
+                  <MarkdownRenderer
+                    content={liveText}
+                    eventId={`live_${activeStreamSessionId}`}
+                    streaming={true}
+                    theme={theme}
+                    onFileClick={onOpenFile}
+                  />
+                </div>
               ) : (
                 !liveThinking && (
                   <div style={{ color: "var(--text-muted)", fontSize: 13 }}>

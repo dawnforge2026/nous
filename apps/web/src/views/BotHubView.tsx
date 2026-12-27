@@ -30,12 +30,14 @@ import {
   Rocket,
   RotateCcw,
   Save,
+  Search,
   Settings,
   ShieldAlert,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
+import "../styles/views-v2.css";
 import {
   fetchProviderHealth,
   formatByteSize,
@@ -362,7 +364,9 @@ export function BotHubView({
   const [subTab, setSubTab] = useState<BotHubSubTab>(initialTab);
   const [creatingSession, setCreatingSession] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [chatSearchQuery, setChatSearchQuery] = useState("");
   const [knowledgeDirty, setKnowledgeDirty] = useState(false);
+  const chatSearchIme = useImeCompositionGuard();
 
   // Provider model catalog & knowledge skill catalog for Config pickers
   const [providerCatalog, setProviderCatalog] = useState<ProviderCatalogEntry[]>([]);
@@ -779,7 +783,18 @@ export function BotHubView({
     }
     return map;
   }, [foldedAllChains]);
-  const visibleChains = showArchived ? foldedAllChains : foldedActiveChains;
+  const visibleChains = useMemo(() => {
+    const base = showArchived ? foldedAllChains : foldedActiveChains;
+    const q = chatSearchQuery.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((chain) => {
+      const s = chain.latest;
+      const title = getSessionDisplayTitle(s, bot.name).toLowerCase();
+      const preview = (s.lastMessagePreview || s.firstUserPreview || "").toLowerCase();
+      const branch = (s.branchName || "").toLowerCase();
+      return title.includes(q) || preview.includes(q) || branch.includes(q) || s.id.toLowerCase().includes(q);
+    });
+  }, [showArchived, foldedAllChains, foldedActiveChains, chatSearchQuery, bot.name]);
 
   const botRecurringCrons = useMemo(
     () => cronJobs.filter((j) => j.botId === bot.id && j.scheduleMode !== "once"),
@@ -1580,8 +1595,55 @@ export function BotHubView({
       >
         {subTab === "chats" && (
           <div style={{ maxWidth: 840, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 10 }}>
-            {archivedSessions.length > 0 && (
-              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            {/* Inline Quick-Start & Session Search Bar */}
+            <div className="v2-bothub-chats-bar" data-testid="bothub-chats-toolbar">
+              <div className="v2-bothub-search-wrap">
+                <Search
+                  size={13}
+                  style={{
+                    position: "absolute",
+                    left: 9,
+                    top: "50%",
+                    transform: "translateY(-50%)",
+                    color: "var(--text-muted)",
+                    pointerEvents: "none",
+                  }}
+                />
+                <input
+                  type="search"
+                  data-testid="bothub-chats-search-input"
+                  aria-label={`搜索 ${bot.name} 的会话`}
+                  className="ui-input"
+                  style={{ paddingLeft: 29, paddingRight: chatSearchQuery ? 26 : 10, height: 30, fontSize: 12.5 }}
+                  placeholder={`搜索 ${bot.name} 的历史会话标题、摘要或分支…`}
+                  value={chatSearchQuery}
+                  onChange={(e) => setChatSearchQuery(e.target.value)}
+                  {...chatSearchIme.compositionProps}
+                />
+                {chatSearchQuery && (
+                  <button
+                    type="button"
+                    aria-label="清空会话搜索"
+                    onClick={() => setChatSearchQuery("")}
+                    style={{
+                      position: "absolute",
+                      right: 5,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--text-muted)",
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      padding: 2,
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              {archivedSessions.length > 0 && (
                 <button
                   type="button"
                   className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -1591,11 +1653,23 @@ export function BotHubView({
                   <span>
                     {showArchived
                       ? `隐藏已归档 (${archivedSessions.length})`
-                      : `查看已归档 (${archivedSessions.length})`}
+                      : `已归档 (${archivedSessions.length})`}
                   </span>
                 </button>
-              </div>
-            )}
+              )}
+
+              <button
+                type="button"
+                data-testid="bothub-quick-start-btn"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                style={{ height: 30, padding: "0 11px" }}
+                disabled={creatingSession}
+                onClick={() => void handleStartChat()}
+              >
+                <Plus size={13} />
+                <span>{creatingSession ? "创建中..." : "发起新对话"}</span>
+              </button>
+            </div>
 
             {visibleChains.length === 0 ? (
               <div
@@ -1607,14 +1681,28 @@ export function BotHubView({
                   color: "var(--text-muted)",
                 }}
               >
-                <p style={{ margin: "0 0 12px" }}>还没有与 {bot.name} 的活跃历史会话。</p>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-primary ui-btn-sm"
-                  onClick={() => void handleStartChat()}
-                >
-                  <Plus size={14} /> 立即开始第一个对话
-                </button>
+                <p style={{ margin: "0 0 12px" }}>
+                  {chatSearchQuery.trim()
+                    ? `未找到匹配「${chatSearchQuery.trim()}」的会话。`
+                    : `还没有与 ${bot.name} 的活跃历史会话。`}
+                </p>
+                {chatSearchQuery.trim() ? (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-sm"
+                    onClick={() => setChatSearchQuery("")}
+                  >
+                    清空搜索词
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-primary ui-btn-sm"
+                    onClick={() => void handleStartChat()}
+                  >
+                    <Plus size={14} /> 立即开始第一个对话
+                  </button>
+                )}
               </div>
             ) : (
               visibleChains.map((chain) => {
@@ -2258,6 +2346,29 @@ export function BotHubView({
                     value={tokenBudgetPerRoot}
                     onChange={(e) => setTokenBudgetPerRoot(e.target.value)}
                   />
+                  <div className="v2-budget-presets" data-testid="token-budget-presets">
+                    {(
+                      [
+                        { label: "10M", value: "10000000" },
+                        { label: "50M", value: "50000000" },
+                        { label: "100M", value: "100000000" },
+                        { label: "无上限", value: "0" },
+                      ] as const
+                    ).map((preset) => {
+                      const active = tokenBudgetPerRoot.trim() === preset.value;
+                      return (
+                        <button
+                          key={preset.value}
+                          type="button"
+                          data-testid={`token-budget-preset-${preset.value}`}
+                          className={`ui-btn ui-btn-xs ${active ? "ui-btn-primary" : ""}`}
+                          onClick={() => setTokenBudgetPerRoot(preset.value)}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                   <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4, lineHeight: 1.45 }}>
                     系统默认 <code className="mono">10,000,000</code>（缓存命中按 10% 折算）；填{" "}
                     <code className="mono">0</code> 表示无上限（unlimited）。

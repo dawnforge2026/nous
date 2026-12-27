@@ -4,20 +4,26 @@ import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   Activity,
   Archive,
+  ArrowLeft,
+  ArrowRight,
   Bot,
   FolderGit2,
   Globe,
   Inbox,
+  Keyboard,
   Layers,
   Loader2,
   MessageSquare,
   Moon,
+  PanelLeft,
+  PanelRight,
   Pin,
   Plus,
   Search,
   Server,
   Settings,
   Sun,
+  Terminal,
 } from "lucide-react";
 import {
   formatRelativeTime,
@@ -33,6 +39,76 @@ import {
 } from "../lib/api.js";
 import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
 import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
+import {
+  ShortcutCheatSheetModal,
+  TOGGLE_SHORTCUT_CHEATSHEET_EVENT,
+} from "./ui/ShortcutCheatSheetModal.js";
+
+export type CommandPaletteScope = "all" | "commands" | "bots" | "workstreams_projects";
+
+export interface ParsedCommandPaletteQuery {
+  scope: CommandPaletteScope;
+  prefix: ">" | "@" | "#" | null;
+  cleanQuery: string;
+}
+
+/**
+ * Parses smart prefix scoping (`>` system commands, `@` bots, `#` workstreams/projects)
+ * from the CommandPalette input query.
+ */
+export function parseCommandPaletteScope(rawQuery: string): ParsedCommandPaletteQuery {
+  const leadingTrimmed = rawQuery.trimStart();
+  if (leadingTrimmed.startsWith(">")) {
+    return {
+      scope: "commands",
+      prefix: ">",
+      cleanQuery: leadingTrimmed.slice(1).trimStart(),
+    };
+  }
+  if (leadingTrimmed.startsWith("@")) {
+    return {
+      scope: "bots",
+      prefix: "@",
+      cleanQuery: leadingTrimmed.slice(1).trimStart(),
+    };
+  }
+  if (leadingTrimmed.startsWith("#")) {
+    return {
+      scope: "workstreams_projects",
+      prefix: "#",
+      cleanQuery: leadingTrimmed.slice(1).trimStart(),
+    };
+  }
+  return {
+    scope: "all",
+    prefix: null,
+    cleanQuery: leadingTrimmed,
+  };
+}
+
+/**
+ * Custom cmdk filter that strips leading `>` / `@` / `#` scope prefixes so typing bare
+ * prefixes lists every item in the active scope immediately and scoped terms match cleanly.
+ */
+export function commandPaletteFilter(value: string, search: string): number {
+  const { cleanQuery } = parseCommandPaletteScope(search);
+  const needle = cleanQuery.trim().toLowerCase();
+  if (!needle) return 1;
+  const hay = value.toLowerCase();
+  if (hay.includes(needle)) {
+    return hay.startsWith(needle) ? 1 : 0.85;
+  }
+  const tokens = needle.split(/\s+/).filter(Boolean);
+  if (tokens.length > 1 && tokens.every((t) => hay.includes(t))) {
+    return 0.7;
+  }
+  // Ordered subsequence fuzzy fallback
+  let idx = 0;
+  for (let i = 0; i < hay.length && idx < needle.length; i++) {
+    if (hay[i] === needle[idx]) idx++;
+  }
+  return idx === needle.length ? 0.4 : 0;
+}
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -131,7 +207,6 @@ export function parseHighlightedSnippetSegments(
 
   const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-  // Prefer full phrase match when present; otherwise highlight all whitespace-separated query terms cleanly
   if (snippet.toLowerCase().includes(trimmed.toLowerCase())) {
     const re = new RegExp(`(${escapeRe(trimmed)})`, "gi");
     const parts = snippet.split(re);
@@ -193,6 +268,12 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
+const SCOPE_LABELS: Record<Exclude<CommandPaletteScope, "all">, string> = {
+  commands: "系统命令 >",
+  bots: "Bot 军团 @",
+  workstreams_projects: "需求 / 项目 #",
+};
+
 export function CommandPalette({
   open,
   onOpenChange,
@@ -225,8 +306,10 @@ export function CommandPalette({
   const userNavigatedRef = useRef(false);
   const paletteIme = useImeCompositionGuard();
 
-  // Capture focus on open, pull focus into input via rAF (fixes Windows WebView2 shortcut focus),
-  // and restore previous focus cleanly on Esc / backdrop dismissal (P1-14 / PR-C-6).
+  const parsedQuery = useMemo(() => parseCommandPaletteScope(query), [query]);
+  const { scope, cleanQuery } = parsedQuery;
+
+  // Capture focus on open, pull focus into input via rAF, and restore previous focus cleanly on Esc
   useEffect(() => {
     if (open) {
       closedBySelectionRef.current = false;
@@ -267,15 +350,16 @@ export function CommandPalette({
     return undefined;
   }, [open, onOpenChange]);
 
-  // Reset manual arrow-key flag whenever query changes so fresh FTS results snap focus back to index 0
   useEffect(() => {
     userNavigatedRef.current = false;
   }, [query]);
 
-  // Live debounced Hub FTS5 Chinese / code full-text search across sessions AND workstreams (two-hop cold search)
+  // Live debounced Hub FTS5 search scoped cleanly to active prefix
   useEffect(() => {
-    const trimmed = query.trim();
-    if (!open || trimmed.length < 2) {
+    const trimmed = cleanQuery.trim();
+    const shouldFetchSessions = scope === "all";
+    const shouldFetchWorkstreams = scope === "all" || scope === "workstreams_projects";
+    if (!open || trimmed.length < 2 || (!shouldFetchSessions && !shouldFetchWorkstreams)) {
       setFtsHits([]);
       setWsHits([]);
       setSearching(false);
@@ -287,16 +371,20 @@ export function CommandPalette({
 
     const timer = window.setTimeout(() => {
       void Promise.all([
-        hubFetch<{ hits: SessionSearchHit[] }>(
-          hubUrl,
-          `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
-          { signal: controller.signal },
-        ).catch(() => ({ hits: [] as SessionSearchHit[] })),
-        hubFetch<{ hits: WorkstreamSearchHit[] }>(
-          hubUrl,
-          `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
-          { signal: controller.signal },
-        ).catch(() => ({ hits: [] as WorkstreamSearchHit[] })),
+        shouldFetchSessions
+          ? hubFetch<{ hits: SessionSearchHit[] }>(
+              hubUrl,
+              `/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=12`,
+              { signal: controller.signal },
+            ).catch(() => ({ hits: [] as SessionSearchHit[] }))
+          : Promise.resolve({ hits: [] as SessionSearchHit[] }),
+        shouldFetchWorkstreams
+          ? hubFetch<{ hits: WorkstreamSearchHit[] }>(
+              hubUrl,
+              `/api/v1/workstreams/search?q=${encodeURIComponent(trimmed)}&limit=8&status=all`,
+              { signal: controller.signal },
+            ).catch(() => ({ hits: [] as WorkstreamSearchHit[] }))
+          : Promise.resolve({ hits: [] as WorkstreamSearchHit[] }),
       ])
         .then(([sessRes, wsRes]) => {
           if (controller.signal.aborted) return;
@@ -329,16 +417,13 @@ export function CommandPalette({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, query, hubUrl]);
+  }, [open, cleanQuery, scope, hubUrl]);
 
   const botNameById = useMemo(() => new Map(bots.map((b) => [b.id, b.name])), [bots]);
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
 
-  // Fold rollover chains so closed predecessor segments never clutter recent sessions
   const recentSessions = useMemo(() => {
-    const folded = foldRolloverChains(
-      sessions.filter((s) => !s.archived),
-    );
+    const folded = foldRolloverChains(sessions.filter((s) => !s.archived));
     return folded
       .filter((c) => c.latest.status !== "closed")
       .sort(
@@ -349,7 +434,6 @@ export function CommandPalette({
       .slice(0, 10);
   }, [sessions]);
 
-  // Deduplicate local Workstreams against already-shown Workstream FTS hits (PR-C-6)
   const wsHitIds = useMemo(() => new Set(wsHits.map((h) => h.workstreamId)), [wsHits]);
   const sortedWorkstreams = useMemo(
     () =>
@@ -363,7 +447,7 @@ export function CommandPalette({
   );
 
   const wsItemValue = (hit: WorkstreamSearchHit) =>
-    `${query.trim()} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
+    `${cleanQuery.trim()} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
       .replace(/\s+/g, " ")
       .trim();
 
@@ -377,11 +461,9 @@ export function CommandPalette({
     const title =
       hit.sessionTitle ||
       (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
-    return `${query.trim()} fts ${title} ${hit.sessionId} ${idx}`.replace(/\s+/g, " ").trim();
+    return `${cleanQuery.trim()} fts ${title} ${hit.sessionId} ${idx}`.replace(/\s+/g, " ").trim();
   };
 
-  // When async FTS results arrive (or query changes), snap selected item to visual index 0
-  // after cmdk finishes score-sorting in the DOM, unless the user already navigated with arrows.
   useEffect(() => {
     if (!open || userNavigatedRef.current) return undefined;
     const rafId = window.requestAnimationFrame(() => {
@@ -403,12 +485,16 @@ export function CommandPalette({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, query, wsHits, ftsHits, onSelectWorkstream]);
 
-  if (!open) return null;
-
   const closeAfter = (fn: () => void) => {
     closedBySelectionRef.current = true;
     onOpenChange(false);
     fn();
+  };
+
+  const applyScopePrefix = (prefix: ">" | "@" | "#") => {
+    const next = `${prefix} ${cleanQuery}`.trimStart();
+    setQuery(next);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const handleDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -416,7 +502,6 @@ export function CommandPalette({
       userNavigatedRef.current = true;
       return;
     }
-    // Strict Tab focus trap inside dialog (PR-C-6)
     if (e.key === "Tab" && dialogRef.current) {
       const focusables = getFocusableElements(dialogRef.current);
       if (focusables.length === 0) {
@@ -438,406 +523,576 @@ export function CommandPalette({
     }
   };
 
+  const showWorkstreamsAndProjects = scope === "all" || scope === "workstreams_projects";
+  const showSessions = scope === "all";
+  const showBots = scope === "all" || scope === "bots";
+  const showCommands = scope === "all" || scope === "commands";
+
   return (
-    <div
-      className="cmdk-overlay"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onOpenChange(false);
-      }}
-    >
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="全局命令与检索"
-        onKeyDown={handleDialogKeyDown}
-        style={{ width: "100%", maxWidth: 620 }}
-      >
-        <Command
-          className="cmdk-dialog"
-          label="全局命令与检索"
-          value={selectedValue}
-          onValueChange={setSelectedValue}
+    <>
+      {open && (
+        <div
+          className="cmdk-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onOpenChange(false);
+          }}
         >
-          <div className="cmdk-input-wrap">
-            {searching ? (
-              <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
-            ) : (
-              <Search size={16} color="var(--text-muted)" />
-            )}
-            <Command.Input
-              ref={inputRef}
-              className="cmdk-input"
-              value={query}
-              onValueChange={(next) => {
-                userNavigatedRef.current = false;
-                setQuery(next);
-              }}
-              {...paletteIme.compositionProps}
-              onKeyDownCapture={(e) => {
-                if (e.key === "Enter" && paletteIme.isImeEnterOrComposing(e)) {
-                  e.stopPropagation();
-                }
-              }}
-              placeholder="跳转需求、会话、Bot、项目，或输入关键词全文检索..."
-              autoFocus
-            />
-            <button
-              type="button"
-              className="cmdk-esc-btn mono"
-              onClick={() => onOpenChange(false)}
-              aria-label="关闭命令面板"
-              title="按 Esc 或点击关闭"
+          <div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="全局命令与检索"
+            onKeyDown={handleDialogKeyDown}
+            style={{ width: "100%", maxWidth: 620 }}
+          >
+            <Command
+              className="cmdk-dialog"
+              label="全局命令与检索"
+              filter={commandPaletteFilter}
+              value={selectedValue}
+              onValueChange={setSelectedValue}
             >
-              ESC
-            </button>
-          </div>
+              <div className="cmdk-input-wrap">
+                {searching ? (
+                  <Loader2 size={16} className="animate-spin" color="var(--accent-primary)" />
+                ) : (
+                  <Search size={16} color="var(--text-muted)" />
+                )}
+                {scope !== "all" && (
+                  <span
+                    data-testid="cmdk-scope-pill"
+                    className="ui-badge ui-badge-accent"
+                    style={{ flexShrink: 0 }}
+                  >
+                    {SCOPE_LABELS[scope]}
+                  </span>
+                )}
+                <Command.Input
+                  ref={inputRef}
+                  className="cmdk-input"
+                  value={query}
+                  onValueChange={(next) => {
+                    userNavigatedRef.current = false;
+                    setQuery(next);
+                  }}
+                  {...paletteIme.compositionProps}
+                  onKeyDownCapture={(e) => {
+                    if (e.key === "Enter" && paletteIme.isImeEnterOrComposing(e)) {
+                      e.stopPropagation();
+                    }
+                  }}
+                  placeholder="搜索会话、需求，或输入 > 命令 · @ Bot · # 需求/项目..."
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  className="cmdk-esc-btn mono"
+                  onClick={() => onOpenChange(false)}
+                  aria-label="关闭命令面板"
+                  title="按 Esc 或点击关闭"
+                >
+                  ESC
+                </button>
+              </div>
 
-          <Command.List className="cmdk-list">
-            <Command.Empty>{searching ? "正在检索需求与历史会话..." : "未找到匹配项"}</Command.Empty>
+              <Command.List className="cmdk-list">
+                <Command.Empty>
+                  {searching ? "正在检索需求与历史会话..." : "未找到匹配项"}
+                </Command.Empty>
 
-            {/* 0. Workstream FTS5 Cold/Active Search Hits */}
-            {wsHits.length > 0 && onSelectWorkstream && (
-              <Command.Group heading={`需求全文命中 (${wsHits.length})`}>
-                {wsHits.map((hit) => {
-                  const preview =
-                    hit.snippet || (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
-                  const sourceLabel = formatWorkstreamMatchSource(
-                    hit.matchSource,
-                    hit.matchDocTitle,
-                    hit.matchDocSlug,
-                  );
-                  const shortId = hit.workstreamId.slice(0, 10);
-                  return (
-                    <Command.Item
-                      key={`ws_fts_${hit.workstreamId}`}
-                      value={wsItemValue(hit)}
-                      onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId))}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
-                          {hit.status === "archived" ? (
-                            <Archive size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                          ) : (
-                            <Layers size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                          )}
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {hit.title}
-                          </span>
-                          <span className={`ui-badge ${hit.status === "active" ? "ui-badge-ok" : ""}`}>
-                            {hit.status === "active" ? "进行中" : "已归档"}
-                          </span>
-                          {sourceLabel && (
-                            <span className="ui-badge ui-badge-accent" style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {sourceLabel}
-                            </span>
-                          )}
-                        </div>
-                        {preview && (
+                {/* 0. Workstream FTS5 Cold/Active Search Hits */}
+                {showWorkstreamsAndProjects && wsHits.length > 0 && onSelectWorkstream && (
+                  <Command.Group heading={`需求全文命中 (${wsHits.length})`}>
+                    {wsHits.map((hit) => {
+                      const preview =
+                        hit.snippet ||
+                        (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
+                      const sourceLabel = formatWorkstreamMatchSource(
+                        hit.matchSource,
+                        hit.matchDocTitle,
+                        hit.matchDocSlug,
+                      );
+                      const shortId = hit.workstreamId.slice(0, 10);
+                      return (
+                        <Command.Item
+                          key={`ws_fts_${hit.workstreamId}`}
+                          value={wsItemValue(hit)}
+                          onSelect={() => closeAfter(() => onSelectWorkstream(hit.workstreamId))}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
+                              {hit.status === "archived" ? (
+                                <Archive size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                              ) : (
+                                <Layers size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                              )}
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {hit.title}
+                              </span>
+                              <span className={`ui-badge ${hit.status === "active" ? "ui-badge-ok" : ""}`}>
+                                {hit.status === "active" ? "进行中" : "已归档"}
+                              </span>
+                              {sourceLabel && (
+                                <span
+                                  className="ui-badge ui-badge-accent"
+                                  style={{ maxWidth: 140, overflow: "hidden", textOverflow: "ellipsis" }}
+                                >
+                                  {sourceLabel}
+                                </span>
+                              )}
+                            </div>
+                            {preview && (
+                              <div
+                                style={{
+                                  fontSize: 12,
+                                  color: "var(--text-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  marginTop: 2,
+                                }}
+                              >
+                                {renderHighlightedSnippet(preview, cleanQuery)}
+                              </div>
+                            )}
+                          </div>
                           <div
                             style={{
-                              fontSize: 12,
+                              display: "flex",
+                              flexDirection: "column",
+                              alignItems: "flex-end",
+                              gap: 2,
+                              flexShrink: 0,
+                              fontSize: 11,
                               color: "var(--text-muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              marginTop: 2,
                             }}
                           >
-                            {renderHighlightedSnippet(preview, query)}
+                            <span>{formatRelativeTime(hit.updatedAt)}</span>
+                            <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
                           </div>
-                        )}
-                      </div>
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          alignItems: "flex-end",
-                          gap: 2,
-                          flexShrink: 0,
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        <span>{formatRelativeTime(hit.updatedAt)}</span>
-                        <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
-                      </div>
-                    </Command.Item>
-                  );
-                })}
-              </Command.Group>
-            )}
+                        </Command.Item>
+                      );
+                    })}
+                  </Command.Group>
+                )}
 
-            {/* 1. FTS5 Full-Text Hits (prioritized immediately when typing) */}
-            {ftsHits.length > 0 && (
-              <Command.Group heading={`历史消息全文命中 (${ftsHits.length})`}>
-                {ftsHits.map((hit, idx) => {
-                  const matchedSess = sessionById.get(hit.sessionId);
-                  const botName = hit.botId
-                    ? botNameById.get(hit.botId)
-                    : matchedSess
-                      ? botNameById.get(matchedSess.botId)
-                      : undefined;
-                  const title =
-                    hit.sessionTitle ||
-                    (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
-                  const previewText = hit.snippet || hit.content.slice(0, 160);
-                  const shortId = hit.sessionId.slice(0, 10);
-                  return (
-                    <Command.Item
-                      key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
-                      value={ftsItemValue(hit, idx)}
-                      onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 6,
-                            fontSize: 12,
-                            fontWeight: 600,
-                            color: "var(--text-primary)",
-                          }}
+                {/* 1. FTS5 Full-Text Hits */}
+                {showSessions && ftsHits.length > 0 && (
+                  <Command.Group heading={`历史消息全文命中 (${ftsHits.length})`}>
+                    {ftsHits.map((hit, idx) => {
+                      const matchedSess = sessionById.get(hit.sessionId);
+                      const botName = hit.botId
+                        ? botNameById.get(hit.botId)
+                        : matchedSess
+                          ? botNameById.get(matchedSess.botId)
+                          : undefined;
+                      const title =
+                        hit.sessionTitle ||
+                        (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
+                      const previewText = hit.snippet || hit.content.slice(0, 160);
+                      const shortId = hit.sessionId.slice(0, 10);
+                      return (
+                        <Command.Item
+                          key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
+                          value={ftsItemValue(hit, idx)}
+                          onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
                         >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {title}
+                              </span>
+                              {botName && <span className="ui-badge">{botName}</span>}
+                              {typeof hit.turnIndex === "number" && hit.turnIndex > 0 && (
+                                <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                                  Turn #{hit.turnIndex}
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              style={{
+                                fontSize: 12,
+                                color: "var(--text-muted)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                marginTop: 2,
+                              }}
+                            >
+                              {renderHighlightedSnippet(previewText, cleanQuery)}
+                            </div>
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              alignItems: "flex-end",
+                              gap: 2,
+                              flexShrink: 0,
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
+                            <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                          </div>
+                        </Command.Item>
+                      );
+                    })}
+                  </Command.Group>
+                )}
+
+                {/* 2. Workstreams */}
+                {showWorkstreamsAndProjects && sortedWorkstreams.length > 0 && onSelectWorkstream && (
+                  <Command.Group heading="需求 / 工作流 (Workstreams)">
+                    {sortedWorkstreams.slice(0, 12).map((ws) => (
+                      <Command.Item
+                        key={ws.id}
+                        value={`workstream 需求 事项 ${ws.title} ${(ws.tags ?? []).join(" ")} ${ws.status} ${ws.id}`}
+                        onSelect={() => closeAfter(() => onSelectWorkstream(ws.id))}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                          {ws.status === "archived" ? (
+                            <Archive size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                          ) : (
+                            <Layers size={14} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                          )}
                           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {title}
+                            {ws.title}
                           </span>
-                          {botName && <span className="ui-badge">{botName}</span>}
-                          {typeof hit.turnIndex === "number" && hit.turnIndex > 0 && (
-                            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                              Turn #{hit.turnIndex}
+                        </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                          {ws.status === "archived" ? (
+                            <span className="ui-badge">已归档</span>
+                          ) : (
+                            <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {ws.activeSessionCount} 会话
                             </span>
                           )}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 12,
-                            color: "var(--text-muted)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            marginTop: 2,
-                          }}
-                        >
-                          {renderHighlightedSnippet(previewText, query)}
-                        </div>
-                      </div>
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          alignItems: "flex-end",
-                          gap: 2,
-                          flexShrink: 0,
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
-                        <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
-                      </div>
-                    </Command.Item>
-                  );
-                })}
-              </Command.Group>
-            )}
-
-            {/* 2. Workstreams (deduplicated against FTS hits) */}
-            {sortedWorkstreams.length > 0 && onSelectWorkstream && (
-              <Command.Group heading="需求 / 工作流 (Workstreams)">
-                {sortedWorkstreams.slice(0, 12).map((ws) => (
-                  <Command.Item
-                    key={ws.id}
-                    value={`workstream 需求 事项 ${ws.title} ${(ws.tags ?? []).join(" ")} ${ws.status} ${ws.id}`}
-                    onSelect={() => closeAfter(() => onSelectWorkstream(ws.id))}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      {ws.status === "archived" ? (
-                        <Archive size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                      ) : (
-                        <Layers size={14} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                      )}
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {ws.title}
-                      </span>
-                    </span>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      {ws.status === "archived" ? (
-                        <span className="ui-badge">已归档</span>
-                      ) : (
-                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {ws.activeSessionCount} 会话
-                        </span>
-                      )}
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {formatRelativeTime(ws.updatedAt)}
-                      </span>
-                    </span>
-                  </Command.Item>
-                ))}
-              </Command.Group>
-            )}
-
-            {/* 3. Recent Sessions */}
-            {recentSessions.length > 0 && (
-              <Command.Group heading="最近会话">
-                {recentSessions.map((chain) => {
-                  const sess = chain.latest;
-                  const botName = botNameById.get(sess.botId);
-                  const title = getSessionDisplayTitle(sess, botName);
-                  return (
-                    <Command.Item
-                      key={sess.id}
-                      value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
-                      onSelect={() => closeAfter(() => onSelectSession(sess.id))}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                        {sess.pinned ? (
-                          <Pin size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                        ) : (
-                          <MessageSquare size={14} style={{ flexShrink: 0 }} />
-                        )}
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {title}
-                        </span>
-                        {chain.segmentCount > 1 && (
-                          <span className="ui-badge" style={{ flexShrink: 0 }}>
-                            {chain.segmentCount} 段
+                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {formatRelativeTime(ws.updatedAt)}
                           </span>
-                        )}
+                        </span>
+                      </Command.Item>
+                    ))}
+                  </Command.Group>
+                )}
+
+                {/* 3. Recent Sessions */}
+                {showSessions && recentSessions.length > 0 && (
+                  <Command.Group heading="最近会话">
+                    {recentSessions.map((chain) => {
+                      const sess = chain.latest;
+                      const botName = botNameById.get(sess.botId);
+                      const title = getSessionDisplayTitle(sess, botName);
+                      return (
+                        <Command.Item
+                          key={sess.id}
+                          value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
+                          onSelect={() => closeAfter(() => onSelectSession(sess.id))}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                            {sess.pinned ? (
+                              <Pin size={13} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                            ) : (
+                              <MessageSquare size={14} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                            )}
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {title}
+                            </span>
+                            {chain.segmentCount > 1 && (
+                              <span className="ui-badge" style={{ flexShrink: 0 }}>
+                                {chain.segmentCount} 段
+                              </span>
+                            )}
+                          </span>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 8,
+                              flexShrink: 0,
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            <span className="mono">{botName ?? sess.botId}</span>
+                            <span>{formatRelativeTime(sess.updatedAt)}</span>
+                          </span>
+                        </Command.Item>
+                      );
+                    })}
+                  </Command.Group>
+                )}
+
+                {/* 4. Bots */}
+                {showBots && bots.length > 0 && (
+                  <Command.Group heading="Bots 军团">
+                    {bots.map((bot) => (
+                      <Command.Item
+                        key={bot.id}
+                        value={`bot ${bot.name} ${bot.description ?? ""} ${bot.defaultModel} ${bot.defaultNodeId}`}
+                        onSelect={() => closeAfter(() => onSelectBot(bot.id))}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <Bot size={15} style={{ color: "var(--text-muted)" }} />
+                          <span>{bot.name}</span>
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {bot.defaultModel}
+                        </span>
+                      </Command.Item>
+                    ))}
+                  </Command.Group>
+                )}
+
+                {/* 5. Projects */}
+                {showWorkstreamsAndProjects && projects.length > 0 && (
+                  <Command.Group heading="Projects 项目仓库">
+                    {projects.map((proj) => (
+                      <Command.Item
+                        key={proj.id}
+                        value={`project ${proj.name} ${proj.repoPath} ${proj.nodeId}`}
+                        onSelect={() => closeAfter(() => onSelectProject(proj.id))}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <FolderGit2 size={15} style={{ color: "var(--text-muted)" }} />
+                          <span>{proj.name}</span>
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {proj.defaultBranch} · {proj.nodeId}
+                        </span>
+                      </Command.Item>
+                    ))}
+                  </Command.Group>
+                )}
+
+                {/* 6. Built-in Quick Actions with right-aligned <kbd> shortcut hints */}
+                {showCommands && (
+                  <Command.Group heading="系统命令">
+                    <Command.Item
+                      value="action new chat session 新建对话 开始新会话"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          window.dispatchEvent(
+                            new CustomEvent("nous:native-action", { detail: { action: "new-session" } }),
+                          );
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Plus size={15} /> 新建对话
                       </span>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0, fontSize: 11, color: "var(--text-muted)" }}>
-                        <span className="mono">{botName ?? sess.botId}</span>
-                        <span>{formatRelativeTime(sess.updatedAt)}</span>
+                      <kbd className="nous-kbd">{formatShortcut("N")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action toggle theme 切换主题 深色 浅色 dark light"
+                      onSelect={() => closeAfter(onToggleTheme)}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
+                        切换到{theme === "light" ? "深色" : "浅色"}主题
                       </span>
                     </Command.Item>
-                  );
-                })}
-              </Command.Group>
-            )}
-
-            {/* 4. Bots */}
-            {bots.length > 0 && (
-              <Command.Group heading="Bots 军团">
-                {bots.map((bot) => (
-                  <Command.Item
-                    key={bot.id}
-                    value={`bot ${bot.name} ${bot.description ?? ""} ${bot.defaultModel} ${bot.defaultNodeId}`}
-                    onSelect={() => closeAfter(() => onSelectBot(bot.id))}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                      <Bot size={15} />
-                      <span>{bot.name}</span>
-                    </span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      {bot.defaultModel}
-                    </span>
-                  </Command.Item>
-                ))}
-              </Command.Group>
-            )}
-
-            {/* 5. Projects */}
-            {projects.length > 0 && (
-              <Command.Group heading="Projects 项目仓库">
-                {projects.map((proj) => (
-                  <Command.Item
-                    key={proj.id}
-                    value={`project ${proj.name} ${proj.repoPath} ${proj.nodeId}`}
-                    onSelect={() => closeAfter(() => onSelectProject(proj.id))}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                      <FolderGit2 size={15} />
-                      <span>{proj.name}</span>
-                    </span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                      {proj.defaultBranch} · {proj.nodeId}
-                    </span>
-                  </Command.Item>
-                ))}
-              </Command.Group>
-            )}
-
-            {/* 6. Built-in Quick Actions (PR-C-6) */}
-            <Command.Group heading="快捷操作">
-              <Command.Item
-                value="action toggle theme 切换主题 深色 浅色 dark light"
-                onSelect={() => closeAfter(onToggleTheme)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  {theme === "light" ? <Moon size={15} /> : <Sun size={15} />}
-                  切换到{theme === "light" ? "深色" : "浅色"}主题
-                </span>
-              </Command.Item>
-              {onCreateWorkstream && (
-                <Command.Item
-                  value="action create new workstream 新建需求 工作流 事项"
-                  onSelect={() => closeAfter(onCreateWorkstream)}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    <Plus size={15} color="var(--accent-primary)" /> 新建需求 / 工作流
-                  </span>
-                </Command.Item>
-              )}
-              <Command.Item
-                value="action goto inbox needs you 待你处理 审批"
-                onSelect={() => closeAfter(() => onNavigate("inbox"))}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Inbox size={15} /> 待你处理 (Needs You)
-                </span>
-                {inboxCount > 0 && <span className="ui-badge ui-badge-danger">{inboxCount}</span>}
-              </Command.Item>
-              <Command.Item
-                value="action goto observatory 跳转观测 观测统计 定时任务"
-                onSelect={() => closeAfter(() => onNavigate("observatory"))}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Activity size={15} /> 观测统计与定时任务
-                </span>
-              </Command.Item>
-              <Command.Item
-                value="action goto nodes 跳转节点 主机 节点管理"
-                onSelect={() => closeAfter(() => onNavigate("nodes"))}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Server size={15} /> 主机与节点管理
-                </span>
-              </Command.Item>
-              <Command.Item
-                value="action goto browser 浏览器 浏览器接管 登录态 实时接管"
-                onSelect={() => closeAfter(() => onNavigate("browser"))}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Globe size={15} /> 浏览器接管
-                </span>
-                {pendingTakeoverCount > 0 && (
-                  <span className="ui-badge ui-badge-warn">{pendingTakeoverCount}</span>
+                    {onCreateWorkstream && (
+                      <Command.Item
+                        value="action create new workstream 新建需求 工作流 事项"
+                        onSelect={() => closeAfter(onCreateWorkstream)}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <Plus size={15} color="var(--accent-primary)" /> 新建需求 / 工作流
+                        </span>
+                      </Command.Item>
+                    )}
+                    <Command.Item
+                      value="action toggle sidebar 折叠 展开 侧边栏"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          window.dispatchEvent(
+                            new CustomEvent("nous:native-action", { detail: { action: "toggle-sidebar" } }),
+                          );
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <PanelLeft size={15} /> 折叠 / 展开侧边栏
+                      </span>
+                      <kbd className="nous-kbd">{formatShortcut("B")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action toggle inspector 切换右侧检查器 工作区"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          window.dispatchEvent(
+                            new CustomEvent("nous:native-action", { detail: { action: "toggle-inspector" } }),
+                          );
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <PanelRight size={15} /> 切换右侧工作区 / 检查器
+                      </span>
+                      <kbd className="nous-kbd">{inspectorShortcutLabel()}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action open terminal 打开交互终端"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          const evt = new CustomEvent("nous:open-inspector-tab", {
+                            detail: "terminal",
+                            cancelable: true,
+                          });
+                          window.dispatchEvent(evt);
+                          if (!evt.defaultPrevented) {
+                            window.dispatchEvent(
+                              new CustomEvent("nous:native-action", {
+                                detail: { action: "toggle-inspector" },
+                              }),
+                            );
+                          }
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Terminal size={15} /> 打开交互终端
+                      </span>
+                      <kbd className="nous-kbd">{formatShortcut("J")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action goto inbox needs you 待你处理 审批"
+                      onSelect={() => closeAfter(() => onNavigate("inbox"))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Inbox size={15} /> 待你处理 (Needs You)
+                      </span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        {inboxCount > 0 && <span className="ui-badge ui-badge-danger">{inboxCount}</span>}
+                        <kbd className="nous-kbd">{formatShortcut("I", { shift: true })}</kbd>
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      value="action history back 后退 上一个会话"
+                      onSelect={() => closeAfter(() => window.history.back())}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ArrowLeft size={15} /> 返回上一会话 / 页面
+                      </span>
+                      <kbd className="nous-kbd">{formatShortcut("[")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action history forward 前进 下一个会话"
+                      onSelect={() => closeAfter(() => window.history.forward())}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <ArrowRight size={15} /> 前进至下一会话 / 页面
+                      </span>
+                      <kbd className="nous-kbd">{formatShortcut("]")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action goto observatory 跳转观测 观测统计 定时任务"
+                      onSelect={() => closeAfter(() => onNavigate("observatory"))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Activity size={15} /> 观测统计与定时任务
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      value="action goto nodes 跳转节点 主机 节点管理"
+                      onSelect={() => closeAfter(() => onNavigate("nodes"))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Server size={15} /> 主机与节点管理
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      value="action goto browser 浏览器 浏览器接管 登录态 实时接管"
+                      onSelect={() => closeAfter(() => onNavigate("browser"))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Globe size={15} /> 浏览器接管
+                      </span>
+                      {pendingTakeoverCount > 0 && (
+                        <span className="ui-badge ui-badge-warn">{pendingTakeoverCount}</span>
+                      )}
+                    </Command.Item>
+                    <Command.Item
+                      value="action goto settings 跳转设置 系统设置 全局规则"
+                      onSelect={() => closeAfter(() => onNavigate("settings"))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Settings size={15} /> 系统设置与全局规则
+                      </span>
+                      <kbd className="nous-kbd">{formatShortcut(",")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      value="action shortcuts cheatsheet 快捷键一览 键盘帮助"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          window.dispatchEvent(new CustomEvent(TOGGLE_SHORTCUT_CHEATSHEET_EVENT));
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Keyboard size={15} /> 查看键盘快捷键一览
+                      </span>
+                      <kbd className="nous-kbd">?</kbd>
+                    </Command.Item>
+                  </Command.Group>
                 )}
-              </Command.Item>
-              <Command.Item
-                value="action goto settings 跳转设置 系统设置 全局规则"
-                onSelect={() => closeAfter(() => onNavigate("settings"))}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <Settings size={15} /> 系统设置与全局规则
-                </span>
-                <kbd className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {formatShortcut(",")}
-                </kbd>
-              </Command.Item>
-            </Command.Group>
-          </Command.List>
+              </Command.List>
 
-          <div className="cmdk-footer">
-            <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
-            <span className="mono">
-              {formatShortcut("K")} 搜索 · {formatShortcut("B")} 侧栏 · {inspectorShortcutLabel()} 检查器
-            </span>
+              <div className="cmdk-footer" data-testid="cmdk-scope-hints">
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 20, padding: "0 4px", gap: 4, color: "var(--text-muted)" }}
+                    onClick={() => applyScopePrefix(">")}
+                  >
+                    <kbd className="nous-kbd" style={{ height: 17, minWidth: 17 }}>&gt;</kbd>
+                    <span>系统命令</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 20, padding: "0 4px", gap: 4, color: "var(--text-muted)" }}
+                    onClick={() => applyScopePrefix("@")}
+                  >
+                    <kbd className="nous-kbd" style={{ height: 17, minWidth: 17 }}>@</kbd>
+                    <span>Bot 军团</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 20, padding: "0 4px", gap: 4, color: "var(--text-muted)" }}
+                    onClick={() => applyScopePrefix("#")}
+                  >
+                    <kbd className="nous-kbd" style={{ height: 17, minWidth: 17 }}>#</kbd>
+                    <span>需求/项目</span>
+                  </button>
+                </div>
+                <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span>↑↓ 选择 · ↵ 打开</span>
+                  <span>·</span>
+                  <span>? 快捷键</span>
+                </span>
+              </div>
+            </Command>
           </div>
-        </Command>
-      </div>
-    </div>
+        </div>
+      )}
+
+      {/* Global Keyboard Shortcut Cheat-Sheet Modal (listens to '?' / nous:toggle-shortcut-cheatsheet) */}
+      <ShortcutCheatSheetModal />
+    </>
   );
 }

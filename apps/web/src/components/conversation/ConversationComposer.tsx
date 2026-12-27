@@ -1,23 +1,45 @@
-import { useRef, useState, type ClipboardEvent, type Dispatch, type RefObject, type SetStateAction } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   AlertTriangle,
   ArrowUp,
+  Bot,
   Check,
   ChevronDown,
-  CornerDownLeft,
+  FileCode2,
+  FolderKanban,
+  GitBranch,
   OctagonX,
-  Paperclip,
+  Plus,
   RotateCcw,
+  Server,
+  Shield,
   X,
   Zap,
 } from "lucide-react";
-import type { PermissionCapability, SessionSummary } from "../../lib/api.js";
+import {
+  formatNodeDisplay,
+  type BotSummary,
+  type NodeSummary,
+  type PermissionCapability,
+  type SessionSummary,
+  type WorkstreamSummary,
+} from "../../lib/api.js";
+import type { ConversationTurn } from "../../lib/chat-stream.js";
 import {
   formatSendShortcutLabels,
   loadComposerSendShortcut,
-  saveComposerSendShortcut,
+  normalizeComposerSendShortcut,
   shouldTriggerComposerSend,
   useImeCompositionGuard,
   type ComposerSendShortcut,
@@ -29,10 +51,190 @@ import {
 } from "../../lib/rollback-ux.js";
 import { PERMISSION_RANK, type PendingAttachment } from "./helpers.js";
 
+export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
+
 export interface ModelGroupItem {
   id: string;
   label: string;
   contextWindowTokens?: number;
+}
+
+export interface ComposerMentionItem {
+  id: string;
+  kind: "bot" | "workstream" | "node" | "file";
+  label: string;
+  insertText: string;
+  subtitle?: string;
+}
+
+export interface ActiveMentionRange {
+  start: number;
+  end: number;
+  query: string;
+}
+
+/**
+ * Detects an active `@query` mention token ending at `caretPos`.
+ * Requires `@` to be at start-of-string or preceded by whitespace / opening punctuation
+ * so email addresses like `dev@example.com` never falsely trigger the mention menu.
+ */
+export function detectActiveMentionQuery(
+  text: string,
+  caretPos: number = text.length,
+): ActiveMentionRange | null {
+  if (!text) return null;
+  const clampedCaret = Math.max(0, Math.min(caretPos, text.length));
+  const before = text.slice(0, clampedCaret);
+  const atIdx = before.lastIndexOf("@");
+  if (atIdx < 0) return null;
+  if (atIdx > 0) {
+    const prevChar = before[atIdx - 1]!;
+    if (!/[\s([{"'，。、；：（【]/.test(prevChar)) return null;
+  }
+  const query = before.slice(atIdx + 1);
+  if (/[\s\n\r]/.test(query) || query.length > 48) return null;
+  return { start: atIdx, end: clampedCaret, query };
+}
+
+/**
+ * Filters available `@` context mention items by query (case-insensitive substring match on
+ * label, insertText, subtitle, or kind) and caps results to a scannable popover size.
+ */
+export function filterMentionItems(
+  items: readonly ComposerMentionItem[],
+  query: string,
+  limit = 8,
+): ComposerMentionItem[] {
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? items.filter((item) => {
+        const hay = `${item.label} ${item.insertText} ${item.subtitle ?? ""} ${item.kind}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : [...items];
+  return filtered.slice(0, limit);
+}
+
+/**
+ * Replaces the active `@query` range with the selected mention token plus a trailing space.
+ */
+export function applyMentionInsertion(
+  text: string,
+  range: Pick<ActiveMentionRange, "start" | "end">,
+  item: Pick<ComposerMentionItem, "insertText">,
+): { nextText: string; nextCaret: number } {
+  const token = item.insertText.startsWith("@") ? item.insertText : `@${item.insertText}`;
+  const prefix = text.slice(0, range.start);
+  const suffix = text.slice(range.end);
+  const needsSpace = suffix.length === 0 || !/^\s/.test(suffix);
+  const inserted = needsSpace ? `${token} ` : token;
+  return {
+    nextText: `${prefix}${inserted}${suffix}`,
+    nextCaret: prefix.length + inserted.length,
+  };
+}
+
+/**
+ * Parses a `"nous:send-shortcut-changed"` CustomEvent (or storage change) into a normalized shortcut.
+ */
+export function resolveSendShortcutFromWindowEvent(evt?: Event): ComposerSendShortcut {
+  if (evt && "detail" in evt) {
+    const detail = (evt as CustomEvent<unknown>).detail;
+    if (typeof detail === "string") {
+      return normalizeComposerSendShortcut(detail);
+    }
+    if (detail && typeof detail === "object") {
+      const obj = detail as Record<string, unknown>;
+      const raw = obj.shortcut ?? obj.sendShortcut ?? obj.value;
+      if (raw !== undefined) {
+        return normalizeComposerSendShortcut(raw);
+      }
+    }
+  }
+  return loadComposerSendShortcut();
+}
+
+function MentionKindIcon({ kind }: { kind: ComposerMentionItem["kind"] }) {
+  switch (kind) {
+    case "bot":
+      return <Bot size={12.5} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />;
+    case "workstream":
+      return <FolderKanban size={12.5} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />;
+    case "node":
+      return <Server size={12.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />;
+    case "file":
+    default:
+      return <FileCode2 size={12.5} style={{ flexShrink: 0, color: "var(--text-muted)" }} />;
+  }
+}
+
+function formatWorktreeContextLabel(session: SessionSummary): string {
+  if (session.branchName?.trim()) return session.branchName.trim();
+  if (session.worktreePath?.trim()) {
+    const segs = session.worktreePath.replace(/\\/g, "/").split("/").filter(Boolean);
+    return segs[segs.length - 1] ?? "";
+  }
+  return "";
+}
+
+/**
+ * Builds `@` context mention items from active session context (bots, workstreams, nodes,
+ * and recent file paths referenced in tool calls).
+ */
+export function buildComposerMentionItems(params: {
+  bots: readonly BotSummary[];
+  workstreams: readonly WorkstreamSummary[];
+  nodes: readonly NodeSummary[];
+  turns: readonly ConversationTurn[];
+}): ComposerMentionItem[] {
+  const items: ComposerMentionItem[] = [];
+  for (const b of params.bots) {
+    items.push({
+      id: `bot:${b.id}`,
+      kind: "bot",
+      label: b.name,
+      insertText: `@${b.slug || b.name}`,
+      subtitle: b.slug ? `Bot · ${b.slug}` : "Bot",
+    });
+  }
+  for (const ws of params.workstreams) {
+    items.push({
+      id: `ws:${ws.id}`,
+      kind: "workstream",
+      label: ws.title,
+      insertText: `@workstream:${ws.title}`,
+      subtitle: "需求",
+    });
+  }
+  for (const n of params.nodes) {
+    const label = formatNodeDisplay(n);
+    items.push({
+      id: `node:${n.id}`,
+      kind: "node",
+      label,
+      insertText: `@node:${label}`,
+      subtitle: n.status,
+    });
+  }
+  const seenFiles = new Set<string>();
+  for (let i = params.turns.length - 1; i >= 0 && seenFiles.size < 8; i--) {
+    for (const t of params.turns[i]!.tools) {
+      const m = /(?:^|[\s·])((?:[a-zA-Z0-9._-]+\/)+[a-zA-Z0-9._-]+\.[a-zA-Z0-9]{1,8})/.exec(
+        t.detail ?? "",
+      );
+      if (m?.[1] && !seenFiles.has(m[1])) {
+        seenFiles.add(m[1]);
+        items.push({
+          id: `file:${m[1]}`,
+          kind: "file",
+          label: m[1].split("/").pop() ?? m[1],
+          insertText: `@${m[1]}`,
+          subtitle: m[1],
+        });
+      }
+    }
+  }
+  return items;
 }
 
 export interface ConversationComposerProps {
@@ -70,6 +272,10 @@ export interface ConversationComposerProps {
   sendShortcut?: ComposerSendShortcut;
   onChangeSendShortcut?: (next: ComposerSendShortcut) => void;
   isMac?: boolean;
+  /** Optional `@` context mention candidates (bots, workstreams, nodes, recent repo files). */
+  mentionItems?: readonly ComposerMentionItem[];
+  /** Optional empty-composer `ArrowUp` quick-edit handler for the latest user turn. */
+  onQuickEditLastTurn?: () => void;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
@@ -109,6 +315,8 @@ export function ConversationComposer({
   sendShortcut,
   onChangeSendShortcut,
   isMac,
+  mentionItems = [],
+  onQuickEditLastTurn,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -117,14 +325,72 @@ export function ConversationComposer({
     loadComposerSendShortcut(),
   );
   const activeSendShortcut = sendShortcut ?? localSendShortcut;
-  const handleSelectSendShortcut = (next: ComposerSendShortcut) => {
-    if (onChangeSendShortcut) {
-      onChangeSendShortcut(next);
-    } else {
+  const activeSendShortcutRef = useRef<ComposerSendShortcut>(activeSendShortcut);
+  activeSendShortcutRef.current = activeSendShortcut;
+
+  // Live-sync send-shortcut preference dispatched by SettingsView (`nous:send-shortcut-changed`) or other tabs
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleShortcutSync = (evt: Event) => {
+      const next = resolveSendShortcutFromWindowEvent(evt);
       setLocalSendShortcut(next);
-      saveComposerSendShortcut(next);
+      if (onChangeSendShortcut && next !== activeSendShortcutRef.current) {
+        onChangeSendShortcut(next);
+      }
+    };
+    window.addEventListener(SEND_SHORTCUT_CHANGED_EVENT, handleShortcutSync);
+    window.addEventListener("storage", handleShortcutSync);
+    return () => {
+      window.removeEventListener(SEND_SHORTCUT_CHANGED_EVENT, handleShortcutSync);
+      window.removeEventListener("storage", handleShortcutSync);
+    };
+  }, [onChangeSendShortcut]);
+
+  // `@` Context Mention popover state
+  const [caretPos, setCaretPos] = useState<number>(prompt.length);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState<number>(0);
+  const [dismissedMentionStart, setDismissedMentionStart] = useState<number | null>(null);
+
+  const activeMentionRange = useMemo(
+    () => (showSlashHints ? null : detectActiveMentionQuery(prompt, caretPos)),
+    [prompt, caretPos, showSlashHints],
+  );
+  const matchedMentionItems = useMemo(
+    () =>
+      activeMentionRange && activeMentionRange.start !== dismissedMentionStart
+        ? filterMentionItems(mentionItems, activeMentionRange.query)
+        : [],
+    [activeMentionRange, dismissedMentionStart, mentionItems],
+  );
+  const showMentionMenu = matchedMentionItems.length > 0;
+
+  useEffect(() => {
+    setMentionActiveIdx(0);
+    if (!activeMentionRange) {
+      setDismissedMentionStart(null);
+    }
+  }, [activeMentionRange?.start, activeMentionRange?.query]);
+
+  const handleSelectMention = (item: ComposerMentionItem) => {
+    if (!activeMentionRange) return;
+    const { nextText, nextCaret } = applyMentionInsertion(prompt, activeMentionRange, item);
+    setDismissedMentionStart(null);
+    setPromptProgrammatically(nextText);
+    setCaretPos(nextCaret);
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        try {
+          el.setSelectionRange(nextCaret, nextCaret);
+        } catch {
+          // Ignore detached selection errors
+        }
+      });
     }
   };
+
   const shortcutLabels = formatSendShortcutLabels(activeSendShortcut, isMac);
   const hasStashedDraft = Boolean(
     rollbackEdit &&
@@ -132,9 +398,20 @@ export function ConversationComposer({
         rollbackEdit.stashedDraft.attachments.length > 0),
   );
   const isRollbackEdit = Boolean(rollbackEdit);
+  const contextChipLabel = formatWorktreeContextLabel(session);
+  const permissionShortLabel =
+    session.status === "awaiting_approval"
+      ? "L2 审批"
+      : permissionLevel === "L0"
+        ? "L0 只读"
+        : "L1 自动";
+  const permissionTooltip =
+    permissionLevel === "L0"
+      ? `L0 只读模式：仅允许读取与检索，禁止修改文件或执行命令（Bot 上限：${botPermissionBadgeShortLabel}）`
+      : `L1 自动读写：常规编辑自动执行，L2 高危操作仍强制人工审批（Bot 上限：${botPermissionBadgeShortLabel}）`;
 
   return (
-    <div className="nous-composer-container" style={{ padding: "8px 16px 14px", flexShrink: 0 }}>
+    <div className="nous-composer-container" style={{ padding: "6px 16px 14px", flexShrink: 0 }}>
       <div style={{ maxWidth: 780, margin: "0 auto", position: "relative" }}>
         {/* Slash Command Keyboard-Navigable Menu (P1-08) */}
         {showSlashHints && (
@@ -179,6 +456,74 @@ export function ConversationComposer({
           </div>
         )}
 
+        {/* `@` Context Mention Keyboard-Navigable Menu */}
+        {showMentionMenu && (
+          <div
+            className="radix-menu nous-composer-mention-menu"
+            data-testid="composer-mention-menu"
+            role="listbox"
+            aria-label="引用上下文"
+          >
+            <div style={{ padding: "4px 8px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
+              引用 Bot / 需求 / 节点 / 文件
+            </div>
+            {matchedMentionItems.map((item, idx) => {
+              const selected = idx === mentionActiveIdx;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  data-testid="composer-mention-option"
+                  className="radix-menu-item"
+                  style={{
+                    width: "100%",
+                    border: "none",
+                    background: selected ? "var(--bg-active)" : "transparent",
+                    color: selected ? "var(--accent-primary)" : "var(--text-primary)",
+                  }}
+                  onMouseEnter={() => setMentionActiveIdx(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    handleSelectMention(item);
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                    <MentionKindIcon kind={item.kind} />
+                    <span
+                      style={{
+                        fontWeight: 550,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {item.label}
+                    </span>
+                  </span>
+                  {item.subtitle && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        color: "var(--text-muted)",
+                        maxWidth: 130,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {item.subtitle}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Rollback-Edit Mode Banner attached directly above Composer card */}
         {rollbackEdit && (
           <div
@@ -190,7 +535,7 @@ export function ConversationComposer({
               gap: 10,
               flexWrap: "wrap",
               padding: "7px 12px",
-              borderRadius: "12px 12px 0 0",
+              borderRadius: "14px 14px 0 0",
               border: "1px solid var(--status-warn)",
               borderBottom: "none",
               background: "color-mix(in srgb, var(--status-warn) 10%, var(--bg-surface))",
@@ -224,18 +569,10 @@ export function ConversationComposer({
         )}
 
         <div
-          style={{
-            border: isRollbackEdit
-              ? "1px solid var(--status-warn)"
-              : "1px solid var(--border-strong)",
-            borderRadius: isRollbackEdit ? "0 0 14px 14px" : 14,
-            background: "var(--bg-surface)",
-            boxShadow: "var(--shadow-sm)",
-            padding: "10px 12px 8px",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
+          className="nous-composer-card"
+          data-testid="composer-card"
+          data-rollback-edit={isRollbackEdit ? "true" : "false"}
+          data-send-shortcut={activeSendShortcut}
         >
           {/* Attachment Chips */}
           {attachments.length > 0 && (
@@ -248,7 +585,7 @@ export function ConversationComposer({
                     alignItems: "center",
                     gap: 6,
                     padding: "3px 8px",
-                    borderRadius: 6,
+                    borderRadius: 7,
                     border: "1px solid var(--border-hairline)",
                     background: "var(--bg-subtle)",
                     fontSize: 12,
@@ -300,17 +637,65 @@ export function ConversationComposer({
             disabled={isViewingOlderSegment}
             onChange={(e) => {
               setPromptState(e.target.value);
+              setCaretPos(e.target.selectionStart ?? e.target.value.length);
               syncTextareaHeight();
             }}
+            onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+            onKeyUp={(e) => setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
             onPaste={onPaste}
             {...composerIme.compositionProps}
             onKeyDown={(e) => {
               if (composerIme.isImeEnterOrComposing(e)) return;
-              if (e.key === "Escape" && rollbackEdit && !showSlashHints) {
+
+              // Empty-composer ArrowUp quick-edits the latest user turn (Slack / Discord muscle memory)
+              const currentValue = textareaRef.current?.value ?? prompt;
+              if (
+                e.key === "ArrowUp" &&
+                !currentValue &&
+                !isViewingOlderSegment &&
+                !isRunning &&
+                !rollbackEdit &&
+                !showSlashHints &&
+                !showMentionMenu &&
+                onQuickEditLastTurn
+              ) {
+                e.preventDefault();
+                onQuickEditLastTurn();
+                return;
+              }
+
+              if (e.key === "Escape" && rollbackEdit && !showSlashHints && !showMentionMenu) {
                 e.preventDefault();
                 onCancelRollbackEdit?.();
                 return;
               }
+
+              if (showMentionMenu) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionActiveIdx((i) => (i + 1) % matchedMentionItems.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionActiveIdx(
+                    (i) => (i - 1 + matchedMentionItems.length) % matchedMentionItems.length,
+                  );
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  if (activeMentionRange) setDismissedMentionStart(activeMentionRange.start);
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  const picked = matchedMentionItems[mentionActiveIdx] ?? matchedMentionItems[0];
+                  if (picked) handleSelectMention(picked);
+                  return;
+                }
+              }
+
               if (showSlashHints) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
@@ -342,6 +727,7 @@ export function ConversationComposer({
                   return;
                 }
               }
+
               if (shouldTriggerComposerSend(e, activeSendShortcut)) {
                 e.preventDefault();
                 void onSendOrSteer();
@@ -351,12 +737,12 @@ export function ConversationComposer({
               isViewingOlderSegment
                 ? "当前为只读历史分段，请点击上方「回到最新段」继续对话..."
                 : rollbackEdit
-                  ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消并恢复草稿）...`
+                  ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消）...`
                   : session.status === "awaiting_approval"
                     ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
                     : isRunning
                       ? `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 可直接中途插话纠偏 (Live Steer)...`
-                      : `输入指令、${pasteShortcutLabel} 粘贴截图或拖拽文件（${shortcutLabels.hintText}）...`
+                      : `输入指令、@ 引用上下文或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
             }
             style={{
               width: "100%",
@@ -372,28 +758,10 @@ export function ConversationComposer({
             }}
           />
 
-          {/* Compact Control Bar — keeps `停止 + 中途纠偏` single-line right-aligned down to 480px width (PR-C-2) */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              flexWrap: "nowrap",
-              minWidth: 0,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 3,
-                minWidth: 0,
-                flex: "1 1 auto",
-                overflow: "hidden",
-              }}
-            >
-              {/* Upload file / image */}
+          {/* Decluttered 3-Group Bottom Toolbar: Left controls | Middle context chip | Right send/stop */}
+          <div className="nous-composer-toolbar">
+            <div className="nous-composer-left">
+              {/* Group 1a: + Attachment Button */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -408,27 +776,39 @@ export function ConversationComposer({
               />
               <button
                 type="button"
+                data-testid="composer-attach-btn"
                 className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
                 disabled={isViewingOlderSegment}
                 onClick={() => fileInputRef.current?.click()}
-                title={`上传截图或附件（支持 ${pasteShortcutLabel} 直接粘贴）`}
-                style={{ flexShrink: 0 }}
+                title={`添加文件或截图（支持 ${pasteShortcutLabel} 直接粘贴与拖拽）`}
+                aria-label="添加附件"
+                style={{
+                  flexShrink: 0,
+                  width: 26,
+                  height: 26,
+                  padding: 0,
+                  borderRadius: 999,
+                  border: "1px solid var(--border-hairline)",
+                }}
               >
-                <Paperclip size={13} />
+                <Plus size={14} />
               </button>
 
-              {/* Real Provider Model Selector (P1-08) */}
+              {/* Group 1b: Merged `Model · Effort` Compact Pill */}
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger asChild>
                   <button
                     type="button"
+                    data-testid="composer-model-effort-trigger"
                     className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                    title={`热切换当前会话模型 (${session.model})`}
-                    style={{ minWidth: 0, maxWidth: 168 }}
+                    title={`热切换模型与推理强度 (${session.model} · ${session.effort})`}
+                    style={{ minWidth: 0, maxWidth: 220, gap: 4 }}
                   >
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {session.model}
                     </span>
+                    <span style={{ color: "var(--text-faint)", flexShrink: 0 }}>·</span>
+                    <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>{session.effort}</span>
                     <ChevronDown size={11} style={{ flexShrink: 0 }} />
                   </button>
                 </DropdownMenu.Trigger>
@@ -438,9 +818,34 @@ export function ConversationComposer({
                     side="top"
                     align="start"
                     sideOffset={6}
-                    style={{ maxHeight: 320, overflowY: "auto", minWidth: 250 }}
+                    style={{ maxHeight: 380, overflowY: "auto", minWidth: 268 }}
                   >
-                    <div style={{ padding: "4px 8px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                    <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                      推理强度 (Effort)
+                    </div>
+                    <div className="nous-composer-effort-grid">
+                      {(["low", "medium", "high", "xhigh"] as const).map((eff) => (
+                        <button
+                          key={eff}
+                          type="button"
+                          className="nous-composer-effort-btn"
+                          data-active={eff === session.effort ? "true" : "false"}
+                          onClick={() => void onSwitchModel(session.model, eff)}
+                        >
+                          {eff}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div
+                      style={{
+                        padding: "6px 8px 4px",
+                        borderTop: "1px solid var(--border-hairline)",
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        color: "var(--text-muted)",
+                      }}
+                    >
                       当前 Provider ({session.provider}) 推荐模型
                     </div>
                     {modelGroups.primary.map((m) => (
@@ -510,45 +915,27 @@ export function ConversationComposer({
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
 
-              {/* Effort Selector */}
+              {/* Group 1c: Clear Shield Permission Pill */}
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger asChild>
                   <button
                     type="button"
+                    data-testid="composer-permission-trigger"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
-                    title="推理强度 Effort"
-                    style={{ flexShrink: 0 }}
+                    title={permissionTooltip}
+                    style={{ flexShrink: 0, gap: 4 }}
                   >
-                    <span className="mono">{session.effort}</span>
-                    <ChevronDown size={11} />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content className="radix-menu" side="top" align="start" sideOffset={6}>
-                    {(["low", "medium", "high", "xhigh"] as const).map((eff) => (
-                      <DropdownMenu.Item
-                        key={eff}
-                        className="radix-menu-item mono"
-                        onSelect={() => void onSwitchModel(session.model, eff)}
-                      >
-                        <span>{eff}</span>
-                        {eff === session.effort && <Check size={12} color="var(--accent-primary)" />}
-                      </DropdownMenu.Item>
-                    ))}
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
-
-              {/* Permission Selector — Plan B 2-state respecting bot.permissionPolicy ceiling (P1-07) */}
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-ghost ui-btn-xs mono"
-                    title={`本次发送权限档位（当前 Bot 上限：${botPermissionBadgeShortLabel}）`}
-                    style={{ flexShrink: 0 }}
-                  >
-                    <span>{permissionLevel === "L0" ? "L0" : "L1"}</span>
+                    <Shield
+                      size={12}
+                      color={
+                        session.status === "awaiting_approval"
+                          ? "var(--status-warn)"
+                          : permissionLevel === "L0"
+                            ? "var(--text-muted)"
+                            : "var(--accent-teal)"
+                      }
+                    />
+                    <span>{permissionShortLabel}</span>
                     <ChevronDown size={11} />
                   </button>
                 </DropdownMenu.Trigger>
@@ -556,8 +943,8 @@ export function ConversationComposer({
                   <DropdownMenu.Content className="radix-menu" side="top" align="start" sideOffset={6}>
                     {(
                       [
-                        ["L0", "L0 · 只读（禁止写文件/执行命令）"],
-                        ["L1", "L1 · 可读写（高危操作强制审批）"],
+                        ["L0", "L0 只读 · 禁止写文件与执行命令"],
+                        ["L1", "L1 自动 · 常规读写自动放行，L2 高危需审批"],
                       ] as const
                     ).map(([lvl, label]) => {
                       const exceedsCeiling = PERMISSION_RANK[lvl] > botPermissionCeiling;
@@ -586,76 +973,32 @@ export function ConversationComposer({
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
+
+              {/* Group 2: Subtle Branch / Worktree Context Chip */}
+              {contextChipLabel && (
+                <span
+                  className="nous-composer-context-chip mono"
+                  data-testid="composer-context-chip"
+                  title={session.worktreePath || session.branchName || contextChipLabel}
+                >
+                  <GitBranch size={10.5} style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{contextChipLabel}</span>
+                </span>
+              )}
             </div>
 
+            {/* Group 3: Primary Send / Stop + Steer Actions (shortcut hint lives quietly in tooltip & placeholder) */}
             <div
               className="nous-composer-actions"
               style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, whiteSpace: "nowrap" }}
             >
-              {/* Configurable Send Shortcut Toggle Pill (Enter vs Cmd/Ctrl+Enter) */}
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger asChild>
-                  <button
-                    type="button"
-                    data-testid="send-shortcut-toggle"
-                    data-send-shortcut={activeSendShortcut}
-                    className="ui-btn ui-btn-ghost ui-btn-xs"
-                    title={`发送快捷键设置：${shortcutLabels.hintText}`}
-                    style={{
-                      flexShrink: 0,
-                      color: "var(--text-muted)",
-                      fontSize: 11,
-                      gap: 3,
-                    }}
-                  >
-                    <CornerDownLeft size={11} style={{ flexShrink: 0 }} />
-                    <span className="mono">{shortcutLabels.compactPillLabel}</span>
-                    <ChevronDown size={10} style={{ flexShrink: 0 }} />
-                  </button>
-                </DropdownMenu.Trigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.Content className="radix-menu" side="top" align="end" sideOffset={6}>
-                    <div
-                      style={{
-                        padding: "4px 8px",
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      发送快捷键偏好
-                    </div>
-                    <DropdownMenu.Item
-                      data-testid="send-shortcut-opt-enter"
-                      className="radix-menu-item"
-                      onSelect={() => handleSelectSendShortcut("enter")}
-                    >
-                      <span>{shortcutLabels.enterOptionLabel}</span>
-                      {activeSendShortcut === "enter" && (
-                        <Check size={12} color="var(--accent-primary)" />
-                      )}
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      data-testid="send-shortcut-opt-mod-enter"
-                      className="radix-menu-item"
-                      onSelect={() => handleSelectSendShortcut("mod_enter")}
-                    >
-                      <span>{shortcutLabels.modEnterOptionLabel}</span>
-                      {activeSendShortcut === "mod_enter" && (
-                        <Check size={12} color="var(--accent-primary)" />
-                      )}
-                    </DropdownMenu.Item>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Root>
-
               {isRunning && (
                 <button
                   type="button"
                   className="ui-btn ui-btn-danger ui-btn-sm nous-touch-target"
                   onClick={() => void onCancel()}
                   title="原子中止当前会话及子任务"
-                  style={{ whiteSpace: "nowrap" }}
+                  style={{ whiteSpace: "nowrap", borderRadius: 999 }}
                 >
                   <OctagonX size={14} />
                   <span>停止</span>
@@ -665,7 +1008,8 @@ export function ConversationComposer({
               <button
                 id="send-turn-btn"
                 type="button"
-                className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target"
+                data-send-shortcut={activeSendShortcut}
+                className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
                 disabled={
                   isViewingOlderSegment ||
                   sending ||
@@ -677,8 +1021,8 @@ export function ConversationComposer({
                   isRollbackEdit
                     ? `回退并重发 (${shortcutLabels.sendComboLabel})`
                     : isRunning
-                      ? `中途纠偏 (${shortcutLabels.sendComboLabel})`
-                      : `发送 (${shortcutLabels.sendComboLabel})`
+                      ? `插话纠偏 (${shortcutLabels.sendComboLabel})`
+                      : `发送 (${shortcutLabels.sendComboLabel} · ${shortcutLabels.newlineComboLabel} 换行)`
                 }
                 style={{ whiteSpace: "nowrap" }}
               >
@@ -689,7 +1033,7 @@ export function ConversationComposer({
                 ) : (
                   <ArrowUp size={14} />
                 )}
-                <span>{isRollbackEdit ? "回退并重发" : isRunning ? "中途纠偏" : "发送"}</span>
+                <span>{isRollbackEdit ? "回退并重发" : isRunning ? "插话纠偏" : "发送"}</span>
               </button>
             </div>
           </div>

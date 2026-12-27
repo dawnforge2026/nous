@@ -1,12 +1,12 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowLeft,
   BookOpen,
   Check,
-  ChevronDown,
   Clock,
+  ExternalLink,
   FileText,
   GitBranch,
   GitCompare,
@@ -15,6 +15,7 @@ import {
   Info,
   Layers,
   MoreHorizontal,
+  PanelRight,
   Pencil,
   Plus,
   Settings,
@@ -22,6 +23,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { triggerPopoutRouteWindow } from "../../hooks/useCockpitNavigation.js";
 import {
   formatNodeDisplay,
   getSessionDisplayTitle,
@@ -33,9 +35,9 @@ import {
   type SessionSummary,
   type WorkstreamSummary,
 } from "../../lib/api.js";
-import { formatRelativeTime, getSessionStatusMeta } from "../../lib/chat-stream.js";
+import { routeToHash } from "../../lib/app-routing.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
-import { macDragRegionProps } from "../../lib/platform.js";
+import { inspectorShortcutLabel, macDragRegionProps } from "../../lib/platform.js";
 import { canForkSessionAtTurn } from "../../lib/rollback-ux.js";
 import {
   getSessionDerivedStateMeta,
@@ -44,6 +46,7 @@ import {
 } from "../../lib/rollover-chains.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import type { InspectorTab } from "../RightInspector.js";
+import { ContextWaterLevelPopover } from "../ui/ContextWaterLevelPopover.js";
 import type { InspectorOpenContext } from "./helpers.js";
 
 export interface RolloverChainInfo {
@@ -111,6 +114,8 @@ export interface ConversationHeaderProps {
   onOpenWorkstream?: (workstreamId: string) => void;
   onPromoteToWorkstream?: (session: SessionSummary) => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
+  /** Optional direct toggle handler for RightInspector (falls back to open / native toggle event). */
+  onToggleInspector?: () => void;
 }
 
 export function ConversationHeader({
@@ -170,6 +175,7 @@ export function ConversationHeader({
   onOpenWorkstream,
   onPromoteToWorkstream,
   onOpenInspector,
+  onToggleInspector,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
@@ -181,11 +187,49 @@ export function ConversationHeader({
     (session.edgeKind === "fork" ? session.parentSessionId ?? null : null);
   const canForkHeader = canForkSessionAtTurn({ session, turnIndex: session.turnCount });
 
+  // Respond to global `nous:open-inspector-tab` shortcut when rendered standalone (AppShell handles it globally first)
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handler = (evt: Event) => {
+      if (evt.defaultPrevented) return;
+      const detail = (evt as CustomEvent<InspectorTab | { tab?: InspectorTab }>).detail;
+      const tab = typeof detail === "string" ? detail : detail?.tab;
+      if (!tab) return;
+      evt.preventDefault();
+      if (tab === "terminal") {
+        onOpenInspector("terminal", { nodeId: session.nodeId });
+      } else {
+        onOpenInspector(tab);
+      }
+    };
+    window.addEventListener("nous:open-inspector-tab", handler);
+    return () => window.removeEventListener("nous:open-inspector-tab", handler);
+  }, [onOpenInspector, session.nodeId]);
+
+  const handleToggleInspectorClick = () => {
+    if (onToggleInspector) {
+      onToggleInspector();
+      return;
+    }
+    if (inspectorOpen) {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("nous:native-action", { detail: { action: "toggle-inspector" } }),
+        );
+      }
+      return;
+    }
+    onOpenInspector("info");
+  };
+
+  const waterLevelLabelText = contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`;
+
   return (
     <>
-      {/* Unified 48px Contextual Header — container-query adaptive, Windows drag-safe (PR-A-P0-6, PR-C-2) */}
+      {/* Calm Precision 2.0 — 48px Contextual Header (4 focused zones, zero icon clutter) */}
       <header
         className="nous-topbar nous-chat-topbar-container"
+        data-testid="conversation-header"
         {...dragProps}
         style={{
           height: "var(--topbar-height, 48px)",
@@ -198,15 +242,22 @@ export function ConversationHeader({
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 8,
+          gap: 10,
           flexShrink: 0,
         }}
       >
+        {/* LEFT ZONE: [Back (child/fork only)] + [Bot Avatar] + [Title & Single Muted Subtitle] */}
         <div
           {...dragProps}
-          style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, height: "100%" }}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            minWidth: 0,
+            flex: 1,
+            height: "100%",
+          }}
         >
-          {/* Parent Session Breadcrumb when viewing child delegation or forked session (P1-06) */}
           {session.parentSessionId && onOpenSession && (
             <button
               type="button"
@@ -214,16 +265,16 @@ export function ConversationHeader({
               onClick={() => onOpenSession(forkSourceSessionId ?? session.parentSessionId!)}
               aria-label={session.edgeKind === "fork" ? "返回分叉源会话" : "返回发起委派的父会话"}
               title={session.edgeKind === "fork" ? "返回分叉源会话" : "返回发起委派的父会话"}
-              style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+              style={{ flexShrink: 0, whiteSpace: "nowrap", height: 28 }}
             >
               {session.edgeKind === "fork" ? <GitFork size={13} /> : <ArrowLeft size={13} />}
               <span className="nous-chat-topbar-btn-label">
-                {session.edgeKind === "fork" ? "源会话" : "返回父会话"}
+                {session.edgeKind === "fork" ? "源会话" : "父会话"}
               </span>
             </button>
           )}
 
-          {/* Clickable Bot Avatar & Quick Jump Menu to BotHub (P1-09) */}
+          {/* Refined Neutral Bot Avatar Button */}
           {bot && onOpenBot ? (
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
@@ -234,16 +285,17 @@ export function ConversationHeader({
                     width: 28,
                     height: 28,
                     borderRadius: 8,
-                    border: "none",
-                    background: "var(--accent-soft)",
-                    color: "var(--accent-primary)",
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-subtle)",
+                    color: "var(--text-primary)",
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
                     fontWeight: 650,
-                    fontSize: 12.5,
+                    fontSize: 12,
                     flexShrink: 0,
                     cursor: "pointer",
+                    transition: "background-color var(--duration-fast) ease, border-color var(--duration-fast) ease",
                   }}
                 >
                   {bot.name.slice(0, 1).toUpperCase()}
@@ -290,13 +342,14 @@ export function ConversationHeader({
                 width: 28,
                 height: 28,
                 borderRadius: 8,
-                background: "var(--accent-soft)",
-                color: "var(--accent-primary)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                color: "var(--text-primary)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
                 fontWeight: 650,
-                fontSize: 12.5,
+                fontSize: 12,
                 flexShrink: 0,
               }}
             >
@@ -304,6 +357,7 @@ export function ConversationHeader({
             </div>
           )}
 
+          {/* Title + Single Muted Subtitle Column */}
           <div
             {...dragProps}
             style={{
@@ -317,12 +371,14 @@ export function ConversationHeader({
               maxHeight: "100%",
             }}
           >
+            {/* Row 1: Generous unobstructed Title + hover pencil + compact AI title refresh + active state */}
             <div
+              className="nous-chat-topbar-title-row"
               {...dragProps}
               style={{
                 display: "flex",
                 alignItems: "center",
-                gap: 6,
+                gap: 5,
                 minWidth: 0,
                 height: 22,
                 lineHeight: 1.2,
@@ -376,7 +432,12 @@ export function ConversationHeader({
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
                     {displayTitle}
                   </span>
-                  <Pencil size={11} color="var(--text-faint)" style={{ flexShrink: 0 }} />
+                  <Pencil
+                    size={11}
+                    color="var(--text-faint)"
+                    className="nous-chat-topbar-title-pencil"
+                    style={{ flexShrink: 0 }}
+                  />
                 </button>
               )}
 
@@ -384,7 +445,7 @@ export function ConversationHeader({
                 <button
                   type="button"
                   data-testid="refresh-title-from-goal-btn"
-                  className="ui-btn ui-btn-ghost ui-btn-xs nous-chat-topbar-meta"
+                  className="ui-btn ui-btn-ghost ui-btn-xs nous-chat-topbar-meta nous-chat-topbar-refresh-btn"
                   disabled={refreshingTitle}
                   onClick={() => void onRefreshTitleFromGoal()}
                   aria-label={refreshingTitle ? "正在按目标更新标题" : "按目标更新标题"}
@@ -411,30 +472,7 @@ export function ConversationHeader({
                 </button>
               )}
 
-              {session.workstreamId && (
-                <button
-                  type="button"
-                  className="ui-badge ui-badge-accent nous-chat-topbar-meta"
-                  style={{
-                    border: "none",
-                    cursor: onOpenWorkstream ? "pointer" : "default",
-                    maxWidth: 176,
-                    minWidth: 0,
-                    overflow: "hidden",
-                    flexShrink: 1,
-                  }}
-                  title={`所属需求：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}${session.contextMode === "minimal" ? "（极简独立视角）" : ""}（点击打开需求视图）`}
-                  onClick={() => onOpenWorkstream?.(session.workstreamId!)}
-                >
-                  <Layers size={10} style={{ flexShrink: 0 }} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {linkedWorkstream?.title ?? session.workstreamId}
-                    {session.stageTag ? ` · ${session.stageTag}` : ""}
-                  </span>
-                </button>
-              )}
-
-              {/* Calm status pill aligned with SessionDerivedState */}
+              {/* Calm status pill only when non-idle */}
               {derivedState !== "idle" && (
                 <button
                   type="button"
@@ -464,52 +502,18 @@ export function ConversationHeader({
                   <span>{derivedStateMeta.shortLabel}</span>
                 </button>
               )}
-              {rolloverBadgeLabel && (
-                <span
-                  className="ui-badge mono nous-chat-topbar-meta"
-                  style={{ flexShrink: 0 }}
-                  title={`该逻辑对话已自动上下文滚新 ${effectiveRolloverCount} 次`}
-                >
-                  {rolloverBadgeLabel}
-                </span>
-              )}
-              {forkSourceSessionId && (
-                <button
-                  type="button"
-                  data-testid="fork-lineage-badge"
-                  className="ui-badge mono nous-chat-topbar-meta"
-                  style={{
-                    flexShrink: 1,
-                    minWidth: 0,
-                    maxWidth: 180,
-                    overflow: "hidden",
-                    border: "1px solid color-mix(in srgb, #8b5cf6 40%, transparent)",
-                    background: "color-mix(in srgb, #8b5cf6 12%, transparent)",
-                    color: "#7c3aed",
-                    cursor: onOpenSession ? "pointer" : "default",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                  }}
-                  title={`Forked from ${forkSourceSessionId} @ Turn ${session.forkedAtTurn ?? 0}（点击跳转源会话）`}
-                  onClick={() => onOpenSession?.(forkSourceSessionId)}
-                >
-                  <GitFork size={10} style={{ flexShrink: 0 }} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    Forked from {forkSourceSessionId.slice(0, 12)} @ Turn {session.forkedAtTurn ?? 0}
-                  </span>
-                </button>
-              )}
+
               <div {...dragProps} style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
             </div>
 
+            {/* Row 2: Single muted subtitle line: Bot · Node · Branch · Workstream chip */}
             <div
               className="nous-chat-topbar-meta"
               style={{
                 display: "flex",
                 alignItems: "center",
-                gap: 6,
-                fontSize: 11,
+                gap: 5,
+                fontSize: "var(--font-size-xs)",
                 lineHeight: 1.25,
                 color: "var(--text-muted)",
                 whiteSpace: "nowrap",
@@ -529,7 +533,7 @@ export function ConversationHeader({
                     cursor: "pointer",
                     color: "var(--text-secondary)",
                     fontWeight: 500,
-                    fontSize: 11,
+                    fontSize: "var(--font-size-xs)",
                     flexShrink: 0,
                   }}
                   title={`进入 ${bot.name} BotHub`}
@@ -539,7 +543,7 @@ export function ConversationHeader({
               ) : (
                 <span style={{ flexShrink: 0 }}>{bot?.name ?? session.botId}</span>
               )}
-              <span style={{ flexShrink: 0 }}>·</span>
+              <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
               <span
                 style={{
                   display: "inline-flex",
@@ -547,19 +551,21 @@ export function ConversationHeader({
                   gap: 4,
                   minWidth: 0,
                   overflow: "hidden",
+                  flexShrink: 1,
                 }}
               >
                 <span
                   className={`status-dot ${node?.status === "online" ? "online" : "offline"}`}
-                  style={{ flexShrink: 0 }}
+                  style={{ width: 6, height: 6, flexShrink: 0 }}
                 />
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {node ? formatNodeDisplay(node) : session.nodeId}
                 </span>
               </span>
+
               {session.branchName && (
                 <>
-                  <span style={{ flexShrink: 0 }}>·</span>
+                  <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
                   <span
                     className="mono"
                     title={session.branchName}
@@ -569,6 +575,7 @@ export function ConversationHeader({
                       gap: 3,
                       minWidth: 0,
                       overflow: "hidden",
+                      flexShrink: 2,
                     }}
                   >
                     <GitBranch size={10} style={{ flexShrink: 0 }} />
@@ -578,157 +585,311 @@ export function ConversationHeader({
                   </span>
                 </>
               )}
+
+              {session.workstreamId && (
+                <>
+                  <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
+                  <button
+                    type="button"
+                    data-testid="header-workstream-chip"
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      cursor: onOpenWorkstream ? "pointer" : "default",
+                      color: "var(--accent-primary)",
+                      fontSize: "var(--font-size-xs)",
+                      fontWeight: 500,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                      minWidth: 0,
+                      maxWidth: 160,
+                      overflow: "hidden",
+                      flexShrink: 2,
+                    }}
+                    title={`所属需求：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}（点击打开需求视图）`}
+                    onClick={() => onOpenWorkstream?.(session.workstreamId!)}
+                  >
+                    <Layers size={10} style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {linkedWorkstream?.title ?? session.workstreamId}
+                      {session.stageTag ? ` · ${session.stageTag}` : ""}
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {forkSourceSessionId && (
+                <>
+                  <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
+                  <button
+                    type="button"
+                    data-testid="fork-lineage-badge"
+                    className="mono"
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      fontSize: 10.5,
+                      color: "var(--text-muted)",
+                      cursor: onOpenSession ? "pointer" : "default",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 3,
+                      flexShrink: 2,
+                      minWidth: 0,
+                      overflow: "hidden",
+                    }}
+                    title={`Forked from ${forkSourceSessionId} @ Turn ${session.forkedAtTurn ?? 0}（点击跳转源会话）`}
+                    onClick={() => onOpenSession?.(forkSourceSessionId)}
+                  >
+                    <GitFork size={10} style={{ flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      Fork @ T{session.forkedAtTurn ?? 0}
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Right Topbar Actions: Context Water-Level Bar, Rollover Predecessor Dropdown, Workstream Popover, Context Toggles, and Mobile Overflow Menu */}
-        <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {/* Context Window Water-Level Bar (§4.2 #3: green <65%, amber 65..79%, red >=80%; P2 #1: legacy unknown -> --) */}
-          <div
-            data-testid="context-water-level"
-            data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
-            className="nous-chat-topbar-secondary"
-            title={
-              contextWaterLevel.unknown
-                ? `历史会话暂无单步峰值记录（窗口上限 ${contextWaterLevel.window.toLocaleString()} tokens）`
-                : `上下文单步峰值水位：${contextWaterLevel.peak.toLocaleString()} / ${contextWaterLevel.window.toLocaleString()} tokens (${contextWaterLevel.pct}%)${
-                    contextWaterLevel.level === "critical"
-                      ? " · 已达滚新水位阈值，下一轮将自动续接新章节"
-                      : contextWaterLevel.level === "warn"
-                        ? " · 达到 65% 上下文预警水位"
-                        : ""
-                  }`
+        {/* RIGHT ZONE (Strictly 3 calm focal controls): Context Ring Pill + Inspector Toggle + ••• Overflow */}
+        <div
+          data-testid="conversation-header-actions"
+          style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+        >
+          {/* 1. Compact Context Water-Level Ring Pill + Token/Rollover Popover */}
+          <ContextWaterLevelPopover
+            contextWaterLevel={contextWaterLevel}
+            labelText={waterLevelLabelText}
+            unknownTooltip="历史会话暂无单步峰值记录"
+            waterLevelBar={
+              <div
+                className="nous-water-level-bar"
+                style={{ width: "100%", height: 5 }}
+                role="progressbar"
+                aria-label="上下文窗口水位"
+                aria-valuenow={contextWaterLevel.unknown ? undefined : contextWaterLevel.pct}
+                aria-valuetext={
+                  contextWaterLevel.unknown
+                    ? "历史会话暂无单步峰值记录"
+                    : `${contextWaterLevel.pct}%`
+                }
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div
+                  className={`nous-water-level-fill ${contextWaterLevel.level}`}
+                  data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
+                  style={{
+                    width: contextWaterLevel.unknown
+                      ? "0%"
+                      : `${Math.max(contextWaterLevel.peak > 0 ? 4 : 0, Math.min(100, contextWaterLevel.pct))}%`,
+                  }}
+                />
+              </div>
             }
+            totalInputTokens={session.totalInputTokens ?? 0}
+            totalCachedTokens={session.totalCachedTokens ?? 0}
+            totalOutputTokens={session.totalOutputTokens ?? 0}
+            segments={rolloverChainInfo.segments}
+            activeStreamSessionId={activeStreamSessionId}
+            effectiveRolloverCount={effectiveRolloverCount}
+            rolloverBadgeLabel={rolloverBadgeLabel}
+            onOpenSession={onOpenSession}
+          />
+
+          {/* 2. Single Inspector Toggle Button (工作区; preserves aria-label="查看速览" when closed for E2E compatibility) */}
+          <button
+            type="button"
+            data-testid="header-inspector-toggle-btn"
+            data-active={inspectorOpen}
+            className="ui-btn ui-btn-ghost ui-btn-sm nous-touch-target"
+            aria-label={inspectorOpen ? "收起右侧工作区" : "查看速览"}
+            title={`${inspectorOpen ? "收起" : "展开"}右侧工作区 (${inspectorShortcutLabel()})`}
+            onClick={handleToggleInspectorClick}
             style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "3px 8px",
-              borderRadius: 999,
-              border: "1px solid var(--border-hairline)",
-              background: "var(--bg-subtle)",
-              flexShrink: 0,
+              height: 28,
+              padding: "0 8px",
+              background: inspectorOpen ? "var(--bg-active)" : undefined,
+              color: inspectorOpen ? "var(--text-primary)" : "var(--text-secondary)",
+              fontWeight: inspectorOpen ? 600 : 500,
             }}
           >
-            <div
-              className="nous-water-level-bar"
-              role="progressbar"
-              aria-label="上下文窗口水位"
-              aria-valuenow={contextWaterLevel.unknown ? undefined : contextWaterLevel.pct}
-              aria-valuetext={
-                contextWaterLevel.unknown
-                  ? "历史会话暂无单步峰值记录"
-                  : `${contextWaterLevel.pct}%`
-              }
-              aria-valuemin={0}
-              aria-valuemax={100}
-            >
-              <div
-                className={`nous-water-level-fill ${contextWaterLevel.level}`}
-                data-level={contextWaterLevel.unknown ? "unknown" : contextWaterLevel.level}
-                style={{
-                  width: contextWaterLevel.unknown
-                    ? "0%"
-                    : `${Math.max(contextWaterLevel.peak > 0 ? 4 : 0, contextWaterLevel.pct)}%`,
-                }}
-              />
-            </div>
-            <span
-              className="mono"
-              style={{
-                fontSize: 10.5,
-                fontWeight: 600,
-                color: contextWaterLevel.unknown
-                  ? "var(--text-muted)"
-                  : contextWaterLevel.level === "critical"
-                    ? "var(--status-danger)"
-                    : contextWaterLevel.level === "warn"
-                      ? "var(--status-warn)"
-                      : "var(--text-secondary)",
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {contextWaterLevel.unknown ? "--" : `${contextWaterLevel.pct}%`}
-            </span>
-          </div>
+            <PanelRight size={14} />
+            <span className="nous-chat-topbar-btn-label">工作区</span>
+          </button>
 
-          {/* Rollover Predecessor Dropdown (`历史前序 (k-1 段)`) — PR-A-P0-3 */}
-          {rolloverChainInfo.segments.length > 1 && onOpenSession && (
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild>
-                <button
-                  type="button"
-                  data-testid="rollover-segments-trigger"
-                  className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-                  aria-label="历史前序分段"
-                  title="切换查看该滚新链上的历史前序段"
+          {/* 3. ••• More Actions Overflow Menu (consolidating Fork, Workstream, Terminal, Diff, Segments) */}
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button
+                type="button"
+                data-testid="chat-topbar-overflow-btn"
+                className="nous-icon-btn nous-touch-target"
+                aria-label="更多会话操作"
+                title="更多操作"
+              >
+                <MoreHorizontal size={15} />
+              </button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={6}>
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => setEditingTitle(true)}
                 >
-                  <History size={13} />
-                  <span className="nous-chat-topbar-btn-label">
-                    {rolloverChainInfo.isViewingOlderSegment && rolloverChainInfo.currentIdx >= 0
-                      ? `第 ${rolloverChainInfo.currentIdx + 1}/${rolloverChainInfo.segments.length} 段`
-                      : `历史前序 (${rolloverChainInfo.segments.length - 1} 段)`}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Pencil size={13} /> 重命名会话
                   </span>
-                  <ChevronDown size={11} />
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content
-                  className="radix-menu"
-                  side="bottom"
-                  align="end"
-                  sideOffset={6}
-                  style={{ minWidth: 240, maxHeight: 300, overflowY: "auto" }}
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  data-testid="header-open-new-window-btn"
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => {
+                    void triggerPopoutRouteWindow(
+                      routeToHash({ kind: "session", sessionId: session.id }),
+                      displayTitle,
+                    );
+                  }}
                 >
-                  <div style={{ padding: "5px 8px", fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>
-                    上下文滚新分段（共 {rolloverChainInfo.segments.length} 段）
-                  </div>
-                  {rolloverChainInfo.segments.map((seg, idx) => {
-                    const isLatest = idx === rolloverChainInfo.segments.length - 1;
-                    const isCurrent = seg.id === activeStreamSessionId;
-                    const meta = getSessionStatusMeta(seg.status);
-                    return (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <ExternalLink size={13} /> 在新窗口中打开
+                  </span>
+                </DropdownMenu.Item>
+                {onRefreshTitleFromGoal && (
+                  <DropdownMenu.Item
+                    className="radix-menu-item nous-touch-target"
+                    onSelect={() => void onRefreshTitleFromGoal()}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <Sparkles size={13} /> AI 按目标更新标题
+                    </span>
+                  </DropdownMenu.Item>
+                )}
+
+                <DropdownMenu.Separator
+                  style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                />
+
+                {onOpenForkModal && canForkHeader && (
+                  <DropdownMenu.Item
+                    data-testid="header-fork-session-btn"
+                    className="radix-menu-item nous-touch-target"
+                    disabled={forking}
+                    onSelect={() => requestAnimationFrame(() => onOpenForkModal(session.turnCount))}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <GitFork size={13} /> 无损分叉当前会话
+                    </span>
+                  </DropdownMenu.Item>
+                )}
+
+                <DropdownMenu.Item
+                  data-testid="header-workstream-upgrade-btn"
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => {
+                    onOpenWorkstreamModal();
+                    setWsDraftId(session.workstreamId ?? "");
+                    setWsDraftStageTag(session.stageTag ?? "");
+                    setWsDraftContextMode(session.contextMode ?? "standard");
+                    setWsIncludeSubtree(true);
+                    requestAnimationFrame(() => setWorkstreamModalOpen(true));
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Layers size={13} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
+                    {session.workstreamId ? "调整所属需求" : "关联 / 升级为需求"}
+                  </span>
+                </DropdownMenu.Item>
+
+                <DropdownMenu.Separator
+                  style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                />
+
+                {(session.worktreePath || project?.repoPath) && (
+                  <>
+                    <DropdownMenu.Item
+                      className="radix-menu-item nous-touch-target"
+                      onSelect={() => onOpenInspector("diff")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <GitCompare size={13} /> 查看代码 Diff
+                      </span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className="radix-menu-item nous-touch-target"
+                      onSelect={() => onOpenInspector("files")}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                        <FileText size={13} /> 浏览仓库文件
+                      </span>
+                    </DropdownMenu.Item>
+                  </>
+                )}
+
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Terminal size={13} /> 打开终端
+                  </span>
+                </DropdownMenu.Item>
+
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("schedule")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Clock size={13} /> 定时 / 唤醒
+                    {session.pendingWakeupsCount ? ` (${session.pendingWakeupsCount})` : ""}
+                  </span>
+                </DropdownMenu.Item>
+
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("info")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Info size={13} /> Bot 知识速览
+                  </span>
+                </DropdownMenu.Item>
+
+                {rolloverChainInfo.segments.length > 1 && onOpenSession && (
+                  <>
+                    <div
+                      style={{
+                        borderTop: "1px solid var(--border-hairline)",
+                        margin: "4px 0",
+                        padding: "5px 8px 2px",
+                        fontSize: 10.5,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      历史前序分段
+                    </div>
+                    {rolloverChainInfo.segments.map((seg, idx) => (
                       <DropdownMenu.Item
                         key={seg.id}
-                        className="radix-menu-item"
+                        className="radix-menu-item nous-touch-target"
                         onSelect={() => {
-                          if (!isCurrent) onOpenSession(seg.id);
+                          if (seg.id !== activeStreamSessionId) onOpenSession(seg.id);
                         }}
                       >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <span className={`status-dot ${meta.dotClass}`} style={{ flexShrink: 0 }} />
-                          <span style={{ fontWeight: isCurrent ? 600 : 400 }}>
-                            第 {idx + 1} 段{isLatest ? " · 最新" : ""}
-                          </span>
-                          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {seg.turnCount} 轮 · {formatRelativeTime(seg.updatedAt)}
-                          </span>
+                        <span>
+                          第 {idx + 1} 段{idx === rolloverChainInfo.segments.length - 1 ? " · 最新" : ""}
                         </span>
-                        {isCurrent && <Check size={12} color="var(--accent-primary)" />}
+                        {seg.id === activeStreamSessionId && <Check size={12} color="var(--accent-primary)" />}
                       </DropdownMenu.Item>
-                    );
-                  })}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          )}
-
-          {/* Non-destructive Fork Session Button */}
-          {onOpenForkModal && canForkHeader && (
-            <button
-              type="button"
-              data-testid="header-fork-session-btn"
-              className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-              disabled={forking}
-              aria-label="分叉当前会话"
-              title="无损分叉当前会话（不修改原会话与原工作区）"
-              onClick={() => onOpenForkModal(session.turnCount)}
-            >
-              <GitFork size={14} />
-              <span className="nous-chat-topbar-btn-label">分叉</span>
-            </button>
-          )}
+                    ))}
+                  </>
+                )}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
 
           {/* Controlled Non-Destructive Fork Dialog */}
           {setForkModalOpen && onConfirmFork && (
@@ -742,11 +903,11 @@ export function ConversationHeader({
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <Dialog.Title style={{ margin: 0, fontSize: 15, fontWeight: 650, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <GitFork size={15} color="#7c3aed" />
+                      <GitFork size={15} color="var(--accent-primary)" />
                       <span>从此分叉新会话（Turn {forkTargetTurn}）</span>
                     </Dialog.Title>
                     <Dialog.Close asChild>
-                      <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+                      <button type="button" className="nous-icon-btn" aria-label="关闭">
                         <X size={15} />
                       </button>
                     </Dialog.Close>
@@ -776,7 +937,7 @@ export function ConversationHeader({
                         flexDirection: "column",
                         gap: 8,
                         padding: "10px 12px",
-                        borderRadius: 8,
+                        borderRadius: "var(--radius-sm)",
                         background: "var(--bg-subtle)",
                         border: "1px solid var(--border-hairline)",
                       }}
@@ -840,25 +1001,7 @@ export function ConversationHeader({
             </Dialog.Root>
           )}
 
-          {/* Workstream Link Button & Controlled Dialog (desktop + 390x844 mobile safe — FE-P1-2) */}
-          <button
-            type="button"
-            data-testid="header-workstream-upgrade-btn"
-            className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-            aria-label={session.workstreamId ? "调整所属需求" : "关联 / 升级为需求"}
-            title={
-              session.workstreamId
-                ? "调整所属需求 / 阶段标签 / 上下文模式"
-                : "关联已有需求，或一键升级为新需求（Workstream）"
-            }
-            onClick={onOpenWorkstreamModal}
-          >
-            <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
-            <span className="nous-chat-topbar-btn-label">
-              {session.workstreamId ? "需求" : "关联 / 升级为需求"}
-            </span>
-          </button>
-
+          {/* Controlled Workstream Link Dialog */}
           <Dialog.Root
             open={workstreamModalOpen}
             onOpenChange={(nextOpen) => {
@@ -897,7 +1040,7 @@ export function ConversationHeader({
                     <Dialog.Close asChild>
                       <button
                         type="button"
-                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        className="nous-icon-btn"
                         aria-label="关闭"
                       >
                         <X size={15} />
@@ -940,7 +1083,7 @@ export function ConversationHeader({
                         color: "var(--text-primary)",
                         cursor: "pointer",
                         padding: "6px 8px",
-                        borderRadius: 6,
+                        borderRadius: "var(--radius-sm)",
                         background: "var(--bg-subtle)",
                       }}
                     >
@@ -1065,184 +1208,10 @@ export function ConversationHeader({
               </Dialog.Content>
             </Dialog.Portal>
           </Dialog.Root>
-
-          {/* Hide duplicate Diff / 终端 / 速览 buttons in middle topbar when RightInspector is open (PR-C-2) */}
-          {!inspectorOpen && (
-            <>
-              {(session.worktreePath || project?.repoPath) && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-                  onClick={() => onOpenInspector("diff")}
-                  aria-label="查看代码 Diff"
-                  title="查看工作区实时 Diff 与时光机"
-                >
-                  <GitCompare size={14} />
-                  <span className="nous-chat-topbar-btn-label">Diff</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-                onClick={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
-                aria-label="打开终端"
-                title="打开当前节点交互终端"
-              >
-                <Terminal size={14} />
-                <span className="nous-chat-topbar-btn-label">终端</span>
-              </button>
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
-                onClick={() => onOpenInspector("info")}
-                aria-label="查看速览"
-                title="查看当前 Bot 知识速览与会话详情"
-              >
-                <Info size={14} />
-                <span className="nous-chat-topbar-btn-label">速览</span>
-              </button>
-            </>
-          )}
-
-          {/* Responsive Overflow Menu (`⋯`) for narrow containers & mobile <640px with >=36px touch targets (PR-C-2) */}
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                data-testid="chat-topbar-overflow-btn"
-                className="ui-btn ui-btn-ghost ui-btn-sm nous-touch-target"
-                aria-label="更多会话操作"
-                title="更多操作"
-                style={{ padding: "0 7px" }}
-              >
-                <MoreHorizontal size={15} />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={6}>
-                <DropdownMenu.Item
-                  className="radix-menu-item nous-touch-target"
-                  onSelect={() => setEditingTitle(true)}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Pencil size={13} /> 重命名会话
-                  </span>
-                </DropdownMenu.Item>
-                {onRefreshTitleFromGoal && (
-                  <DropdownMenu.Item
-                    className="radix-menu-item nous-touch-target"
-                    onSelect={() => void onRefreshTitleFromGoal()}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Sparkles size={13} /> 按当前目标更新标题
-                    </span>
-                  </DropdownMenu.Item>
-                )}
-                <DropdownMenu.Item
-                  className="radix-menu-item nous-touch-target"
-                  onSelect={() => onOpenInspector("schedule")}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Clock size={13} /> 定时 / 唤醒
-                    {session.pendingWakeupsCount ? ` (${session.pendingWakeupsCount})` : ""}
-                  </span>
-                </DropdownMenu.Item>
-                {onOpenForkModal && canForkHeader && (
-                  <DropdownMenu.Item
-                    className="radix-menu-item nous-touch-target"
-                    onSelect={() => requestAnimationFrame(() => onOpenForkModal(session.turnCount))}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <GitFork size={13} /> 从此分叉新会话 (Fork)
-                    </span>
-                  </DropdownMenu.Item>
-                )}
-                <DropdownMenu.Item
-                  className="radix-menu-item nous-touch-target"
-                  onSelect={() => {
-                    setWsDraftId(session.workstreamId ?? "");
-                    setWsDraftStageTag(session.stageTag ?? "");
-                    setWsDraftContextMode(session.contextMode ?? "standard");
-                    setWsIncludeSubtree(true);
-                    requestAnimationFrame(() => setWorkstreamModalOpen(true));
-                  }}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Layers size={13} /> {session.workstreamId ? "调整所属需求" : "归入需求"}
-                  </span>
-                </DropdownMenu.Item>
-                {(session.worktreePath || project?.repoPath) && (
-                  <>
-                    <DropdownMenu.Item
-                      className="radix-menu-item nous-touch-target"
-                      onSelect={() => onOpenInspector("diff")}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <GitCompare size={13} /> 查看代码 Diff
-                      </span>
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      className="radix-menu-item nous-touch-target"
-                      onSelect={() => onOpenInspector("files")}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <FileText size={13} /> 浏览仓库文件
-                      </span>
-                    </DropdownMenu.Item>
-                  </>
-                )}
-                <DropdownMenu.Item
-                  className="radix-menu-item nous-touch-target"
-                  onSelect={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Terminal size={13} /> 打开交互终端
-                  </span>
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  className="radix-menu-item nous-touch-target"
-                  onSelect={() => onOpenInspector("info")}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Info size={13} /> Bot 知识速览
-                  </span>
-                </DropdownMenu.Item>
-                {rolloverChainInfo.segments.length > 1 && onOpenSession && (
-                  <>
-                    <div
-                      style={{
-                        borderTop: "1px solid var(--border-hairline)",
-                        margin: "4px 0",
-                        padding: "5px 8px 2px",
-                        fontSize: 10.5,
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      历史前序分段
-                    </div>
-                    {rolloverChainInfo.segments.map((seg, idx) => (
-                      <DropdownMenu.Item
-                        key={seg.id}
-                        className="radix-menu-item nous-touch-target"
-                        onSelect={() => {
-                          if (seg.id !== activeStreamSessionId) onOpenSession(seg.id);
-                        }}
-                      >
-                        <span>
-                          第 {idx + 1} 段{idx === rolloverChainInfo.segments.length - 1 ? " · 最新" : ""}
-                        </span>
-                        {seg.id === activeStreamSessionId && <Check size={12} color="var(--accent-primary)" />}
-                      </DropdownMenu.Item>
-                    ))}
-                  </>
-                )}
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
         </div>
       </header>
 
-      {/* Read-only Historical Rollover Segment Banner (PR-A-P0-3) */}
+      {/* Read-only Historical Rollover Segment Banner */}
       {rolloverChainInfo.isViewingOlderSegment && (
         <div
           data-testid="rollover-historical-banner"

@@ -63,6 +63,20 @@ import {
 
 export const TRACE_METRIC_ORDER: readonly TokenMetricMode[] = ["gross", "uncached", "weighted"];
 export const TRACE_REFRESH_THROTTLE_MS = 1800;
+export type CollabStatusFilter = "all" | "running" | "abnormal";
+
+function isSessionRunningStatus(status: string): boolean {
+  return status === "running" || status === "checkpointing" || status === "pending";
+}
+
+function isSessionAbnormalStatus(status: string): boolean {
+  return (
+    status === "interrupted_unknown" ||
+    status === "awaiting_approval" ||
+    status === "failed" ||
+    status === "cancelled"
+  );
+}
 
 export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] }) {
   const [open, setOpen] = useState(false);
@@ -474,22 +488,90 @@ export function InspectorCollaborationPanel({
 }: InspectorCollaborationPanelProps) {
   const [copiedRoot, setCopiedRoot] = useState(false);
   const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<CollabStatusFilter>("all");
+  const [completedExtExpanded, setCompletedExtExpanded] = useState(false);
 
   const externalDelegations = trace.externalDelegations ?? [];
   const runningExternalCount = useMemo(
     () => externalDelegations.filter((d) => d.status === "running" || d.status === "pending").length,
     [externalDelegations],
   );
+  const abnormalExternalCount = useMemo(
+    () => externalDelegations.filter((d) => d.status === "failed" || d.status === "cancelled").length,
+    [externalDelegations],
+  );
+  const filteredExternalDelegations = useMemo(() => {
+    if (statusFilter === "running") {
+      return externalDelegations.filter((d) => d.status === "running" || d.status === "pending");
+    }
+    if (statusFilter === "abnormal") {
+      return externalDelegations.filter((d) => d.status === "failed" || d.status === "cancelled");
+    }
+    return externalDelegations;
+  }, [externalDelegations, statusFilter]);
+
+  // Collapse completed cross-hub cards into a compact collapsible list when > 2 completed items exist
+  const completedExternalList = useMemo(
+    () => filteredExternalDelegations.filter((d) => d.status === "completed"),
+    [filteredExternalDelegations],
+  );
+  const shouldCollapseCompletedExt = statusFilter === "all" && completedExternalList.length > 2;
+  const graphExternalDelegations = useMemo(() => {
+    if (!shouldCollapseCompletedExt || completedExtExpanded) {
+      return filteredExternalDelegations;
+    }
+    return filteredExternalDelegations.filter((d) => d.status !== "completed");
+  }, [filteredExternalDelegations, shouldCollapseCompletedExt, completedExtExpanded]);
+
+  const filteredTrace = useMemo<TaskTraceResponse>(() => {
+    if (
+      statusFilter === "all" &&
+      graphExternalDelegations.length === externalDelegations.length
+    ) {
+      return trace;
+    }
+    return {
+      ...trace,
+      externalDelegations: graphExternalDelegations,
+    };
+  }, [trace, statusFilter, graphExternalDelegations, externalDelegations.length]);
+
   const selectedExternalDelegation: ExternalDelegationRecord | null = useMemo(() => {
     if (!selectedExternalId) return null;
     return externalDelegations.find((d) => d.id === selectedExternalId) ?? null;
   }, [externalDelegations, selectedExternalId]);
 
   const selectedBotColor = getBotVizColor(selectedBotIndex >= 0 ? selectedBotIndex : 0);
-  const botSessionsNewestFirst = useMemo(
-    () => (selectedBot ? [...selectedBot.sessions].reverse() : []),
-    [selectedBot],
-  );
+  const botSessionsNewestFirst = useMemo(() => {
+    const all = selectedBot ? [...selectedBot.sessions].reverse() : [];
+    if (statusFilter === "running") {
+      return all.filter((s) => isSessionRunningStatus(s.status));
+    }
+    if (statusFilter === "abnormal") {
+      return all.filter((s) => isSessionAbnormalStatus(s.status));
+    }
+    return all;
+  }, [selectedBot, statusFilter]);
+
+  const totalRunningCount = useMemo(() => {
+    let count = runningExternalCount;
+    for (const b of trace.bots) {
+      for (const s of b.sessions) {
+        if (isSessionRunningStatus(s.status)) count += 1;
+      }
+    }
+    return count;
+  }, [trace.bots, runningExternalCount]);
+
+  const totalAbnormalCount = useMemo(() => {
+    let count = abnormalExternalCount;
+    for (const b of trace.bots) {
+      for (const s of b.sessions) {
+        if (isSessionAbnormalStatus(s.status)) count += 1;
+      }
+    }
+    return count;
+  }, [trace.bots, abnormalExternalCount]);
   const nativeSubagentLanes = useMemo(
     () => extractNativeSubagentLanesFromTurns(childTurns),
     [childTurns],
@@ -763,6 +845,94 @@ export function InspectorCollaborationPanel({
     );
   })() : null;
 
+  const collabStatusFilterStrip = (
+    <div className="v2-collab-filter-bar" data-testid="collab-status-filter-bar">
+      <div className="nous-segmented" role="radiogroup" aria-label="协作任务状态筛选">
+        {(
+          [
+            { id: "all" as const, label: "全部" },
+            {
+              id: "running" as const,
+              label: totalRunningCount > 0 ? `运行中 (${totalRunningCount})` : "运行中",
+            },
+            {
+              id: "abnormal" as const,
+              label: totalAbnormalCount > 0 ? `异常 (${totalAbnormalCount})` : "异常",
+            },
+          ] as const
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="radio"
+            aria-checked={statusFilter === item.id}
+            className="nous-segmented-item"
+            data-active={statusFilter === item.id ? "true" : "false"}
+            style={{ fontSize: 11, padding: "2px 8px" }}
+            onClick={() => setStatusFilter(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      {shouldCollapseCompletedExt && (
+        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+          已折叠 {completedExternalList.length} 项已完成跨 Hub 委派
+        </span>
+      )}
+    </div>
+  );
+
+  const compactCompletedExternalBox = shouldCollapseCompletedExt ? (
+    <div className="v2-collab-completed-box" data-testid="collab-completed-external-box">
+      <button
+        type="button"
+        className="v2-collab-completed-toggle"
+        aria-expanded={completedExtExpanded}
+        onClick={() => setCompletedExtExpanded((v) => !v)}
+      >
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <Globe size={11} color="#b45309" />
+          <span>已完成跨 Hub 委派 ({completedExternalList.length})</span>
+        </span>
+        {completedExtExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+      </button>
+      {!completedExtExpanded && (
+        <div style={{ maxHeight: 168, overflowY: "auto" }}>
+          {completedExternalList.map((ext) => {
+            const safePr = ext.prUrl && isSafeExternalHttpUrl(ext.prUrl) ? ext.prUrl : null;
+            return (
+              <button
+                key={ext.id}
+                type="button"
+                className="v2-collab-completed-row"
+                onClick={() => setSelectedExternalId((prev) => (prev === ext.id ? null : ext.id))}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <span className="status-dot online" style={{ flexShrink: 0 }} />
+                  <span style={{ fontWeight: 600, flexShrink: 0 }}>{ext.targetBotName}</span>
+                  <span style={{ color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {ext.title}
+                  </span>
+                </span>
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                  {safePr && (
+                    <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10 }}>
+                      {formatExternalPrChipLabel(safePr)}
+                    </span>
+                  )}
+                  <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                    {ext.stepCount} 步
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  ) : null;
+
   // =========================================================================
   // Maximized Mode (Full-Screen 2x2 Linked Layout)
   // =========================================================================
@@ -774,6 +944,7 @@ export function InspectorCollaborationPanel({
     return (
       <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
         {headerStrip}
+        {collabStatusFilterStrip}
 
         <div
           style={{
@@ -816,7 +987,7 @@ export function InspectorCollaborationPanel({
                 </span>
               </div>
               <TaskCollaborationGraph
-                trace={trace}
+                trace={filteredTrace}
                 activeSessionId={activeSessionId}
                 selectedBotId={selectedBot?.botId ?? null}
                 selectedExternalDelegationId={selectedExternalId}
@@ -827,6 +998,7 @@ export function InspectorCollaborationPanel({
                   setSelectedExternalId((prev) => (prev === id ? null : id))
                 }
               />
+              {compactCompletedExternalBox}
               {selectedExternalDetailCard}
             </section>
 
@@ -1208,6 +1380,7 @@ export function InspectorCollaborationPanel({
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
       {headerStrip}
+      {collabStatusFilterStrip}
 
       <div
         style={{
@@ -1231,7 +1404,7 @@ export function InspectorCollaborationPanel({
           }}
         >
           <TaskCollaborationGraph
-            trace={trace}
+            trace={filteredTrace}
             activeSessionId={activeSessionId}
             selectedBotId={selectedBot?.botId ?? null}
             selectedExternalDelegationId={selectedExternalId}
@@ -1242,6 +1415,7 @@ export function InspectorCollaborationPanel({
               setSelectedExternalId((prev) => (prev === id ? null : id))
             }
           />
+          {compactCompletedExternalBox}
           {selectedExternalDetailCard}
           <TokenFinOpsSankey
             trace={trace}

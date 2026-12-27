@@ -79,6 +79,7 @@ import {
   type BrowserTakeoverRouteParams,
 } from "../lib/browser-takeover-ux.js";
 import { macDragRegionProps } from "../lib/platform.js";
+import "../styles/views-v2.css";
 import { readDesktopClipboardText } from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 
@@ -2913,8 +2914,13 @@ export function BrowserTakeoverView({
                   </div>
                 )}
 
-                {/* Live Canvas Stage with Positioned 1x1 Hidden CJK IME / Paste Trap */}
-                <div ref={canvasWrapRef} className="browser-canvas-wrap">
+                {/* Live Canvas Stage with Theme-Aware Calm Empty State (dark theater backdrop ONLY while streaming) */}
+                <div
+                  ref={canvasWrapRef}
+                  className="browser-canvas-wrap v2-browser-canvas-wrap"
+                  data-streaming={streaming ? "true" : "false"}
+                  data-testid="browser-canvas-stage"
+                >
                   <input
                     ref={imeInputRef}
                     data-browser-takeover-input="true"
@@ -2982,21 +2988,36 @@ export function BrowserTakeoverView({
                   />
 
                   {!streaming && (
-                    <div
-                      style={{
-                        position: "absolute",
-                        color: "#cbd5e1",
-                        textAlign: "center",
-                        padding: 24,
-                        maxWidth: 420,
-                      }}
-                    >
-                      <p style={{ margin: "0 0 6px", fontWeight: 600, fontSize: 14 }}>
+                    <div className="v2-browser-empty-card" data-testid="browser-calm-empty-state">
+                      <div className="v2-browser-empty-icon">
+                        {connecting ? (
+                          <Loader2 size={20} className="animate-spin" />
+                        ) : (
+                          <Globe size={20} />
+                        )}
+                      </div>
+                      <div style={{ fontWeight: 650, fontSize: 14.5 }}>
                         {connecting ? "正在连接远端浏览器画面..." : "远端浏览器画面未开启"}
+                      </div>
+                      <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-muted)", lineHeight: 1.6 }}>
+                        点击左侧「待你接管」卡片或已保存登录态档案，或直接快速启动当前档案
+                        <code className="mono" style={{ marginLeft: 4 }}>
+                          {profileId || "work-sso"}
+                        </code>
+                        。
                       </p>
-                      <p style={{ margin: 0, fontSize: 12, color: "#94a3b8", lineHeight: 1.55 }}>
-                        点击左侧「待你接管」卡片或已保存登录态档案，或在上方输入网址点击「打开页面并开始接管」。
-                      </p>
+                      {canStartTakeover && (
+                        <button
+                          type="button"
+                          data-testid="browser-empty-quick-launch-btn"
+                          className="ui-btn ui-btn-primary ui-btn-sm"
+                          style={{ marginTop: 4 }}
+                          onClick={() => void handleOpenProfile(profileId, { initialUrl: urlInput })}
+                        >
+                          <MonitorPlay size={13} />
+                          <span>快速启动 {profileId || "work-sso"} 并接管</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

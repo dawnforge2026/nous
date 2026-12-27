@@ -19,7 +19,38 @@ import {
   type NativeSubagentLane,
   type ToolExecutionStep,
 } from "../../lib/chat-stream.js";
-import { cleanToolDisplayPath, summarizeToolsByCategory } from "./helpers.js";
+import { cleanToolDisplayPath } from "./helpers.js";
+import {
+  classifyToolTimelineErrors,
+  formatHumanToolSummary,
+} from "./ToolTimelineGroup.js";
+
+const RAW_INTERNAL_ID_RE =
+  /\b(?:ws|sess|bot|node|run|turn|chk)_[a-f0-9-]{6,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+/**
+ * Strips raw internal IDs (`ws_98b7...`, `sess_...`, UUIDs) from displayed titles & labels
+ * so delegation/subagent cards emphasize Bot/Role names and concise human task descriptions.
+ */
+export function sanitizeInternalIds(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(RAW_INTERNAL_ID_RE, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\[\s*\]/g, "")
+    .replace(/\s*[·•|-]\s*(?=[·•|-]|$)/g, "")
+    .replace(/^\s*[·•|-]\s*/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+function resolveCleanSubagentRole(lane: NativeSubagentLane, idx: number): string {
+  const cleaned = sanitizeInternalIds(lane.role || "");
+  if (!cleaned || /^subagent$/i.test(cleaned)) {
+    return `子代理 #${idx + 1}`;
+  }
+  return cleaned;
+}
 
 function SubagentStepIcon({ category }: { category: ToolExecutionStep["category"] }) {
   switch (category) {
@@ -88,7 +119,7 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
       style={{
         border: "1px solid var(--border-hairline)",
         borderRadius: 10,
-        background: "var(--bg-subtle)",
+        background: "color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-surface))",
         padding: compact ? "8px 9px" : "9px 11px",
         display: "flex",
         flexDirection: "column",
@@ -116,7 +147,7 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
           }}
         >
           <Layers size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-          <span>并发 Subagent · {lanes.length} 路</span>
+          <span>并发子代理 · {lanes.length} 路</span>
           {runningCount > 0 && (
             <span className="ui-badge ui-badge-accent" style={{ fontSize: 10.5 }}>
               <span className="status-dot running" />
@@ -133,20 +164,15 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
         </span>
       </div>
 
-      {/* Parallel Swimlane Cards Grid */}
+      {/* Responsive 2-column desktop (>= 680px) / 1-column narrow grid */}
       <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: compact
-            ? "minmax(0, 1fr)"
-            : "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
-          gap: 8,
-        }}
+        className="nous-subagent-grid"
+        data-compact={compact ? "true" : "false"}
       >
-        {lanes.map((lane) => {
+        {lanes.map((lane, laneIdx) => {
           const laneOpen = Boolean(expandedLanes[lane.subagentId]);
           const statusMeta = getLaneStatusDisplay(lane.status);
-          const errorCount = lane.tools.filter((t) => t.status === "error" || t.isError).length;
+          const errorInfo = classifyToolTimelineErrors(lane.tools);
           const runningStep = lane.tools.find((t) => t.status === "running");
           const elapsedMs =
             lane.status === "running" && lane.startedAt > 0
@@ -155,7 +181,11 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                 (lane.startedAt > 0 && lane.finishedAt && lane.finishedAt >= lane.startedAt
                   ? lane.finishedAt - lane.startedAt
                   : lane.tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0)));
-          const categorySummary = lane.tools.length > 0 ? summarizeToolsByCategory(lane.tools) : "";
+          const humanSummary = lane.tools.length > 0 ? formatHumanToolSummary(lane.tools) : "";
+          const cleanRole = resolveCleanSubagentRole(lane, laneIdx);
+          const cleanPromptPreview = lane.promptPreview
+            ? sanitizeInternalIds(lane.promptPreview)
+            : "";
 
           return (
             <div
@@ -230,9 +260,9 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
                       }}
-                      title={`${lane.role} (${lane.subagentId})`}
+                      title={cleanRole}
                     >
-                      {lane.role}
+                      {cleanRole}
                     </span>
                   </span>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
@@ -247,7 +277,23 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                   </span>
                 </div>
 
-                {/* Isolated Step Count, Duration & Current Step Preview */}
+                {cleanPromptPreview && (
+                  <div
+                    style={{
+                      width: "100%",
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                    title={cleanPromptPreview}
+                  >
+                    {cleanPromptPreview}
+                  </div>
+                )}
+
+                {/* Isolated Step Count, Human Activity Summary & Elapsed Time */}
                 <div
                   style={{
                     width: "100%",
@@ -260,7 +306,6 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                   }}
                 >
                   <span
-                    className="mono"
                     style={{
                       overflow: "hidden",
                       textOverflow: "ellipsis",
@@ -268,19 +313,24 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                       minWidth: 0,
                       flex: 1,
                     }}
-                    title={runningStep ? `${runningStep.label} · ${runningStep.detail}` : categorySummary}
+                    title={runningStep ? `${runningStep.label} · ${runningStep.detail}` : humanSummary}
                   >
                     {lane.tools.length} 步
                     {runningStep
                       ? ` · ${cleanToolDisplayPath(runningStep.label)}`
-                      : categorySummary
-                        ? ` · ${categorySummary}`
+                      : humanSummary
+                        ? ` · ${humanSummary}`
                         : ""}
                   </span>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                    {errorCount > 0 && (
+                    {errorInfo.severity === "recovered" && (
+                      <span className="nous-tool-recovered-note" style={{ fontSize: 10 }}>
+                        {errorInfo.recoveredCount} 恢复
+                      </span>
+                    )}
+                    {errorInfo.severity === "fatal" && (
                       <span className="ui-badge ui-badge-danger" style={{ fontSize: 10 }}>
-                        {errorCount} 错
+                        {errorInfo.errorCount} 错
                       </span>
                     )}
                     {elapsedMs > 0 && (
@@ -293,22 +343,6 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                     )}
                   </span>
                 </div>
-
-                {lane.promptPreview && (
-                  <div
-                    style={{
-                      width: "100%",
-                      fontSize: 11,
-                      color: "var(--text-faint)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                    title={lane.promptPreview}
-                  >
-                    {lane.promptPreview}
-                  </div>
-                )}
               </button>
 
               {/* Expandable Per-Subagent Tool Trace */}
@@ -330,12 +364,18 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                         color: "var(--text-muted)",
                       }}
                     >
-                      {lane.summaryPreview || (lane.status === "running" ? "子代理正在启动或思考中…" : "无内部工具调用")}
+                      {lane.summaryPreview ||
+                        (lane.status === "running" ? "子代理正在启动或思考中…" : "无内部工具调用")}
                     </div>
                   ) : (
-                    lane.tools.map((step) => {
+                    lane.tools.map((step, stepIdx) => {
                       const stepKey = `${lane.subagentId}:${step.id}`;
                       const stepOpen = Boolean(expandedSteps[stepKey]);
+                      const isStepError = step.status === "error" || Boolean(step.isError);
+                      const isRecoveredStepError =
+                        isStepError &&
+                        errorInfo.severity === "recovered" &&
+                        stepIdx < lane.tools.length - 1;
                       const cleanDetail = step.detail ? cleanToolDisplayPath(step.detail) : "";
                       const formattedInput = step.input !== undefined ? formatToolPayload(step.input) : "";
                       const formattedOutput = step.output !== undefined ? formatToolPayload(step.output) : "";
@@ -414,7 +454,11 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                                 </span>
                               )}
                               {step.status === "running" && <span className="status-dot running" />}
-                              {step.isError && <span className="ui-badge ui-badge-danger">error</span>}
+                              {isRecoveredStepError ? (
+                                <span className="ui-badge ui-badge-warn">已恢复</span>
+                              ) : isStepError ? (
+                                <span className="ui-badge ui-badge-danger">error</span>
+                              ) : null}
                               {stepOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                             </span>
                           </button>
@@ -454,8 +498,16 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                                     margin: 0,
                                     padding: 6,
                                     borderRadius: 6,
-                                    background: step.isError ? "var(--status-danger-bg)" : "var(--bg-code)",
-                                    color: step.isError ? "var(--status-danger)" : "var(--text-primary)",
+                                    background: isRecoveredStepError
+                                      ? "var(--status-warn-bg)"
+                                      : isStepError
+                                        ? "var(--status-danger-bg)"
+                                        : "var(--bg-code)",
+                                    color: isRecoveredStepError
+                                      ? "var(--status-warn)"
+                                      : isStepError
+                                        ? "var(--status-danger)"
+                                        : "var(--text-primary)",
                                     fontSize: 11,
                                     overflowX: "auto",
                                     maxHeight: 180,

@@ -16,6 +16,107 @@ import {
 } from "../lib/tauri-bridge.js";
 import type { WebBundleCheckTrigger } from "../lib/web-bundle-sync.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { TOGGLE_SHORTCUT_CHEATSHEET_EVENT } from "../components/ui/ShortcutCheatSheetModal.js";
+
+export type CockpitShortcutIntent =
+  | "close_inspector"
+  | "toggle_needs_you_drawer"
+  | "toggle_inspector"
+  | "toggle_cmdk"
+  | "toggle_sidebar"
+  | "open_settings"
+  | "new_session"
+  | "reload_data"
+  | "history_back"
+  | "history_forward"
+  | "open_terminal"
+  | "toggle_shortcut_cheatsheet"
+  | null;
+
+export interface ClassifyShortcutInput {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  defaultPrevented?: boolean;
+}
+
+export interface ClassifyShortcutContext {
+  inspectorOpen: boolean;
+  hasModalOpen: boolean;
+  shortcutCheatSheetOpen?: boolean;
+  isEditable: boolean;
+  isTauri: boolean;
+  isMac?: boolean;
+}
+
+/**
+ * Pure shortcut classifier shared by `useCockpitShortcuts` and unit tests.
+ * Strictly guards against IME composition, editable inputs/terminals, and open modals.
+ */
+export function classifyCockpitShortcut(
+  e: ClassifyShortcutInput,
+  ctx: ClassifyShortcutContext,
+): CockpitShortcutIntent {
+  // Never intercept active IME composition events
+  if (e.isComposing || e.keyCode === 229) return null;
+
+  if (e.key === "Escape" && ctx.inspectorOpen && !e.defaultPrevented) {
+    if (!ctx.hasModalOpen && !ctx.isEditable) {
+      return "close_inspector";
+    }
+    return null;
+  }
+
+  const hasMod = Boolean(e.metaKey || e.ctrlKey);
+  const keyLower = e.key.toLowerCase();
+
+  // '?' (without Cmd/Ctrl/Alt) toggles Keyboard Shortcut Cheat-Sheet when not editing or blocked by another modal
+  if (!hasMod && !e.altKey && e.key === "?") {
+    if (!ctx.isEditable && (ctx.shortcutCheatSheetOpen || !ctx.hasModalOpen)) {
+      return "toggle_shortcut_cheatsheet";
+    }
+    return null;
+  }
+
+  // Cmd/Ctrl + Shift + I -> toggle Needs You Drawer (checked before platform inspector fallback)
+  if (hasMod && e.shiftKey && !e.altKey && keyLower === "i") {
+    return "toggle_needs_you_drawer";
+  }
+
+  // Platform inspector toggle (macOS: Cmd+. / Cmd+\, Win/Linux: Ctrl+\)
+  if (isInspectorShortcutEvent(e as KeyboardEvent, ctx.isMac)) {
+    return "toggle_inspector";
+  }
+
+  if (!hasMod || e.altKey) return null;
+
+  if (keyLower === "k" && !e.shiftKey) return "toggle_cmdk";
+  if (keyLower === "b" && !e.shiftKey) return "toggle_sidebar";
+  if (e.key === "," && !e.shiftKey) return "open_settings";
+  if (keyLower === "j" && !e.shiftKey) return "open_terminal";
+
+  if ((e.key === "[" || e.code === "BracketLeft") && !e.shiftKey) {
+    return ctx.isEditable ? null : "history_back";
+  }
+  if ((e.key === "]" || e.code === "BracketRight") && !e.shiftKey) {
+    return ctx.isEditable ? null : "history_forward";
+  }
+
+  if (keyLower === "n" && !e.shiftKey) {
+    return ctx.isEditable ? null : "new_session";
+  }
+
+  if (ctx.isTauri && keyLower === "r" && !e.shiftKey) {
+    return "reload_data";
+  }
+
+  return null;
+}
 
 export interface UseCockpitShortcutsParams {
   isMobileViewport: boolean;
@@ -166,7 +267,7 @@ export function useCockpitShortcuts({
     workstreamDirtyRef,
   ]);
 
-  // Global Platform Keyboard Shortcuts (P1-02, PR-A-P0-4, PR-A-P0-7, PR-2)
+  // Global Platform Keyboard Shortcuts (P1-02, PR-A-P0-4, PR-A-P0-7, PR-2, Calm Precision 2.0)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const targetElForGuard = e.target instanceof Element ? e.target : null;
@@ -176,55 +277,75 @@ export function useCockpitShortcuts({
       ) {
         return;
       }
-      if (e.key === "Escape" && inspectorOpen && !e.defaultPrevented) {
-        const hasModalOpen =
-          cmdkOpen ||
-          createBotOpen ||
-          createProjectOpen ||
-          createWorkstreamOpen ||
-          Boolean(
-            document.querySelector(
-              '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
-            ),
-          );
-        const activeEl = document.activeElement;
-        const targetEl = e.target instanceof Element ? e.target : null;
-        if (
-          !hasModalOpen &&
-          !isEditableOrTerminalElement(activeEl) &&
-          !isEditableOrTerminalElement(targetEl)
-        ) {
-          e.preventDefault();
-          closeInspectorPanel();
-          return;
+
+      const cheatSheetDialogOpen = Boolean(
+        document.querySelector('[data-testid="shortcut-cheatsheet-modal"][data-state="open"]'),
+      );
+      const hasOtherDomDialogOpen = Array.from(
+        document.querySelectorAll(
+          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
+        ),
+      ).some((el) => el.getAttribute("data-testid") !== "shortcut-cheatsheet-modal");
+      const hasOtherModalOpen =
+        cmdkOpen ||
+        createBotOpen ||
+        createProjectOpen ||
+        createWorkstreamOpen ||
+        hasOtherDomDialogOpen;
+      const hasModalOpen = hasOtherModalOpen || cheatSheetDialogOpen;
+      const shortcutCheatSheetOpen = cheatSheetDialogOpen && !hasOtherModalOpen;
+      const isEditable =
+        isEditableOrTerminalElement(document.activeElement) ||
+        isEditableOrTerminalElement(targetElForGuard);
+
+      const intent = classifyCockpitShortcut(e, {
+        inspectorOpen,
+        hasModalOpen,
+        shortcutCheatSheetOpen,
+        isEditable,
+        isTauri: isTauriDesktop(),
+      });
+
+      if (!intent) return;
+
+      e.preventDefault();
+
+      if (intent === "close_inspector") {
+        closeInspectorPanel();
+      } else if (intent === "toggle_shortcut_cheatsheet") {
+        window.dispatchEvent(new CustomEvent(TOGGLE_SHORTCUT_CHEATSHEET_EVENT));
+      } else if (intent === "toggle_needs_you_drawer") {
+        const evt = new CustomEvent("nous:toggle-needs-you-drawer", { cancelable: true });
+        window.dispatchEvent(evt);
+        if (!evt.defaultPrevented) {
+          document.getElementById("nav-inbox")?.click();
         }
-      }
-
-      if (isInspectorShortcutEvent(e)) {
-        e.preventDefault();
+      } else if (intent === "toggle_inspector") {
         toggleInspectorSmart();
-        return;
-      }
-
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-      const key = e.key.toLowerCase();
-
-      if (key === "k") {
-        e.preventDefault();
+      } else if (intent === "open_terminal") {
+        const evt = new CustomEvent("nous:open-inspector-tab", {
+          detail: { tab: "terminal", toggle: true },
+          cancelable: true,
+        });
+        window.dispatchEvent(evt);
+        if (!evt.defaultPrevented) {
+          toggleInspectorSmart();
+        }
+      } else if (intent === "history_back") {
+        window.history.back();
+      } else if (intent === "history_forward") {
+        window.history.forward();
+      } else if (intent === "toggle_cmdk") {
         setCmdkOpen((v) => !v);
-      } else if (key === "b") {
-        e.preventDefault();
+      } else if (intent === "toggle_sidebar") {
         if (isMobileViewport) {
           setMobileDrawerOpen((v) => !v);
         } else {
           setSidebarHidden((v) => !v);
         }
-      } else if (e.key === ",") {
-        e.preventDefault();
+      } else if (intent === "open_settings") {
         void navigateGuarded({ kind: "settings" });
-      } else if (key === "n" && !e.shiftKey) {
-        if (isEditableOrTerminalElement(document.activeElement)) return;
-        e.preventDefault();
+      } else if (intent === "new_session") {
         const targetBotId = activeBot?.id ?? bots[0]?.id;
         if (targetBotId) {
           void handleCreateSessionForBot(targetBotId);
@@ -233,8 +354,7 @@ export function useCockpitShortcuts({
             if (ok) setCreateBotOpen(true);
           });
         }
-      } else if (isTauriDesktop() && key === "r") {
-        e.preventDefault();
+      } else if (intent === "reload_data") {
         void refreshAll(undefined, {
           checkWebBundleOnLegacyHub: true,
           webBundleTrigger: "manual",

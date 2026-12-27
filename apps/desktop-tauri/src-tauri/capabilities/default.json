@@ -2,13 +2,14 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Minimal least-privilege capability for Nous desktop thin shell",
-  "windows": ["main"],
+  "windows": ["main", "nous-popout-*"],
   "permissions": [
     "core:default",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",
     "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
     "core:webview:allow-set-webview-zoom",
     {
       "identifier": "opener:allow-open-url",

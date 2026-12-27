@@ -66,16 +66,66 @@ import {
 import { macDragRegionProps } from "../lib/platform.js";
 import { foldRolloverChains } from "../lib/rollover-chains.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
+import "../styles/views-v2.css";
 
-type InboxFilter =
+export type NeedsYouFilterId =
   | "all"
   | "decisions"
-  | "takeovers"
-  | "terminals"
   | "approvals"
+  | "takeovers"
   | "drafts"
+  | "terminals"
   | "nodes"
   | "failed";
+
+type InboxFilter = NeedsYouFilterId;
+
+/**
+ * Unified filter taxonomy shared across NeedsYouView (Full View) and NeedsYouDrawer (Slide-Over).
+ */
+export const NEEDS_YOU_FILTER_TAXONOMY: ReadonlyArray<{
+  id: NeedsYouFilterId;
+  label: string;
+}> = [
+  { id: "all", label: "全部" },
+  { id: "decisions", label: "待决策" },
+  { id: "approvals", label: "高危审批" },
+  { id: "takeovers", label: "浏览器接管" },
+  { id: "drafts", label: "知识提案" },
+  { id: "terminals", label: "终端待回复" },
+  { id: "nodes", label: "离线节点" },
+  { id: "failed", label: "异常任务" },
+];
+
+export function buildVisibleNeedsYouFilterTabs(counts: {
+  total: number;
+  decisions: number;
+  approvals: number;
+  takeovers: number;
+  drafts: number;
+  terminals: number;
+  nodes: number;
+  failed: number;
+}): Array<{ id: NeedsYouFilterId; label: string; count: number }> {
+  if (counts.total <= 0) return [];
+  const countMap: Record<NeedsYouFilterId, number> = {
+    all: counts.total,
+    decisions: counts.decisions,
+    approvals: counts.approvals,
+    takeovers: counts.takeovers,
+    drafts: counts.drafts,
+    terminals: counts.terminals,
+    nodes: counts.nodes,
+    failed: counts.failed,
+  };
+  return NEEDS_YOU_FILTER_TAXONOMY.filter(
+    (item) => item.id === "all" || countMap[item.id] > 0,
+  ).map((item) => ({
+    id: item.id,
+    label: `${item.label} (${countMap[item.id]})`,
+    count: countMap[item.id],
+  }));
+}
 
 export interface TerminalAttentionTarget {
   nodeId: string;
@@ -538,37 +588,38 @@ export function NeedsYouView({
             统一聚合全部节点的待你决策卡片、浏览器待接管、终端 Agent 待回复、L2 高危审批、Agent 自沉淀知识提案、离线节点与异常任务。
           </p>
 
-          {/* Filter Segmented Control (P2-4 / PR-2) */}
-          <div className="nous-scroll-tabs-wrap">
-            <div className="nous-scroll-tabs" style={{ paddingRight: 16 }}>
-              <div className="nous-segmented" role="tablist" aria-label="事项分类筛选">
-                {(
-                  [
-                    { id: "all", label: `全部 (${effectiveTotalCount})` },
-                    { id: "decisions", label: `待决策 (${decisions.length})` },
-                    { id: "takeovers", label: `待接管 (${takeovers.length})` },
-                    { id: "terminals", label: `终端待回复 (${terminalAttention.length})` },
-                    { id: "approvals", label: `审批 (${approvals.length})` },
-                    { id: "drafts", label: `提案 (${drafts.length})` },
-                    { id: "nodes", label: `离线 (${offlineNodes.length})` },
-                    { id: "failed", label: `异常 (${failedJobs.length})` },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={filter === tab.id}
-                    className="nous-segmented-item"
-                    data-active={filter === tab.id}
-                    onClick={() => setFilter(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+          {/* Unified Filter Segmented Control — hidden completely on Inbox-Zero, only shows non-zero categories */}
+          {!allClear && (
+            <div className="nous-scroll-tabs-wrap" data-testid="needs-you-filter-bar">
+              <div className="nous-scroll-tabs" style={{ paddingRight: 16 }}>
+                <div className="nous-segmented" role="tablist" aria-label="事项分类筛选">
+                  {buildVisibleNeedsYouFilterTabs({
+                    total: effectiveTotalCount,
+                    decisions: decisions.length,
+                    approvals: approvals.length,
+                    takeovers: takeovers.length,
+                    drafts: drafts.length,
+                    terminals: terminalAttention.length,
+                    nodes: offlineNodes.length,
+                    failed: failedJobs.length,
+                  }).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      data-testid={`needs-you-filter-${tab.id}`}
+                      aria-selected={filter === tab.id}
+                      className="nous-segmented-item"
+                      data-active={filter === tab.id}
+                      onClick={() => setFilter(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           {/* 0-Bot Onboarding Card when other inbox items exist */}
           {!allClear && effectiveBotsCount === 0 && (

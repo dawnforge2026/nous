@@ -283,82 +283,86 @@ export function SessionPlanBar({
     const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
 
     return (
-      <div
-        className="nous-plan-bar"
-        data-testid="session-plan-bar"
-        data-expanded="false"
-        data-complete="false"
-        data-state="waiting_wakeup"
-      >
-        <div
-          className="nous-plan-bar-header"
-          style={{ cursor: onOpenScheduleInspector ? "pointer" : "default" }}
-          onClick={() => onOpenScheduleInspector?.()}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
-            <Clock size={14} style={{ color: "#0284c7", flexShrink: 0 }} />
-            <span
-              style={{
-                fontSize: 12,
-                fontWeight: 600,
-                color: "#0284c7",
-                flexShrink: 0,
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {wakeupLabel}
-            </span>
-            {pendingWakeup?.name && (
-              <span
-                style={{
-                  fontSize: 12,
-                  color: "var(--text-secondary)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  minWidth: 0,
-                }}
-                title={pendingWakeup.name}
-              >
-                · {pendingWakeup.name}
-              </span>
-            )}
-            {extraCount > 1 && (
-              <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
-                共 {extraCount} 项
-              </span>
-            )}
-          </div>
+      <div className="nous-plan-tray-wrap">
+        <div className="nous-plan-tray-inner">
           <div
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-            onClick={(e) => e.stopPropagation()}
+            className="nous-plan-bar nous-plan-floating"
+            data-testid="session-plan-bar"
+            data-expanded="false"
+            data-complete="false"
+            data-state="waiting_wakeup"
           >
-            {onTriggerWakeupNow && (
-              <button
-                type="button"
-                data-testid="planbar-trigger-wakeup-btn"
-                className="ui-btn ui-btn-xs"
-                disabled={wakeupActionBusy}
-                onClick={() => void onTriggerWakeupNow()}
-                style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+            <div
+              className="nous-plan-bar-header"
+              style={{ cursor: onOpenScheduleInspector ? "pointer" : "default" }}
+              onClick={() => onOpenScheduleInspector?.()}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                <Clock size={13.5} style={{ color: "#0284c7", flexShrink: 0 }} />
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "#0284c7",
+                    flexShrink: 0,
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  {wakeupLabel}
+                </span>
+                {pendingWakeup?.name && (
+                  <span
+                    style={{
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                    }}
+                    title={pendingWakeup.name}
+                  >
+                    · {pendingWakeup.name}
+                  </span>
+                )}
+                {extraCount > 1 && (
+                  <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
+                    共 {extraCount} 项
+                  </span>
+                )}
+              </div>
+              <div
+                style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+                onClick={(e) => e.stopPropagation()}
               >
-                <Play size={10} />
-                <span>立即唤醒</span>
-              </button>
-            )}
-            {onCancelWakeup && (
-              <button
-                type="button"
-                data-testid="planbar-cancel-wakeup-btn"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                disabled={wakeupActionBusy}
-                onClick={() => void onCancelWakeup()}
-                style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--text-muted)" }}
-              >
-                <X size={11} />
-                <span>取消唤醒</span>
-              </button>
-            )}
+                {onTriggerWakeupNow && (
+                  <button
+                    type="button"
+                    data-testid="planbar-trigger-wakeup-btn"
+                    className="ui-btn ui-btn-xs"
+                    disabled={wakeupActionBusy}
+                    onClick={() => void onTriggerWakeupNow()}
+                    style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                  >
+                    <Play size={10} />
+                    <span>立即唤醒</span>
+                  </button>
+                )}
+                {onCancelWakeup && (
+                  <button
+                    type="button"
+                    data-testid="planbar-cancel-wakeup-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={wakeupActionBusy}
+                    onClick={() => void onCancelWakeup()}
+                    style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--text-muted)" }}
+                  >
+                    <X size={11} />
+                    <span>取消唤醒</span>
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -374,190 +378,196 @@ export function SessionPlanBar({
   const isWaitingWakeup = headerState.mode === "waiting_wakeup";
   const hasRawMarkdown = Boolean(plan.markdown && plan.markdown.trim().length > 0);
   const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
+  const isCompactCompletePill = summary.isIdleComplete && !isWaitingWakeup && !expanded;
 
   return (
-    <div
-      className="nous-plan-bar"
-      data-testid="session-plan-bar"
-      data-expanded={expanded ? "true" : "false"}
-      data-complete={summary.isIdleComplete && !isWaitingWakeup ? "true" : "false"}
-      data-state={headerState.mode}
-    >
-      <div
-        className="nous-plan-bar-header"
-        style={{ paddingRight: 10 }}
-      >
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-          style={{
-            border: "none",
-            background: "transparent",
-            padding: 0,
-            margin: 0,
-            display: "flex",
-            alignItems: "center",
-            gap: 7,
-            minWidth: 0,
-            flex: 1,
-            height: "100%",
-            cursor: "pointer",
-            textAlign: "left",
-            color: "inherit",
-          }}
+    <div className="nous-plan-tray-wrap">
+      <div className="nous-plan-tray-inner">
+        <div
+          className={`nous-plan-bar ${isCompactCompletePill ? "nous-plan-pill-complete" : "nous-plan-floating"}`}
+          data-testid="session-plan-bar"
+          data-expanded={expanded ? "true" : "false"}
+          data-complete={summary.isIdleComplete && !isWaitingWakeup ? "true" : "false"}
+          data-state={headerState.mode}
+          data-compact-pill={isCompactCompletePill ? "true" : "false"}
         >
-          {isWaitingWakeup ? (
-            <Clock size={14} style={{ color: "#0284c7", flexShrink: 0 }} />
-          ) : summary.allCompleted ? (
-            <CheckCircle2 size={14} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
-          ) : isRunning ? (
-            <Loader2
-              size={14}
-              className="animate-spin"
-              style={{ color: "var(--accent-primary)", flexShrink: 0 }}
-            />
-          ) : (
-            <ListChecks size={14} style={{ color: "var(--status-warn)", flexShrink: 0 }} />
-          )}
-
-          {headerState.mode === "idle_complete" ? (
-            <span
+          <div
+            className="nous-plan-bar-header"
+            style={{ paddingRight: isCompactCompletePill ? 9 : 10 }}
+          >
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
               style={{
-                fontSize: 12,
-                color: "var(--text-muted)",
-                fontWeight: 500,
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {headerState.label}
-            </span>
-          ) : headerState.mode === "completed" ? (
-            <span
-              style={{
-                fontSize: 12,
-                color: "var(--status-ok)",
-                fontWeight: 600,
-                fontVariantNumeric: "tabular-nums",
-              }}
-            >
-              {headerState.label}
-            </span>
-          ) : (
-            <span
-              style={{
-                display: "inline-flex",
+                border: "none",
+                background: "transparent",
+                padding: 0,
+                margin: 0,
+                display: "flex",
                 alignItems: "center",
                 gap: 6,
                 minWidth: 0,
-                fontSize: 12,
+                flex: isCompactCompletePill ? "0 1 auto" : 1,
+                height: "100%",
+                cursor: "pointer",
+                textAlign: "left",
+                color: "inherit",
               }}
             >
-              <span
-                style={{
-                  fontWeight: 600,
-                  color: isWaitingWakeup
-                    ? "#0284c7"
-                    : isRunning
-                      ? "var(--text-primary)"
-                      : "var(--status-warn)",
-                  flexShrink: 0,
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                {headerState.label}
-              </span>
-              {headerState.stepText && headerState.stepPrefix && (
+              {isWaitingWakeup ? (
+                <Clock size={13.5} style={{ color: "#0284c7", flexShrink: 0 }} />
+              ) : summary.allCompleted ? (
+                <CheckCircle2 size={13.5} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
+              ) : isRunning ? (
+                <Loader2
+                  size={13.5}
+                  className="animate-spin"
+                  style={{ color: "var(--accent-primary)", flexShrink: 0 }}
+                />
+              ) : (
+                <ListChecks size={13.5} style={{ color: "var(--status-warn)", flexShrink: 0 }} />
+              )}
+
+              {headerState.mode === "idle_complete" ? (
                 <span
                   style={{
-                    color: isRunning ? "var(--text-secondary)" : "var(--text-muted)",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
+                    fontSize: 11.5,
+                    color: "var(--text-muted)",
+                    fontWeight: 500,
+                    fontVariantNumeric: "tabular-nums",
                     whiteSpace: "nowrap",
-                    minWidth: 0,
                   }}
-                  title={headerState.stepText}
                 >
-                  {headerState.stepPrefix}
-                  {headerState.stepText}
+                  {headerState.label}
+                </span>
+              ) : headerState.mode === "completed" ? (
+                <span
+                  style={{
+                    fontSize: 12,
+                    color: "var(--status-ok)",
+                    fontWeight: 600,
+                    fontVariantNumeric: "tabular-nums",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {headerState.label}
+                </span>
+              ) : (
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    minWidth: 0,
+                    fontSize: 12,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      color: isWaitingWakeup
+                        ? "#0284c7"
+                        : isRunning
+                          ? "var(--text-primary)"
+                          : "var(--status-warn)",
+                      flexShrink: 0,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {headerState.label}
+                  </span>
+                  {headerState.stepText && headerState.stepPrefix && (
+                    <span
+                      style={{
+                        color: isRunning ? "var(--text-secondary)" : "var(--text-muted)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        minWidth: 0,
+                      }}
+                      title={headerState.stepText}
+                    >
+                      {headerState.stepPrefix}
+                      {headerState.stepText}
+                    </span>
+                  )}
+                  {isWaitingWakeup && extraCount > 1 && (
+                    <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
+                      共 {extraCount} 项
+                    </span>
+                  )}
                 </span>
               )}
-              {isWaitingWakeup && extraCount > 1 && (
-                <span className="ui-badge ui-badge-info mono" style={{ flexShrink: 0, fontSize: 10 }}>
-                  共 {extraCount} 项
-                </span>
-              )}
-            </span>
-          )}
-        </button>
+            </button>
 
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {isWaitingWakeup && onTriggerWakeupNow && (
-            <button
-              type="button"
-              data-testid="planbar-trigger-wakeup-btn"
-              className="ui-btn ui-btn-xs"
-              disabled={wakeupActionBusy}
-              onClick={() => void onTriggerWakeupNow()}
-              style={{ height: 22, padding: "0 8px", fontSize: 11 }}
-            >
-              <Play size={10} />
-              <span>立即唤醒</span>
-            </button>
-          )}
-          {isWaitingWakeup && onCancelWakeup && (
-            <button
-              type="button"
-              data-testid="planbar-cancel-wakeup-btn"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              disabled={wakeupActionBusy}
-              onClick={() => void onCancelWakeup()}
-              style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--text-muted)" }}
-            >
-              <X size={11} />
-              <span>取消唤醒</span>
-            </button>
-          )}
-          {!(summary.isIdleComplete && !isWaitingWakeup) && (
-            <div className="nous-plan-progress-track" aria-hidden="true">
-              <div
-                className="nous-plan-progress-fill"
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {isWaitingWakeup && onTriggerWakeupNow && (
+                <button
+                  type="button"
+                  data-testid="planbar-trigger-wakeup-btn"
+                  className="ui-btn ui-btn-xs"
+                  disabled={wakeupActionBusy}
+                  onClick={() => void onTriggerWakeupNow()}
+                  style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                >
+                  <Play size={10} />
+                  <span>立即唤醒</span>
+                </button>
+              )}
+              {isWaitingWakeup && onCancelWakeup && (
+                <button
+                  type="button"
+                  data-testid="planbar-cancel-wakeup-btn"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  disabled={wakeupActionBusy}
+                  onClick={() => void onCancelWakeup()}
+                  style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--text-muted)" }}
+                >
+                  <X size={11} />
+                  <span>取消唤醒</span>
+                </button>
+              )}
+              {!(summary.isIdleComplete && !isWaitingWakeup) && (
+                <div className="nous-plan-progress-track" aria-hidden="true">
+                  <div
+                    className="nous-plan-progress-fill"
+                    style={{
+                      width: `${summary.pct}%`,
+                      background: isWaitingWakeup
+                        ? "#0ea5e9"
+                        : summary.allCompleted
+                          ? "var(--status-ok)"
+                          : isRunning
+                            ? "var(--accent-primary)"
+                            : "var(--status-warn)",
+                    }}
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
                 style={{
-                  width: `${summary.pct}%`,
-                  background: isWaitingWakeup
-                    ? "#0ea5e9"
-                    : summary.allCompleted
-                      ? "var(--status-ok)"
-                      : isRunning
-                        ? "var(--accent-primary)"
-                        : "var(--status-warn)",
+                  border: "none",
+                  background: "transparent",
+                  padding: 0,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  fontSize: 11,
+                  color: "var(--text-muted)",
                 }}
-              />
+              >
+                <span>{isCompactCompletePill ? "· 展开" : expanded ? "收起" : "展开"}</span>
+                {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
             </div>
-          )}
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            style={{
-              border: "none",
-              background: "transparent",
-              padding: 0,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 3,
-              fontSize: 11,
-              color: "var(--text-muted)",
-            }}
-          >
-            <span>{expanded ? "收起" : "展开"}</span>
-            {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          </button>
-        </div>
-      </div>
+          </div>
 
-      {expanded && (
-        <div className="nous-plan-bar-body">
+          {expanded && (
+            <div className="nous-plan-bar-body">
           {summary.priorCompleted > 0 && (
             <div
               data-testid="planbar-prior-summary"
@@ -726,8 +736,10 @@ export function SessionPlanBar({
               })}
             </ul>
           )}
+            </div>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }

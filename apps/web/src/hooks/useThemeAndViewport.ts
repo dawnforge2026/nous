@@ -8,6 +8,64 @@ import {
 } from "../lib/api.js";
 import { setWindowTheme, setWindowThemeChrome } from "../lib/tauri-bridge.js";
 
+export type UiDensityPreference = "comfortable" | "compact";
+
+export const UI_DENSITY_STORAGE_KEY = "nous.ui.density";
+export const UI_DENSITY_CHANGED_EVENT = "nous:ui-density-changed";
+
+export function loadUiDensity(
+  storage?: Pick<Storage, "getItem"> | null,
+): UiDensityPreference {
+  try {
+    const store = storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+    if (!store) return "comfortable";
+    return store.getItem(UI_DENSITY_STORAGE_KEY) === "compact" ? "compact" : "comfortable";
+  } catch {
+    return "comfortable";
+  }
+}
+
+export function applyUiDensityToDocument(
+  density: UiDensityPreference,
+  root?: HTMLElement | null,
+): UiDensityPreference {
+  const target = root ?? (typeof document !== "undefined" ? document.documentElement : null);
+  if (target) {
+    target.dataset.density = density;
+  }
+  return density;
+}
+
+export function hydrateUiDensityPreference(opts?: {
+  storage?: Pick<Storage, "getItem"> | null;
+  root?: HTMLElement | null;
+}): UiDensityPreference {
+  const density = loadUiDensity(opts?.storage);
+  return applyUiDensityToDocument(density, opts?.root);
+}
+
+export function saveUiDensity(
+  density: UiDensityPreference,
+  opts?: {
+    storage?: Pick<Storage, "setItem"> | null;
+    root?: HTMLElement | null;
+    dispatch?: boolean;
+  },
+): void {
+  try {
+    const store = opts?.storage ?? (typeof window !== "undefined" ? window.localStorage : null);
+    if (store) {
+      store.setItem(UI_DENSITY_STORAGE_KEY, density);
+    }
+    applyUiDensityToDocument(density, opts?.root);
+    if (opts?.dispatch !== false && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(UI_DENSITY_CHANGED_EVENT, { detail: density }));
+    }
+  } catch {
+    // Ignore restricted storage errors
+  }
+}
+
 export function useThemeAndViewport() {
   const [themePref, setThemePref] = useState<ThemePreference>(loadPersistedThemePreference);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
@@ -16,6 +74,29 @@ export function useThemeAndViewport() {
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
+
+  // Hydrate persisted UI density preference immediately on app boot & keep synced across tabs
+  useEffect(() => {
+    hydrateUiDensityPreference();
+    if (typeof window === "undefined") return undefined;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === UI_DENSITY_STORAGE_KEY) {
+        hydrateUiDensityPreference();
+      }
+    };
+    const onDensityChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<unknown>).detail;
+      const next: UiDensityPreference =
+        detail === "compact" || detail === "comfortable" ? detail : loadUiDensity();
+      applyUiDensityToDocument(next);
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(UI_DENSITY_CHANGED_EVENT, onDensityChanged);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(UI_DENSITY_CHANGED_EVENT, onDensityChanged);
+    };
+  }, []);
 
   // Resolve & apply light/dark/system theme + sync OS window titlebar theme (P1-01, P1-05)
   useEffect(() => {

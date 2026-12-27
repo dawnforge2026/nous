@@ -656,7 +656,7 @@ describe("Wave B3: Composer Rollback-Edit Mode, Send Shortcut Preference & Phase
         makeComposerProps({ sendShortcut: "enter", isMac: true }),
       ),
     );
-    expect(enterHtml).toContain('data-testid="send-shortcut-toggle"');
+    expect(enterHtml).not.toContain('data-testid="send-shortcut-toggle"');
     expect(enterHtml).toContain('data-send-shortcut="enter"');
     expect(enterHtml).toContain("Enter 发送，Shift+Enter 换行");
 

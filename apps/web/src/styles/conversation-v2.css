@@ -1,0 +1,614 @@
+/* =========================================================================
+ * UI v2 — Core Conversation, Markdown 2.0, Timelines, Plan Tray & Composer 2.0
+ * Dedicated stylesheet imported by ConversationStage.tsx & MarkdownRenderer.tsx
+ * Uses only Calm Precision CSS custom properties for seamless Light/Dark theming.
+ * ========================================================================= */
+
+/* Stage scroll container with container-query context for wide table/code breakout */
+.nous-stage-scroll {
+  height: 100%;
+  overflow-y: auto;
+  padding: 22px 16px 32px;
+  container-type: inline-size;
+  container-name: conv-stage;
+}
+
+.nous-stream-column {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+/* Zero-dependency turn rendering optimization for long sessions */
+.nous-turn-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 280px;
+  border-radius: 12px;
+  transition: box-shadow 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    background-color 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-turn-item[data-streaming="true"],
+.nous-turn-item[data-search-active="true"] {
+  content-visibility: visible;
+}
+
+.nous-turn-item[data-search-match="true"] {
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent-primary) 55%, transparent);
+  padding-left: 8px;
+}
+
+.nous-turn-item[data-search-active="true"] {
+  background: color-mix(in srgb, var(--accent-primary) 8%, transparent);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent-primary) 42%, transparent);
+  padding: 8px;
+}
+
+/* Sticky top pill for progressive turn windowing */
+.nous-window-expand-wrap {
+  position: sticky;
+  top: 6px;
+  z-index: 8;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.nous-window-expand-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--shadow-xs);
+  transition: background-color 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.nous-window-expand-pill:hover {
+  background: var(--bg-surface);
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+}
+
+/* =========================================================================
+ * Markdown Engine 2.0 — Tables, Code Breakout & Clean Links
+ * ========================================================================= */
+
+.nous-markdown .md-table-wrap {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-surface);
+}
+
+.nous-markdown .md-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.nous-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+/* Anti-mid-word-wrap in table cells: never split English words or numeric IDs mid-token */
+.nous-markdown th,
+.nous-markdown td {
+  word-break: normal;
+  overflow-wrap: break-word;
+  hyphens: none;
+  vertical-align: top;
+  line-height: 1.55;
+}
+
+.nous-markdown th {
+  min-width: 76px;
+  white-space: nowrap;
+}
+
+.nous-markdown td {
+  min-width: 84px;
+}
+
+/* Hover toolbar for Markdown table Copy Markdown / Copy CSV */
+.nous-table-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 92%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-xs);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-markdown .md-table-wrap:hover .nous-table-toolbar,
+.nous-markdown .md-table-wrap:focus-within .nous-table-toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Adaptive wide table & code breakout on wide monitors (>= 1180px stage width) */
+@container conv-stage (min-width: 1180px) {
+  .nous-assistant-body > .nous-markdown > .md-table-wrap,
+  .nous-assistant-body > .nous-markdown > .nous-codeblock {
+    width: min(1040px, calc(100cqi - 48px));
+    max-width: min(1040px, calc(100cqi - 48px));
+    margin-left: 50%;
+    transform: translateX(-50%);
+  }
+}
+
+/* Clean HTTP link presentation: zero inline bordered micro-buttons; hover-only floating pill in prose */
+.nous-md-link-wrap {
+  position: relative;
+  display: inline;
+}
+
+.nous-md-link-hover-pill {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%) translateY(3px);
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    transform 140ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.nous-md-link-hover-pill::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 6px;
+}
+
+.nous-md-link-wrap:hover .nous-md-link-hover-pill,
+.nous-md-link-wrap:focus-within .nous-md-link-hover-pill {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0);
+}
+
+.nous-md-link-hover-pill:hover {
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 50%, var(--border-strong));
+}
+
+/* Zero floating/inline clutter inside table cells (Alt/Option+Click works cleanly everywhere) */
+.nous-markdown table .nous-md-link-hover-pill {
+  display: none;
+}
+
+/* =========================================================================
+ * Live Thinking Stream & Quiet Completed Disclosure
+ * ========================================================================= */
+
+.nous-thinking-block {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.nous-thinking-block[data-live="true"] {
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 22%, var(--border-hairline));
+  background: color-mix(in srgb, var(--bg-subtle) 72%, var(--bg-surface));
+  overflow: hidden;
+}
+
+.nous-thinking-disclosure {
+  width: fit-content;
+  max-width: 100%;
+  border: none;
+  background: transparent;
+  padding: 3px 6px 3px 2px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-muted);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.nous-thinking-disclosure:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.nous-thinking-live-header {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 6px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.nous-thinking-live-viewport {
+  max-height: 108px;
+  overflow-y: auto;
+  padding: 14px 12px 18px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 18%,
+    #000 78%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 18%,
+    #000 78%,
+    transparent 100%
+  );
+}
+
+.nous-thinking-expanded-body {
+  margin-top: 4px;
+  padding: 6px 0 6px 12px;
+  border-left: 2px solid var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.nous-thinking-block[data-live="true"] .nous-thinking-expanded-body {
+  margin-top: 0;
+  padding: 8px 12px 10px;
+  border-left: none;
+  border-top: 1px solid var(--border-hairline);
+  max-height: 360px;
+}
+
+/* =========================================================================
+ * Semantic Tool Timeline & Responsive Delegation / Subagent 2-Column Grids
+ * ========================================================================= */
+
+.nous-tool-group {
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-surface));
+  overflow: hidden;
+  transition: border-color 140ms ease;
+}
+
+.nous-tool-group:hover {
+  border-color: var(--border-strong);
+}
+
+.nous-tool-recovered-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--status-warn);
+  opacity: 0.9;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.nous-delegation-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.nous-delegation-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.nous-delegation-card:hover {
+  border-color: var(--border-strong);
+}
+
+.nous-subagent-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+@media (min-width: 680px) {
+  .nous-delegation-grid[data-multi="true"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .nous-subagent-grid[data-compact="false"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container conv-stage (max-width: 679px) {
+  .nous-delegation-grid[data-multi="true"],
+  .nous-subagent-grid[data-compact="false"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* =========================================================================
+ * Floating Docked Plan Tray (replaces edge-to-edge grey divider bar)
+ * ========================================================================= */
+
+.nous-plan-tray-wrap {
+  padding: 4px 16px 0;
+  flex-shrink: 0;
+}
+
+.nous-plan-tray-inner {
+  max-width: 780px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.nous-plan-bar.nous-plan-floating {
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.nous-plan-bar.nous-plan-floating[data-state="waiting_wakeup"] {
+  background: color-mix(in srgb, #0ea5e9 7%, var(--bg-surface));
+  border-color: color-mix(in srgb, #0ea5e9 30%, var(--border-hairline));
+}
+
+.nous-plan-bar.nous-plan-floating .nous-plan-bar-header {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 11px;
+}
+
+.nous-plan-bar.nous-plan-pill-complete {
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg-subtle) 80%, var(--bg-surface));
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.nous-plan-bar.nous-plan-pill-complete .nous-plan-bar-header {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  gap: 6px;
+}
+
+/* =========================================================================
+ * Composer 2.0 — Calm Precision Card, Focus Ring & @ Mention Menu
+ * ========================================================================= */
+
+.nous-composer-card {
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
+  padding: 11px 13px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    box-shadow 160ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--accent-primary) 52%, var(--border-strong));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent-primary) 12%, transparent),
+    var(--shadow-sm);
+}
+
+.nous-composer-card[data-rollback-edit="true"] {
+  border-color: var(--status-warn);
+  border-radius: 0 0 16px 16px;
+}
+
+.nous-composer-card[data-rollback-edit="true"]:focus-within {
+  border-color: var(--status-warn);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--status-warn) 16%, transparent),
+    var(--shadow-sm);
+}
+
+.nous-composer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.nous-composer-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.nous-composer-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 170px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+
+@container composer (max-width: 580px) {
+  .nous-composer-context-chip {
+    display: none;
+  }
+}
+
+.nous-composer-send-btn {
+  border-radius: 999px !important;
+  padding: 0 12px !important;
+  height: 30px !important;
+  font-weight: 550 !important;
+}
+
+.nous-composer-effort-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 4px 6px 6px;
+}
+
+.nous-composer-effort-btn {
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  padding: 4px 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.nous-composer-effort-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nous-composer-effort-btn[data-active="true"] {
+  background: var(--accent-btn-bg);
+  border-color: var(--accent-btn-bg);
+  color: var(--accent-btn-fg);
+  font-weight: 600;
+}
+
+.nous-composer-mention-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: min(340px, calc(100vw - 32px));
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+/* =========================================================================
+ * In-Conversation Floating Find Bar (Cmd/Ctrl+F)
+ * ========================================================================= */
+
+.nous-find-bar {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  width: min(360px, calc(100% - 32px));
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-surface) 95%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-md);
+}
+
+.nous-find-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  padding: 2px 4px;
+}
+
+.nous-find-counter {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}

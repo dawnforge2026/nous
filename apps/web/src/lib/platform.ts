@@ -45,11 +45,98 @@ export function credentialStoreName(platformOverride?: string): string {
 
 /**
  * Returns `{ "data-tauri-drag-region": "" }` ONLY when running inside a macOS Overlay titlebar.
- * Windows and Linux retain native OS titlebars and MUST NEVER attach page drag regions,
- * preventing accidental window dragging when selecting page headings (PR-A-P0-6).
+ * Windows and Linux retain native OS titlebars (or dedicated custom titlebar strip on Windows)
+ * and MUST NEVER attach page drag regions on content headers, preventing accidental window
+ * dragging when selecting page headings (PR-A-P0-6).
  */
 export function macDragRegionProps(isMacOverlay: boolean): Record<string, string> {
   return isMacOverlay ? { "data-tauri-drag-region": "" } : {};
+}
+
+/**
+ * Returns `{ "data-tauri-drag-region": "" }` ONLY for the dedicated Windows frameless custom
+ * titlebar strip (`WindowControls.tsx`), keeping all drag-region attributes centralized here.
+ */
+export function customTitlebarDragProps(enabled: boolean): Record<string, string> {
+  return enabled ? { "data-tauri-drag-region": "" } : {};
+}
+
+const INTERACTIVE_TITLEBAR_SELECTOR =
+  'button, a, input, textarea, select, [role="button"], [contenteditable="true"], [data-no-drag="true"], h1, h2, h3, h4, h5, h6';
+
+const INTERACTIVE_TITLEBAR_TAGS = new Set([
+  "BUTTON",
+  "A",
+  "INPUT",
+  "TEXTAREA",
+  "SELECT",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+]);
+
+/**
+ * Returns true if an event target inside a custom titlebar is an interactive control or heading
+ * that must never initiate native window dragging or double-click maximize.
+ */
+export function isInteractiveTitlebarTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as {
+    closest?: (selector: string) => unknown;
+    tagName?: string;
+    getAttribute?: (name: string) => string | null;
+  };
+  if (typeof el.closest === "function") {
+    try {
+      if (el.closest(INTERACTIVE_TITLEBAR_SELECTOR)) return true;
+    } catch {
+      // Fall through to tag/attribute checks
+    }
+  }
+  if (typeof el.tagName === "string" && INTERACTIVE_TITLEBAR_TAGS.has(el.tagName.toUpperCase())) {
+    return true;
+  }
+  if (typeof el.getAttribute === "function") {
+    if (
+      el.getAttribute("role") === "button" ||
+      el.getAttribute("contenteditable") === "true" ||
+      el.getAttribute("data-no-drag") === "true"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface DesktopChromeAttributes {
+  customTitlebar?: boolean;
+  macVibrancy?: boolean;
+}
+
+/**
+ * Synchronizes `data-custom-titlebar` and `data-mac-vibrancy` attributes on the document root
+ * so `desktop-chrome-v2.css` enables Windows frameless chrome spacing and macOS native sidebar
+ * vibrancy cleanly without affecting standard Web browsers or Linux desktops.
+ */
+export function syncDesktopChromeAttributes(
+  flags: DesktopChromeAttributes,
+  root?: Pick<HTMLElement, "setAttribute" | "removeAttribute"> | null,
+): void {
+  const target = root ?? (typeof document !== "undefined" ? document.documentElement : null);
+  if (!target) return;
+  if (flags.customTitlebar) {
+    target.setAttribute("data-custom-titlebar", "true");
+  } else {
+    target.removeAttribute("data-custom-titlebar");
+  }
+  if (flags.macVibrancy) {
+    target.setAttribute("data-mac-vibrancy", "true");
+  } else {
+    target.removeAttribute("data-mac-vibrancy");
+  }
 }
 
 /**

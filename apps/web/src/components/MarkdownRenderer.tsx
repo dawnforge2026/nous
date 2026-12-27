@@ -1,9 +1,9 @@
-import { isValidElement, useMemo, useState, type ReactNode } from "react";
+import { isValidElement, useMemo, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
-import { Check, Copy, ExternalLink, Globe, Send } from "lucide-react";
+import { Check, Copy, ExternalLink, FileSpreadsheet, Globe, Send } from "lucide-react";
 import { extractMessageSegments } from "../lib/inline-visuals.js";
 import {
   extractOutboundDrafts,
@@ -13,6 +13,7 @@ import {
 import { copyTextToClipboard } from "../lib/platform.js";
 import { isTauriDesktop, openExternalUrl } from "../lib/tauri-bridge.js";
 import { InlineVisualCard } from "./InlineVisualCard.js";
+import "../styles/conversation-v2.css";
 
 export interface ClickableFileRef {
   /** Normalized filesystem path (`file://` stripped, Windows drive preserved, `./` stripped for relative). */
@@ -609,7 +610,166 @@ function OutboundDraftCard({ draft }: { draft: OutboundDraftItem }) {
   );
 }
 
-const REMARK_PLUGINS = [remarkGfm];
+interface MdastNode {
+  type: string;
+  value?: string;
+  children?: MdastNode[];
+}
+
+const STANDALONE_BR_HTML_RE = /^(?:\s*<br\s*\/?>\s*)+$/i;
+const SINGLE_BR_TOKEN_RE = /<br\s*\/?>/gi;
+
+/**
+ * Safe custom remark plugin (ZERO `rehype-raw`!) that transforms standalone HTML `<br>`, `<br/>`,
+ * and `<br />` tokens in GFM table cells and normal prose into MDAST `break` nodes (which
+ * `remark-rehype` renders as real `<br />` HAST elements). Never descends into `code` or
+ * `inlineCode`, and leaves all other raw HTML tags (`<script>`, `<img onerror>`, etc.) untouched
+ * so XSS protection remains 100% airtight.
+ */
+export function remarkSafeLineBreaks() {
+  const visit = (node: MdastNode) => {
+    if (!node || node.type === "code" || node.type === "inlineCode") return;
+    if (!Array.isArray(node.children)) return;
+    const nextChildren: MdastNode[] = [];
+    let mutated = false;
+    for (const child of node.children) {
+      if (
+        child.type === "html" &&
+        typeof child.value === "string" &&
+        STANDALONE_BR_HTML_RE.test(child.value)
+      ) {
+        const matches = child.value.match(SINGLE_BR_TOKEN_RE);
+        const count = matches ? matches.length : 1;
+        for (let i = 0; i < count; i++) {
+          nextChildren.push({ type: "break" });
+        }
+        mutated = true;
+      } else {
+        visit(child);
+        nextChildren.push(child);
+      }
+    }
+    if (mutated) {
+      node.children = nextChildren;
+    }
+  };
+
+  return (tree: MdastNode) => {
+    visit(tree);
+  };
+}
+
+/**
+ * Serializes extracted table rows (`string[][]`, row 0 = header) into a clean GFM Markdown table.
+ */
+export function serializeTableToMarkdown(rows: readonly (readonly string[])[]): string {
+  if (rows.length === 0) return "";
+  const colCount = Math.max(...rows.map((r) => r.length), 0);
+  if (colCount === 0) return "";
+  const escapeCell = (raw: string) =>
+    raw
+      .replace(/\r\n/g, "\n")
+      .trim()
+      .replace(/\|/g, "\\|")
+      .replace(/\n+/g, "<br>");
+  const formatRow = (row: readonly string[]) => {
+    const cells: string[] = [];
+    for (let i = 0; i < colCount; i++) {
+      cells.push(escapeCell(row[i] ?? ""));
+    }
+    return `| ${cells.join(" | ")} |`;
+  };
+  const header = formatRow(rows[0]!);
+  const sep = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const body = rows.slice(1).map(formatRow);
+  return [header, sep, ...body].join("\n");
+}
+
+/**
+ * Serializes extracted table rows (`string[][]`) into RFC 4180 CSV.
+ */
+export function serializeTableToCsv(rows: readonly (readonly string[])[]): string {
+  if (rows.length === 0) return "";
+  const escapeCsvCell = (raw: string) => {
+    const clean = raw.replace(/\r\n/g, "\n").trim();
+    if (/[,"\n\r]/.test(clean)) {
+      return `"${clean.replace(/"/g, '""')}"`;
+    }
+    return clean;
+  };
+  return rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
+}
+
+function extractRowsFromHtmlTable(table: HTMLTableElement): string[][] {
+  const rows: string[][] = [];
+  for (const tr of Array.from(table.querySelectorAll("tr"))) {
+    const cells = Array.from(tr.children)
+      .filter((el) => el.tagName === "TH" || el.tagName === "TD")
+      .map((cell) => {
+        const clone = cell.cloneNode(true) as HTMLElement;
+        for (const pill of Array.from(clone.querySelectorAll(".nous-md-link-hover-pill"))) {
+          pill.remove();
+        }
+        for (const br of Array.from(clone.querySelectorAll("br"))) {
+          br.replaceWith("\n");
+        }
+        return (clone.textContent ?? "").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").trim();
+      });
+    if (cells.length > 0) rows.push(cells);
+  }
+  return rows;
+}
+
+function MarkdownTableWithToolbar({ children }: { children?: ReactNode }) {
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const [copiedMode, setCopiedMode] = useState<"md" | "csv" | null>(null);
+
+  async function handleCopyTable(mode: "md" | "csv") {
+    const el = tableRef.current;
+    if (!el) return;
+    const rows = extractRowsFromHtmlTable(el);
+    const payload = mode === "md" ? serializeTableToMarkdown(rows) : serializeTableToCsv(rows);
+    if (!payload) return;
+    const ok = await copyTextToClipboard(payload);
+    if (ok) {
+      setCopiedMode(mode);
+      toast.success(mode === "md" ? "已复制 Markdown 表格" : "已复制 CSV 表格");
+      window.setTimeout(() => setCopiedMode((prev) => (prev === mode ? null : prev)), 1600);
+    } else {
+      toast.error("复制表格失败");
+    }
+  }
+
+  return (
+    <div className="md-table-wrap" data-testid="md-table-wrap">
+      <div className="nous-table-toolbar" data-testid="md-table-toolbar">
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          onClick={() => void handleCopyTable("md")}
+          title="复制为 Markdown 表格"
+        >
+          {copiedMode === "md" ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copiedMode === "md" ? "已复制" : "Markdown"}</span>
+        </button>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          onClick={() => void handleCopyTable("csv")}
+          title="复制为 CSV"
+        >
+          {copiedMode === "csv" ? <Check size={11} /> : <FileSpreadsheet size={11} />}
+          <span>{copiedMode === "csv" ? "已复制" : "CSV"}</span>
+        </button>
+      </div>
+      <div className="md-table-scroll">
+        <table ref={tableRef}>{children}</table>
+      </div>
+    </div>
+  );
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkSafeLineBreaks];
 const REHYPE_PLUGINS_STATIC = [
   rehypeStripLeadingCodeBlankLines,
   [rehypeHighlight, { detect: true, ignoreMissing: true }],
@@ -679,12 +839,8 @@ export function MarkdownRenderer({
             }
             components={{
               pre: ({ children }) => <CodeBlockPre>{children}</CodeBlockPre>,
-              table: ({ children }) => (
-                <div className="md-table-wrap">
-                  <table>{children}</table>
-                </div>
-              ),
-              code: ({ className, children, ...rest }) => {
+              table: ({ children }) => <MarkdownTableWithToolbar>{children}</MarkdownTableWithToolbar>,
+              code: ({ className, children, node: _node, ...rest }) => {
                 // Fenced code blocks always have a language-* or hljs class (or live inside <pre>)
                 const isBlockCode = Boolean(className && /\b(?:language-|hljs)\b/.test(className));
                 if (!isBlockCode && onFileClick && typeof children === "string") {
@@ -752,17 +908,28 @@ export function MarkdownRenderer({
                 if (validHttpUrl) {
                   const isLocalDev = isLocalDevPreviewUrl(validHttpUrl);
                   return (
-                    <>
+                    <span className="nous-md-link-wrap">
                       <a
                         href={validHttpUrl}
                         target={isLocalDev && canOpenWebPreview ? undefined : "_blank"}
                         rel={isLocalDev && canOpenWebPreview ? undefined : "noopener noreferrer"}
                         title={
                           isLocalDev && canOpenWebPreview
-                            ? `在右侧「网页预览」中打开 ${validHttpUrl}`
-                            : validHttpUrl
+                            ? `点击在内置网页预览中打开 · Alt+点击外部打开 (${validHttpUrl})`
+                            : canOpenWebPreview
+                              ? `${validHttpUrl}（Alt+点击在内置网页预览中打开）`
+                              : validHttpUrl
                         }
                         onClick={(e) => {
+                          if (e.altKey && canOpenWebPreview) {
+                            e.preventDefault();
+                            if (isLocalDev) {
+                              void openExternalUrl(validHttpUrl);
+                            } else {
+                              triggerWebPreview(validHttpUrl);
+                            }
+                            return;
+                          }
                           if (isLocalDev && canOpenWebPreview) {
                             e.preventDefault();
                             triggerWebPreview(validHttpUrl);
@@ -781,6 +948,7 @@ export function MarkdownRenderer({
                           <button
                             type="button"
                             data-testid="md-open-external-btn"
+                            className="nous-md-link-hover-pill"
                             title="在外部浏览器打开"
                             aria-label={`在外部浏览器打开 ${validHttpUrl}`}
                             onClick={(e) => {
@@ -788,53 +956,28 @@ export function MarkdownRenderer({
                               e.stopPropagation();
                               void openExternalUrl(validHttpUrl);
                             }}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              verticalAlign: "middle",
-                              marginLeft: 3,
-                              padding: "1px 3px",
-                              border: "1px solid var(--border-hairline)",
-                              borderRadius: 4,
-                              background: "var(--bg-subtle)",
-                              color: "var(--text-muted)",
-                              cursor: "pointer",
-                              lineHeight: 1,
-                            }}
                           >
                             <ExternalLink size={10} />
+                            <span>外部打开</span>
                           </button>
                         ) : (
                           <button
                             type="button"
                             data-testid="md-web-preview-btn"
-                            title="在右侧「网页预览」标签页中打开"
+                            className="nous-md-link-hover-pill"
+                            title="在右侧「网页预览」标签页中打开（或 Alt+点击链接）"
                             aria-label={`在应用内预览 ${validHttpUrl}`}
                             onClick={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
                               triggerWebPreview(validHttpUrl);
                             }}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              verticalAlign: "middle",
-                              marginLeft: 3,
-                              padding: "1px 3px",
-                              border: "1px solid var(--border-hairline)",
-                              borderRadius: 4,
-                              background: "var(--bg-subtle)",
-                              color: "var(--text-muted)",
-                              cursor: "pointer",
-                              lineHeight: 1,
-                            }}
                           >
                             <Globe size={10} />
+                            <span>网页预览</span>
                           </button>
                         ))}
-                    </>
+                    </span>
                   );
                 }
 

@@ -343,4 +343,33 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain('sleep 0.45 && /usr/bin/open -a \\"$1\\"');
     expect(libRs).toContain("cancel_pending_main_window_hide(&app);");
   });
+
+  it("registers Windows custom titlebar IPC, macOS sidebar vibrancy, and guarded open_route_window pop-out", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    for (const cmd of [
+      "window_minimize",
+      "window_toggle_maximize",
+      "window_close",
+      "window_is_maximized",
+      "window_start_dragging",
+      "open_route_window",
+    ]) {
+      expect(libRs).toContain(cmd);
+    }
+    expect(libRs).toContain("pub custom_titlebar: bool");
+    expect(libRs).toContain("pub mac_vibrancy: bool");
+    expect(libRs).toContain("Effect::Sidebar");
+    expect(libRs).toContain("EffectState::FollowsWindowActiveState");
+    expect(libRs).toContain("validate_popout_hash_route");
+    expect(libRs).toContain("handle_cockpit_new_window");
+    expect(libRs).toContain("handle_cockpit_navigation");
+
+    const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
+      windows: string[];
+      permissions: Array<string | { identifier: string }>;
+    };
+    expect(caps.windows).toContain("main");
+    expect(caps.windows).toContain("nous-popout-*");
+    expect(caps.permissions).toContain("core:window:allow-toggle-maximize");
+  });
 });

@@ -915,19 +915,44 @@ export function stripMarkdownSummary(md: string, maxChars?: number): string {
   return s;
 }
 
+const BARE_SESSION_ID_RE = /^sess_[a-zA-Z0-9_-]{4,}$/i;
+const BRIDGE_XML_TAG_RE =
+  /<\/?(?:forwarded_message|card|image|img|file|attachment|mention|at|quote|reply|message|msg|system_instructions|context|metadata|rich_text|post|audio|video|sticker|share_chat|share_user|interactive)\b[^>]*>/gi;
+
 /**
- * Cleans machine wrapper shells (`<card title="...">`, `[TIER:*]`, `[turn:...]`,
- * `【来自主人飞书私聊...】`, execution notes, HTML comments, Markdown syntax) into a
- * readable single-line session title while preserving `snake_case_id` identifiers.
+ * Formats a clean human-friendly fallback label for an untitled session without leaking raw `sess_` IDs.
  */
-export function sanitizeSessionTitle(raw: string, maxChars?: number): string {
-  if (!raw) return "";
+export function formatSessionFallbackTitle(sessionId?: string | null): string {
+  const raw = (sessionId ?? "").trim();
+  if (!raw) return "未命名会话";
+  const shortId = raw.replace(/^sess_/i, "").slice(0, 8);
+  return shortId ? `未命名会话 · ${shortId}` : "未命名会话";
+}
+
+/**
+ * Cleans machine wrapper shells (`<forwarded_message...>`, `<card title="...">`, `<image...>`,
+ * `[TIER:*]`, `[turn:...]`, `【来自主人飞书私聊...】`, execution notes, HTML comments, Markdown syntax,
+ * and raw `sess_xxxx` identifiers) into a readable single-line session title while preserving
+ * `snake_case_id` identifiers.
+ */
+export function sanitizeSessionTitle(
+  raw: string,
+  maxChars?: number,
+  fallbackSessionId?: string | null,
+): string {
+  const resolveFallback = () =>
+    fallbackSessionId ? formatSessionFallbackTitle(fallbackSessionId) : "";
+
+  if (!raw) return resolveFallback();
   const cardTitleMatch = /<card\b[^>]*\btitle\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(raw);
   const fallbackCardTitle = (cardTitleMatch?.[1] ?? cardTitleMatch?.[2] ?? "").trim();
 
   let s = raw.replace(/\r\n/g, "\n");
   s = s.replace(/<!--[\s\S]*?-->/g, " ");
-  s = s.replace(/<\/?card\b[^>]*>/gi, " ");
+  s = s.replace(/<system_instructions\b[^>]*>[\s\S]*?<\/system_instructions>/gi, " ");
+  s = s.replace(BRIDGE_XML_TAG_RE, " ");
+  // Strip any remaining unclosed truncated bridge XML opening tag at end of snippet (e.g. `<forwarded_message id="...`)
+  s = s.replace(/<(?:forwarded_message|card|image|file|attachment|mention|system_instructions)\b[^>\n]*$/gi, " ");
   s = s.replace(/[（(]\s*(?:执行说明|系统说明|桥接说明|回复规范)\s*[:：][\s\S]*?[）)]/g, " ");
   s = s.replace(/[（(]\s*(?:执行说明|系统说明|桥接说明|回复规范)\s*[:：][\s\S]*$/g, " ");
   s = s.replace(/\(\s*Execution\s+(?:note|instructions?)\s*[:：][\s\S]*?\)/gi, " ");
@@ -936,13 +961,15 @@ export function sanitizeSessionTitle(raw: string, maxChars?: number): string {
   let prev = "";
   while (prev !== s) {
     prev = s;
-    s = s.replace(/^\s*\[TIER:[^\]]*\]\s*/i, "");
-    s = s.replace(/^\s*\[turn:[^\]]*\]\s*/i, "");
-    s = s.replace(/^\s*\[CHILD_REPORT[^\]]*\]\s*/i, "");
+    s = s.replace(/^\s*\[TIER:[^\]]*\]?\s*/i, "");
+    s = s.replace(/^\s*\[turn:[^\]]*\]?\s*/i, "");
+    s = s.replace(/^\s*\[CHILD_REPORT[^\]]*\]?\s*/i, "");
     s = s.replace(/^\s*【来自[^】]*】\s*[:：]?\s*/u, "");
     s = s.replace(/^\s*\[From\s+[^\]]+\]\s*[:：]?\s*/i, "");
+    s = s.replace(/^\s*sess_[a-zA-Z0-9_-]{4,}\s*[:：\-·]\s*/i, "");
   }
   s = s.replace(/\[(?:TIER|turn):[^\]]*\]/gi, " ");
+  s = s.replace(/\[(?:TIER|turn):[^\s\]]*/gi, " ");
 
   const firstLine = s
     .split("\n")
@@ -956,13 +983,15 @@ export function sanitizeSessionTitle(raw: string, maxChars?: number): string {
       }
       return stripMarkdownSummary(l);
     })
-    .find((line) => line.length > 0);
+    .find((line) => line.length > 0 && !BARE_SESSION_ID_RE.test(line));
 
   let compact = firstLine ?? "";
   if (!compact && fallbackCardTitle) {
     compact = stripMarkdownSummary(fallbackCardTitle);
   }
-  if (!compact) return "";
+  if (!compact || BARE_SESSION_ID_RE.test(compact)) {
+    return resolveFallback();
+  }
 
   if (typeof maxChars === "number" && Number.isFinite(maxChars) && maxChars > 0 && compact.length > maxChars) {
     return `${compact.slice(0, Math.max(1, Math.trunc(maxChars) - 1)).trimEnd()}…`;

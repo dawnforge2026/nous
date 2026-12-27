@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Clock, MessageSquareShare } from "lucide-react";
+import { ChevronDown, ChevronRight, Clock, Columns2, MessageSquareShare } from "lucide-react";
+import { dispatchOpenSplitSession } from "../../hooks/useCockpitNavigation.js";
 import type { SessionSummary } from "../../lib/api.js";
 import { formatDurationHuman } from "../../lib/chat-stream.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import "../../styles/split-view-v2.css";
 import {
   HEARTBEAT_STATUS_RE,
   truncateMarkdownSafely,
@@ -33,12 +35,14 @@ export function ChildReportCard({
   childSession,
   theme,
   onOpenChildSession,
+  onOpenSplitSession,
   onOpenFile,
 }: {
   report: GroupedChildReport;
   childSession?: SessionSummary;
   theme: "light" | "dark";
   onOpenChildSession?: (childSessionId: string) => void;
+  onOpenSplitSession?: (childSessionId: string) => void;
   onOpenFile?: (filePath: string) => void;
 }) {
   const [heartbeatsOpen, setHeartbeatsOpen] = useState(false);
@@ -61,6 +65,7 @@ export function ChildReportCard({
 
   return (
     <div
+      className="nous-child-report-card"
       data-testid="child-report-card"
       data-status={report.status ?? ""}
       style={{
@@ -98,7 +103,25 @@ export function ChildReportCard({
             </span>
           )}
         </span>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          {report.childSessionId && (
+            <button
+              type="button"
+              data-testid="child-report-split-btn"
+              className="ui-btn ui-btn-ghost ui-btn-xs nous-child-split-btn"
+              title="在右侧分屏对比查看该子会话"
+              onClick={() => {
+                if (onOpenSplitSession) {
+                  onOpenSplitSession(report.childSessionId!);
+                } else {
+                  dispatchOpenSplitSession(report.childSessionId!);
+                }
+              }}
+            >
+              <Columns2 size={12} style={{ flexShrink: 0 }} />
+              <span>分屏查看</span>
+            </button>
+          )}
           {report.childSessionId && onOpenChildSession && (
             <button
               type="button"
@@ -168,7 +191,7 @@ export function ChildReportCard({
         </div>
       )}
 
-      <div style={{ position: "relative", fontSize: 13 }}>
+      <div className="nous-child-report-body" style={{ position: "relative", fontSize: 13 }}>
         <MarkdownRenderer
           content={renderedMarkdown}
           eventId={`cr_${report.eventId}_${report.botName}`}

@@ -1,11 +1,14 @@
 import { useCallback, useMemo, useRef } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
+import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
+  buildComposerMentionItems,
   ConversationComposer,
   RollbackOnlyConfirmDialog,
 } from "./conversation/ConversationComposer.js";
+import "../styles/conversation-v2.css";
 import { ConversationHeader } from "./conversation/ConversationHeader.js";
 import { ConversationStreamList } from "./conversation/ConversationStreamList.js";
 import { enrichRolloverDividerMeta } from "./conversation/RolloverChapterDivider.js";
@@ -152,6 +155,20 @@ export function ConversationStage({
     () => computeRolloverPriorPlanProgress(session, stream.rolloverChainInfo.segments),
     [session, stream.rolloverChainInfo.segments],
   );
+
+  const composerMentionItems = useMemo(
+    () => buildComposerMentionItems({ bots, workstreams: selectableWorkstreams, nodes, turns: stream.turns }),
+    [bots, selectableWorkstreams, nodes, stream.turns],
+  );
+
+  const handleQuickEditLastTurn = useCallback(() => {
+    for (let i = stream.turns.length - 1; i >= 0; i--) {
+      const t = stream.turns[i]!;
+      if (!t.userEvent || parseChildReport(t.userEvent.text).isChildReport) continue;
+      actions.startRollbackEdit({ turnIndex: t.turnIndex, text: parseChannelMessage(t.userEvent.text).body, artifacts: t.userEvent.artifacts });
+      return;
+    }
+  }, [stream.turns, actions.startRollbackEdit]);
 
   const handleOpenFile = useCallback(
     (filePath: string) => {
@@ -434,41 +451,26 @@ export function ConversationStage({
       />
 
       <ConversationComposer
-        session={session}
-        isRunning={stream.isRunning}
-        sending={actions.sending}
+        session={session} isRunning={stream.isRunning} sending={actions.sending}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
-        prompt={actions.prompt}
-        setPromptState={actions.setPromptState}
+        prompt={actions.prompt} setPromptState={actions.setPromptState}
         setPromptProgrammatically={actions.setPromptProgrammatically}
-        syncTextareaHeight={actions.syncTextareaHeight}
-        textareaRef={actions.textareaRef}
-        fileInputRef={actions.fileInputRef}
-        attachments={actions.attachments}
-        onRemoveAttachment={actions.removeAttachmentById}
-        onUploadFiles={actions.handleUploadFiles}
-        onPaste={actions.handlePaste}
-        matchedSlashCommands={actions.matchedSlashCommands}
-        showSlashHints={actions.showSlashHints}
-        slashActiveIdx={actions.slashActiveIdx}
-        setSlashActiveIdx={actions.setSlashActiveIdx}
-        executeSlashCommand={actions.executeSlashCommand}
-        modelGroups={actions.modelGroups}
-        customModelInput={actions.customModelInput}
-        setCustomModelInput={actions.setCustomModelInput}
-        onSwitchModel={actions.handleSwitchModel}
-        permissionLevel={actions.permissionLevel}
-        setPermissionLevel={actions.setPermissionLevel}
+        syncTextareaHeight={actions.syncTextareaHeight} textareaRef={actions.textareaRef}
+        fileInputRef={actions.fileInputRef} attachments={actions.attachments}
+        onRemoveAttachment={actions.removeAttachmentById} onUploadFiles={actions.handleUploadFiles}
+        onPaste={actions.handlePaste} matchedSlashCommands={actions.matchedSlashCommands}
+        showSlashHints={actions.showSlashHints} slashActiveIdx={actions.slashActiveIdx}
+        setSlashActiveIdx={actions.setSlashActiveIdx} executeSlashCommand={actions.executeSlashCommand}
+        modelGroups={actions.modelGroups} customModelInput={actions.customModelInput}
+        setCustomModelInput={actions.setCustomModelInput} onSwitchModel={actions.handleSwitchModel}
+        permissionLevel={actions.permissionLevel} setPermissionLevel={actions.setPermissionLevel}
         botPermissionCeiling={actions.botPermissionCeiling}
         botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
-        pasteShortcutLabel={actions.pasteShortcutLabel}
-        rollbackEdit={actions.rollbackEdit}
-        onCancelRollbackEdit={actions.cancelRollbackEdit}
-        rollingBackTurn={actions.rollingBackTurn}
-        sendShortcut={actions.sendShortcut}
-        onChangeSendShortcut={actions.handleChangeSendShortcut}
-        onCancel={actions.handleCancel}
-        onSendOrSteer={actions.handleSendOrSteer}
+        pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}
+        onCancelRollbackEdit={actions.cancelRollbackEdit} rollingBackTurn={actions.rollingBackTurn}
+        sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
+        mentionItems={composerMentionItems} onQuickEditLastTurn={handleQuickEditLastTurn}
+        onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
       />
 
       <RollbackOnlyConfirmDialog
