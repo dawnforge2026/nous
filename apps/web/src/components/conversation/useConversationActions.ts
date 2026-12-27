@@ -12,6 +12,8 @@ import {
   forkSession,
   formatPermissionBadge,
   hubFetch,
+  inferClientUploadMimeType,
+  isAbortError,
   isCrossOriginHub,
   normalizePermissionCapability,
   refreshSessionTitleFromGoal,
@@ -26,6 +28,7 @@ import {
   type RolloverChainResponse,
   type SessionContextMode,
   type SessionSummary,
+  type UploadArtifactProgress,
   type UploadedArtifactRef,
   type WorkstreamRecord,
 } from "../../lib/api.js";
@@ -76,6 +79,7 @@ import {
   PERMISSION_RANK,
   revokeAttachmentPreviewUrl,
   SLASH_COMMANDS,
+  VIDEO_EXT_RE,
   type InspectorOpenContext,
   type PendingAttachment,
 } from "./helpers.js";
@@ -151,11 +155,29 @@ export function useConversationActions({
   attachmentsRef.current = attachments;
   const activeBlobUrlsRef = useRef<Set<string>>(new Set());
   const inFlightUploadsRef = useRef<Map<string, Promise<PendingAttachment | null>>>(new Map());
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const lastDraftHydratedSessionRef = useRef<string>(activeStreamSessionId);
   const skipNextDraftSyncRef = useRef<boolean>(false);
 
+  // Strip orphaned `uploading` items from initial draft restoration when no active upload exists
+  const initialDraftSanitizedRef = useRef<boolean>(false);
+  if (!initialDraftSanitizedRef.current) {
+    initialDraftSanitizedRef.current = true;
+    const sanitized = getSessionComposerDraft(activeStreamSessionId, hubUrl, {
+      activeUploadIds: new Set(inFlightUploadsRef.current.keys()),
+    });
+    if (sanitized && sanitized.attachments.length !== attachments.length) {
+      setAttachments(sanitized.attachments);
+    }
+  }
+
   const clearAllAttachments = useCallback((opts?: { revokeUrls?: boolean }) => {
     const shouldRevoke = opts?.revokeUrls !== false;
+    for (const ctrl of uploadControllersRef.current.values()) {
+      ctrl.abort();
+    }
+    uploadControllersRef.current.clear();
+    inFlightUploadsRef.current.clear();
     setAttachments((prev) => {
       if (shouldRevoke) {
         for (const att of prev) {
@@ -170,6 +192,11 @@ export function useConversationActions({
   }, []);
 
   const removeAttachmentById = useCallback((id: string) => {
+    const ctrl = uploadControllersRef.current.get(id);
+    if (ctrl) {
+      ctrl.abort();
+      uploadControllersRef.current.delete(id);
+    }
     inFlightUploadsRef.current.delete(id);
     setAttachments((prev) => {
       const target = prev.find((x) => x.id === id);
@@ -341,7 +368,9 @@ export function useConversationActions({
     }
     lastDraftHydratedSessionRef.current = activeStreamSessionId;
     skipNextDraftSyncRef.current = true;
-    const saved = getSessionComposerDraft(activeStreamSessionId, hubUrl);
+    const saved = getSessionComposerDraft(activeStreamSessionId, hubUrl, {
+      activeUploadIds: new Set(inFlightUploadsRef.current.keys()),
+    });
     setPromptProgrammatically(saved?.text ?? "");
     setAttachments(saved?.attachments ?? []);
   }, [activeStreamSessionId, hubUrl, setPromptProgrammatically]);
@@ -497,7 +526,7 @@ export function useConversationActions({
     bot?.permissionPolicy,
   ]);
 
-  // Native Tauri drag-hover overlay + smart cross-node/image upload (P0-05)
+  // Native Tauri drag-hover overlay + smart cross-node/image/video upload with optimistic progress & abort (P0-05)
   useEffect(() => {
     const unsubHover = subscribeNativeDragHover((active) => {
       setDragHoverActive(active);
@@ -505,6 +534,7 @@ export function useConversationActions({
     const unsubDrop = subscribeNativeFileDrop((paths) => {
       setDragHoverActive(false);
       void (async () => {
+        const targetSessionId = activeStreamSessionIdRef.current;
         const desktopPlatform = desktopPlatformRef.current;
         const targetIsRemote =
           isCrossOriginHub(hubUrl) ||
@@ -513,41 +543,186 @@ export function useConversationActions({
         let uploadedCount = 0;
         let localPathCount = 0;
 
-        for (const p of paths) {
+        for (let idx = 0; idx < paths.length; idx++) {
+          const p = paths[idx]!;
           const filename = p.split(/[\\/]/).pop() || p;
           const isImage = IMAGE_EXT_RE.test(filename);
-          if (isImage || targetIsRemote) {
-            const payload = await readDroppedFileBase64(p);
-            if (payload) {
-              try {
-                const blob = base64ToBlob(payload.base64, payload.mimeType);
-                const uploaded = await uploadArtifact(hubUrl, blob, {
-                  filename: payload.filename || filename,
-                  sessionId: activeStreamSessionIdRef.current,
-                });
-                const previewUrl = payload.mimeType.startsWith("image/")
-                  ? `data:${payload.mimeType};base64,${payload.base64}`
-                  : undefined;
-                setAttachments((prev) => [
-                  ...prev,
-                  {
-                    id: uploaded.artifactId,
-                    kind: "artifact",
-                    label: payload.filename || filename,
-                    previewUrl,
-                    artifact: uploaded,
-                  },
-                ]);
-                uploadedCount += 1;
-                continue;
-              } catch (err) {
-                toast.error(err instanceof Error ? err.message : `上传 ${filename} 失败`);
-                continue;
+          const isVideo = VIDEO_EXT_RE.test(filename);
+          if (isImage || isVideo || targetIsRemote) {
+            const tempId = `drop_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
+            const inferredMime = inferClientUploadMimeType(new Blob([]), filename);
+            const controller = new AbortController();
+            uploadControllersRef.current.set(tempId, controller);
+
+            const initialChip: PendingAttachment = {
+              id: tempId,
+              kind: "artifact",
+              label: filename,
+              mimeType: inferredMime !== "application/octet-stream" ? inferredMime : undefined,
+              status: "uploading",
+              uploadStage: "reading",
+              uploadProgressPct: 0,
+              uploadedBytes: 0,
+            };
+
+            const patchChip = (updater: (item: PendingAttachment) => PendingAttachment) => {
+              if (activeStreamSessionIdRef.current === targetSessionId) {
+                setAttachments((prev) =>
+                  prev.map((item) => (item.id === tempId ? updater(item) : item)),
+                );
+              } else {
+                updateSessionDraftAttachment(targetSessionId, tempId, updater);
               }
-            } else if (targetIsRemote) {
-              toast.warning(`无法自动上传 ${filename}（可能超过 20MB 限制或为目录）`);
-              continue;
-            }
+            };
+
+            const removeChip = () => {
+              if (activeStreamSessionIdRef.current === targetSessionId) {
+                setAttachments((prev) => prev.filter((item) => item.id !== tempId));
+              } else {
+                const draft = getSessionComposerDraft(targetSessionId, hubUrl);
+                if (draft) {
+                  setSessionComposerDraft(targetSessionId, {
+                    text: draft.text,
+                    attachments: draft.attachments.filter((item) => item.id !== tempId),
+                  });
+                }
+              }
+            };
+
+            setAttachments((prev) => [...prev, initialChip]);
+
+            const dropTask: Promise<PendingAttachment | null> = (async () => {
+              try {
+                const payload = await readDroppedFileBase64(p);
+                if (controller.signal.aborted) return null;
+
+                if (!payload) {
+                  if (targetIsRemote) {
+                    removeChip();
+                    toast.warning(`无法自动上传 ${filename}（可能超过 20MB 限制或为目录）`);
+                    return null;
+                  }
+                  const localAtt: PendingAttachment = {
+                    id: tempId,
+                    kind: "local_path",
+                    label: filename,
+                    localPath: p,
+                    status: "ready",
+                  };
+                  patchChip(() => localAtt);
+                  localPathCount += 1;
+                  return localAtt;
+                }
+
+                const resolvedMime =
+                  payload.mimeType && payload.mimeType !== "application/octet-stream"
+                    ? payload.mimeType
+                    : inferClientUploadMimeType(new Blob([]), payload.filename || filename);
+                const blob = base64ToBlob(payload.base64, resolvedMime);
+                const fileForRetry =
+                  typeof File !== "undefined"
+                    ? new File([blob], payload.filename || filename, { type: resolvedMime })
+                    : undefined;
+                const isImgPayload = resolvedMime.startsWith("image/") || isImage;
+                const isVidPayload = resolvedMime.startsWith("video/") || isVideo;
+                let previewUrl: string | undefined;
+                if (
+                  (isImgPayload || isVidPayload) &&
+                  typeof URL !== "undefined" &&
+                  typeof URL.createObjectURL === "function"
+                ) {
+                  previewUrl = URL.createObjectURL(blob);
+                  activeBlobUrlsRef.current.add(previewUrl);
+                } else if (isImgPayload) {
+                  previewUrl = `data:${resolvedMime};base64,${payload.base64}`;
+                }
+
+                patchChip((item) => ({
+                  ...item,
+                  label: payload.filename || filename,
+                  mimeType: resolvedMime,
+                  byteSize: payload.byteSize,
+                  previewUrl,
+                  uploadStage: "uploading",
+                  uploadProgressPct: 0,
+                  uploadedBytes: 0,
+                  file: fileForRetry,
+                }));
+
+                let lastProgressUpdateAt = 0;
+                let lastReportedPct = -1;
+                const uploaded = await uploadArtifact(hubUrl, fileForRetry ?? blob, {
+                  filename: payload.filename || filename,
+                  sessionId: targetSessionId,
+                  signal: controller.signal,
+                  onProgress: (prog: UploadArtifactProgress) => {
+                    if (controller.signal.aborted) return;
+                    const now = Date.now();
+                    if (prog.percent < 100 && prog.percent === lastReportedPct && now - lastProgressUpdateAt < 100) {
+                      return;
+                    }
+                    if (prog.percent < 100 && now - lastProgressUpdateAt < 90) {
+                      return;
+                    }
+                    lastProgressUpdateAt = now;
+                    lastReportedPct = prog.percent;
+                    patchChip((item) =>
+                      item.status === "uploading"
+                        ? {
+                            ...item,
+                            uploadStage: "uploading",
+                            uploadProgressPct: prog.percent,
+                            uploadedBytes: prog.loaded,
+                            byteSize: item.byteSize || prog.total || payload.byteSize,
+                          }
+                        : item,
+                    );
+                  },
+                });
+
+                if (controller.signal.aborted) return null;
+                const readyAtt: PendingAttachment = {
+                  id: tempId,
+                  kind: "artifact",
+                  label: payload.filename || filename,
+                  mimeType: resolvedMime || uploaded.mime,
+                  byteSize: payload.byteSize || uploaded.byteSize,
+                  previewUrl,
+                  artifact: uploaded,
+                  status: "ready",
+                  uploadStage: undefined,
+                  uploadProgressPct: 100,
+                  uploadedBytes: payload.byteSize || uploaded.byteSize,
+                  errorMessage: undefined,
+                  file: undefined,
+                };
+                patchChip((item) => ({ ...item, ...readyAtt }));
+                uploadedCount += 1;
+                return readyAtt;
+              } catch (err) {
+                if (controller.signal.aborted || isAbortError(err)) {
+                  return null;
+                }
+                const message = err instanceof Error ? err.message : `上传 ${filename} 失败`;
+                patchChip((item) => ({
+                  ...item,
+                  status: "error",
+                  uploadStage: undefined,
+                  uploadProgressPct: undefined,
+                  uploadedBytes: undefined,
+                  errorMessage: message,
+                }));
+                toast.error(message);
+                return null;
+              } finally {
+                uploadControllersRef.current.delete(tempId);
+                inFlightUploadsRef.current.delete(tempId);
+              }
+            })();
+
+            inFlightUploadsRef.current.set(tempId, dropTask);
+            await dropTask;
+            continue;
           }
 
           setAttachments((prev) => [
@@ -557,6 +732,7 @@ export function useConversationActions({
               kind: "local_path",
               label: filename,
               localPath: p,
+              status: "ready",
             },
           ]);
           localPathCount += 1;
@@ -629,20 +805,60 @@ export function useConversationActions({
       targetSessionId: string,
       baseAttachment: PendingAttachment,
     ): Promise<PendingAttachment | null> => {
+      const controller = new AbortController();
+      uploadControllersRef.current.set(tempId, controller);
+
+      let lastProgressUpdateAt = 0;
+      let lastReportedPct = -1;
+      const handleProgress = (prog: UploadArtifactProgress) => {
+        if (controller.signal.aborted) return;
+        const now = Date.now();
+        if (prog.percent < 100 && prog.percent === lastReportedPct && now - lastProgressUpdateAt < 100) {
+          return;
+        }
+        if (prog.percent < 100 && now - lastProgressUpdateAt < 90) {
+          return;
+        }
+        lastProgressUpdateAt = now;
+        lastReportedPct = prog.percent;
+        const patch = (item: PendingAttachment): PendingAttachment =>
+          item.status === "uploading"
+            ? {
+                ...item,
+                uploadStage: "uploading",
+                uploadProgressPct: prog.percent,
+                uploadedBytes: prog.loaded,
+                byteSize: item.byteSize || prog.total || file.size,
+              }
+            : item;
+        if (activeStreamSessionIdRef.current === targetSessionId) {
+          setAttachments((prev) => prev.map((item) => (item.id === tempId ? patch(item) : item)));
+        } else {
+          updateSessionDraftAttachment(targetSessionId, tempId, patch);
+        }
+      };
+
       const uploadPromise = uploadArtifact(hubUrl, file, {
         filename: file.name,
         sessionId: targetSessionId,
+        onProgress: handleProgress,
+        signal: controller.signal,
       })
-        .then((uploaded): PendingAttachment => {
+        .then((uploaded): PendingAttachment | null => {
+          if (controller.signal.aborted) return null;
+          const resolvedMime = file.type || uploaded.mime;
           const readyAttachment: PendingAttachment = {
             ...baseAttachment,
             id: tempId,
             kind: "artifact",
             label: file.name || `图片 (${uploaded.mime})`,
-            mimeType: file.type || uploaded.mime,
+            mimeType: resolvedMime,
             byteSize: file.size || uploaded.byteSize,
             artifact: uploaded,
             status: "ready",
+            uploadStage: undefined,
+            uploadProgressPct: 100,
+            uploadedBytes: file.size || uploaded.byteSize,
             errorMessage: undefined,
             file: undefined,
           };
@@ -658,12 +874,18 @@ export function useConversationActions({
           }
           return readyAttachment;
         })
-        .catch((err): PendingAttachment => {
+        .catch((err): PendingAttachment | null => {
+          if (controller.signal.aborted || isAbortError(err)) {
+            return null;
+          }
           const message = err instanceof Error ? err.message : "附件上传失败";
           const failedAttachment: PendingAttachment = {
             ...baseAttachment,
             id: tempId,
             status: "error",
+            uploadStage: undefined,
+            uploadProgressPct: undefined,
+            uploadedBytes: undefined,
             errorMessage: message,
             file,
           };
@@ -681,6 +903,7 @@ export function useConversationActions({
           return failedAttachment;
         })
         .finally(() => {
+          uploadControllersRef.current.delete(tempId);
           inFlightUploadsRef.current.delete(tempId);
         });
 
@@ -699,9 +922,11 @@ export function useConversationActions({
     const created: Array<{ tempId: string; file: File; attachment: PendingAttachment }> = list.map(
       (file, idx) => {
         const tempId = `att_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
-        const isImg = file.type.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
+        const resolvedMime = inferClientUploadMimeType(file, file.name);
+        const isImg = resolvedMime.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
+        const isVid = resolvedMime.startsWith("video/") || VIDEO_EXT_RE.test(file.name);
         const previewUrl =
-          isImg && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+          (isImg || isVid) && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
             ? URL.createObjectURL(file)
             : undefined;
         if (previewUrl) {
@@ -710,11 +935,14 @@ export function useConversationActions({
         const attachment: PendingAttachment = {
           id: tempId,
           kind: "artifact",
-          label: file.name || (isImg ? "粘贴的图片" : "附件"),
-          mimeType: file.type || undefined,
+          label: file.name || (isImg ? "粘贴的图片" : isVid ? "视频附件" : "附件"),
+          mimeType: resolvedMime !== "application/octet-stream" ? resolvedMime : file.type || undefined,
           byteSize: file.size,
           previewUrl,
           status: "uploading",
+          uploadStage: "uploading",
+          uploadProgressPct: 0,
+          uploadedBytes: 0,
           file,
         };
         return { tempId, file, attachment };
@@ -737,6 +965,9 @@ export function useConversationActions({
       const retrying: PendingAttachment = {
         ...target,
         status: "uploading",
+        uploadStage: "uploading",
+        uploadProgressPct: 0,
+        uploadedBytes: 0,
         errorMessage: undefined,
       };
       setAttachments((prev) => prev.map((a) => (a.id === id ? retrying : a)));

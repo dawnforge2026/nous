@@ -133,6 +133,48 @@ export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string):
   return `${replayed}${liveFromWs}`;
 }
 
+export const USER_SCROLL_INTENT_UNLOCK_WINDOW_MS = 1500;
+
+export interface ResolveScrollLockStateOnScrollParams {
+  distanceFromBottom: number;
+  prevUserLockedReading: boolean;
+  nowMs: number;
+  lastUserScrollIntentAtMs: number;
+  unlockWindowMs?: number;
+}
+
+/**
+ * Pure scroll-lock transition helper for `handleContainerScroll`.
+ * Guarantees that a spontaneous browser/WKWebView layout shift or scroll spike near the bottom
+ * NEVER unlocks `userLockedReading` unless an explicit user scroll intent occurred recently.
+ */
+export function resolveScrollLockStateOnScroll(
+  params: ResolveScrollLockStateOnScrollParams,
+): { userAtBottom: boolean; userLockedReading: boolean } {
+  const {
+    distanceFromBottom,
+    prevUserLockedReading,
+    nowMs,
+    lastUserScrollIntentAtMs,
+    unlockWindowMs = USER_SCROLL_INTENT_UNLOCK_WINDOW_MS,
+  } = params;
+  const atBottom = distanceFromBottom < 72;
+  if (!atBottom) {
+    return { userAtBottom: false, userLockedReading: true };
+  }
+  if (!prevUserLockedReading) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
+  const hasRecentUserIntent =
+    lastUserScrollIntentAtMs > 0 &&
+    nowMs >= lastUserScrollIntentAtMs &&
+    nowMs - lastUserScrollIntentAtMs <= unlockWindowMs;
+  if (distanceFromBottom < 36 && hasRecentUserIntent) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
+  return { userAtBottom: false, userLockedReading: true };
+}
+
 /**
  * Pure scroll-follow guard preventing spontaneous scroll jumps on idle sessions
  * or while the user is actively reading earlier turns.
@@ -241,6 +283,7 @@ export function useConversationStream({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const userAtBottomRef = useRef(true);
   const userLockedReadingRef = useRef(false);
+  const lastUserScrollIntentAtRef = useRef<number>(0);
   const initialScrollDoneRef = useRef(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const runningStartRef = useRef<number | null>(null);
@@ -504,6 +547,7 @@ export function useConversationStream({
     initialScrollDoneRef.current = false;
     userAtBottomRef.current = true;
     userLockedReadingRef.current = false;
+    lastUserScrollIntentAtRef.current = 0;
     loadedEarlierRef.current = false;
     prependAnchorRef.current = null;
     setLoadingEvents(true);
@@ -989,8 +1033,9 @@ export function useConversationStream({
   }, []);
 
   // Explicit user scroll intent (wheel / touchmove / scrollbar pointerdown / keyboard scroll):
-  // immediately disarms programmatic auto-scroll so reading is never interrupted.
+  // records fresh user gesture timestamp and immediately disarms programmatic auto-scroll when scrolling up.
   const handleUserScrollIntent = useCallback((directionHint?: "up" | "down" | "unknown") => {
+    lastUserScrollIntentAtRef.current = Date.now();
     const el = scrollContainerRef.current;
     if (directionHint === "up") {
       userLockedReadingRef.current = true;
@@ -1009,15 +1054,16 @@ export function useConversationStream({
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < 72;
-    userAtBottomRef.current = atBottom;
-    if (!atBottom) {
-      userLockedReadingRef.current = true;
-    } else if (distanceFromBottom < 36) {
-      userLockedReadingRef.current = false;
-    }
+    const nextLockState = resolveScrollLockStateOnScroll({
+      distanceFromBottom,
+      prevUserLockedReading: userLockedReadingRef.current,
+      nowMs: Date.now(),
+      lastUserScrollIntentAtMs: lastUserScrollIntentAtRef.current,
+    });
+    userAtBottomRef.current = nextLockState.userAtBottom;
+    userLockedReadingRef.current = nextLockState.userLockedReading;
     const canScroll = el.scrollHeight > el.clientHeight + 80;
-    setShowScrollBottomBtn(!atBottom && canScroll);
+    setShowScrollBottomBtn(!nextLockState.userAtBottom && canScroll);
 
     // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
     if (

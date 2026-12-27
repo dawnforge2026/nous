@@ -19,11 +19,13 @@ import {
   ChevronLeft,
   ChevronRight,
   FileCode2,
+  Film,
   FolderKanban,
   GitBranch,
   Loader2,
   OctagonX,
   Paperclip,
+  Play,
   Plus,
   RotateCcw,
   Server,
@@ -57,10 +59,13 @@ import {
 } from "../../lib/rollback-ux.js";
 import {
   formatAttachmentBytes,
+  formatUploadProgressLabel,
   isImageAttachment,
+  isVideoAttachment,
   PERMISSION_RANK,
   type PendingAttachment,
 } from "./helpers.js";
+import { resolveArtifactDownloadUrl } from "./ArtifactGallery.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
@@ -249,6 +254,7 @@ export function buildComposerMentionItems(params: {
 }
 
 export interface ConversationComposerProps {
+  hubUrl?: string;
   session: SessionSummary;
   isRunning: boolean;
   sending: boolean;
@@ -290,11 +296,14 @@ export interface ConversationComposerProps {
   onQuickEditLastTurn?: () => void;
   /** Optional initial image attachment ID to open in Lightbox (useful for deterministic tests). */
   initialLightboxAttachmentId?: string | null;
+  /** Optional initial video attachment ID to open in Video Preview modal (useful for deterministic tests). */
+  initialVideoPreviewAttachmentId?: string | null;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
 
 export function ConversationComposer({
+  hubUrl,
   session,
   isRunning,
   sending,
@@ -333,6 +342,7 @@ export function ConversationComposer({
   mentionItems = [],
   onQuickEditLastTurn,
   initialLightboxAttachmentId = null,
+  initialVideoPreviewAttachmentId = null,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -410,10 +420,28 @@ export function ConversationComposer({
   // Image Attachment Lightbox state (zoom + multi-image prev/next + Esc/backdrop close)
   const [lightboxId, setLightboxId] = useState<string | null>(initialLightboxAttachmentId);
   const [lightboxZoom, setLightboxZoom] = useState<number>(1);
+  const [videoPreviewId, setVideoPreviewId] = useState<string | null>(
+    initialVideoPreviewAttachmentId,
+  );
   const imageAttachments = useMemo(
     () => attachments.filter((att) => isImageAttachment(att) && Boolean(att.previewUrl)),
     [attachments],
   );
+  const activeVideoPreviewItem = useMemo(() => {
+    if (!videoPreviewId) return null;
+    const found = attachments.find((a) => a.id === videoPreviewId);
+    if (!found || !isVideoAttachment(found)) return null;
+    const src =
+      found.previewUrl ||
+      (found.artifact ? resolveArtifactDownloadUrl(found.artifact, hubUrl) : null);
+    return src ? { attachment: found, src } : null;
+  }, [attachments, videoPreviewId, hubUrl]);
+
+  useEffect(() => {
+    if (videoPreviewId && !activeVideoPreviewItem) {
+      setVideoPreviewId(null);
+    }
+  }, [videoPreviewId, activeVideoPreviewItem]);
   const activeLightboxIdx = useMemo(
     () => (lightboxId ? imageAttachments.findIndex((a) => a.id === lightboxId) : -1),
     [imageAttachments, lightboxId],
@@ -676,7 +704,24 @@ export function ConversationComposer({
                             data-testid="composer-thumb-uploading-ring"
                             aria-label="正在上传图片"
                           >
-                            <Loader2 size={18} className="animate-spin" />
+                            <Loader2 size={16} className="animate-spin" />
+                            {typeof att.uploadProgressPct === "number" && (
+                              <span
+                                className="mono"
+                                data-testid="composer-upload-progress"
+                                style={{ fontSize: 10, fontWeight: 600 }}
+                              >
+                                {Math.min(100, Math.max(0, Math.round(att.uploadProgressPct)))}%
+                              </span>
+                            )}
+                            <span className="nous-composer-upload-progress-track" aria-hidden="true">
+                              <span
+                                className="nous-composer-upload-progress-fill"
+                                style={{
+                                  width: `${Math.min(100, Math.max(6, att.uploadProgressPct ?? 0))}%`,
+                                }}
+                              />
+                            </span>
                           </span>
                         )}
                       </button>
@@ -700,8 +745,8 @@ export function ConversationComposer({
                         className="nous-composer-thumb-remove"
                         data-testid="composer-attachment-remove-btn"
                         onClick={() => onRemoveAttachment(att.id)}
-                        aria-label={`移除附件 ${att.label}`}
-                        title="移除附件"
+                        aria-label={status === "uploading" ? `取消上传 ${att.label}` : `移除附件 ${att.label}`}
+                        title={status === "uploading" ? "取消上传" : "移除附件"}
                       >
                         <X size={11} />
                       </button>
@@ -709,30 +754,74 @@ export function ConversationComposer({
                   );
                 }
 
+                const isVideo = isVideoAttachment(att);
+                const videoSrc = isVideo
+                  ? att.previewUrl ||
+                    (att.artifact ? resolveArtifactDownloadUrl(att.artifact, hubUrl) : null)
+                  : null;
+                const canPreviewVideo = isVideo && status === "ready" && Boolean(videoSrc);
+                const progressText = status === "uploading" ? formatUploadProgressLabel(att) : "";
+
                 return (
                   <div
                     key={att.id}
                     className="nous-composer-file-chip"
                     data-testid="composer-file-chip"
                     data-attachment-id={att.id}
+                    data-attachment-kind={isVideo ? "video" : "file"}
                     data-upload-status={status}
                     title={att.errorMessage || att.localPath || att.label}
                   >
                     {status === "uploading" ? (
                       <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    ) : isVideo ? (
+                      <Film size={12.5} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
                     ) : (
                       <Paperclip size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
                     )}
-                    <span
-                      style={{
-                        maxWidth: 168,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {att.label}
-                    </span>
+
+                    {canPreviewVideo ? (
+                      <button
+                        type="button"
+                        className="nous-composer-video-preview-trigger"
+                        data-testid="composer-video-preview-btn"
+                        onClick={() => setVideoPreviewId(att.id)}
+                        title={`点击预览视频 ${att.label}${att.byteSize ? ` (${formatAttachmentBytes(att.byteSize)})` : ""}`}
+                      >
+                        <span
+                          style={{
+                            maxWidth: 148,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {att.label}
+                        </span>
+                        <Play size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                      </button>
+                    ) : (
+                      <span
+                        style={{
+                          maxWidth: status === "uploading" ? 132 : 168,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {att.label}
+                      </span>
+                    )}
+
+                    {status === "uploading" && progressText && (
+                      <span
+                        className="mono nous-composer-upload-meta"
+                        data-testid="composer-upload-progress"
+                      >
+                        {progressText}
+                      </span>
+                    )}
+
                     {status === "error" && onRetryAttachment && (
                       <button
                         type="button"
@@ -756,7 +845,8 @@ export function ConversationComposer({
                       type="button"
                       data-testid="composer-attachment-remove-btn"
                       onClick={() => onRemoveAttachment(att.id)}
-                      aria-label={`移除附件 ${att.label}`}
+                      aria-label={status === "uploading" ? `取消上传 ${att.label}` : `移除附件 ${att.label}`}
+                      title={status === "uploading" ? "取消上传" : "移除附件"}
                       style={{
                         border: "none",
                         background: "transparent",
@@ -764,10 +854,26 @@ export function ConversationComposer({
                         cursor: "pointer",
                         color: "var(--text-muted)",
                         display: "inline-flex",
+                        flexShrink: 0,
                       }}
                     >
                       <X size={12} />
                     </button>
+
+                    {status === "uploading" && (
+                      <span className="nous-composer-upload-progress-track" aria-hidden="true">
+                        <span
+                          className="nous-composer-upload-progress-fill"
+                          data-indeterminate={att.uploadStage === "reading" ? "true" : "false"}
+                          style={{
+                            width:
+                              att.uploadStage === "reading"
+                                ? "34%"
+                                : `${Math.min(100, Math.max(4, att.uploadProgressPct ?? 0))}%`,
+                          }}
+                        />
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -1314,6 +1420,86 @@ export function ConversationComposer({
                       className="nous-lightbox-btn"
                       data-testid="composer-lightbox-close"
                       aria-label="关闭预览"
+                    >
+                      <X size={13} />
+                    </button>
+                  </Dialog.Close>
+                </div>
+              </>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Pending Video Attachment Lightweight Preview Modal */}
+      <Dialog.Root
+        open={Boolean(activeVideoPreviewItem)}
+        onOpenChange={(open) => {
+          if (!open) setVideoPreviewId(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay
+            className="nous-lightbox-overlay"
+            data-testid="composer-video-preview-overlay"
+          />
+          <Dialog.Content
+            className="nous-lightbox-content"
+            data-testid="composer-video-preview-modal"
+            aria-describedby={undefined}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setVideoPreviewId(null);
+              }
+            }}
+          >
+            {activeVideoPreviewItem && (
+              <>
+                <Dialog.Title style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
+                  视频预览 · {activeVideoPreviewItem.attachment.label}
+                </Dialog.Title>
+                <div className="nous-lightbox-stage">
+                  <video
+                    controls
+                    playsInline
+                    src={activeVideoPreviewItem.src}
+                    data-testid="composer-video-preview-player"
+                    style={{
+                      maxWidth: "min(88vw, 960px)",
+                      maxHeight: "calc(100vh - 160px)",
+                      borderRadius: 10,
+                      background: "#090b10",
+                      boxShadow: "var(--shadow-float)",
+                      display: "block",
+                    }}
+                  />
+                </div>
+                <div className="nous-lightbox-bar">
+                  <Film size={13} />
+                  <span
+                    style={{
+                      maxWidth: 320,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      fontWeight: 500,
+                    }}
+                    title={activeVideoPreviewItem.attachment.label}
+                  >
+                    {activeVideoPreviewItem.attachment.label}
+                  </span>
+                  {typeof activeVideoPreviewItem.attachment.byteSize === "number" &&
+                    activeVideoPreviewItem.attachment.byteSize > 0 && (
+                      <span className="mono" style={{ fontSize: 11, opacity: 0.72 }}>
+                        {formatAttachmentBytes(activeVideoPreviewItem.attachment.byteSize)}
+                      </span>
+                    )}
+                  <Dialog.Close asChild>
+                    <button
+                      type="button"
+                      className="nous-lightbox-btn"
+                      data-testid="composer-video-preview-close"
+                      aria-label="关闭视频预览"
                     >
                       <X size={13} />
                     </button>

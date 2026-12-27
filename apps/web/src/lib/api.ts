@@ -1892,37 +1892,200 @@ export async function logoutHubSession(baseUrl: string): Promise<void> {
   }
 }
 
+export interface UploadArtifactProgress {
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return (err as { name?: string }).name === "AbortError";
+}
+
+function createAbortError(message = "Upload aborted"): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException(message, "AbortError");
+  }
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+export function inferClientUploadMimeType(file: Blob, filename?: string): string {
+  if (file.type && file.type.trim()) return file.type.trim();
+  const ext = (filename ?? "").trim().toLowerCase().split(".").pop();
+  switch (ext) {
+    case "mp4":
+    case "m4v":
+      return "video/mp4";
+    case "mov":
+      return "video/quicktime";
+    case "webm":
+      return "video/webm";
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "pdf":
+      return "application/pdf";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+export function formatUploadArtifactError(status: number, rawBody?: string): string {
+  let parsed: { message?: string; maxBytes?: number } | null = null;
+  if (rawBody) {
+    try {
+      parsed = JSON.parse(rawBody) as { message?: string; maxBytes?: number };
+    } catch {
+      parsed = null;
+    }
+  }
+  if (status === 413) {
+    const maxBytes = typeof parsed?.maxBytes === "number" && parsed.maxBytes > 0 ? parsed.maxBytes : 50 * 1024 * 1024;
+    const maxMb = (maxBytes / (1024 * 1024)).toFixed(maxBytes % (1024 * 1024) === 0 ? 0 : 1);
+    return `文件超出 Hub 最大上传限制（最大 ${maxMb} MB）`;
+  }
+  if (parsed?.message && parsed.message.trim()) {
+    return parsed.message.trim();
+  }
+  return `附件上传失败 (HTTP ${status})`;
+}
+
+function mapUploadArtifactResponse(
+  data: {
+    artifact: { id: string; mimeType: string; byteSize: number; sha256: string };
+    downloadUrl?: string;
+  },
+  filename?: string,
+): UploadedArtifactRef {
+  return {
+    artifactId: data.artifact.id,
+    mime: data.artifact.mimeType,
+    byteSize: data.artifact.byteSize,
+    sha256: data.artifact.sha256,
+    ...(filename ? { filename } : {}),
+    ...(data.downloadUrl ? { downloadUrl: data.downloadUrl } : {}),
+  };
+}
+
 export async function uploadArtifact(
   baseUrl: string,
   file: Blob,
-  opts?: { filename?: string; sessionId?: string },
+  opts?: {
+    filename?: string;
+    sessionId?: string;
+    onProgress?: (progress: UploadArtifactProgress) => void;
+    signal?: AbortSignal;
+  },
 ): Promise<UploadedArtifactRef> {
+  if (opts?.signal?.aborted) {
+    throw createAbortError();
+  }
   const token = getHubApiToken();
-  const res = await fetch(`${baseUrl.replace(/\/$/, "")}/api/v1/artifacts`, {
+  const url = `${baseUrl.replace(/\/$/, "")}/api/v1/artifacts`;
+  const contentType = inferClientUploadMimeType(file, opts?.filename);
+
+  if (opts?.onProgress && typeof XMLHttpRequest !== "undefined") {
+    return await new Promise<UploadedArtifactRef>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      const cleanup = () => {
+        opts.signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (!settled) {
+          xhr.abort();
+        }
+      };
+
+      xhr.open("POST", url, true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader("content-type", contentType);
+      if (opts.sessionId) {
+        xhr.setRequestHeader("x-session-id", opts.sessionId);
+      }
+      if (token) {
+        xhr.setRequestHeader("authorization", `Bearer ${token}`);
+      }
+
+      if (xhr.upload) {
+        xhr.upload.onprogress = (ev) => {
+          const total = ev.lengthComputable && ev.total > 0 ? ev.total : file.size;
+          const loaded = total > 0 ? Math.min(ev.loaded, total) : ev.loaded;
+          const percent =
+            total > 0 ? Math.min(100, Math.max(0, Math.round((loaded / total) * 100))) : 0;
+          opts.onProgress?.({ loaded, total, percent });
+        };
+      }
+
+      xhr.onabort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(createAbortError());
+      };
+
+      xhr.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new HubApiError(0, "附件上传失败（网络连接中断，请重试）"));
+      };
+
+      xhr.onload = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new HubApiError(xhr.status, formatUploadArtifactError(xhr.status, xhr.responseText)));
+          return;
+        }
+        try {
+          const data = JSON.parse(xhr.responseText) as {
+            artifact: { id: string; mimeType: string; byteSize: number; sha256: string };
+            downloadUrl?: string;
+          };
+          opts.onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+          resolve(mapUploadArtifactResponse(data, opts.filename));
+        } catch {
+          reject(new HubApiError(xhr.status, "附件上传响应解析失败"));
+        }
+      };
+
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+      xhr.send(file);
+    });
+  }
+
+  const res = await fetch(url, {
     method: "POST",
     credentials: "include",
+    signal: opts?.signal,
     headers: {
-      "content-type": file.type || "application/octet-stream",
+      "content-type": contentType,
       ...(opts?.sessionId ? { "x-session-id": opts.sessionId } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
     },
     body: file,
   });
   if (!res.ok) {
-    throw new HubApiError(res.status, `附件上传失败 (HTTP ${res.status})`);
+    const rawBody = await res.text().catch(() => "");
+    throw new HubApiError(res.status, formatUploadArtifactError(res.status, rawBody));
   }
   const data = (await res.json()) as {
     artifact: { id: string; mimeType: string; byteSize: number; sha256: string };
     downloadUrl?: string;
   };
-  return {
-    artifactId: data.artifact.id,
-    mime: data.artifact.mimeType,
-    byteSize: data.artifact.byteSize,
-    sha256: data.artifact.sha256,
-    ...(opts?.filename ? { filename: opts.filename } : {}),
-    ...(data.downloadUrl ? { downloadUrl: data.downloadUrl } : {}),
-  };
+  opts?.onProgress?.({ loaded: file.size, total: file.size, percent: 100 });
+  return mapUploadArtifactResponse(data, opts?.filename);
 }
 
 export interface HubFetchInit extends RequestInit {

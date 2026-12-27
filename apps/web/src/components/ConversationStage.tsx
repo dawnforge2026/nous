@@ -43,6 +43,7 @@ export {
   computePrependRestoredScrollTop,
   mergeLiveThinkingSnapshot,
   resolveRunningTurnStartMs,
+  resolveScrollLockStateOnScroll,
   shouldAutoFollowScroll,
 } from "./conversation/useConversationStream.js";
 
@@ -459,6 +460,7 @@ export function ConversationStage({
       />
 
       <ConversationComposer
+        hubUrl={hubUrl}
         session={session} isRunning={stream.isRunning} sending={actions.sending}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
         prompt={actions.prompt} setPromptState={actions.setPromptState}

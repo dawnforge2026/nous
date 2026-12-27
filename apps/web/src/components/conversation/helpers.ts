@@ -256,15 +256,30 @@ export interface PendingAttachment {
   artifact?: UploadedArtifactRef;
   localPath?: string;
   status?: PendingAttachmentStatus;
+  uploadStage?: "reading" | "uploading";
+  uploadProgressPct?: number;
+  uploadedBytes?: number;
   errorMessage?: string;
   file?: File;
 }
 
-export function isImageAttachment(att: Pick<PendingAttachment, "label" | "mimeType" | "previewUrl" | "artifact">): boolean {
+export function isVideoAttachment(
+  att: Pick<PendingAttachment, "label" | "mimeType" | "artifact">,
+): boolean {
+  const mime = (att.mimeType || att.artifact?.mime || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mime.startsWith("video/")) return true;
+  return VIDEO_EXT_RE.test(att.label);
+}
+
+export function isImageAttachment(
+  att: Pick<PendingAttachment, "label" | "mimeType" | "previewUrl" | "artifact">,
+): boolean {
+  if (isVideoAttachment(att)) return false;
   if (att.mimeType?.startsWith("image/")) return true;
   if (att.artifact?.mime?.startsWith("image/")) return true;
-  if (att.previewUrl) return true;
-  return IMAGE_EXT_RE.test(att.label);
+  if (IMAGE_EXT_RE.test(att.label)) return true;
+  if (att.previewUrl && !att.mimeType && !att.artifact?.mime) return true;
+  return false;
 }
 
 export function formatAttachmentBytes(bytes?: number): string {
@@ -272,6 +287,24 @@ export function formatAttachmentBytes(bytes?: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatUploadProgressLabel(
+  att: Pick<PendingAttachment, "uploadStage" | "uploadProgressPct" | "uploadedBytes" | "byteSize">,
+): string {
+  if (att.uploadStage === "reading") return "读取中...";
+  if (typeof att.uploadProgressPct === "number" && Number.isFinite(att.uploadProgressPct)) {
+    const pct = Math.min(100, Math.max(0, Math.round(att.uploadProgressPct)));
+    const total = att.byteSize;
+    const loaded = att.uploadedBytes;
+    if (typeof total === "number" && total >= 1024 * 1024 && typeof loaded === "number") {
+      const loadedMb = (Math.min(loaded, total) / (1024 * 1024)).toFixed(1);
+      const totalMb = (total / (1024 * 1024)).toFixed(1);
+      return `${pct}% · ${loadedMb}/${totalMb} MB`;
+    }
+    return `${pct}%`;
+  }
+  return "上传中...";
 }
 
 export interface ParsedExternalDelegationEntry {
@@ -455,6 +488,7 @@ export function revokeAttachmentPreviewUrl(url?: string): void {
 
 export const PERMISSION_RANK: Record<PermissionCapability, number> = { L0: 0, L1: 1 };
 export const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|avif)$/i;
+export const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
 
 export const SLASH_COMMANDS = [
   { cmd: "/new", desc: "为当前 Bot 开启新会话" },

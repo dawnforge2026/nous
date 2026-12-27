@@ -35,6 +35,72 @@ export const INLINE_SAFE_ARTIFACT_MIMES = new Set([
   "image/gif",
 ]);
 
+export const INLINE_SAFE_VIDEO_ARTIFACT_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
+
+export type ParsedSingleByteRange =
+  | { kind: "none" }
+  | { kind: "unsatisfiable" }
+  | { kind: "valid"; start: number; end: number };
+
+/**
+ * Parses a single HTTP `Range: bytes=<start>-<end>` header per RFC 9110 §14.1.2.
+ * Supports explicit (`0-1023`), open-ended (`1024-`), and suffix (`-512`) byte ranges.
+ */
+export function parseSingleByteRange(
+  rangeHeader: string | undefined,
+  totalBytes: number,
+): ParsedSingleByteRange {
+  if (!rangeHeader || !rangeHeader.trim()) {
+    return { kind: "none" };
+  }
+  const match = /^bytes=(.+)$/i.exec(rangeHeader.trim());
+  if (!match) {
+    return { kind: "none" };
+  }
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0) {
+    return { kind: "unsatisfiable" };
+  }
+  const spec = match[1]!.trim();
+  const rangeMatch = /^(\d*)-(\d*)$/.exec(spec);
+  if (!rangeMatch) {
+    return { kind: "unsatisfiable" };
+  }
+  const [, startStr, endStr] = rangeMatch;
+  if (!startStr && !endStr) {
+    return { kind: "unsatisfiable" };
+  }
+
+  // Suffix range: bytes=-<suffixLen>
+  if (!startStr && endStr) {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) {
+      return { kind: "unsatisfiable" };
+    }
+    const start = Math.max(0, totalBytes - suffixLen);
+    return { kind: "valid", start, end: totalBytes - 1 };
+  }
+
+  const start = Number(startStr);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalBytes) {
+    return { kind: "unsatisfiable" };
+  }
+
+  // Open-ended range: bytes=<start>-
+  if (!endStr) {
+    return { kind: "valid", start, end: totalBytes - 1 };
+  }
+
+  const rawEnd = Number(endStr);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) {
+    return { kind: "unsatisfiable" };
+  }
+  return { kind: "valid", start, end: Math.min(rawEnd, totalBytes - 1) };
+}
+
 export const gzipAsync = promisify(gzip);
 export const HUB_JSON_GZIP_MIN_BYTES = 2048;
 

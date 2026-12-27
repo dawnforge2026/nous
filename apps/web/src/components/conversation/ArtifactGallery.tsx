@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Film,
   ImageOff,
   Maximize2,
   Paperclip,
@@ -23,7 +24,14 @@ const RASTER_IMAGE_MIMES = new Set([
   "image/bmp",
 ]);
 
+const INLINE_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
+
 const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp)$/i;
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
 const SVG_EXT_RE = /\.svg$/i;
 
 export const LIGHTBOX_MIN_ZOOM = 1;
@@ -117,6 +125,27 @@ export function isImageArtifact(
   return false;
 }
 
+export function isVideoArtifact(
+  art: Pick<UploadedArtifactRef, "mime" | "filename">,
+): boolean {
+  const baseMime = (art.mime || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (INLINE_VIDEO_MIMES.has(baseMime)) return true;
+  const filename = (art.filename || "").trim();
+  if ((!baseMime || baseMime === "application/octet-stream") && VIDEO_EXT_RE.test(filename)) {
+    return true;
+  }
+  return false;
+}
+
+export function appendDownloadQueryParam(url: string, filename?: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  let out = /[?&]download=1(?:&|$)/.test(url) ? url : `${url}${sep}download=1`;
+  if (filename?.trim() && !/[?&]filename=/.test(out)) {
+    out = `${out}&filename=${encodeURIComponent(filename.trim())}`;
+  }
+  return out;
+}
+
 export function resolveArtifactDownloadUrl(
   art: Pick<UploadedArtifactRef, "artifactId" | "downloadUrl">,
   hubUrl?: string,
@@ -134,18 +163,22 @@ export function resolveArtifactDownloadUrl(
 
 export function partitionArtifacts(artifacts: readonly UploadedArtifactRef[]): {
   images: UploadedArtifactRef[];
+  videos: UploadedArtifactRef[];
   files: UploadedArtifactRef[];
 } {
   const images: UploadedArtifactRef[] = [];
+  const videos: UploadedArtifactRef[] = [];
   const files: UploadedArtifactRef[] = [];
   for (const art of artifacts) {
     if (isImageArtifact(art)) {
       images.push(art);
+    } else if (isVideoArtifact(art)) {
+      videos.push(art);
     } else {
       files.push(art);
     }
   }
-  return { images, files };
+  return { images, videos, files };
 }
 
 export function formatArtifactByteSize(bytes?: number): string {
@@ -168,8 +201,9 @@ export function ArtifactGallery({
   align = "start",
   compact = false,
 }: ArtifactGalleryProps) {
-  const { images, files } = useMemo(() => partitionArtifacts(artifacts), [artifacts]);
+  const { images, videos, files } = useMemo(() => partitionArtifacts(artifacts), [artifacts]);
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+  const [failedVideoIds, setFailedVideoIds] = useState<Record<string, boolean>>({});
   const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
 
   const imageCount = images.length;
@@ -539,13 +573,12 @@ export function ArtifactGallery({
                   border: "1px solid var(--border-hairline)",
                   borderRadius: 10,
                   overflow: "hidden",
-                  background: "var(--bg-surface)",
+                  background: "var(--bg-subtle, var(--bg-surface))",
                   cursor: "zoom-in",
                   display: "block",
-                  width: isSingle ? "auto" : compact ? 76 : 124,
-                  height: isSingle ? "auto" : compact ? 76 : 104,
-                  maxWidth: isSingle ? 280 : undefined,
-                  maxHeight: isSingle ? 210 : undefined,
+                  width: isSingle ? 240 : compact ? 76 : 124,
+                  height: isSingle ? 168 : compact ? 76 : 104,
+                  maxWidth: "100%",
                   boxShadow: "var(--shadow-xs)",
                 }}
               >
@@ -561,12 +594,8 @@ export function ArtifactGallery({
                   }
                   style={{
                     display: "block",
-                    width: isSingle ? "auto" : "100%",
-                    height: isSingle ? "auto" : "100%",
-                    maxWidth: isSingle ? 280 : "100%",
-                    maxHeight: isSingle ? 210 : "100%",
-                    minWidth: isSingle ? 64 : undefined,
-                    minHeight: isSingle ? 64 : undefined,
+                    width: "100%",
+                    height: "100%",
                     objectFit: isSingle ? "contain" : "cover",
                   }}
                 />
@@ -590,6 +619,168 @@ export function ArtifactGallery({
                   <Maximize2 size={11} />
                 </span>
               </button>
+            );
+          })}
+        </div>
+      )}
+
+      {videos.length > 0 && (
+        <div
+          data-testid="artifact-video-list"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            justifyContent,
+          }}
+        >
+          {videos.map((art) => {
+            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const label = art.filename || art.mime || art.artifactId;
+            const sizeText = formatArtifactByteSize(art.byteSize);
+            const downloadHref = url ? appendDownloadQueryParam(url, art.filename) : null;
+            const failed = Boolean(failedVideoIds[art.artifactId]) || !url;
+
+            if (failed) {
+              return (
+                <div
+                  key={art.artifactId}
+                  data-testid="artifact-video-fallback"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "7px 10px",
+                    borderRadius: 10,
+                    border: "1px dashed var(--border-subtle, var(--border-hairline))",
+                    background: "var(--bg-surface)",
+                    color: "var(--text-secondary)",
+                    fontSize: 11.5,
+                    maxWidth: 360,
+                  }}
+                >
+                  <Film size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontWeight: 500,
+                      }}
+                      title={label}
+                    >
+                      {label}
+                    </div>
+                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      当前浏览器不支持直接解码该视频，请下载查看{sizeText ? ` · ${sizeText}` : ""}
+                    </div>
+                  </div>
+                  {downloadHref && (
+                    <a
+                      href={downloadHref}
+                      download={art.filename || art.artifactId}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="artifact-video-download"
+                      className="ui-btn ui-btn-xs"
+                      style={{ textDecoration: "none", flexShrink: 0 }}
+                    >
+                      <Download size={11} />
+                      <span>下载</span>
+                    </a>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={art.artifactId}
+                data-testid="artifact-video-card"
+                style={{
+                  width: "100%",
+                  maxWidth: 360,
+                  borderRadius: 10,
+                  overflow: "hidden",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-surface)",
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                <video
+                  controls
+                  preload="metadata"
+                  playsInline
+                  src={url}
+                  onError={() =>
+                    setFailedVideoIds((prev) =>
+                      prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                    )
+                  }
+                  style={{
+                    width: "100%",
+                    maxHeight: 240,
+                    display: "block",
+                    background: "#090b10",
+                  }}
+                />
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 10px",
+                    borderTop: "1px solid var(--border-hairline)",
+                    fontSize: 11.5,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                    <Film size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        color: "var(--text-primary)",
+                        fontWeight: 500,
+                      }}
+                      title={label}
+                    >
+                      {label}
+                    </span>
+                    {sizeText && (
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>
+                        {sizeText}
+                      </span>
+                    )}
+                  </div>
+                  {downloadHref && (
+                    <a
+                      href={downloadHref}
+                      download={art.filename || art.artifactId}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="artifact-video-download"
+                      title={`下载视频：${label}`}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        textDecoration: "none",
+                        color: "var(--text-muted)",
+                        fontSize: 11,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Download size={11.5} />
+                      <span>下载</span>
+                    </a>
+                  )}
+                </div>
+              </div>
             );
           })}
         </div>

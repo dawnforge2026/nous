@@ -5,7 +5,14 @@ import { fileURLToPath } from "node:url";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BotSummary, SessionSummary } from "./lib/api.js";
+import {
+  formatUploadArtifactError,
+  inferClientUploadMimeType,
+  isAbortError,
+  uploadArtifact,
+  type BotSummary,
+  type SessionSummary,
+} from "./lib/api.js";
 import {
   clearSessionComposerDraft,
   COMPOSER_DRAFTS_MAX_ENTRIES,
@@ -30,13 +37,16 @@ import { ChildReportCard } from "./components/conversation/ChildReportCard.js";
 import { ConversationComposer } from "./components/conversation/ConversationComposer.js";
 import {
   formatAttachmentBytes,
+  formatUploadProgressLabel,
   isImageAttachment,
+  isVideoAttachment,
   parseExternalDelegationUpdate,
   type PendingAttachment,
 } from "./components/conversation/helpers.js";
 import { StructuredApprovalCard } from "./components/conversation/StructuredApprovalCard.js";
 import {
   computePrependRestoredScrollTop,
+  resolveScrollLockStateOnScroll,
   shouldAutoFollowScroll,
 } from "./components/conversation/useConversationStream.js";
 import { CockpitSidebar, CollapsedSidebarRail } from "./components/layout/CockpitSidebar.js";
@@ -163,9 +173,12 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
     expect(wideRuleSlice).not.toContain("margin-left: 50%");
     expect(wideRuleSlice).not.toContain("translateX(-50%)");
 
-    // Clean CSS Grid wide/prose rail + scroll anchoring protection
-    expect(activeCss).toContain("overflow-anchor: auto;");
-    expect(activeCss).toContain("overflow-anchor: none;");
+    // Clean CSS Grid wide/prose rail + strict WKWebView scroll anchoring disablement
+    expect(rawCss).not.toContain("overflow-anchor: auto");
+    expect(activeCss).not.toContain("overflow-anchor: auto");
+    expect(activeCss).toMatch(/\.nous-stage-scroll\s*\{[^}]*overflow-anchor:\s*none;/);
+    expect(activeCss).toMatch(/\.nous-stream-column\s*\{[^}]*overflow-anchor:\s*none;/);
+    expect(activeCss).toMatch(/\.nous-turn-item\s*\{[^}]*overflow-anchor:\s*none;/);
     expect(activeCss).toContain("clamp(760px, 54cqi, 900px)");
     expect(activeCss).toContain("min(1160px, calc(100cqi - 48px))");
     expect(activeCss).toContain("[wide-start]");
@@ -276,6 +289,46 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
         userAtBottom: true,
       }),
     ).toBe(3500);
+
+    // Spontaneous non-user scroll spike to bottom MUST NOT unlock userLockedReading
+    expect(
+      resolveScrollLockStateOnScroll({
+        distanceFromBottom: 0,
+        prevUserLockedReading: true,
+        nowMs: 10_000,
+        lastUserScrollIntentAtMs: 0,
+      }),
+    ).toEqual({ userAtBottom: false, userLockedReading: true });
+
+    // Stale user scroll gesture (> 1500ms ago) + spontaneous spike to bottom MUST NOT unlock
+    expect(
+      resolveScrollLockStateOnScroll({
+        distanceFromBottom: 4,
+        prevUserLockedReading: true,
+        nowMs: 10_000,
+        lastUserScrollIntentAtMs: 8_000,
+      }),
+    ).toEqual({ userAtBottom: false, userLockedReading: true });
+
+    // Explicit user scroll down to bottom within 1500ms DOES unlock reading lock
+    expect(
+      resolveScrollLockStateOnScroll({
+        distanceFromBottom: 12,
+        prevUserLockedReading: true,
+        nowMs: 10_000,
+        lastUserScrollIntentAtMs: 9_600,
+      }),
+    ).toEqual({ userAtBottom: true, userLockedReading: false });
+
+    // Scrolling away from bottom engages reading lock immediately
+    expect(
+      resolveScrollLockStateOnScroll({
+        distanceFromBottom: 160,
+        prevUserLockedReading: false,
+        nowMs: 10_000,
+        lastUserScrollIntentAtMs: 9_950,
+      }),
+    ).toEqual({ userAtBottom: false, userLockedReading: true });
   });
 
   // =========================================================================
@@ -759,6 +812,173 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
     expect(lightboxHtml).toContain("paste-1.png");
   });
 
+  it("supports video attachment upload progress, XHR abort, 413 error formatting, orphaned uploading draft stripping, and Composer video preview", async () => {
+    // 1. Video vs Image classification (video with blob previewUrl must NOT be misclassified as image)
+    const uploadingVideo: PendingAttachment = {
+      id: "vid_1",
+      kind: "artifact",
+      label: "screen-recording.mov",
+      mimeType: "video/quicktime",
+      byteSize: Math.round(7.6 * 1024 * 1024),
+      uploadedBytes: Math.round(3.2 * 1024 * 1024),
+      uploadStage: "uploading",
+      uploadProgressPct: 42,
+      previewUrl: "blob:https://nous.local/vid-1",
+      status: "uploading",
+    };
+    const readyVideo: PendingAttachment = {
+      id: "vid_2",
+      kind: "artifact",
+      label: "demo.mp4",
+      mimeType: "video/mp4",
+      byteSize: 2 * 1024 * 1024,
+      previewUrl: "blob:https://nous.local/vid-2",
+      status: "ready",
+      artifact: {
+        artifactId: "art_vid_2",
+        mime: "video/mp4",
+        byteSize: 2 * 1024 * 1024,
+        sha256: "f".repeat(64),
+        filename: "demo.mp4",
+        downloadUrl: "/api/v1/artifacts/art_vid_2?token=sig",
+      },
+    };
+    const readingDrop: PendingAttachment = {
+      id: "drop_1",
+      kind: "artifact",
+      label: "capture.mov",
+      mimeType: "video/quicktime",
+      status: "uploading",
+      uploadStage: "reading",
+      uploadProgressPct: 0,
+      uploadedBytes: 0,
+    };
+
+    expect(isVideoAttachment(uploadingVideo)).toBe(true);
+    expect(isImageAttachment(uploadingVideo)).toBe(false);
+    expect(formatUploadProgressLabel(readingDrop)).toBe("读取中...");
+    expect(formatUploadProgressLabel(uploadingVideo)).toBe("42% · 3.2/7.6 MB");
+    expect(inferClientUploadMimeType(new Blob([]), "screen.MOV")).toBe("video/quicktime");
+    expect(inferClientUploadMimeType(new Blob([]), "clip.mp4")).toBe("video/mp4");
+    expect(inferClientUploadMimeType(new Blob([]), "clip.webm")).toBe("video/webm");
+    expect(
+      formatUploadArtifactError(413, JSON.stringify({ maxBytes: 50 * 1024 * 1024 })),
+    ).toContain("50 MB");
+
+    // 2. Composer renders video uploading progress chip & ready video preview trigger
+    const composerVideoHtml = renderToStaticMarkup(
+      React.createElement(ConversationComposer, {
+        hubUrl: "http://127.0.0.1:8787",
+        session: makeSession(),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "Check recording",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: { current: null },
+        fileInputRef: { current: null },
+        attachments: [uploadingVideo, readingDrop, readyVideo],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: { primary: [{ id: "gpt-5.4", label: "gpt-5.4" }], others: [] },
+        customModelInput: "gpt-5.4",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "⌘V",
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+    expect(composerVideoHtml).toContain('data-attachment-kind="video"');
+    expect(composerVideoHtml).toContain('data-testid="composer-upload-progress"');
+    expect(composerVideoHtml).toContain("42% · 3.2/7.6 MB");
+    expect(composerVideoHtml).toContain("读取中...");
+    expect(composerVideoHtml).toContain("nous-composer-upload-progress-track");
+    expect(composerVideoHtml).toContain('data-testid="composer-video-preview-btn"');
+
+    // 3. Restored drafts drop orphaned `uploading` items when no upload is active
+    setSessionComposerDraft("sess_orphan", {
+      text: "Hello",
+      attachments: [uploadingVideo, readyVideo],
+    });
+    const sanitizedDraft = getSessionComposerDraft("sess_orphan", "http://127.0.0.1:8787", {
+      activeUploadIds: new Set<string>(),
+    });
+    expect(sanitizedDraft?.attachments.map((a) => a.id)).toEqual(["vid_2"]);
+
+    // 4. uploadArtifact uses XMLHttpRequest when onProgress is passed, reports progress, and supports AbortSignal
+    const prevXhr = (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+    const progressEvents: number[] = [];
+    let abortedCount = 0;
+
+    class MockXhr {
+      withCredentials = false;
+      status = 201;
+      responseText = "";
+      upload: { onprogress?: (ev: { lengthComputable: boolean; loaded: number; total: number }) => void } = {};
+      onload?: () => void;
+      onerror?: () => void;
+      onabort?: () => void;
+      headers: Record<string, string> = {};
+      open() {}
+      setRequestHeader(k: string, v: string) {
+        this.headers[k.toLowerCase()] = v;
+      }
+      abort() {
+        abortedCount += 1;
+        this.onabort?.();
+      }
+      send(body: Blob) {
+        this.upload.onprogress?.({ lengthComputable: true, loaded: Math.floor(body.size / 2), total: body.size });
+        if (this.headers["x-session-id"] === "sess_abort") {
+          return;
+        }
+        this.responseText = JSON.stringify({
+          artifact: { id: "art_xhr_1", mimeType: "video/quicktime", byteSize: body.size, sha256: "a".repeat(64) },
+          downloadUrl: "/api/v1/artifacts/art_xhr_1?token=tok",
+        });
+        this.onload?.();
+      }
+    }
+
+    (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = MockXhr;
+    try {
+      const blob = new Blob([new Uint8Array(100)], { type: "" });
+      const ref = await uploadArtifact("http://127.0.0.1:8787", blob, {
+        filename: "clip.mov",
+        sessionId: "sess_ok",
+        onProgress: (p) => progressEvents.push(p.percent),
+      });
+      expect(ref.artifactId).toBe("art_xhr_1");
+      expect(progressEvents).toEqual([50, 100]);
+
+      const ctrl = new AbortController();
+      const abortPromise = uploadArtifact("http://127.0.0.1:8787", blob, {
+        filename: "clip.mov",
+        sessionId: "sess_abort",
+        signal: ctrl.signal,
+        onProgress: () => undefined,
+      });
+      ctrl.abort();
+      await expect(abortPromise).rejects.toSatisfy((err: unknown) => isAbortError(err));
+      expect(abortedCount).toBe(1);
+    } finally {
+      (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = prevXhr;
+    }
+  });
+
   // =========================================================================
   // 6. Real-Browser Playwright Geometry Verification at 1920x1080 & 2560x1440
   // =========================================================================
@@ -1015,6 +1235,7 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
 
             const convMetrics = await page.evaluate(() => {
               const stage = document.querySelector('[data-testid="stage-scroll"]') as HTMLElement;
+              const streamCol = document.querySelector(".nous-stream-column") as HTMLElement;
               const turn0 = document.querySelector('[data-testid="turn-item-0"]') as HTMLElement;
               const proseP = turn0.querySelector(".nous-markdown > p") as HTMLElement;
               const tableWrap = turn0.querySelector(".md-table-wrap") as HTMLElement;
@@ -1045,6 +1266,9 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
               const sidebarPadNormal = getComputedStyle(sidebarTopbar).paddingLeft;
 
               return {
+                stageOverflowAnchor: getComputedStyle(stage).overflowAnchor,
+                streamOverflowAnchor: getComputedStyle(streamCol).overflowAnchor,
+                turnOverflowAnchor: getComputedStyle(turn0).overflowAnchor,
                 turnContentVisibility: getComputedStyle(turn0).contentVisibility,
                 turnLeft: turnRect.left,
                 turnRight: turnRect.right,
@@ -1084,7 +1308,10 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
               return pad;
             });
 
-            // 0px clipping: turn item has no content-visibility: auto, and wide table/code sit strictly inside turn & stage bounds
+            // 0px clipping: turn item has no content-visibility: auto, scroll anchoring disabled everywhere on conversation stream
+            expect(convMetrics.stageOverflowAnchor).toBe("none");
+            expect(convMetrics.streamOverflowAnchor).toBe("none");
+            expect(convMetrics.turnOverflowAnchor).toBe("none");
             expect(convMetrics.turnContentVisibility).toBe("visible");
             expect(convMetrics.tableWidth).toBeGreaterThan(convMetrics.proseWidth);
             expect(convMetrics.tableLeft).toBeGreaterThanOrEqual(convMetrics.turnLeft - 1);

@@ -4,7 +4,9 @@
  * Uses only Calm Precision CSS custom properties for seamless Light/Dark theming.
  * ========================================================================= */
 
-/* Stage scroll container with container-query context for wide/prose rail layout */
+/* Stage scroll container with container-query context for wide/prose rail layout.
+ * Explicitly disables CSS scroll anchoring on the scroller, stream column, and turn items
+ * to prevent macOS WKWebView ScrollAnchoringController from jumping scrollTop on re-renders. */
 .nous-stage-scroll {
   --nous-prose-width: 780px;
   --nous-wide-width: 780px;
@@ -12,7 +14,7 @@
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
-  overflow-anchor: auto;
+  overflow-anchor: none;
   padding: 22px 16px 32px;
   container-type: inline-size;
   container-name: conv-stage;
@@ -25,6 +27,7 @@
   display: flex;
   flex-direction: column;
   gap: 22px;
+  overflow-anchor: none;
 }
 
 /* Explicit progressive turn windowing in ConversationStreamList already caps rendered turns.
@@ -33,6 +36,7 @@
 .nous-turn-item {
   border-radius: 12px;
   min-width: 0;
+  overflow-anchor: none;
   transition: box-shadow 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
     background-color 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
 }
@@ -604,9 +608,11 @@
   position: absolute;
   inset: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.42);
+  gap: 2px;
+  background: rgba(15, 23, 42, 0.52);
   color: #ffffff;
   pointer-events: none;
 }
@@ -650,6 +656,7 @@
 
 .nous-composer-thumb-card:hover .nous-composer-thumb-remove,
 .nous-composer-thumb-card:focus-within .nous-composer-thumb-remove,
+.nous-composer-thumb-card[data-upload-status="uploading"] .nous-composer-thumb-remove,
 .nous-composer-thumb-card[data-upload-status="error"] .nous-composer-thumb-remove {
   opacity: 1;
 }
@@ -661,6 +668,8 @@
 }
 
 .nous-composer-file-chip {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -671,12 +680,68 @@
   background: var(--bg-subtle);
   font-size: 12px;
   color: var(--text-primary);
-  max-width: 240px;
+  max-width: 320px;
 }
 
 .nous-composer-file-chip[data-upload-status="error"] {
   border-color: var(--status-danger);
   background: var(--status-danger-bg);
+}
+
+.nous-composer-video-preview-trigger {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.nous-composer-video-preview-trigger:hover {
+  color: var(--accent-primary);
+}
+
+.nous-composer-upload-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.nous-composer-upload-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: color-mix(in srgb, var(--accent-primary) 16%, transparent);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.nous-composer-upload-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 120ms linear;
+}
+
+@keyframes nous-upload-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.nous-composer-upload-progress-fill[data-indeterminate="true"] {
+  animation: nous-upload-indeterminate 1.2s ease-in-out infinite;
 }
 
 .nous-lightbox-overlay {

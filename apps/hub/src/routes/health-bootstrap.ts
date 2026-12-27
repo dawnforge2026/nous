@@ -5,7 +5,9 @@ import { GuardrailError } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import {
   INLINE_SAFE_ARTIFACT_MIMES,
+  INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
   normalizeMimeBase,
+  parseSingleByteRange,
   sanitizeDownloadFilename,
   STATIC_MIME,
 } from "../utils/http-helpers.js";
@@ -270,7 +272,7 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     );
   });
 
-  app.get("/api/v1/artifacts/:id", (c) => {
+  app.on(["GET", "HEAD"], "/api/v1/artifacts/:id", (c) => {
     const id = c.req.param("id");
     const token = c.req.query("token") ?? "";
     if (!ctx.artifacts.verifyToken(id, token)) {
@@ -280,24 +282,59 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     if (!found) return c.json({ error: "NOT_FOUND" }, 404);
 
     // [BE-P0-4] Anti-XSS / Anti-SVG artifact serving:
-    // Always enforce nosniff + zero-script sandbox CSP; allow `inline` ONLY for raster image whitelist.
+    // Always enforce nosniff + zero-script sandbox CSP; allow `inline` ONLY for raster image
+    // and safe video whitelists (never SVG/HTML/JS/PDF). Honor `?download=1` as forced attachment.
     const baseMime = normalizeMimeBase(found.meta.mimeType);
     const isInlineSafeImage = INLINE_SAFE_ARTIFACT_MIMES.has(baseMime);
+    const isInlineSafeVideo = INLINE_SAFE_VIDEO_ARTIFACT_MIMES.has(baseMime);
+    const forceDownload = c.req.query("download") === "1";
+    const isInlineAllowed = !forceDownload && (isInlineSafeImage || isInlineSafeVideo);
     const safeFallbackName = sanitizeDownloadFilename(found.meta.id, "artifact") + ".bin";
     const safeDownloadName = sanitizeDownloadFilename(c.req.query("filename"), safeFallbackName);
+    const totalBytes = found.data.byteLength;
+    const isHead = c.req.method === "HEAD";
 
     const headers: Record<string, string> = {
       "x-content-type-options": "nosniff",
       "content-security-policy": "default-src 'none'; sandbox",
-      "content-type": isInlineSafeImage ? baseMime : "application/octet-stream",
-      "content-disposition": isInlineSafeImage
+      "accept-ranges": "bytes",
+      "content-type": isInlineSafeImage || isInlineSafeVideo ? baseMime : "application/octet-stream",
+      "content-disposition": isInlineAllowed
         ? "inline"
         : `attachment; filename="${safeDownloadName}"`,
     };
 
-    return new Response(new Uint8Array(found.data), {
+    const parsedRange = parseSingleByteRange(c.req.header("range"), totalBytes);
+    if (parsedRange.kind === "unsatisfiable") {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+          "accept-ranges": "bytes",
+          "content-range": `bytes */${totalBytes}`,
+        },
+      });
+    }
+
+    if (parsedRange.kind === "valid") {
+      const slice = found.data.subarray(parsedRange.start, parsedRange.end + 1);
+      return new Response(isHead ? null : new Uint8Array(slice), {
+        status: 206,
+        headers: {
+          ...headers,
+          "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalBytes}`,
+          "content-length": String(slice.byteLength),
+        },
+      });
+    }
+
+    return new Response(isHead ? null : new Uint8Array(found.data), {
       status: 200,
-      headers,
+      headers: {
+        ...headers,
+        "content-length": String(totalBytes),
+      },
     });
   });
 }

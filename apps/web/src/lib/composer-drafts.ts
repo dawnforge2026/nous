@@ -52,7 +52,9 @@ function notifyListeners(): void {
 function resolveArtifactPreviewUrl(art?: UploadedArtifactRef, hubUrl?: string): string | undefined {
   if (!art) return undefined;
   const mime = (art.mime || "").split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!mime.startsWith("image/") || mime === "image/svg+xml") return undefined;
+  const isSafeImage = mime.startsWith("image/") && mime !== "image/svg+xml";
+  const isSafeVideo = mime === "video/mp4" || mime === "video/webm" || mime === "video/quicktime";
+  if (!isSafeImage && !isSafeVideo) return undefined;
   const raw = art.downloadUrl?.trim();
   if (!raw) return undefined;
   if (/^(?:https?:|blob:|data:)/i.test(raw)) return raw;
@@ -210,26 +212,45 @@ function evictOverflowDrafts(): void {
 export function getSessionComposerDraft(
   sessionId: string,
   hubUrl?: string,
+  opts?: { activeUploadIds?: ReadonlySet<string> },
 ): SessionComposerDraft | null {
   if (!sessionId) return null;
   hydrateFromLocalStorageOnce();
   const existing = memoryDrafts.get(sessionId);
   if (!existing) return null;
-  if (!hubUrl) return existing;
-  // Backfill preview URLs for persisted image artifacts hydrated from localStorage
+
   let changed = false;
-  const hydratedAttachments = existing.attachments.map((att) => {
-    if (!att.previewUrl && att.kind === "artifact" && att.artifact) {
+  const filteredAttachments: PendingAttachment[] = [];
+  for (const att of existing.attachments) {
+    // Never restore orphaned `status: "uploading"` items when no matching upload is active
+    if (
+      att.status === "uploading" &&
+      opts?.activeUploadIds &&
+      !opts.activeUploadIds.has(att.id)
+    ) {
+      changed = true;
+      revokeAttachmentPreviewUrl(att.previewUrl);
+      continue;
+    }
+    if (hubUrl && !att.previewUrl && att.kind === "artifact" && att.artifact) {
       const url = resolveArtifactPreviewUrl(att.artifact, hubUrl);
       if (url) {
         changed = true;
-        return { ...att, previewUrl: url };
+        filteredAttachments.push({ ...att, previewUrl: url });
+        continue;
       }
     }
-    return att;
-  });
+    filteredAttachments.push(att);
+  }
+
   if (changed) {
-    const updated: SessionComposerDraft = { ...existing, attachments: hydratedAttachments };
+    if (!hasNonEmptyDraftContent({ text: existing.text, attachments: filteredAttachments })) {
+      memoryDrafts.delete(sessionId);
+      schedulePersist();
+      notifyListeners();
+      return null;
+    }
+    const updated: SessionComposerDraft = { ...existing, attachments: filteredAttachments };
     memoryDrafts.set(sessionId, updated);
     return updated;
   }

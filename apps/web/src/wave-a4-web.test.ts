@@ -9,10 +9,12 @@ import type {
 } from "./lib/api.js";
 import { buildConversationTimeline } from "./lib/chat-stream.js";
 import {
+  appendDownloadQueryParam,
   ArtifactGallery,
   formatArtifactByteSize,
   INITIAL_LIGHTBOX_STATE,
   isImageArtifact,
+  isVideoArtifact,
   lightboxReducer,
   partitionArtifacts,
   resolveArtifactDownloadUrl,
@@ -84,15 +86,40 @@ describe("@nous/web Wave A4: ArtifactGallery Lightbox & InspectorDiffPane Multi-
       filename: "spec.pdf",
       downloadUrl: "/api/v1/artifacts/art_pdf?token=sig4",
     };
+    const movVideo: UploadedArtifactRef = {
+      artifactId: "art_mov",
+      mime: "video/quicktime",
+      byteSize: 7_600_000,
+      sha256: "e".repeat(64),
+      filename: "screen-cast.mov",
+      downloadUrl: "/api/v1/artifacts/art_mov?token=sig5",
+    };
+    const octetMp4Video: UploadedArtifactRef = {
+      artifactId: "art_mp4",
+      mime: "application/octet-stream",
+      byteSize: 2_400_000,
+      sha256: "f".repeat(64),
+      filename: "clip.MP4",
+      downloadUrl: "/api/v1/artifacts/art_mp4?token=sig6",
+    };
 
     expect(isImageArtifact(imgPng)).toBe(true);
     expect(isImageArtifact(imgOctetJpg)).toBe(true);
     expect(isImageArtifact(svgFile)).toBe(false);
     expect(isImageArtifact(pdfFile)).toBe(false);
+    expect(isImageArtifact(movVideo)).toBe(false);
+    expect(isVideoArtifact(movVideo)).toBe(true);
+    expect(isVideoArtifact(octetMp4Video)).toBe(true);
+    expect(isVideoArtifact(svgFile)).toBe(false);
+    expect(isVideoArtifact(imgPng)).toBe(false);
 
-    const partitioned = partitionArtifacts([imgPng, svgFile, imgOctetJpg, pdfFile]);
+    const partitioned = partitionArtifacts([imgPng, movVideo, svgFile, imgOctetJpg, octetMp4Video, pdfFile]);
     expect(partitioned.images.map((i) => i.artifactId)).toEqual(["art_png", "art_jpg"]);
+    expect(partitioned.videos.map((v) => v.artifactId)).toEqual(["art_mov", "art_mp4"]);
     expect(partitioned.files.map((f) => f.artifactId)).toEqual(["art_svg", "art_pdf"]);
+    expect(appendDownloadQueryParam("http://127.0.0.1:8787/api/v1/artifacts/art_mov?token=sig5", "screen-cast.mov")).toBe(
+      "http://127.0.0.1:8787/api/v1/artifacts/art_mov?token=sig5&download=1&filename=screen-cast.mov",
+    );
 
     expect(resolveArtifactDownloadUrl(imgPng, "http://127.0.0.1:8787/")).toBe(
       "http://127.0.0.1:8787/api/v1/artifacts/art_png?token=sig1",
@@ -153,9 +180,25 @@ describe("@nous/web Wave A4: ArtifactGallery Lightbox & InspectorDiffPane Multi-
       downloadUrl: "http://127.0.0.1:8787/api/v1/artifacts/art_a1?token=fresh_a1",
     };
 
+    const videoArt: UploadedArtifactRef = {
+      artifactId: "art_v1",
+      mime: "video/quicktime",
+      byteSize: 5_242_880,
+      sha256: "5".repeat(64),
+      filename: "bug-repro.mov",
+      downloadUrl: "http://127.0.0.1:8787/api/v1/artifacts/art_v1?token=fresh_v1",
+    };
+    const brokenVideoArt: UploadedArtifactRef = {
+      artifactId: "art_v2",
+      mime: "video/mp4",
+      byteSize: 1_048_576,
+      sha256: "6".repeat(64),
+      filename: "missing.mp4",
+    };
+
     const galleryHtml = renderToStaticMarkup(
       createElement(ArtifactGallery, {
-        artifacts: [userImg, brokenImg, logFile],
+        artifacts: [userImg, brokenImg, videoArt, brokenVideoArt, logFile],
         hubUrl: "http://127.0.0.1:8787",
         align: "end",
       }),
@@ -165,6 +208,14 @@ describe("@nous/web Wave A4: ArtifactGallery Lightbox & InspectorDiffPane Multi-
     expect(galleryHtml).toContain("token=fresh_u1");
     expect(galleryHtml).toContain('data-testid="artifact-image-fallback"');
     expect(galleryHtml).toContain("missing.webp");
+    expect(galleryHtml).toContain('data-testid="artifact-video-card"');
+    expect(galleryHtml).toContain("<video ");
+    expect(galleryHtml).toContain('preload="metadata"');
+    expect(galleryHtml).toContain("playsInline");
+    expect(galleryHtml).toContain("bug-repro.mov");
+    expect(galleryHtml).toContain("download=1");
+    expect(galleryHtml).toContain('data-testid="artifact-video-fallback"');
+    expect(galleryHtml).toContain("missing.mp4");
     expect(galleryHtml).toContain('data-testid="artifact-file-chip"');
     expect(galleryHtml).toContain("trace.log");
     expect(galleryHtml).toContain("download=");

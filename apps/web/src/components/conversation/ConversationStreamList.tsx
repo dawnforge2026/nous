@@ -288,6 +288,7 @@ export function ConversationStreamList({
   const autoExpandCooldownAtRef = useRef<number>(0);
   const prevScrollTopRef = useRef<number>(0);
   const hasScrolledAwayFromTopRef = useRef<boolean>(false);
+  const scrollbarDraggingRef = useRef<boolean>(false);
 
   useEffect(() => {
     setVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
@@ -548,8 +549,20 @@ export function ConversationStreamList({
           const el = e.currentTarget;
           const rect = el.getBoundingClientRect();
           if (e.clientX >= rect.right - 20) {
+            scrollbarDraggingRef.current = true;
             onUserScrollIntent?.("unknown");
           }
+        }}
+        onPointerMove={() => {
+          if (scrollbarDraggingRef.current) {
+            onUserScrollIntent?.("unknown");
+          }
+        }}
+        onPointerUp={() => {
+          scrollbarDraggingRef.current = false;
+        }}
+        onPointerCancel={() => {
+          scrollbarDraggingRef.current = false;
         }}
         onKeyDown={(e) => {
           if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {

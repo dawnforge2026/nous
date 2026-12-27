@@ -1307,6 +1307,9 @@ pub fn infer_mime_type(path: &Path) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
         Some("md" | "markdown") => "text/markdown",
@@ -5421,6 +5424,20 @@ mod tests {
         assert!(err.contains("20 MiB"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn infers_video_and_media_mime_types_accurately() {
+        assert_eq!(infer_mime_type(Path::new("recording.mov")), "video/quicktime");
+        assert_eq!(infer_mime_type(Path::new("SCREEN_CAST.MOV")), "video/quicktime");
+        assert_eq!(infer_mime_type(Path::new("demo.mp4")), "video/mp4");
+        assert_eq!(infer_mime_type(Path::new("clip.m4v")), "video/mp4");
+        assert_eq!(infer_mime_type(Path::new("capture.webm")), "video/webm");
+        assert_eq!(infer_mime_type(Path::new("shot.png")), "image/png");
+        assert_eq!(
+            infer_mime_type(Path::new("archive.unknown")),
+            "application/octet-stream"
+        );
     }
 
     #[test]
