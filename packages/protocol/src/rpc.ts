@@ -62,6 +62,16 @@ export const ActiveRunReportSchema = z.object({
 });
 export type ActiveRunReport = z.infer<typeof ActiveRunReportSchema>;
 
+export const SessionEventPushSchema = z.object({
+  sessionId: z.string().min(1),
+  runId: z.string().min(1),
+  generation: z.number().int().positive(),
+  seq: z.number().int().nonnegative(),
+  event: CanonicalTurnEventSchema,
+  worktreePath: z.string().min(1).optional(),
+});
+export type SessionEventPush = z.infer<typeof SessionEventPushSchema>;
+
 export const NodeRegisterParamsSchema = z.object({
   nodeId: z.string().min(1),
   name: z.string().min(1),
@@ -74,6 +84,8 @@ export const NodeRegisterParamsSchema = z.object({
   approvalRules: ApprovalRulesConfigSchema.optional(),
   /** Reconnect reconciliation payload: Hub never blindly replays in-flight turns without checking this list. */
   activeRuns: z.array(ActiveRunReportSchema).default([]),
+  /** Reconnect reconciliation payload: buffered durable `session.event` frames emitted while WS was offline, replayed before reconcile retires missing runs. */
+  bufferedEvents: z.array(SessionEventPushSchema).default([]),
   /** Reconnect reconciliation payload: Hub reconciles live browser tab leases on node registration. */
   activeBrowserLeases: z.array(BrowserTabLeaseSchema).default([]),
   challengeSignature: z.string().min(1),
@@ -148,15 +160,6 @@ export const SessionCancelParamsSchema = z.object({
   reason: z.string().optional(),
 });
 export type SessionCancelParams = z.infer<typeof SessionCancelParamsSchema>;
-
-export const SessionEventPushSchema = z.object({
-  sessionId: z.string().min(1),
-  runId: z.string().min(1),
-  generation: z.number().int().positive(),
-  seq: z.number().int().nonnegative(),
-  event: CanonicalTurnEventSchema,
-});
-export type SessionEventPush = z.infer<typeof SessionEventPushSchema>;
 
 export const HostExecParamsSchema = z.object({
   execId: z.string().min(1),

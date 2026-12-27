@@ -561,6 +561,7 @@ export interface LifecycleServiceFacade {
     healthTimeoutSec: number;
     noRollback: boolean;
     detached: boolean;
+    force?: boolean;
     reportSessionId?: string | null;
     reportBotId?: string | null;
   }): Promise<{

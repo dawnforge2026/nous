@@ -900,16 +900,36 @@ export class TurnService {
     const published: DurableEventBroadcast[] = [];
     const autoDismissed: JobsAutoDismissedNotification[] = [];
     let metricsNotification: SessionMetricsUpdatedNotification | null = null;
+    let skippedReason: string | null = null;
     this.ctx.coreDb.transaction(() => {
       // Re-verify generation inside write lock
       const locked = this.deps.getSession(params.sessionId);
-      if (!locked || params.generation < locked.generation) return;
+      if (!locked || params.generation < locked.generation) {
+        skippedReason = !locked ? "session_not_found" : "stale_generation";
+        return;
+      }
+
+      const ev = params.event;
+      if (ev.type === "done" || ev.type === "error") {
+        const jobRow = this.ctx.coreDb.db
+          .prepare("SELECT state FROM jobs WHERE run_id = ?")
+          .get(params.runId) as { state?: string } | undefined;
+        const jobState = jobRow?.state;
+        const alreadyTerminal =
+          jobState === "succeeded" ||
+          jobState === "failed" ||
+          jobState === "cancelled" ||
+          jobState === "interrupted_unknown" ||
+          (ev.type === "done" && jobState === "checkpointing");
+        if (alreadyTerminal) {
+          skippedReason = "run_already_terminal";
+          return;
+        }
+      }
 
       this.ctx.coreDb.db
         .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
         .run(now, params.runId);
-
-      const ev = params.event;
       switch (ev.type) {
         case "tool_start": {
           const toolCategory: ToolCategory = ev.toolCategory ?? classifyToolCategory(ev.name);
@@ -1354,6 +1374,10 @@ export class TurnService {
           break;
       }
     });
+
+    if (skippedReason) {
+      return { accepted: false, reason: skippedReason };
+    }
 
     for (const evt of published) {
       this.ctx.eventBus.emitDurable(evt);

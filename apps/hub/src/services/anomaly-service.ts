@@ -233,7 +233,7 @@ export class AnomalyService {
       );
     }
 
-    const rawEvents = this.ctx.orchestrator.listSessionEvents(sessionId, { limit: 2000 });
+    const rawEvents = this.ctx.orchestrator.listSessionEvents(sessionId, { tail: 2000 });
     const trajectoryEvents: TrajectoryEventInput[] = rawEvents.map((ev) => ({
       seq: ev.seq,
       turnIndex: ev.turnIndex,

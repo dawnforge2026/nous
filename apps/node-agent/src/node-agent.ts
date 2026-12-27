@@ -106,6 +106,7 @@ import {
   type McpServerConfig,
   type NodeCapabilities,
   type PolicyRejectionRecord,
+  type SessionEventPush,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -187,10 +188,17 @@ export interface NodeAgentOptions {
   reconnectBaseDelayMs?: number;
   /** Timeout in ms for pending ACP approval requests before auto-denying (default 310s, aligned with Hub 300s + grace). */
   approvalTimeoutMs?: number;
+  /** TTL in ms for completed runs retained in the offline durable event buffer awaiting Hub reconnect (default 10m). */
+  offlineBufferTtlMs?: number;
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
 const MAX_FENCED_GENERATIONS = 1024;
+const DEFAULT_OFFLINE_BUFFER_TTL_MS = 10 * 60_000;
+const MAX_BUFFERED_EVENTS_PER_RUN = 256;
+const MAX_BUFFERED_RUNS = 64;
+const MAX_TOTAL_BUFFERED_EVENTS = 1024;
+const MAX_REGISTER_INLINE_BUFFERED_EVENTS = 200;
 
 interface CpuTimesSnapshot {
   idle: number;
@@ -222,6 +230,22 @@ interface ActiveRunState {
   abort: AbortController;
   lastEventSeq: number;
   completion?: Promise<unknown>;
+}
+
+interface BufferedSessionEvent {
+  bufferId: number;
+  priority: WirePriority;
+  params: SessionEventPush;
+  bufferedAt: number;
+}
+
+interface PendingFlushRunState {
+  runId: string;
+  sessionId: string;
+  generation: number;
+  lastEventSeq: number;
+  completedAt: number | null;
+  events: BufferedSessionEvent[];
 }
 
 interface PendingApprovalEntry {
@@ -388,6 +412,10 @@ export class NodeAgent {
   >();
   private readonly adapters = new Map<string, AcpProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRunState>();
+  /** Bounded offline durable event buffer per run, surviving temporary Hub WS disconnects & restarts. */
+  private readonly bufferedRuns = new Map<string, PendingFlushRunState>();
+  private nextBufferId = 1;
+  private readonly inflightRegisterBufferIds = new Set<number>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
   private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -410,6 +438,7 @@ export class NodeAgent {
   private readonly handshakeTimeoutMs: number;
   private readonly reconnectBaseDelayMs: number;
   private readonly approvalTimeoutMs: number;
+  private readonly offlineBufferTtlMs: number;
 
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -447,6 +476,7 @@ export class NodeAgent {
     this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
+    this.offlineBufferTtlMs = Math.max(1_000, opts.offlineBufferTtlMs ?? DEFAULT_OFFLINE_BUFFER_TTL_MS);
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
     this.desktopCua =
       opts.desktopCuaBridge ??
@@ -623,6 +653,8 @@ export class NodeAgent {
     }
     this.rejectPendingApprovals();
     this.fencedGenerations.clear();
+    this.bufferedRuns.clear();
+    this.inflightRegisterBufferIds.clear();
     await this.browser.dispose().catch(() => undefined);
     await this.desktopCua.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
@@ -685,6 +717,9 @@ export class NodeAgent {
       if (msg.id === "register-handshake" && "result" in msg) {
         this.registered = true;
         this.reconnectAttempt = 0;
+        // Hub has already processed all buffered events embedded in `node.register` before
+        // running `reconcileNodeRuns()`, so remove those acknowledged entries from the buffer.
+        this.ackInflightRegisterBufferedEvents();
         const reconcile = (
           msg.result as
             | {
@@ -702,8 +737,14 @@ export class NodeAgent {
           ]);
           if (deadRuns.size > 0) {
             this.rejectPendingApprovals((entry) => deadRuns.has(entry.runId));
+            for (const deadRunId of deadRuns) {
+              this.bufferedRuns.delete(deadRunId);
+            }
           }
         }
+        // Flush any remaining buffered durable events (e.g. events emitted during the handshake
+        // round-trip or overflow beyond inline register cap) in strict chronological order.
+        this.flushRemainingBufferedEvents(ws);
         this.startHeartbeat();
         this.startPingMonitor(ws);
         this.herdrStatusWatcher?.start({ forceFull: true });
@@ -730,6 +771,7 @@ export class NodeAgent {
       if (this.ws !== ws) return;
       this.ws = null;
       this.registered = false;
+      this.inflightRegisterBufferIds.clear();
       this.stopHeartbeatAndPing();
       this.herdrStatusWatcher?.stop();
       this.detachAllPtyStreams();
@@ -804,6 +846,15 @@ export class NodeAgent {
     }
 
     const sig = signNodeChallenge(nonce, this.identity);
+    const { bufferedEvents, overflowPendingRuns } = this.prepareRegisterBufferedEvents();
+    const activeRuns = this.listActiveRuns();
+    const activeRunIds = new Set(activeRuns.map((r) => r.runId));
+    for (const pending of overflowPendingRuns) {
+      if (!activeRunIds.has(pending.runId)) {
+        activeRuns.push(pending);
+        activeRunIds.add(pending.runId);
+      }
+    }
 
     this.sendJson({
       jsonrpc: "2.0",
@@ -820,7 +871,8 @@ export class NodeAgent {
         allowedRoots: this.allowedRoots,
         readOnlyRoots: this.readOnlyRoots,
         ...(this.approvalRules ? { approvalRules: this.approvalRules } : {}),
-        activeRuns: this.listActiveRuns(),
+        activeRuns,
+        ...(bufferedEvents.length > 0 ? { bufferedEvents } : {}),
         activeBrowserLeases: this.browser.listLeases(),
         challengeSignature: sig,
         agentVersion: this.agentVersion,
@@ -935,6 +987,233 @@ export class NodeAgent {
   private sendJson(payload: unknown): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  private isDurableSessionEvent(event: SessionEventPush["event"]): boolean {
+    return !(
+      event.type === "text_delta" ||
+      event.type === "thinking_delta" ||
+      event.type === "step_usage" ||
+      (event.type === "acp_extension" && event.ephemeral === true)
+    );
+  }
+
+  private countTotalBufferedEvents(): number {
+    let total = 0;
+    for (const run of this.bufferedRuns.values()) {
+      total += run.events.length;
+    }
+    return total;
+  }
+
+  private pruneExpiredBufferedRuns(now = Date.now()): void {
+    for (const [runId, entry] of [...this.bufferedRuns.entries()]) {
+      if (entry.events.length === 0) {
+        this.bufferedRuns.delete(runId);
+        continue;
+      }
+      if (entry.completedAt !== null && now - entry.completedAt > this.offlineBufferTtlMs) {
+        this.bufferedRuns.delete(runId);
+      }
+    }
+  }
+
+  private evictOneBufferedEventFromEntry(entry: PendingFlushRunState): boolean {
+    if (entry.events.length === 0) return false;
+    const nonTerminalIdx = entry.events.findIndex(
+      (item) =>
+        item.params.event.type !== "done" &&
+        item.params.event.type !== "error" &&
+        item.params.event.type !== "usage",
+    );
+    if (nonTerminalIdx >= 0) {
+      entry.events.splice(nonTerminalIdx, 1);
+      return true;
+    }
+    entry.events.shift();
+    return true;
+  }
+
+  private enqueueDurableSessionEvent(params: SessionEventPush, priority: WirePriority): void {
+    const now = Date.now();
+    this.pruneExpiredBufferedRuns(now);
+
+    let entry = this.bufferedRuns.get(params.runId);
+    if (!entry) {
+      while (this.bufferedRuns.size >= MAX_BUFFERED_RUNS) {
+        let evicted = false;
+        for (const [candidateId, candidate] of this.bufferedRuns.entries()) {
+          if (candidate.completedAt !== null) {
+            this.bufferedRuns.delete(candidateId);
+            evicted = true;
+            break;
+          }
+        }
+        if (!evicted) {
+          const oldestKey = this.bufferedRuns.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.bufferedRuns.delete(oldestKey);
+        }
+      }
+      entry = {
+        runId: params.runId,
+        sessionId: params.sessionId,
+        generation: params.generation,
+        lastEventSeq: params.seq,
+        completedAt: this.activeRuns.has(params.runId) ? null : now,
+        events: [],
+      };
+      this.bufferedRuns.set(params.runId, entry);
+    }
+
+    entry.lastEventSeq = Math.max(entry.lastEventSeq, params.seq);
+    while (entry.events.length >= MAX_BUFFERED_EVENTS_PER_RUN) {
+      if (!this.evictOneBufferedEventFromEntry(entry)) break;
+    }
+
+    while (this.countTotalBufferedEvents() >= MAX_TOTAL_BUFFERED_EVENTS) {
+      let freed = false;
+      for (const [candidateId, candidate] of this.bufferedRuns.entries()) {
+        if (candidateId !== params.runId && candidate.completedAt !== null) {
+          this.bufferedRuns.delete(candidateId);
+          freed = true;
+          break;
+        }
+      }
+      if (!freed) {
+        for (const candidate of this.bufferedRuns.values()) {
+          if (this.evictOneBufferedEventFromEntry(candidate)) {
+            freed = true;
+            break;
+          }
+        }
+      }
+      if (!freed) break;
+    }
+
+    entry.events.push({
+      bufferId: this.nextBufferId++,
+      priority,
+      params,
+      bufferedAt: now,
+    });
+  }
+
+  private emitSessionEvent(params: SessionEventPush, priority: WirePriority): void {
+    if (!this.isDurableSessionEvent(params.event)) {
+      if (this.isConnected) {
+        this.sendJson({
+          jsonrpc: "2.0",
+          priority,
+          method: "session.event",
+          params,
+        });
+      }
+      return;
+    }
+
+    if (this.isConnected && !this.bufferedRuns.has(params.runId)) {
+      this.sendJson({
+        jsonrpc: "2.0",
+        priority,
+        method: "session.event",
+        params,
+      });
+      return;
+    }
+
+    this.enqueueDurableSessionEvent(params, priority);
+  }
+
+  private prepareRegisterBufferedEvents(): {
+    bufferedEvents: SessionEventPush[];
+    overflowPendingRuns: ActiveRunReport[];
+  } {
+    this.pruneExpiredBufferedRuns(Date.now());
+    this.inflightRegisterBufferIds.clear();
+
+    const allItems: Array<{ run: PendingFlushRunState; item: BufferedSessionEvent }> = [];
+    for (const run of this.bufferedRuns.values()) {
+      for (const item of run.events) {
+        allItems.push({ run, item });
+      }
+    }
+    allItems.sort((a, b) => a.item.bufferId - b.item.bufferId);
+
+    const inlineSlice = allItems.slice(0, MAX_REGISTER_INLINE_BUFFERED_EVENTS);
+    const overflowSlice = allItems.slice(MAX_REGISTER_INLINE_BUFFERED_EVENTS);
+
+    for (const entry of inlineSlice) {
+      this.inflightRegisterBufferIds.add(entry.item.bufferId);
+    }
+
+    const overflowRunMap = new Map<string, ActiveRunReport>();
+    for (const entry of overflowSlice) {
+      if (!overflowRunMap.has(entry.run.runId)) {
+        overflowRunMap.set(entry.run.runId, {
+          runId: entry.run.runId,
+          sessionId: entry.run.sessionId,
+          generation: entry.run.generation,
+          lastEventSeq: entry.run.lastEventSeq,
+        });
+      }
+    }
+
+    return {
+      bufferedEvents: inlineSlice.map((entry) => entry.item.params),
+      overflowPendingRuns: [...overflowRunMap.values()],
+    };
+  }
+
+  private ackInflightRegisterBufferedEvents(): void {
+    if (this.inflightRegisterBufferIds.size === 0) return;
+    for (const [runId, run] of [...this.bufferedRuns.entries()]) {
+      run.events = run.events.filter((item) => !this.inflightRegisterBufferIds.has(item.bufferId));
+      if (run.events.length === 0) {
+        this.bufferedRuns.delete(runId);
+      }
+    }
+    this.inflightRegisterBufferIds.clear();
+  }
+
+  private flushRemainingBufferedEvents(ws: WebSocket): void {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || !this.registered) return;
+    this.pruneExpiredBufferedRuns(Date.now());
+
+    const remaining: Array<{ runId: string; item: BufferedSessionEvent }> = [];
+    for (const [runId, run] of this.bufferedRuns.entries()) {
+      for (const item of run.events) {
+        remaining.push({ runId, item });
+      }
+    }
+    remaining.sort((a, b) => a.item.bufferId - b.item.bufferId);
+
+    const sentIds = new Set<number>();
+    for (const { item } of remaining) {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) break;
+      try {
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            priority: item.priority,
+            method: "session.event",
+            params: item.params,
+          }),
+        );
+        sentIds.add(item.bufferId);
+      } catch {
+        break;
+      }
+    }
+
+    if (sentIds.size > 0) {
+      for (const [runId, run] of [...this.bufferedRuns.entries()]) {
+        run.events = run.events.filter((item) => !sentIds.has(item.bufferId));
+        if (run.events.length === 0) {
+          this.bufferedRuns.delete(runId);
+        }
+      }
     }
   }
 
@@ -1091,11 +1370,8 @@ export class NodeAgent {
                       outboundEvent.type === "provider_failover"
                     ? "normal"
                     : "stream";
-                this.sendJson({
-                  jsonrpc: "2.0",
-                  priority: wirePriority,
-                  method: "session.event",
-                  params: {
+                this.emitSessionEvent(
+                  {
                     sessionId: parsed.sessionId,
                     runId: parsed.runId,
                     generation: parsed.generation,
@@ -1103,7 +1379,8 @@ export class NodeAgent {
                     event: outboundEvent,
                     ...(outboundEvent.type === "done" && isManagedWorktree ? { worktreePath: parsed.cwd } : {}),
                   },
-                });
+                  wirePriority,
+                );
               },
               onApprovalRequest: async (req) => {
                 const verdict = evaluateAcpPermissionRequest({
@@ -1227,11 +1504,8 @@ export class NodeAgent {
                   ? Math.max(mutatingToolCallIds.size, err.mutatingToolCalls)
                   : mutatingToolCallIds.size;
               runState.lastEventSeq++;
-              this.sendJson({
-                jsonrpc: "2.0",
-                priority: "normal",
-                method: "session.event",
-                params: {
+              this.emitSessionEvent(
+                {
                   sessionId: parsed.sessionId,
                   runId: parsed.runId,
                   generation: parsed.generation,
@@ -1249,11 +1523,16 @@ export class NodeAgent {
                     mutatingToolCalls,
                   },
                 },
-              });
+                "normal",
+              );
             })
             .finally(() => {
               this.rejectPendingApprovals((entry) => entry.runId === parsed.runId);
               this.activeRuns.delete(parsed.runId);
+              const buffered = this.bufferedRuns.get(parsed.runId);
+              if (buffered) {
+                buffered.completedAt = Date.now();
+              }
             });
           return;
         }
@@ -1300,6 +1579,15 @@ export class NodeAgent {
             ) {
               run.abort.abort();
               cancelled++;
+            }
+          }
+          for (const [bufferedRunId, buffered] of [...this.bufferedRuns.entries()]) {
+            if (
+              buffered.sessionId === parsed.sessionId &&
+              buffered.generation < parsed.newGeneration &&
+              (!parsed.runId || buffered.runId === parsed.runId)
+            ) {
+              this.bufferedRuns.delete(bufferedRunId);
             }
           }
           if (parsed.reason === "session_deleted" || parsed.reason === "bot_deleted") {

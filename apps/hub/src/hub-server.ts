@@ -400,7 +400,26 @@ export class HubServer {
       updateFetch: opts.updateFetch,
     });
 
-    const hmacSecret = opts.hmacSecret ?? randomUUID();
+    // Core SQLite database initialized before deriving hmacSecret so file-backed Hubs
+    // persist a stable `hub_hmac_secret` across restarts (keeping active MCP tokens valid).
+    this.coreDb = new CoreDatabase(opts.dbPath);
+
+    let hmacSecret: string;
+    if (opts.hmacSecret) {
+      hmacSecret = opts.hmacSecret;
+    } else if (opts.dbPath !== ":memory:") {
+      const generated = randomUUID();
+      this.coreDb.db
+        .prepare("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('hub_hmac_secret', ?)")
+        .run(generated);
+      const row = this.coreDb.db
+        .prepare("SELECT value FROM schema_meta WHERE key = 'hub_hmac_secret'")
+        .get() as { value?: string } | undefined;
+      hmacSecret = row?.value && row.value.trim().length > 0 ? row.value : generated;
+    } else {
+      hmacSecret = randomUUID();
+    }
+
     this.apiToken = opts.apiToken ?? process.env.NOUS_API_TOKEN ?? generateApiToken();
     this.cookieSecret = `${hmacSecret}:nous-session-cookie`;
     this.internalRelayDispatchSecret = randomBytes(32).toString("hex");
@@ -422,7 +441,6 @@ export class HubServer {
     }
 
     // Core engine singletons
-    this.coreDb = new CoreDatabase(opts.dbPath);
     this.eventBus = new CoreEventBus();
     this.orchestrator = new CoreOrchestrator(this.coreDb, this.eventBus, {
       ...(opts.generateContinuityBrief

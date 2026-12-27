@@ -710,6 +710,124 @@ describe("@nous/web cockpit utilities", () => {
     expect(formatToolPayload('{"ok":true,"count":2}')).toBe('{\n  "ok": true,\n  "count": 2\n}');
   });
 
+  it("honors authoritative backend toolCategory in describeToolCall & buildConversationTimeline and never classifies update_steps as shell", () => {
+    const multiLinePython = [
+      "python3 - <<'PY'",
+      "import os",
+      "files = os.listdir('.')",
+      "data = open('foo.txt').read()",
+      "st = os.stat('foo.txt')",
+      "print(len(files), len(data), st.st_size)",
+      "PY",
+    ].join("\n");
+
+    // (a) Multi-line python3 script containing list/read/stat with toolCategory="shell" -> exec / 执行命令
+    const shellWithCat = describeToolCall(multiLinePython, {}, "shell");
+    expect(shellWithCat.category).toBe("exec");
+    expect(shellWithCat.label).toBe("执行命令");
+
+    // Even without toolCategory, multi-line python script must not be hijacked by body keywords
+    const shellNoCat = describeToolCall(multiLinePython, {});
+    expect(shellNoCat.category).toBe("exec");
+    expect(shellNoCat.label).toBe("执行命令");
+
+    // (b) ACP file-read title `File <path>` with toolCategory="file_read" -> read / 读取与检索
+    const fileReadWithCat = describeToolCall(
+      "File ../../mcp/nous-hub_abc12345/nous_ask_decision.json",
+      {},
+      "file_read",
+    );
+    expect(fileReadWithCat.category).toBe("read");
+    expect(fileReadWithCat.label).toBe("读取与检索");
+
+    // Fallback without toolCategory also recognizes `^File\s+` as read
+    const fileReadNoCat = describeToolCall(
+      "File ../../mcp/nous-hub_abc12345/nous_ask_decision.json",
+      {},
+    );
+    expect(fileReadNoCat.category).toBe("read");
+    expect(fileReadNoCat.label).toBe("读取与检索");
+
+    // (c) `Run update_steps` / `update_steps` MUST NOT render as exec / 执行命令 (even if legacy event has toolCategory="shell")
+    for (const rawName of ["Run update_steps", "update_steps", "todo_write", "update_plan"]) {
+      const noCat = describeToolCall(rawName, {});
+      expect(noCat.category).not.toBe("exec");
+      expect(noCat.label).not.toBe("执行命令");
+      expect(noCat.label).toBe("更新计划");
+
+      const legacyShellCat = describeToolCall(rawName, {}, "shell");
+      expect(legacyShellCat.category).not.toBe("exec");
+      expect(legacyShellCat.label).not.toBe("执行命令");
+      expect(legacyShellCat.label).toBe("更新计划");
+    }
+
+    // (d) buildConversationTimeline passes payload.toolCategory into describeToolCall
+    const turns = buildConversationTimeline([
+      {
+        seq: 1,
+        eventId: "ev_u1",
+        sessionId: "sess_cat_1",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "inspect" },
+        createdAt: 1000,
+      },
+      {
+        seq: 2,
+        eventId: "ev_t1",
+        sessionId: "sess_cat_1",
+        turnIndex: 1,
+        generation: 1,
+        kind: "tool_call",
+        payload: {
+          callId: "c1",
+          name: multiLinePython,
+          input: {},
+          toolCategory: "shell",
+        },
+        createdAt: 1001,
+      },
+      {
+        seq: 3,
+        eventId: "ev_t2",
+        sessionId: "sess_cat_1",
+        turnIndex: 1,
+        generation: 1,
+        kind: "tool_call",
+        payload: {
+          callId: "c2",
+          name: "File ../../mcp/nous-hub_abc12345/nous_ask_decision.json",
+          input: {},
+          toolCategory: "file_read",
+        },
+        createdAt: 1002,
+      },
+      {
+        seq: 4,
+        eventId: "ev_t3",
+        sessionId: "sess_cat_1",
+        turnIndex: 1,
+        generation: 1,
+        kind: "tool_call",
+        payload: {
+          callId: "c3",
+          name: "Run update_steps",
+          input: {},
+          toolCategory: "other",
+        },
+        createdAt: 1003,
+      },
+    ]);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.tools[0]?.category).toBe("exec");
+    expect(turns[0]!.tools[0]?.label).toBe("执行命令");
+    expect(turns[0]!.tools[1]?.category).toBe("read");
+    expect(turns[0]!.tools[1]?.label).toBe("读取与检索");
+    expect(turns[0]!.tools[2]?.category).toBe("other");
+    expect(turns[0]!.tools[2]?.label).toBe("更新计划");
+  });
+
   it("PR #17 P1-13: splitUnifiedDiffByFile handles .ets, spaces, CJK, renames, and binary files + DiffFile compatibility", () => {
     const complexDiff = [
       "diff --git a/entry/src/main/ets/pages/Index Page.ets b/entry/src/main/ets/pages/Index Page.ets",

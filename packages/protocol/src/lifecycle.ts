@@ -96,6 +96,7 @@ export const LifecycleRestartRequestSchema = z.object({
   profile: z.string().trim().min(1).optional(),
   target: LifecycleTargetSchema.default("all"),
   detached: z.boolean().default(true),
+  force: z.boolean().default(false),
   reportSessionId: z.string().trim().min(1).optional(),
   reportBotId: z.string().trim().min(1).optional(),
   healthTimeoutSec: z.number().int().min(1).max(600).default(30),
@@ -112,6 +113,7 @@ export const LifecycleUpgradeRequestSchema = z
     installDir: z.string().trim().min(1).max(1024).optional(),
     detached: z.boolean().default(true),
     noRollback: z.boolean().default(false),
+    force: z.boolean().default(false),
     reportSessionId: z.string().trim().min(1).optional(),
     reportBotId: z.string().trim().min(1).optional(),
     healthTimeoutSec: z.number().int().min(1).max(600).default(30),
@@ -130,6 +132,7 @@ export const LifecycleManageToolInputSchema = z
     fromLocal: z.string().trim().min(1).max(1024).optional(),
     healthTimeoutSec: z.number().int().min(1).max(600).default(30),
     noRollback: z.boolean().default(false),
+    force: z.boolean().default(false),
   })
   .superRefine((v, ctx) => {
     if (v.action === "upgrade") {

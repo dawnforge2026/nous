@@ -400,6 +400,10 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
     });
     expect((await restartAgain).text).toContain("L2_APPROVAL_REJECTED");
 
+    // Settle the simulated MCP-only `maintSess` turn back to idle before testing another session's
+    // `allow_l1` upgrade override (so the active-sibling-session guard doesn't block `autoUpgradeSess`).
+    hub.coreDb.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(maintSess.id);
+
     // 2e. Opted-in Bot with `ruleOverrides: { "hub_tool:nous_lifecycle_manage": "allow_l1" }` executes directly at L1!
     const autoUpgradeBot = hub.orchestrator.createBot({
       name: "MaintAutoUpgradeBot",

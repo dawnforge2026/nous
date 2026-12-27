@@ -306,7 +306,11 @@ export function extractDelegatedChildIdsFromEvents(
         remoteCallIds.add(callId);
         continue;
       }
-      const desc = describeToolCall(name, p.input);
+      const desc = describeToolCall(
+        name,
+        p.input,
+        typeof p.toolCategory === "string" ? p.toolCategory : undefined,
+      );
       const isDelegateTool = desc.category === "delegate" || /delegate|session_send/i.test(name);
       if (isDelegateTool) {
         delegateCallIds.add(callId);

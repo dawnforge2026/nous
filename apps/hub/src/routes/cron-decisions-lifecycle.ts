@@ -10,6 +10,7 @@ import {
   type DecisionStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { ActiveSessionsRunningError } from "../services/lifecycle-service.js";
 import { DismissFailedJobsBodySchema } from "../utils/http-helpers.js";
 
 export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext): void {
@@ -47,39 +48,69 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
   });
 
   app.post("/api/v1/lifecycle/restart", async (c) => {
-    const raw = await c.req.json().catch(() => ({}));
-    const input = LifecycleRestartRequestSchema.parse(raw);
-    const receipt = await ctx.services.lifecycle.launchLifecycleOperation({
-      action: "restart",
-      profile: input.profile,
-      target: input.target,
-      healthTimeoutSec: input.healthTimeoutSec,
-      noRollback: false,
-      detached: input.detached,
-      reportSessionId: input.reportSessionId ?? null,
-      reportBotId: input.reportBotId ?? null,
-    });
-    return c.json(receipt, 202);
+    try {
+      const raw = await c.req.json().catch(() => ({}));
+      const input = LifecycleRestartRequestSchema.parse(raw);
+      const receipt = await ctx.services.lifecycle.launchLifecycleOperation({
+        action: "restart",
+        profile: input.profile,
+        target: input.target,
+        healthTimeoutSec: input.healthTimeoutSec,
+        noRollback: false,
+        detached: input.detached,
+        force: input.force,
+        reportSessionId: input.reportSessionId ?? null,
+        reportBotId: input.reportBotId ?? null,
+      });
+      return c.json(receipt, 202);
+    } catch (err) {
+      if (err instanceof ActiveSessionsRunningError) {
+        return c.json(
+          {
+            error: err.code,
+            message: err.message,
+            activeSessions: err.activeSessions,
+          },
+          409,
+        );
+      }
+      throw err;
+    }
   });
 
   app.post("/api/v1/lifecycle/upgrade", async (c) => {
-    const raw = await c.req.json().catch(() => ({}));
-    const input = LifecycleUpgradeRequestSchema.parse(raw);
-    const receipt = await ctx.services.lifecycle.launchLifecycleOperation({
-      action: "upgrade",
-      profile: input.profile,
-      target: input.target,
-      fromRelease: input.fromRelease,
-      fromLocal: input.fromLocal,
-      releaseBaseUrl: input.releaseBaseUrl,
-      installDir: input.installDir,
-      healthTimeoutSec: input.healthTimeoutSec,
-      noRollback: input.noRollback,
-      detached: input.detached,
-      reportSessionId: input.reportSessionId ?? null,
-      reportBotId: input.reportBotId ?? null,
-    });
-    return c.json(receipt, 202);
+    try {
+      const raw = await c.req.json().catch(() => ({}));
+      const input = LifecycleUpgradeRequestSchema.parse(raw);
+      const receipt = await ctx.services.lifecycle.launchLifecycleOperation({
+        action: "upgrade",
+        profile: input.profile,
+        target: input.target,
+        fromRelease: input.fromRelease,
+        fromLocal: input.fromLocal,
+        releaseBaseUrl: input.releaseBaseUrl,
+        installDir: input.installDir,
+        healthTimeoutSec: input.healthTimeoutSec,
+        noRollback: input.noRollback,
+        detached: input.detached,
+        force: input.force,
+        reportSessionId: input.reportSessionId ?? null,
+        reportBotId: input.reportBotId ?? null,
+      });
+      return c.json(receipt, 202);
+    } catch (err) {
+      if (err instanceof ActiveSessionsRunningError) {
+        return c.json(
+          {
+            error: err.code,
+            message: err.message,
+            activeSessions: err.activeSessions,
+          },
+          409,
+        );
+      }
+      throw err;
+    }
   });
 
   // Structured Decision Cards API (`nous_ask_decision`)
@@ -281,31 +312,95 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
         return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${session.botId}` }, 404);
       }
 
-      const recentEvents = ctx.orchestrator.listSessionEvents(session.id, 100);
-      let lastUserPrompt: string | null = null;
-      let lastArtifacts: unknown[] | undefined;
-      for (let i = recentEvents.length - 1; i >= 0; i--) {
-        const ev = recentEvents[i];
-        if (ev && (ev.kind === "user_msg" || ev.kind === "child_report")) {
+      // Walk backward from the tail using `beforeSeq` pagination so sessions with >100 events
+      // (or a single failed turn with >100 tool calls) always locate the true failed turn's prompt.
+      const PAGE_SIZE = 200;
+      const MAX_PAGES = 50;
+      let targetTurnIndex: number | null = null;
+      let exactMatch: { prompt: string; artifacts?: unknown[] } | null = null;
+      let fallbackAtOrBeforeJob: { prompt: string; artifacts?: unknown[] } | null = null;
+      let fallbackLatest: { prompt: string; artifacts?: unknown[] } | null = null;
+      const jobCutoffAt = job.finishedAt ?? Number.MAX_SAFE_INTEGER;
+      let beforeSeq: number | undefined;
+
+      for (let page = 0; page < MAX_PAGES; page += 1) {
+        const chunk =
+          beforeSeq === undefined
+            ? ctx.orchestrator.listSessionEvents(session.id, { tail: PAGE_SIZE })
+            : ctx.orchestrator.listSessionEvents(session.id, { beforeSeq, limit: PAGE_SIZE });
+        if (chunk.length === 0) break;
+
+        let earliestCreatedAtInChunk = Number.MAX_SAFE_INTEGER;
+        for (let i = chunk.length - 1; i >= 0; i -= 1) {
+          const ev = chunk[i];
+          if (!ev) continue;
+          if (ev.createdAt < earliestCreatedAtInChunk) {
+            earliestCreatedAtInChunk = ev.createdAt;
+          }
           const payload =
             ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
               ? (ev.payload as Record<string, unknown>)
               : null;
-          const rawText =
-            typeof payload?.text === "string"
-              ? payload.text
-              : typeof payload?.userPrompt === "string"
-                ? payload.userPrompt
-                : "";
-          if (rawText.trim().length > 0) {
-            lastUserPrompt = rawText;
-            if (Array.isArray(payload?.artifacts) && payload.artifacts.length > 0) {
-              lastArtifacts = payload.artifacts;
+
+          if (
+            targetTurnIndex === null &&
+            typeof payload?.runId === "string" &&
+            payload.runId === job.runId
+          ) {
+            targetTurnIndex = ev.turnIndex;
+          }
+
+          if (ev.kind === "user_msg" || ev.kind === "child_report") {
+            const rawText =
+              typeof payload?.text === "string"
+                ? payload.text
+                : typeof payload?.userPrompt === "string"
+                  ? payload.userPrompt
+                  : "";
+            if (rawText.trim().length === 0) continue;
+            const candidate = {
+              prompt: rawText,
+              ...(Array.isArray(payload?.artifacts) && payload.artifacts.length > 0
+                ? { artifacts: payload.artifacts }
+                : {}),
+            };
+            if (!fallbackLatest) {
+              fallbackLatest = candidate;
             }
-            break;
+            if (!fallbackAtOrBeforeJob && ev.createdAt <= jobCutoffAt) {
+              fallbackAtOrBeforeJob = candidate;
+            }
+            const matchesJobTimestamp =
+              ev.createdAt === job.createdAt && ev.generation === job.generation;
+            const matchesJobTurn =
+              targetTurnIndex !== null &&
+              ev.turnIndex === targetTurnIndex &&
+              ev.generation === job.generation;
+            if (matchesJobTimestamp || matchesJobTurn) {
+              exactMatch = candidate;
+              break;
+            }
           }
         }
+
+        if (exactMatch) break;
+        if (
+          fallbackAtOrBeforeJob &&
+          targetTurnIndex === null &&
+          earliestCreatedAtInChunk < job.createdAt - 60_000
+        ) {
+          break;
+        }
+        const nextBeforeSeq = chunk[0]?.seq;
+        if (nextBeforeSeq === undefined || nextBeforeSeq <= 1 || chunk.length < PAGE_SIZE) {
+          break;
+        }
+        beforeSeq = nextBeforeSeq;
       }
+
+      const resolvedPrompt = exactMatch ?? fallbackAtOrBeforeJob ?? fallbackLatest;
+      const lastUserPrompt = resolvedPrompt?.prompt ?? null;
+      const lastArtifacts = resolvedPrompt?.artifacts;
 
       if (!lastUserPrompt) {
         return c.json(
