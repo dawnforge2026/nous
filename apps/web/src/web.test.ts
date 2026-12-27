@@ -2416,8 +2416,11 @@ describe("@nous/web cockpit utilities", () => {
     // 5. P2 #2 (ConversationStage): topbar title button hugs text cleanly without stretching gap before ↻N rollover badge
     const titleBtnIdx = stageSrc.indexOf('className="nous-chat-topbar-title"');
     expect(titleBtnIdx).toBeGreaterThan(-1);
-    const titleBtnSlice = stageSrc.slice(titleBtnIdx, titleBtnIdx + 650);
+    const titleBtnEnd = stageSrc.indexOf("</button>", titleBtnIdx);
+    expect(titleBtnEnd).toBeGreaterThan(titleBtnIdx);
+    const titleBtnSlice = stageSrc.slice(titleBtnIdx, titleBtnEnd);
     expect(titleBtnSlice).toContain('flex: "0 1 auto"');
+    expect(titleBtnSlice).toContain("minWidth: 72");
     expect(titleBtnSlice).toContain("minWidth: 0");
   });
 
@@ -3554,7 +3557,7 @@ describe("@nous/web cockpit utilities", () => {
     expect(appBundle).toContain("handleSeamlessSessionRollover(");
   });
 
-  it("ConversationHeader prevents title squeeze and refresh-title label wrapping overlap in narrow 3-pane layouts", () => {
+  it("ConversationHeader prevents title squeeze and refresh-title label wrapping overlap in narrow 2-pane and 3-pane layouts", () => {
     const srcRoot = dirname(fileURLToPath(import.meta.url));
     const headerSrc = readFileSync(
       join(srcRoot, "components", "conversation", "ConversationHeader.tsx"),
@@ -3562,22 +3565,34 @@ describe("@nous/web cockpit utilities", () => {
     );
     const cssSrc = readFileSync(join(srcRoot, "styles", "index.css"), "utf8");
 
-    // 1. Refresh title button enforces nowrap and uses container-query class (not viewport `hidden lg:inline`)
+    // 1. Refresh title button is always compact icon-only with Sparkles + full tooltip (no wide inline text)
     const refreshBtnIdx = headerSrc.indexOf('data-testid="refresh-title-from-goal-btn"');
     expect(refreshBtnIdx).toBeGreaterThan(-1);
     const refreshBtnEnd = headerSrc.indexOf("</button>", refreshBtnIdx);
     expect(refreshBtnEnd).toBeGreaterThan(refreshBtnIdx);
     const refreshBtnSlice = headerSrc.slice(refreshBtnIdx, refreshBtnEnd);
     expect(refreshBtnSlice).toContain('whiteSpace: "nowrap"');
-    expect(refreshBtnSlice).toContain('className="nous-chat-topbar-refresh-label"');
+    expect(refreshBtnSlice).toContain("<Sparkles");
+    expect(refreshBtnSlice).toContain("aria-label=");
+    expect(refreshBtnSlice).toContain("title=");
     expect(refreshBtnSlice).not.toContain("hidden lg:inline");
+    expect(refreshBtnSlice).not.toContain("<span");
 
-    // 2. Container query hides `.nous-chat-topbar-refresh-label` cleanly under 860px topbar width
+    // 2. Verbose topbar button labels use container-query `.nous-chat-topbar-btn-label` (not viewport `hidden sm:inline`)
+    expect(headerSrc).toContain('className="nous-chat-topbar-btn-label"');
+    expect(headerSrc).not.toContain("hidden sm:inline");
+
+    // 3. Container queries collapse button labels <=1020px (2-pane) and secondary actions <=820px (3-pane)
     expect(cssSrc).toMatch(
-      /@container\s+chat-topbar\s*\(max-width:\s*860px\)\s*\{[\s\S]*?\.nous-chat-topbar-refresh-label\s*\{[\s\S]*?display:\s*none/,
+      /@container\s+chat-topbar\s*\(max-width:\s*1020px\)\s*\{[\s\S]*?\.nous-chat-topbar-btn-label\s*\{[\s\S]*?display:\s*none/,
+    );
+    expect(cssSrc).toMatch(
+      /@container\s+chat-topbar\s*\(max-width:\s*820px\)\s*\{[\s\S]*?\.nous-chat-topbar-secondary\s*\{[\s\S]*?display:\s*none/,
     );
 
-    // 3. Title & subtitle rows enforce bounded height / overflow / minWidth: 0 so they never collide vertically
+    // 4. Title column & button enforce readable minimum widths and bounded single-line geometry
+    expect(headerSrc).toContain("minWidth: 140");
+    expect(headerSrc).toContain("minWidth: 72");
     expect(headerSrc).toContain('flexDirection: "column"');
     expect(headerSrc).toContain("height: 22");
     expect(headerSrc).toContain('overflow: "hidden"');
