@@ -18,6 +18,27 @@ import {
 } from "../utils/updates.js";
 import { WebBundleLimitError } from "../web-bundle.js";
 
+function isClientStreamAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: string; message?: string };
+  if (e.name === "AbortError") return true;
+  if (
+    e.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    e.code === "ECONNRESET" ||
+    e.code === "EPIPE" ||
+    e.code === "ABORT_ERR"
+  ) {
+    return true;
+  }
+  const msg = (e.message ?? "").toLowerCase();
+  return (
+    msg.includes("aborted") ||
+    msg.includes("premature close") ||
+    msg.includes("socket hang up") ||
+    msg.includes("terminated")
+  );
+}
+
 export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void {
   app.get("/api/v1/auth/status", (c) => c.json({ authenticated: true }));
 
@@ -248,9 +269,29 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
           }
           chunks.push(value);
         }
+      } catch (err) {
+        if (c.req.raw.signal.aborted || isClientStreamAbortError(err)) {
+          return c.json(
+            {
+              error: "UPLOAD_ABORTED",
+              message: "Client aborted artifact upload",
+            },
+            408,
+          );
+        }
+        throw err;
       } finally {
         reader.releaseLock();
       }
+    }
+    if (c.req.raw.signal.aborted) {
+      return c.json(
+        {
+          error: "UPLOAD_ABORTED",
+          message: "Client aborted artifact upload",
+        },
+        408,
+      );
     }
     const buf = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
 

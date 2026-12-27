@@ -96,6 +96,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.security.csp).toContain("default-src 'self'");
     expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
     expect(conf.app.security.csp).toContain("img-src 'self' http: https: data: blob:");
+    expect(conf.app.security.csp).toContain("media-src 'self' http: https: blob: data:;");
     // Parent window MUST keep strict script-src 'self' (never unsafe-inline)
     expect(conf.app.security.csp).toContain("script-src 'self';");
     expect(conf.app.security.csp).toContain(

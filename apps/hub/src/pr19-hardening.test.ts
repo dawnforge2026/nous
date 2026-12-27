@@ -2,7 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelAdapter } from "@nous/channel-sdk";
 import { CONTROL_OUTBOX_MAX_ATTEMPTS, OUTBOX_MAX_BACKOFF_MS } from "@nous/core-engine";
 import type { OutboundResponse } from "@nous/protocol";
@@ -684,6 +684,37 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
     });
     const over50MiBRes = await hubDefault.app.request(over50MiBReq);
     expect(over50MiBRes.status).toBe(413);
+
+    // Client-aborted streaming upload returns 408 cleanly without unhandled 500 error log noise
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const abortCtrl = new AbortController();
+      const abortedStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          abortCtrl.abort();
+          const abortErr = new Error("Premature close");
+          (abortErr as Error & { code?: string }).code = "ERR_STREAM_PREMATURE_CLOSE";
+          controller.error(abortErr);
+        },
+      });
+      const abortedReq = new Request("http://127.0.0.1/api/v1/artifacts", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${hubDefault.apiToken}`,
+          "content-type": "video/quicktime",
+        },
+        body: abortedStream,
+        signal: abortCtrl.signal,
+        duplex: "half",
+      });
+      const abortedRes = await hubDefault.app.request(abortedReq);
+      expect(abortedRes.status).toBe(408);
+      expect(((await abortedRes.json()) as { error: string }).error).toBe("UPLOAD_ABORTED");
+      expect(consoleErrSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrSpy.mockRestore();
+    }
   });
 
   it("[BE-P0-5] enforces cross-session scope on nous_session_status and strict L0 isolation on knowledge & workstream MCP tools", async () => {
