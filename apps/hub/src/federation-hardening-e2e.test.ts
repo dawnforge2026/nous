@@ -33,14 +33,20 @@ async function waitForCondition(
 }
 
 describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness Reconciler", () => {
-  const cleanups: Array<() => Promise<void> | void> = [];
+  const hubCleanups: Array<() => Promise<void> | void> = [];
+  const socketCleanups: Array<() => Promise<void> | void> = [];
+  const dirCleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
-    for (const fn of cleanups.splice(0).reverse()) {
-      try {
-        await fn();
-      } catch {
-        // ignore cleanup errors
+    // Stop Hub servers first (reverse start order: caller Hub A before peer Hub B)
+    // before terminating mock node sockets and removing temporary SQLite directories.
+    for (const queue of [hubCleanups, socketCleanups, dirCleanups]) {
+      for (const fn of queue.splice(0).reverse()) {
+        try {
+          await fn();
+        } catch {
+          // ignore cleanup errors
+        }
       }
     }
   });
@@ -51,7 +57,7 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
       `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     );
     mkdirSync(dir, { recursive: true });
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    dirCleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     return dir;
   }
 
@@ -76,7 +82,7 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
     const runTurns: RunTurnInvocation[] = [];
     const seqByRun = new Map<string, number>();
     const ws = new WebSocket(opts.wsUrl);
-    cleanups.push(() => {
+    socketCleanups.push(() => {
       try {
         ws.terminate();
       } catch {
@@ -204,7 +210,7 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
       federationLivenessIntervalMs: 0,
     });
     const startedB = await hubB.start();
-    cleanups.push(() => hubB.stop());
+    hubCleanups.push(() => hubB.stop());
 
     const remoteCancelsReceived: Array<{ url: string; method: string; auth: string | null; body: string }> = [];
     const spyingFetch: typeof fetch = async (input, init) => {
@@ -253,7 +259,7 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
       federationLivenessIntervalMs: 0,
     });
     const startedA = await hubA.start();
-    cleanups.push(() => hubA.stop());
+    hubCleanups.push(() => hubA.stop());
 
     const remoteNodeCancelCalls: Array<Record<string, unknown>> = [];
     await connectMockAcpNode({
@@ -381,7 +387,7 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
       federationLivenessIntervalMs: 0,
     });
     const startedB = await hubB.start();
-    cleanups.push(() => hubB.stop());
+    hubCleanups.push(() => hubB.stop());
 
     const hubA = new HubServer({
       host: "127.0.0.1",
@@ -413,7 +419,7 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
       federationLivenessIntervalMs: 0,
     });
     const startedA = await hubA.start();
-    cleanups.push(() => hubA.stop());
+    hubCleanups.push(() => hubA.stop());
 
     const nodeATurns: RunTurnInvocation[] = [];
     await connectMockAcpNode({
@@ -561,6 +567,10 @@ describe("@nous/hub: Cross-Hub Federation Cancel Propagation & Orphan Liveness R
 
     // Parent session wakes cleanly with both Track A & Track B in the wait_all batch update!
     await waitForCondition(() => nodeATurns.length === 1, { label: "parent woken by reconciler" });
+    await waitForCondition(
+      () => hubA.orchestrator.getSession(parentSess.id)?.status === "idle",
+      { label: "woken parent turn settled idle" },
+    );
     expect(nodeATurns[0]!.sessionId).toBe(parentSess.id);
     expect(nodeATurns[0]!.userPrompt).toContain("[EXTERNAL_DELEGATION_UPDATE]");
     expect(nodeATurns[0]!.userPrompt).toContain("Track A");

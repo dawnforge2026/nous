@@ -2309,6 +2309,37 @@ describe("@nous/core-engine", () => {
     db.close();
   });
 
+  it("suppresses post-stop DB writes and database-not-open rejections when OutboxWorker stops mid-drain", async () => {
+    const { db, orch, bot } = setupEngine();
+    const sess = orch.createSession({ botId: bot.id });
+
+    let rejectInflight!: (err: Error) => void;
+    let handlerStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      handlerStarted = resolve;
+    });
+
+    const worker = new OutboxWorker(orch, { pollIntervalMs: 10 });
+    worker.register("node.cancel", () => {
+      handlerStarted();
+      return new Promise((_, reject) => {
+        rejectInflight = reject;
+      });
+    });
+
+    orch.cancelSessionTree(sess.id);
+    worker.start();
+    await startedPromise;
+
+    // Begin stopping while handler is still in flight; reject handler right after DB closes
+    const stopPromise = worker.stop();
+    db.close();
+    rejectInflight(new Error("socket closed during teardown"));
+
+    await expect(stopPromise).resolves.toBeUndefined();
+    await expect(worker.drainLane("control")).resolves.toBe(0);
+  });
+
   it("PR #19 [BE-NEW-P1-6]: holds intermediate post-flush wait_all_or_error success reports in peekPendingChildReports({ readyOnly: true }) until all children complete", () => {
     const { db, orch, bot } = setupEngine();
 

@@ -1287,7 +1287,7 @@ export class HubServer {
     this.ctx.services.lifecycle.stopTimers();
     this.ctx.services.federation.stopLivenessReconciler();
     this.cron.stop();
-    this.outbox.stop();
+    void this.outbox.stop();
     this.unsubscribeHookBus();
     this.unsubscribeSessionHooks();
     this.unsubscribeBus();
@@ -1330,6 +1330,7 @@ export class HubServer {
       await new Promise<void>((r) => this.server!.close(() => r()));
       this.server = null;
     }
+    await this.outbox.waitForIdle(1_000);
     this.coreDb.close();
     for (const dir of this.ephemeralTempDirs.splice(0)) {
       try {
