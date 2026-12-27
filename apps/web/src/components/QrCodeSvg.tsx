@@ -399,20 +399,27 @@ export function encodeQrMatrix(text: string): QrMatrix {
       }
     }
 
-    // Write format info bits for this mask
+    // Write format info bits per ISO/IEC 18004 Section 7.9 / Figure 25 (MSB bit 14 first, LSB bit 0 last)
     const fmt = computeFormatBitsL(mask);
     for (let i = 0; i <= 5; i += 1) {
-      cand[8 * size + i] = (fmt >>> i) & 1;
-      cand[(size - 1 - i) * size + 8] = (fmt >>> i) & 1;
+      const bit = (fmt >>> (14 - i)) & 1;
+      cand[8 * size + i] = bit;
+      cand[(size - 1 - i) * size + 8] = bit;
     }
-    cand[8 * size + 7] = (fmt >>> 6) & 1;
-    cand[(size - 7) * size + 8] = (fmt >>> 6) & 1;
-    cand[8 * size + 8] = (fmt >>> 7) & 1;
-    cand[8 * size + (size - 8)] = (fmt >>> 7) & 1;
-    cand[7 * size + 8] = (fmt >>> 8) & 1;
-    cand[8 * size + (size - 7)] = (fmt >>> 8) & 1;
+    const bit8 = (fmt >>> 8) & 1;
+    cand[8 * size + 7] = bit8;
+    cand[(size - 7) * size + 8] = bit8;
+
+    const bit7 = (fmt >>> 7) & 1;
+    cand[8 * size + 8] = bit7;
+    cand[8 * size + (size - 8)] = bit7;
+
+    const bit6 = (fmt >>> 6) & 1;
+    cand[7 * size + 8] = bit6;
+    cand[8 * size + (size - 7)] = bit6;
+
     for (let i = 9; i < 15; i += 1) {
-      const bit = (fmt >>> i) & 1;
+      const bit = (fmt >>> (14 - i)) & 1;
       cand[(14 - i) * size + 8] = bit;
       cand[8 * size + (size - 15 + i)] = bit;
     }

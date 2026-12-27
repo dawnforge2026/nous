@@ -112,6 +112,32 @@ public struct PairingQrRelayInfo: Codable, Sendable, Equatable {
     }
 }
 
+public enum PairingPayloadError: Error, Sendable, Equatable, LocalizedError {
+    case emptyInput
+    case invalidPairingUri
+    case missingDataParameter
+    case invalidBase64Url
+    case unsupportedVersion(Int)
+    case invalidJson(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyInput:
+            return "Pairing payload is empty."
+        case .invalidPairingUri:
+            return "Expected a nous://pair?v=1&data=... URI or raw JSON payload."
+        case .missingDataParameter:
+            return "Pairing URI is missing the required 'data' query parameter."
+        case .invalidBase64Url:
+            return "Pairing URI contains invalid base64url data."
+        case .unsupportedVersion(let v):
+            return "Unsupported pairing payload version (v=\(v))."
+        case .invalidJson(let detail):
+            return "Invalid pairing payload JSON: \(detail)"
+        }
+    }
+}
+
 public struct PairingQrPayload: Codable, Sendable, Equatable {
     public let v: Int
     public let hubName: String
@@ -140,6 +166,99 @@ public struct PairingQrPayload: Codable, Sendable, Equatable {
         self.relay = relay
         self.ticket = ticket
         self.exp = exp
+    }
+
+    /// Parses either a `nous://pair?v=1&data=<base64url>` URI (emitted by Desktop QR & Copy URI)
+    /// or a raw JSON `PairingQrPayload` string.
+    public static func parse(from rawInput: String) throws -> PairingQrPayload {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw PairingPayloadError.emptyInput
+        }
+
+        let jsonData: Data
+        if trimmed.lowercased().hasPrefix("nous://") {
+            guard let components = URLComponents(string: trimmed) else {
+                throw PairingPayloadError.invalidPairingUri
+            }
+            let host = (components.host ?? "").lowercased()
+            let path = components.path.lowercased()
+            guard host == "pair" || path == "/pair" else {
+                throw PairingPayloadError.invalidPairingUri
+            }
+            let items = components.queryItems ?? []
+            if let vRaw = items.first(where: { $0.name == "v" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !vRaw.isEmpty {
+                guard let vNum = Int(vRaw), vNum == 1 else {
+                    throw PairingPayloadError.unsupportedVersion(Int(vRaw) ?? -1)
+                }
+            }
+            guard let b64Url = items.first(where: { $0.name == "data" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !b64Url.isEmpty else {
+                throw PairingPayloadError.missingDataParameter
+            }
+            jsonData = try decodeBase64Url(b64Url)
+        } else {
+            guard let raw = trimmed.data(using: .utf8) else {
+                throw PairingPayloadError.invalidJson("Invalid UTF-8")
+            }
+            jsonData = raw
+        }
+
+        let decoded: PairingQrPayload
+        do {
+            decoded = try JSONDecoder().decode(PairingQrPayload.self, from: jsonData)
+        } catch {
+            throw PairingPayloadError.invalidJson(error.localizedDescription)
+        }
+        guard decoded.v == 1 else {
+            throw PairingPayloadError.unsupportedVersion(decoded.v)
+        }
+        return decoded
+    }
+
+    public static func decodeBase64Url(_ input: String) throws -> Data {
+        var standard = input
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        let rem = standard.count % 4
+        if rem == 1 {
+            throw PairingPayloadError.invalidBase64Url
+        }
+        if rem > 0 {
+            standard.append(String(repeating: "=", count: 4 - rem))
+        }
+        guard let decoded = Data(base64Encoded: standard) else {
+            throw PairingPayloadError.invalidBase64Url
+        }
+        return decoded
+    }
+
+    /// Returns `directUrls` with non-loopback LAN/VPN URLs strictly prioritized before loopback URLs
+    /// (preserving loopback URLs as fallback for iOS Simulator).
+    public var orderedDirectUrls: [String] {
+        var nonLoopback: [String] = []
+        var loopback: [String] = []
+        var seen = Set<String>()
+        for raw in directUrls {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            if Self.isLoopbackUrlString(trimmed) {
+                loopback.append(trimmed)
+            } else {
+                nonLoopback.append(trimmed)
+            }
+        }
+        return nonLoopback + loopback
+    }
+
+    public static func isLoopbackUrlString(_ urlString: String) -> Bool {
+        guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
+        let normalized = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
     }
 }
 

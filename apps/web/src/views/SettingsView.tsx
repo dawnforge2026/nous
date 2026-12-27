@@ -1277,7 +1277,7 @@ export function SettingsView({
                         }}
                       >
                         <div style={{ opacity: expired ? 0.35 : 1, flexShrink: 0 }}>
-                          <QrCodeSvg value={pairingUri} sizePx={200} />
+                          <QrCodeSvg value={pairingUri} sizePx={248} />
                         </div>
                         <div
                           style={{

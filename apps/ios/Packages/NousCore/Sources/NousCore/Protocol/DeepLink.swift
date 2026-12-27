@@ -42,3 +42,23 @@ public struct DeepLinkRoute: Sendable, Equatable {
         kind == "approval_req" || kind == "decision_requested"
     }
 }
+
+/// Unified deep link parser for all `nous://` URLs:
+/// - `nous://open?hub=<id>&session=<sid>&kind=<kind>` (push / session navigation)
+/// - `nous://pair?v=1&data=<base64url>` (native iOS Camera QR pairing handoff)
+public enum NousDeepLink: Sendable, Equatable {
+    case open(DeepLinkRoute)
+    case pair(uri: String, payload: PairingQrPayload)
+
+    public static func parse(_ url: URL) -> NousDeepLink? {
+        if let openRoute = DeepLinkRoute.parse(url) {
+            return .open(openRoute)
+        }
+        let raw = url.absoluteString
+        if raw.lowercased().hasPrefix("nous://"),
+           let payload = try? PairingQrPayload.parse(from: raw) {
+            return .pair(uri: raw, payload: payload)
+        }
+        return nil
+    }
+}

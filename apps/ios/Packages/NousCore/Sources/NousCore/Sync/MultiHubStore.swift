@@ -31,6 +31,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var lastErrorMessage: String?
     public private(set) var revokedNotice: String?
     public private(set) var isSyncing: Bool = false
+    /// Populated when a `nous://pair?v=1&data=...` deep link opens the app (e.g. from native iOS Camera).
+    public var pendingPairingUri: String?
 
     public var voiceReleaseToSend: Bool {
         didSet { userDefaults.set(voiceReleaseToSend, forKey: Self.voiceReleaseToSendKey) }
@@ -88,11 +90,8 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     // MARK: - Pairing (`POST /api/v1/devices/pair`)
 
-    public func pairHub(from qrJsonString: String, deviceLabel: String = "Nous iOS") async throws -> HubProfile {
-        guard let data = qrJsonString.data(using: .utf8) else {
-            throw HubTransportError.httpError(status: 400, body: "Invalid UTF-8 pairing payload")
-        }
-        let payload = try JSONDecoder().decode(PairingQrPayload.self, from: data)
+    public func pairHub(from rawQrInput: String, deviceLabel: String = "Nous iOS") async throws -> HubProfile {
+        let payload = try PairingQrPayload.parse(from: rawQrInput)
         return try await pairHub(payload: payload, deviceLabel: deviceLabel)
     }
 
@@ -112,11 +111,19 @@ public final class MultiHubStore: SyncEngineDelegate {
         )
         let bodyData = try JSONEncoder().encode(input)
 
-        var lastError: Error = HubTransportError.disconnected("No reachable Hub URL in pairing QR payload")
+        let orderedUrls = payload.orderedDirectUrls
+        guard !orderedUrls.isEmpty else {
+            throw HubTransportError.disconnected("No reachable Hub URL in pairing payload")
+        }
+
+        var attemptDiagnostics: [String] = []
         var pairResponse: PairDeviceResponse?
 
-        for urlString in payload.directUrls {
-            guard let baseUrl = URL(string: urlString) else { continue }
+        for urlString in orderedUrls {
+            guard let baseUrl = URL(string: urlString) else {
+                attemptDiagnostics.append("\(urlString) (invalid URL)")
+                continue
+            }
             let direct = DirectTransport(baseUrl: baseUrl, deviceToken: "")
             do {
                 let res = try await direct.request(
@@ -124,23 +131,25 @@ public final class MultiHubStore: SyncEngineDelegate {
                     path: "/api/v1/devices/pair",
                     headers: ["content-type": "application/json"],
                     body: bodyData,
-                    timeoutSeconds: 10
+                    timeoutSeconds: 5
                 )
                 await direct.close()
                 if (200..<300).contains(res.status) {
                     pairResponse = try res.decode(PairDeviceResponse.self)
                     break
                 } else {
-                    lastError = HubTransportError.httpError(status: res.status, body: res.text)
+                    let detail = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    attemptDiagnostics.append("\(urlString) (HTTP \(res.status)\(detail.isEmpty ? "" : ": \(detail.prefix(120))"))")
                 }
             } catch {
                 await direct.close()
-                lastError = error
+                attemptDiagnostics.append("\(urlString) (\(error.localizedDescription))")
             }
         }
 
         guard let response = pairResponse else {
-            throw lastError
+            let summary = attemptDiagnostics.joined(separator: "; ")
+            throw HubTransportError.disconnected("Could not reach Hub on any direct URL: \(summary)")
         }
 
         let hubId = (response.hubFingerprint?.prefix(16)).map(String.init)
@@ -155,7 +164,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             name: payload.hubName,
             profileName: payload.profile,
             networkBoundary: payload.networkBoundary,
-            directUrls: payload.directUrls,
+            directUrls: orderedUrls,
             relay: payload.networkBoundary == .intranetOnly ? nil : payload.relay,
             deviceId: response.device.deviceId,
             deviceFingerprint: identity.fingerprint,
@@ -305,26 +314,33 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    // MARK: - Deep Link Routing (`nous://open?hub=<id>&session=<sid>&kind=<kind>`)
+    // MARK: - Deep Link Routing (`nous://open?...` & `nous://pair?v=1&data=...`)
 
     public func handleDeepLink(_ url: URL) async {
-        guard let route = DeepLinkRoute.parse(url) else { return }
-        if let targetHub = route.hubId {
-            if let match = hubs.first(where: {
-                $0.id == targetHub ||
-                $0.profileName == targetHub ||
-                ($0.hubFingerprint?.hasPrefix(targetHub) == true)
-            }) {
-                if match.id != activeHubId {
-                    await switchHub(to: match.id)
+        guard let link = NousDeepLink.parse(url) else { return }
+        switch link {
+        case .pair(let uri, _):
+            self.pendingPairingUri = uri
+            return
+
+        case .open(let route):
+            if let targetHub = route.hubId {
+                if let match = hubs.first(where: {
+                    $0.id == targetHub ||
+                    $0.profileName == targetHub ||
+                    ($0.hubFingerprint?.hasPrefix(targetHub) == true)
+                }) {
+                    if match.id != activeHubId {
+                        await switchHub(to: match.id)
+                    }
                 }
             }
-        }
-        if route.prefersNeedsYouTab {
-            selectedTab = .needsYou
-        } else if let sid = route.sessionId {
-            selectedTab = .sessions
-            await openSession(sid)
+            if route.prefersNeedsYouTab {
+                selectedTab = .needsYou
+            } else if let sid = route.sessionId {
+                selectedTab = .sessions
+                await openSession(sid)
+            }
         }
     }
 

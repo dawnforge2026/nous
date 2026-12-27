@@ -204,4 +204,96 @@ final class SmartRouterAndProtocolTests: XCTestCase {
         XCTAssertEqual(timer.formattedElapsed(nowMs: 1_700_000_135_000), "2m 15s")
         XCTAssertEqual(timer.formattedElapsed(nowMs: 1_700_003_840_000), "1h 04m")
     }
+
+    func testPairingQrPayloadParserUriRawJsonOrderingAndDeepLink() throws {
+        // Construct a payload whose JSON base64url contains `-`, `_`, and is unpadded (length % 4 != 0)
+        let original = PairingQrPayload(
+            v: 1,
+            hubName: "Workstation Hub ??>>",
+            profile: "home",
+            networkBoundary: .lanWithRelay,
+            directUrls: [
+                "http://127.0.0.1:8788",
+                "http://192.168.1.42:8788",
+                "http://localhost:8788",
+                "https://hub.example.org",
+            ],
+            relay: PairingQrRelayInfo(
+                url: "wss://relay.example.org/ws",
+                roomId: String(repeating: "a", count: 64),
+                hubFingerprint: String(repeating: "a", count: 64),
+                hubPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----\n"
+            ),
+            ticket: String(repeating: "b", count: 64),
+            exp: 1_800_000_000_000
+        )
+
+        let jsonData = try JSONEncoder().encode(original)
+        let rawJson = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+        let b64UrlUnpadded = jsonData
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        XCTAssertTrue(b64UrlUnpadded.contains("-") || b64UrlUnpadded.contains("_") || b64UrlUnpadded.count % 4 != 0)
+
+        let pairingUri = "nous://pair?v=1&data=\(b64UrlUnpadded)"
+
+        // 1. Parse `nous://pair?v=1&data=<base64url>` (with leading/trailing whitespace)
+        let parsedFromUri = try PairingQrPayload.parse(from: "  \n\(pairingUri)\n  ")
+        XCTAssertEqual(parsedFromUri, original)
+
+        // 2. Parse raw JSON (backwards compatible)
+        let parsedFromJson = try PairingQrPayload.parse(from: rawJson)
+        XCTAssertEqual(parsedFromJson, original)
+
+        // 3. Verify explicit `-` and `_` unpadded base64url decoding directly
+        let sampleBytes = Data([0xfb, 0xff, 0xfe, 0xfd, 0xfc]) // produces "+//+/fw=" -> "-//-_fw"
+        let encodedUrlSafe = sampleBytes
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        XCTAssertTrue(encodedUrlSafe.contains("-"))
+        XCTAssertTrue(encodedUrlSafe.contains("_"))
+        XCTAssertEqual(try PairingQrPayload.decodeBase64Url(encodedUrlSafe), sampleBytes)
+
+        // 4. Verify non-loopback LAN/VPN URLs are ordered strictly before loopback URLs
+        XCTAssertEqual(original.orderedDirectUrls, [
+            "http://192.168.1.42:8788",
+            "https://hub.example.org",
+            "http://127.0.0.1:8788",
+            "http://localhost:8788",
+        ])
+
+        // 5. Verify `NousDeepLink.parse` handles both `nous://pair?...` and `nous://open?...`
+        let pairDeepLink = try XCTUnwrap(NousDeepLink.parse(try XCTUnwrap(URL(string: pairingUri))))
+        XCTAssertEqual(pairDeepLink, .pair(uri: pairingUri, payload: original))
+
+        let openUrl = try XCTUnwrap(URL(string: "nous://open?hub=h1&session=s1&kind=turn_completed"))
+        let openDeepLink = try XCTUnwrap(NousDeepLink.parse(openUrl))
+        XCTAssertEqual(openDeepLink, .open(DeepLinkRoute(hubId: "h1", sessionId: "s1", kind: "turn_completed")))
+
+        // 6. Negative cases: empty, invalid URI, missing data, bad base64url, unsupported v=2, bad JSON
+        XCTAssertThrowsError(try PairingQrPayload.parse(from: "   ")) { err in
+            XCTAssertEqual(err as? PairingPayloadError, .emptyInput)
+        }
+        XCTAssertThrowsError(try PairingQrPayload.parse(from: "nous://open?hub=h1")) { err in
+            XCTAssertEqual(err as? PairingPayloadError, .invalidPairingUri)
+        }
+        XCTAssertThrowsError(try PairingQrPayload.parse(from: "nous://pair?v=1")) { err in
+            XCTAssertEqual(err as? PairingPayloadError, .missingDataParameter)
+        }
+        XCTAssertThrowsError(try PairingQrPayload.parse(from: "nous://pair?v=2&data=abc")) { err in
+            XCTAssertEqual(err as? PairingPayloadError, .unsupportedVersion(2))
+        }
+        XCTAssertThrowsError(try PairingQrPayload.parse(from: "nous://pair?v=1&data=%%%")) { err in
+            XCTAssertEqual(err as? PairingPayloadError, .invalidBase64Url)
+        }
+        XCTAssertThrowsError(try PairingQrPayload.parse(from: "{not-json}")) { err in
+            guard case .invalidJson = err as? PairingPayloadError else {
+                return XCTFail("Expected invalidJson, got \(err)")
+            }
+        }
+    }
 }

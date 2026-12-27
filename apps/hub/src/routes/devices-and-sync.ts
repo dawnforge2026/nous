@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
+import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import type { Context, Hono } from "hono";
 import { verifyDevicePairing } from "@nous/cloud-relay";
 import { GuardrailError, hashClientDeviceToken } from "@nous/core-engine";
 import {
   CreatePairingTicketInputSchema,
+  isLoopbackHostname,
   PairDeviceInputSchema,
   UpsertDevicePushChannelInputSchema,
   type ClientDeviceScope,
@@ -47,6 +49,69 @@ function readAuthFromContext(
     internalRelayPeerId: req.header(INTERNAL_RELAY_PEER_HEADER),
     internalRelayDeviceId: req.header(INTERNAL_RELAY_DEVICE_HEADER),
   });
+}
+
+function isNonLoopbackUrl(rawUrl: string): boolean {
+  try {
+    return !isLoopbackHostname(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds an ordered list of direct Hub URLs for mobile pairing:
+ * - Includes request/configured base URLs plus non-internal IPv4 LAN interfaces on the Hub's port
+ * - Strictly orders non-loopback LAN/VPN URLs BEFORE loopback URLs so physical phones succeed on first dial
+ *   while keeping loopback fallback for iOS Simulator.
+ */
+export function buildPairingDirectUrls(
+  candidates: Array<string | null | undefined>,
+  interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces(),
+): string[] {
+  const uniqueUrls = new Set<string>();
+  let referenceProto = "http:";
+  let referencePort = "";
+
+  for (const raw of candidates) {
+    const trimmed = raw?.trim().replace(/\/+$/, "");
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      uniqueUrls.add(parsed.origin);
+      if (!referencePort && parsed.port) {
+        referenceProto = parsed.protocol;
+        referencePort = parsed.port;
+      } else if (!referencePort) {
+        referenceProto = parsed.protocol;
+      }
+    } catch {
+      // Ignore malformed candidate URLs
+    }
+  }
+
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      const isV4 = entry.family === "IPv4" || (entry.family as unknown) === 4;
+      if (!isV4 || entry.internal) continue;
+      const addr = entry.address.trim();
+      if (!addr || addr.startsWith("169.254.") || isLoopbackHostname(addr)) continue;
+      const lanOrigin = `${referenceProto}//${addr}${referencePort ? `:${referencePort}` : ""}`;
+      uniqueUrls.add(lanOrigin);
+    }
+  }
+
+  const nonLoopback: string[] = [];
+  const loopback: string[] = [];
+  for (const u of uniqueUrls) {
+    if (isNonLoopbackUrl(u)) {
+      nonLoopback.push(u);
+    } else {
+      loopback.push(u);
+    }
+  }
+  return [...nonLoopback, ...loopback];
 }
 
 function isAdminAuth(auth: ControlAuthResult): boolean {
@@ -95,14 +160,12 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     const expiresAt = now + parsed.ttlSec * 1000;
     const hubName = parsed.hubName?.trim() || `Nous (${ctx.profileName})`;
 
-    const directUrlsSet = new Set<string>();
     const reqBase = ctx.resolveRequestBaseUrl({
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
     });
-    if (reqBase) directUrlsSet.add(reqBase);
     const configuredBase = ctx.getBaseUrl();
-    if (configuredBase) directUrlsSet.add(configuredBase);
+    const directUrls = buildPairingDirectUrls([reqBase, configuredBase]);
 
     let relayInfo: PairingQrRelayInfo | null = null;
     if (ctx.cloudPortAllowed && ctx.cloudPort.isEnabled()) {
@@ -122,7 +185,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       hubName,
       profile: ctx.profileName,
       networkBoundary: ctx.networkBoundary,
-      directUrls: [...directUrlsSet],
+      directUrls,
       relay: relayInfo,
       ticket,
       exp: expiresAt,

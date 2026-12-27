@@ -11,6 +11,7 @@ import {
 } from "@nous/cloud-relay";
 import { CLOUD_PORT_FORBIDDEN_BY_BOUNDARY } from "@nous/protocol";
 import { HubServer } from "./hub-server.js";
+import { buildPairingDirectUrls } from "./routes/devices-and-sync.js";
 
 const cleanupCallbacks: Array<() => Promise<void> | void> = [];
 
@@ -753,4 +754,112 @@ describe("@nous/hub Mobile Client Foundation: Dual Opt-In, QR Pairing, Delta Syn
     expect(statusAfter.state).toBe("connected");
     expect(statusAfter.lastError).toBeNull();
   }, 15_000);
+
+  it("orders non-loopback LAN directUrls ahead of loopback URLs in pairing tickets", async () => {
+    // 1. Deterministic unit test of buildPairingDirectUrls with synthetic network interfaces
+    const ordered = buildPairingDirectUrls(
+      ["http://127.0.0.1:8788", "http://localhost:8788"],
+      {
+        lo0: [
+          {
+            address: "127.0.0.1",
+            netmask: "255.0.0.0",
+            family: "IPv4",
+            mac: "00:00:00:00:00:00",
+            internal: true,
+            cidr: "127.0.0.1/8",
+          },
+        ],
+        en0: [
+          {
+            address: "192.168.1.42",
+            netmask: "255.255.255.0",
+            family: "IPv4",
+            mac: "aa:bb:cc:dd:ee:ff",
+            internal: false,
+            cidr: "192.168.1.42/24",
+          },
+          {
+            address: "169.254.10.20",
+            netmask: "255.255.0.0",
+            family: "IPv4",
+            mac: "aa:bb:cc:dd:ee:ff",
+            internal: false,
+            cidr: "169.254.10.20/16",
+          },
+          {
+            address: "fe80::1",
+            netmask: "ffff:ffff:ffff:ffff::",
+            family: "IPv6",
+            mac: "aa:bb:cc:dd:ee:ff",
+            internal: false,
+            cidr: "fe80::1/64",
+            scopeid: 4,
+          },
+        ],
+      },
+    );
+    expect(ordered).toEqual([
+      "http://192.168.1.42:8788",
+      "http://127.0.0.1:8788",
+      "http://localhost:8788",
+    ]);
+
+    // 2. Explicit non-loopback publicBaseUrl stays first, followed by LAN interfaces, then loopback
+    const withPublic = buildPairingDirectUrls(
+      ["http://127.0.0.1:8788", "https://hub.example.org"],
+      {
+        en0: [
+          {
+            address: "192.168.1.42",
+            netmask: "255.255.255.0",
+            family: "IPv4",
+            mac: "aa:bb:cc:dd:ee:ff",
+            internal: false,
+            cidr: "192.168.1.42/24",
+          },
+        ],
+      },
+    );
+    expect(withPublic[0]).toBe("https://hub.example.org");
+    expect(withPublic[1]).toBe("http://192.168.1.42:8788");
+    expect(withPublic[2]).toBe("http://127.0.0.1:8788");
+
+    // 3. Live Hub POST /api/v1/devices/pairing-tickets places any non-loopback URLs strictly before loopback URLs
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "lan-order-token",
+      profileName: "home",
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+    const info = await hub.start();
+    cleanupCallbacks.push(() => hub.stop());
+
+    const res = await fetch(`${info.baseUrl}/api/v1/devices/pairing-tickets`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer lan-order-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ ttlSec: 60 }),
+    });
+    expect(res.status).toBe(201);
+    const json = (await res.json()) as { qrPayload: { directUrls: string[] } };
+    expect(json.qrPayload.directUrls.length).toBeGreaterThan(0);
+
+    let seenLoopback = false;
+    for (const u of json.qrPayload.directUrls) {
+      const host = new URL(u).hostname;
+      const isLoop = host === "127.0.0.1" || host === "localhost" || host === "::1";
+      if (isLoop) {
+        seenLoopback = true;
+      } else {
+        expect(seenLoopback).toBe(false);
+      }
+    }
+  });
 });

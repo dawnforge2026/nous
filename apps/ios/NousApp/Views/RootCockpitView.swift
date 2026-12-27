@@ -50,6 +50,12 @@ struct RootCockpitView: View {
         .sheet(isPresented: $showSettings) {
             SettingsSheetView(store: store)
         }
+        .sheet(isPresented: Binding(
+            get: { store.pendingPairingUri != nil },
+            set: { if !$0 { store.pendingPairingUri = nil } }
+        )) {
+            QRScannerSheetView(store: store, initialInput: store.pendingPairingUri)
+        }
         .sheet(isPresented: $showVoiceSheet) {
             VoiceDispatchOverlay(
                 store: store,
