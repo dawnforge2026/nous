@@ -70,6 +70,8 @@ export const NodeRegisterParamsSchema = z.object({
   capabilities: NodeCapabilitiesSchema,
   allowedRoots: z.array(z.string()).default([]),
   readOnlyRoots: z.array(z.string()).default([]),
+  /** Optional Node-level fine-grained approval rules synced to Hub for Soft L2 Hub-controlled tool evaluation. */
+  approvalRules: ApprovalRulesConfigSchema.optional(),
   /** Reconnect reconciliation payload: Hub never blindly replays in-flight turns without checking this list. */
   activeRuns: z.array(ActiveRunReportSchema).default([]),
   /** Reconnect reconciliation payload: Hub reconciles live browser tab leases on node registration. */
@@ -133,6 +135,7 @@ export const SessionSteerParamsSchema = z.object({
   sessionId: z.string().min(1),
   runId: z.string().min(1),
   generation: z.number().int().positive(),
+  steerId: z.string().min(1).optional(),
   text: z.string().min(1),
   artifacts: z.array(ArtifactRefSchema).optional(),
 });

@@ -17,6 +17,7 @@ use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
+    window::{Effect, EffectState, EffectsBuilder},
     AppHandle, DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition,
     State, Theme, UserAttentionType, Webview, WebviewUrl, WebviewWindowBuilder, Window,
     WindowEvent,
@@ -45,6 +46,12 @@ pub const DEFAULT_WINDOW_WIDTH: f64 = 1360.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 860.0;
 pub const MIN_WINDOW_WIDTH: f64 = 920.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 620.0;
+pub const POPOUT_WINDOW_LABEL_PREFIX: &str = "nous-popout-";
+pub const POPOUT_DEFAULT_WIDTH: f64 = 1180.0;
+pub const POPOUT_DEFAULT_HEIGHT: f64 = 780.0;
+pub const POPOUT_MIN_WIDTH: f64 = 760.0;
+pub const POPOUT_MIN_HEIGHT: f64 = 520.0;
+pub const MAX_POPOUT_HASH_ROUTE_LEN: usize = 2048;
 const WORK_AREA_MARGIN: f64 = 32.0;
 const MAX_REASONABLE_CHROME_W: f64 = 120.0;
 const MAX_REASONABLE_CHROME_H: f64 = 160.0;
@@ -66,6 +73,12 @@ pub const QUIT_ACK_TIMEOUT_MS: u64 = 1_500;
 pub const FULLSCREEN_EXIT_POLL_INTERVAL_MS: u64 = 40;
 pub const FULLSCREEN_EXIT_TIMEOUT_MS: u64 = 1_500;
 pub const FULLSCREEN_SPACE_SETTLE_DELAY_MS: u64 = 120;
+/// Calibrated macOS traffic-light logical position for our 48px `.nous-topbar`:
+/// `x: 16.0` gives balanced left margin (buttons span ~16..70px, clearing 80px sidebar inset);
+/// `y: 24.0` centers the three dots dead-center vertically inside the 48px topbar midpoint.
+pub const MACOS_TRAFFIC_LIGHT_X: f64 = 16.0;
+pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 24.0;
+pub const FULLSCREEN_CHANGED_EVENT: &str = "nous://fullscreen-changed";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +107,118 @@ pub struct DesktopRuntimeInfo {
     pub updater_endpoint: Option<String>,
     pub available_profiles: Vec<LocalProfileSummary>,
     pub overlay_titlebar: bool,
+    pub custom_titlebar: bool,
+    pub mac_vibrancy: bool,
+    pub is_fullscreen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopChromeFlags {
+    pub overlay_titlebar: bool,
+    pub custom_titlebar: bool,
+    pub mac_vibrancy_supported: bool,
+}
+
+/// Returns compile-target-independent desktop native chrome capability flags for a given OS string
+/// (`"macos"`, `"windows"`, `"linux"`, etc.) so cross-platform behavior can be verified in unit tests.
+pub const fn desktop_chrome_flags_for_os(os: &str) -> DesktopChromeFlags {
+    match os.as_bytes() {
+        b"macos" => DesktopChromeFlags {
+            overlay_titlebar: true,
+            custom_titlebar: false,
+            mac_vibrancy_supported: true,
+        },
+        b"windows" => DesktopChromeFlags {
+            overlay_titlebar: false,
+            custom_titlebar: true,
+            mac_vibrancy_supported: false,
+        },
+        _ => DesktopChromeFlags {
+            overlay_titlebar: false,
+            custom_titlebar: false,
+            mac_vibrancy_supported: false,
+        },
+    }
+}
+
+/// Builds the Tauri v2 built-in macOS native sidebar vibrancy configuration (`Effect::Sidebar`).
+pub fn build_macos_sidebar_effects() -> tauri::utils::config::WindowEffectsConfig {
+    EffectsBuilder::new()
+        .effect(Effect::Sidebar)
+        .state(EffectState::FollowsWindowActiveState)
+        .build()
+}
+
+/// Returns true only for trusted Nous cockpit webviews (`"main"` and `"nous-popout-*"`),
+/// explicitly excluding untrusted embedded webviews such as `"web-preview"`.
+pub fn is_trusted_cockpit_webview_label(label: &str) -> bool {
+    label == "main" || label.starts_with(POPOUT_WINDOW_LABEL_PREFIX)
+}
+
+/// Strictly validates a client-supplied hash route for secondary pop-out windows.
+/// Only internal SPA routes starting with `"#/"` without control characters, whitespace,
+/// backslashes, scheme prefixes, or HTML/script metacharacters are accepted.
+pub fn validate_popout_hash_route(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Invalid pop-out route: hash route cannot be empty".to_string());
+    }
+    if raw.len() > MAX_POPOUT_HASH_ROUTE_LEN {
+        return Err(format!(
+            "Invalid pop-out route: exceeds maximum length of {} bytes",
+            MAX_POPOUT_HASH_ROUTE_LEN
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '"' | '\'' | '`'))
+    {
+        return Err(
+            "Invalid pop-out route: contains disallowed control, whitespace, or unsafe characters"
+                .to_string(),
+        );
+    }
+    if !raw.starts_with("#/") {
+        return Err("Invalid pop-out route: must start with '#/'".to_string());
+    }
+    let route_body = &raw[1..];
+    if route_body.starts_with("//") {
+        return Err("Invalid pop-out route: scheme-relative paths ('#//') are forbidden".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    for forbidden in ["javascript:", "vbscript:", "data:", "file:", "blob:", "://"] {
+        if lower.contains(forbidden) {
+            return Err(format!(
+                "Invalid pop-out route: forbidden scheme pattern '{}'",
+                forbidden
+            ));
+        }
+    }
+    Ok(raw.to_string())
+}
+
+/// Resolves the exact same base URL as the main window (active hot-reloaded `nous-app` bundle
+/// when enabled, otherwise built-in `WebviewUrl::App("index.html")`) with `validated_hash_route`.
+pub fn resolve_popout_webview_url(
+    use_hot_reloaded_bundle: bool,
+    validated_hash_route: &str,
+) -> Result<WebviewUrl, String> {
+    let clean = validate_popout_hash_route(validated_hash_route)?;
+    if use_hot_reloaded_bundle {
+        let full = format!("{}{}", format_nous_app_url(), clean);
+        let parsed = Url::parse(&full)
+            .map_err(|e| format!("Failed to build hot-reloaded pop-out URL: {}", e))?;
+        Ok(WebviewUrl::External(parsed))
+    } else {
+        Ok(WebviewUrl::App(PathBuf::from(format!(
+            "index.html{}",
+            clean
+        ))))
+    }
+}
+
+pub fn make_popout_window_label() -> String {
+    let raw = uuid::Uuid::new_v4().simple().to_string();
+    format!("{}{}", POPOUT_WINDOW_LABEL_PREFIX, &raw[..8])
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1042,6 +1167,8 @@ pub struct DesktopState {
     drag_hover_active: AtomicBool,
     is_quitting: AtomicBool,
     hide_seq: AtomicU64,
+    mac_vibrancy_active: AtomicBool,
+    fullscreen_by_window: Mutex<HashMap<String, bool>>,
     launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
     test_instance: bool,
@@ -1180,6 +1307,9 @@ pub fn infer_mime_type(path: &Path) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
         Some("md" | "markdown") => "text/markdown",
@@ -1816,6 +1946,33 @@ pub fn build_drag_hover_dispatch_js(active: bool) -> String {
     format!(
         "window.dispatchEvent(new CustomEvent('nous:drag-hover', {{ detail: {} }}));",
         serialized
+    )
+}
+
+/// Records a window's fullscreen boolean state and returns `Some(is_fullscreen)` ONLY when the
+/// state changed relative to the previously observed value (defaulting to `false` for new windows),
+/// avoiding noisy duplicate emissions on ordinary `WindowEvent::Resized` ticks.
+pub fn record_window_fullscreen_transition(
+    states: &mut HashMap<String, bool>,
+    label: &str,
+    is_fullscreen: bool,
+) -> Option<bool> {
+    let prev = states.insert(label.to_string(), is_fullscreen).unwrap_or(false);
+    if prev != is_fullscreen {
+        Some(is_fullscreen)
+    } else {
+        None
+    }
+}
+
+/// Builds the browser-side CustomEvent dispatch snippet for `"nous://fullscreen-changed"`.
+pub fn build_fullscreen_changed_dispatch_js(is_fullscreen: bool) -> String {
+    let payload = serde_json::json!({ "isFullscreen": is_fullscreen });
+    let serialized =
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{\"isFullscreen\":false}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
+        FULLSCREEN_CHANGED_EVENT, serialized
     )
 }
 
@@ -2486,7 +2643,7 @@ fn launch_local_file_in_app_blocking(
 }
 
 #[tauri::command]
-fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
+fn get_desktop_info(window: Window, state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
     let profile = state
         .profile
         .lock()
@@ -2504,6 +2661,13 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         .filter(|s| !s.is_empty());
 
     let available_profiles = discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
+    let chrome_flags = desktop_chrome_flags_for_os(std::env::consts::OS);
+    let mac_vibrancy = chrome_flags.mac_vibrancy_supported
+        && state.mac_vibrancy_active.load(Ordering::SeqCst);
+    let is_fullscreen = window.is_fullscreen().unwrap_or(false);
+    if let Ok(mut map) = state.fullscreen_by_window.lock() {
+        map.insert(window.label().to_string(), is_fullscreen);
+    }
 
     DesktopRuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -2513,8 +2677,202 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         hub_url,
         updater_endpoint,
         available_profiles,
-        overlay_titlebar: cfg!(target_os = "macos"),
+        overlay_titlebar: chrome_flags.overlay_titlebar,
+        custom_titlebar: chrome_flags.custom_titlebar,
+        mac_vibrancy,
+        is_fullscreen,
     }
+}
+
+#[tauri::command]
+fn get_window_fullscreen_state(window: Window) -> bool {
+    window.is_fullscreen().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_minimize(window: Window) -> Result<(), String> {
+    window.minimize().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: Window) -> Result<bool, String> {
+    let currently_maximized = window.is_maximized().map_err(|e| e.to_string())?;
+    if currently_maximized {
+        window.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        window.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+fn window_close(app: AppHandle, window: Window) -> Result<(), String> {
+    // Secondary pop-out windows always close cleanly without hiding to tray or quitting the app.
+    if window.label() != "main" {
+        return window.close().map_err(|e| e.to_string());
+    }
+    hide_web_preview_webview(&app);
+    let (quitting, test_instance_active) = app
+        .try_state::<DesktopState>()
+        .map(|s| (s.is_quitting.load(Ordering::SeqCst), s.test_instance))
+        .unwrap_or((false, false));
+    let quit_on_close = should_quit_on_close(
+        test_instance_active,
+        std::env::var(ENV_NOUS_QUIT_ON_CLOSE).ok().as_deref(),
+    );
+    if !quitting && !quit_on_close {
+        hide_main_window_safely(&app, &window);
+        Ok(())
+    } else {
+        window.close().map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn window_is_maximized(window: Window) -> Result<bool, String> {
+    window.is_maximized().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn window_start_dragging(window: Window) -> Result<(), String> {
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
+fn handle_cockpit_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<tauri::Wry> {
+    if is_allowed_external_url(url.as_str()) {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+    NewWindowResponse::Deny
+}
+
+fn handle_cockpit_navigation(app: &AppHandle, url: &Url) -> bool {
+    if is_internal_app_navigation_url(url) {
+        return true;
+    }
+    // On WKWebView (macOS) and WebKitGTK (Linux), wry's navigation delegate fires
+    // for both main-frame and iframe subframe loads, whereas Windows WebView2's
+    // `NavigationStarting` fires for top-level frames only. Allow registered
+    // `nous-visual://localhost/<token>` iframe sub-resources on non-Windows while
+    // keeping `is_internal_app_navigation_url` strict against top-level navigation.
+    #[cfg(not(target_os = "windows"))]
+    if url.scheme() == "nous-visual" && url.host_str() == Some("localhost") {
+        if let Some(token) = extract_inline_visual_token(url.path()) {
+            let registered = app
+                .try_state::<DesktopState>()
+                .is_some_and(|s| s.inline_visuals.contains_token(&token));
+            if registered {
+                return true;
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "windows"))]
+    if matches!(url.scheme(), "http" | "https")
+        && app
+            .try_state::<DesktopState>()
+            .is_some_and(|s| s.web_preview_allowlist.is_allowed_url(url))
+    {
+        return true;
+    }
+    if is_allowed_external_url(url.as_str()) {
+        let _ = app.opener().open_url(url.as_str(), None::<&str>);
+    }
+    false
+}
+
+#[tauri::command]
+fn open_route_window(
+    app: AppHandle,
+    caller: Webview,
+    hash_route: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    if !is_trusted_cockpit_webview_label(caller.label()) {
+        return Err(
+            "open_route_window may only be invoked from a Nous cockpit webview".to_string(),
+        );
+    }
+    let validated_route = validate_popout_hash_route(&hash_route)?;
+    let use_hot_reloaded_bundle = app
+        .try_state::<Arc<WebBundleStore>>()
+        .and_then(|store| {
+            store
+                .active_bundle_dir()
+                .and_then(|_| store.active_bundle_id())
+        })
+        .is_some();
+    let webview_url = resolve_popout_webview_url(use_hot_reloaded_bundle, &validated_route)?;
+
+    let label = make_popout_window_label();
+    let window_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Nous — Agent OS Cockpit")
+        .to_string();
+
+    let (test_instance, test_data_dir) = app
+        .try_state::<DesktopState>()
+        .map(|s| (s.test_instance, s.test_data_dir.clone()))
+        .unwrap_or((false, None));
+
+    let app_for_new_win = app.clone();
+    let app_for_nav = app.clone();
+
+    let mut builder = WebviewWindowBuilder::new(&app, &label, webview_url)
+        .title(window_title)
+        .inner_size(POPOUT_DEFAULT_WIDTH, POPOUT_DEFAULT_HEIGHT)
+        .min_inner_size(POPOUT_MIN_WIDTH, POPOUT_MIN_HEIGHT)
+        .resizable(true)
+        .prevent_overflow()
+        .zoom_hotkeys_enabled(false);
+
+    if let Some(ref test_dir) = test_data_dir {
+        let webview_data_dir = test_dir.join("webview-data");
+        let _ = fs::create_dir_all(&webview_data_dir);
+        builder = builder.data_directory(webview_data_dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::Position::Logical(LogicalPosition::new(
+                MACOS_TRAFFIC_LIGHT_X,
+                MACOS_TRAFFIC_LIGHT_Y,
+            )));
+        if !test_instance {
+            builder = builder.transparent(true);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.decorations(false).shadow(true);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = test_instance;
+
+    let popout_win = builder
+        .on_new_window(move |url, _features| handle_cockpit_new_window(&app_for_new_win, &url))
+        .on_navigation(move |url| handle_cockpit_navigation(&app_for_nav, url))
+        .build()
+        .map_err(|e| format!("Failed to create pop-out window: {}", e))?;
+
+    #[cfg(target_os = "macos")]
+    if !test_instance {
+        let _ = popout_win.set_effects(build_macos_sidebar_effects());
+    }
+    let _ = popout_win;
+
+    if let Some(win) = app.get_window(&label) {
+        clamp_window_to_monitor_work_area(&win);
+    }
+
+    Ok(label)
 }
 
 #[tauri::command]
@@ -2907,7 +3265,7 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
         "dark" => Some(Theme::Dark),
         _ => None,
     };
-    if let Some(win) = app.get_window("main") {
+    for (_label, win) in app.windows() {
         let _ = win.set_theme(parsed);
         #[cfg(target_os = "windows")]
         if let Some(resolved) = parsed {
@@ -4162,6 +4520,8 @@ pub fn run() {
             drag_hover_active: AtomicBool::new(false),
             is_quitting: AtomicBool::new(false),
             hide_seq: AtomicU64::new(0),
+            mac_vibrancy_active: AtomicBool::new(false),
+            fullscreen_by_window: Mutex::new(HashMap::new()),
             launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
             test_instance,
@@ -4171,6 +4531,13 @@ pub fn run() {
         .manage(QuitGuardState::new())
         .invoke_handler(tauri::generate_handler![
             get_desktop_info,
+            get_window_fullscreen_state,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            window_is_maximized,
+            window_start_dragging,
+            open_route_window,
             list_local_profiles,
             get_local_profile_credentials,
             set_tray_status,
@@ -4260,7 +4627,17 @@ pub fn run() {
             let app_for_new_win = app.handle().clone();
             let app_for_nav = app.handle().clone();
 
-            let mut win_builder = WebviewWindowBuilder::from_config(app.handle(), &win_config)?;
+            let mut win_builder =
+                WebviewWindowBuilder::from_config(app.handle(), &win_config)?
+                    .zoom_hotkeys_enabled(false);
+            #[cfg(target_os = "windows")]
+            {
+                win_builder = win_builder.decorations(false).resizable(true).shadow(true);
+            }
+            #[cfg(target_os = "macos")]
+            if !test_instance {
+                win_builder = win_builder.transparent(true);
+            }
             if let Some(ref test_dir) = test_data_dir_for_setup {
                 let webview_data_dir = test_dir.join("webview-data");
                 let _ = fs::create_dir_all(&webview_data_dir);
@@ -4272,48 +4649,19 @@ pub fn run() {
 
             let main_win = win_builder
                 .on_new_window(move |url, _features| {
-                    if is_allowed_external_url(url.as_str()) {
-                        let _ = app_for_new_win
-                            .opener()
-                            .open_url(url.as_str(), None::<&str>);
-                    }
-                    tauri::webview::NewWindowResponse::Deny
+                    handle_cockpit_new_window(&app_for_new_win, &url)
                 })
-                .on_navigation(move |url| {
-                    if is_internal_app_navigation_url(url) {
-                        return true;
-                    }
-                    // On WKWebView (macOS) and WebKitGTK (Linux), wry's navigation delegate fires
-                    // for both main-frame and iframe subframe loads, whereas Windows WebView2's
-                    // `NavigationStarting` fires for top-level frames only. Allow registered
-                    // `nous-visual://localhost/<token>` iframe sub-resources on non-Windows while
-                    // keeping `is_internal_app_navigation_url` strict against top-level navigation.
-                    #[cfg(not(target_os = "windows"))]
-                    if url.scheme() == "nous-visual" && url.host_str() == Some("localhost") {
-                        if let Some(token) = extract_inline_visual_token(url.path()) {
-                            let registered = app_for_nav
-                                .try_state::<DesktopState>()
-                                .is_some_and(|s| s.inline_visuals.contains_token(&token));
-                            if registered {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    if matches!(url.scheme(), "http" | "https")
-                        && app_for_nav
-                            .try_state::<DesktopState>()
-                            .is_some_and(|s| s.web_preview_allowlist.is_allowed_url(url))
-                    {
-                        return true;
-                    }
-                    if is_allowed_external_url(url.as_str()) {
-                        let _ = app_for_nav.opener().open_url(url.as_str(), None::<&str>);
-                    }
-                    false
-                })
+                .on_navigation(move |url| handle_cockpit_navigation(&app_for_nav, url))
                 .build()?;
+
+            #[cfg(target_os = "macos")]
+            if !test_instance {
+                if main_win.set_effects(build_macos_sidebar_effects()).is_ok() {
+                    if let Some(state) = app.try_state::<DesktopState>() {
+                        state.mac_vibrancy_active.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
 
             // Arm 10s auto-rollback watchdog when cold-booting into a hot-reloaded Hub bundle.
             if let Some(bundle_id) = cold_boot_bundle_id {
@@ -4374,6 +4722,31 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            // Detect macOS/cross-OS fullscreen transitions on resize and notify the window webview
+            // so macOS Overlay titlebar clearance smoothly collapses from 80px to 12px in fullscreen.
+            WindowEvent::Resized(_) => {
+                let is_fs = window.is_fullscreen().unwrap_or(false);
+                let app = window.app_handle();
+                let transitioned = app
+                    .try_state::<DesktopState>()
+                    .and_then(|s| s.fullscreen_by_window.lock().ok().map(|mut map| {
+                        record_window_fullscreen_transition(&mut map, window.label(), is_fs)
+                    }))
+                    .flatten();
+                if let Some(next_fs) = transitioned {
+                    let _ = window.emit(FULLSCREEN_CHANGED_EVENT, next_fs);
+                    if let Some(webview) = app.get_webview(window.label()) {
+                        let _ = webview.eval(&build_fullscreen_changed_dispatch_js(next_fs));
+                    }
+                }
+            }
+            WindowEvent::Destroyed => {
+                if let Some(state) = window.app_handle().try_state::<DesktopState>() {
+                    if let Ok(mut map) = state.fullscreen_by_window.lock() {
+                        map.remove(window.label());
+                    }
+                }
+            }
             // Sync keyboard focus directly into WebView2 when the Windows window becomes active
             // so global shortcuts (`Ctrl+K`, `Ctrl+B`, `Ctrl+,`) fire on the first keypress.
             #[cfg(target_os = "windows")]
@@ -4431,7 +4804,11 @@ pub fn run() {
                 }
             }
             // Hide to tray on close unless confirmed quit, NOUS_QUIT_ON_CLOSE=1, or NOUS_TEST_INSTANCE=1
+            // Secondary pop-out windows always close and destroy cleanly.
             WindowEvent::CloseRequested { api, .. } => {
+                if window.label() != "main" {
+                    return;
+                }
                 let app = window.app_handle();
                 hide_web_preview_webview(app);
                 let (quitting, test_instance_active) = app
@@ -5049,6 +5426,20 @@ mod tests {
         assert!(err.contains("20 MiB"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn infers_video_and_media_mime_types_accurately() {
+        assert_eq!(infer_mime_type(Path::new("recording.mov")), "video/quicktime");
+        assert_eq!(infer_mime_type(Path::new("SCREEN_CAST.MOV")), "video/quicktime");
+        assert_eq!(infer_mime_type(Path::new("demo.mp4")), "video/mp4");
+        assert_eq!(infer_mime_type(Path::new("clip.m4v")), "video/mp4");
+        assert_eq!(infer_mime_type(Path::new("capture.webm")), "video/webm");
+        assert_eq!(infer_mime_type(Path::new("shot.png")), "image/png");
+        assert_eq!(
+            infer_mime_type(Path::new("archive.unknown")),
+            "application/octet-stream"
+        );
     }
 
     #[test]
@@ -5972,5 +6363,158 @@ mod tests {
         );
         assert!(creds.delete("http://127.0.0.1:8787"));
         assert_eq!(creds.load("http://127.0.0.1:8787"), None);
+    }
+
+    #[test]
+    fn validates_popout_hash_routes_and_resolves_urls() {
+        for valid in [
+            "#/",
+            "#/session/sess_123",
+            "#/workstreams/ws_1",
+            "#/bots/bot_42?tab=knowledge",
+            "#/projects/proj-abc_99/diff?range=HEAD~1..HEAD",
+        ] {
+            assert_eq!(
+                validate_popout_hash_route(valid).as_deref(),
+                Ok(valid),
+                "expected valid pop-out route: {}",
+                valid
+            );
+        }
+
+        for invalid in [
+            "",
+            "/",
+            "/session/sess_123",
+            "javascript:alert(1)",
+            "#/javascript:alert(1)",
+            "#/JaVaScRiPt:alert(1)",
+            "https://evil.com",
+            "http://evil.com/phish",
+            "#/https://evil.com",
+            "#//evil.com/path",
+            "#/data:text/html,<script>alert(1)</script>",
+            "#/file:///etc/passwd",
+            "#/vbscript:msgbox(1)",
+            "#/blob:https://evil.com/id",
+            "#/session/sess_1\nInjected: true",
+            "#/session/sess_1\r\n",
+            "#/session/sess_1\0null",
+            "#/session/with space",
+            "#/session/back\\slash",
+            "#/session/<script>",
+        ] {
+            assert!(
+                validate_popout_hash_route(invalid).is_err(),
+                "expected rejected pop-out route: {:?}",
+                invalid
+            );
+        }
+
+        let too_long = format!("#/session/{}", "a".repeat(MAX_POPOUT_HASH_ROUTE_LEN + 1));
+        assert!(validate_popout_hash_route(&too_long).is_err());
+
+        // Built-in URL resolution preserves `#/` fragment cleanly
+        match resolve_popout_webview_url(false, "#/session/sess_123").unwrap() {
+            WebviewUrl::App(p) => assert_eq!(p, PathBuf::from("index.html#/session/sess_123")),
+            other => panic!("expected WebviewUrl::App, got {:?}", other),
+        }
+
+        // Hot-reloaded nous-app bundle URL resolution appends `#/` fragment onto nous-app origin
+        match resolve_popout_webview_url(true, "#/workstreams/ws_1").unwrap() {
+            WebviewUrl::External(url) => {
+                assert_eq!(url.fragment(), Some("/workstreams/ws_1"));
+                assert!(is_nous_app_origin_url(&url));
+            }
+            other => panic!("expected WebviewUrl::External, got {:?}", other),
+        }
+
+        // Invalid route is rejected by resolve_popout_webview_url
+        assert!(resolve_popout_webview_url(false, "https://evil.com").is_err());
+        assert!(resolve_popout_webview_url(true, "javascript:alert(1)").is_err());
+
+        // Trusted cockpit webview labels exclude untrusted web-preview child webviews
+        assert!(is_trusted_cockpit_webview_label("main"));
+        let popout_label = make_popout_window_label();
+        assert!(popout_label.starts_with(POPOUT_WINDOW_LABEL_PREFIX));
+        assert_eq!(
+            popout_label.len(),
+            POPOUT_WINDOW_LABEL_PREFIX.len() + 8
+        );
+        assert!(is_trusted_cockpit_webview_label(&popout_label));
+        assert!(!is_trusted_cockpit_webview_label(WEB_PREVIEW_WEBVIEW_LABEL));
+        assert!(!is_trusted_cockpit_webview_label("external-popup"));
+    }
+
+    #[test]
+    fn computes_desktop_chrome_platform_flags_and_macos_sidebar_effects() {
+        let mac = desktop_chrome_flags_for_os("macos");
+        assert!(mac.overlay_titlebar);
+        assert!(!mac.custom_titlebar);
+        assert!(mac.mac_vibrancy_supported);
+
+        let win = desktop_chrome_flags_for_os("windows");
+        assert!(!win.overlay_titlebar);
+        assert!(win.custom_titlebar);
+        assert!(!win.mac_vibrancy_supported);
+
+        let linux = desktop_chrome_flags_for_os("linux");
+        assert!(!linux.overlay_titlebar);
+        assert!(!linux.custom_titlebar);
+        assert!(!linux.mac_vibrancy_supported);
+
+        let effects = build_macos_sidebar_effects();
+        assert_eq!(effects.effects, vec![Effect::Sidebar]);
+        assert_eq!(effects.state, Some(EffectState::FollowsWindowActiveState));
+    }
+
+    #[test]
+    fn calibrates_macos_traffic_lights_and_tracks_fullscreen_transitions() {
+        // Calibrated traffic light position for 48px topbar (x=16, y=24) must match tauri.conf.json
+        assert_eq!(MACOS_TRAFFIC_LIGHT_X, 16.0);
+        assert_eq!(MACOS_TRAFFIC_LIGHT_Y, 24.0);
+        let conf_raw = include_str!("../tauri.conf.json");
+        let conf: Value = serde_json::from_str(conf_raw).expect("valid tauri.conf.json");
+        let tlp = &conf["app"]["windows"][0]["trafficLightPosition"];
+        assert_eq!(tlp["x"].as_f64(), Some(MACOS_TRAFFIC_LIGHT_X));
+        assert_eq!(tlp["y"].as_f64(), Some(MACOS_TRAFFIC_LIGHT_Y));
+
+        // DesktopRuntimeInfo serializes camelCase `isFullscreen`
+        let info = DesktopRuntimeInfo {
+            platform: "macos".to_string(),
+            hostname: Some("mac-test".to_string()),
+            profile: "work".to_string(),
+            tauri_version: "0.9.0".to_string(),
+            hub_url: "http://127.0.0.1:8787".to_string(),
+            updater_endpoint: None,
+            available_profiles: vec![],
+            overlay_titlebar: true,
+            custom_titlebar: false,
+            mac_vibrancy: true,
+            is_fullscreen: true,
+        };
+        let serialized = serde_json::to_value(&info).expect("serialize DesktopRuntimeInfo");
+        assert_eq!(serialized["isFullscreen"], serde_json::json!(true));
+
+        // Fullscreen state transition deduplication on WindowEvent::Resized
+        let mut states = HashMap::new();
+        assert_eq!(record_window_fullscreen_transition(&mut states, "main", false), None);
+        assert_eq!(
+            record_window_fullscreen_transition(&mut states, "main", true),
+            Some(true)
+        );
+        assert_eq!(record_window_fullscreen_transition(&mut states, "main", true), None);
+        assert_eq!(
+            record_window_fullscreen_transition(&mut states, "main", false),
+            Some(false)
+        );
+        assert_eq!(record_window_fullscreen_transition(&mut states, "main", false), None);
+
+        // Fullscreen CustomEvent dispatch snippet targets `nous://fullscreen-changed`
+        let js_enter = build_fullscreen_changed_dispatch_js(true);
+        assert!(js_enter.contains(FULLSCREEN_CHANGED_EVENT));
+        assert!(js_enter.contains("\"isFullscreen\":true"));
+        let js_exit = build_fullscreen_changed_dispatch_js(false);
+        assert!(js_exit.contains("\"isFullscreen\":false"));
     }
 }

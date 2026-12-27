@@ -51,20 +51,19 @@ import {
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
 import type { TurnApprovalItem, TurnTakeoverItem } from "../../lib/chat-stream.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
-import { getTerminalAttentionStateMeta, type TerminalAttentionTarget } from "../../views/NeedsYouView.js";
+import {
+  buildVisibleNeedsYouFilterTabs,
+  getTerminalAttentionStateMeta,
+  type NeedsYouFilterId,
+  type TerminalAttentionTarget,
+} from "../../views/NeedsYouView.js";
+import "../../styles/views-v2.css";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { BrowserTakeoverCard } from "../conversation/BrowserTakeoverCard.js";
 import { StructuredApprovalCard } from "../conversation/StructuredApprovalCard.js";
 
-export type NeedsYouDrawerFilter =
-  | "all"
-  | "decisions"
-  | "approvals"
-  | "takeovers"
-  | "drafts"
-  | "terminals"
-  | "alerts";
+export type NeedsYouDrawerFilter = NeedsYouFilterId | "alerts";
 
 /**
  * Pure Escape-key handler for NeedsYouDrawer so keyboard dismissal is cleanly testable
@@ -295,7 +294,7 @@ export function NeedsYouDrawer({
   initialFilter = "all",
   onOpenSession,
   onOpenBrowserTakeover,
-  onOpenTerminal,
+  onOpenTerminal: _onOpenTerminal,
   onOpenNodes,
   onRefresh,
   onResolveApproval,
@@ -354,7 +353,9 @@ export function NeedsYouDrawer({
   const showTakeovers = (filter === "all" || filter === "takeovers") && takeovers.length > 0;
   const showDrafts = (filter === "all" || filter === "drafts") && drafts.length > 0;
   const showTerminals = (filter === "all" || filter === "terminals") && terminalAttention.length > 0;
-  const showAlerts = (filter === "all" || filter === "alerts") && alertsCount > 0;
+  const showNodes = (filter === "all" || filter === "nodes" || filter === "alerts") && offlineNodes.length > 0;
+  const showFailed = (filter === "all" || filter === "failed" || filter === "alerts") && failedJobs.length > 0;
+  const showAlerts = showNodes || showFailed;
   const filterEmpty =
     !allClear &&
     !showDecisions &&
@@ -362,7 +363,8 @@ export function NeedsYouDrawer({
     !showTakeovers &&
     !showDrafts &&
     !showTerminals &&
-    !showAlerts;
+    !showNodes &&
+    !showFailed;
 
   async function handleResolveApproval(
     approvalId: string,
@@ -539,15 +541,16 @@ export function NeedsYouDrawer({
     }
   }
 
-  const tabs: Array<{ id: NeedsYouDrawerFilter; label: string }> = [
-    { id: "all", label: `全部 (${effectiveTotalCount})` },
-    { id: "decisions", label: `待决策 (${decisions.length})` },
-    { id: "approvals", label: `审批 (${approvals.length})` },
-    { id: "takeovers", label: `接管 (${takeovers.length})` },
-    { id: "drafts", label: `提案 (${drafts.length})` },
-    { id: "terminals", label: `终端 (${terminalAttention.length})` },
-    ...(alertsCount > 0 ? [{ id: "alerts" as const, label: `告警 (${alertsCount})` }] : []),
-  ];
+  const tabs = buildVisibleNeedsYouFilterTabs({
+    total: effectiveTotalCount,
+    decisions: decisions.length,
+    approvals: approvals.length,
+    takeovers: takeovers.length,
+    drafts: drafts.length,
+    terminals: terminalAttention.length,
+    nodes: offlineNodes.length,
+    failed: failedJobs.length,
+  });
 
   return (
     <>
@@ -649,37 +652,40 @@ export function NeedsYouDrawer({
           </div>
         </header>
 
-        {/* Filter Segmented Bar */}
-        <div
-          style={{
-            padding: "10px 14px 8px",
-            borderBottom: "1px solid var(--border-hairline)",
-            background: "var(--bg-surface)",
-            flexShrink: 0,
-          }}
-        >
-          <div className="nous-scroll-tabs-wrap">
-            <div className="nous-scroll-tabs" style={{ paddingRight: 16 }}>
-              <div className="nous-segmented" role="tablist" aria-label="待你处理抽屉筛选">
-                {tabs.map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={filter === tab.id}
-                    data-testid={`drawer-filter-${tab.id}`}
-                    className="nous-segmented-item"
-                    data-active={filter === tab.id}
-                    style={{ height: 25, padding: "0 9px", fontSize: 12 }}
-                    onClick={() => setFilter(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+        {/* Unified Filter Segmented Bar — hidden completely when inbox is empty */}
+        {!allClear && tabs.length > 0 && (
+          <div
+            data-testid="drawer-filter-bar"
+            style={{
+              padding: "10px 14px 8px",
+              borderBottom: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              flexShrink: 0,
+            }}
+          >
+            <div className="nous-scroll-tabs-wrap">
+              <div className="nous-scroll-tabs" style={{ paddingRight: 16 }}>
+                <div className="nous-segmented" role="tablist" aria-label="待你处理抽屉筛选">
+                  {tabs.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={filter === tab.id}
+                      data-testid={`drawer-filter-${tab.id}`}
+                      className="nous-segmented-item"
+                      data-active={filter === tab.id}
+                      style={{ height: 25, padding: "0 9px", fontSize: 12 }}
+                      onClick={() => setFilter(tab.id)}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        )}
 
         {/* Scrollable Content */}
         <div
@@ -1113,24 +1119,6 @@ export function NeedsYouDrawer({
                           {nodeLabel}
                         </span>
                       </div>
-                      {onOpenTerminal && (
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => {
-                            onClose();
-                            onOpenTerminal({
-                              nodeId: item.nodeId,
-                              terminalName: terminalLabel,
-                              terminalAddress: item.terminalAddress,
-                              cwd: item.cwd,
-                            });
-                          }}
-                        >
-                          <Terminal size={11} />
-                          <span>跳入终端</span>
-                        </button>
-                      )}
                     </div>
 
                     {item.snippet && (
@@ -1211,7 +1199,8 @@ export function NeedsYouDrawer({
                 <span>节点与任务告警 ({alertsCount})</span>
               </div>
 
-              {offlineNodes.map((n) => (
+              {showNodes &&
+                offlineNodes.map((n) => (
                 <div
                   key={n.id}
                   style={{
@@ -1261,7 +1250,8 @@ export function NeedsYouDrawer({
                 </div>
               ))}
 
-              {failedJobs.slice(0, 6).map((job) => (
+              {showFailed &&
+                failedJobs.slice(0, 6).map((job) => (
                 <div
                   key={job.jobId}
                   style={{

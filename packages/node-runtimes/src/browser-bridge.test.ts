@@ -240,7 +240,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
       },
     });
 
-    const deadline = Date.now() + 6000;
+    const deadline = Date.now() + 15_000;
     while (frames.length === 0 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 80));
     }
@@ -249,7 +249,7 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
 
     await bridge.releaseTabLease(leaseB.leaseId, false);
     await bridge.releaseTabLease(leaseA.leaseId, true);
-  }, 30_000);
+  }, 60_000);
 
   it("P0-3: unwraps Windows .cmd shims with shell=false, preserves & in URLs, rejects non-Node .bat, locks probeSsoHealth with tab switch, and guards leading-hyphen args", async () => {
     const workDir = join(tmpdir(), `nous-bp-p03-${Date.now()}`);

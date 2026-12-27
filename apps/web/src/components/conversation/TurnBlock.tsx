@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -8,12 +9,14 @@ import {
   FolderGit2,
   GitCompare,
   GitFork,
+  Info,
   Loader2,
   MessageSquareShare,
   OctagonX,
   Pencil,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Sparkles,
   Zap,
 } from "lucide-react";
@@ -30,20 +33,31 @@ import {
   type SessionSummary,
   type UploadedArtifactRef,
 } from "../../lib/api.js";
+import {
+  areStreamRateSnapshotsEqual,
+  computePureGenerationRate,
+  formatGenerationRate,
+  formatTurnSpeedTooltip,
+  type LiveStreamRateSnapshot,
+} from "../../lib/stream-rate.js";
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
 import {
   buildPhasedChronologicalBlocks,
   computeCacheHitPercent,
   extractQuickReplyOptions,
   formatDurationHuman,
+  formatPolicyRejectionLabel,
   getSessionStatusMeta,
   parseChannelMessage,
   parseChildReport,
   type CheckpointSummary,
   type ConversationTurn,
+  type ParsedQuotedChannelMessage,
 } from "../../lib/chat-stream.js";
+import { parseSystemTurnEnvelope } from "../../lib/system-turn-envelopes.js";
 import { DecisionCard } from "../DecisionCard.js";
-import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
+import { areActiveLinkContextsEqual, MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
   canForkSessionAtTurn,
   getTurnRollbackPreviewState,
@@ -60,12 +74,14 @@ import {
   type InspectorOpenContext,
 } from "./helpers.js";
 import { StructuredApprovalCard } from "./StructuredApprovalCard.js";
+import { SystemEventCard } from "./SystemEventCard.js";
 import {
   AcpExtensionChipList,
   ProviderFailoverBanner,
   ThinkingBlock,
   ToolTimelineGroup,
 } from "./ToolTimelineGroup.js";
+import { sanitizeInternalIds } from "./SubagentSwimlanes.js";
 
 export function CollapsibleUserMessageBody({
   body,
@@ -74,6 +90,7 @@ export function CollapsibleUserMessageBody({
   renderAsMarkdown,
   defaultCollapsedIfLong,
   onOpenFile,
+  linkContext,
 }: {
   body: string;
   eventId: string;
@@ -81,6 +98,7 @@ export function CollapsibleUserMessageBody({
   renderAsMarkdown: boolean;
   defaultCollapsedIfLong: boolean;
   onOpenFile?: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
 }) {
   const lineCount = useMemo(() => {
     const lines = body.replace(/\r\n/g, "\n").split("\n");
@@ -116,6 +134,7 @@ export function CollapsibleUserMessageBody({
               eventId={`u_md_${eventId}`}
               theme={theme}
               onFileClick={onOpenFile}
+              linkContext={linkContext}
             />
           </div>
         ) : (
@@ -149,6 +168,120 @@ export function CollapsibleUserMessageBody({
           {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           <span>{expanded ? "收起完整指令" : "展开完整指令"}</span>
         </button>
+      )}
+    </div>
+  );
+}
+
+export function QuotedChannelMessageBlock({
+  quoted,
+}: {
+  quoted: ParsedQuotedChannelMessage;
+}) {
+  const lineCount = useMemo(() => {
+    const lines = quoted.body.replace(/\r\n/g, "\n").split("\n");
+    let count = 0;
+    for (const line of lines) {
+      count += Math.max(1, Math.ceil(line.length / 64));
+    }
+    return count;
+  }, [quoted.body]);
+
+  const isLong = lineCount > 3;
+  const [expanded, setExpanded] = useState(!isLong);
+  const label = quoted.header || "引用上一条消息";
+
+  return (
+    <div
+      className="nous-quoted-reply-box"
+      data-testid="channel-quoted-message"
+      data-expanded={expanded ? "true" : "false"}
+    >
+      <button
+        type="button"
+        data-testid="channel-quoted-toggle"
+        onClick={() => setExpanded((v) => !v)}
+        style={{
+          width: "100%",
+          border: "none",
+          background: "transparent",
+          padding: "5px 9px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          cursor: "pointer",
+          fontSize: 11.5,
+          color: "var(--text-muted)",
+          textAlign: "left",
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            minWidth: 0,
+            flex: 1,
+            overflow: "hidden",
+          }}
+        >
+          <span style={{ fontWeight: 550, flexShrink: 0 }}>{label}</span>
+          {quoted.title && (
+            <span
+              style={{
+                color: "var(--text-secondary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={quoted.title}
+            >
+              · {quoted.title}
+            </span>
+          )}
+          {quoted.subtitle && (
+            <span
+              className="mono"
+              style={{
+                fontSize: 10.5,
+                color: "var(--text-faint)",
+                flexShrink: 0,
+              }}
+            >
+              ({quoted.subtitle})
+            </span>
+          )}
+        </span>
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 2,
+            fontSize: 11,
+            flexShrink: 0,
+          }}
+        >
+          {isLong && <span>{expanded ? "收起" : "展开"}</span>}
+          {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        </span>
+      </button>
+      {expanded && (
+        <div
+          style={{
+            borderTop: "1px solid var(--border-hairline)",
+            padding: "6px 9px 7px",
+            fontSize: 12,
+            lineHeight: 1.55,
+            color: "var(--text-secondary)",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: 200,
+            overflowY: "auto",
+          }}
+        >
+          {quoted.body}
+        </div>
       )}
     </div>
   );
@@ -235,6 +368,7 @@ export interface ConversationTurnBlockProps {
   runningElapsedMs: number;
   liveText: string;
   liveThinking: string;
+  liveStreamRate?: LiveStreamRateSnapshot | null;
   copiedKey: string | null;
   cancellingTakeoverId: string | null;
   busyDecisionId: string | null;
@@ -243,6 +377,7 @@ export interface ConversationTurnBlockProps {
   resolveBotIdForChildReport: (rep: GroupedChildReport) => string | undefined;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onOpenFile: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onCopyText: (key: string, text: string) => Promise<void>;
   onQuickReply: (optionText: string) => Promise<void>;
@@ -266,7 +401,98 @@ export interface ConversationTurnBlockProps {
   ) => Promise<void>;
 }
 
-export function ConversationTurnBlock({
+export function areConversationTurnBlockPropsEqual(
+  prev: ConversationTurnBlockProps,
+  next: ConversationTurnBlockProps,
+): boolean {
+  if (
+    prev.turn !== next.turn ||
+    prev.turnEvents !== next.turnEvents ||
+    prev.segmentSessionId !== next.segmentSessionId ||
+    prev.readOnly !== next.readOnly ||
+    prev.isCurrentSegment !== next.isCurrentSegment ||
+    prev.hubUrl !== next.hubUrl ||
+    prev.theme !== next.theme ||
+    prev.session !== next.session ||
+    prev.bot !== next.bot ||
+    prev.bots !== next.bots ||
+    prev.botById !== next.botById ||
+    prev.childSessionById !== next.childSessionById ||
+    prev.activeStreamSessionId !== next.activeStreamSessionId ||
+    prev.editingTurn !== next.editingTurn ||
+    prev.rollbackEditTurnIndex !== next.rollbackEditTurnIndex ||
+    prev.liveAttachesToLastTurn !== next.liveAttachesToLastTurn ||
+    prev.lastTurnIndex !== next.lastTurnIndex ||
+    prev.latestFinalTurnIndex !== next.latestFinalTurnIndex ||
+    prev.isRunning !== next.isRunning ||
+    prev.sending !== next.sending ||
+    prev.rollingBackTurn !== next.rollingBackTurn ||
+    prev.forking !== next.forking ||
+    prev.runningElapsedMs !== next.runningElapsedMs ||
+    prev.liveText !== next.liveText ||
+    prev.liveThinking !== next.liveThinking ||
+    !areStreamRateSnapshotsEqual(prev.liveStreamRate ?? undefined, next.liveStreamRate ?? undefined) ||
+    !areActiveLinkContextsEqual(prev.linkContext, next.linkContext) ||
+    prev.setEditingTurn !== next.setEditingTurn ||
+    prev.onStartRollbackEdit !== next.onStartRollbackEdit ||
+    prev.onRollbackOnlyTurn !== next.onRollbackOnlyTurn ||
+    prev.resolveBotIdForChildReport !== next.resolveBotIdForChildReport ||
+    prev.onOpenInspector !== next.onOpenInspector ||
+    prev.onOpenFile !== next.onOpenFile ||
+    prev.onOpenBrowserTakeover !== next.onOpenBrowserTakeover ||
+    prev.onCopyText !== next.onCopyText ||
+    prev.onQuickReply !== next.onQuickReply ||
+    prev.onResolveApproval !== next.onResolveApproval ||
+    prev.onCancelTakeover !== next.onCancelTakeover ||
+    prev.onAnswerDecision !== next.onAnswerDecision ||
+    prev.onDismissDecision !== next.onDismissDecision ||
+    prev.onInlineRollback !== next.onInlineRollback ||
+    prev.onForkFromTurn !== next.onForkFromTurn ||
+    prev.onRollbackAndResend !== next.onRollbackAndResend
+  ) {
+    return false;
+  }
+
+  const prevFlashed = prev.isCurrentSegment && prev.flashedTurn === prev.turn.turnIndex;
+  const nextFlashed = next.isCurrentSegment && next.flashedTurn === next.turn.turnIndex;
+  if (prevFlashed !== nextFlashed) return false;
+
+  const userCopyKey = `${prev.segmentSessionId}_u_${prev.turn.turnIndex}`;
+  const assistantCopyKey = `${prev.segmentSessionId}_a_${prev.turn.turnIndex}`;
+  const prevCopied =
+    prev.copiedKey === userCopyKey || prev.copiedKey === assistantCopyKey ? prev.copiedKey : null;
+  const nextCopied =
+    next.copiedKey === userCopyKey || next.copiedKey === assistantCopyKey ? next.copiedKey : null;
+  if (prevCopied !== nextCopied) return false;
+
+  const hasNodeRefs =
+    prev.turn.delegations.length > 0 || (prev.turn.takeovers?.length ?? 0) > 0;
+  if (hasNodeRefs && prev.nodeById !== next.nodeById) {
+    return false;
+  }
+
+  if ((prev.turn.takeovers?.length ?? 0) > 0) {
+    if (
+      prev.cancellingTakeoverId !== next.cancellingTakeoverId ||
+      prev.liveTakeoverStatusById !== next.liveTakeoverStatusById
+    ) {
+      return false;
+    }
+  }
+
+  if ((prev.turn.decisions?.length ?? 0) > 0) {
+    if (
+      prev.busyDecisionId !== next.busyDecisionId ||
+      prev.liveDecisionById !== next.liveDecisionById
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function ConversationTurnBlockInner({
   turn,
   turnEvents,
   segmentSessionId,
@@ -297,6 +523,7 @@ export function ConversationTurnBlock({
   runningElapsedMs,
   liveText,
   liveThinking,
+  liveStreamRate = null,
   copiedKey,
   cancellingTakeoverId,
   busyDecisionId,
@@ -305,6 +532,7 @@ export function ConversationTurnBlock({
   resolveBotIdForChildReport,
   onOpenInspector,
   onOpenFile,
+  linkContext,
   onOpenBrowserTakeover,
   onCopyText,
   onQuickReply,
@@ -318,8 +546,12 @@ export function ConversationTurnBlock({
 }: ConversationTurnBlockProps) {
   const userRawText = turn.userEvent?.text ?? "";
   const legacyChildReport = turn.userEvent ? parseChildReport(userRawText) : null;
-  const parsedChannel =
+  const systemEnvelope =
     turn.userEvent && !legacyChildReport?.isChildReport
+      ? parseSystemTurnEnvelope(userRawText)
+      : null;
+  const parsedChannel =
+    turn.userEvent && !legacyChildReport?.isChildReport && !systemEnvelope
       ? parseChannelMessage(userRawText)
       : null;
   const bubbleSource =
@@ -360,7 +592,10 @@ export function ConversationTurnBlock({
   const isStreamingThisTurn =
     isCurrentSegment && liveAttachesToLastTurn && turn.turnIndex === lastTurnIndex;
 
-  const phasedTimeline = buildPhasedChronologicalBlocks(turn, turnEvents);
+  const phasedTimeline = buildPhasedChronologicalBlocks(turn, turnEvents, {
+    isStreamingLiveText: Boolean(isStreamingThisTurn && liveText.trim().length > 0),
+    streamingElapsedMs: runningElapsedMs,
+  });
   const chronologicalBlocks = phasedTimeline.blocks;
   const inlineChronologicalBlocks = chronologicalBlocks.filter(
     (block): block is Exclude<(typeof chronologicalBlocks)[number], { kind: "decision" }> =>
@@ -373,6 +608,28 @@ export function ConversationTurnBlock({
   const extractedFinal = turn.assistantFinal
     ? extractQuickReplyOptions(turn.assistantFinal.finalText)
     : null;
+  const hasSettledFinalText = Boolean(
+    turn.assistantFinal && extractedFinal && extractedFinal.cleanedMarkdown.trim().length > 0,
+  );
+  const hasSettledFinalArtifacts = Boolean(
+    turn.assistantFinal?.artifacts && turn.assistantFinal.artifacts.length > 0,
+  );
+  const isEmptySettledFinal = Boolean(
+    !isStreamingThisTurn &&
+      turn.assistantFinal &&
+      !hasSettledFinalText &&
+      !hasSettledFinalArtifacts &&
+      !turn.error &&
+      !turn.cancelled,
+  );
+  const policyRejections = turn.assistantFinal?.policyRejections ?? [];
+  const hasErroredTools = turn.tools.some((t) => Boolean(t.isError));
+  const emptyDiagnosticKind: "policy_rejection" | "tool_error" | "empty" =
+    policyRejections.length > 0
+      ? "policy_rejection"
+      : hasErroredTools
+        ? "tool_error"
+        : "empty";
   const showQuickReplies = Boolean(
     isCurrentSegment &&
       !readOnly &&
@@ -469,12 +726,29 @@ export function ConversationTurnBlock({
               })
             }
             onOpenFile={onOpenFile}
+            linkContext={linkContext}
           />
         );
       })}
 
+      {/* Built-In Synthetic System Turn Card (full-rail calm card, never a right-aligned human bubble) */}
+      {turn.userEvent && systemEnvelope ? (
+        <SystemEventCard
+          envelope={systemEnvelope}
+          turnIndex={turn.turnIndex}
+          createdAt={turn.userEvent.createdAt}
+          eventId={turn.userEvent.eventId}
+          theme={theme}
+          copyKey={`${copyPrefix}u_${turn.turnIndex}`}
+          copiedKey={copiedKey}
+          onCopyText={onCopyText}
+          onOpenFile={onOpenFile}
+          linkContext={linkContext}
+        />
+      ) : null}
+
       {/* Human / Delegation / Channel-Bridge User Bubble (PR-B-3 #2) */}
-      {turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport ? (
+      {turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport && !systemEnvelope ? (
         <div
           data-testid="user-message-bubble"
           data-source-kind={bubbleSource?.kind ?? "human"}
@@ -528,7 +802,11 @@ export function ConversationTurnBlock({
             renderAsMarkdown={shouldRenderUserAsMarkdown}
             defaultCollapsedIfLong={shouldCollapseUserBubble}
             onOpenFile={onOpenFile}
+            linkContext={linkContext}
           />
+          {parsedChannel.quotedMessage && (
+            <QuotedChannelMessageBlock quoted={parsedChannel.quotedMessage} />
+          )}
           {parsedChannel.bridgeContext && (
             <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
           )}
@@ -537,7 +815,7 @@ export function ConversationTurnBlock({
             <ArtifactGallery
               artifacts={turn.userEvent.artifacts}
               hubUrl={hubUrl}
-              align="end"
+              align="start"
             />
           )}
 
@@ -632,36 +910,59 @@ export function ConversationTurnBlock({
       ) : null}
 
       {/* Live Steer Interjections */}
-      {turn.steers.map((st) => (
-        <div
-          key={st.eventId}
-          style={{
-            alignSelf: "flex-end",
-            maxWidth: "80%",
-            padding: "6px 11px",
-            borderRadius: 10,
-            background: "var(--accent-soft)",
-            color: "var(--accent-primary)",
-            fontSize: 12.5,
-            display: "flex",
-            flexDirection: "column",
-            gap: 4,
-          }}
-        >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <Zap size={12} style={{ flexShrink: 0 }} />
-            <span>中途纠偏：{st.text}</span>
+      {turn.steers.map((st) => {
+        const isRecovered = st.status === "recovered";
+        const isQueued = st.status === "queued";
+        const statusLabel = isRecovered
+          ? "中断后已自动补发"
+          : isQueued
+            ? "排队中"
+            : "已送达";
+        return (
+          <div
+            key={st.eventId}
+            data-testid="turn-steer-pill"
+            data-steer-status={st.status}
+            style={{
+              alignSelf: "flex-end",
+              maxWidth: "80%",
+              padding: "6px 11px",
+              borderRadius: 10,
+              background: isRecovered
+                ? "color-mix(in srgb, var(--status-warn) 12%, var(--bg-subtle))"
+                : "var(--accent-soft)",
+              border: isRecovered
+                ? "1px solid color-mix(in srgb, var(--status-warn) 34%, transparent)"
+                : "1px solid transparent",
+              color: isRecovered ? "var(--status-warn)" : "var(--accent-primary)",
+              fontSize: 12.5,
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Zap size={12} style={{ flexShrink: 0 }} />
+              <span>中途纠偏：{st.text}</span>
+              <span
+                data-testid="turn-steer-status-badge"
+                className={`ui-badge ${isRecovered ? "ui-badge-warn" : isQueued ? "ui-badge-info" : ""}`}
+                style={{ fontSize: 10, flexShrink: 0 }}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            {st.artifacts && st.artifacts.length > 0 && (
+              <ArtifactGallery
+                artifacts={st.artifacts}
+                hubUrl={hubUrl}
+                align="start"
+                compact={true}
+              />
+            )}
           </div>
-          {st.artifacts && st.artifacts.length > 0 && (
-            <ArtifactGallery
-              artifacts={st.artifacts}
-              hubUrl={hubUrl}
-              align="end"
-              compact={true}
-            />
-          )}
-        </div>
-      ))}
+        );
+      })}
 
       {/* Unified Assistant Message Shell: Header FIRST, then chronological Thinking -> Tools/Narrations/Approvals -> Delegations -> Text (PR-B-3 #1) */}
       {hasAssistantShell && (
@@ -751,6 +1052,19 @@ export function ConversationTurnBlock({
                 <span>
                   {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
                 </span>
+                {liveStreamRate?.active &&
+                  typeof liveStreamRate.tokensPerSec === "number" &&
+                  liveStreamRate.tokensPerSec > 0 && (
+                    <span
+                      data-testid="live-stream-rate"
+                      style={{
+                        color: "var(--text-muted)",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      · {formatGenerationRate(liveStreamRate.tokensPerSec, { approximate: true })}
+                    </span>
+                  )}
               </span>
             ) : turnDurationMs > 0 ? (
               <span className="mono" style={{ fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
@@ -759,12 +1073,19 @@ export function ConversationTurnBlock({
             ) : null}
           </div>
 
-          {/* 1. Thinking Block (live or persisted) */}
-          {isStreamingThisTurn && liveThinking ? (
-            <ThinkingBlock text={liveThinking} live={true} />
-          ) : turn.thinkingText ? (
-            <ThinkingBlock text={turn.thinkingText} durationMs={turn.thinkingDurationMs} />
-          ) : null}
+          {/* 1. Thinking Block (single stable element preserving expanded state across live -> done) */}
+          {(() => {
+            const isThinkingLive = Boolean(isStreamingThisTurn && liveThinking);
+            const activeThinkingText = isThinkingLive ? liveThinking : (turn.thinkingText ?? "");
+            return activeThinkingText ? (
+              <ThinkingBlock
+                key="turn-thinking"
+                text={activeThinkingText}
+                durationMs={turn.thinkingDurationMs}
+                live={isThinkingLive}
+              />
+            ) : null;
+          })()}
 
           {/* 1b. Provider Auto-Failover Banners & ACP Extension Chips (v0.9.0 Wave 2A) */}
           {turn.failovers && turn.failovers.length > 0 && (
@@ -826,12 +1147,15 @@ export function ConversationTurnBlock({
                     style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
                   />
                 </div>
-                <MarkdownRenderer
-                  content={block.segment.text}
-                  eventId={`narr_${block.segment.id}`}
-                  theme={theme}
-                  onFileClick={onOpenFile}
-                />
+                <div className="nous-assistant-body">
+                  <MarkdownRenderer
+                    content={block.segment.text}
+                    eventId={`narr_${block.segment.id}`}
+                    theme={theme}
+                    onFileClick={onOpenFile}
+                    linkContext={linkContext}
+                  />
+                </div>
               </div>
             ) : block.kind === "approval" ? (
               <StructuredApprovalCard
@@ -865,145 +1189,398 @@ export function ConversationTurnBlock({
             ),
           )}
 
-          {/* 3. Inline Cross-Bot Delegation Sub-Cards (opens RightInspector 委派协作 focused on Bot + session) */}
-          {turn.delegations.map((child) => {
-            const childBot = botById.get(child.botId);
-            const childNode = nodeById.get(child.nodeId);
-            const childMeta = getSessionStatusMeta(child.status);
-            return (
+          {/* 3. Compact 2-Column Delegation Cards (hides raw internal IDs & 0 tokens) */}
+          {turn.delegations.length > 0 && (
+            <div
+              className="nous-delegation-grid"
+              data-testid="delegation-cards-grid"
+              data-multi={turn.delegations.length >= 2 ? "true" : "false"}
+            >
+              {turn.delegations.map((child) => {
+                const childBot = botById.get(child.botId);
+                const childNode = nodeById.get(child.nodeId);
+                const childMeta = getSessionStatusMeta(child.status);
+                const botDisplayName =
+                  childBot?.name || sanitizeInternalIds(child.botId) || "协作成员";
+                const rawTitle = getSessionDisplayTitle(child, childBot?.name);
+                const cleanTitle = sanitizeInternalIds(rawTitle) || `${botDisplayName} 子任务`;
+                const totalTokens = child.totalInputTokens + child.totalOutputTokens;
+                const elapsedMs =
+                  child.updatedAt > child.createdAt ? child.updatedAt - child.createdAt : 0;
+                const stepCount = child.stepCount ?? 0;
+                const metaParts: string[] = [];
+                if (stepCount > 0) {
+                  metaParts.push(`${stepCount} 步`);
+                } else if (child.turnCount > 0) {
+                  metaParts.push(`${child.turnCount} 轮`);
+                }
+                if (elapsedMs > 0) {
+                  metaParts.push(formatDurationHuman(elapsedMs));
+                }
+                if (totalTokens > 0) {
+                  metaParts.push(`${formatCompactNumber(totalTokens)} tokens`);
+                }
+                const nodeDisplay = childNode ? formatNodeDisplay(childNode) : "";
+
+                return (
+                  <div
+                    key={child.id}
+                    className="nous-delegation-card"
+                    data-testid="delegation-sub-card"
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          minWidth: 0,
+                          flex: 1,
+                        }}
+                      >
+                        <span className={`status-dot ${childMeta.dotClass}`} />
+                        <Sparkles size={12.5} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                        <span
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={botDisplayName}
+                        >
+                          {botDisplayName}
+                        </span>
+                      </div>
+                      <span
+                        className={`ui-badge ${childMeta.badgeClass}`}
+                        style={{ fontSize: 10.5, flexShrink: 0 }}
+                      >
+                        {childMeta.shortLabel}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        color: "var(--text-primary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={cleanTitle}
+                    >
+                      {cleanTitle}
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      <span
+                        className="mono"
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          minWidth: 0,
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        {[...metaParts, nodeDisplay].filter(Boolean).join(" · ") || "已派发"}
+                      </span>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{ flexShrink: 0, height: 22, padding: "0 7px" }}
+                        onClick={() =>
+                          onOpenInspector("child", {
+                            childSessionId: child.id,
+                            focusBotId: child.botId,
+                          })
+                        }
+                      >
+                        查看详情
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* 4. Assistant Text (stable in-place Markdown handoff from live streaming -> persisted final) */}
+          {phasedTimeline.shouldShowFinalPhaseAnchor &&
+            ((isStreamingThisTurn && liveText.trim().length > 0) ||
+              (!isStreamingThisTurn &&
+                Boolean(turn.assistantFinal) &&
+                (hasSettledFinalText || hasSettledFinalArtifacts))) && (
               <div
-                key={child.id}
+                key="turn-final-phase-anchor"
+                data-testid="phased-narration-anchor"
+                data-phase-kind={isStreamingThisTurn ? "streaming" : "final"}
                 style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
-                  padding: "10px 13px",
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
                   display: "flex",
                   alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  flexWrap: "wrap",
+                  gap: 8,
+                  height: 24,
+                  minHeight: 24,
+                  fontSize: 11,
+                  lineHeight: "16px",
+                  color: "var(--text-muted)",
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    height: 24,
+                    padding: "0 8px",
+                    borderRadius: 999,
+                    border: "1px solid var(--border-hairline)",
+                    background: "var(--bg-subtle)",
+                    fontWeight: 500,
+                    whiteSpace: "nowrap",
+                    boxSizing: "border-box",
+                  }}
+                >
+                  <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                  <span>
+                    {isStreamingThisTurn
+                      ? "正在回复"
+                      : phasedTimeline.narrationCount > 0
+                        ? "最终答复"
+                        : "阶段回复"}
+                  </span>
+                  {!isStreamingThisTurn && phasedTimeline.finalPhaseAnchor?.combined && (
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                      · {phasedTimeline.finalPhaseAnchor.combined}
+                    </span>
+                  )}
+                  {phasedTimeline.toolBurstCount >= 2 && (
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                      · {phasedTimeline.toolBurstCount} 组工具后
+                    </span>
+                  )}
+                </span>
+                <span
+                  aria-hidden="true"
+                  style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
+                />
+              </div>
+            )}
+
+          {isStreamingThisTurn && liveText ? (
+            <div key="turn-assistant-body" className="nous-assistant-body">
+              <MarkdownRenderer
+                content={liveText}
+                eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
+                streaming={true}
+                theme={theme}
+                onFileClick={onOpenFile}
+                linkContext={linkContext}
+              />
+            </div>
+          ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal && hasSettledFinalText ? (
+            <div key="turn-assistant-body" className="nous-assistant-body">
+              <MarkdownRenderer
+                content={extractedFinal.cleanedMarkdown}
+                eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
+                theme={theme}
+                onFileClick={onOpenFile}
+                linkContext={linkContext}
+              />
+            </div>
+          ) : isEmptySettledFinal ? (
+            <div
+              key="turn-empty-diagnostic"
+              data-testid="empty-turn-diagnostic-card"
+              data-diagnostic-kind={emptyDiagnosticKind}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 7,
+                padding: "10px 13px",
+                borderRadius: 10,
+                border:
+                  emptyDiagnosticKind === "empty"
+                    ? "1px solid var(--border-hairline)"
+                    : "1px solid color-mix(in srgb, var(--status-warn) 34%, var(--border-hairline))",
+                background:
+                  emptyDiagnosticKind === "empty"
+                    ? "var(--bg-subtle)"
+                    : "color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle))",
+                color: "var(--text-secondary)",
+                fontSize: 12.5,
+                lineHeight: 1.55,
+              }}
+            >
+              {emptyDiagnosticKind === "policy_rejection" ? (
+                <>
                   <div
                     style={{
                       display: "flex",
                       alignItems: "center",
                       gap: 7,
-                      fontSize: 13,
+                      color: "var(--status-warn)",
                       fontWeight: 600,
-                      flexWrap: "wrap",
                     }}
                   >
-                    <span className={`status-dot ${childMeta.dotClass}`} />
-                    <Sparkles size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-                    <span style={{ whiteSpace: "nowrap" }}>
-                      跨机委派 · {childBot?.name ?? child.botId}
-                    </span>
-                    <span className={`ui-badge ${childMeta.badgeClass}`}>
-                      {childMeta.shortLabel}
-                    </span>
-                    <span className="ui-badge">
-                      {childNode ? formatNodeDisplay(childNode) : child.nodeId}
-                    </span>
+                    <ShieldAlert size={14} style={{ flexShrink: 0 }} />
+                    <span>触发安全策略拦截，本轮提前结束且未返回正文回复</span>
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
-                    {getSessionDisplayTitle(child, childBot?.name)} · {child.turnCount} 轮 ·{" "}
-                    {formatCompactNumber(child.totalInputTokens + child.totalOutputTokens)} tokens
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {policyRejections.map((rej, idx) => (
+                      <div
+                        key={`${rej.reason}_${rej.timestamp ?? idx}_${idx}`}
+                        data-testid="empty-turn-policy-rejection-item"
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                          padding: "6px 9px",
+                          borderRadius: 8,
+                          background: "var(--bg-surface)",
+                          border: "1px solid var(--border-hairline)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                            {formatPolicyRejectionLabel(rej.reason)}
+                          </span>
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 10.5,
+                              padding: "1px 6px",
+                              borderRadius: 999,
+                              background: "var(--bg-subtle)",
+                              border: "1px solid var(--border-hairline)",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            {rej.reason}
+                          </span>
+                          {rej.toolName && (
+                            <span
+                              className="mono"
+                              style={{ fontSize: 10.5, color: "var(--text-faint)" }}
+                            >
+                              · {rej.toolName}
+                            </span>
+                          )}
+                        </div>
+                        {rej.summary && (
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              wordBreak: "break-word",
+                            }}
+                          >
+                            {rej.summary}
+                          </div>
+                        )}
+                        {rej.matchedPath && (
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            受保护路径：{rej.matchedPath}
+                          </div>
+                        )}
+                      </div>
+                    ))}
                   </div>
-                </div>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  style={{ flexShrink: 0 }}
-                  onClick={() =>
-                    onOpenInspector("child", {
-                      childSessionId: child.id,
-                      focusBotId: child.botId,
-                    })
-                  }
-                >
-                  查看子会话全文
-                </button>
-              </div>
-            );
-          })}
-
-          {/* 4. Assistant Text (live streaming OR persisted final Markdown with Quick Reply pills) */}
-          {isStreamingThisTurn ? (
-            liveText ? (
-              <MarkdownRenderer
-                content={liveText}
-                eventId={`live_${activeStreamSessionId}`}
-                streaming={true}
-                theme={theme}
-                onFileClick={onOpenFile}
-              />
-            ) : (
-              !liveThinking &&
-              chronologicalBlocks.length === 0 && (
-                <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-                  {bot?.name ?? "Agent"} 正在处理任务…
-                </div>
-              )
-            )
-          ) : turn.assistantFinal && extractedFinal ? (
-            <>
-              {phasedTimeline.shouldShowFinalPhaseAnchor && phasedTimeline.finalPhaseAnchor && (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    你可以展开上方工具执行记录排查详情，或在调整指令与目录权限后点击下方「重试」。
+                  </div>
+                </>
+              ) : emptyDiagnosticKind === "tool_error" ? (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                      color: "var(--status-warn)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>本轮因工具执行报错提前结束，未返回正文回复</span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    你可以展开上方工具详情查看报错输出，或点击下方「重试」重新执行。
+                  </div>
+                </>
+              ) : (
                 <div
-                  data-testid="phased-narration-anchor"
-                  data-phase-kind="final"
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    gap: 8,
-                    fontSize: 11,
+                    gap: 7,
                     color: "var(--text-muted)",
+                    flexWrap: "wrap",
                   }}
                 >
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      padding: "2px 8px",
-                      borderRadius: 999,
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-subtle)",
-                      fontWeight: 500,
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    <Clock size={10} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
-                    <span>
-                      {phasedTimeline.narrationCount > 0 ? "最终答复" : "阶段回复"}
+                  <Info size={14} style={{ flexShrink: 0 }} />
+                  <span>本轮执行已结束，未返回正文内容</span>
+                  {turn.assistantFinal?.stopReason && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-hairline)",
+                        color: "var(--text-faint)",
+                      }}
+                    >
+                      {turn.assistantFinal.stopReason}
                     </span>
-                    {phasedTimeline.finalPhaseAnchor.combined && (
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                        · {phasedTimeline.finalPhaseAnchor.combined}
-                      </span>
-                    )}
-                    {phasedTimeline.toolBurstCount >= 2 && (
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                        · {phasedTimeline.toolBurstCount} 组工具后
-                      </span>
-                    )}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    style={{ flex: 1, height: 1, background: "var(--border-hairline)" }}
-                  />
+                  )}
                 </div>
               )}
-              <MarkdownRenderer
-                content={extractedFinal.cleanedMarkdown}
-                eventId={turn.assistantFinal.eventId}
-                theme={theme}
-                onFileClick={onOpenFile}
-              />
+            </div>
+          ) : isStreamingThisTurn && !liveThinking && chronologicalBlocks.length === 0 ? (
+            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+              {bot?.name ?? "Agent"} 正在处理任务…
+            </div>
+          ) : null}
 
+          {!isStreamingThisTurn && turn.assistantFinal && extractedFinal ? (
+            <>
               {turn.assistantFinal.artifacts && turn.assistantFinal.artifacts.length > 0 && (
                 <ArtifactGallery
                   artifacts={turn.assistantFinal.artifacts}
@@ -1120,25 +1697,27 @@ export function ConversationTurnBlock({
                   flexWrap: "wrap",
                 }}
               >
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  onClick={() =>
-                    void onCopyText(
-                      `${copyPrefix}a_${turn.turnIndex}`,
-                      extractedFinal.cleanedMarkdown,
-                    )
-                  }
-                >
-                  {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
-                    <Check size={12} />
-                  ) : (
-                    <Copy size={12} />
-                  )}
-                  <span>
-                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
-                  </span>
-                </button>
+                {hasSettledFinalText && (
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() =>
+                      void onCopyText(
+                        `${copyPrefix}a_${turn.turnIndex}`,
+                        extractedFinal.cleanedMarkdown,
+                      )
+                    }
+                  >
+                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
+                      <Check size={12} />
+                    ) : (
+                      <Copy size={12} />
+                    )}
+                    <span>
+                      {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
+                    </span>
+                  </button>
+                )}
 
                 {!readOnly && !isRunning && parsedChannel && (
                   <button
@@ -1177,13 +1756,34 @@ export function ConversationTurnBlock({
                     </button>
                   )}
 
-                {turn.usage && (
-                  <span className="mono" data-testid="turn-usage-telemetry">
-                    {formatCompactNumber(turn.usage.inputTokens)} in ·{" "}
-                    {formatCompactNumber(turn.usage.outputTokens)} out
-                    {cacheHitPct > 0 ? ` · 缓存 ${cacheHitPct}%` : ""}
-                  </span>
-                )}
+                {turn.usage && (() => {
+                  const outputRate = computePureGenerationRate(
+                    turn.usage.outputTokens,
+                    turn.usage.generationMs,
+                  );
+                  const speedTooltip = formatTurnSpeedTooltip({
+                    ttftMs: turn.usage.ttftMs,
+                    generationMs: turn.usage.generationMs,
+                    totalDurationMs: turnDurationMs > 0 ? turnDurationMs : undefined,
+                  });
+                  return (
+                    <span
+                      className="mono"
+                      data-testid="turn-usage-telemetry"
+                      title={speedTooltip}
+                      style={{ fontVariantNumeric: "tabular-nums" }}
+                    >
+                      {formatCompactNumber(turn.usage.inputTokens)} in ·{" "}
+                      {formatCompactNumber(turn.usage.outputTokens)} out
+                      {cacheHitPct > 0 ? ` · 缓存 ${cacheHitPct}%` : ""}
+                      {outputRate !== null && (
+                        <span data-testid="turn-output-rate">
+                          {" "}· {formatGenerationRate(outputRate)}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })()}
               </div>
             </>
           ) : null}
@@ -1309,3 +1909,8 @@ export function ConversationTurnBlock({
     </div>
   );
 }
+
+export const ConversationTurnBlock = memo(
+  ConversationTurnBlockInner,
+  areConversationTurnBlockPropsEqual,
+);

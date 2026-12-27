@@ -22,12 +22,58 @@ import {
 } from "../../lib/api.js";
 import { macDragRegionProps } from "../../lib/platform.js";
 import { formatRelativeTime, stripMarkdownSummary } from "../../lib/rollover-chains.js";
+import "../../styles/views-v2.css";
 import {
   filterWorkstreamList,
   summarizeWorkstreamListMetrics,
   workstreamPhaseBadgeClass,
   type WorkstreamListFilterStatus,
 } from "./helpers.js";
+
+/**
+ * Strips leading Markdown heading lines (`# Title`, `## Subtitle`) from brief preview excerpts
+ * when they duplicate the card title (or are an H1 title heading followed by body text),
+ * so Workstream card subtitles display meaningful summary content rather than repeating the title.
+ */
+export function stripLeadingDuplicateHeading(md: string, title: string): string {
+  if (!md) return "";
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const norm = (s: string) =>
+    s
+      .replace(/^#+\s*/, "")
+      .replace(/[`*_~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  const normTitle = norm(title);
+
+  let idx = 0;
+  while (idx < lines.length && lines[idx]!.trim() === "") {
+    idx += 1;
+  }
+  while (idx < lines.length) {
+    const trimmed = lines[idx]!.trim();
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (!headingMatch) break;
+    const level = headingMatch[1]!.length;
+    const headingNorm = norm(headingMatch[2]!);
+    const hasFollowingBody = lines.slice(idx + 1).some((l) => l.trim().length > 0);
+    const isDuplicate =
+      normTitle.length > 0 &&
+      (headingNorm === normTitle ||
+        headingNorm.includes(normTitle) ||
+        normTitle.includes(headingNorm));
+    if (hasFollowingBody && (isDuplicate || level === 1)) {
+      idx += 1;
+      while (idx < lines.length && lines[idx]!.trim() === "") {
+        idx += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return lines.slice(idx).join("\n");
+}
 
 export interface WorkstreamListViewProps {
   workstreams: WorkstreamSummary[];
@@ -215,7 +261,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
 
       {/* Body */}
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
-        <div style={{ maxWidth: 1120, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+        <div className="v2-ws-list-container" data-testid="workstream-list-container">
           {/* Filter Segmented Control + Search Bar */}
           <div
             style={{
@@ -378,13 +424,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
               </div>
             </div>
           ) : (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))",
-                gap: 14,
-              }}
-            >
+            <div className="v2-ws-card-grid" data-testid="workstream-card-grid">
               {filteredWorkstreams.map((ws) => {
                 const isArchived = ws.status === "archived";
                 const phase: WorkstreamPhase = ws.phase ?? "in_progress";
@@ -396,7 +436,8 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                   pendingApprovalCount: 0,
                 };
                 const rawSummary = isArchived && ws.closureSummary?.trim() ? ws.closureSummary : ws.briefMd;
-                const snippet = stripMarkdownSummary(rawSummary || "", 140);
+                const cleanedSummary = stripLeadingDuplicateHeading(rawSummary || "", ws.title);
+                const snippet = stripMarkdownSummary(cleanedSummary, 140);
                 const visibleTags = (ws.tags ?? []).slice(0, 4);
                 const extraTags = Math.max(0, (ws.tags ?? []).length - visibleTags.length);
 

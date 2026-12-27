@@ -50,9 +50,7 @@ export const HARD_L2_RULE_IDS = [
   "ifs_obfuscated_high_risk_cmd",
   "rm_unquoted_expansion",
   "nous_channel_send",
-  "nous_lifecycle_manage",
   "hub_tool:nous_channel_send",
-  "hub_tool:nous_lifecycle_manage",
 ] as const;
 
 const HARD_L2_RULE_SET: ReadonlySet<string> = new Set(HARD_L2_RULE_IDS);
@@ -67,6 +65,9 @@ export const SOFT_L2_RULE_IDS = [
   "powershell_remove_item_force",
   "windows_rmdir_s",
   "unclosed_shell_quote",
+  "nous_lifecycle_manage",
+  "hub_tool:nous_lifecycle_manage",
+  "hub_tool:nous_computer_launch_app",
   "hub_tool:nous_worktree_remove",
   "hub_tool:nous_browser_act:upload",
 ] as const;
@@ -90,7 +91,6 @@ export function isHardL2Rule(matchedRule: string | undefined | null): boolean {
   if (HARD_L2_RULE_SET.has(norm)) return true;
   if (
     norm.startsWith("hub_tool:nous_channel_send:") ||
-    norm.startsWith("hub_tool:nous_lifecycle_manage:") ||
     norm.startsWith("hub_hook:")
   ) {
     return true;

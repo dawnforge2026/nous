@@ -27,6 +27,7 @@ import {
   type SidebarSection,
 } from "../lib/app-routing.js";
 import { filterActiveFoldedChains, foldRolloverChains } from "../lib/rollover-chains.js";
+import { clearSessionLaneUnseen } from "../lib/session-read-state.js";
 import { isTauriDesktop, setBadgeCount, setWindowTitle } from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
@@ -809,6 +810,39 @@ export function useCockpitSessions({
     () => activeRolloverChain?.allIds ?? (activeSession ? [activeSession.id] : undefined),
     [activeRolloverChain, activeSession],
   );
+
+  // Auto-clear unseen task-completed/error markers whenever the active session lane is viewed/focused
+  useEffect(() => {
+    if (route.kind !== "session") return;
+    const targetIds = [
+      route.sessionId,
+      activeLogicalLaneKey,
+      activeSession?.id,
+      activeSession?.logicalLaneId,
+      ...(activeRolloverChainIds ?? []),
+    ];
+    const clearIfVisible = () => {
+      if (typeof document === "undefined" || !document.hidden) {
+        clearSessionLaneUnseen(targetIds);
+      }
+    };
+    clearIfVisible();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") clearIfVisible();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", clearIfVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", clearIfVisible);
+    };
+  }, [
+    route,
+    activeLogicalLaneKey,
+    activeSession?.id,
+    activeSession?.logicalLaneId,
+    activeRolloverChainIds,
+  ]);
 
   const childSessionsForActive = useMemo(() => {
     if (!activeSession) return [];

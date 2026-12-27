@@ -8,6 +8,7 @@ import {
   OutboxWorker,
   type AffectedBatchParent,
   type OutboxRetryableError,
+  type RetiredRunSummary,
 } from "@nous/core-engine";
 import {
   ApprovalRequestSchema,
@@ -19,6 +20,7 @@ import {
   RpcFrameSchema,
   SessionEventPushSchema,
   type ApprovalRequest,
+  type ApprovalRulesConfig,
   type BrowserStreamEventRpc,
   type BrowserStreamFrame,
   type BrowserTabLease,
@@ -104,6 +106,7 @@ export interface EphemeralRunResolver {
 export interface NodeTransportBridge {
   isNodeConnected(nodeId: string): boolean;
   listConnectedNodeIds(): string[];
+  getNodeApprovalRules?(nodeId: string): ApprovalRulesConfig | undefined;
   callNodeRpc<T = unknown>(
     nodeId: string,
     method: string,
@@ -176,6 +179,7 @@ export interface NodeWsBridgeCallbacks {
   onPtyOutput: (nodeId: string, name: string, data: string) => void;
   onPtyExit: (nodeId: string, name: string, exitCode: number | null) => void;
   wakeAffectedBatchParents: (affected: AffectedBatchParent[] | undefined) => void;
+  onNodeReconciledRuns?: (nodeId: string, retiredRuns: RetiredRunSummary[]) => void;
 }
 
 export interface NodeWsBridgeOptions {
@@ -203,11 +207,16 @@ export interface NodeWsBridgeOptions {
  */
 export class NodeWsBridge implements NodeTransportBridge {
   private readonly nodes = new Map<string, ConnectedNode>();
+  private readonly nodeApprovalRules = new Map<string, ApprovalRulesConfig>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private nodeHealthTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly opts: NodeWsBridgeOptions) {}
+
+  public getNodeApprovalRules(nodeId: string): ApprovalRulesConfig | undefined {
+    return this.nodeApprovalRules.get(nodeId);
+  }
 
   public isNodeConnected(nodeId: string): boolean {
     return this.nodes.has(nodeId);
@@ -554,6 +563,11 @@ export class NodeWsBridge implements NodeTransportBridge {
           prevConn.ws.close(4000, "Superseded by newer node connection");
         }
         const now = Date.now();
+        if (reg.data.approvalRules) {
+          this.nodeApprovalRules.set(authedNodeId, reg.data.approvalRules);
+        } else {
+          this.nodeApprovalRules.delete(authedNodeId);
+        }
         this.nodes.set(authedNodeId, {
           nodeId: authedNodeId,
           ws,
@@ -616,6 +630,9 @@ export class NodeWsBridge implements NodeTransportBridge {
 
         // [BE-P1-1] Wake any parent delegation batches awaiting children retired to interrupted_unknown
         this.opts.callbacks.wakeAffectedBatchParents(reconcile.affectedBatchParents);
+
+        // [Wave 3.5] Recover any unconsumed prompt_followup user_steers after reconcile once node is online
+        this.opts.callbacks.onNodeReconciledRuns?.(authedNodeId, reconcile.retiredRuns);
         return;
       }
 

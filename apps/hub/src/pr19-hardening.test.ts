@@ -2,7 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import WebSocket from "ws";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelAdapter } from "@nous/channel-sdk";
 import { CONTROL_OUTBOX_MAX_ATTEMPTS, OUTBOX_MAX_BACKOFF_MS } from "@nous/core-engine";
 import type { OutboundResponse } from "@nous/protocol";
@@ -566,6 +566,74 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
       expect(getRes.headers.get("content-disposition")).toBe("inline");
       expect(getRes.headers.get("x-content-type-options")).toBe("nosniff");
       expect(getRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+      expect(getRes.headers.get("accept-ranges")).toBe("bytes");
+
+      // `?download=1` forces attachment even on inline-safe media
+      const dlRes = await fetch(`${up.downloadUrl}&download=1&filename=forced.png`);
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers.get("content-disposition")).toBe('attachment; filename="forced.png"');
+    }
+
+    // Safe video whitelist -> inline + Accept-Ranges + RFC 9110 206 Partial Content + 416 + HEAD + ?download=1
+    const sampleVideoBytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    for (const safeVideoMime of ["video/mp4", "video/webm", "video/quicktime"]) {
+      const up = await upload(safeVideoMime, sampleVideoBytes);
+
+      // Full 200 inline response
+      const fullRes = await fetch(up.downloadUrl);
+      expect(fullRes.status).toBe(200);
+      expect(fullRes.headers.get("content-type")).toBe(safeVideoMime);
+      expect(fullRes.headers.get("content-disposition")).toBe("inline");
+      expect(fullRes.headers.get("accept-ranges")).toBe("bytes");
+      expect(fullRes.headers.get("content-length")).toBe("16");
+      expect(fullRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(fullRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+
+      // HEAD metadata probe
+      const headRes = await fetch(up.downloadUrl, { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("content-type")).toBe(safeVideoMime);
+      expect(headRes.headers.get("accept-ranges")).toBe("bytes");
+      expect(headRes.headers.get("content-length")).toBe("16");
+      expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+
+      // Safari/WKWebView Range: bytes=0-1 probe -> 206 Partial Content
+      const probeRes = await fetch(up.downloadUrl, { headers: { range: "bytes=0-1" } });
+      expect(probeRes.status).toBe(206);
+      expect(probeRes.headers.get("content-type")).toBe(safeVideoMime);
+      expect(probeRes.headers.get("content-disposition")).toBe("inline");
+      expect(probeRes.headers.get("accept-ranges")).toBe("bytes");
+      expect(probeRes.headers.get("content-range")).toBe("bytes 0-1/16");
+      expect(probeRes.headers.get("content-length")).toBe("2");
+      expect(new Uint8Array(await probeRes.arrayBuffer())).toEqual(new Uint8Array([0, 1]));
+
+      // Open-ended range bytes=10-
+      const tailRes = await fetch(up.downloadUrl, { headers: { range: "bytes=10-" } });
+      expect(tailRes.status).toBe(206);
+      expect(tailRes.headers.get("content-range")).toBe("bytes 10-15/16");
+      expect(tailRes.headers.get("content-length")).toBe("6");
+      expect(new Uint8Array(await tailRes.arrayBuffer())).toEqual(new Uint8Array([10, 11, 12, 13, 14, 15]));
+
+      // Suffix range bytes=-4
+      const suffixRes = await fetch(up.downloadUrl, { headers: { range: "bytes=-4" } });
+      expect(suffixRes.status).toBe(206);
+      expect(suffixRes.headers.get("content-range")).toBe("bytes 12-15/16");
+      expect(new Uint8Array(await suffixRes.arrayBuffer())).toEqual(new Uint8Array([12, 13, 14, 15]));
+
+      // Out-of-bounds range -> 416 Range Not Satisfiable
+      const oobRes = await fetch(up.downloadUrl, { headers: { range: "bytes=99-120" } });
+      expect(oobRes.status).toBe(416);
+      expect(oobRes.headers.get("content-range")).toBe("bytes */16");
+
+      // Invalid reversed range -> 416
+      const invRes = await fetch(up.downloadUrl, { headers: { range: "bytes=8-3" } });
+      expect(invRes.status).toBe(416);
+      expect(invRes.headers.get("content-range")).toBe("bytes */16");
+
+      // `?download=1` forces attachment download
+      const dlRes = await fetch(`${up.downloadUrl}&download=1&filename=clip.mov`);
+      expect(dlRes.status).toBe(200);
+      expect(dlRes.headers.get("content-disposition")).toBe('attachment; filename="clip.mov"');
     }
 
     // Active/dangerous/non-raster MIME types -> forced application/octet-stream + attachment + nosniff + sandbox CSP
@@ -616,6 +684,37 @@ describe("PR #19 (v0.7.1) Hub backend hardening (BE-P0-1/3/4/5, BE-P1-1/2/4/5, P
     });
     const over50MiBRes = await hubDefault.app.request(over50MiBReq);
     expect(over50MiBRes.status).toBe(413);
+
+    // Client-aborted streaming upload returns 408 cleanly without unhandled 500 error log noise
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const abortCtrl = new AbortController();
+      const abortedStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+          abortCtrl.abort();
+          const abortErr = new Error("Premature close");
+          (abortErr as Error & { code?: string }).code = "ERR_STREAM_PREMATURE_CLOSE";
+          controller.error(abortErr);
+        },
+      });
+      const abortedReq = new Request("http://127.0.0.1/api/v1/artifacts", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${hubDefault.apiToken}`,
+          "content-type": "video/quicktime",
+        },
+        body: abortedStream,
+        signal: abortCtrl.signal,
+        duplex: "half",
+      });
+      const abortedRes = await hubDefault.app.request(abortedReq);
+      expect(abortedRes.status).toBe(408);
+      expect(((await abortedRes.json()) as { error: string }).error).toBe("UPLOAD_ABORTED");
+      expect(consoleErrSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrSpy.mockRestore();
+    }
   });
 
   it("[BE-P0-5] enforces cross-session scope on nous_session_status and strict L0 isolation on knowledge & workstream MCP tools", async () => {

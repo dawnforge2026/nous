@@ -369,11 +369,15 @@ describe("@nous/core-engine", () => {
     expect(rolled.nativeSessionRef).toBeNull();
     expect(rolled.turnCount).toBe(0);
 
-    // ArtifactStore HMAC signing & reading
+    // ArtifactStore HMAC signing & reading (default 24h TTL + custom ttlMs override)
     const blobDir = join(tmpdir(), `nous-art-${Date.now()}`);
     tempDirs.push(blobDir);
     const store = new ArtifactStore(db, blobDir, "test-secret-key");
     const art = store.put({ data: Buffer.from("png-bytes"), mimeType: "image/png", sessionId: sess.id });
+    const defaultToken = store.signToken(art.id);
+    const defaultExp = Number(defaultToken.split(".")[0]);
+    expect(defaultExp - Date.now()).toBeGreaterThan(23 * 60 * 60_000);
+    expect(store.verifyToken(art.id, defaultToken)).toBe(true);
     const token = store.signToken(art.id, 60_000);
     expect(store.verifyToken(art.id, token)).toBe(true);
     expect(store.verifyToken(art.id, `${token}tampered`)).toBe(false);

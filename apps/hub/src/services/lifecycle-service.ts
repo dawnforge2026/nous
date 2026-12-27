@@ -344,6 +344,7 @@ export class LifecycleService implements LifecycleServiceFacade {
     const deferredIds: string[] = [];
 
     try {
+      this.ctx.orchestrator.recoverStuckClaimingSteerRecoveries();
       const unconsumed = this.ctx.orchestrator.listUnconsumedLifecycleReports(50);
       for (const report of unconsumed) {
         const statusFile = this.readLifecycleStatusFile(report.id);
@@ -413,6 +414,10 @@ export class LifecycleService implements LifecycleServiceFacade {
         const targetSess = this.resolveResumeTargetSession(claimed.originSessionId);
         if (!targetSess) continue;
 
+        // Capture any unconsumed prompt_followup user_steers from the interrupted turn BEFORE
+        // dispatching [LIFECYCLE_REPORT] so they automatically run immediately after this resume turn completes.
+        this.ctx.orchestrator.enqueueUnconsumedSteersForRecovery(targetSess.id);
+
         const bot = this.ctx.orchestrator.getBot(targetSess.botId);
         const cwd =
           this.ctx.sessionLastCwd.get(targetSess.id) ??
@@ -438,6 +443,10 @@ export class LifecycleService implements LifecycleServiceFacade {
             err,
           );
         }
+      }
+
+      for (const sid of this.ctx.orchestrator.listSessionsWithPendingSteerRecoveries()) {
+        void this.ctx.services.outboxAndEvents.drainPendingSteerRecoveriesIfIdle(sid);
       }
 
       if (

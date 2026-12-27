@@ -1,15 +1,20 @@
-import { useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
+import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
+import { isSyntheticSystemTurn } from "../lib/system-turn-envelopes.js";
+import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
+  buildComposerMentionItems,
   ConversationComposer,
   RollbackOnlyConfirmDialog,
 } from "./conversation/ConversationComposer.js";
+import "../styles/conversation-v2.css";
 import { ConversationHeader } from "./conversation/ConversationHeader.js";
 import { ConversationStreamList } from "./conversation/ConversationStreamList.js";
 import { enrichRolloverDividerMeta } from "./conversation/RolloverChapterDivider.js";
-import { SessionActionDock } from "./conversation/SessionActionDock.js";
+import { collectInlineRenderedDockKeys, scrollToInlineDockCard, SessionActionDock, type SessionDockItem } from "./conversation/SessionActionDock.js";
 import {
   computeRolloverPriorPlanProgress,
   type ConversationStageProps,
@@ -20,27 +25,24 @@ import { useConversationStream } from "./conversation/useConversationStream.js";
 
 export * from "../lib/rollback-ux.js";
 export {
-  evaluateLiveRolloverEvent,
-  extractBodyHeartbeats,
-  filterDelegationChildSessions,
-  groupChildReportsForTurn,
-  highlightApprovalCommandLines,
-  resolveSessionPropSyncAction,
+  COMPOSER_TEXTAREA_MAX_HEIGHT_PX, COMPOSER_TEXTAREA_MIN_HEIGHT_PX, computeComposerTextareaHeight,
+  evaluateLiveRolloverEvent, extractBodyHeartbeats, filterDelegationChildSessions,
+  groupChildReportsForTurn, highlightApprovalCommandLines, resolveSessionPropSyncAction,
   shouldReloadConversationEvents,
-  type ConversationStageProps,
-  type GroupedChildReport,
-  type HighlightedCodeToken,
-  type InspectorOpenContext,
-  type LiveRolloverConsumptionDecision,
-  type LiveRolloverEvent,
+  type ConversationStageProps, type GroupedChildReport, type HighlightedCodeToken,
+  type InspectorOpenContext, type LiveRolloverConsumptionDecision, type LiveRolloverEvent,
   type SessionPropSyncAction,
 } from "./conversation/helpers.js";
 export {
-  mergeLiveThinkingSnapshot,
-  resolveRunningTurnStartMs,
+  computePrependRestoredScrollTop, mergeHydratedDurableEvents, mergeLiveThinkingSnapshot,
+  resolveResizeScrollAdjustment, resolveRunningTurnStartMs, resolveRetainedLiveBuffers,
+  resolveScrollLockStateOnScroll, resolveScrollStateOnUserSubmit, shouldAutoFollowScroll,
+  shouldPinBottomOnTurnSettlement,
 } from "./conversation/useConversationStream.js";
 
-export function ConversationStage({
+const EMPTY_LIST: never[] = [];
+
+function ConversationStageInner({
   hubUrl,
   theme = "light",
   session,
@@ -49,10 +51,11 @@ export function ConversationStage({
   project,
   bots,
   nodes,
-  workstreams = [],
+  workstreams = EMPTY_LIST,
   childSessions,
   liveText,
   liveThinking,
+  liveDurableEvents,
   eventTick,
   lastEventSessionId,
   reconnectTick,
@@ -62,6 +65,7 @@ export function ConversationStage({
   inspectorOpen = false,
   rolloverSegments,
   liveStepUsage = null,
+  liveStreamRate = null,
   liveRolloverEvent = null,
   onConsumeLiveRollover,
   onSeamlessSessionRollover,
@@ -70,8 +74,8 @@ export function ConversationStage({
   onOpenBot,
   onOpenSession,
   onOpenWorkstream,
-  onPromoteToWorkstream, pendingApprovals = [], pendingTakeovers = [], pendingDecisions = [],
-  pendingDrafts = [], allSessions = [], onOpenBrowserTakeover, onRefresh, onOpenInspector, onCreateNewSessionForBot,
+  onPromoteToWorkstream, pendingApprovals = EMPTY_LIST, pendingTakeovers = EMPTY_LIST, pendingDecisions = EMPTY_LIST,
+  pendingDrafts = EMPTY_LIST, allSessions = EMPTY_LIST, onOpenBrowserTakeover, onRefresh, onOpenInspector, onCreateNewSessionForBot,
 }: ConversationStageProps) {
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
   const onCleanSessionResetRef = useRef<() => void>(() => undefined);
@@ -82,6 +86,7 @@ export function ConversationStage({
     childSessions,
     liveText,
     liveThinking,
+    liveDurableEvents,
     eventTick,
     lastEventSessionId,
     reconnectTick,
@@ -113,6 +118,7 @@ export function ConversationStage({
     userAtBottomRef: stream.userAtBottomRef,
     lastProcessedLiveRolloverKeyRef: stream.lastProcessedLiveRolloverKeyRef,
     setOptimisticMsg: stream.setOptimisticMsg,
+    onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
     onConsumeLiveRollover,
     onOpenSession,
@@ -122,7 +128,8 @@ export function ConversationStage({
   });
 
   onCleanSessionResetRef.current = () => {
-    actions.clearAllAttachments();
+    // Per-session drafts & objectURLs are preserved in composer-drafts.ts across session switches;
+    // only reset transient rollback-edit overlays when navigating to a different session.
     actions.resetRollbackEditState();
   };
 
@@ -136,6 +143,7 @@ export function ConversationStage({
   );
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const sessionLinkContext = useResolvedLinkContext(hubUrl, node ?? (session.nodeId ? nodeById.get(session.nodeId) ?? null : null), session.nodeId);
   const childSessionById = useMemo(
     () => new Map(stream.delegationChildSessions.map((cs) => [cs.id, cs])),
     [stream.delegationChildSessions],
@@ -152,6 +160,35 @@ export function ConversationStage({
     () => computeRolloverPriorPlanProgress(session, stream.rolloverChainInfo.segments),
     [session, stream.rolloverChainInfo.segments],
   );
+
+  const composerMentionItems = useMemo(
+    () => buildComposerMentionItems({ bots, workstreams: selectableWorkstreams, nodes, turns: stream.turns }),
+    [bots, selectableWorkstreams, nodes, stream.turns],
+  );
+
+  const renderedInlineDockKeys = useMemo(
+    () => collectInlineRenderedDockKeys(stream.turns, stream.priorSegmentTimelines),
+    [stream.turns, stream.priorSegmentTimelines],
+  );
+  const handleJumpToInlineCard = useCallback(
+    (item: SessionDockItem) => scrollToInlineDockCard(stream.scrollContainerRef.current, item, stream.scrollToBottom),
+    [stream.scrollContainerRef, stream.scrollToBottom],
+  );
+
+  const handleQuickEditLastTurn = useCallback(() => {
+    for (let i = stream.turns.length - 1; i >= 0; i--) {
+      const t = stream.turns[i]!;
+      if (
+        !t.userEvent ||
+        parseChildReport(t.userEvent.text).isChildReport ||
+        isSyntheticSystemTurn(t.userEvent.text)
+      ) {
+        continue;
+      }
+      actions.startRollbackEdit({ turnIndex: t.turnIndex, text: parseChannelMessage(t.userEvent.text).body, artifacts: t.userEvent.artifacts });
+      return;
+    }
+  }, [stream.turns, actions.startRollbackEdit]);
 
   const handleOpenFile = useCallback(
     (filePath: string) => {
@@ -207,51 +244,39 @@ export function ConversationStage({
     [stream.resolveRolloverDividerMeta, stream.delegationChildSessions, segmentById, priorTimelineBySessionId, botById, onOpenInspector],
   );
 
-  const sharedTurnProps = {
-    hubUrl,
-    theme,
-    session,
-    bot,
-    bots,
-    botById,
-    nodeById,
-    childSessionById,
-    activeStreamSessionId: stream.activeStreamSessionId,
-    flashedTurn: stream.flashedTurn,
-    editingTurn: actions.editingTurn,
-    setEditingTurn: actions.setEditingTurn,
+  const sharedTurnProps = useMemo(() => ({
+    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
+    activeStreamSessionId: stream.activeStreamSessionId, flashedTurn: stream.flashedTurn,
+    editingTurn: actions.editingTurn, setEditingTurn: actions.setEditingTurn,
     rollbackEditTurnIndex: actions.rollbackEdit?.turnIndex ?? null,
-    onStartRollbackEdit: actions.startRollbackEdit,
-    onRollbackOnlyTurn: actions.openRollbackOnlyFromTurn,
-    liveAttachesToLastTurn: stream.liveAttachesToLastTurn,
-    lastTurnIndex: stream.lastTurn?.turnIndex ?? null,
-    latestFinalTurnIndex: stream.latestFinalTurnIndex,
-    isRunning: stream.isRunning,
-    sending: actions.sending,
-    rollingBackTurn: actions.rollingBackTurn,
-    forking: actions.forking,
-    runningElapsedMs: stream.runningElapsedMs,
-    liveText,
-    liveThinking: stream.effectiveLiveThinking,
-    copiedKey: actions.copiedKey,
-    cancellingTakeoverId: actions.cancellingTakeoverId,
-    busyDecisionId: actions.busyDecisionId,
-    liveTakeoverStatusById,
-    liveDecisionById,
-    resolveBotIdForChildReport,
-    onOpenInspector,
-    onOpenFile: handleOpenFile,
-    onOpenBrowserTakeover,
-    onCopyText: actions.handleCopyText,
-    onQuickReply: actions.handleQuickReply,
-    onResolveApproval: actions.handleResolveApproval,
-    onCancelTakeover: actions.handleCancelTakeover,
-    onAnswerDecision: actions.handleAnswerDecision,
-    onDismissDecision: actions.handleDismissDecision,
-    onInlineRollback: actions.handleInlineRollback,
-    onForkFromTurn: actions.openForkModal,
-    onRollbackAndResend: actions.handleRollbackAndResend,
-  };
+    onStartRollbackEdit: actions.startRollbackEdit, onRollbackOnlyTurn: actions.openRollbackOnlyFromTurn,
+    liveAttachesToLastTurn: stream.liveAttachesToLastTurn, lastTurnIndex: stream.lastTurn?.turnIndex ?? null,
+    latestFinalTurnIndex: stream.latestFinalTurnIndex, isRunning: stream.isRunning,
+    sending: actions.sending, rollingBackTurn: actions.rollingBackTurn, forking: actions.forking,
+    runningElapsedMs: stream.runningElapsedMs, liveText: stream.effectiveLiveText, liveThinking: stream.effectiveLiveThinking,
+    liveStreamRate,
+    copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
+    busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
+    resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
+    linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
+    onQuickReply: actions.handleQuickReply, onResolveApproval: actions.handleResolveApproval,
+    onCancelTakeover: actions.handleCancelTakeover, onAnswerDecision: actions.handleAnswerDecision,
+    onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
+    onForkFromTurn: actions.openForkModal, onRollbackAndResend: actions.handleRollbackAndResend,
+  }), [
+    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
+    stream.activeStreamSessionId, stream.flashedTurn, stream.liveAttachesToLastTurn,
+    stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
+    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, liveStreamRate, actions.editingTurn,
+    actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
+    actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
+    actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
+    actions.handleCopyText, actions.handleQuickReply, actions.handleResolveApproval,
+    actions.handleCancelTakeover, actions.handleAnswerDecision, actions.handleDismissDecision,
+    actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
+    liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector,
+    handleOpenFile, sessionLinkContext, onOpenBrowserTakeover,
+  ]);
 
   return (
     <div
@@ -372,6 +397,7 @@ export function ConversationStage({
       <ConversationStreamList
         scrollContainerRef={stream.scrollContainerRef}
         onContainerScroll={stream.handleContainerScroll}
+        onUserScrollIntent={stream.handleUserScrollIntent}
         showScrollBottomBtn={stream.showScrollBottomBtn}
         onScrollToBottom={stream.scrollToBottom}
         theme={theme}
@@ -402,73 +428,58 @@ export function ConversationStage({
         optimisticMsg={stream.optimisticMsg}
         hasLiveStream={stream.hasLiveStream}
         liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
-        liveText={liveText}
+        liveText={stream.effectiveLiveText}
         liveThinking={stream.effectiveLiveThinking}
+        liveStreamRate={liveStreamRate}
         runningElapsedMs={stream.runningElapsedMs}
         onOpenFile={handleOpenFile}
+        linkContext={sessionLinkContext}
         sharedTurnProps={sharedTurnProps}
       />
 
-      {/* Sticky Micro-Level SessionPlanBar & Wakeup Banner directly above Composer */}
+      {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}
       <SessionPlanBar
-        plan={session.latestPlan}
-        sessionStatus={session.status}
-        sessionDerivedState={session.derivedState}
-        pendingWakeup={actions.activeSessionWakeup}
-        priorCompletedCount={rolloverPriorPlanProgress.count}
-        priorCompletedSummaries={rolloverPriorPlanProgress.summaries}
-        wakeupActionBusy={actions.wakeupActionBusy}
-        onTriggerWakeupNow={actions.handleTriggerWakeupNow}
-        onCancelWakeup={actions.handleCancelWakeup}
-        onOpenScheduleInspector={() => onOpenInspector("schedule")}
+        plan={session.latestPlan} sessionStatus={session.status} sessionDerivedState={session.derivedState}
+        activeDelegationsCount={session.activeDelegationsCount} activeDelegationTargets={session.activeDelegationTargets}
+        pendingWakeup={actions.activeSessionWakeup} priorCompletedCount={rolloverPriorPlanProgress.count}
+        priorCompletedSummaries={rolloverPriorPlanProgress.summaries} wakeupActionBusy={actions.wakeupActionBusy}
+        onTriggerWakeupNow={actions.handleTriggerWakeupNow} onCancelWakeup={actions.handleCancelWakeup}
+        onOpenScheduleInspector={() => onOpenInspector("schedule")} onOpenCollaborationInspector={() => onOpenInspector("child")}
       />
 
-      {/* Sticky In-Session Action Dock directly above Composer (current + rollover chain + delegated children) */}
+      {/* Sticky In-Session Action Dock directly above Composer (delegated children + drafts + non-inline fallback; never duplicates inline cards) */}
       <SessionActionDock
         hubUrl={hubUrl} theme={theme} session={session} activeStreamSessionId={stream.activeStreamSessionId}
         rolloverSegments={stream.rolloverChainInfo.segments} childSessions={stream.delegationChildSessions}
         allSessions={allSessions} bots={bots} nodes={nodes} pendingApprovals={pendingApprovals}
         pendingDecisions={pendingDecisions} pendingTakeovers={pendingTakeovers} pendingDrafts={pendingDrafts}
+        excludeInlineKeys={renderedInlineDockKeys} showInlineJumpBar={stream.showScrollBottomBtn}
+        onJumpToInlineCard={handleJumpToInlineCard}
         onInspectChildSession={(childSessionId, focusBotId) => onOpenInspector("child", { childSessionId, ...(focusBotId ? { focusBotId } : {}) })}
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
       <ConversationComposer
-        session={session}
-        isRunning={stream.isRunning}
-        sending={actions.sending}
+        hubUrl={hubUrl} session={session} isRunning={stream.isRunning} sending={actions.sending}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
-        prompt={actions.prompt}
-        setPromptState={actions.setPromptState}
+        prompt={actions.prompt} setPromptState={actions.setPromptState}
         setPromptProgrammatically={actions.setPromptProgrammatically}
-        syncTextareaHeight={actions.syncTextareaHeight}
-        textareaRef={actions.textareaRef}
-        fileInputRef={actions.fileInputRef}
-        attachments={actions.attachments}
-        onRemoveAttachment={actions.removeAttachmentById}
-        onUploadFiles={actions.handleUploadFiles}
-        onPaste={actions.handlePaste}
-        matchedSlashCommands={actions.matchedSlashCommands}
-        showSlashHints={actions.showSlashHints}
-        slashActiveIdx={actions.slashActiveIdx}
-        setSlashActiveIdx={actions.setSlashActiveIdx}
-        executeSlashCommand={actions.executeSlashCommand}
-        modelGroups={actions.modelGroups}
-        customModelInput={actions.customModelInput}
-        setCustomModelInput={actions.setCustomModelInput}
-        onSwitchModel={actions.handleSwitchModel}
-        permissionLevel={actions.permissionLevel}
-        setPermissionLevel={actions.setPermissionLevel}
-        botPermissionCeiling={actions.botPermissionCeiling}
+        syncTextareaHeight={actions.syncTextareaHeight} textareaRef={actions.textareaRef}
+        fileInputRef={actions.fileInputRef} attachments={actions.attachments}
+        onRemoveAttachment={actions.removeAttachmentById} onRetryAttachment={actions.handleRetryAttachment}
+        onUploadFiles={actions.handleUploadFiles} onPaste={actions.handlePaste}
+        matchedSlashCommands={actions.matchedSlashCommands} showSlashHints={actions.showSlashHints}
+        slashActiveIdx={actions.slashActiveIdx} setSlashActiveIdx={actions.setSlashActiveIdx}
+        executeSlashCommand={actions.executeSlashCommand} modelGroups={actions.modelGroups}
+        customModelInput={actions.customModelInput} setCustomModelInput={actions.setCustomModelInput}
+        onSwitchModel={actions.handleSwitchModel} permissionLevel={actions.permissionLevel}
+        setPermissionLevel={actions.setPermissionLevel} botPermissionCeiling={actions.botPermissionCeiling}
         botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
-        pasteShortcutLabel={actions.pasteShortcutLabel}
-        rollbackEdit={actions.rollbackEdit}
-        onCancelRollbackEdit={actions.cancelRollbackEdit}
-        rollingBackTurn={actions.rollingBackTurn}
-        sendShortcut={actions.sendShortcut}
-        onChangeSendShortcut={actions.handleChangeSendShortcut}
-        onCancel={actions.handleCancel}
-        onSendOrSteer={actions.handleSendOrSteer}
+        pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}
+        onCancelRollbackEdit={actions.cancelRollbackEdit} rollingBackTurn={actions.rollingBackTurn}
+        sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
+        mentionItems={composerMentionItems} onQuickEditLastTurn={handleQuickEditLastTurn}
+        onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
       />
 
       <RollbackOnlyConfirmDialog
@@ -482,3 +493,5 @@ export function ConversationStage({
     </div>
   );
 }
+
+export const ConversationStage = memo(ConversationStageInner);

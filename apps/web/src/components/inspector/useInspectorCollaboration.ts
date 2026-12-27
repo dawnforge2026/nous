@@ -198,16 +198,48 @@ export function useInspectorCollaboration({
     };
   }, [activeTab, hubUrl, session?.id, session?.turnCount, chainSessionKey, parentEventPulse]);
 
-  // Resolve any event-referenced childSessionIds missing from childSessions & allSessions via GET /api/v1/sessions/:id
+  // Guard against ghost 404 `/api/v1/sessions/:id` requests:
+  // When `allSessions` is already hydrated from Hub, any event-referenced ID absent from
+  // `allSessions` / `childSessions` is a pruned/deleted or cross-hub remote session —
+  // treat it as an archived/pruned reference without firing 404 fetches!
+  // Only fall back to per-session lookup when `allSessions` is not provided AND the ID
+  // is confirmed to belong to the local trace (never an external federation remoteSessionId).
   useEffect(() => {
     if (activeTab !== "child" || eventReferencedChildIds.length === 0) return;
+
     const knownIds = new Set<string>();
     for (const cs of childSessions) knownIds.add(cs.id);
     for (const s of allSessions ?? []) knownIds.add(s.id);
     for (const id of Object.keys(fetchedChildSessionsById)) knownIds.add(id);
 
+    const hasFullSessionCatalog = Array.isArray(allSessions) && allSessions.length > 0;
+    if (hasFullSessionCatalog) {
+      // Cross-checked against full Hub session catalog: skip missing/deleted IDs to avoid 404 spam
+      for (const cid of eventReferencedChildIds) {
+        if (!knownIds.has(cid)) {
+          failedChildLookupRef.current.add(cid);
+        }
+      }
+      return;
+    }
+
+    const traceSessionIds = new Set<string>();
+    const remoteSessionIds = new Set<string>();
+    if (rawTraceRef.current) {
+      for (const b of rawTraceRef.current.bots) {
+        for (const s of b.sessions) traceSessionIds.add(s.sessionId);
+      }
+      for (const ext of rawTraceRef.current.externalDelegations ?? []) {
+        if (ext.remoteSessionId) remoteSessionIds.add(ext.remoteSessionId);
+      }
+    }
+
     const missing = eventReferencedChildIds.filter(
-      (cid) => !knownIds.has(cid) && !failedChildLookupRef.current.has(cid),
+      (cid) =>
+        !knownIds.has(cid) &&
+        !failedChildLookupRef.current.has(cid) &&
+        !remoteSessionIds.has(cid) &&
+        (traceSessionIds.size === 0 || traceSessionIds.has(cid)),
     );
     if (missing.length === 0) return;
 
@@ -645,6 +677,13 @@ export function useInspectorCollaboration({
   const fetchChildEventsNow = useCallback(
     (targetChildId: string, opts?: { initial?: boolean }) => {
       childAbortRef.current?.abort();
+      if (failedChildLookupRef.current.has(targetChildId)) {
+        loadedChildIdRef.current = targetChildId;
+        setChildEvents([]);
+        setChildLoading(false);
+        return;
+      }
+
       const ac = new AbortController();
       childAbortRef.current = ac;
       lastChildRefreshAtRef.current = Date.now();
@@ -662,7 +701,10 @@ export function useInspectorCollaboration({
         })
         .catch((err) => {
           if (!isAbortError(err)) {
-            // ignore transient child poll error
+            const msg = err instanceof Error ? err.message : "";
+            if (/\b404\b|not\s*found/i.test(msg)) {
+              failedChildLookupRef.current.add(targetChildId);
+            }
           }
         })
         .finally(() => {

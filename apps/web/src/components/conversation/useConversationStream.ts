@@ -40,6 +40,8 @@ export interface UseConversationStreamParams {
   childSessions: SessionSummary[];
   liveText: string;
   liveThinking: string;
+  /** Optional terminal durable events hydrated directly from `/ws/ui` before HTTP catch-up resolves. */
+  liveDurableEvents?: readonly DurableEventRecord[];
   eventTick: number;
   lastEventSessionId?: string | null;
   reconnectTick?: number;
@@ -133,12 +135,347 @@ export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string):
   return `${replayed}${liveFromWs}`;
 }
 
+export const USER_SCROLL_INTENT_UNLOCK_WINDOW_MS = 1500;
+
+export interface ResolveScrollLockStateOnScrollParams {
+  distanceFromBottom: number;
+  prevUserLockedReading: boolean;
+  nowMs: number;
+  lastUserScrollIntentAtMs: number;
+  unlockWindowMs?: number;
+  /** Positive viewport shrink (prevClientHeight - nextClientHeight) when composer/dock grew before ResizeObserver ran. */
+  clientHeightShrinkDelta?: number;
+  /** Previous pinned-at-bottom state paired with `clientHeightShrinkDelta` to avoid false reading lock on composer growth. */
+  prevUserAtBottom?: boolean;
+}
+
+/**
+ * Pure scroll-lock transition helper for `handleContainerScroll`.
+ * Guarantees that a spontaneous browser/WKWebView layout shift or scroll spike near the bottom
+ * NEVER unlocks `userLockedReading` unless an explicit user scroll intent occurred recently,
+ * and that a resize-driven shrink while pinned at bottom does not falsely lock reading.
+ */
+export function resolveScrollLockStateOnScroll(
+  params: ResolveScrollLockStateOnScrollParams,
+): { userAtBottom: boolean; userLockedReading: boolean } {
+  const {
+    distanceFromBottom,
+    prevUserLockedReading,
+    nowMs,
+    lastUserScrollIntentAtMs,
+    unlockWindowMs = USER_SCROLL_INTENT_UNLOCK_WINDOW_MS,
+    clientHeightShrinkDelta = 0,
+    prevUserAtBottom = false,
+  } = params;
+
+  if (
+    prevUserAtBottom &&
+    !prevUserLockedReading &&
+    clientHeightShrinkDelta > 0 &&
+    distanceFromBottom - clientHeightShrinkDelta < 72
+  ) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
+
+  const atBottom = distanceFromBottom < 72;
+  if (!atBottom) {
+    return { userAtBottom: false, userLockedReading: true };
+  }
+  if (!prevUserLockedReading) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
+  const hasRecentUserIntent =
+    lastUserScrollIntentAtMs > 0 &&
+    nowMs >= lastUserScrollIntentAtMs &&
+    nowMs - lastUserScrollIntentAtMs <= unlockWindowMs;
+  if (distanceFromBottom < 36 && hasRecentUserIntent) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
+  return { userAtBottom: false, userLockedReading: true };
+}
+
+export interface ResolveResizeScrollAdjustmentParams {
+  prevClientHeight: number;
+  nextClientHeight: number;
+  scrollHeight: number;
+  scrollTop: number;
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+}
+
+export interface ResizeScrollAdjustment {
+  shouldPinToBottom: boolean;
+  nextScrollTop: number | null;
+  nextUserAtBottom: boolean;
+  nextUserLockedReading: boolean;
+}
+
+/**
+ * Pure ResizeObserver bottom-anchor compensation helper for `.nous-stage-scroll`.
+ * - When pinned at bottom (`userAtBottom && !userLockedReading`), keeps the viewport pinned to
+ *   `scrollHeight` so composer/dock growth never shifts bottom messages upward or triggers
+ *   false reading lock / scroll-to-bottom button.
+ * - When reading history (`userLockedReading` or `!userAtBottom`), NEVER modifies `scrollTop`
+ *   and preserves `userLockedReading` untouched.
+ */
+export function resolveResizeScrollAdjustment(
+  params: ResolveResizeScrollAdjustmentParams,
+): ResizeScrollAdjustment {
+  const {
+    prevClientHeight,
+    nextClientHeight,
+    scrollHeight,
+    userAtBottom,
+    userLockedReading,
+  } = params;
+
+  if (prevClientHeight <= 0 || nextClientHeight <= 0 || prevClientHeight === nextClientHeight) {
+    return {
+      shouldPinToBottom: false,
+      nextScrollTop: null,
+      nextUserAtBottom: userAtBottom,
+      nextUserLockedReading: userLockedReading,
+    };
+  }
+
+  if (userLockedReading || !userAtBottom) {
+    return {
+      shouldPinToBottom: false,
+      nextScrollTop: null,
+      nextUserAtBottom: false,
+      nextUserLockedReading: userLockedReading,
+    };
+  }
+
+  const canScroll = scrollHeight > nextClientHeight;
+  return {
+    shouldPinToBottom: canScroll,
+    nextScrollTop: canScroll ? scrollHeight : null,
+    nextUserAtBottom: true,
+    nextUserLockedReading: false,
+  };
+}
+
+export interface ScrollStateOnUserSubmit {
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+  showScrollBottomBtn: boolean;
+  shouldScrollToBottom: boolean;
+}
+
+/**
+ * Pure state transition when the user explicitly submits a message, quick reply, or live steer.
+ * Always clears `userLockedReading` and pins the viewport to the bottom so the user immediately
+ * sees their newly submitted message / steer pill and incoming assistant response.
+ */
+export function resolveScrollStateOnUserSubmit(): ScrollStateOnUserSubmit {
+  return {
+    userAtBottom: true,
+    userLockedReading: false,
+    showScrollBottomBtn: false,
+    shouldScrollToBottom: true,
+  };
+}
+
+/**
+ * Pure scroll-follow guard preventing spontaneous scroll jumps on idle sessions
+ * or while the user is actively reading earlier turns.
+ */
+export function shouldAutoFollowScroll(params: {
+  isRunning: boolean;
+  hasLiveText: boolean;
+  hasLiveThinking: boolean;
+  hasOptimisticMsg: boolean;
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+}): boolean {
+  if (!params.isRunning && !params.hasOptimisticMsg) {
+    return false;
+  }
+  if (!params.isRunning && !params.hasLiveText && !params.hasLiveThinking && !params.hasOptimisticMsg) {
+    return false;
+  }
+  if (params.userLockedReading || !params.userAtBottom) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Pure scroll-offset restoration helper when prepending earlier history or prior generations.
+ * Never snaps an idle or upward-reading user back to the bottom.
+ */
+export function computePrependRestoredScrollTop(params: {
+  prevScrollHeight: number;
+  prevScrollTop: number;
+  nextScrollHeight: number;
+  stickToBottom: boolean;
+  isRunning: boolean;
+  userLockedReading: boolean;
+  userAtBottom: boolean;
+}): number {
+  if (params.stickToBottom && params.isRunning && !params.userLockedReading && params.userAtBottom) {
+    return params.nextScrollHeight;
+  }
+  const delta = params.nextScrollHeight - params.prevScrollHeight;
+  return delta > 0 ? params.prevScrollTop + delta : params.prevScrollTop;
+}
+
+export interface RetainedLiveSnapshot {
+  sessionId: string;
+  turnIndex: number | null;
+  text: string;
+  thinking: string;
+}
+
+/**
+ * Merges directly hydrated WS terminal durable events (`assistant_final`, `usage`, `error`,
+ * `cancelled`) on top of server-fetched `events` for `activeStreamSessionId`.
+ * - Preserves exact array reference when nothing needs merging (zero idle churn).
+ * - Deduplicates by `seq` and `eventId`, giving server-fetched records precedence once HTTP catches up.
+ * - Ignores hydrated events whose `seq <= maxServerSeq` so rolled-back/superseded turns are never re-injected.
+ */
+export function mergeHydratedDurableEvents(
+  serverEvents: readonly DurableEventRecord[],
+  hydratedEvents: readonly DurableEventRecord[] | undefined,
+  activeStreamSessionId: string,
+): DurableEventRecord[] {
+  if (!hydratedEvents || hydratedEvents.length === 0) {
+    return serverEvents as DurableEventRecord[];
+  }
+  const seenSeq = new Set<number>();
+  const seenEventId = new Set<string>();
+  let maxServerSeq = -1;
+  for (const evt of serverEvents) {
+    seenSeq.add(evt.seq);
+    seenEventId.add(evt.eventId);
+    if (evt.seq > maxServerSeq) {
+      maxServerSeq = evt.seq;
+    }
+  }
+  const toAddBySeq = new Map<number, DurableEventRecord>();
+  const addedEventIds = new Set<string>();
+  for (const evt of hydratedEvents) {
+    if (evt.sessionId !== activeStreamSessionId) continue;
+    if (evt.seq <= maxServerSeq) continue;
+    if (seenSeq.has(evt.seq) || seenEventId.has(evt.eventId) || addedEventIds.has(evt.eventId)) {
+      continue;
+    }
+    toAddBySeq.set(evt.seq, evt);
+    addedEventIds.add(evt.eventId);
+  }
+  if (toAddBySeq.size === 0) {
+    return serverEvents as DurableEventRecord[];
+  }
+  return [...serverEvents, ...toAddBySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+export interface TurnSettlementSnapshot {
+  sessionId: string;
+  turnIndex: number | null;
+  settled: boolean;
+  wasActive: boolean;
+}
+
+/**
+ * Pure transition guard determining whether the viewport should execute ONE final
+ * bottom-pin (`scrollTop = scrollHeight`) when the active turn transitions from
+ * unsettled -> settled (`assistantFinal`, `error`, or `cancelled`), even after
+ * `isRunning` has already flipped `false`. Strictly returns `false` when the user
+ * is reading history (`userLockedReading`) or scrolled away from the bottom.
+ */
+export function shouldPinBottomOnTurnSettlement(params: {
+  loadingEvents: boolean;
+  prev: TurnSettlementSnapshot | null;
+  activeStreamSessionId: string;
+  currentTurnIndex: number | null;
+  currentSettled: boolean;
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+}): boolean {
+  const {
+    loadingEvents,
+    prev,
+    activeStreamSessionId,
+    currentTurnIndex,
+    currentSettled,
+    userAtBottom,
+    userLockedReading,
+  } = params;
+  if (loadingEvents || !currentSettled || !prev) return false;
+  if (prev.sessionId !== activeStreamSessionId) return false;
+  if (userLockedReading || !userAtBottom) return false;
+  if (prev.turnIndex === currentTurnIndex && !prev.settled) {
+    return true;
+  }
+  if (prev.wasActive && currentTurnIndex !== null && currentTurnIndex !== prev.turnIndex) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the effective live streaming text/thinking during the async handoff window
+ * between WS `assistant_final` clearing live buffers and `fetchSessionEvents` hydrating
+ * the durable `turn.assistantFinal`.
+ *
+ * `text` and `thinking` retention are completely independent:
+ * - Non-empty `liveThinking` / `replayedLiveThinking` NEVER suppresses `retained.text`.
+ * - Non-empty `liveText` NEVER suppresses `retained.thinking`.
+ */
+export function resolveRetainedLiveBuffers(params: {
+  activeStreamSessionId: string;
+  lastTurn: Pick<
+    ConversationTurn,
+    "turnIndex" | "assistantFinal" | "error" | "cancelled"
+  > | null;
+  hasOptimisticMsg: boolean;
+  liveText: string;
+  liveThinking: string;
+  retained: RetainedLiveSnapshot | null;
+}): { effectiveLiveText: string; effectiveLiveThinking: string; shouldClearRetained: boolean } {
+  const {
+    activeStreamSessionId,
+    lastTurn,
+    hasOptimisticMsg,
+    liveText,
+    liveThinking,
+    retained,
+  } = params;
+
+  const isTurnSettled = Boolean(
+    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+  );
+  const currentTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+  const sameSession = Boolean(retained && retained.sessionId === activeStreamSessionId);
+  const turnAdvanced = Boolean(
+    retained &&
+      retained.turnIndex !== null &&
+      currentTurnIdx !== null &&
+      currentTurnIdx !== retained.turnIndex,
+  );
+
+  const canUseRetained = Boolean(
+    retained && sameSession && !hasOptimisticMsg && !isTurnSettled && !turnAdvanced,
+  );
+  const shouldClearRetained = Boolean(
+    retained && (!sameSession || hasOptimisticMsg || isTurnSettled || turnAdvanced),
+  );
+
+  return {
+    effectiveLiveText: liveText || (canUseRetained ? retained!.text : ""),
+    effectiveLiveThinking: liveThinking || (canUseRetained ? retained!.thinking : ""),
+    shouldClearRetained,
+  };
+}
+
 export function useConversationStream({
   hubUrl,
   session,
   childSessions,
   liveText,
   liveThinking,
+  liveDurableEvents,
   eventTick,
   lastEventSessionId,
   reconnectTick,
@@ -175,8 +512,12 @@ export function useConversationStream({
   const lastProcessedLiveRolloverKeyRef = useRef<string>("");
 
   const [events, setEvents] = useState<DurableEventRecord[]>([]);
-  const eventsRef = useRef<DurableEventRecord[]>(events);
-  eventsRef.current = events;
+  const effectiveEvents = useMemo(
+    () => mergeHydratedDurableEvents(events, liveDurableEvents, activeStreamSessionId),
+    [events, liveDurableEvents, activeStreamSessionId],
+  );
+  const eventsRef = useRef<DurableEventRecord[]>(effectiveEvents);
+  eventsRef.current = effectiveEvents;
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [hasMoreEvents, setHasMoreEvents] = useState(false);
   const [loadingEarlierEvents, setLoadingEarlierEvents] = useState(false);
@@ -191,24 +532,22 @@ export function useConversationStream({
   const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
   const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(null);
   const [replayedLiveThinking, setReplayedLiveThinking] = useState<string>("");
+  const [retainedLive, setRetainedLive] = useState<RetainedLiveSnapshot | null>(null);
+  const retainedLiveRef = useRef<RetainedLiveSnapshot | null>(null);
+  const prevLastTurnSettlementRef = useRef<TurnSettlementSnapshot | null>(null);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
-  // Smart scroll controller state (fixes StickToBottom hijack on expand — P0-12)
+  // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastClientHeightRef = useRef<number>(0);
+  const submitScrollRafRef = useRef<number | null>(null);
   const userAtBottomRef = useRef(true);
+  const userLockedReadingRef = useRef(false);
+  const lastUserScrollIntentAtRef = useRef<number>(0);
   const initialScrollDoneRef = useRef(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const runningStartRef = useRef<number | null>(null);
-
-  const isRunning =
-    isSessionTurnActive(session.status) ||
-    (activeStreamSessionId !== session.id &&
-      Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
-
-  const effectiveLiveThinking = useMemo(
-    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : ""),
-    [isRunning, replayedLiveThinking, liveThinking],
-  );
+  const isRunningRef = useRef(false);
 
   // Rollover segment awareness for predecessor dropdown & read-only banner (PR-A-P0-3)
   const rolloverChainInfo: RolloverChainInfo = useMemo(() => {
@@ -408,7 +747,11 @@ export function useConversationStream({
       setLoadingEvents(false);
       setActiveStreamSessionId(toSessionId);
       setEvents([]);
+      retainedLiveRef.current = null;
+      setRetainedLive(null);
+      prevLastTurnSettlementRef.current = null;
       userAtBottomRef.current = true;
+      userLockedReadingRef.current = false;
 
       if (params.notifyParent) {
         if (onSeamlessSessionRollover) {
@@ -455,6 +798,13 @@ export function useConversationStream({
 
     initialScrollDoneRef.current = false;
     userAtBottomRef.current = true;
+    userLockedReadingRef.current = false;
+    lastUserScrollIntentAtRef.current = 0;
+    lastClientHeightRef.current = scrollContainerRef.current?.clientHeight ?? 0;
+    if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(submitScrollRafRef.current);
+      submitScrollRafRef.current = null;
+    }
     loadedEarlierRef.current = false;
     prependAnchorRef.current = null;
     setLoadingEvents(true);
@@ -464,6 +814,9 @@ export function useConversationStream({
     setOptimisticMsg(null);
     setServerActiveTurnStartedAt(null);
     setReplayedLiveThinking("");
+    retainedLiveRef.current = null;
+    setRetainedLive(null);
+    prevLastTurnSettlementRef.current = null;
     runningStartRef.current = null;
     onCleanSessionResetRef.current();
     setShowScrollBottomBtn(false);
@@ -671,7 +1024,12 @@ export function useConversationStream({
           prependAnchorRef.current = {
             prevScrollHeight: container.scrollHeight,
             prevScrollTop: container.scrollTop,
-            stickToBottom: Boolean(opts?.silentAuto && userAtBottomRef.current),
+            stickToBottom: Boolean(
+              opts?.silentAuto &&
+                isRunningRef.current &&
+                userAtBottomRef.current &&
+                !userLockedReadingRef.current,
+            ),
           };
         }
         setLoadedPriorSegments((prev) => {
@@ -762,14 +1120,15 @@ export function useConversationStream({
     const container = scrollContainerRef.current;
     if (!anchor || !container) return;
     prependAnchorRef.current = null;
-    if (anchor.stickToBottom) {
-      container.scrollTop = container.scrollHeight;
-      return;
-    }
-    const delta = container.scrollHeight - anchor.prevScrollHeight;
-    if (delta > 0) {
-      container.scrollTop = anchor.prevScrollTop + delta;
-    }
+    container.scrollTop = computePrependRestoredScrollTop({
+      prevScrollHeight: anchor.prevScrollHeight,
+      prevScrollTop: anchor.prevScrollTop,
+      nextScrollHeight: container.scrollHeight,
+      stickToBottom: Boolean(anchor.stickToBottom),
+      isRunning: isRunningRef.current,
+      userLockedReading: userLockedReadingRef.current,
+      userAtBottom: userAtBottomRef.current,
+    });
   }, [events, loadedPriorSegments]);
 
   // Context window single-step water-level calculation (§4.2 #3, P2 #1)
@@ -814,14 +1173,6 @@ export function useConversationStream({
     currentChainGen?.tokens.grossInput,
   ]);
 
-  // Clear replayed live thinking & turn start anchor once the session settles to idle/closed
-  useEffect(() => {
-    if (!isRunning) {
-      setReplayedLiveThinking("");
-      setServerActiveTurnStartedAt(null);
-    }
-  }, [isRunning]);
-
   // Exclude any session belonging to the SAME rollover chain from inline「跨机委派」cards (FE-P1-5)
   const delegationChildSessions = useMemo(
     () =>
@@ -835,19 +1186,19 @@ export function useConversationStream({
   );
 
   const turns = useMemo(
-    () => buildConversationTimeline(events, delegationChildSessions),
-    [events, delegationChildSessions],
+    () => buildConversationTimeline(effectiveEvents, delegationChildSessions),
+    [effectiveEvents, delegationChildSessions],
   );
 
   const eventsByTurn = useMemo(() => {
     const map = new Map<number, DurableEventRecord[]>();
-    for (const evt of events) {
+    for (const evt of effectiveEvents) {
       const list = map.get(evt.turnIndex);
       if (list) list.push(evt);
       else map.set(evt.turnIndex, [evt]);
     }
     return map;
-  }, [events]);
+  }, [effectiveEvents]);
 
   // Pre-build structured timelines for stitched prior generations
   const priorSegmentTimelines = useMemo(() => {
@@ -863,8 +1214,147 @@ export function useConversationStream({
     });
   }, [loadedPriorSegments, delegationChildSessions]);
 
-  const hasLiveStream = Boolean(effectiveLiveThinking || liveText || isRunning);
   const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const isLastTurnSettled = Boolean(
+    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+  );
+  const currentLastTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+
+  // When a terminal durable event (`assistant_final` / `error` / `cancelled`) hydrates directly
+  // from WS ahead of the debounced `refreshSessions`, `session.status` can still be `"running"`
+  // for 250-400ms. Guard against spawning a ghost standalone streaming shell or leaking stale
+  // `replayedLiveThinking` for a turn that has already settled at the current `session.turnCount`.
+  const isTurnAlreadySettledAtCurrentCount = Boolean(
+    isLastTurnSettled &&
+      lastTurn &&
+      !optimisticMsg &&
+      !liveText &&
+      !liveThinking &&
+      (activeStreamSessionId !== session.id ||
+        session.turnCount <= 0 ||
+        lastTurn.turnIndex >= session.turnCount),
+  );
+  const isSessionRunningRaw =
+    isSessionTurnActive(session.status) ||
+    (activeStreamSessionId !== session.id &&
+      Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
+  const isRunning = isSessionRunningRaw && !isTurnAlreadySettledAtCurrentCount;
+  isRunningRef.current = isRunning;
+
+  const rawLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
+    [isRunning, replayedLiveThinking, liveThinking],
+  );
+
+  // Clear replayed live thinking & turn start anchor once the session settles to idle/closed
+  useEffect(() => {
+    if (!isRunning) {
+      setReplayedLiveThinking("");
+      setServerActiveTurnStartedAt(null);
+    }
+  }, [isRunning]);
+
+  // Synchronously capture latest non-empty liveText & rawLiveThinking in a ref during render
+  // (independently!) so even a single-frame burst before WS clear / refreshSessions prune
+  // produces ZERO white-flash frames and non-empty thinking NEVER erases retained text.
+  const prevRetainedRef = retainedLiveRef.current;
+  const prevRetainedMatchesTurn = Boolean(
+    prevRetainedRef &&
+      prevRetainedRef.sessionId === activeStreamSessionId &&
+      !optimisticMsg &&
+      !isLastTurnSettled &&
+      !(
+        prevRetainedRef.turnIndex !== null &&
+        currentLastTurnIdx !== null &&
+        currentLastTurnIdx !== prevRetainedRef.turnIndex
+      ),
+  );
+  if (!prevRetainedMatchesTurn && prevRetainedRef !== null) {
+    retainedLiveRef.current = null;
+  }
+  if (!isLastTurnSettled && !optimisticMsg && (liveText || rawLiveThinking)) {
+    const base = retainedLiveRef.current;
+    const sameBase = Boolean(base && base.sessionId === activeStreamSessionId);
+    const nextText = liveText || (sameBase ? base!.text : "");
+    const nextThinking = rawLiveThinking || (sameBase ? base!.thinking : "");
+    retainedLiveRef.current = {
+      sessionId: activeStreamSessionId,
+      turnIndex: currentLastTurnIdx,
+      text: nextText,
+      thinking: nextThinking,
+    };
+  }
+
+  const effectiveRetainedSnapshot = retainedLiveRef.current ?? retainedLive;
+  const {
+    effectiveLiveText,
+    effectiveLiveThinking,
+    shouldClearRetained,
+  } = useMemo(
+    () =>
+      resolveRetainedLiveBuffers({
+        activeStreamSessionId,
+        lastTurn,
+        hasOptimisticMsg: Boolean(optimisticMsg),
+        liveText,
+        liveThinking: rawLiveThinking,
+        retained: effectiveRetainedSnapshot,
+      }),
+    [
+      activeStreamSessionId,
+      lastTurn,
+      optimisticMsg,
+      liveText,
+      rawLiveThinking,
+      effectiveRetainedSnapshot,
+    ],
+  );
+
+  // Mirror synchronous ref capture into React state solely so the 8s safety guard can clear
+  // genuinely orphaned buffers if durable events were permanently dropped.
+  useEffect(() => {
+    const snap = retainedLiveRef.current;
+    if (snap && !isLastTurnSettled && !optimisticMsg) {
+      setRetainedLive((prev) => {
+        if (
+          prev &&
+          prev.sessionId === snap.sessionId &&
+          prev.turnIndex === snap.turnIndex &&
+          prev.text === snap.text &&
+          prev.thinking === snap.thinking
+        ) {
+          return prev;
+        }
+        return snap;
+      });
+      return;
+    }
+    if (shouldClearRetained && retainedLive !== null) {
+      retainedLiveRef.current = null;
+      setRetainedLive(null);
+    }
+  }, [
+    activeStreamSessionId,
+    isLastTurnSettled,
+    currentLastTurnIdx,
+    liveText,
+    rawLiveThinking,
+    optimisticMsg,
+    shouldClearRetained,
+    retainedLive,
+  ]);
+
+  // Safety guard: never retain stale live buffers indefinitely if durable events were dropped
+  useEffect(() => {
+    if (!retainedLive || isRunning || liveText || rawLiveThinking) return;
+    const timer = window.setTimeout(() => {
+      retainedLiveRef.current = null;
+      setRetainedLive(null);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
+  }, [retainedLive, isRunning, liveText, rawLiveThinking]);
+
+  const hasLiveStream = Boolean(effectiveLiveThinking || effectiveLiveText || isRunning);
   const liveAttachesToLastTurn = Boolean(
     hasLiveStream &&
       !optimisticMsg &&
@@ -923,19 +1413,146 @@ export function useConversationStream({
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior });
+    if (behavior === "auto" || behavior === "instant") {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    }
     userAtBottomRef.current = true;
+    userLockedReadingRef.current = false;
     setShowScrollBottomBtn(false);
+  }, []);
+
+  // Explicitly unlocks reading lock and pins viewport to bottom when the user actively submits
+  // a new message, quick reply, or mid-turn live steer.
+  const onUserSubmittedMessage = useCallback(() => {
+    const next = resolveScrollStateOnUserSubmit();
+    userAtBottomRef.current = next.userAtBottom;
+    userLockedReadingRef.current = next.userLockedReading;
+    setShowScrollBottomBtn(next.showScrollBottomBtn);
+
+    if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(submitScrollRafRef.current);
+      submitScrollRafRef.current = null;
+    }
+
+    const el = scrollContainerRef.current;
+    if (el && next.shouldScrollToBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      submitScrollRafRef.current = window.requestAnimationFrame(() => {
+        submitScrollRafRef.current = null;
+        const container = scrollContainerRef.current;
+        if (!container || userLockedReadingRef.current) return;
+        container.scrollTop = container.scrollHeight;
+        userAtBottomRef.current = true;
+        setShowScrollBottomBtn(false);
+      });
+    }
+  }, []);
+
+  // Cleanup any pending submit scroll rAF on unmount
+  useEffect(() => {
+    return () => {
+      if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(submitScrollRafRef.current);
+        submitScrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // ResizeObserver bottom-anchor compensation on `.nous-stage-scroll`:
+  // preserves bottom anchor with 0px drift when composer/dock grows while pinned at bottom,
+  // and NEVER alters `scrollTop` when the user is reading history (`userLockedReadingRef.current`).
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (el.clientHeight > 0) {
+      lastClientHeightRef.current = el.clientHeight;
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const nextClientHeight = container.clientHeight;
+      if (nextClientHeight <= 0) return;
+      const prevClientHeight = lastClientHeightRef.current;
+      lastClientHeightRef.current = nextClientHeight;
+      if (prevClientHeight <= 0 || prevClientHeight === nextClientHeight) return;
+
+      const adj = resolveResizeScrollAdjustment({
+        prevClientHeight,
+        nextClientHeight,
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+        userAtBottom: userAtBottomRef.current,
+        userLockedReading: userLockedReadingRef.current,
+      });
+      userAtBottomRef.current = adj.nextUserAtBottom;
+      userLockedReadingRef.current = adj.nextUserLockedReading;
+      if (adj.shouldPinToBottom && adj.nextScrollTop !== null) {
+        container.scrollTop = adj.nextScrollTop;
+        setShowScrollBottomBtn(false);
+      }
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
+  // Explicit user scroll intent (wheel / touchmove / scrollbar pointerdown / keyboard scroll):
+  // records fresh user gesture timestamp and immediately disarms programmatic auto-scroll when scrolling up.
+  const handleUserScrollIntent = useCallback((directionHint?: "up" | "down" | "unknown") => {
+    lastUserScrollIntentAtRef.current = Date.now();
+    const el = scrollContainerRef.current;
+    if (directionHint === "up") {
+      if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(submitScrollRafRef.current);
+        submitScrollRafRef.current = null;
+      }
+      userLockedReadingRef.current = true;
+      userAtBottomRef.current = false;
+      return;
+    }
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom >= 40) {
+      userLockedReadingRef.current = true;
+      userAtBottomRef.current = false;
+    }
   }, []);
 
   const handleContainerScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distanceFromBottom < 72;
-    userAtBottomRef.current = atBottom;
-    const canScroll = el.scrollHeight > el.clientHeight + 80;
-    setShowScrollBottomBtn(!atBottom && canScroll);
+    const prevClientHeight = lastClientHeightRef.current;
+    const currentClientHeight = el.clientHeight;
+    const shrinkDelta =
+      prevClientHeight > 0 && currentClientHeight > 0 && currentClientHeight < prevClientHeight
+        ? prevClientHeight - currentClientHeight
+        : 0;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - currentClientHeight;
+    const nextLockState = resolveScrollLockStateOnScroll({
+      distanceFromBottom,
+      prevUserLockedReading: userLockedReadingRef.current,
+      nowMs: Date.now(),
+      lastUserScrollIntentAtMs: lastUserScrollIntentAtRef.current,
+      clientHeightShrinkDelta: shrinkDelta,
+      prevUserAtBottom: userAtBottomRef.current,
+    });
+    if (shrinkDelta > 0 && nextLockState.userAtBottom && !nextLockState.userLockedReading) {
+      lastClientHeightRef.current = currentClientHeight;
+      if (distanceFromBottom > 0) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+    userAtBottomRef.current = nextLockState.userAtBottom;
+    userLockedReadingRef.current = nextLockState.userLockedReading;
+    const canScroll = el.scrollHeight > currentClientHeight + 80;
+    setShowScrollBottomBtn(!nextLockState.userAtBottom && canScroll);
 
     // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
     if (
@@ -955,7 +1572,8 @@ export function useConversationStream({
     }
   }, [hasMoreEvents, loadingEarlierEvents, unloadedPriorGenerations.length, handleLoadPriorGeneration]);
 
-  // Initial scroll placement once events load: smoothly anchor completed long sessions to latest conclusion at bottom (PR-B-3 #2)
+  // Initial scroll placement once events load: instant jump to bottom (never 500ms smooth animation
+  // that races with user scroll intent or background prior-generation preload).
   useEffect(() => {
     if (loadingEvents || initialScrollDoneRef.current) return;
     initialScrollDoneRef.current = true;
@@ -969,6 +1587,7 @@ export function useConversationStream({
     if (turns.length === 0 && loadedPriorSegments.length === 0) {
       el.scrollTop = 0;
       userAtBottomRef.current = true;
+      userLockedReadingRef.current = false;
       setShowScrollBottomBtn(false);
       return;
     }
@@ -979,13 +1598,10 @@ export function useConversationStream({
       loadedPriorSegments.length > 0 ||
       turns.some((t) => Boolean(t.assistantFinal || t.error));
 
-    window.requestAnimationFrame(() => {
+    const rafId = window.requestAnimationFrame(() => {
       const container = scrollContainerRef.current;
-      if (!container) return;
-      const overflows = container.scrollHeight > container.clientHeight + 60;
-      if (hasConclusionOrMultiple && overflows) {
-        container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
-      } else if (hasConclusionOrMultiple) {
+      if (!container || userLockedReadingRef.current) return;
+      if (hasConclusionOrMultiple) {
         container.scrollTop = container.scrollHeight;
       } else {
         container.scrollTop = 0;
@@ -993,6 +1609,7 @@ export function useConversationStream({
       userAtBottomRef.current = true;
       setShowScrollBottomBtn(false);
     });
+    return () => window.cancelAnimationFrame(rafId);
   }, [loadingEvents, isRunning, turns, loadedPriorSegments.length, highlightTurnIndex]);
 
   // Jump & highlight target turn when navigated from CommandPalette search (P1-14)
@@ -1013,14 +1630,63 @@ export function useConversationStream({
     return undefined;
   }, [loadingEvents, highlightTurnIndex, turns.length, onClearHighlightTurn]);
 
-  // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER when expanding history (P0-12)
-  useEffect(() => {
-    if (!isRunning && !liveText && !effectiveLiveThinking && !optimisticMsg) return;
-    if (!userAtBottomRef.current) return;
+  // Final bottom-pin on active turn settlement (`unsettled -> settled`):
+  // runs synchronously before paint so newly mounted footer actions/telemetry never push a
+  // bottom-pinned user away from the bottom or flash the scroll-to-bottom button, while
+  // preserving strictly 0px scroll drift when the user is reading earlier history.
+  useLayoutEffect(() => {
+    if (loadingEvents) return;
+    const prev = prevLastTurnSettlementRef.current;
+    const shouldPin = shouldPinBottomOnTurnSettlement({
+      loadingEvents,
+      prev,
+      activeStreamSessionId,
+      currentTurnIndex: currentLastTurnIdx,
+      currentSettled: isLastTurnSettled,
+      userAtBottom: userAtBottomRef.current,
+      userLockedReading: userLockedReadingRef.current,
+    });
+    prevLastTurnSettlementRef.current = {
+      sessionId: activeStreamSessionId,
+      turnIndex: currentLastTurnIdx,
+      settled: isLastTurnSettled,
+      wasActive: Boolean(isRunning || optimisticMsg || effectiveLiveText || effectiveLiveThinking),
+    };
+    if (!shouldPin) return;
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [isRunning, liveText, effectiveLiveThinking, optimisticMsg, turns.length]);
+    userAtBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+  }, [
+    loadingEvents,
+    activeStreamSessionId,
+    currentLastTurnIdx,
+    isLastTurnSettled,
+    isRunning,
+    optimisticMsg,
+    effectiveLiveText,
+    effectiveLiveThinking,
+  ]);
+
+  // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER on idle sessions or while reading
+  useEffect(() => {
+    if (
+      !shouldAutoFollowScroll({
+        isRunning,
+        hasLiveText: Boolean(effectiveLiveText),
+        hasLiveThinking: Boolean(effectiveLiveThinking),
+        hasOptimisticMsg: Boolean(optimisticMsg),
+        userAtBottom: userAtBottomRef.current,
+        userLockedReading: userLockedReadingRef.current,
+      })
+    ) {
+      return;
+    }
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length, effectiveEvents.length]);
 
   const effectiveRolloverCount = Math.max(
     rolloverChain?.rolloverCount ?? 0,
@@ -1081,7 +1747,7 @@ export function useConversationStream({
     rolloverChainRef,
     loadedPriorSegments,
     loadingPriorGen,
-    events,
+    events: effectiveEvents,
     loadingEvents,
     hasMoreEvents,
     loadingEarlierEvents,
@@ -1089,10 +1755,12 @@ export function useConversationStream({
     optimisticMsg,
     setOptimisticMsg,
     runningElapsedMs,
+    effectiveLiveText,
     effectiveLiveThinking,
     flashedTurn,
     scrollContainerRef,
     userAtBottomRef,
+    userLockedReadingRef,
     showScrollBottomBtn,
     isRunning,
     rolloverChainInfo,
@@ -1116,7 +1784,9 @@ export function useConversationStream({
     handleLoadPriorGeneration,
     handleLoadEarlierEvents,
     scrollToBottom,
+    onUserSubmittedMessage,
     handleContainerScroll,
+    handleUserScrollIntent,
     resolveRolloverDividerMeta,
   };
 }

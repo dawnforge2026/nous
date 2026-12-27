@@ -10,9 +10,11 @@ import {
   Minimize2,
   RefreshCw,
   Sparkles,
-  Terminal,
   X,
 } from "lucide-react";
+import "../styles/views-v2.css";
+import "../styles/split-view-v2.css";
+import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
 import {
@@ -30,7 +32,6 @@ import { InspectorDiffPane } from "./inspector/InspectorDiffPane.js";
 import { InspectorFilesPane } from "./inspector/InspectorFilesPane.js";
 import { InspectorInfoPane } from "./inspector/InspectorInfoPane.js";
 import { InspectorSchedulePane } from "./inspector/InspectorSchedulePane.js";
-import { InspectorTerminalPane } from "./inspector/InspectorTerminalPane.js";
 import { InspectorWebPreviewPane } from "./inspector/InspectorWebPreviewPane.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
 
@@ -44,6 +45,13 @@ export {
   type TraceAbortRecoveryInput,
   type TraceAbortRecoveryResult,
 };
+
+type PrimaryInspectorTab = "diff" | "child" | "preview" | "schedule";
+type PreviewSubTab = "files" | "web";
+
+function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
+  return tab === "terminal" ? "info" : tab;
+}
 
 export function RightInspector({
   hubUrl,
@@ -70,6 +78,7 @@ export function RightInspector({
   initialWorktreePath = null,
   initialDiffMode,
   eventTick = 0,
+  cronEventTick = 0,
   sessionCheckpointTick = 0,
   topBarLeftInset = 0,
   isMacOverlay = false,
@@ -79,8 +88,8 @@ export function RightInspector({
   onClearInitialFilePath,
   initialWebUrl = null,
   onClearInitialWebUrl,
-  initialTerminalName = null,
-  onClearInitialTerminalName,
+  initialTerminalName: _initialTerminalName = null,
+  onClearInitialTerminalName: _onClearInitialTerminalName,
   liveStepUsageBySession,
   initialFocusBotId = null,
   onClearInitialFocusBotId,
@@ -90,33 +99,45 @@ export function RightInspector({
   onEditBotKnowledge,
   onRefresh,
 }: RightInspectorProps) {
-  // Optimistic prop-synced active tab state eliminating active highlight lag (PR-C-4)
-  const [tabSync, setTabSync] = useState<{ propTab: InspectorTab; localTab: InspectorTab }>({
-    propTab: tab,
-    localTab: tab,
+  const normalizedPropTab = normalizeInspectorTab(tab);
+  const [tabSync, setTabSync] = useState<{
+    propTab: Exclude<InspectorTab, "terminal">;
+    localTab: Exclude<InspectorTab, "terminal">;
+  }>({
+    propTab: normalizedPropTab,
+    localTab: normalizedPropTab,
   });
-  if (tabSync.propTab !== tab) {
-    setTabSync({ propTab: tab, localTab: tab });
+  if (tabSync.propTab !== normalizedPropTab) {
+    setTabSync({ propTab: normalizedPropTab, localTab: normalizedPropTab });
   }
-  const activeTab: InspectorTab = tabSync.propTab === tab ? tabSync.localTab : tab;
-  const [hoveredTab, setHoveredTab] = useState<InspectorTab | null>(null);
+  const activeTab: Exclude<InspectorTab, "terminal"> =
+    tabSync.propTab === normalizedPropTab ? tabSync.localTab : normalizedPropTab;
+  const [lastPreviewSubTab, setLastPreviewSubTab] = useState<PreviewSubTab>(() =>
+    normalizedPropTab === "web" ? "web" : "files",
+  );
 
   const handleSelectTab = useCallback(
     (nextTab: InspectorTab) => {
-      setHoveredTab((prev) => (prev === nextTab ? null : prev));
-      setTabSync({ propTab: tab, localTab: nextTab });
-      onChangeTab(nextTab);
+      const safeTab = normalizeInspectorTab(nextTab);
+      if (safeTab === "files" || safeTab === "web") setLastPreviewSubTab(safeTab);
+      setTabSync({ propTab: normalizedPropTab, localTab: safeTab });
+      onChangeTab(safeTab);
     },
-    [tab, onChangeTab],
+    [normalizedPropTab, onChangeTab],
   );
 
-  // Pending file or webpage URL to open in Files / Web Preview tabs (from initial props or Markdown clicks)
   const [pendingOpenFilePath, setPendingOpenFilePath] = useState<string | null>(null);
   const [pendingWebPreviewUrl, setPendingWebPreviewUrl] = useState<string | null>(null);
   const lastConsumedInitialFilePathRef = useRef<string | null>(null);
   const lastConsumedInitialWebUrlRef = useRef<string | null>(null);
   const incomingWebDispatch = decodeWebPreviewDispatch(initialFilePath);
   const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
+
+  useEffect(() => {
+    if (effectiveActiveTab === "files" || effectiveActiveTab === "web") {
+      setLastPreviewSubTab(effectiveActiveTab);
+    }
+  }, [effectiveActiveTab]);
 
   useEffect(() => {
     const raw = initialFilePath?.trim() ?? "";
@@ -174,7 +195,6 @@ export function RightInspector({
     [handleOpenWebPreview, handleSelectTab, onOpenFile],
   );
 
-  // Effective target resolution (PR-A-P0-4: cleanly switches back to session worktree when initialWorktreePath clears)
   const effectiveWorktreePath = initialWorktreePath || session?.worktreePath || project?.repoPath || null;
   const effectiveNodeId = initialWorktreePath
     ? (node?.id ?? project?.nodeId ?? session?.nodeId ?? null)
@@ -184,8 +204,11 @@ export function RightInspector({
         ? (project.nodeId ?? node?.id ?? session?.nodeId ?? null)
         : (node?.id ?? session?.nodeId ?? project?.nodeId ?? null);
   const effectiveBaseRef = project?.defaultBranch || "HEAD";
-  const effectiveTerminalNodeId = node?.id ?? session?.nodeId ?? project?.nodeId ?? bot?.defaultNodeId;
-  const effectiveTerminalCwd = initialWorktreePath ?? session?.worktreePath ?? project?.repoPath ?? bot?.homeDir;
+  const resolvedNodeId = effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id ?? null;
+  const resolvedNode =
+    node ?? (resolvedNodeId ? (nodes.find((n) => n.id === resolvedNodeId) ?? null) : null);
+  const inspectorLinkContext = useResolvedLinkContext(hubUrl, resolvedNode, resolvedNodeId);
+  const resolvedIsLocalNode = inspectorLinkContext.isLocalNode;
   const dragRegionProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const collab = useInspectorCollaboration({
@@ -203,122 +226,87 @@ export function RightInspector({
     onClearInitialFocusBotId,
     lastEventSessionId,
   });
+  const collabNodeId = collab.selectedTraceSession?.nodeId ?? resolvedNodeId;
+  const collabNode =
+    (collabNodeId ? nodes.find((n) => n.id === collabNodeId) : null) ?? resolvedNode;
+  const collabLinkContext = useResolvedLinkContext(hubUrl, collabNode, collabNodeId);
 
-  const tabs: Array<{ id: InspectorTab; label: string; icon: typeof GitCompare; badge?: string | number }> = [
-    { id: "diff", label: "Diff", icon: GitCompare },
-    { id: "child", label: "委派协作", icon: Sparkles, badge: collab.childTabBadge },
-    {
-      id: "schedule",
-      label: "定时 / 唤醒",
-      icon: Clock,
-      badge: session?.pendingWakeupsCount ? session.pendingWakeupsCount : undefined,
-    },
-    { id: "terminal", label: "终端", icon: Terminal },
-    { id: "files", label: "文件", icon: FolderOpen },
-    { id: "web", label: "网页预览", icon: Globe },
-    { id: "info", label: "速览", icon: Info },
+  const isPreviewActive = effectiveActiveTab === "files" || effectiveActiveTab === "web";
+  const pendingWakeupsCount = session?.pendingWakeupsCount ?? 0;
+  const compactCollabCount = collab.liveTrace
+    ? collab.liveTrace.summary.sessionCount + (collab.externalDelegations?.length ?? 0)
+    : typeof collab.childTabBadge === "number"
+      ? collab.childTabBadge
+      : 0;
+
+  const primaryTabs: Array<{
+    id: PrimaryInspectorTab;
+    label: string;
+    icon: typeof GitCompare;
+    active: boolean;
+    badgeCount?: number;
+    hasDot?: boolean;
+    onClick: () => void;
+  }> = [
+    { id: "diff", label: "变更", icon: GitCompare, active: effectiveActiveTab === "diff", onClick: () => handleSelectTab("diff") },
+    { id: "child", label: "协作", icon: Sparkles, active: effectiveActiveTab === "child", badgeCount: compactCollabCount > 0 ? compactCollabCount : undefined, onClick: () => handleSelectTab("child") },
+    { id: "preview", label: "预览", icon: effectiveActiveTab === "web" ? Globe : FolderOpen, active: isPreviewActive, onClick: () => handleSelectTab(lastPreviewSubTab) },
+    { id: "schedule", label: "定时", icon: Clock, active: effectiveActiveTab === "schedule", badgeCount: pendingWakeupsCount > 0 ? pendingWakeupsCount : undefined, hasDot: pendingWakeupsCount > 0, onClick: () => handleSelectTab("schedule") },
   ];
 
   return (
-    <aside
-      style={{
-        height: "100%",
-        width: "100%",
-        display: "flex",
-        flexDirection: "column",
-        background: "var(--bg-surface)",
-        minWidth: 0,
-      }}
-    >
-      {/* Unified 48px Inspector Tab Header (PR-A-P0-6 macOS-only drag region + PR-C-4 instant active tab highlight) */}
+    <aside className="v2-inspector-shell">
       <div
-        className="nous-topbar"
+        className="nous-topbar v2-inspector-header v2-inspector-header-fit"
         {...dragRegionProps}
-        style={{
-          height: "var(--topbar-height, 48px)",
-          minHeight: "var(--topbar-height, 48px)",
-          paddingTop: 0,
-          paddingBottom: 0,
-          paddingRight: 10,
-          paddingLeft: Math.max(10, topBarLeftInset),
-          borderBottom: "1px solid var(--border-hairline)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          flexShrink: 0,
-        }}
+        style={{ paddingLeft: Math.max(6, topBarLeftInset) }}
       >
         <div
           role="tablist"
           aria-label="右侧检视器标签页"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 2,
-            minWidth: 0,
-            overflowX: "auto",
-            scrollbarWidth: "none",
-          }}
+          data-testid="inspector-tablist"
+          className="v2-inspector-tablist v2-inspector-tablist-fit"
         >
-          {tabs.map((item) => {
+          {primaryTabs.map((item) => {
             const Icon = item.icon;
-            const active = effectiveActiveTab === item.id;
-            const hovered = !active && hoveredTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
                 role="tab"
-                aria-selected={active}
-                data-active={active ? "true" : "false"}
-                onMouseEnter={() => setHoveredTab(item.id)}
-                onMouseLeave={() => setHoveredTab((prev) => (prev === item.id ? null : prev))}
+                data-testid={`inspector-tab-${item.id}`}
+                aria-selected={item.active}
+                data-active={item.active ? "true" : "false"}
+                className="v2-inspector-tab v2-inspector-tab-fit"
                 onClick={(e) => {
-                  if (e.detail > 0) {
-                    e.currentTarget.blur();
-                  }
-                  handleSelectTab(item.id);
-                }}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: 4,
-                  height: 26,
-                  padding: "0 7px",
-                  borderRadius: "var(--radius-sm)",
-                  border: active
-                    ? "1px solid color-mix(in srgb, var(--accent-primary) 28%, transparent)"
-                    : "1px solid transparent",
-                  backgroundColor: active
-                    ? "var(--accent-soft)"
-                    : hovered
-                      ? "var(--bg-hover)"
-                      : "transparent",
-                  color: active
-                    ? "var(--accent-primary)"
-                    : hovered
-                      ? "var(--text-primary)"
-                      : "var(--text-secondary)",
-                  fontSize: "var(--font-size-xs)",
-                  fontWeight: active ? 600 : 500,
-                  cursor: "pointer",
-                  whiteSpace: "nowrap",
-                  flexShrink: 0,
+                  if (e.detail > 0) e.currentTarget.blur();
+                  item.onClick();
                 }}
               >
-                <Icon size={13} style={{ flexShrink: 0 }} />
-                <span>{item.label}</span>
-                {item.badge ? <span className="ui-badge ui-badge-accent mono">{item.badge}</span> : null}
+                <Icon size={12} style={{ flexShrink: 0 }} />
+                <span className="v2-inspector-tab-label">{item.label}</span>
+                {item.badgeCount !== undefined ? (
+                  <span className="v2-inspector-tab-badge">{item.badgeCount}</span>
+                ) : item.hasDot ? (
+                  <span className="v2-inspector-tab-dot" aria-hidden="true" />
+                ) : null}
               </button>
             );
           })}
         </div>
 
-        <div {...dragRegionProps} style={{ flex: "1 1 0px", minWidth: 8, alignSelf: "stretch" }} />
-
-        <div style={{ display: "flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+        <div className="v2-inspector-actions v2-inspector-actions-fit">
+          <button
+            type="button"
+            data-testid="inspector-info-toggle"
+            className={`ui-btn ui-btn-ghost ui-btn-xs ${effectiveActiveTab === "info" ? "ui-btn-primary" : ""}`}
+            aria-pressed={effectiveActiveTab === "info"}
+            onClick={() => handleSelectTab(effectiveActiveTab === "info" ? "diff" : "info")}
+            title="会话上下文速览"
+            aria-label="会话上下文速览"
+          >
+            <Info size={13} />
+          </button>
           <button
             type="button"
             className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -339,8 +327,7 @@ export function RightInspector({
         </div>
       </div>
 
-      {/* Tab Body */}
-      <div style={{ flex: 1, minHeight: 0, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+      <div className="v2-inspector-body">
         <InspectorDiffPane
           active={activeTab === "diff"}
           hubUrl={hubUrl}
@@ -370,28 +357,11 @@ export function RightInspector({
                 <div className="nous-skeleton" style={{ height: 54, width: "100%" }} />
               </div>
             ) : collab.traceError && !collab.liveTrace ? (
-              <div
-                style={{
-                  padding: 20,
-                  display: "flex",
-                  flexDirection: "column",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: 10,
-                  color: "var(--text-muted)",
-                  textAlign: "center",
-                }}
-              >
+              <div style={{ padding: 20, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, color: "var(--text-muted)", textAlign: "center" }}>
                 <AlertTriangle size={20} color="var(--status-danger)" />
-                <div style={{ fontSize: 13, color: "var(--text-primary)", fontWeight: 600 }}>
-                  加载任务协作拓扑失败
-                </div>
+                <div style={{ fontSize: 13, color: "var(--text-primary)", fontWeight: 600 }}>加载任务协作拓扑失败</div>
                 <div style={{ fontSize: 12 }}>{collab.traceError}</div>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  onClick={collab.refreshTrace}
-                >
+                <button type="button" className="ui-btn ui-btn-xs" onClick={collab.refreshTrace}>
                   <RefreshCw size={12} />
                   <span>重试</span>
                 </button>
@@ -416,6 +386,8 @@ export function RightInspector({
                 childLoading={collab.childLoading}
                 onRefreshChildEvents={collab.refreshChildEvents}
                 onOpenFile={handleOpenFileFromMarkdown}
+                onOpenWebPreview={handleOpenWebPreview}
+                linkContext={collabLinkContext}
               />
             ) : (
               <div style={{ padding: 20, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.65 }}>
@@ -429,29 +401,54 @@ export function RightInspector({
           active={activeTab === "schedule"}
           hubUrl={hubUrl}
           session={session}
-          eventTick={eventTick}
+          cronEventTick={cronEventTick}
           onRefresh={onRefresh}
         />
 
-        {activeTab === "terminal" && (
-          <InspectorTerminalPane
-            hubUrl={hubUrl}
-            nodes={nodes}
-            initialNodeId={effectiveTerminalNodeId}
-            initialTerminalName={initialTerminalName}
-            onClearInitialTerminalName={onClearInitialTerminalName}
-            defaultCwd={effectiveTerminalCwd}
-          />
+        {isPreviewActive && (
+          <div className="v2-inspector-preview-bar" data-testid="inspector-preview-subbar">
+            <div className="nous-segmented" role="tablist" aria-label="预览模式切换">
+              <button
+                type="button"
+                role="tab"
+                data-testid="inspector-preview-sub-files"
+                aria-selected={effectiveActiveTab === "files"}
+                className="nous-segmented-item"
+                data-active={effectiveActiveTab === "files" ? "true" : "false"}
+                onClick={() => handleSelectTab("files")}
+              >
+                <FolderOpen size={12} />
+                <span>文件</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="inspector-preview-sub-web"
+                aria-selected={effectiveActiveTab === "web"}
+                className="nous-segmented-item"
+                data-active={effectiveActiveTab === "web" ? "true" : "false"}
+                onClick={() => handleSelectTab("web")}
+              >
+                <Globe size={12} />
+                <span>网页</span>
+              </button>
+            </div>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {effectiveActiveTab === "files" ? "工作区文件浏览" : "网页预览"}
+            </span>
+          </div>
         )}
 
         <InspectorFilesPane
           hubUrl={hubUrl}
           theme={theme}
           sessionId={session?.id ?? null}
-          nodeId={effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id ?? null}
-          node={node ?? nodes.find((n) => n.id === (effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id)) ?? null}
+          nodeId={resolvedNodeId}
+          node={resolvedNode}
+          isLocalNode={resolvedIsLocalNode}
           cwd={effectiveWorktreePath}
           maximized={maximized}
+          onToggleMaximize={onToggleMaximize}
           active={effectiveActiveTab === "files"}
           requestedFilePath={pendingOpenFilePath}
           onConsumedRequestedFilePath={() => setPendingOpenFilePath(null)}
@@ -463,6 +460,10 @@ export function RightInspector({
           active={effectiveActiveTab === "web"}
           requestedUrl={pendingWebPreviewUrl}
           onConsumedRequestedUrl={() => setPendingWebPreviewUrl(null)}
+          hubUrl={hubUrl}
+          node={resolvedNode}
+          nodes={nodes}
+          isLocalNode={resolvedIsLocalNode}
         />
 
         <InspectorInfoPane
@@ -474,10 +475,12 @@ export function RightInspector({
           node={node}
           project={project}
           workstreams={workstreams}
+          linkContext={inspectorLinkContext}
           onOpenWorkstream={onOpenWorkstream}
           onPromoteToWorkstream={onPromoteToWorkstream}
           onRefresh={onRefresh}
           onOpenFile={handleOpenFileFromMarkdown}
+          onOpenWebPreview={handleOpenWebPreview}
           onEditBotKnowledge={onEditBotKnowledge}
         />
       </div>

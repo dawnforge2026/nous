@@ -42,7 +42,14 @@ export interface AcpPermissionEvaluationInput {
 
 export type AcpPermissionVerdict =
   | { action: "allow"; decision: ApprovalDecision; reason: string }
-  | { action: "reject"; decision: "reject"; reason: string }
+  | {
+      action: "reject";
+      decision: "reject";
+      reason: string;
+      commandPreview?: string;
+      matchedPath?: string;
+      detail?: string;
+    }
   | {
       action: "ask_l2";
       commandPreview?: string;
@@ -425,14 +432,19 @@ export function isSafeTmpSubdirTarget(target: string): boolean {
 }
 
 function isWindowsStylePath(p: string): boolean {
-  return /^[a-zA-Z]:[\\/]/.test(p) || /^%(?:TEMP|TMP)%[\\/]/i.test(p);
+  return (
+    /^[a-zA-Z]:[\\/]/.test(p) ||
+    /^%(?:TEMP|TMP)%[\\/]/i.test(p) ||
+    /^\$env:(?:TEMP|TMP)[\\/]/i.test(p)
+  );
 }
 
 /**
  * Cross-platform fail-closed validator for safe recursive delete targets:
  * - POSIX `/tmp/<subdir>`
  * - macOS `/private/tmp/<subdir>`, `/var/folders/<x>/<y>/T/<subdir>`, `/private/var/folders/<x>/<y>/T/<subdir>`
- * - Windows `<Drive>:\Windows\Temp\<subdir>`, `<Drive>:\Users\<user>\AppData\Local\Temp\<subdir>`, `%TEMP%\<subdir>`, `%TMP%\<subdir>`
+ * - Windows `<Drive>:\Windows\Temp\<subdir>`, `<Drive>:\Temp\<subdir>`, `<Drive>:\Users\<user>\AppData\Local\Temp\<subdir>`,
+ *   `%TEMP%\<subdir>`, `%TMP%\<subdir>`, `$env:TEMP\<subdir>`, `$env:TMP\<subdir>`
  * - Configured `safeCleanRoots` (strict child only — NEVER deleting the root itself, NEVER allowing trailing slash,
  *   `..`, wildcards, empty segments, or symlink escapes outside the canonical root!).
  */
@@ -442,9 +454,25 @@ export function isSafeCleanTarget(
   pathOpts?: AllowedRootsCheckOptions,
 ): boolean {
   if (!target || target.endsWith("/") || target.endsWith("\\")) return false;
+
+  // 1a. PowerShell `$env:TEMP\<subdir>` or `$env:TMP\<subdir>` (strict child only, no extra metachars)
+  const psEnvTempMatch = /^\$env:(?:TEMP|TMP)([\\/])(.+)$/i.exec(target);
+  if (psEnvTempMatch) {
+    const rest = psEnvTempMatch[2]!;
+    if (
+      FORBIDDEN_WIN_CLEAN_META_RE.test(rest) ||
+      rest.includes("%") ||
+      rest.includes("//") ||
+      rest.includes("\\\\")
+    ) {
+      return false;
+    }
+    return areSafeSegments(rest.split(/[\\/]/));
+  }
+
   if (FORBIDDEN_WIN_CLEAN_META_RE.test(target)) return false;
 
-  // 1. Windows `%TEMP%\<subdir>` or `%TMP%\<subdir>` (strict child only, no extra `%`)
+  // 1b. Windows `%TEMP%\<subdir>` or `%TMP%\<subdir>` (strict child only, no extra `%`)
   const envTempMatch = /^%(?:TEMP|TMP)%([\\/])(.+)$/i.exec(target);
   if (envTempMatch) {
     const rest = envTempMatch[2]!;
@@ -476,12 +504,17 @@ export function isSafeCleanTarget(
     }
   }
 
-  // 3. Built-in Windows temp roots (`C:\Windows\Temp\<subdir>` and `C:\Users\<user>\AppData\Local\Temp\<subdir>`)
+  // 3. Built-in Windows temp roots (`<Drive>:\Windows\Temp\<subdir>`, `<Drive>:\Temp\<subdir>`,
+  //    and `<Drive>:\Users\<user>\AppData\Local\Temp\<subdir>`)
   if (/^[a-zA-Z]:[\\/]/.test(target)) {
     if (target.includes("//") || target.includes("\\\\")) return false;
     const winTempMatch = /^[a-zA-Z]:[\\/]Windows[\\/]Temp[\\/](.+)$/i.exec(target);
     if (winTempMatch) {
       if (areSafeSegments(winTempMatch[1]!.split(/[\\/]/))) return true;
+    }
+    const driveTempMatch = /^[a-zA-Z]:[\\/]Temp[\\/](.+)$/i.exec(target);
+    if (driveTempMatch) {
+      if (areSafeSegments(driveTempMatch[1]!.split(/[\\/]/))) return true;
     }
     const winUserTempMatch =
       /^[a-zA-Z]:[\\/]Users[\\/]([^\\/]+)[\\/]AppData[\\/]Local[\\/]Temp[\\/](.+)$/i.exec(target);
@@ -709,6 +742,21 @@ function isSafeRmCleanSegment(
 const POWERSHELL_REMOVE_ITEM_CMD_RE =
   /^\s*(?:(?:powershell|pwsh)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*)?(?:remove-item|ri)(?=\s)/i;
 
+function stripSafeOuterQuotes(token: string): string | null {
+  if (
+    token.length >= 2 &&
+    ((token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'")))
+  ) {
+    const inner = token.slice(1, -1);
+    if (!inner || inner.includes('"') || inner.includes("'")) {
+      return null;
+    }
+    return inner;
+  }
+  return token;
+}
+
 function evaluatePowerShellRemoveItemSegment(
   rawSegment: string,
   maskedSegment: string,
@@ -718,16 +766,15 @@ function evaluatePowerShellRemoveItemSegment(
   if (!POWERSHELL_REMOVE_ITEM_CMD_RE.test(maskedSegment)) {
     return false;
   }
-  const hasPowerShellFlag = /\s-(?:recurse|force)\b/i.test(maskedSegment);
-  if (!hasPowerShellFlag) {
+  // Single-file delete (`Remove-Item -LiteralPath $exe -Force` without `-Recurse`/`-r`)
+  // is equivalent to `rm -f <file>` and belongs at L1; only recursive deletion triggers Soft L2.
+  const hasRecurseFlag = /\s-(?:recurse|rec|r)\b/i.test(maskedSegment);
+  if (!hasRecurseFlag) {
     return false;
   }
 
   // Check whether EVERY target path in the raw segment is strictly within safe temp / safeCleanRoots
   const trimmed = rawSegment.trim();
-  if (FORBIDDEN_WIN_CLEAN_META_RE.test(trimmed)) {
-    return true; // Unsafe metachars/globs -> Soft L2
-  }
   const tokens = trimmed.split(/\s+/).filter(Boolean);
   let i = 0;
   // Skip optional powershell / pwsh launcher prefix
@@ -744,22 +791,42 @@ function evaluatePowerShellRemoveItemSegment(
   for (; i < tokens.length; i++) {
     const tok = tokens[i]!;
     const lower = tok.toLowerCase();
-    if (lower === "-recurse" || lower === "-force" || lower === "-verbose" || lower === "-confirm:$false") {
+    if (
+      lower === "-recurse" ||
+      lower === "-rec" ||
+      lower === "-r" ||
+      lower === "-force" ||
+      lower === "-verbose" ||
+      lower === "-confirm:$false" ||
+      lower === "-erroraction"
+    ) {
+      if (lower === "-erroraction" && tokens[i + 1]) {
+        i++;
+      }
+      continue;
+    }
+    if (lower.startsWith("-erroraction:")) {
       continue;
     }
     if ((lower === "-path" || lower === "-literalpath") && tokens[i + 1]) {
-      targets.push(tokens[i + 1]!);
+      const unwrapped = stripSafeOuterQuotes(tokens[i + 1]!);
+      if (!unwrapped) return true;
+      targets.push(unwrapped);
       i++;
       continue;
     }
     if (lower.startsWith("-path:") || lower.startsWith("-literalpath:")) {
-      targets.push(tok.slice(tok.indexOf(":") + 1));
+      const unwrapped = stripSafeOuterQuotes(tok.slice(tok.indexOf(":") + 1));
+      if (!unwrapped) return true;
+      targets.push(unwrapped);
       continue;
     }
     if (tok.startsWith("-")) {
       return true; // Unknown flag -> fail-closed to Soft L2
     }
-    targets.push(tok);
+    const unwrapped = stripSafeOuterQuotes(tok);
+    if (!unwrapped) return true;
+    targets.push(unwrapped);
   }
 
   if (targets.length === 0) return true;
@@ -2082,7 +2149,12 @@ export function evaluateAcpPermissionRequest(
     if (isReadOnlyAcpTool(req)) {
       return { action: "allow", decision: "allow_once", reason: "l0_readonly_allowed" };
     }
-    return { action: "reject", decision: "reject", reason: "l0_write_or_exec_denied" };
+    return {
+      action: "reject",
+      decision: "reject",
+      reason: "l0_write_or_exec_denied",
+      ...(commandPreview ? { commandPreview } : {}),
+    };
   }
 
   // 2b. Profile-level `readOnlyRoots` Hard Deny (cannot be bypassed by `bypass` or L2 approval)
@@ -2094,7 +2166,14 @@ export function evaluateAcpPermissionRequest(
       pathOpts,
     });
     if (roVerdict.blocked) {
-      return { action: "reject", decision: "reject", reason: "readonly_root_write_denied" };
+      return {
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+        ...(commandPreview ? { commandPreview } : {}),
+        ...(roVerdict.targetPath ? { matchedPath: roVerdict.targetPath } : {}),
+        ...(roVerdict.detail ? { detail: roVerdict.detail } : {}),
+      };
     }
   }
 

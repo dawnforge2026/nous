@@ -4,10 +4,13 @@ import { toast } from "sonner";
 import {
   createDebouncedScheduler,
   getHubApiToken,
+  getSessionDisplayTitle,
   isCrossOriginHub,
   toWsUrl,
+  type DurableEventRecord,
   type LiveStepUsage,
   type NodeSummary,
+  type SessionDerivedState,
   type SessionPlanSnapshot,
   type SessionSummary,
 } from "../lib/api.js";
@@ -22,6 +25,17 @@ import {
 } from "../lib/app-routing.js";
 import { createRafDeltaBatcher } from "../lib/chat-stream.js";
 import { isSessionTurnActive } from "../lib/rollback-ux.js";
+import {
+  clearSessionLaneUnseen,
+  evaluateBackgroundTurnNotification,
+  markSessionLaneUnseen,
+} from "../lib/session-read-state.js";
+import {
+  areStreamRateMapsEqual,
+  STREAM_RATE_REFRESH_MS,
+  StreamRateTracker,
+  type LiveStreamRateSnapshot,
+} from "../lib/stream-rate.js";
 import { isTauriDesktop, sendNativeNotification, syncTrayStatus } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -70,6 +84,93 @@ export interface UseHubWebSocketParams {
   refreshObservatory: () => Promise<void>;
 }
 
+export const HYDRATABLE_TERMINAL_DURABLE_KINDS = new Set([
+  "assistant_final",
+  "usage",
+  "error",
+  "cancelled",
+]);
+
+const MAX_HYDRATED_DURABLE_EVENTS_PER_SESSION = 24;
+
+/**
+ * Extracts a validated `DurableEventRecord` from an incoming `/ws/ui` durable frame
+ * for immediate in-place hydration of terminal turn events (`assistant_final`, `usage`,
+ * `error`, `cancelled`) without waiting for the 250ms debounced HTTP `fetchSessionEvents`.
+ */
+export function extractHydratableDurableEvent(raw: unknown): DurableEventRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  const kind = typeof e.kind === "string" ? e.kind : "";
+  if (!HYDRATABLE_TERMINAL_DURABLE_KINDS.has(kind)) return null;
+  const seq = e.seq;
+  const eventId = e.eventId;
+  const sessionId = e.sessionId;
+  const turnIndex = e.turnIndex;
+  if (
+    typeof seq !== "number" ||
+    !Number.isFinite(seq) ||
+    seq < 0 ||
+    typeof eventId !== "string" ||
+    eventId.length === 0 ||
+    typeof sessionId !== "string" ||
+    sessionId.length === 0 ||
+    typeof turnIndex !== "number" ||
+    !Number.isFinite(turnIndex) ||
+    turnIndex < 0
+  ) {
+    return null;
+  }
+  const generation =
+    typeof e.generation === "number" && Number.isFinite(e.generation) && e.generation > 0
+      ? e.generation
+      : 1;
+  const payload =
+    e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
+      ? (e.payload as Record<string, unknown>)
+      : {};
+  const createdAt =
+    typeof e.createdAt === "number" && Number.isFinite(e.createdAt) && e.createdAt > 0
+      ? e.createdAt
+      : Date.now();
+  return {
+    seq,
+    eventId,
+    sessionId,
+    turnIndex,
+    generation,
+    kind,
+    payload,
+    createdAt,
+  };
+}
+
+/**
+ * Appends a hydrated terminal `DurableEventRecord` to the per-session map, deduplicated by
+ * `seq` / `eventId` and kept in ascending `seq` order. Leaves all other session keys untouched
+ * so idle `ConversationStage` instances receive identical prop references and never re-render.
+ */
+export function appendHydratedDurableEvent(
+  prev: Record<string, DurableEventRecord[]>,
+  record: DurableEventRecord,
+  maxPerSession: number = MAX_HYDRATED_DURABLE_EVENTS_PER_SESSION,
+): Record<string, DurableEventRecord[]> {
+  const existing = prev[record.sessionId];
+  if (existing && existing.some((item) => item.seq === record.seq && item.eventId === record.eventId)) {
+    return prev;
+  }
+  const deduped = (existing ?? []).filter(
+    (item) => item.seq !== record.seq && item.eventId !== record.eventId,
+  );
+  deduped.push(record);
+  deduped.sort((a, b) => a.seq - b.seq);
+  const bounded = deduped.length > maxPerSession ? deduped.slice(-maxPerSession) : deduped;
+  return {
+    ...prev,
+    [record.sessionId]: bounded,
+  };
+}
+
 export function useHubWebSocket({
   hubUrl,
   connState,
@@ -98,8 +199,15 @@ export function useHubWebSocket({
   const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
   const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
   const [liveStepUsageBySession, setLiveStepUsageBySession] = useState<Record<string, LiveStepUsage>>({});
+  const [liveStreamRateBySession, setLiveStreamRateBySession] = useState<
+    Record<string, LiveStreamRateSnapshot>
+  >({});
+  const [liveDurableEventsBySession, setLiveDurableEventsBySession] = useState<
+    Record<string, DurableEventRecord[]>
+  >({});
   const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
   const [eventTick, setEventTick] = useState(0);
+  const [cronEventTick, setCronEventTick] = useState(0);
   const [takeoverEventTick, setTakeoverEventTick] = useState(0);
   const [lastEventSessionId, setLastEventSessionId] = useState<string | null>(null);
   const [workstreamEventTick, setWorkstreamEventTick] = useState(0);
@@ -116,11 +224,39 @@ export function useHubWebSocket({
   const lastSessionWsFrameAtRef = useRef<Map<string, number>>(new Map());
   const hiddenSinceRef = useRef<number | null>(null);
   const lastFocusCatchUpAtRef = useRef<number | null>(null);
+  const turnStartedAtBySessionRef = useRef<Map<string, number>>(new Map());
+  const streamRateTrackerRef = useRef<StreamRateTracker>(new StreamRateTracker());
+  const resumedFromAsyncBySessionRef = useRef<Set<string>>(new Set());
+  const lastNotifiedTurnKeyBySessionRef = useRef<Map<string, string>>(new Map());
+  const prevSessionLifecycleRef = useRef<
+    Map<string, { status: string; derivedState?: SessionDerivedState }>
+  >(new Map());
 
   const pruneLiveStateForSessions = useCallback((nextSessions: SessionSummary[]) => {
     setLiveTextBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
     setLiveThinkingBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
     setLiveStepUsageBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+    const activeIds = new Set(
+      nextSessions.filter((s) => isSessionTurnActive(s.status)).map((s) => s.id),
+    );
+    streamRateTrackerRef.current.pruneSessions(activeIds);
+    setLiveStreamRateBySession((prev) => {
+      const next = pruneInactiveLiveSessionMap(prev, nextSessions);
+      return next === prev ? prev : next;
+    });
+    const knownIds = new Set(nextSessions.map((s) => s.id));
+    setLiveDurableEventsBySession((prev) => {
+      let changed = false;
+      const next: Record<string, DurableEventRecord[]> = {};
+      for (const [sid, list] of Object.entries(prev)) {
+        if (knownIds.has(sid)) {
+          next[sid] = list;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   const triggerSessionReload = useCallback((sessionId: string) => {
@@ -132,8 +268,52 @@ export function useHubWebSocket({
     setLiveTextBySession({});
     setLiveThinkingBySession({});
     setLiveStepUsageBySession({});
+    streamRateTrackerRef.current.clearAll();
+    setLiveStreamRateBySession({});
+    setLiveDurableEventsBySession({});
     lastSessionWsFrameAtRef.current.clear();
+    turnStartedAtBySessionRef.current.clear();
+    resumedFromAsyncBySessionRef.current.clear();
+    lastNotifiedTurnKeyBySessionRef.current.clear();
+    prevSessionLifecycleRef.current.clear();
   }, []);
+
+  // Track session lifecycle transitions for accurate turn durations & async-callback resumption
+  useEffect(() => {
+    const nextMap = new Map<string, { status: string; derivedState?: SessionDerivedState }>();
+    const now = Date.now();
+    for (const s of sessions) {
+      const prev = prevSessionLifecycleRef.current.get(s.id);
+      if (isSessionTurnActive(s.status)) {
+        if (!turnStartedAtBySessionRef.current.has(s.id)) {
+          turnStartedAtBySessionRef.current.set(
+            s.id,
+            typeof s.activeTurnStartedAt === "number" && s.activeTurnStartedAt > 0
+              ? s.activeTurnStartedAt
+              : now,
+          );
+        }
+        if (
+          prev &&
+          (prev.derivedState === "waiting_delegation" || prev.derivedState === "waiting_wakeup")
+        ) {
+          resumedFromAsyncBySessionRef.current.add(s.id);
+        }
+        if (!prev || !isSessionTurnActive(prev.status)) {
+          lastNotifiedTurnKeyBySessionRef.current.delete(s.id);
+        }
+        clearSessionLaneUnseen([s.id, s.logicalLaneId]);
+      } else if (
+        s.derivedState === "waiting_delegation" ||
+        s.derivedState === "waiting_wakeup" ||
+        s.derivedState === "needs_you"
+      ) {
+        clearSessionLaneUnseen([s.id, s.logicalLaneId], { onlyStatus: "completed" });
+      }
+      nextMap.set(s.id, { status: s.status, derivedState: s.derivedState });
+    }
+    prevSessionLifecycleRef.current = nextMap;
+  }, [sessions]);
 
   // Show gentle reconnect banner only when WS remains disconnected > 3000ms (PR-A-P0-8)
   useEffect(() => {
@@ -170,6 +350,7 @@ export function useHubWebSocket({
     let latestEventWorkstreamIdInBatch: string | null = null;
     let hasWorkstreamEventTickInBatch = false;
     let hasWildcardWorkstreamInBatch = false;
+    let hasCronEventTickInBatch = false;
 
     const durableRefresh = createDebouncedScheduler(() => {
       if (closed) return;
@@ -230,6 +411,11 @@ export function useHubWebSocket({
         pendingEventWorkstreamIds.clear();
         latestEventWorkstreamIdInBatch = null;
         hasWildcardWorkstreamInBatch = false;
+      }
+
+      if (hasCronEventTickInBatch) {
+        hasCronEventTickInBatch = false;
+        setCronEventTick((t) => t + 1);
       }
 
       const scopes = new Set(pendingScopes);
@@ -343,10 +529,14 @@ export function useHubWebSocket({
         if (wasReconnect) {
           deltaBatcher.cancel();
           stepUsageBatcher.cancel();
+          streamRateTrackerRef.current.clearAll();
           setLiveTextBySession({});
           setLiveThinkingBySession({});
           setLiveStepUsageBySession({});
+          setLiveStreamRateBySession({});
+          setLiveDurableEventsBySession({});
           setReconnectTick((t) => t + 1);
+          setCronEventTick((t) => t + 1);
           void refreshAll(undefined, {
             checkWebBundleOnLegacyHub: true,
             webBundleTrigger: "reconnect",
@@ -376,6 +566,9 @@ export function useHubWebSocket({
             event?: {
               type?: string;
               supportsPing?: boolean;
+              seq?: number;
+              eventId?: string;
+              generation?: number;
               sessionId?: string;
               workstreamId?: string | null;
               rootSessionId?: string;
@@ -423,6 +616,11 @@ export function useHubWebSocket({
                 lastTurnContextTokens?: number | null;
                 peakContextTokens?: number;
                 stepCount?: number;
+                text?: string;
+                activeParentSessionId?: string;
+                parentDerivedState?: SessionDerivedState;
+                parentActiveDelegationsCount?: number;
+                parentActiveDelegationTargets?: string[];
               };
               delta?: EphemeralInner;
               event?: EphemeralInner;
@@ -441,8 +639,20 @@ export function useHubWebSocket({
             const sid = parsed.event.sessionId;
             const inner = parsed.event.delta ?? parsed.event.event;
             if (inner?.type === "text_delta" && inner.text) {
+              const nowTs = Date.now();
+              if (!turnStartedAtBySessionRef.current.has(sid)) {
+                turnStartedAtBySessionRef.current.set(sid, nowTs);
+                streamRateTrackerRef.current.recordTurnStart(sid, nowTs);
+              }
+              streamRateTrackerRef.current.recordDelta(sid, inner.text, nowTs);
               deltaBatcher.push({ sessionId: sid, kind: "text", text: inner.text });
             } else if (inner?.type === "thinking_delta" && inner.text) {
+              const nowTs = Date.now();
+              if (!turnStartedAtBySessionRef.current.has(sid)) {
+                turnStartedAtBySessionRef.current.set(sid, nowTs);
+                streamRateTrackerRef.current.recordTurnStart(sid, nowTs);
+              }
+              streamRateTrackerRef.current.recordDelta(sid, inner.text, nowTs);
               deltaBatcher.push({ sessionId: sid, kind: "thinking", text: inner.text });
             } else if (inner?.type === "step_usage") {
               const inputTokens = Number.isFinite(inner.inputTokens) ? Number(inner.inputTokens) : 0;
@@ -471,6 +681,24 @@ export function useHubWebSocket({
           } else if (parsed.scope === "durable") {
             const sid = parsed.event?.sessionId;
             const kind = parsed.event?.kind;
+            const hydratedDurable = extractHydratableDurableEvent(parsed.event);
+            if (hydratedDurable) {
+              setLiveDurableEventsBySession((prev) =>
+                appendHydratedDurableEvent(prev, hydratedDurable),
+              );
+            } else if (
+              sid &&
+              (kind === "rollback" ||
+                kind === "session_deleted" ||
+                kind === "session_rolled_over")
+            ) {
+              setLiveDurableEventsBySession((prev) => {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
+            }
             const classification = classifyDurableWsEvent(parsed.event ?? {});
 
             for (const scope of classification.scopes) {
@@ -491,6 +719,9 @@ export function useHubWebSocket({
               } else {
                 hasWildcardWorkstreamInBatch = true;
               }
+            }
+            if (classification.incrementCronEventTick) {
+              hasCronEventTickInBatch = true;
             }
 
             if (kind === "session_metrics_updated" && sid) {
@@ -577,9 +808,170 @@ export function useHubWebSocket({
               return;
             }
 
+            if (kind === "external_delegation_updated") {
+              const p = parsed.event?.payload;
+              const targetParentId = p?.activeParentSessionId || sid;
+              if (targetParentId && p?.parentDerivedState) {
+                const nextDerived = p.parentDerivedState;
+                const nextCount =
+                  typeof p.parentActiveDelegationsCount === "number"
+                    ? p.parentActiveDelegationsCount
+                    : undefined;
+                const nextTargets = Array.isArray(p.parentActiveDelegationTargets)
+                  ? p.parentActiveDelegationTargets
+                  : undefined;
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== targetParentId) return s;
+                    changed = true;
+                    return {
+                      ...s,
+                      derivedState: nextDerived,
+                      ...(nextCount !== undefined ? { activeDelegationsCount: nextCount } : {}),
+                      ...(nextTargets !== undefined ? { activeDelegationTargets: nextTargets } : {}),
+                    };
+                  });
+                  return changed ? next : prev;
+                });
+                if (
+                  nextDerived === "waiting_delegation" ||
+                  nextDerived === "waiting_wakeup" ||
+                  nextDerived === "needs_you"
+                ) {
+                  const parentSess = stateSnapshotRef.current.sessions.find(
+                    (s) => s.id === targetParentId,
+                  );
+                  clearSessionLaneUnseen([targetParentId, parentSess?.logicalLaneId], {
+                    onlyStatus: "completed",
+                  });
+                }
+              }
+              durableRefresh.schedule();
+              return;
+            }
+
+            if (sid && (kind === "user_msg" || kind === "child_report" || kind === "tool_call")) {
+              if (kind === "user_msg" || kind === "child_report") {
+                const startTs = parsed.event?.createdAt ?? Date.now();
+                turnStartedAtBySessionRef.current.set(sid, startTs);
+                streamRateTrackerRef.current.recordTurnStart(sid, startTs);
+                lastNotifiedTurnKeyBySessionRef.current.delete(sid);
+                const sessMatch = stateSnapshotRef.current.sessions.find((s) => s.id === sid);
+                clearSessionLaneUnseen([sid, sessMatch?.logicalLaneId]);
+                const rawText = parsed.event?.payload?.text;
+                if (
+                  kind === "child_report" ||
+                  (typeof rawText === "string" &&
+                    (rawText.includes("[SCHEDULED_WAKEUP") ||
+                      rawText.includes("[EXTERNAL_DELEGATION_UPDATE]")))
+                ) {
+                  resumedFromAsyncBySessionRef.current.add(sid);
+                }
+              } else if (!turnStartedAtBySessionRef.current.has(sid)) {
+                turnStartedAtBySessionRef.current.set(sid, Date.now());
+              }
+            }
+
             const isTerminalCancel =
               kind === "cancelled" ||
               (kind === "job_state" && parsed.event?.payload?.state === "cancelled");
+            const isTerminalError =
+              kind === "error" ||
+              kind === "turn_error" ||
+              (kind === "job_state" &&
+                (parsed.event?.payload?.state === "failed" ||
+                  parsed.event?.payload?.state === "interrupted_unknown"));
+            const isTerminalCompletion =
+              kind === "turn_done" || kind === "assistant_final";
+
+            if (sid && (isTerminalCompletion || isTerminalError)) {
+              const outcome: "completed" | "error" = isTerminalError ? "error" : "completed";
+              const turnIdx =
+                typeof parsed.event?.turnIndex === "number" ? parsed.event.turnIndex : null;
+              const turnKey = `${outcome}:${turnIdx !== null ? turnIdx : "latest"}`;
+              const prevTurnKey = lastNotifiedTurnKeyBySessionRef.current.get(sid);
+              const alreadyNotified =
+                prevTurnKey === turnKey ||
+                (turnIdx === null && Boolean(prevTurnKey?.startsWith(`${outcome}:`)));
+              if (!alreadyNotified) {
+                const allSessions = stateSnapshotRef.current.sessions;
+                const sess = allSessions.find((s) => s.id === sid);
+                const currentRoute = routeRef.current;
+                const activeRouteSessionId =
+                  currentRoute.kind === "session" ? currentRoute.sessionId : null;
+                const activeRouteSess = activeRouteSessionId
+                  ? allSessions.find((s) => s.id === activeRouteSessionId)
+                  : null;
+                const isActiveRouteSession = Boolean(
+                  activeRouteSessionId &&
+                    (activeRouteSessionId === sid ||
+                      (sess?.logicalLaneId &&
+                        activeRouteSess?.logicalLaneId &&
+                        sess.logicalLaneId === activeRouteSess.logicalLaneId)),
+                );
+                const startedAt =
+                  turnStartedAtBySessionRef.current.get(sid) ??
+                  (typeof sess?.activeTurnStartedAt === "number" && sess.activeTurnStartedAt > 0
+                    ? sess.activeTurnStartedAt
+                    : null);
+                const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : 0;
+                const resumedFromAsync = resumedFromAsyncBySessionRef.current.has(sid);
+
+                const decision = evaluateBackgroundTurnNotification({
+                  outcome,
+                  isActiveRouteSession,
+                  isDocumentHidden: typeof document !== "undefined" ? document.hidden : false,
+                  isTauri: isTauriDesktop(),
+                  durationMs,
+                  resumedFromAsyncCallback: resumedFromAsync,
+                  isDelegatedChild: sess?.edgeKind === "delegation",
+                  derivedState: sess?.derivedState,
+                  activeDelegationsCount: sess?.activeDelegationsCount,
+                  pendingWakeupsCount: sess?.pendingWakeupsCount,
+                  pendingAttentionCount: sess?.pendingAttentionCount,
+                });
+
+                if (decision.markUnseen) {
+                  lastNotifiedTurnKeyBySessionRef.current.set(sid, turnKey);
+                  const laneKey = sess?.logicalLaneId?.trim() || sid;
+                  markSessionLaneUnseen(laneKey, decision.markUnseen, sid);
+                }
+
+                if (decision.shouldToast) {
+                  const sessionTitle = sess ? getSessionDisplayTitle(sess) : sid;
+                  const toastOpts = {
+                    description: sessionTitle.slice(0, 90),
+                    action: {
+                      label: "立即查看",
+                      onClick: () =>
+                        void navigateGuardedRef.current({ kind: "session", sessionId: sid }),
+                    },
+                  };
+                  if (outcome === "error") {
+                    toast.error(decision.toastTitle, toastOpts);
+                  } else {
+                    toast.success(decision.toastTitle, toastOpts);
+                  }
+                }
+
+                if (decision.shouldNativeNotify) {
+                  const sessionTitle = sess ? getSessionDisplayTitle(sess) : sid;
+                  void sendNativeNotification(
+                    `Nous · ${decision.toastTitle}`,
+                    sessionTitle.slice(0, 120),
+                  );
+                }
+              }
+
+              if (kind === "turn_done" || isTerminalError) {
+                turnStartedAtBySessionRef.current.delete(sid);
+                resumedFromAsyncBySessionRef.current.delete(sid);
+              }
+            } else if (sid && isTerminalCancel) {
+              turnStartedAtBySessionRef.current.delete(sid);
+              resumedFromAsyncBySessionRef.current.delete(sid);
+            }
             if (
               sid &&
               (kind === "usage" ||
@@ -594,6 +986,13 @@ export function useHubWebSocket({
             }
             if (sid && (kind === "assistant_final" || kind === "error" || isTerminalCancel)) {
               deltaBatcher.flushNow();
+              streamRateTrackerRef.current.clearSession(sid);
+              setLiveStreamRateBySession((prev) => {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
               setLiveTextBySession((prev) => {
                 if (!(sid in prev)) return prev;
                 const next = { ...prev };
@@ -844,6 +1243,32 @@ export function useHubWebSocket({
     () => sessions.some((s) => isSessionTurnActive(s.status)),
     [sessions],
   );
+
+  // 250ms EWMA live streaming output rate ticker (active ONLY while streaming sessions exist)
+  const hasStreamingRateTargets =
+    hasAnyActiveSession ||
+    Object.keys(liveTextBySession).length > 0 ||
+    Object.keys(liveThinkingBySession).length > 0;
+  useEffect(() => {
+    if (!hasStreamingRateTargets) {
+      if (streamRateTrackerRef.current.size > 0) {
+        streamRateTrackerRef.current.clearAll();
+      }
+      setLiveStreamRateBySession((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    const tick = () => {
+      if (streamRateTrackerRef.current.size === 0) {
+        setLiveStreamRateBySession((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+        return;
+      }
+      const next = streamRateTrackerRef.current.snapshotAll(Date.now());
+      setLiveStreamRateBySession((prev) => (areStreamRateMapsEqual(prev, next) ? prev : next));
+    };
+    tick();
+    const timer = window.setInterval(tick, STREAM_RATE_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [hasStreamingRateTargets]);
   useEffect(() => {
     if (connState !== "connected" || !hasAnyActiveSession) return;
     const timer = window.setInterval(() => {
@@ -878,10 +1303,13 @@ export function useHubWebSocket({
     liveTextBySession,
     liveThinkingBySession,
     liveStepUsageBySession,
+    liveStreamRateBySession,
+    liveDurableEventsBySession,
     setLiveStepUsageBySession,
     liveRolloverEvent,
     setLiveRolloverEvent,
     eventTick,
+    cronEventTick,
     takeoverEventTick,
     lastEventSessionId,
     workstreamEventTick,

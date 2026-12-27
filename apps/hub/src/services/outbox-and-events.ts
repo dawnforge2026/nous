@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   buildApprovalCard,
   ChannelGateway,
@@ -616,6 +616,133 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     }
   }
 
+  private resolveSteerRecoveryTargetSession(sessionId: string) {
+    let target = this.ctx.orchestrator.getSession(sessionId);
+    const visited = new Set<string>();
+    while (target && target.rolledOverTo !== null && !visited.has(target.id)) {
+      visited.add(target.id);
+      const next = this.ctx.orchestrator.getSession(target.rolledOverTo);
+      if (!next) break;
+      target = next;
+    }
+    if (!target || target.status === "closed" || target.rolledOverTo !== null) {
+      return null;
+    }
+    return target;
+  }
+
+  /**
+   * Drains any durably queued unconsumed `prompt_followup` steers for `sessionId` once the
+   * session is idle (or `interrupted_unknown`), has no pending unconsumed lifecycle report,
+   * and its target node is online. Re-signs all attached artifacts and guarantees exact-once
+   * submission via deterministic `requestId` + atomic `pending -> claiming -> dispatched`.
+   */
+  public async drainPendingSteerRecoveriesIfIdle(sessionId: string): Promise<boolean> {
+    const target = this.resolveSteerRecoveryTargetSession(sessionId);
+    if (!target) return false;
+    if (target.id !== sessionId) {
+      this.ctx.orchestrator.transferPendingSteerRecoveries(sessionId, target.id);
+    }
+    if (this.ctx.orchestrator.hasUnconsumedLifecycleReportForSession(target.id)) {
+      return false;
+    }
+    if (this.ctx.orchestrator.isSessionBusy(target.id)) {
+      return false;
+    }
+    if (!this.ctx.nodeBridge.isNodeConnected(target.nodeId)) {
+      return false;
+    }
+
+    const claimed = this.ctx.orchestrator.claimPendingSteerRecoveries(target.id);
+    if (claimed.length === 0) return false;
+
+    const rawArtifacts: unknown[] = [];
+    const seenArtifactIds = new Set<string>();
+    for (const item of claimed) {
+      for (const art of item.artifacts) {
+        if (art.artifactId && !seenArtifactIds.has(art.artifactId)) {
+          seenArtifactIds.add(art.artifactId);
+          rawArtifacts.push(art);
+        }
+      }
+    }
+    const resignedArtifacts = this.ctx.services.turnLifecycle.resolveTurnArtifacts(
+      rawArtifacts,
+      undefined,
+      { skipUnknown: true },
+    );
+
+    const combinedText =
+      claimed
+        .map((item) => item.text.trim())
+        .filter((t) => t.length > 0)
+        .join("\n\n") || (resignedArtifacts.length > 0 ? "[Attached files]" : "");
+
+    if (!combinedText) {
+      this.ctx.orchestrator.markPendingSteerRecoveriesDispatched(claimed, {
+        sessionId: target.id,
+        runId: "",
+      });
+      return false;
+    }
+
+    const bot = this.ctx.orchestrator.getBot(target.botId);
+    const cwd =
+      this.ctx.sessionLastCwd.get(target.id) ??
+      (target.worktreePath?.trim() || undefined) ??
+      (bot?.homeDir?.trim() || undefined) ??
+      this.ctx.defaultCwd ??
+      process.cwd();
+    const keyHash = createHash("sha256")
+      .update(claimed.map((c) => c.steerEventId).join(","))
+      .digest("hex")
+      .slice(0, 24);
+
+    try {
+      const receipt = await this.ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId: "hub:steer_recovery",
+        requestId: `steer_recovery_${keyHash}`,
+        sessionId: target.id,
+        cwd,
+        userPrompt: combinedText,
+        ...(resignedArtifacts.length > 0 ? { artifacts: resignedArtifacts } : {}),
+        useSandbox: this.ctx.defaultUseSandbox,
+      });
+      this.ctx.orchestrator.markPendingSteerRecoveriesDispatched(claimed, {
+        sessionId: target.id,
+        runId: receipt.runId,
+        turnIndex: receipt.turnIndex,
+        generation: receipt.generation,
+      });
+      return true;
+    } catch (err) {
+      this.ctx.orchestrator.releaseClaimedSteerRecoveries(claimed.map((c) => c.id));
+      console.error(
+        `[nous hub] Failed to dispatch recovered steer(s) for session ${target.id}:`,
+        err,
+      );
+      return false;
+    }
+  }
+
+  private drainIdleFollowups(sessionId: string): void {
+    const hasPendingSteers =
+      this.ctx.orchestrator.listPendingSteerRecoveries(sessionId).length > 0;
+    if (hasPendingSteers) {
+      void this.drainPendingSteerRecoveriesIfIdle(sessionId)
+        .then((dispatched) => {
+          if (!dispatched) {
+            this.ctx.services.delegation.flushQueuedChildReportsIfIdle(sessionId);
+            void this.drainDeferredWakeupsIfIdle(sessionId);
+          }
+        })
+        .catch(() => undefined);
+      return;
+    }
+    this.ctx.services.delegation.flushQueuedChildReportsIfIdle(sessionId);
+    void this.drainDeferredWakeupsIfIdle(sessionId);
+  }
+
   public appendLiveThinkingDelta(params: {
     sessionId: string;
     runId: string;
@@ -799,8 +926,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       // [BE-P0-3] Worktree-bound coordinator sessions transition checkpointing -> idle on `checkpoint`
       if (evt.kind === "checkpoint") {
         if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
-          this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
-          void this.drainDeferredWakeupsIfIdle(evt.sessionId);
+          this.drainIdleFollowups(evt.sessionId);
         }
         return;
       }
@@ -818,8 +944,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
         if (payload.reason === "checkpoint_failed_unlocked") {
           if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(evt.sessionId)) {
-            this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
-            void this.drainDeferredWakeupsIfIdle(evt.sessionId);
+            this.drainIdleFollowups(evt.sessionId);
           }
         }
         return;
@@ -835,6 +960,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
               : null;
         if (successorId) {
           this.transferDeferredWakeups(evt.sessionId, successorId);
+          this.ctx.orchestrator.transferPendingSteerRecoveries(evt.sessionId, successorId);
         }
         this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId, {
           preserveLaneGrants: true,
@@ -923,14 +1049,13 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           return;
         }
 
-        // 4. Parent-child async wakeup + drain any child reports / deferred one-shot wakeups queued while running
+        // 4. Parent-child async wakeup + drain any recovered steers / child reports / deferred one-shot wakeups queued while running
         this.ctx.services.delegation.handleChildSessionTerminalEvent(
           evt.sessionId,
           "succeeded",
           finalText,
         );
-        this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
-        void this.drainDeferredWakeupsIfIdle(evt.sessionId);
+        this.drainIdleFollowups(evt.sessionId);
         return;
       }
 
@@ -972,8 +1097,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           );
         }
         if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
-          this.ctx.services.delegation.flushQueuedChildReportsIfIdle(evt.sessionId);
-          void this.drainDeferredWakeupsIfIdle(evt.sessionId);
+          this.drainIdleFollowups(evt.sessionId);
         }
       }
     });

@@ -55,10 +55,12 @@ import {
   formatLocalDateTimeCompact,
   formatRelativeTime,
   formatRolloverBadge,
+  formatSessionFallbackTitle,
   formatTokenCompact,
   getSessionStatusMeta,
   sanitizeSessionTitle,
 } from "../lib/rollover-chains.js";
+import "../styles/views-v2.css";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 import { describeCronExpression } from "./BotHubView.js";
@@ -827,12 +829,13 @@ export function ObservatoryView({
       {/* 3 Sub-Tabs Strip: 用量与运行 | 定时任务 (N) | 知识提案 (N) */}
       <div
         style={{
-          padding: "0 16px",
+          padding: "0 20px",
           borderBottom: "1px solid var(--border-hairline)",
           background: "var(--bg-canvas)",
           flexShrink: 0,
         }}
       >
+        <div className="v2-obs-tabs-inner">
         <Tabs.Root
           value={subTab}
           activationMode="manual"
@@ -908,63 +911,28 @@ export function ObservatoryView({
             </Tabs.List>
           </div>
         </Tabs.Root>
+        </div>
       </div>
 
       {/* Sub-Tab Body */}
-      <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
-        <div
-          style={{
-            maxWidth: 1120,
-            margin: "0 auto",
-            display: "flex",
-            flexDirection: "column",
-            gap: 16,
-          }}
-        >
+      <div className="v2-obs-scroll">
+        <div className="v2-obs-container">
           {subTab === "usage" && (
             <div
               style={{
                 display: "flex",
                 flexDirection: "column",
-                gap: 16,
+                gap: "var(--v2-section-gap)",
                 opacity: loadingWindow ? 0.78 : 1,
                 transition: "opacity 140ms ease",
               }}
             >
               {/* Module 1 — Row 1 (2-Column): Token 用量与缓存结构 (Left) + 按 Bot 用量分布 (Right) */}
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
-                  gap: 14,
-                  alignItems: "stretch",
-                }}
-              >
+              <div className="v2-obs-grid-2">
                 {/* Left Card: Token Usage & Cache Structure + Daily Stacked Bar Chart */}
-                <section
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-md)",
-                    padding: 16,
-                    background: "var(--bg-surface)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 14,
-                    minWidth: 0,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
-                      Token 用量与缓存结构
-                    </h2>
+                <section className="v2-obs-card">
+                  <div className="v2-obs-card-head">
+                    <h2 className="v2-obs-card-title">Token 用量与缓存结构</h2>
                     <div
                       className="nous-segmented"
                       role="radiogroup"
@@ -994,17 +962,7 @@ export function ObservatoryView({
                   </div>
 
                   {/* Crisp Headline Metrics Row */}
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "repeat(auto-fit, minmax(96px, 1fr))",
-                      gap: 10,
-                      padding: "10px 12px",
-                      borderRadius: "var(--radius-sm)",
-                      background: "var(--bg-subtle)",
-                      border: "1px solid var(--border-hairline)",
-                    }}
-                  >
+                  <div className="v2-obs-kpi-strip">
                     {[
                       {
                         label: "净新增输入",
@@ -1028,31 +986,20 @@ export function ObservatoryView({
                       },
                     ].map((metric) => (
                       <div key={metric.label} style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 500 }}>
-                          {metric.label}
-                        </div>
-                        <div
-                          className="mono"
-                          style={{
-                            fontSize: 17,
-                            fontWeight: 700,
-                            marginTop: 2,
-                            color: metric.accent,
-                            fontVariantNumeric: "tabular-nums",
-                          }}
-                        >
+                        <div className="v2-obs-kpi-label">{metric.label}</div>
+                        <div className="v2-obs-kpi-value mono" style={{ color: metric.accent }}>
                           {metric.value}
                         </div>
                       </div>
                     ))}
                   </div>
 
-                  {/* Daily Stacked Bar Chart */}
+                  {/* Daily Stacked Bar Chart with Y-Axis Ticks, Dashed Gridlines & Rich Hover Tooltip */}
                   {dailyUsage.length === 0 ? (
                     <div
                       style={{
                         flex: 1,
-                        minHeight: 148,
+                        minHeight: 152,
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
@@ -1068,151 +1015,132 @@ export function ObservatoryView({
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                       <div
-                        className="nous-obs-daily-chart"
+                        className="v2-obs-chart-frame"
                         role="img"
                         aria-label="按日 Token 堆叠柱状图"
                         data-testid="observatory-daily-chart"
                       >
-                        {dailyUsage.map((d) => {
-                          const uncached = Math.max(0, d.uncachedInput);
-                          const cached = Math.max(0, d.cachedInput);
-                          const output = Math.max(0, d.output);
-                          const dayTotal =
-                            dailyMode === "net"
-                              ? uncached + output
-                              : cached + uncached + output;
-                          const totalPct =
-                            dayTotal > 0 ? Math.max(4, Math.round((dayTotal / maxDayTotal) * 100)) : 0;
-                          const outputFlex = output;
-                          const uncachedFlex = uncached;
-                          const cachedFlex = dailyMode === "gross" ? cached : 0;
-                          const isHovered = hoveredDay?.date === d.date;
-                          const tooltip = [
-                            d.date,
-                            `净新增输入: ${formatTokenCompact(uncached)}`,
-                            `缓存读取: ${formatTokenCompact(cached)}`,
-                            `模型输出: ${formatTokenCompact(output)}`,
-                            `步数: ${d.steps} · 会话: ${d.sessions}`,
-                          ].join("\n");
+                        {/* Y-Axis Tick Labels */}
+                        <div className="v2-obs-chart-yaxis" aria-hidden="true">
+                          <span>{formatTokenCompact(maxDayTotal)}</span>
+                          <span>{formatTokenCompact(Math.round(maxDayTotal / 2))}</span>
+                          <span>0</span>
+                        </div>
 
-                          return (
-                            <div
-                              key={d.date}
-                              className="nous-obs-daily-col"
-                              tabIndex={0}
-                              title={tooltip}
-                              onMouseEnter={() => setHoveredDay(d)}
-                              onMouseLeave={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
-                              onFocus={() => setHoveredDay(d)}
-                              onBlur={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
-                              style={{
-                                outline: "none",
-                                opacity: hoveredDay && !isHovered ? 0.65 : 1,
-                                transition: "opacity 120ms ease",
-                              }}
-                            >
-                              <div
-                                className="nous-obs-daily-stack"
-                                style={{
-                                  justifyContent: "flex-end",
-                                }}
-                              >
-                                {totalPct > 0 && (
-                                  <div
-                                    style={{
-                                      height: `${totalPct}%`,
-                                      width: "100%",
-                                      display: "flex",
-                                      flexDirection: "column",
-                                      gap: 1,
-                                      borderRadius: "var(--radius-sm) var(--radius-sm) 2px 2px",
-                                      overflow: "hidden",
-                                    }}
-                                  >
-                                    {outputFlex > 0 && (
-                                      <div
-                                        style={{
-                                          flex: outputFlex,
-                                          minHeight: 2,
-                                          background: "var(--accent-teal)",
-                                        }}
-                                      />
-                                    )}
-                                    {uncachedFlex > 0 && (
-                                      <div
-                                        style={{
-                                          flex: uncachedFlex,
-                                          minHeight: 2,
-                                          background: "var(--accent-primary)",
-                                        }}
-                                      />
-                                    )}
-                                    {cachedFlex > 0 && (
-                                      <div
-                                        style={{
-                                          flex: cachedFlex,
-                                          minHeight: 2,
-                                          background:
-                                            "color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong))",
-                                        }}
-                                      />
+                        {/* Plot Area with Subtle Horizontal Dashed Gridlines */}
+                        <div className="v2-obs-chart-plot">
+                          <div className="v2-obs-chart-gridlines" aria-hidden="true">
+                            <div className="v2-obs-chart-gridline" />
+                            <div className="v2-obs-chart-gridline" />
+                            <div className="v2-obs-chart-gridline" />
+                          </div>
+
+                          <div className="v2-obs-daily-bars">
+                            {dailyUsage.map((d) => {
+                              const uncached = Math.max(0, d.uncachedInput);
+                              const cached = Math.max(0, d.cachedInput);
+                              const output = Math.max(0, d.output);
+                              const dayCachePct = computeCacheHitPercent(uncached + cached, cached);
+                              const dayTotal =
+                                dailyMode === "net"
+                                  ? uncached + output
+                                  : cached + uncached + output;
+                              const totalPct =
+                                dayTotal > 0 ? Math.max(4, Math.round((dayTotal / maxDayTotal) * 100)) : 0;
+                              const outputFlex = output;
+                              const uncachedFlex = uncached;
+                              const cachedFlex = dailyMode === "gross" ? cached : 0;
+                              const isHovered = hoveredDay?.date === d.date;
+                              const tooltip = [
+                                d.date,
+                                `净新增输入: ${formatTokenCompact(uncached)}`,
+                                `缓存读取: ${formatTokenCompact(cached)} (${dayCachePct}%)`,
+                                `模型输出: ${formatTokenCompact(output)}`,
+                                `步数: ${d.steps} · 会话: ${d.sessions}`,
+                              ].join("\n");
+
+                              return (
+                                <div
+                                  key={d.date}
+                                  className="nous-obs-daily-col"
+                                  tabIndex={0}
+                                  title={tooltip}
+                                  onMouseEnter={() => setHoveredDay(d)}
+                                  onMouseLeave={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
+                                  onFocus={() => setHoveredDay(d)}
+                                  onBlur={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
+                                  style={{
+                                    outline: "none",
+                                    opacity: hoveredDay && !isHovered ? 0.58 : 1,
+                                    transition: "opacity 120ms ease",
+                                  }}
+                                >
+                                  <div className="nous-obs-daily-stack">
+                                    {totalPct > 0 && (
+                                      <div className="v2-obs-daily-bar-wrap" style={{ height: `${totalPct}%` }}>
+                                        {outputFlex > 0 && (
+                                          <div style={{ flex: outputFlex, minHeight: 2, background: "var(--accent-teal)" }} />
+                                        )}
+                                        {uncachedFlex > 0 && (
+                                          <div style={{ flex: uncachedFlex, minHeight: 2, background: "var(--accent-primary)" }} />
+                                        )}
+                                        {cachedFlex > 0 && (
+                                          <div
+                                            style={{
+                                              flex: cachedFlex,
+                                              minHeight: 2,
+                                              background: "color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong))",
+                                            }}
+                                          />
+                                        )}
+                                      </div>
                                     )}
                                   </div>
-                                )}
-                              </div>
-                              <span className="nous-obs-daily-label">
-                                {formatDayAxisLabel(d.date)}
-                              </span>
+                                  <span className="nous-obs-daily-label">
+                                    {formatDayAxisLabel(d.date)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Rich Floating Hover Tooltip */}
+                        {hoveredDay && (
+                          <div className="v2-obs-chart-tooltip mono" data-testid="observatory-chart-tooltip">
+                            <div style={{ fontWeight: 650, color: "var(--text-primary)" }}>
+                              {hoveredDay.date} · {hoveredDay.steps} 步
                             </div>
-                          );
-                        })}
+                            <div>净增输入：{formatTokenCompact(hoveredDay.uncachedInput)}</div>
+                            <div>
+                              缓存读取：{formatTokenCompact(hoveredDay.cachedInput)} (
+                              {computeCacheHitPercent(
+                                hoveredDay.uncachedInput + hoveredDay.cachedInput,
+                                hoveredDay.cachedInput,
+                              )}
+                              %)
+                            </div>
+                            <div>模型输出：{formatTokenCompact(hoveredDay.output)}</div>
+                          </div>
+                        )}
                       </div>
 
-                      {/* Legend & Live Hover Inspection Strip */}
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          flexWrap: "wrap",
-                          fontSize: 11.5,
-                          color: "var(--text-muted)",
-                        }}
-                      >
+                      {/* Legend & Summary Strip */}
+                      <div className="v2-obs-chart-legend">
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                            <span
-                              style={{
-                                width: 8,
-                                height: 8,
-                                borderRadius: 2,
-                                background: "var(--accent-primary)",
-                              }}
-                            />
+                          <span className="v2-obs-legend-item">
+                            <span className="v2-obs-legend-swatch" style={{ background: "var(--accent-primary)" }} />
                             净新增
                           </span>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                            <span
-                              style={{
-                                width: 8,
-                                height: 8,
-                                borderRadius: 2,
-                                background: "var(--accent-teal)",
-                              }}
-                            />
+                          <span className="v2-obs-legend-item">
+                            <span className="v2-obs-legend-swatch" style={{ background: "var(--accent-teal)" }} />
                             输出
                           </span>
                           {dailyMode === "gross" && (
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <span className="v2-obs-legend-item">
                               <span
-                                style={{
-                                  width: 8,
-                                  height: 8,
-                                  borderRadius: 2,
-                                  background:
-                                    "color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong))",
-                                }}
+                                className="v2-obs-legend-swatch"
+                                style={{ background: "color-mix(in srgb, var(--accent-primary) 30%, var(--border-strong))" }}
                               />
                               缓存读
                             </span>
@@ -1221,7 +1149,7 @@ export function ObservatoryView({
 
                         <span className="mono" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
                           {hoveredDay
-                            ? `${hoveredDay.date} · 净增 ${formatTokenCompact(hoveredDay.uncachedInput)} · 缓存 ${formatTokenCompact(hoveredDay.cachedInput)} · 输出 ${formatTokenCompact(hoveredDay.output)} · ${hoveredDay.steps} 步`
+                            ? `${hoveredDay.date} · 净增 ${formatTokenCompact(hoveredDay.uncachedInput)} · 缓存 ${formatTokenCompact(hoveredDay.cachedInput)} (${computeCacheHitPercent(hoveredDay.uncachedInput + hoveredDay.cachedInput, hoveredDay.cachedInput)}%) · 输出 ${formatTokenCompact(hoveredDay.output)}`
                             : `共 ${dailyUsage.length} 天 · 缓存读 ${formatTokenCompact(totalCached)}`}
                         </span>
                       </div>
@@ -1229,30 +1157,11 @@ export function ObservatoryView({
                   )}
                 </section>
 
-                {/* Right Card: Per-Bot Usage Distribution (Clean 5-Column Objective Table) */}
-                <section
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-md)",
-                    padding: 16,
-                    background: "var(--bg-surface)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 12,
-                    minWidth: 0,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
+                {/* Right Card: Per-Bot Usage Distribution */}
+                <section className="v2-obs-card">
+                  <div className="v2-obs-card-head">
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>按 Bot 用量分布</h2>
+                      <h2 className="v2-obs-card-title">按 Bot 用量分布</h2>
                       <span className="ui-badge mono">{byBot.length}</span>
                     </div>
                     {selectedBotId ? (
@@ -1287,35 +1196,14 @@ export function ObservatoryView({
                     </div>
                   ) : (
                     <div style={{ overflowX: "auto" }}>
-                      <table
-                        style={{
-                          width: "100%",
-                          borderCollapse: "collapse",
-                          fontSize: 12.5,
-                        }}
-                      >
+                      <table className="v2-obs-table">
                         <thead>
-                          <tr
-                            style={{
-                              borderBottom: "1px solid var(--border-hairline)",
-                              color: "var(--text-muted)",
-                              fontSize: 11,
-                              textAlign: "left",
-                            }}
-                          >
-                            <th style={{ padding: "5px 6px 7px 4px", fontWeight: 600 }}>Bot</th>
-                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
-                              会话
-                            </th>
-                            <th style={{ padding: "5px 8px 7px", fontWeight: 600, minWidth: 116 }}>
-                              净新增
-                            </th>
-                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
-                              输出
-                            </th>
-                            <th style={{ padding: "5px 4px 7px 6px", fontWeight: 600, textAlign: "right" }}>
-                              缓存率
-                            </th>
+                          <tr>
+                            <th>Bot</th>
+                            <th style={{ textAlign: "right" }}>会话</th>
+                            <th style={{ minWidth: 116 }}>净新增</th>
+                            <th style={{ textAlign: "right" }}>输出</th>
+                            <th style={{ textAlign: "right" }}>缓存率</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1339,7 +1227,8 @@ export function ObservatoryView({
                               <tr
                                 key={b.botId}
                                 data-testid="observatory-bot-row"
-                                data-selected={isSelected}
+                                data-selected={isSelected ? "true" : "false"}
+                                className="v2-obs-table-row-interactive"
                                 tabIndex={0}
                                 role="button"
                                 aria-pressed={isSelected}
@@ -1351,12 +1240,6 @@ export function ObservatoryView({
                                     e.preventDefault();
                                     setSelectedBotId((cur) => (cur === b.botId ? "" : b.botId));
                                   }
-                                }}
-                                style={{
-                                  borderBottom: "1px solid var(--border-hairline)",
-                                  cursor: "pointer",
-                                  background: isSelected ? "var(--bg-active)" : "transparent",
-                                  transition: "background-color 120ms ease",
                                 }}
                                 title={`点击${isSelected ? "取消" : ""}按 ${b.name} 筛选运行记录 · 占净新增 ${sharePct}%`}
                               >
@@ -1375,90 +1258,28 @@ export function ObservatoryView({
                                 >
                                   {b.name}
                                 </td>
-                                <td
-                                  className="mono"
-                                  style={{
-                                    padding: "7px 6px",
-                                    textAlign: "right",
-                                    color: "var(--text-secondary)",
-                                    fontVariantNumeric: "tabular-nums",
-                                  }}
-                                >
+                                <td className="mono" style={{ padding: "7px 6px", textAlign: "right", color: "var(--text-secondary)" }}>
                                   {b.sessionCount}
                                 </td>
                                 <td style={{ padding: "7px 8px" }}>
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      flexDirection: "column",
-                                      gap: 3,
-                                    }}
-                                  >
-                                    <div
-                                      style={{
-                                        display: "flex",
-                                        alignItems: "baseline",
-                                        justifyContent: "space-between",
-                                        gap: 6,
-                                      }}
-                                    >
-                                      <span
-                                        className="mono"
-                                        style={{
-                                          fontWeight: 600,
-                                          color: "var(--text-primary)",
-                                          fontVariantNumeric: "tabular-nums",
-                                        }}
-                                      >
+                                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                                    <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 6 }}>
+                                      <span className="mono" style={{ fontWeight: 600 }}>
                                         {formatTokenCompact(b.uncachedInput)}
                                       </span>
-                                      <span
-                                        className="mono"
-                                        style={{ fontSize: 10.5, color: "var(--text-muted)" }}
-                                      >
+                                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
                                         {sharePct}%
                                       </span>
                                     </div>
-                                    <div
-                                      style={{
-                                        height: 4,
-                                        width: "100%",
-                                        borderRadius: 999,
-                                        background: "var(--bg-subtle)",
-                                        overflow: "hidden",
-                                      }}
-                                    >
-                                      <div
-                                        style={{
-                                          height: "100%",
-                                          width: `${barPct}%`,
-                                          borderRadius: 999,
-                                          background: "var(--accent-primary)",
-                                        }}
-                                      />
+                                    <div className="v2-progress-track">
+                                      <div className="v2-progress-fill" style={{ width: `${barPct}%` }} />
                                     </div>
                                   </div>
                                 </td>
-                                <td
-                                  className="mono"
-                                  style={{
-                                    padding: "7px 6px",
-                                    textAlign: "right",
-                                    color: "var(--text-secondary)",
-                                    fontVariantNumeric: "tabular-nums",
-                                  }}
-                                >
+                                <td className="mono" style={{ padding: "7px 6px", textAlign: "right", color: "var(--text-secondary)" }}>
                                   {formatTokenCompact(b.output)}
                                 </td>
-                                <td
-                                  className="mono"
-                                  style={{
-                                    padding: "7px 4px 7px 6px",
-                                    textAlign: "right",
-                                    color: "var(--text-secondary)",
-                                    fontVariantNumeric: "tabular-nums",
-                                  }}
-                                >
+                                <td className="mono" style={{ padding: "7px 4px 7px 6px", textAlign: "right", color: "var(--text-secondary)" }}>
                                   {cachePct}%
                                 </td>
                               </tr>
@@ -1472,28 +1293,10 @@ export function ObservatoryView({
               </div>
 
               {/* Module 2 — Row 2 (Full Width): 最近任务运行记录 (Recent Runs) */}
-              <section
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: "var(--radius-md)",
-                  padding: 16,
-                  background: "var(--bg-surface)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 12,
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    flexWrap: "wrap",
-                  }}
-                >
+              <section className="v2-obs-card">
+                <div className="v2-obs-card-head">
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>最近任务运行记录</h2>
+                    <h2 className="v2-obs-card-title">最近任务运行记录</h2>
                     <span className="ui-badge mono">
                       {filteredRecentRuns.length}
                       {filteredRecentRuns.length !== allRecentRuns.length
@@ -1552,8 +1355,8 @@ export function ObservatoryView({
                     {filteredRecentRuns.map((run) => {
                       const statusInfo = getRunStatusDisplay(run);
                       const cleanTitle =
-                        sanitizeSessionTitle(run.title ?? "", 96) ||
-                        run.rootSessionId.slice(0, 14);
+                        sanitizeSessionTitle(run.title ?? "", 96, run.rootSessionId) ||
+                        formatSessionFallbackTitle(run.rootSessionId);
                       const rolloverBadge = formatRolloverBadge(run.rolloverCount);
                       const cachePct = formatRatioPercent(
                         run.cacheHitRatio,
@@ -1567,23 +1370,8 @@ export function ObservatoryView({
                           key={run.rootSessionId}
                           type="button"
                           data-testid="observatory-recent-run-row"
+                          className="v2-obs-run-row"
                           onClick={() => openRunSession(run)}
-                          style={{
-                            width: "100%",
-                            border: "1px solid var(--border-hairline)",
-                            borderRadius: "var(--radius-sm)",
-                            background: "transparent",
-                            padding: "9px 11px",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: "6px 14px",
-                            flexWrap: "wrap",
-                            cursor: "pointer",
-                            textAlign: "left",
-                            color: "var(--text-primary)",
-                            transition: "background-color 120ms ease, border-color 120ms ease",
-                          }}
                           title={`打开会话并展开「委派协作」追踪 · ${botNamesTooltip}`}
                         >
                           <div
@@ -1686,38 +1474,11 @@ export function ObservatoryView({
               </section>
 
               {/* Module 3 — Row 3 (2-Column): 协议层通用工具类别延迟 (Left) + 节点与存储状态 (Right) */}
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 420px), 1fr))",
-                  gap: 14,
-                  alignItems: "stretch",
-                }}
-              >
+              <div className="v2-obs-grid-2">
                 {/* Left Card: Generic Protocol-Layer Tool Category Latency */}
-                <section
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-md)",
-                    padding: 16,
-                    background: "var(--bg-surface)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 12,
-                    minWidth: 0,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
-                      协议层通用工具类别延迟
-                    </h2>
+                <section className="v2-obs-card">
+                  <div className="v2-obs-card-head">
+                    <h2 className="v2-obs-card-title">协议层通用工具类别延迟</h2>
                     <span className="ui-badge mono">{totalCategoryCalls} 次</span>
                   </div>
 
@@ -1737,35 +1498,14 @@ export function ObservatoryView({
                     </div>
                   ) : (
                     <div style={{ overflowX: "auto" }}>
-                      <table
-                        style={{
-                          width: "100%",
-                          borderCollapse: "collapse",
-                          fontSize: 12.5,
-                        }}
-                      >
+                      <table className="v2-obs-table">
                         <thead>
-                          <tr
-                            style={{
-                              borderBottom: "1px solid var(--border-hairline)",
-                              color: "var(--text-muted)",
-                              fontSize: 11,
-                              textAlign: "left",
-                            }}
-                          >
-                            <th style={{ padding: "5px 6px 7px 4px", fontWeight: 600 }}>类别</th>
-                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
-                              调用数
-                            </th>
-                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
-                              P50
-                            </th>
-                            <th style={{ padding: "5px 6px 7px", fontWeight: 600, textAlign: "right" }}>
-                              P95
-                            </th>
-                            <th style={{ padding: "5px 4px 7px 6px", fontWeight: 600, textAlign: "right" }}>
-                              错误率
-                            </th>
+                          <tr>
+                            <th>类别</th>
+                            <th style={{ textAlign: "right" }}>调用数</th>
+                            <th style={{ textAlign: "right" }}>P50</th>
+                            <th style={{ textAlign: "right" }}>P95</th>
+                            <th style={{ textAlign: "right" }}>错误率</th>
                           </tr>
                         </thead>
                         <tbody>

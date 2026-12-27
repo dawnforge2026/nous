@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  ArtifactRefSchema,
   classifyToolCategory,
   isHardL2Rule,
   isToolCallMutating,
@@ -11,6 +12,7 @@ import {
   type ApprovalGrantRecord,
   type ApprovalRequest,
   type ApprovalRiskTier,
+  type ArtifactRef,
   type CanonicalTurnEvent,
   type PermissionLevel,
   type SessionPlanSnapshot,
@@ -30,11 +32,14 @@ import {
   type JobsAutoDismissedNotification,
   type LiveStepUsage,
   type PendingApprovalSummary,
+  type PendingSteerRecoveryRecord,
+  type PendingSteerRecoveryStatus,
   type RolloverAssessment,
   type SessionMetricsUpdatedNotification,
   type SessionRecord,
   type SubmitTurnParams,
   type SubmitTurnResult,
+  type UnconsumedSteerRecord,
 } from "./types.js";
 
 export interface TurnServiceDeps {
@@ -999,6 +1004,26 @@ export class TurnService {
           );
           break;
 
+        case "steer_consumed":
+          published.push(
+            this.ctx.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "steer_consumed",
+              {
+                ...ev,
+                runId: params.runId,
+                consumedAt:
+                  typeof ev.consumedAt === "number" && Number.isFinite(ev.consumedAt) && ev.consumedAt > 0
+                    ? Math.trunc(ev.consumedAt)
+                    : now,
+              },
+              now,
+            ),
+          );
+          break;
+
         case "usage": {
           // Ensure canonical total-input semantics even if a legacy/custom emitter sends uncached inputTokens < cachedTokens
           const effectiveInputTokens =
@@ -1064,13 +1089,27 @@ export class TurnService {
           }
           // Clear in-memory live step usage & flush tracker now that durable turn usage is reconciled
           this.ctx.clearLiveStepState(locked.id);
+          const generationMs =
+            typeof ev.generationMs === "number" && Number.isFinite(ev.generationMs) && ev.generationMs >= 0
+              ? Math.trunc(ev.generationMs)
+              : undefined;
+          const ttftMs =
+            typeof ev.ttftMs === "number" && Number.isFinite(ev.ttftMs) && ev.ttftMs >= 0
+              ? Math.trunc(ev.ttftMs)
+              : undefined;
           published.push(
             this.ctx.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
               "usage",
-              { ...ev, inputTokens: effectiveInputTokens, peakContextTokens: contextOccupancyTokens },
+              {
+                ...ev,
+                inputTokens: effectiveInputTokens,
+                peakContextTokens: contextOccupancyTokens,
+                ...(generationMs !== undefined ? { generationMs } : {}),
+                ...(ttftMs !== undefined ? { ttftMs } : {}),
+              },
               now,
             ),
           );
@@ -1624,6 +1663,7 @@ export class TurnService {
     sessionId: string;
     runId: string;
     generation: number;
+    steerId?: string;
     text: string;
     mode: string;
     artifacts?: unknown[];
@@ -1631,6 +1671,8 @@ export class TurnService {
     const sess = this.deps.getSession(params.sessionId);
     if (!sess) return null;
     const now = Date.now();
+    const steerId =
+      params.steerId?.trim() || `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     let published: DurableEventBroadcast | null = null;
     this.ctx.coreDb.transaction(() => {
       published = this.ctx.appendEventInTx(
@@ -1639,6 +1681,7 @@ export class TurnService {
         params.generation,
         "user_steer",
         {
+          steerId,
           runId: params.runId,
           text: params.text,
           mode: params.mode,
@@ -1651,6 +1694,364 @@ export class TurnService {
       this.ctx.eventBus.emitDurable(published);
     }
     return published;
+  }
+
+  private parseStoredArtifacts(raw: unknown): ArtifactRef[] {
+    if (!Array.isArray(raw)) return [];
+    const out: ArtifactRef[] = [];
+    for (const item of raw) {
+      const parsed = ArtifactRefSchema.safeParse(item);
+      if (parsed.success) out.push(parsed.data);
+    }
+    return out;
+  }
+
+  private mapPendingSteerRecoveryRow(row: Record<string, unknown>): PendingSteerRecoveryRecord {
+    let artifacts: ArtifactRef[] = [];
+    try {
+      const parsed = JSON.parse(String(row.artifacts_json ?? "[]"));
+      artifacts = this.parseStoredArtifacts(parsed);
+    } catch {
+      artifacts = [];
+    }
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      steerEventId: String(row.steer_event_id),
+      steerId: String(row.steer_id),
+      originRunId: String(row.origin_run_id),
+      originTurn: Number(row.origin_turn),
+      originGen: Number(row.origin_gen),
+      text: String(row.text),
+      artifacts,
+      status: String(row.status) as PendingSteerRecoveryStatus,
+      dispatchedRunId: row.dispatched_run_id ? String(row.dispatched_run_id) : null,
+      createdAt: Number(row.created_at),
+      dispatchedAt: row.dispatched_at !== null && row.dispatched_at !== undefined ? Number(row.dispatched_at) : null,
+    };
+  }
+
+  /**
+   * Inspects durable `session_events` for `sessionId` and returns all unconsumed `prompt_followup`
+   * `user_steer` events (optionally filtered to `runId`) that have neither a matching
+   * `steer_consumed` event nor a subsequent `assistant_final` on the same `(turn_index, generation)`
+   * nor an existing recovery entry.
+   */
+  public findUnconsumedSteersForSession(
+    sessionId: string,
+    opts?: { runId?: string; includeAlreadyQueued?: boolean },
+  ): UnconsumedSteerRecord[] {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT seq, event_id, turn_index, generation, kind, payload_json, created_at
+         FROM session_events
+         WHERE session_id = ?
+           AND superseded = 0
+           AND kind IN ('user_steer', 'steer', 'steer_consumed', 'steer_recovered', 'assistant_final')
+         ORDER BY seq ASC`,
+      )
+      .all(sessionId) as Array<{
+      seq: number;
+      event_id: string;
+      turn_index: number;
+      generation: number;
+      kind: string;
+      payload_json: string;
+      created_at: number;
+    }>;
+
+    const alreadyTrackedEventIds = new Set<string>();
+    if (!opts?.includeAlreadyQueued) {
+      const existing = this.ctx.coreDb.db
+        .prepare("SELECT steer_event_id FROM pending_steer_recoveries WHERE session_id = ?")
+        .all(sessionId) as Array<{ steer_event_id: string }>;
+      for (const r of existing) {
+        alreadyTrackedEventIds.add(String(r.steer_event_id));
+      }
+    }
+
+    type TrackedSteer = UnconsumedSteerRecord & { consumed: boolean; recovered: boolean };
+    const steers: TrackedSteer[] = [];
+
+    for (const row of rows) {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(row.payload_json);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+
+      if (row.kind === "user_steer" || row.kind === "steer") {
+        const mode = typeof payload.mode === "string" ? payload.mode : "prompt_followup";
+        if (mode !== "prompt_followup") continue;
+        const runId = typeof payload.runId === "string" ? payload.runId : "";
+        if (opts?.runId && runId && runId !== opts.runId) continue;
+        const steerId =
+          typeof payload.steerId === "string" && payload.steerId.trim()
+            ? payload.steerId.trim()
+            : row.event_id;
+        const text = typeof payload.text === "string" ? payload.text : "";
+        const artifacts = this.parseStoredArtifacts(payload.artifacts);
+        if (!text.trim() && artifacts.length === 0) continue;
+        steers.push({
+          eventId: row.event_id,
+          steerId,
+          sessionId,
+          runId,
+          turnIndex: Number(row.turn_index),
+          generation: Number(row.generation),
+          text,
+          artifacts,
+          createdAt: Number(row.created_at),
+          consumed: false,
+          recovered: alreadyTrackedEventIds.has(row.event_id),
+        });
+        continue;
+      }
+
+      if (row.kind === "steer_consumed") {
+        const consumedSteerId =
+          typeof payload.steerId === "string" && payload.steerId.trim()
+            ? payload.steerId.trim()
+            : null;
+        const consumedRunId = typeof payload.runId === "string" ? payload.runId : null;
+        if (consumedSteerId) {
+          const match = steers.find((s) => !s.consumed && s.steerId === consumedSteerId);
+          if (match) match.consumed = true;
+        } else {
+          const match = steers.find(
+            (s) =>
+              !s.consumed &&
+              (consumedRunId ? s.runId === consumedRunId : s.turnIndex === Number(row.turn_index)),
+          );
+          if (match) match.consumed = true;
+        }
+        continue;
+      }
+
+      if (row.kind === "steer_recovered") {
+        const eventIds = Array.isArray(payload.steerEventIds)
+          ? payload.steerEventIds.filter((v): v is string => typeof v === "string")
+          : [];
+        const steerIds = Array.isArray(payload.steerIds)
+          ? payload.steerIds.filter((v): v is string => typeof v === "string")
+          : [];
+        for (const s of steers) {
+          if (eventIds.includes(s.eventId) || steerIds.includes(s.steerId)) {
+            s.recovered = true;
+          }
+        }
+        continue;
+      }
+
+      if (row.kind === "assistant_final") {
+        const turnIdx = Number(row.turn_index);
+        const gen = Number(row.generation);
+        for (const s of steers) {
+          if (!s.consumed && !s.recovered && s.turnIndex === turnIdx && s.generation === gen) {
+            s.consumed = true;
+          }
+        }
+      }
+    }
+
+    return steers
+      .filter((s) => !s.consumed && !s.recovered)
+      .map(({ consumed: _c, recovered: _r, ...rest }) => rest);
+  }
+
+  /**
+   * Idempotently enqueues any unconsumed `prompt_followup` steers for `sessionId` into
+   * `pending_steer_recoveries` inside an existing transaction.
+   */
+  public enqueueUnconsumedSteersForRecoveryInTx(
+    sessionId: string,
+    opts?: { runId?: string; now?: number },
+  ): PendingSteerRecoveryRecord[] {
+    const unconsumed = this.findUnconsumedSteersForSession(sessionId, {
+      ...(opts?.runId ? { runId: opts.runId } : {}),
+    });
+    if (unconsumed.length === 0) return [];
+    const now = opts?.now ?? Date.now();
+    const insertStmt = this.ctx.coreDb.db.prepare(
+      `INSERT OR IGNORE INTO pending_steer_recoveries (
+         id, session_id, steer_event_id, steer_id, origin_run_id,
+         origin_turn, origin_gen, text, artifacts_json, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+    );
+    const insertedIds: string[] = [];
+    for (const s of unconsumed) {
+      const id = `rec_${s.eventId}`;
+      const info = insertStmt.run(
+        id,
+        sessionId,
+        s.eventId,
+        s.steerId,
+        s.runId,
+        s.turnIndex,
+        s.generation,
+        s.text,
+        JSON.stringify(s.artifacts),
+        s.createdAt || now,
+      );
+      if (Number(info.changes) > 0) {
+        insertedIds.push(id);
+      }
+    }
+    if (insertedIds.length === 0) return [];
+    const placeholders = insertedIds.map(() => "?").join(", ");
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT * FROM pending_steer_recoveries
+         WHERE id IN (${placeholders})
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(...insertedIds) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPendingSteerRecoveryRow(r));
+  }
+
+  public enqueueUnconsumedSteersForRecovery(
+    sessionId: string,
+    opts?: { runId?: string; now?: number },
+  ): PendingSteerRecoveryRecord[] {
+    return this.ctx.coreDb.transaction(() =>
+      this.enqueueUnconsumedSteersForRecoveryInTx(sessionId, opts),
+    );
+  }
+
+  public listPendingSteerRecoveries(sessionId: string): PendingSteerRecoveryRecord[] {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT * FROM pending_steer_recoveries
+         WHERE session_id = ? AND status = 'pending'
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPendingSteerRecoveryRow(r));
+  }
+
+  public listSessionsWithPendingSteerRecoveries(): string[] {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT DISTINCT session_id FROM pending_steer_recoveries
+         WHERE status = 'pending'
+         ORDER BY created_at ASC`,
+      )
+      .all() as Array<{ session_id: string }>;
+    return rows.map((r) => String(r.session_id));
+  }
+
+  /**
+   * Resets any rows stuck in `claiming` from a prior process crash back to `pending` on startup.
+   */
+  public recoverStuckClaimingSteerRecoveries(): number {
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `UPDATE pending_steer_recoveries
+         SET status = 'pending'
+         WHERE status = 'claiming' AND dispatched_run_id IS NULL`,
+      )
+      .run();
+    return Number(info.changes ?? 0);
+  }
+
+  /**
+   * Atomically transitions all `pending` steer recoveries for `sessionId` to `claiming` so
+   * concurrent triggers (node reconcile + lifecycle completion) can never double-dispatch.
+   */
+  public claimPendingSteerRecoveries(sessionId: string): PendingSteerRecoveryRecord[] {
+    return this.ctx.coreDb.transaction(() => {
+      const rows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT * FROM pending_steer_recoveries
+           WHERE session_id = ? AND status = 'pending'
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(sessionId) as Array<Record<string, unknown>>;
+      if (rows.length === 0) return [];
+      const ids = rows.map((r) => String(r.id));
+      const placeholders = ids.map(() => "?").join(", ");
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE pending_steer_recoveries SET status = 'claiming' WHERE id IN (${placeholders})`,
+        )
+        .run(...ids);
+      return rows.map((r) => ({ ...this.mapPendingSteerRecoveryRow(r), status: "claiming" as const }));
+    });
+  }
+
+  public releaseClaimedSteerRecoveries(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    const placeholders = ids.map(() => "?").join(", ");
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE pending_steer_recoveries
+         SET status = 'pending'
+         WHERE id IN (${placeholders}) AND status = 'claiming'`,
+      )
+      .run(...ids);
+  }
+
+  public markPendingSteerRecoveriesDispatched(
+    items: readonly PendingSteerRecoveryRecord[],
+    params: {
+      sessionId: string;
+      runId: string;
+      turnIndex?: number;
+      generation?: number;
+      now?: number;
+    },
+  ): DurableEventBroadcast | null {
+    if (items.length === 0) return null;
+    const now = params.now ?? Date.now();
+    const ids = items.map((i) => i.id);
+    const placeholders = ids.map(() => "?").join(", ");
+    let published: DurableEventBroadcast | null = null;
+    this.ctx.coreDb.transaction(() => {
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE pending_steer_recoveries
+           SET status = 'dispatched', dispatched_run_id = ?, dispatched_at = ?
+           WHERE id IN (${placeholders})`,
+        )
+        .run(params.runId, now, ...ids);
+      const sess = this.deps.getSession(params.sessionId);
+      if (sess) {
+        published = this.ctx.appendEventInTx(
+          sess.id,
+          params.turnIndex ?? sess.turnCount,
+          params.generation ?? sess.generation,
+          "steer_recovered",
+          {
+            steerEventIds: items.map((i) => i.steerEventId),
+            steerIds: items.map((i) => i.steerId),
+            recoveredRunId: params.runId,
+            recoveredTurnIndex: params.turnIndex ?? sess.turnCount,
+            count: items.length,
+          },
+          now,
+        );
+      }
+    });
+    if (published) {
+      this.ctx.eventBus.emitDurable(published);
+    }
+    return published;
+  }
+
+  public transferPendingSteerRecoveries(fromSessionId: string, toSessionId: string): number {
+    if (!fromSessionId || !toSessionId || fromSessionId === toSessionId) return 0;
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `UPDATE pending_steer_recoveries
+         SET session_id = ?
+         WHERE session_id = ? AND status = 'pending'`,
+      )
+      .run(toSessionId, fromSessionId);
+    return Number(info.changes ?? 0);
   }
 
   /**

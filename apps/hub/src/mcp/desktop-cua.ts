@@ -116,10 +116,21 @@ export function registerDesktopCuaMcpTools(ctx: HubContext): void {
     }
 
     const verifiedAppId = preflight.app?.appId?.trim() || "unknown";
+    const sensitiveCategory = preflight.app?.sensitiveCategory ?? "none";
+    const isBenignLaunchApp =
+      targetKind === "app" &&
+      verifiedAppId !== "unknown" &&
+      sensitiveCategory === "none";
     return {
       level: "L2",
       approvalScopeKey: verifiedAppId,
-      denyAllowSession: preflight.denyAllowSession || verifiedAppId === "unknown",
+      // For `nous_computer_launch_app` targeting non-sensitive, non-denylisted apps,
+      // escalate as Soft L2 (`denyAllowSession: false`) so `allow_session`/`allow_tree`
+      // and Bot/Node `ruleOverrides["hub_tool:nous_computer_launch_app"]` work cleanly;
+      // sensitive categories (terminal, system_settings, etc.) remain strictly Hard L2.
+      denyAllowSession: isBenignLaunchApp
+        ? false
+        : preflight.denyAllowSession || verifiedAppId === "unknown",
       summary: buildDesktopCuaApprovalSummary({
         operation,
         appId: verifiedAppId,

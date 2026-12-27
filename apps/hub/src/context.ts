@@ -598,6 +598,7 @@ export interface OutboxAndEventsServiceFacade {
   wireDurableEventListeners(): () => void;
   shouldDeferOneShotWakeup(job: CronJob, nowMs: number): boolean;
   drainDeferredWakeupsIfIdle(sessionId: string): Promise<void>;
+  drainPendingSteerRecoveriesIfIdle(sessionId: string): Promise<boolean>;
   executeCronJob(
     job: CronJob,
     now: Date,

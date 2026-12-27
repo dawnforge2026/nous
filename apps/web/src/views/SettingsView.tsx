@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import {
   Activity,
   AlertTriangle,
   Bookmark,
+  ChevronDown,
   Download,
   KeyRound,
+  Keyboard,
   Layers,
   Link2,
   Loader2,
@@ -14,6 +15,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Palette,
   Plus,
   Power,
   RefreshCw,
@@ -26,7 +28,9 @@ import {
   Sun,
   Trash2,
   Wifi,
+  Wrench,
 } from "lucide-react";
+import "../styles/views-v2.css";
 import {
   deriveHubDisplayName,
   fetchHubHookRuns,
@@ -45,6 +49,12 @@ import {
   type SavedHubBookmark,
   type ThemePreference,
 } from "../lib/api.js";
+import {
+  formatSendShortcutLabels,
+  loadComposerSendShortcut,
+  saveComposerSendShortcut,
+  type ComposerSendShortcut,
+} from "../lib/ime.js";
 import { classifyHubNetwork, isMacOS, macDragRegionProps } from "../lib/platform.js";
 import {
   getAutostartEnabled,
@@ -60,10 +70,18 @@ import {
 } from "../lib/tauri-bridge.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
+import {
+  loadUiDensity,
+  saveUiDensity,
+  UI_DENSITY_STORAGE_KEY,
+  type UiDensityPreference,
+} from "../hooks/useThemeAndViewport.js";
 
-type SettingsSubTab = "general" | "invariants";
+export type SettingsSectionId = "appearance" | "hub" | "nodes" | "invariants" | "advanced";
+export { loadUiDensity, saveUiDensity, UI_DENSITY_STORAGE_KEY, type UiDensityPreference };
 
 export interface SettingsViewProps {
   hubUrl: string;
@@ -90,11 +108,25 @@ export interface SettingsViewProps {
   onKnowledgeDirtyChange?: (dirty: boolean) => void;
   webBundleStatus?: WebBundleStatus | null;
   onWebBundleStatusChange?: (status: WebBundleStatus | null) => void;
+  /** Optional initial section (defaults to "appearance"; auto-selects "advanced" when SSR audit props are passed). */
+  initialSection?: SettingsSectionId;
   /** Optional initial snapshots (used by SSR tests and immediate hydration). */
   initialHooksData?: { hooks: HubHookRecord[]; runs: HubHookRunRecord[] };
   initialRelayStatus?: RelayStatusResponse | null;
   initialRelayPeers?: RelayPeerRecord[];
 }
+
+export const SETTINGS_NAV_SECTIONS: ReadonlyArray<{
+  id: SettingsSectionId;
+  label: string;
+  icon: typeof Palette;
+}> = [
+  { id: "appearance", label: "外观与交互", icon: Palette },
+  { id: "hub", label: "Hub 与连接", icon: Server },
+  { id: "nodes", label: "节点与桌面权限", icon: SlidersHorizontal },
+  { id: "invariants", label: "全局硬约束 (INVARIANTS.md)", icon: Shield },
+  { id: "advanced", label: "高级与开发者", icon: Wrench },
+];
 
 export function SettingsView({
   hubUrl,
@@ -119,6 +151,7 @@ export function SettingsView({
   onKnowledgeDirtyChange,
   webBundleStatus: webBundleStatusProp,
   onWebBundleStatusChange,
+  initialSection,
   initialHooksData,
   initialRelayStatus,
   initialRelayPeers,
@@ -129,7 +162,18 @@ export function SettingsView({
   const knowledgeDirtyRef = useRef(false);
   const confirmingRef = useRef(false);
 
-  const [subTab, setSubTab] = useState<SettingsSubTab>("general");
+  const defaultSection: SettingsSectionId =
+    initialSection ??
+    (initialHooksData !== undefined || initialRelayStatus !== undefined ? "advanced" : "appearance");
+
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(defaultSection);
+
+  // Appearance & Interaction preferences
+  const [sendShortcut, setSendShortcut] = useState<ComposerSendShortcut>(() =>
+    loadComposerSendShortcut(),
+  );
+  const [uiDensity, setUiDensity] = useState<UiDensityPreference>(() => loadUiDensity());
+
   const [urlDraft, setUrlDraft] = useState(hubUrl);
   const [probingHubUrl, setProbingHubUrl] = useState(false);
   const [bookmarkNameDraft, setBookmarkNameDraft] = useState("");
@@ -161,7 +205,6 @@ export function SettingsView({
   const [hooksLoading, setHooksLoading] = useState(false);
 
   // Wave 3B: Layer 4 Hard Isolation — Optional Self-Hosted E2EE Relay state
-  // Strictly hidden whenever `relayStatus === null` or `relayStatus.allowed === false` (work / intranet_only).
   const [relayStatus, setRelayStatus] = useState<RelayStatusResponse | null>(
     () => initialRelayStatus ?? null,
   );
@@ -176,6 +219,27 @@ export function SettingsView({
   useEffect(() => {
     setUrlDraft(hubUrl);
   }, [hubUrl]);
+
+  // Apply persisted UI density on mount & keep send-shortcut synced with composer pill
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.density = uiDensity;
+    }
+  }, [uiDensity]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onShortcutChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<ComposerSendShortcut>).detail;
+      if (detail === "enter" || detail === "mod_enter") {
+        setSendShortcut(detail);
+      } else {
+        setSendShortcut(loadComposerSendShortcut());
+      }
+    };
+    window.addEventListener("nous:send-shortcut-changed", onShortcutChanged);
+    return () => window.removeEventListener("nous:send-shortcut-changed", onShortcutChanged);
+  }, []);
 
   useEffect(() => {
     if (webBundleStatusProp !== undefined) {
@@ -259,6 +323,44 @@ export function SettingsView({
     };
   }, [hubUrl]);
 
+  function handleChangeSendShortcut(next: ComposerSendShortcut) {
+    setSendShortcut(next);
+    saveComposerSendShortcut(next);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("nous:send-shortcut-changed", { detail: next }));
+    }
+    const labels = formatSendShortcutLabels(next);
+    toast.success(`发送快捷键已切换为 ${labels.compactPillLabel}`);
+  }
+
+  function handleChangeUiDensity(next: UiDensityPreference) {
+    setUiDensity(next);
+    saveUiDensity(next);
+    toast.success(next === "compact" ? "界面密度已切换为紧凑模式" : "界面密度已切换为舒适模式");
+  }
+
+  async function handleSelectSection(next: SettingsSectionId) {
+    if (next === activeSection || confirmingRef.current) return;
+    if (activeSection === "invariants" && knowledgeDirtyRef.current) {
+      confirmingRef.current = true;
+      try {
+        const ok = await confirm({
+          title: "放弃未保存的全局硬约束修改？",
+          description: "全局 INVARIANTS.md 仍有未提交的修改，切换分类后这些编辑将被清空。",
+          confirmLabel: "放弃修改并切换",
+          cancelLabel: "留在当前页",
+          variant: "danger",
+        });
+        if (!ok) return;
+        knowledgeDirtyRef.current = false;
+        onKnowledgeDirtyChange?.(false);
+      } finally {
+        confirmingRef.current = false;
+      }
+    }
+    setActiveSection(next);
+  }
+
   async function handlePairRelayPeer(e: React.FormEvent) {
     e.preventDefault();
     const label = pairLabelDraft.trim();
@@ -306,30 +408,10 @@ export function SettingsView({
   const networkKind = classifyHubNetwork(hubUrl);
   const normalizedCurrentHub = hubUrl.trim().replace(/\/$/, "");
   const updaterDirty = updaterEndpointDraft.trim() !== savedUpdaterEndpoint.trim();
+  const runningOnMac = isMacOS();
   const macNodes = nodes.filter((n) => n.platform === "darwin");
-  const showMacCuaGuide = (isDesktop && isMacOS()) || macNodes.length > 0;
-
-  async function handleChangeSubTab(next: SettingsSubTab) {
-    if (next === subTab || confirmingRef.current) return;
-    if (subTab === "invariants" && knowledgeDirtyRef.current) {
-      confirmingRef.current = true;
-      try {
-        const ok = await confirm({
-          title: "放弃未保存的全局硬约束修改？",
-          description: "全局 INVARIANTS.md 仍有未提交的修改，切换标签页后这些编辑将被清空。",
-          confirmLabel: "放弃修改并切换",
-          cancelLabel: "留在当前页",
-          variant: "danger",
-        });
-        if (!ok) return;
-        knowledgeDirtyRef.current = false;
-        onKnowledgeDirtyChange?.(false);
-      } finally {
-        confirmingRef.current = false;
-      }
-    }
-    setSubTab(next);
-  }
+  const onlineNodeCount = nodes.filter((n) => n.status === "online").length;
+  const shortcutLabels = formatSendShortcutLabels(sendShortcut);
 
   async function handleSaveUrl(e: React.FormEvent) {
     e.preventDefault();
@@ -343,7 +425,6 @@ export function SettingsView({
       return;
     }
 
-    // Probe candidate Hub BEFORE switching so a typo/unreachable URL never clears active token or kills online session (PR-A-P0-8)
     setProbingHubUrl(true);
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 5_000);
@@ -476,8 +557,6 @@ export function SettingsView({
       }
       if (res.status === "unavailable") {
         toast.info(res.message);
-      } else if (res.status === "up_to_date") {
-        toast.success(res.message);
       } else {
         toast.success(res.message);
       }
@@ -522,7 +601,7 @@ export function SettingsView({
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
-      {/* Unified 48px .nous-topbar aligned with sidebar 48px divider (PR-C-1, PR-A-P0-6, FE-P1-3) */}
+      {/* Unified 48px .nous-topbar */}
       <header
         className="nous-topbar"
         {...dragProps}
@@ -577,341 +656,556 @@ export function SettingsView({
         <span className="ui-badge mono">v{WEB_APP_VERSION}</span>
       </div>
 
-      {/* 2 Sub-Tabs: 连接与外观 / 全局硬约束 (INVARIANTS.md) — eliminates 480px nested scroll trap (PR-C-6) */}
-      <div
-        style={{
-          padding: "0 16px",
-          borderBottom: "1px solid var(--border-hairline)",
-          background: "var(--bg-canvas)",
-          flexShrink: 0,
-        }}
-      >
-        <Tabs.Root
-          value={subTab}
-          activationMode="manual"
-          onValueChange={(v) => void handleChangeSubTab(v as SettingsSubTab)}
-        >
-          <div className="nous-scroll-tabs-wrap">
-            <Tabs.List className="nous-scroll-tabs">
-              {(
-                [
-                  { id: "general", label: "连接与外观", icon: SlidersHorizontal },
-                  { id: "invariants", label: "全局硬约束 (INVARIANTS.md)", icon: Shield },
-                ] as const
-              ).map((item) => {
-                const Icon = item.icon;
-                const active = subTab === item.id;
-                return (
-                  <Tabs.Trigger
-                    key={item.id}
-                    value={item.id}
-                    className="nous-touch-target"
-                    style={{
-                      border: "none",
-                      borderBottom: `2px solid ${active ? "var(--accent-primary)" : "transparent"}`,
-                      background: "transparent",
-                      padding: "8px 12px 9px",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 6,
-                      fontSize: 13,
-                      fontWeight: active ? 600 : 500,
-                      color: active ? "var(--accent-primary)" : "var(--text-secondary)",
-                      cursor: "pointer",
-                      whiteSpace: "nowrap",
-                      flexShrink: 0,
-                    }}
-                  >
-                    <Icon size={14} />
-                    <span>{item.label}</span>
-                  </Tabs.Trigger>
-                );
-              })}
-            </Tabs.List>
-          </div>
-        </Tabs.Root>
-      </div>
+      {/* Modern 2-Column Settings Shell (unified centered frame across wide monitors) */}
+      <div className="v2-settings-shell" data-testid="settings-2col-shell">
+        <div className="v2-settings-frame" data-testid="settings-centered-frame">
+        <nav className="v2-settings-nav" aria-label="设置分类导航" data-testid="settings-left-nav">
+          {SETTINGS_NAV_SECTIONS.map((sec) => {
+            const Icon = sec.icon;
+            const active = activeSection === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                data-testid={`settings-nav-${sec.id}`}
+                data-active={active ? "true" : "false"}
+                aria-current={active ? "page" : undefined}
+                className="v2-settings-nav-item"
+                onClick={() => void handleSelectSection(sec.id)}
+              >
+                <Icon size={14} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {sec.label}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
 
-      {/* Sub-Tab 1: General (Connection, Bookmarks, Updater Endpoint, Theme, Autostart) */}
-      {subTab === "general" && (
-        <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "20px 24px 28px" }}>
-          <div style={{ maxWidth: 920, margin: "0 auto", display: "flex", flexDirection: "column", gap: 18 }}>
-            {/* Connection & Multi-Hub Manager */}
-            <section
-              style={{
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                padding: 18,
-                background: "var(--bg-surface)",
-                boxShadow: "var(--shadow-xs)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 14,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
-                  <Server size={16} color="var(--accent-primary)" />
-                  <span>Hub 连接配置</span>
-                  <span className="ui-badge mono">{activeProfile}</span>
-                  {networkKind === "private_lan" && (
-                    <span className="ui-badge" title="RFC1918 局域网 / Tailscale 私有网络直连">
-                      <Wifi size={11} style={{ color: "var(--accent-teal)" }} /> 局域网直连
-                    </span>
-                  )}
-                </div>
+        {/* Section 1: 外观与交互 (Default First Screen!) */}
+        {activeSection === "appearance" && (
+          <div className="v2-settings-content" data-testid="settings-section-appearance">
+            <div className="v2-settings-stack">
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>外观与交互</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+                  自定义主题外观、对话发送快捷键与信息密度偏好。
+                </p>
               </div>
 
-              <form onSubmit={(e) => void handleSaveUrl(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input
-                  className="ui-input mono"
-                  style={{ flex: 1, minWidth: 240 }}
-                  value={urlDraft}
-                  onChange={(e) => setUrlDraft(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="ui-btn ui-btn-primary ui-btn-sm"
-                  disabled={probingHubUrl || urlDraft.trim().replace(/\/$/, "") === normalizedCurrentHub}
-                >
-                  {probingHubUrl ? "探测连接中..." : "探测并切换"}
-                </button>
-              </form>
-
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                切换前会先静默探测目标 Hub 连通性，地址不可达时自动保留当前在线连接与认证 Token。
-              </div>
-
-              {networkKind === "public_http" && (
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: "var(--status-warn)",
-                    display: "flex",
-                    alignItems: "flex-start",
-                    gap: 6,
-                  }}
-                >
-                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <span>当前使用公网明文 HTTP 连接远端 Hub，建议启用 HTTPS 反向代理或通过 Tailscale 隧道访问。</span>
-                </div>
-              )}
-
-              {/* Local Profiles */}
-              {isDesktop && localProfiles.length > 0 && (
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <span style={{ fontSize: 12, color: "var(--text-muted)" }}>切换本机 Profile：</span>
-                  {localProfiles.map((p) => {
-                    const isActive = p.profile === activeProfile && p.hubUrl === hubUrl;
-                    return (
-                      <button
-                        key={p.profile}
-                        type="button"
-                        className={`ui-btn ui-btn-xs ${isActive ? "ui-btn-primary" : ""}`}
-                        onClick={() => void onConnectLocalProfile(p)}
-                      >
-                        {p.profile} ({p.hubUrl})
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Multi-Hub Bookmarks (P1-03) */}
-              <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                    <Bookmark size={13} />
-                    <span>多 Hub 环境书签 ({savedHubs.length})</span>
+              <section className="v2-settings-card">
+                {/* Theme Selector */}
+                <div className="v2-settings-row">
+                  <div>
+                    <div className="v2-settings-row-title">界面外观主题</div>
+                    <div className="v2-settings-row-desc">
+                      支持浅色、深色或自动跟随操作系统外观（当前生效：{resolvedTheme === "dark" ? "深色" : "浅色"}）。
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-xs"
-                    onClick={() => {
-                      setBookmarkUrlDraft(hubUrl);
-                      setBookmarkNameDraft(deriveHubDisplayName(hubUrl));
-                      setAddingBookmark((v) => !v);
-                    }}
-                  >
-                    <Plus size={12} />
-                    <span>{addingBookmark ? "收起" : "新增书签"}</span>
-                  </button>
+                  <div className="nous-segmented" role="radiogroup" aria-label="界面外观主题">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={themePreference === "light"}
+                      className="nous-segmented-item"
+                      data-active={themePreference === "light"}
+                      onClick={() => onChangeThemePreference("light")}
+                    >
+                      <Sun size={13} />
+                      <span>浅色</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={themePreference === "dark"}
+                      className="nous-segmented-item"
+                      data-active={themePreference === "dark"}
+                      onClick={() => onChangeThemePreference("dark")}
+                    >
+                      <Moon size={13} />
+                      <span>深色</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={themePreference === "system"}
+                      className="nous-segmented-item"
+                      data-active={themePreference === "system"}
+                      onClick={() => onChangeThemePreference("system")}
+                    >
+                      <Monitor size={13} />
+                      <span>跟随系统</span>
+                    </button>
+                  </div>
                 </div>
 
-                {addingBookmark && (
-                  <form
-                    onSubmit={handleAddBookmark}
+                {/* Composer Send Shortcut Preference */}
+                <div className="v2-settings-row" data-testid="settings-send-shortcut-row">
+                  <div style={{ flex: "1 1 240px" }}>
+                    <div className="v2-settings-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <Keyboard size={14} color="var(--accent-primary)" />
+                      <span>对话发送快捷键</span>
+                    </div>
+                    <div className="v2-settings-row-desc">
+                      切换输入框发送与换行手势，实时同步至对话输入栏（已内置中文输入法选词保护）。
+                    </div>
+                  </div>
+                  <div className="nous-segmented" role="radiogroup" aria-label="对话发送快捷键">
+                    <button
+                      type="button"
+                      role="radio"
+                      data-testid="settings-shortcut-enter"
+                      aria-checked={sendShortcut === "enter"}
+                      className="nous-segmented-item"
+                      data-active={sendShortcut === "enter"}
+                      onClick={() => handleChangeSendShortcut("enter")}
+                    >
+                      {shortcutLabels.enterOptionLabel}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      data-testid="settings-shortcut-mod-enter"
+                      aria-checked={sendShortcut === "mod_enter"}
+                      className="nous-segmented-item"
+                      data-active={sendShortcut === "mod_enter"}
+                      onClick={() => handleChangeSendShortcut("mod_enter")}
+                    >
+                      {shortcutLabels.modEnterOptionLabel}
+                    </button>
+                  </div>
+                </div>
+
+                {/* UI Density Preference */}
+                <div className="v2-settings-row" data-testid="settings-density-row">
+                  <div>
+                    <div className="v2-settings-row-title">界面信息密度</div>
+                    <div className="v2-settings-row-desc">
+                      选择适合当前屏幕尺寸的卡片留白与列表间距。
+                    </div>
+                  </div>
+                  <div className="nous-segmented" role="radiogroup" aria-label="界面信息密度">
+                    <button
+                      type="button"
+                      role="radio"
+                      data-testid="settings-density-comfortable"
+                      aria-checked={uiDensity === "comfortable"}
+                      className="nous-segmented-item"
+                      data-active={uiDensity === "comfortable"}
+                      onClick={() => handleChangeUiDensity("comfortable")}
+                    >
+                      舒适
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      data-testid="settings-density-compact"
+                      aria-checked={uiDensity === "compact"}
+                      className="nous-segmented-item"
+                      data-active={uiDensity === "compact"}
+                      onClick={() => handleChangeUiDensity("compact")}
+                    >
+                      紧凑
+                    </button>
+                  </div>
+                </div>
+
+                {/* Desktop Autostart */}
+                {isDesktop && (
+                  <div className="v2-settings-row">
+                    <div>
+                      <div className="v2-settings-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Power size={14} color="var(--accent-primary)" />
+                        <span>开机自动启动 Nous 桌面端</span>
+                      </div>
+                      <div className="v2-settings-row-desc">
+                        登录操作系统后在后台静默就绪，随时接收 L2 审批通知与快速唤出。
+                      </div>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+                      <span style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 44, textAlign: "right" }}>
+                        {autostart === null ? "检测中..." : autostart ? "已开启" : "已关闭"}
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(autostart)}
+                        aria-label="开机自动启动 Nous 桌面端"
+                        className="v2-settings-toggle"
+                        disabled={autostart === null || autostartBusy}
+                        onClick={() => void handleToggleAutostart()}
+                      >
+                        <span aria-hidden="true" className="v2-settings-toggle-knob" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Link Opening Policy & Per-Node VS Code Remote-SSH Host Aliases */}
+              <LinkAndPreviewPrefsCard nodes={nodes} />
+            </div>
+          </div>
+        )}
+
+        {/* Section 2: Hub 与连接 */}
+        {activeSection === "hub" && (
+          <div className="v2-settings-content" data-testid="settings-section-hub">
+            <div className="v2-settings-stack">
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>Hub 与连接</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+                  管理当前连接的 Nous Hub 地址、本机多实例 Profile 与多环境快捷书签。
+                </p>
+              </div>
+
+              <section className="v2-settings-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
+                    <Server size={15} color="var(--accent-primary)" />
+                    <span>当前 Hub 连接</span>
+                    <span className="ui-badge mono">{activeProfile}</span>
+                    {networkKind === "private_lan" && (
+                      <span className="ui-badge" title="RFC1918 局域网 / Tailscale 私有网络直连">
+                        <Wifi size={11} style={{ color: "var(--accent-teal)" }} /> 局域网直连
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <form onSubmit={(e) => void handleSaveUrl(e)} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="ui-input mono"
+                    style={{ flex: 1, minWidth: 240 }}
+                    value={urlDraft}
+                    onChange={(e) => setUrlDraft(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="ui-btn ui-btn-primary ui-btn-sm"
+                    disabled={probingHubUrl || urlDraft.trim().replace(/\/$/, "") === normalizedCurrentHub}
+                  >
+                    {probingHubUrl ? "探测连接中..." : "探测并切换"}
+                  </button>
+                </form>
+
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  切换前会先静默探测目标 Hub 连通性，地址不可达时自动保留当前在线连接与认证 Token。
+                </div>
+
+                {networkKind === "public_http" && (
+                  <div
                     style={{
-                      display: "grid",
-                      gridTemplateColumns: "minmax(140px, 1fr) minmax(200px, 1.5fr) auto",
-                      gap: 8,
-                      alignItems: "center",
+                      fontSize: 12,
+                      color: "var(--status-warn)",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 6,
                     }}
                   >
-                    <input
-                      className="ui-input"
-                      placeholder="环境名称（如 研发机 Hub）"
-                      value={bookmarkNameDraft}
-                      onChange={(e) => setBookmarkNameDraft(e.target.value)}
-                    />
-                    <input
-                      className="ui-input mono"
-                      placeholder="http://127.0.0.1:8787"
-                      value={bookmarkUrlDraft}
-                      onChange={(e) => setBookmarkUrlDraft(e.target.value)}
-                    />
-                    <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm">
-                      保存
-                    </button>
-                  </form>
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>当前使用公网明文 HTTP 连接远端 Hub，建议启用 HTTPS 反向代理或通过 Tailscale 隧道访问。</span>
+                  </div>
                 )}
 
-                {savedHubs.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {savedHubs.map((bm) => {
-                      const isCurrent = bm.hubUrl === hubUrl;
+                {isDesktop && localProfiles.length > 0 && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", paddingTop: 6, borderTop: "1px solid var(--border-hairline)" }}>
+                    <span style={{ fontSize: 12, color: "var(--text-muted)" }}>本机 Profile：</span>
+                    {localProfiles.map((p) => {
+                      const isActive = p.profile === activeProfile && p.hubUrl === hubUrl;
                       return (
-                        <div
-                          key={bm.id}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            padding: "8px 10px",
-                            borderRadius: "var(--radius-sm)",
-                            background: isCurrent ? "var(--bg-active)" : "var(--bg-subtle)",
-                            border: "1px solid var(--border-hairline)",
-                          }}
+                        <button
+                          key={p.profile}
+                          type="button"
+                          className={`ui-btn ui-btn-xs ${isActive ? "ui-btn-primary" : ""}`}
+                          onClick={() => void onConnectLocalProfile(p)}
                         >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
-                              <span>{bm.name}</span>
-                              {isCurrent && <span className="ui-badge ui-badge-ok">当前连接</span>}
-                            </div>
-                            <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {bm.hubUrl}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                            {!isCurrent && (
-                              <button
-                                type="button"
-                                className="ui-btn ui-btn-xs"
-                                onClick={() => void onConnectSavedHub(bm)}
-                              >
-                                切换
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-danger-ghost ui-btn-xs"
-                              aria-label={`删除书签 ${bm.name}`}
-                              onClick={() => void handleRemoveBookmark(bm)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
-                        </div>
+                          {p.profile} ({p.hubUrl})
+                        </button>
                       );
                     })}
                   </div>
                 )}
-              </div>
-            </section>
 
-            {/* Intranet / Custom Update Feed Endpoint (`nous.updaterEndpoint`) */}
-            <section
-              style={{
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                padding: 18,
-                background: "var(--bg-surface)",
-                boxShadow: "var(--shadow-xs)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
-                  <Link2 size={15} color="var(--accent-primary)" />
-                  <span>内网更新源地址</span>
-                  <code className="ui-badge mono">nous.updaterEndpoint</code>
+                <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                      <Bookmark size={13} />
+                      <span>已保存 Hub 书签 ({savedHubs.length})</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => {
+                        setBookmarkUrlDraft(hubUrl);
+                        setBookmarkNameDraft(deriveHubDisplayName(hubUrl));
+                        setAddingBookmark((v) => !v);
+                      }}
+                    >
+                      <Plus size={12} />
+                      <span>{addingBookmark ? "收起" : "新增书签"}</span>
+                    </button>
+                  </div>
+
+                  {addingBookmark && (
+                    <form
+                      onSubmit={handleAddBookmark}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "minmax(140px, 1fr) minmax(200px, 1.5fr) auto",
+                        gap: 8,
+                        alignItems: "center",
+                      }}
+                    >
+                      <input
+                        className="ui-input"
+                        placeholder="环境名称（如 研发机 Hub）"
+                        value={bookmarkNameDraft}
+                        onChange={(e) => setBookmarkNameDraft(e.target.value)}
+                      />
+                      <input
+                        className="ui-input mono"
+                        placeholder="http://127.0.0.1:8787"
+                        value={bookmarkUrlDraft}
+                        onChange={(e) => setBookmarkUrlDraft(e.target.value)}
+                      />
+                      <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm">
+                        保存
+                      </button>
+                    </form>
+                  )}
+
+                  {savedHubs.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {savedHubs.map((bm) => {
+                        const isCurrent = bm.hubUrl === hubUrl;
+                        return (
+                          <div
+                            key={bm.id}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              padding: "8px 10px",
+                              borderRadius: "var(--radius-sm)",
+                              background: isCurrent ? "var(--bg-active)" : "var(--bg-subtle)",
+                              border: "1px solid var(--border-hairline)",
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
+                                <span>{bm.name}</span>
+                                {isCurrent && <span className="ui-badge ui-badge-ok">当前连接</span>}
+                              </div>
+                              <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {bm.hubUrl}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                              {!isCurrent && (
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-xs"
+                                  onClick={() => void onConnectSavedHub(bm)}
+                                >
+                                  切换
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                                aria-label={`删除书签 ${bm.name}`}
+                                onClick={() => void handleRemoveBookmark(bm)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-                <button type="button" className="ui-btn ui-btn-xs" onClick={onCheckUpdates}>
-                  <Download size={12} />
-                  <span>立即检查更新</span>
-                </button>
-              </div>
-              <form onSubmit={handleSaveUpdaterEndpoint} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input
-                  id="settings-updater-endpoint-input"
-                  aria-label="内网更新源地址 (nous.updaterEndpoint)"
-                  className="ui-input mono"
-                  style={{ flex: 1, minWidth: 260 }}
-                  placeholder="留空使用默认官方源，例如 https://mirror.internal/nous/latest.json"
-                  value={updaterEndpointDraft}
-                  onChange={(e) => setUpdaterEndpointDraft(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="ui-btn ui-btn-primary ui-btn-sm"
-                  disabled={!updaterDirty}
-                >
-                  <Save size={13} />
-                  <span>保存</span>
-                </button>
-                {(savedUpdaterEndpoint || updaterEndpointDraft) && (
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-ghost ui-btn-sm"
-                    onClick={handleResetUpdaterEndpoint}
-                    title="恢复默认更新源"
-                  >
-                    <RotateCcw size={13} />
-                    <span>恢复默认</span>
-                  </button>
-                )}
-              </form>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                适用于内网隔离或自托管镜像环境：填入指向 Tauri <code className="mono">latest.json</code> 的 HTTP/HTTPS 地址并持久化到本地{" "}
-                <code className="mono">nous.updaterEndpoint</code>，桌面端和 Web 控制台更新检查将优先使用此源。
-              </div>
-            </section>
+              </section>
+            </div>
+          </div>
+        )}
 
-            {/* Desktop Web-Bundle Hot-Reload from Hub (desktop-only, never shown in Web browsers) */}
-            {isDesktop && (
-              <section
-                data-testid="web-bundle-hot-reload-card"
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: "var(--radius-md)",
-                  padding: 18,
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 12,
+        {/* Section 3: 节点与桌面权限 (OS-Aware!) */}
+        {activeSection === "nodes" && (
+          <div className="v2-settings-content" data-testid="settings-section-nodes">
+            <div className="v2-settings-stack">
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>节点与桌面权限</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+                  查看跨平台节点连接状态及桌面自动化 (Desktop CUA) 系统授权指引。
+                </p>
+              </div>
+
+              <section className="v2-settings-card">
+                <div className="v2-settings-row">
+                  <div>
+                    <div className="v2-settings-row-title">已接入执行节点概览</div>
+                    <div className="v2-settings-row-desc">
+                      当前共有 {nodes.length} 台节点注册，其中 {onlineNodeCount} 台在线。
+                    </div>
+                  </div>
+                  {onRefreshNodes && (
+                    <button type="button" className="ui-btn ui-btn-xs" onClick={onRefreshNodes}>
+                      <RefreshCw size={12} />
+                      <span>刷新节点</span>
+                    </button>
+                  )}
+                </div>
+              </section>
+
+              {/* OS-aware macOS TCC Display: prominent ONLY on macOS; tucked into collapsible section on Linux/Windows/Web */}
+              {runningOnMac ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  {macNodes.length > 0 ? (
+                    macNodes.map((macNode) => (
+                      <MacOsCuaPermissionPanel
+                        key={macNode.id}
+                        hubUrl={hubUrl}
+                        node={macNode}
+                        onRefreshNodes={onRefreshNodes}
+                      />
+                    ))
+                  ) : (
+                    <MacOsCuaPermissionPanel
+                      hubUrl={hubUrl}
+                      node={null}
+                      onRefreshNodes={onRefreshNodes}
+                    />
+                  )}
+                </div>
+              ) : macNodes.length > 0 ? (
+                <details className="v2-settings-expandable" data-testid="settings-macos-nodes-accordion">
+                  <summary className="v2-settings-expandable-summary">
+                    <span>查看已接入 macOS 节点的桌面控制权限 ({macNodes.length} 台)</span>
+                    <ChevronDown size={14} color="var(--text-muted)" />
+                  </summary>
+                  <div className="v2-settings-expandable-body">
+                    {macNodes.map((macNode) => (
+                      <MacOsCuaPermissionPanel
+                        key={macNode.id}
+                        hubUrl={hubUrl}
+                        node={macNode}
+                        compact
+                        onRefreshNodes={onRefreshNodes}
+                      />
+                    ))}
+                  </div>
+                </details>
+              ) : (
+                <section className="v2-settings-card">
+                  <div className="v2-settings-row-title">当前系统无需额外桌面 TCC 授权</div>
+                  <div className="v2-settings-row-desc">
+                    Linux / Windows 节点无需配置 macOS 辅助功能与屏幕录制权限；接入 macOS 节点后可在此按需展开查看授权状态。
+                  </div>
+                </section>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Section 4: 全局硬约束 (INVARIANTS.md) — Full-Height Editor */}
+        {activeSection === "invariants" && (
+          <div className="v2-settings-content-full" data-testid="settings-section-invariants">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", flexShrink: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Shield size={15} color="var(--status-warn)" />
+                <strong style={{ fontSize: 13.5 }}>
+                  全局硬约束与共享技能（<code className="mono" style={{ fontSize: 12.5 }}>global/INVARIANTS.md</code>）
+                </strong>
+              </div>
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                规则将注入全体 Bot 系统提示词，保存需勾选二次确认并通过 Secret Guard 与容量校验。
+              </span>
+            </div>
+            <div style={{ flex: 1, minHeight: 0 }}>
+              <BotKnowledgeEditor
+                hubUrl={hubUrl}
+                botId={null}
+                theme={resolvedTheme}
+                onDirtyChange={(dirty) => {
+                  knowledgeDirtyRef.current = dirty;
+                  onKnowledgeDirtyChange?.(dirty);
                 }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Section 5: 高级与开发者 */}
+        {activeSection === "advanced" && (
+          <div className="v2-settings-content" data-testid="settings-section-advanced">
+            <div className="v2-settings-stack">
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>高级与开发者</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+                  内网更新镜像源、桌面端 Web Bundle 热载与 Hub 生命周期 Hooks 审计。
+                </p>
+              </div>
+
+              {/* Intranet / Custom Update Feed Endpoint (`nous.updaterEndpoint`) */}
+              <section className="v2-settings-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
+                    <Link2 size={15} color="var(--accent-primary)" />
+                    <span>内网更新源地址</span>
+                    <code className="ui-badge mono">nous.updaterEndpoint</code>
+                  </div>
+                  <button type="button" className="ui-btn ui-btn-xs" onClick={onCheckUpdates}>
+                    <Download size={12} />
+                    <span>立即检查更新</span>
+                  </button>
+                </div>
+                <form onSubmit={handleSaveUpdaterEndpoint} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    id="settings-updater-endpoint-input"
+                    aria-label="内网更新源地址 (nous.updaterEndpoint)"
+                    className="ui-input mono"
+                    style={{ flex: 1, minWidth: 240 }}
+                    placeholder="留空使用默认官方源，例如 https://mirror.internal/nous/latest.json"
+                    value={updaterEndpointDraft}
+                    onChange={(e) => setUpdaterEndpointDraft(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="ui-btn ui-btn-primary ui-btn-sm"
+                    disabled={!updaterDirty}
+                  >
+                    <Save size={13} />
+                    <span>保存</span>
+                  </button>
+                  {(savedUpdaterEndpoint || updaterEndpointDraft) && (
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-sm"
+                      onClick={handleResetUpdaterEndpoint}
+                      title="恢复默认更新源"
+                    >
+                      <RotateCcw size={13} />
+                      <span>恢复默认</span>
+                    </button>
+                  )}
+                </form>
+                <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  适用于内网隔离或自托管镜像环境：填入指向 Tauri <code className="mono">latest.json</code> 的 HTTP/HTTPS 地址并持久化到本地{" "}
+                  <code className="mono">nous.updaterEndpoint</code>。
+                </div>
+              </section>
+
+              {/* Desktop Web-Bundle Hot-Reload from Hub (desktop-only) */}
+              {isDesktop && (
+                <section data-testid="web-bundle-hot-reload-card" className="v2-settings-card">
                   <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14, flexWrap: "wrap" }}>
                     <Layers size={15} color="var(--accent-primary)" />
                     <span>前端热载（跟随 Hub 最新界面）</span>
                     {bundleStatus?.source === "hub" && bundleStatus.activeShortId ? (
-                      <span
-                        className="ui-badge ui-badge-ok mono"
-                        title={bundleStatus.activeHubUrl ?? undefined}
-                      >
+                      <span className="ui-badge ui-badge-ok mono" title={bundleStatus.activeHubUrl ?? undefined}>
                         热载 Hub #{bundleStatus.activeShortId}
                       </span>
                     ) : (
@@ -925,384 +1219,105 @@ export function SettingsView({
                       </span>
                     )}
                   </div>
-                </div>
 
-                {bundleStatus?.lastRollbackReason && (
-                  <div
-                    role="alert"
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      gap: 8,
-                      padding: "10px 12px",
-                      borderRadius: "var(--radius-sm)",
-                      background: "rgba(245, 158, 11, 0.1)",
-                      border: "1px solid rgba(245, 158, 11, 0.35)",
-                      color: "var(--status-warn)",
-                      fontSize: 12,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
-                    <div>
-                      <div style={{ fontWeight: 600 }}>已触发自动回滚保护</div>
-                      <div>{bundleStatus.lastRollbackReason}</div>
-                    </div>
-                  </div>
-                )}
-
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ flex: 1, minWidth: 220 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>跟随当前 Hub 自动热载最新前端</div>
-                    <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.5 }}>
-                      默认关闭以保障稳定体验。开启后将在启动或切换 Hub 时自动比对清单、校验全量 SHA-256 并通过本地隔离协议 <code className="mono">nous-app</code> 热切界面（含 10 秒启动看门狗自动回滚）。
-                    </div>
-                  </div>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
-                    <span style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 44, textAlign: "right" }}>
-                      {bundleStatus?.followHub ? "已开启" : "已关闭"}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(bundleStatus?.followHub)}
-                      aria-label="跟随当前 Hub 自动热载最新前端"
-                      disabled={bundleFollowBusy || bundleSyncBusy || bundleResetBusy}
-                      onClick={() => void handleToggleWebBundleFollow()}
-                      style={{
-                        position: "relative",
-                        width: 42,
-                        height: 24,
-                        padding: 0,
-                        borderRadius: 999,
-                        border: "1px solid transparent",
-                        background: bundleStatus?.followHub ? "var(--accent-btn-bg)" : "var(--border-strong)",
-                        opacity: bundleFollowBusy || bundleSyncBusy || bundleResetBusy ? 0.55 : 1,
-                        cursor:
-                          bundleFollowBusy || bundleSyncBusy || bundleResetBusy
-                            ? "not-allowed"
-                            : "pointer",
-                        transition: "background-color 160ms ease",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          position: "absolute",
-                          top: 2,
-                          left: 2,
-                          width: 18,
-                          height: 18,
-                          borderRadius: 999,
-                          background: "#ffffff",
-                          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
-                          transform: bundleStatus?.followHub ? "translateX(18px)" : "translateX(0)",
-                          transition: "transform 160ms ease",
-                        }}
-                      />
-                    </button>
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-primary ui-btn-sm"
-                    disabled={bundleSyncBusy || bundleResetBusy || !hubUrl}
-                    onClick={() => void handleSyncHubWebBundle()}
-                  >
-                    {bundleSyncBusy ? (
-                      <Loader2 size={13} className="spin" />
-                    ) : (
-                      <RefreshCw size={13} />
-                    )}
-                    <span>{bundleSyncBusy ? "同步校验中..." : "立即同步 Hub 前端"}</span>
-                  </button>
-                  {isHotReloadActive && (
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-sm"
-                      disabled={bundleResetBusy || bundleSyncBusy}
-                      onClick={() => void handleResetWebBundle()}
-                    >
-                      <RotateCcw size={13} />
-                      <span>{bundleResetBusy ? "回退中..." : "回退内置前端"}</span>
-                    </button>
-                  )}
-                </div>
-              </section>
-            )}
-
-            {/* macOS Desktop CUA Permission Guide (hidden on Windows/Linux when no macOS nodes) */}
-            {showMacCuaGuide && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {macNodes.length > 0 ? (
-                  macNodes.map((macNode) => (
-                    <MacOsCuaPermissionPanel
-                      key={macNode.id}
-                      hubUrl={hubUrl}
-                      node={macNode}
-                      onRefreshNodes={onRefreshNodes}
-                    />
-                  ))
-                ) : (
-                  <MacOsCuaPermissionPanel
-                    hubUrl={hubUrl}
-                    node={null}
-                    onRefreshNodes={onRefreshNodes}
-                  />
-                )}
-              </div>
-            )}
-
-            {/* Wave 3B: Hub Lifecycle Hooks (Guard + Observer) Read & Audit Card */}
-            <section
-              data-testid="hub-hooks-panel"
-              style={{
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                padding: 18,
-                background: "var(--bg-surface)",
-                boxShadow: "var(--shadow-xs)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
-                  <Activity size={15} color="var(--accent-primary)" />
-                  <span>Hub Lifecycle Hooks</span>
-                  <span className="ui-badge mono">{hooksList.length} hooks</span>
-                  <span className="ui-badge mono">{hookRuns.length} recent runs</span>
-                </div>
-                <button
-                  type="button"
-                  className="ui-btn ui-btn-xs"
-                  disabled={hooksLoading || !hubUrl}
-                  onClick={() => void refreshHooksAndAudit()}
-                >
-                  {hooksLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                  <span>刷新审计</span>
-                </button>
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                Guard Hook 在工具调用与回合提交前同步执行（仅支持单调收紧，不可降级 L2 或绕过 L0）；Observer Hook 异步旁路记录审计，绝不阻塞主链路。
-              </div>
-
-              {hooksList.length === 0 ? (
-                <div
-                  style={{
-                    fontSize: 12,
-                    color: "var(--text-muted)",
-                    padding: "10px 12px",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px dashed var(--border-hairline)",
-                  }}
-                >
-                  当前未注册运行时 Lifecycle Hooks（可通过 <code className="mono">POST /api/v1/hooks</code> 或 CLI <code className="mono">nous hooks list</code> 查看管理）。
-                </div>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {hooksList.map((hook) => (
+                  {bundleStatus?.lastRollbackReason && (
                     <div
-                      key={hook.id}
+                      role="alert"
                       style={{
                         display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
+                        alignItems: "flex-start",
                         gap: 8,
-                        padding: "8px 10px",
+                        padding: "10px 12px",
                         borderRadius: "var(--radius-sm)",
-                        border: "1px solid var(--border-hairline)",
+                        background: "var(--status-warn-bg)",
+                        border: "1px solid color-mix(in srgb, var(--status-warn) 35%, transparent)",
+                        color: "var(--status-warn)",
                         fontSize: 12,
-                        flexWrap: "wrap",
+                        lineHeight: 1.5,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span className="ui-badge mono">{hook.kind}</span>
-                        <strong className="mono">{hook.name || hook.id}</strong>
-                        <span style={{ color: "var(--text-muted)" }}>{hook.events.join(", ")}</span>
-                        {hook.toolPattern && (
-                          <code className="ui-badge mono">tool: {hook.toolPattern}</code>
-                        )}
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span className="ui-badge mono">{hook.timeoutMs}ms</span>
-                        <span className="ui-badge mono">{hook.failPolicy}</span>
-                        <span className={`ui-badge ${hook.enabled ? "ui-badge-ok" : ""}`}>
-                          {hook.enabled ? "enabled" : "disabled"}
-                        </span>
+                      <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <div>
+                        <div style={{ fontWeight: 600 }}>已触发自动回滚保护</div>
+                        <div>{bundleStatus.lastRollbackReason}</div>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                  )}
 
-              {hookRuns.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
-                    最近执行审计（hub_hook_runs）
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 200, overflowY: "auto" }}>
-                    {hookRuns.slice(0, 12).map((run) => (
-                      <div
-                        key={run.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          padding: "6px 10px",
-                          borderRadius: "var(--radius-sm)",
-                          background: "var(--bg-muted, rgba(127, 127, 127, 0.06))",
-                          fontSize: 11.5,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span className="ui-badge mono">{run.outcome}</span>
-                          <code className="mono">{run.eventName}</code>
-                          <span className="mono" style={{ fontWeight: 600 }}>{run.hookId}</span>
-                          {run.toolName && <code className="mono" style={{ color: "var(--text-muted)" }}>{run.toolName}</code>}
-                          {run.reason && <span style={{ color: "var(--text-muted)" }}>· {run.reason}</span>}
-                        </div>
-                        <span className="mono" style={{ color: "var(--text-muted)" }}>{run.durationMs}ms</span>
+                  <div className="v2-settings-row">
+                    <div style={{ flex: 1, minWidth: 220 }}>
+                      <div className="v2-settings-row-title">跟随当前 Hub 自动热载最新前端</div>
+                      <div className="v2-settings-row-desc">
+                        开启后将在启动或切换 Hub 时自动校验 SHA-256 并通过 <code className="mono">nous-app</code> 热切界面（含 10 秒看门狗自动回滚）。
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </section>
-
-            {/* Wave 3B Layer 4 Hard Isolation: Optional Self-Hosted E2EE Relay (STRICTLY HIDDEN on work / intranet_only Hubs) */}
-            {relayStatus?.allowed === true && (
-              <section
-                data-testid="e2ee-relay-panel"
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: "var(--radius-md)",
-                  padding: 18,
-                  background: "var(--bg-surface)",
-                  boxShadow: "var(--shadow-xs)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 12,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14, flexWrap: "wrap" }}>
-                    <Lock size={15} color="var(--accent-primary)" />
-                    <span>Optional Self-Hosted E2EE Relay</span>
-                    <span className={`ui-badge mono ${relayStatus.state === "connected" ? "ui-badge-ok" : ""}`}>
-                      {relayStatus.enabled ? relayStatus.state : "disabled"}
-                    </span>
-                    <span className="ui-badge mono">{relayStatus.portKind}</span>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-xs"
-                      onClick={() => setShowPairPeerForm((v) => !v)}
-                    >
-                      <Plus size={12} />
-                      <span>配对设备</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-xs"
-                      disabled={relayLoading}
-                      onClick={() => void refreshRelayState()}
-                    >
-                      {relayLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                      <span>刷新</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  仅限非工作域（<code className="mono">home</code>）使用的零知识端到端加密中继（Ed25519 + X25519 + AES-256-GCM）。盲中继仅转发密文帧，无法解密任何会话数据。
-                </div>
-
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                    padding: "10px 12px",
-                    borderRadius: "var(--radius-sm)",
-                    border: "1px solid var(--border-hairline)",
-                    fontSize: 12,
-                  }}
-                >
-                  <div>
-                    <span style={{ color: "var(--text-muted)" }}>Relay URL: </span>
-                    <code className="mono">{relayStatus.relayUrl || "未配置 (NullCloudPort)"}</code>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <KeyRound size={12} color="var(--text-muted)" />
-                    <span style={{ color: "var(--text-muted)" }}>Hub Ed25519 Fingerprint: </span>
-                    <code className="mono" style={{ wordBreak: "break-all" }}>
-                      {relayStatus.hubFingerprint || "未启用中继密钥"}
-                    </code>
-                  </div>
-                </div>
-
-                {showPairPeerForm && (
-                  <form
-                    onSubmit={(e) => void handlePairRelayPeer(e)}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      padding: 12,
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px solid var(--border-hairline)",
-                    }}
-                  >
-                    <input
-                      className="ui-input"
-                      placeholder="设备名称（例如 Personal Laptop）"
-                      value={pairLabelDraft}
-                      onChange={(e) => setPairLabelDraft(e.target.value)}
-                    />
-                    <textarea
-                      className="ui-input mono"
-                      rows={3}
-                      placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"
-                      value={pairKeyDraft}
-                      onChange={(e) => setPairKeyDraft(e.target.value)}
-                    />
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button
-                        type="submit"
-                        className="ui-btn ui-btn-primary ui-btn-sm"
-                        disabled={pairingPeer}
-                      >
-                        {pairingPeer ? <Loader2 size={13} className="spin" /> : <KeyRound size={13} />}
-                        <span>保存配对公钥</span>
-                      </button>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+                      <span style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 44, textAlign: "right" }}>
+                        {bundleStatus?.followHub ? "已开启" : "已关闭"}
+                      </span>
                       <button
                         type="button"
-                        className="ui-btn ui-btn-ghost ui-btn-sm"
-                        onClick={() => setShowPairPeerForm(false)}
+                        role="switch"
+                        aria-checked={Boolean(bundleStatus?.followHub)}
+                        aria-label="跟随当前 Hub 自动热载最新前端"
+                        className="v2-settings-toggle"
+                        disabled={bundleFollowBusy || bundleSyncBusy || bundleResetBusy}
+                        onClick={() => void handleToggleWebBundleFollow()}
                       >
-                        取消
+                        <span aria-hidden="true" className="v2-settings-toggle-knob" />
                       </button>
                     </div>
-                  </form>
-                )}
+                  </div>
 
-                {relayPeers.length === 0 ? (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-primary ui-btn-sm"
+                      disabled={bundleSyncBusy || bundleResetBusy || !hubUrl}
+                      onClick={() => void handleSyncHubWebBundle()}
+                    >
+                      {bundleSyncBusy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                      <span>{bundleSyncBusy ? "同步校验中..." : "立即同步 Hub 前端"}</span>
+                    </button>
+                    {isHotReloadActive && (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-sm"
+                        disabled={bundleResetBusy || bundleSyncBusy}
+                        onClick={() => void handleResetWebBundle()}
+                      >
+                        <RotateCcw size={13} />
+                        <span>{bundleResetBusy ? "回退中..." : "回退内置前端"}</span>
+                      </button>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* Hub Lifecycle Hooks Audit Card */}
+              <section data-testid="hub-hooks-panel" className="v2-settings-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
+                    <Activity size={15} color="var(--accent-primary)" />
+                    <span>Hub Lifecycle Hooks</span>
+                    <span className="ui-badge mono">{hooksList.length} hooks</span>
+                    <span className="ui-badge mono">{hookRuns.length} recent runs</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    disabled={hooksLoading || !hubUrl}
+                    onClick={() => void refreshHooksAndAudit()}
+                  >
+                    {hooksLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                    <span>刷新审计</span>
+                  </button>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  Guard Hook 在工具调用与回合提交前同步执行（仅支持单调收紧，不可降级 L2 或绕过 L0）；Observer Hook 异步旁路记录审计，绝不阻塞主链路。
+                </div>
+
+                {hooksList.length === 0 ? (
                   <div
                     style={{
                       fontSize: 12,
@@ -1312,13 +1327,13 @@ export function SettingsView({
                       border: "1px dashed var(--border-hairline)",
                     }}
                   >
-                    暂无已配对远端设备。
+                    当前未注册运行时 Lifecycle Hooks（可通过 <code className="mono">POST /api/v1/hooks</code> 或 CLI <code className="mono">nous hooks list</code> 查看管理）。
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {relayPeers.map((peer) => (
+                    {hooksList.map((hook) => (
                       <div
-                        key={peer.peerId}
+                        key={hook.id}
                         style={{
                           display: "flex",
                           alignItems: "center",
@@ -1331,214 +1346,229 @@ export function SettingsView({
                           flexWrap: "wrap",
                         }}
                       >
-                        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <strong>{peer.label}</strong>
-                            <code className="ui-badge mono">{peer.peerId}</code>
-                            <span className={`ui-badge mono ${peer.status === "active" ? "ui-badge-ok" : ""}`}>
-                              {peer.status}
-                            </span>
-                          </div>
-                          <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                            {peer.fingerprint}
-                          </code>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className="ui-badge mono">{hook.kind}</span>
+                          <strong className="mono">{hook.name || hook.id}</strong>
+                          <span style={{ color: "var(--text-muted)" }}>{hook.events.join(", ")}</span>
+                          {hook.toolPattern && <code className="ui-badge mono">tool: {hook.toolPattern}</code>}
                         </div>
-                        {peer.status === "active" && (
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-xs"
-                            disabled={relayRevokingId === peer.peerId}
-                            onClick={() => void handleRevokeRelayPeer(peer)}
-                          >
-                            {relayRevokingId === peer.peerId ? (
-                              <Loader2 size={12} className="spin" />
-                            ) : (
-                              <Trash2 size={12} />
-                            )}
-                            <span>Revoke</span>
-                          </button>
-                        )}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span className="ui-badge mono">{hook.timeoutMs}ms</span>
+                          <span className="ui-badge mono">{hook.failPolicy}</span>
+                          <span className={`ui-badge ${hook.enabled ? "ui-badge-ok" : ""}`}>
+                            {hook.enabled ? "enabled" : "disabled"}
+                          </span>
+                        </div>
                       </div>
                     ))}
                   </div>
                 )}
+
+                {hookRuns.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                      最近执行审计（hub_hook_runs）
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 200, overflowY: "auto" }}>
+                      {hookRuns.slice(0, 12).map((run) => (
+                        <div
+                          key={run.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "6px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            background: "var(--bg-subtle)",
+                            fontSize: 11.5,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="ui-badge mono">{run.outcome}</span>
+                            <code className="mono">{run.eventName}</code>
+                            <span className="mono" style={{ fontWeight: 600 }}>{run.hookId}</span>
+                            {run.toolName && <code className="mono" style={{ color: "var(--text-muted)" }}>{run.toolName}</code>}
+                            {run.reason && <span style={{ color: "var(--text-muted)" }}>· {run.reason}</span>}
+                          </div>
+                          <span className="mono" style={{ color: "var(--text-muted)" }}>{run.durationMs}ms</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </section>
-            )}
 
-            {/* Appearance & Desktop Preferences */}
-            <section
-              style={{
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                padding: 18,
-                background: "var(--bg-surface)",
-                boxShadow: "var(--shadow-xs)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 16,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 650, fontSize: 14 }}>界面外观主题</div>
-                  <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 2 }}>
-                    支持浅色、深色或自动跟随操作系统外观（当前生效：{resolvedTheme === "dark" ? "深色" : "浅色"}）。
-                  </div>
-                </div>
-                {/* Segmented Control (P1-16) */}
-                <div className="nous-segmented" role="radiogroup" aria-label="界面外观主题">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={themePreference === "light"}
-                    className="nous-segmented-item"
-                    data-active={themePreference === "light"}
-                    onClick={() => onChangeThemePreference("light")}
-                  >
-                    <Sun size={13} />
-                    <span>浅色</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={themePreference === "dark"}
-                    className="nous-segmented-item"
-                    data-active={themePreference === "dark"}
-                    onClick={() => onChangeThemePreference("dark")}
-                  >
-                    <Moon size={13} />
-                    <span>深色</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={themePreference === "system"}
-                    className="nous-segmented-item"
-                    data-active={themePreference === "system"}
-                    onClick={() => onChangeThemePreference("system")}
-                  >
-                    <Monitor size={13} />
-                    <span>跟随系统</span>
-                  </button>
-                </div>
-              </div>
-
-              {isDesktop && (
-                <div
-                  style={{
-                    borderTop: "1px solid var(--border-hairline)",
-                    paddingTop: 14,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 650, fontSize: 14, display: "flex", alignItems: "center", gap: 7 }}>
-                      <Power size={15} color="var(--accent-primary)" />
-                      <span>开机自动启动 Nous 桌面端</span>
+              {/* Layer 4 Hard Isolation: Optional Self-Hosted E2EE Relay (STRICTLY HIDDEN on work / intranet_only Hubs) */}
+              {relayStatus?.allowed === true && (
+                <section data-testid="e2ee-relay-panel" className="v2-settings-card">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14, flexWrap: "wrap" }}>
+                      <Lock size={15} color="var(--accent-primary)" />
+                      <span>Optional Self-Hosted E2EE Relay</span>
+                      <span className={`ui-badge mono ${relayStatus.state === "connected" ? "ui-badge-ok" : ""}`}>
+                        {relayStatus.enabled ? relayStatus.state : "disabled"}
+                      </span>
+                      <span className="ui-badge mono">{relayStatus.portKind}</span>
                     </div>
-                    <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 2 }}>
-                      登录操作系统后在后台静默就绪，随时接收 L2 审批通知与快速唤出。
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-xs"
+                        onClick={() => setShowPairPeerForm((v) => !v)}
+                      >
+                        <Plus size={12} />
+                        <span>配对设备</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-xs"
+                        disabled={relayLoading}
+                        onClick={() => void refreshRelayState()}
+                      >
+                        {relayLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                        <span>刷新</span>
+                      </button>
                     </div>
                   </div>
-                  {/* Standard accessible Toggle Switch (PR-C-6) */}
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
-                    <span style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 44, textAlign: "right" }}>
-                      {autostart === null ? "检测中..." : autostart ? "已开启" : "已关闭"}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={Boolean(autostart)}
-                      aria-label="开机自动启动 Nous 桌面端"
-                      disabled={autostart === null || autostartBusy}
-                      onClick={() => void handleToggleAutostart()}
+
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                    仅限非工作域（<code className="mono">home</code>）使用的零知识端到端加密中继（Ed25519 + X25519 + AES-256-GCM）。盲中继仅转发密文帧，无法解密任何会话数据。
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--border-hairline)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div>
+                      <span style={{ color: "var(--text-muted)" }}>Relay URL: </span>
+                      <code className="mono">{relayStatus.relayUrl || "未配置 (NullCloudPort)"}</code>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <KeyRound size={12} color="var(--text-muted)" />
+                      <span style={{ color: "var(--text-muted)" }}>Hub Ed25519 Fingerprint: </span>
+                      <code className="mono" style={{ wordBreak: "break-all" }}>
+                        {relayStatus.hubFingerprint || "未启用中继密钥"}
+                      </code>
+                    </div>
+                  </div>
+
+                  {showPairPeerForm && (
+                    <form
+                      onSubmit={(e) => void handlePairRelayPeer(e)}
                       style={{
-                        position: "relative",
-                        width: 42,
-                        height: 24,
-                        padding: 0,
-                        borderRadius: 999,
-                        border: "1px solid transparent",
-                        background: autostart ? "var(--accent-btn-bg)" : "var(--border-strong)",
-                        opacity: autostart === null || autostartBusy ? 0.55 : 1,
-                        cursor: autostart === null || autostartBusy ? "not-allowed" : "pointer",
-                        transition: "background-color 160ms ease",
-                        flexShrink: 0,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                        padding: 12,
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
                       }}
                     >
-                      <span
-                        aria-hidden="true"
-                        style={{
-                          position: "absolute",
-                          top: 2,
-                          left: 2,
-                          width: 18,
-                          height: 18,
-                          borderRadius: 999,
-                          background: "#ffffff",
-                          boxShadow: "0 1px 3px rgba(0, 0, 0, 0.25)",
-                          transform: autostart ? "translateX(18px)" : "translateX(0)",
-                          transition: "transform 160ms ease",
-                        }}
+                      <input
+                        className="ui-input"
+                        placeholder="设备名称（例如 Personal Laptop）"
+                        value={pairLabelDraft}
+                        onChange={(e) => setPairLabelDraft(e.target.value)}
                       />
-                    </button>
-                  </div>
-                </div>
-              )}
-            </section>
-          </div>
-        </div>
-      )}
+                      <textarea
+                        className="ui-input mono"
+                        rows={3}
+                        placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"
+                        value={pairKeyDraft}
+                        onChange={(e) => setPairKeyDraft(e.target.value)}
+                      />
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm" disabled={pairingPeer}>
+                          {pairingPeer ? <Loader2 size={13} className="spin" /> : <KeyRound size={13} />}
+                          <span>保存配对公钥</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-sm"
+                          onClick={() => setShowPairPeerForm(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
-      {/* Sub-Tab 2: Full-Height Global INVARIANTS.md Editor — ZERO 480px nested scroll trap (PR-C-6) */}
-      {subTab === "invariants" && (
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            overflow: "hidden",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-            padding: "14px 18px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", flexShrink: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Shield size={15} color="var(--status-warn)" />
-              <strong style={{ fontSize: 13.5 }}>
-                全局硬约束与共享技能（<code className="mono" style={{ fontSize: 12.5 }}>global/INVARIANTS.md</code>）
-              </strong>
+                  {relayPeers.length === 0 ? (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: "var(--text-muted)",
+                        padding: "10px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px dashed var(--border-hairline)",
+                      }}
+                    >
+                      暂无已配对远端设备。
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      {relayPeers.map((peer) => (
+                        <div
+                          key={peer.peerId}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "8px 10px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            fontSize: 12,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <strong>{peer.label}</strong>
+                              <code className="ui-badge mono">{peer.peerId}</code>
+                              <span className={`ui-badge mono ${peer.status === "active" ? "ui-badge-ok" : ""}`}>
+                                {peer.status}
+                              </span>
+                            </div>
+                            <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                              {peer.fingerprint}
+                            </code>
+                          </div>
+                          {peer.status === "active" && (
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn-xs"
+                              disabled={relayRevokingId === peer.peerId}
+                              onClick={() => void handleRevokeRelayPeer(peer)}
+                            >
+                              {relayRevokingId === peer.peerId ? (
+                                <Loader2 size={12} className="spin" />
+                              ) : (
+                                <Trash2 size={12} />
+                              )}
+                              <span>Revoke</span>
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
             </div>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              规则将注入全体 Bot 系统提示词，保存需勾选二次确认并通过 Secret Guard 与容量校验。
-            </span>
           </div>
-          <div style={{ flex: 1, minHeight: 0 }}>
-            <BotKnowledgeEditor
-              hubUrl={hubUrl}
-              botId={null}
-              theme={resolvedTheme}
-              onDirtyChange={(dirty) => {
-                knowledgeDirtyRef.current = dirty;
-                onKnowledgeDirtyChange?.(dirty);
-              }}
-            />
-          </div>
+        )}
         </div>
-      )}
+      </div>
     </div>
   );
 }

@@ -32,7 +32,7 @@ function mergeVaryOrigin(existing: string | null): string {
  * (`/health`, `/mcp/v1/sessions/:sessionId`, `POST/DELETE /api/v1/auth/session`,
  * `POST /api/v1/webhooks/:channelId`), `/api/v1/*` JSON gzip compression
  * (exempting `/api/v1/web-bundle/file`), and mandatory `/api/v1/*` control-plane auth
- * (exempting signed `GET /api/v1/artifacts/:id?token=...`).
+ * (exempting signed `GET`/`HEAD /api/v1/artifacts/:id?token=...`).
  */
 export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): void {
   app.onError((err, c) => {
@@ -76,10 +76,10 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
         c.header("Access-Control-Allow-Origin", allowedOrigin);
         c.header("Access-Control-Allow-Credentials", "true");
         c.header("Vary", "Origin");
-        c.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+        c.header("Access-Control-Allow-Methods", "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS");
         c.header(
           "Access-Control-Allow-Headers",
-          "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename",
+          "content-type,authorization,idempotency-key,x-caller-id,x-session-id,x-filename,range",
         );
         if (c.req.method === "OPTIONS") {
           return c.body(null, 204);
@@ -304,9 +304,9 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
   // Mandatory control-plane authentication for all remaining /api/v1/* endpoints
   app.use("/api/v1/*", async (c, next) => {
     const reqPath = c.req.path;
-    // Signed artifact download URLs carry their own short-lived HMAC query token
+    // Signed artifact download/media URLs carry their own short-lived HMAC query token
     if (
-      c.req.method === "GET" &&
+      (c.req.method === "GET" || c.req.method === "HEAD") &&
       /^\/api\/v1\/artifacts\/[^/]+$/.test(reqPath) &&
       Boolean(c.req.query("token"))
     ) {

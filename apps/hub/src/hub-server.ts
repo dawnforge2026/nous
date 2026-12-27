@@ -568,8 +568,23 @@ export class HubServer {
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
         wakeAffectedBatchParents: (affected) => services.delegation.wakeAffectedBatchParents(affected),
+        onNodeReconciledRuns: (nodeId, retiredRuns) => {
+          const candidateSessionIds = new Set<string>(retiredRuns.map((r) => r.sessionId));
+          for (const sid of this.orchestrator.listSessionsWithPendingSteerRecoveries()) {
+            const s = this.orchestrator.getSession(sid);
+            if (s && s.nodeId === nodeId) {
+              candidateSessionIds.add(sid);
+            }
+          }
+          for (const sid of candidateSessionIds) {
+            void services.outboxAndEvents.drainPendingSteerRecoveriesIfIdle(sid);
+          }
+        },
       },
     });
+    this.tools.setNodeApprovalRulesProvider((nodeId) =>
+      this.rawNodeBridge.getNodeApprovalRules?.(nodeId),
+    );
 
     // Delegate bridge calls through HubServer public methods so external spies/stubs on HubServer stay honored
     this.nodeBridge = {

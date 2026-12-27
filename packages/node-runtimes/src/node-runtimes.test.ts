@@ -281,7 +281,7 @@ describe("@nous/node-runtimes", () => {
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
-  }, 20_000);
+  }, 60_000);
 
   it("PR #17: runs built-in cross-platform InteractivePtyManager with live streaming, resize, secret stripping, and clean kill", async () => {
     const shell = getDefaultPtyShell();

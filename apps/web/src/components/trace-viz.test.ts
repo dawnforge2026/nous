@@ -645,20 +645,15 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     expect(zeroLayout.botShares).toHaveLength(3);
   });
 
-  it("computeCollaborationGraphLayout groups hosts cleanly with zero compact overflow and valid edges", () => {
+  it("computeCollaborationGraphLayout arranges topological depth layers cleanly with zero compact overflow and valid edges", () => {
     const trace = makeSampleTrace();
 
     const compact = computeCollaborationGraphLayout(trace, "compact", 360);
     expect(compact.width).toBe(360);
-    expect(compact.hosts).toHaveLength(2);
-    expect(compact.hosts.map((h) => h.hostId)).toEqual(["node-host-a", "node-host-b"]);
+    expect(compact.layers.map((l) => l.depth)).toEqual([0, 1]);
     expect(compact.nodes).toHaveLength(3);
     expect(compact.edges).toHaveLength(2);
     // Zero horizontal overflow inside 360px right inspector pane
-    for (const h of compact.hosts) {
-      expect(h.x).toBeGreaterThanOrEqual(0);
-      expect(h.x + h.width).toBeLessThanOrEqual(compact.width);
-    }
     for (const n of compact.nodes) {
       expect(n.x).toBeGreaterThanOrEqual(0);
       expect(n.x + n.width).toBeLessThanOrEqual(compact.width);
@@ -671,9 +666,9 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     }
 
     const expanded = computeCollaborationGraphLayout(trace, "expanded", 680);
-    expect(expanded.hosts).toHaveLength(2);
-    // Multi-host expanded layout places Host A left of Host B
-    expect(expanded.hosts[0]!.x).toBeLessThan(expanded.hosts[1]!.x);
+    expect(expanded.layers.map((l) => l.depth)).toEqual([0, 1]);
+    // Expanded layered DAG places L0 Root strictly left of L1 Workers
+    expect(expanded.layers[0]!.x).toBeLessThan(expanded.layers[1]!.x);
     expect(expanded.edges).toHaveLength(2);
   });
 
@@ -829,9 +824,8 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     }
   });
 
-  it("FE-R2-P1-2 & P2 Visual: TaskCollaborationGraph stacks cleanly <520px, avoids SVG scaling mismatch, and clears host headers", () => {
+  it("FE-R2-P1-2 & P2 Visual: TaskCollaborationGraph stacks cleanly <520px, avoids SVG scaling mismatch, and keeps edges clear of cards", () => {
     const trace = makeSampleTrace();
-    // Use realistic host label to verify vertical arc clearance over host header pill
     trace.bots[1]!.nodeName = "Ubuntu DevBox";
     trace.bots[2]!.nodeName = "Ubuntu DevBox";
 
@@ -840,18 +834,14 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     const narrowExpanded = computeCollaborationGraphLayout(trace, "expanded", 443);
     expect(narrowExpanded.mode).toBe("compact");
     expect(narrowExpanded.width).toBe(443);
-    expect(narrowExpanded.hosts).toHaveLength(2);
-    expect(narrowExpanded.hosts[0]!.y).toBeLessThan(narrowExpanded.hosts[1]!.y);
-    for (const h of narrowExpanded.hosts) {
-      expect(h.x).toBeGreaterThanOrEqual(0);
-      expect(h.x + h.width).toBeLessThanOrEqual(443);
-    }
+    expect(narrowExpanded.layers).toHaveLength(2);
+    expect(narrowExpanded.layers[0]!.y).toBeLessThan(narrowExpanded.layers[1]!.y);
     for (const n of narrowExpanded.nodes) {
       expect(n.x).toBeGreaterThanOrEqual(0);
       expect(n.x + n.width).toBeLessThanOrEqual(443);
     }
 
-    // Verify blue delegation & green report arcs never cross Host 1's header pill band in vertical-stacked layouts
+    // Verify all cubic Bezier paths are valid and edge badges never land inside any Bot card
     const parseCubic = (d: string) => {
       const m = /^M\s*([-\d.]+)\s+([-\d.]+)\s+C\s*([-\d.]+)\s+([-\d.]+),\s*([-\d.]+)\s+([-\d.]+),\s*([-\d.]+)\s+([-\d.]+)$/.exec(
         d.trim(),
@@ -859,29 +849,20 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
       expect(m).not.toBeNull();
       return m!.slice(1).map(Number) as [number, number, number, number, number, number, number, number];
     };
-    const evalCubic = (p0: number, p1: number, p2: number, p3: number, t: number) => {
-      const u = 1 - t;
-      return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
-    };
 
     for (const testWidth of [360, 443]) {
       const layout = computeCollaborationGraphLayout(trace, "expanded", testWidth);
-      const targetHost = layout.hosts[1]!;
-      const pillRight = estimateHostHeaderPillRight(targetHost);
-      const pillTop = targetHost.y + 4;
-      const pillBottom = targetHost.y + 27;
-
       for (const edge of layout.edges) {
         for (const pathStr of [edge.delegationPath, edge.reportPath].filter((p): p is string => Boolean(p))) {
-          const [x0, y0, c1x, c1y, c2x, c2y, x3, y3] = parseCubic(pathStr);
-          for (let step = 0; step <= 40; step++) {
-            const t = step / 40;
-            const px = evalCubic(x0, c1x, c2x, x3, t);
-            const py = evalCubic(y0, c1y, c2y, y3, t);
-            if (py >= pillTop && py <= pillBottom) {
-              expect(px).toBeGreaterThan(pillRight);
-            }
-          }
+          parseCubic(pathStr);
+        }
+        for (const n of layout.nodes) {
+          const inside =
+            edge.badgeX > n.x &&
+            edge.badgeX < n.x + n.width &&
+            edge.badgeY > n.y &&
+            edge.badgeY < n.y + n.height;
+          expect(inside).toBe(false);
         }
       }
     }
@@ -893,20 +874,17 @@ describe("v0.7.2b trace-viz helpers & layout engines", () => {
     expect(svgMatch![0]).not.toContain('maxWidth: "100%"');
     expect(source).toContain('overflowX: "auto"');
 
-    // R3-P2: 3 hosts rendered at medium width (560px, 520..680px range) wrap to 2 columns and NEVER produce negative host.x or right clipping
+    // R3-P2: 3 bots rendered at medium width (560px) never produce negative node.x or right clipping
     const threeHostTrace = makeSampleTrace();
     threeHostTrace.bots[2]!.nodeId = "node_win";
     threeHostTrace.bots[2]!.nodeName = "Win DevBox";
     const medLayout = computeCollaborationGraphLayout(threeHostTrace, "expanded", 560);
     expect(medLayout.mode).toBe("expanded");
-    expect(medLayout.hosts).toHaveLength(3);
-    for (const h of medLayout.hosts) {
-      expect(h.x).toBeGreaterThanOrEqual(0);
-      expect(h.x + h.width).toBeLessThanOrEqual(medLayout.width);
-    }
+    expect(medLayout.nodes).toHaveLength(3);
     for (const n of medLayout.nodes) {
       expect(n.x).toBeGreaterThanOrEqual(0);
       expect(n.x + n.width).toBeLessThanOrEqual(medLayout.width);
     }
+    expect(estimateHostHeaderPillRight({ hostId: "h", label: "Ubuntu", botCount: 1, x: 0, y: 0, width: 200, height: 100 })).toBeGreaterThan(40);
   });
 });

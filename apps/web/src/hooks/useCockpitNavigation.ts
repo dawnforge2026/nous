@@ -7,10 +7,206 @@ import {
   type MainRoute,
   type SidebarSection,
 } from "../lib/app-routing.js";
+import {
+  invokeOpenRouteWindow,
+  isValidPopoutHashRoute,
+} from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorTab } from "../components/RightInspector.js";
 import type { BotHubSubTab } from "../views/BotHubView.js";
+
+export const OPEN_SPLIT_SESSION_EVENT = "nous:open-split-session";
+export const CLOSE_SPLIT_SESSION_EVENT = "nous:close-split-session";
+export const SPLIT_PANEL_RATIO_STORAGE_KEY = "nous.split.panelRatio.v1";
+export const SPLIT_VIEW_MIN_WIDTH_PX = 980;
+export const DEFAULT_SPLIT_PANEL_RATIO = 50;
+export const MIN_SPLIT_PANEL_RATIO = 30;
+export const MAX_SPLIT_PANEL_RATIO = 70;
+
+export type SplitFocusPane = "primary" | "secondary";
+
+export interface SplitSessionState {
+  primarySessionId: string | null;
+  splitSessionId: string | null;
+  activePane: SplitFocusPane;
+}
+
+export type SplitSessionAction =
+  | { type: "open"; sessionId: string }
+  | { type: "close" }
+  | { type: "swap" }
+  | { type: "promote" }
+  | { type: "focus"; pane: SplitFocusPane }
+  | { type: "sync_primary"; primarySessionId: string | null };
+
+/**
+ * Pure state machine for Dual-Pane Split Conversation View with strict self-split guard.
+ */
+export function reduceSplitSessionState(
+  state: SplitSessionState,
+  action: SplitSessionAction,
+): SplitSessionState {
+  switch (action.type) {
+    case "open": {
+      const nextId = action.sessionId.trim();
+      if (!nextId) return state;
+      if (state.primarySessionId && nextId === state.primarySessionId) {
+        return state;
+      }
+      return {
+        ...state,
+        splitSessionId: nextId,
+        activePane: "secondary",
+      };
+    }
+    case "close": {
+      if (!state.splitSessionId && state.activePane === "primary") return state;
+      return {
+        ...state,
+        splitSessionId: null,
+        activePane: "primary",
+      };
+    }
+    case "swap": {
+      if (
+        !state.primarySessionId ||
+        !state.splitSessionId ||
+        state.primarySessionId === state.splitSessionId
+      ) {
+        return state;
+      }
+      return {
+        primarySessionId: state.splitSessionId,
+        splitSessionId: state.primarySessionId,
+        activePane: state.activePane === "primary" ? "secondary" : "primary",
+      };
+    }
+    case "promote": {
+      if (!state.splitSessionId) return state;
+      return {
+        primarySessionId: state.splitSessionId,
+        splitSessionId: null,
+        activePane: "primary",
+      };
+    }
+    case "focus": {
+      if (action.pane === "secondary" && !state.splitSessionId) {
+        return state.activePane === "primary" ? state : { ...state, activePane: "primary" };
+      }
+      if (state.activePane === action.pane) return state;
+      return { ...state, activePane: action.pane };
+    }
+    case "sync_primary": {
+      const nextPrimary = action.primarySessionId?.trim() || null;
+      if (!nextPrimary) {
+        return {
+          primarySessionId: null,
+          splitSessionId: null,
+          activePane: "primary",
+        };
+      }
+      if (state.splitSessionId && state.splitSessionId === nextPrimary) {
+        return {
+          primarySessionId: nextPrimary,
+          splitSessionId: null,
+          activePane: "primary",
+        };
+      }
+      if (state.primarySessionId === nextPrimary) return state;
+      return {
+        ...state,
+        primarySessionId: nextPrimary,
+      };
+    }
+  }
+}
+
+export function clampSplitPanelRatio(pct: number): number {
+  if (!Number.isFinite(pct)) return DEFAULT_SPLIT_PANEL_RATIO;
+  return Math.max(MIN_SPLIT_PANEL_RATIO, Math.min(MAX_SPLIT_PANEL_RATIO, Math.round(pct)));
+}
+
+export function readSavedSplitPanelRatio(): number {
+  if (typeof localStorage === "undefined") return DEFAULT_SPLIT_PANEL_RATIO;
+  try {
+    const raw = localStorage.getItem(SPLIT_PANEL_RATIO_STORAGE_KEY);
+    if (!raw) return DEFAULT_SPLIT_PANEL_RATIO;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_SPLIT_PANEL_RATIO;
+    return clampSplitPanelRatio(parsed);
+  } catch {
+    return DEFAULT_SPLIT_PANEL_RATIO;
+  }
+}
+
+export function saveSplitPanelRatio(pct: number): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(SPLIT_PANEL_RATIO_STORAGE_KEY, String(clampSplitPanelRatio(pct)));
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
+export function dispatchOpenSplitSession(sessionId: string): void {
+  const trimmed = sessionId.trim();
+  if (!trimmed || typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<{ sessionId: string }>(OPEN_SPLIT_SESSION_EVENT, {
+      detail: { sessionId: trimmed },
+    }),
+  );
+}
+
+export function dispatchCloseSplitSession(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(CLOSE_SPLIT_SESSION_EVENT));
+}
+
+export interface PopoutRouteWindowResult {
+  ok: boolean;
+  mode: "tauri" | "web" | "unavailable";
+}
+
+/**
+ * Opens a cockpit hash route in an independent native Tauri window (`open_route_window`)
+ * via the shared guarded bridge when running inside Tauri Desktop, or falls back to
+ * `window.open(...)` in Web mode. Rejects unsafe/non-SPA routes before opening any window.
+ */
+export async function triggerPopoutRouteWindow(
+  hashRoute: string,
+  title?: string,
+): Promise<PopoutRouteWindowResult> {
+  if (typeof window === "undefined") {
+    return { ok: false, mode: "unavailable" };
+  }
+  const trimmedRoute = hashRoute.trim();
+  const normalizedHash = trimmedRoute.startsWith("#")
+    ? trimmedRoute
+    : `#${trimmedRoute.startsWith("/") ? "" : "/"}${trimmedRoute}`;
+  if (!isValidPopoutHashRoute(normalizedHash)) {
+    return { ok: false, mode: "unavailable" };
+  }
+  const cleanTitle = title?.trim() || undefined;
+
+  const tauriRes = await invokeOpenRouteWindow(normalizedHash, cleanTitle);
+  if (tauriRes.ok) {
+    return { ok: true, mode: "tauri" };
+  }
+
+  if (typeof window.open === "function") {
+    const targetUrl = `${window.location.origin}${window.location.pathname}${normalizedHash}`;
+    const opened = window.open(
+      targetUrl,
+      "_blank",
+      "noopener,noreferrer,width=1280,height=840",
+    );
+    return { ok: opened !== null, mode: "web" };
+  }
+
+  return { ok: false, mode: "unavailable" };
+}
 
 export function useCockpitNavigation(params: {
   setSidebarHidden: Dispatch<SetStateAction<boolean>>;

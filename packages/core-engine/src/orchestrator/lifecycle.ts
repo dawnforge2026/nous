@@ -204,6 +204,19 @@ export class LifecycleReportService {
     return rows.map((r) => this.mapLifecycleReportRow(r));
   }
 
+  public hasUnconsumedLifecycleReportForSession(sessionId: string): boolean {
+    const row = this.ctx.coreDb.db
+      .prepare(
+        `SELECT 1 AS ok FROM pending_lifecycle_reports
+         WHERE consumed_at IS NULL
+           AND origin_session_id = ?
+           AND status IN ('pending', 'succeeded', 'rolled_back', 'failed')
+         LIMIT 1`,
+      )
+      .get(sessionId) as { ok?: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
   public updatePendingLifecycleReport(
     id: string,
     patch: {

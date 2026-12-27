@@ -157,13 +157,11 @@ describe("@nous/web Wave B1: Universal File Preview & Built-in Webpage Preview T
     expect(html).not.toMatch(/data-file-preview="[^"]+"[^>]*target="_blank"/);
     expect(html).not.toContain("javascript:alert");
 
-    // localhost dev link opens in-app with one click + external-open icon button
+    // localhost dev link and external https link render cleanly without jumping hover pills
     expect(html).toContain('href="http://localhost:5173/dashboard"');
-    expect(html).toContain('data-testid="md-open-external-btn"');
-
-    // external https link keeps safe target="_blank" AND provides inline Web Preview button
     expect(html).toContain('href="https://docs.example.com/guide"');
-    expect(html).toContain('data-testid="md-web-preview-btn"');
+    expect(html).not.toContain('data-testid="md-open-external-btn"');
+    expect(html).not.toContain('data-testid="md-web-preview-btn"');
 
     // Web preview dispatch encoding/decoding roundtrip and safety
     expect(isLocalDevPreviewUrl("http://localhost:3000/test")).toBe(true);

@@ -81,11 +81,11 @@ describe("@nous/core-engine SQLite v22: session_completion_callbacks, rollover m
 
     const coreDb = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(22);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(22);
       const meta = coreDb.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("22");
+      expect(Number(meta.value)).toBeGreaterThanOrEqual(22);
       expect(coreDb.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       coreDb.close();
@@ -582,6 +582,77 @@ describe("@nous/core-engine SQLite v22: session_completion_callbacks, rollover m
       const cbAfterProgress = orch.getSessionCompletionCallback(cb.id)!;
       expect(cbAfterProgress.terminalSentAt).toBeNull();
       expect(cbAfterProgress.callbackToken).toBe("extcb_keep_alive_token");
+
+      // 9. Forced progress callback MUST NOT be dropped when an earlier non-terminal progress
+      //    callback is currently inflight; OutboxService serializes delivery per session, while a
+      //    queued/inflight terminal callback still blocks any forced progress ping.
+      const claimedFirst = orch.claimPendingOutbox("channel", 10, 11_060);
+      expect(claimedFirst).toHaveLength(1);
+      expect(claimedFirst[0]!.id).toBe(forcedProg[0]!);
+      expect(claimedFirst[0]!.status).toBe("inflight");
+
+      // Non-forced progress still skips while prior progress is inflight
+      expect(
+        orch.enqueueFederationProgressCallbacksIfDue({
+          sessionId: parent.id,
+          generation: 1,
+          stepCount: 3,
+          minIntervalMs: 0,
+          now: 11_070,
+        }),
+      ).toEqual([]);
+
+      // Forced progress enqueues cleanly behind the inflight progress callback
+      const forcedBehindInflight = orch.enqueueFederationProgressCallbacksIfDue({
+        sessionId: parent.id,
+        generation: 1,
+        stepCount: 3,
+        summary: "Turn 1 complete: waiting for ChildBot QA verdict.",
+        minIntervalMs: 0,
+        force: true,
+        now: 11_080,
+      });
+      expect(forcedBehindInflight).toHaveLength(1);
+
+      // Per-session barrier holds the newly queued progress until the inflight one finishes
+      expect(orch.claimPendingOutbox("channel", 10, 11_090)).toEqual([]);
+      orch.markOutboxDone(claimedFirst[0]!.id);
+
+      const claimedSecond = orch.claimPendingOutbox("channel", 10, 11_100);
+      expect(claimedSecond).toHaveLength(1);
+      expect(claimedSecond[0]!.id).toBe(forcedBehindInflight[0]!);
+      expect(claimedSecond[0]!.payload).toMatchObject({
+        callbackId: cb.id,
+        terminal: false,
+        body: {
+          status: "running",
+          stepCount: 3,
+          summary: "Turn 1 complete: waiting for ChildBot QA verdict.",
+        },
+      });
+      orch.markOutboxDone(claimedSecond[0]!.id);
+
+      // Once a terminal callback is queued/inflight, even force: true must NEVER enqueue progress
+      const termIds = orch.enqueueFederationTerminalCallbacksForSession({
+        sessionId: parent.id,
+        generation: 1,
+        status: "completed",
+        stepCount: 4,
+        summary: "Final turn done",
+        now: 11_200,
+      });
+      expect(termIds).toHaveLength(1);
+      expect(
+        orch.enqueueFederationProgressCallbacksIfDue({
+          sessionId: parent.id,
+          generation: 1,
+          stepCount: 4,
+          summary: "Should not queue after terminal",
+          minIntervalMs: 0,
+          force: true,
+          now: 11_210,
+        }),
+      ).toEqual([]);
     } finally {
       coreDb.close();
     }

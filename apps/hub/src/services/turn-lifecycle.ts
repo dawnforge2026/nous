@@ -478,11 +478,9 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
 
       const stored = this.ctx.artifacts.getMeta(artifactId);
       if (stored) {
-        const downloadUrl =
-          providedUrl ??
-          (baseUrl
-            ? `${baseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(this.ctx.artifacts.signToken(stored.id))}`
-            : undefined);
+        const downloadUrl = baseUrl
+          ? `${baseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(this.ctx.artifacts.signToken(stored.id))}`
+          : providedUrl;
         resolved.push(
           ArtifactRefSchema.parse({
             artifactId: stored.id,

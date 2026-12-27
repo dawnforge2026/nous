@@ -569,4 +569,118 @@ describe("@nous/hub Wave A4: Dynamic Workspaces/Worktree Binding, Diff BaseRef, 
     expect(imgRes2.status).toBe(200);
     expect(Buffer.from(await imgRes2.arrayBuffer()).equals(pngBytes2)).toBe(true);
   });
+
+  it("Wave 3.3: ArtifactStore defaults to 24h TTL, GET /artifacts/:id supports Hub auth fallback, /sign & /refresh-urls mint fresh URLs, and resolveTurnArtifacts always re-signs stale client URLs", async () => {
+    const { hub, info, headers } = await startHub();
+    const apiToken = hub.apiToken;
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+    const stored = hub.artifacts.put({ data: pngBytes, mimeType: "image/png" });
+
+    // 1. Default signToken TTL is 24 hours (not 5 minutes)
+    const beforeSign = Date.now();
+    const defaultToken = hub.artifacts.signToken(stored.id);
+    const expMs = Number(defaultToken.split(".")[0]);
+    expect(expMs - beforeSign).toBeGreaterThanOrEqual(23.5 * 60 * 60_000);
+    expect(expMs - beforeSign).toBeLessThanOrEqual(24.5 * 60 * 60_000);
+    expect(hub.artifacts.verifyToken(stored.id, defaultToken)).toBe(true);
+
+    // 2. Expired token without Hub auth -> strictly 401
+    const expiredToken = hub.artifacts.signToken(stored.id, -60_000);
+    const expiredUrl = `${info.baseUrl}/api/v1/artifacts/${stored.id}?token=${expiredToken}`;
+    expect((await fetch(expiredUrl)).status).toBe(401);
+    expect((await fetch(`${info.baseUrl}/api/v1/artifacts/${stored.id}`)).status).toBe(401);
+
+    // 3. Expired or missing token WITH Hub Bearer auth -> 200 fallback
+    const authedNoToken = await fetch(`${info.baseUrl}/api/v1/artifacts/${stored.id}`, { headers });
+    expect(authedNoToken.status).toBe(200);
+    expect(Buffer.from(await authedNoToken.arrayBuffer()).equals(pngBytes)).toBe(true);
+
+    const authedExpiredToken = await fetch(expiredUrl, { headers });
+    expect(authedExpiredToken.status).toBe(200);
+
+    // 4. Valid HttpOnly session cookie fallback
+    const loginRes = await fetch(`${info.baseUrl}/api/v1/auth/session`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: apiToken }),
+    });
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get("set-cookie") ?? "";
+    const cookiePair = setCookie.split(";")[0] ?? "";
+    expect(cookiePair).toContain("nous_session=");
+    const cookieAuthed = await fetch(expiredUrl, { headers: { cookie: cookiePair } });
+    expect(cookieAuthed.status).toBe(200);
+
+    // 5. GET /api/v1/artifacts/:id/sign & POST /api/v1/artifacts/refresh-urls
+    expect((await fetch(`${info.baseUrl}/api/v1/artifacts/${stored.id}/sign`)).status).toBe(401);
+    const signRes = await fetch(`${info.baseUrl}/api/v1/artifacts/${stored.id}/sign`, { headers });
+    expect(signRes.status).toBe(200);
+    const signJson = (await signRes.json()) as { artifactId: string; downloadUrl: string };
+    expect(signJson.artifactId).toBe(stored.id);
+    expect(signJson.downloadUrl).not.toBe(expiredUrl);
+    expect((await fetch(signJson.downloadUrl)).status).toBe(200);
+
+    const refreshRes = await fetch(`${info.baseUrl}/api/v1/artifacts/refresh-urls`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ artifactIds: [stored.id, "art_missing"] }),
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshJson = (await refreshRes.json()) as {
+      urls: Record<string, { downloadUrl: string } | null>;
+    };
+    expect(refreshJson.urls[stored.id]?.downloadUrl).toContain(`/api/v1/artifacts/${stored.id}?token=`);
+    expect(refreshJson.urls.art_missing).toBeNull();
+    expect((await fetch(refreshJson.urls[stored.id]!.downloadUrl)).status).toBe(200);
+
+    // 6. POST /api/v1/sessions/:id/turns always re-signs stale/expired client downloadUrl!
+    hub.orchestrator.upsertNode({
+      id: "node-w33-art",
+      name: "Node W33",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-w33-art",
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+      status: "online",
+    });
+    const bot = hub.orchestrator.createBot({
+      name: "W33ArtBot",
+      defaultNodeId: "node-w33-art",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      homeDir: "/tmp",
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id, title: "Stale Draft Send" });
+    const sendRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sess.id}/turns`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        userPrompt: "Inspect attached screenshot",
+        artifacts: [
+          {
+            artifactId: stored.id,
+            mime: "image/png",
+            byteSize: stored.byteSize,
+            sha256: stored.sha256,
+            filename: "draft.png",
+            downloadUrl: expiredUrl,
+          },
+        ],
+      }),
+    });
+    expect(sendRes.status).toBe(202);
+    const persistedEvents = hub.orchestrator.listSessionEvents(sess.id);
+    const userMsgEvt = persistedEvents.find((e) => e.kind === "user_msg");
+    const sentArt = (userMsgEvt?.payload as { artifacts?: Array<{ downloadUrl?: string }> })?.artifacts?.[0];
+    expect(sentArt?.downloadUrl).toBeDefined();
+    expect(sentArt?.downloadUrl).not.toBe(expiredUrl);
+    expect((await fetch(sentArt!.downloadUrl!)).status).toBe(200);
+  });
 });

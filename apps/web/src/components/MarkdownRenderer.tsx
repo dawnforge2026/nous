@@ -1,18 +1,41 @@
-import { isValidElement, useMemo, useState, type ReactNode } from "react";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import {
+  createContext,
+  isValidElement,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentPropsWithoutRef,
+  type ReactNode,
+} from "react";
+import { createPortal } from "react-dom";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
-import { Check, Copy, ExternalLink, Globe, Send } from "lucide-react";
+import { Check, Copy, ExternalLink, FileSpreadsheet, Globe, Send } from "lucide-react";
 import { extractMessageSegments } from "../lib/inline-visuals.js";
 import {
   extractOutboundDrafts,
   stabilizeStreamingMarkdown,
   type OutboundDraftItem,
 } from "../lib/chat-stream.js";
+import {
+  decideLinkOpenTarget,
+  openResolvedLinkInSystemBrowser,
+  resolveAgentLinkUrl,
+  useActiveLinkContext,
+  useLinkOpenPolicy,
+  type ActiveLinkContext,
+  type LinkOpenPolicy,
+} from "../lib/link-policy.js";
 import { copyTextToClipboard } from "../lib/platform.js";
 import { isTauriDesktop, openExternalUrl } from "../lib/tauri-bridge.js";
 import { InlineVisualCard } from "./InlineVisualCard.js";
+import "../styles/conversation-v2.css";
 
 export interface ClickableFileRef {
   /** Normalized filesystem path (`file://` stripped, Windows drive preserved, `./` stripped for relative). */
@@ -34,6 +57,10 @@ export interface MarkdownRendererProps {
   onFileClick?: (filePath: string) => void;
   /** Optional click handler for opening `http(s)://` URLs directly in the Inspector Web Preview tab. */
   onWebPreviewClick?: (url: string) => void;
+  /** Optional override for cloud-agent link resolution context (defaults to active session context). */
+  linkContext?: ActiveLinkContext;
+  /** Optional override for link open policy (defaults to persisted user preference). */
+  linkOpenPolicy?: LinkOpenPolicy;
 }
 
 export const WEB_PREVIEW_DISPATCH_PREFIX = "nous-web-preview:";
@@ -609,7 +636,163 @@ function OutboundDraftCard({ draft }: { draft: OutboundDraftItem }) {
   );
 }
 
-const REMARK_PLUGINS = [remarkGfm];
+interface MdastNode {
+  type: string;
+  value?: string;
+  children?: MdastNode[];
+}
+
+const STANDALONE_BR_HTML_RE = /^(?:\s*<br\s*\/?>\s*)+$/i;
+const SINGLE_BR_TOKEN_RE = /<br\s*\/?>/gi;
+
+/**
+ * Safe custom remark plugin (ZERO `rehype-raw`!) that transforms standalone HTML `<br>`, `<br/>`,
+ * and `<br />` tokens in GFM table cells and normal prose into MDAST `break` nodes (which
+ * `remark-rehype` renders as real `<br />` HAST elements). Never descends into `code` or
+ * `inlineCode`, and leaves all other raw HTML tags (`<script>`, `<img onerror>`, etc.) untouched
+ * so XSS protection remains 100% airtight.
+ */
+export function remarkSafeLineBreaks() {
+  const visit = (node: MdastNode) => {
+    if (!node || node.type === "code" || node.type === "inlineCode") return;
+    if (!Array.isArray(node.children)) return;
+    const nextChildren: MdastNode[] = [];
+    let mutated = false;
+    for (const child of node.children) {
+      if (
+        child.type === "html" &&
+        typeof child.value === "string" &&
+        STANDALONE_BR_HTML_RE.test(child.value)
+      ) {
+        const matches = child.value.match(SINGLE_BR_TOKEN_RE);
+        const count = matches ? matches.length : 1;
+        for (let i = 0; i < count; i++) {
+          nextChildren.push({ type: "break" });
+        }
+        mutated = true;
+      } else {
+        visit(child);
+        nextChildren.push(child);
+      }
+    }
+    if (mutated) {
+      node.children = nextChildren;
+    }
+  };
+
+  return (tree: MdastNode) => {
+    visit(tree);
+  };
+}
+
+/**
+ * Serializes extracted table rows (`string[][]`, row 0 = header) into a clean GFM Markdown table.
+ */
+export function serializeTableToMarkdown(rows: readonly (readonly string[])[]): string {
+  if (rows.length === 0) return "";
+  const colCount = Math.max(...rows.map((r) => r.length), 0);
+  if (colCount === 0) return "";
+  const escapeCell = (raw: string) =>
+    raw
+      .replace(/\r\n/g, "\n")
+      .trim()
+      .replace(/\|/g, "\\|")
+      .replace(/\n+/g, "<br>");
+  const formatRow = (row: readonly string[]) => {
+    const cells: string[] = [];
+    for (let i = 0; i < colCount; i++) {
+      cells.push(escapeCell(row[i] ?? ""));
+    }
+    return `| ${cells.join(" | ")} |`;
+  };
+  const header = formatRow(rows[0]!);
+  const sep = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const body = rows.slice(1).map(formatRow);
+  return [header, sep, ...body].join("\n");
+}
+
+/**
+ * Serializes extracted table rows (`string[][]`) into RFC 4180 CSV.
+ */
+export function serializeTableToCsv(rows: readonly (readonly string[])[]): string {
+  if (rows.length === 0) return "";
+  const escapeCsvCell = (raw: string) => {
+    const clean = raw.replace(/\r\n/g, "\n").trim();
+    if (/[,"\n\r]/.test(clean)) {
+      return `"${clean.replace(/"/g, '""')}"`;
+    }
+    return clean;
+  };
+  return rows.map((row) => row.map(escapeCsvCell).join(",")).join("\n");
+}
+
+function extractRowsFromHtmlTable(table: HTMLTableElement): string[][] {
+  const rows: string[][] = [];
+  for (const tr of Array.from(table.querySelectorAll("tr"))) {
+    const cells = Array.from(tr.children)
+      .filter((el) => el.tagName === "TH" || el.tagName === "TD")
+      .map((cell) => {
+        const clone = cell.cloneNode(true) as HTMLElement;
+        for (const br of Array.from(clone.querySelectorAll("br"))) {
+          br.replaceWith("\n");
+        }
+        return (clone.textContent ?? "").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").trim();
+      });
+    if (cells.length > 0) rows.push(cells);
+  }
+  return rows;
+}
+
+function MarkdownTableWithToolbar({ children }: { children?: ReactNode }) {
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const [copiedMode, setCopiedMode] = useState<"md" | "csv" | null>(null);
+
+  async function handleCopyTable(mode: "md" | "csv") {
+    const el = tableRef.current;
+    if (!el) return;
+    const rows = extractRowsFromHtmlTable(el);
+    const payload = mode === "md" ? serializeTableToMarkdown(rows) : serializeTableToCsv(rows);
+    if (!payload) return;
+    const ok = await copyTextToClipboard(payload);
+    if (ok) {
+      setCopiedMode(mode);
+      toast.success(mode === "md" ? "已复制 Markdown 表格" : "已复制 CSV 表格");
+      window.setTimeout(() => setCopiedMode((prev) => (prev === mode ? null : prev)), 1600);
+    } else {
+      toast.error("复制表格失败");
+    }
+  }
+
+  return (
+    <div className="md-table-wrap" data-testid="md-table-wrap">
+      <div className="nous-table-toolbar" data-testid="md-table-toolbar">
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          onClick={() => void handleCopyTable("md")}
+          title="复制为 Markdown 表格"
+        >
+          {copiedMode === "md" ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copiedMode === "md" ? "已复制" : "Markdown"}</span>
+        </button>
+        <button
+          type="button"
+          className="ui-btn ui-btn-ghost ui-btn-xs"
+          onClick={() => void handleCopyTable("csv")}
+          title="复制为 CSV"
+        >
+          {copiedMode === "csv" ? <Check size={11} /> : <FileSpreadsheet size={11} />}
+          <span>{copiedMode === "csv" ? "已复制" : "CSV"}</span>
+        </button>
+      </div>
+      <div className="md-table-scroll">
+        <table ref={tableRef}>{children}</table>
+      </div>
+    </div>
+  );
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkSafeLineBreaks];
 const REHYPE_PLUGINS_STATIC = [
   rehypeStripLeadingCodeBlankLines,
   [rehypeHighlight, { detect: true, ignoreMissing: true }],
@@ -620,14 +803,308 @@ const REHYPE_PLUGINS_STREAMING = [
   rehypeInlineStreamCursor,
 ] as never;
 
-export function MarkdownRenderer({
+interface LinkContextMenuState {
+  url: string;
+  resolvedUrl: string;
+  isRemoteProxied: boolean;
+  remoteLabel?: string;
+  x: number;
+  y: number;
+}
+
+interface MarkdownRenderContextValue {
+  onFileClick?: (filePath: string) => void;
+  canOpenWebPreview: boolean;
+  linkContext: ActiveLinkContext;
+  linkPolicy: LinkOpenPolicy;
+  triggerWebPreview: (rawUrl: string) => void;
+  triggerSystemBrowser: (rawUrl: string) => void;
+  openContextMenu: (menu: LinkContextMenuState) => void;
+}
+
+const DEFAULT_MARKDOWN_LINK_CONTEXT: ActiveLinkContext = {
+  hubUrl: "",
+  activeNodeId: null,
+  activeNodeName: null,
+  isLocalNode: true,
+};
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
+  canOpenWebPreview: false,
+  linkContext: DEFAULT_MARKDOWN_LINK_CONTEXT,
+  linkPolicy: "system_browser",
+  triggerWebPreview: () => {},
+  triggerSystemBrowser: () => {},
+  openContextMenu: () => {},
+});
+
+type MarkdownCodeProps = ComponentPropsWithoutRef<"code"> & { node?: unknown };
+type MarkdownAnchorProps = ComponentPropsWithoutRef<"a"> & { node?: unknown };
+
+function MarkdownCodeElement({ className, children, node: _node, ...rest }: MarkdownCodeProps) {
+  const { onFileClick } = useContext(MarkdownRenderContext);
+  // Fenced code blocks always have a language-* or hljs class (or live inside <pre>)
+  const isBlockCode = Boolean(className && /\b(?:language-|hljs)\b/.test(className));
+  if (!isBlockCode && onFileClick && typeof children === "string") {
+    const fileRef = parseClickableFileRef(children);
+    if (fileRef) {
+      const formattedRef = formatClickableFileRef(fileRef);
+      return (
+        <code
+          {...rest}
+          className="nous-file-ref"
+          role="button"
+          tabIndex={0}
+          title={`在右侧「文件」面板预览 ${formattedRef}`}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onFileClick(formattedRef);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onFileClick(formattedRef);
+            }
+          }}
+        >
+          {children}
+        </code>
+      );
+    }
+  }
+  return (
+    <code className={className} {...rest}>
+      {children}
+    </code>
+  );
+}
+
+function MarkdownAnchorElement({ href, children }: MarkdownAnchorProps) {
+  const {
+    onFileClick,
+    canOpenWebPreview,
+    linkContext: effectiveLinkContext,
+    linkPolicy: effectiveLinkPolicy,
+    triggerWebPreview,
+    triggerSystemBrowser,
+    openContextMenu,
+  } = useContext(MarkdownRenderContext);
+
+  const fileRef = href
+    ? parseClickableFileRef(href, { allowBareKnownFiles: true })
+    : null;
+  if (fileRef) {
+    const formattedRef = formatClickableFileRef(fileRef);
+    return (
+      <a
+        href={href}
+        data-file-preview={formattedRef}
+        title={`在右侧「文件」面板预览 ${formattedRef}`}
+        onClick={(e) => {
+          e.preventDefault();
+          if (onFileClick) {
+            onFileClick(formattedRef);
+          } else {
+            void copyTextToClipboard(fileRef.path).then((ok) => {
+              if (ok) toast.info(`已复制文件路径：${fileRef.path}`);
+            });
+          }
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  const validHttpUrl = href ? isPreviewableHttpUrl(href) : null;
+  if (validHttpUrl) {
+    const resolved = resolveAgentLinkUrl(validHttpUrl, effectiveLinkContext);
+    const openTarget = decideLinkOpenTarget(validHttpUrl, effectiveLinkPolicy);
+    const shouldUseBuiltin = openTarget === "builtin_preview" && canOpenWebPreview;
+    const tooltip = buildMarkdownLinkTooltip(
+      validHttpUrl,
+      effectiveLinkContext,
+      effectiveLinkPolicy,
+    );
+    return (
+      <a
+        href={resolved.targetUrl}
+        target={shouldUseBuiltin ? undefined : "_blank"}
+        rel={shouldUseBuiltin ? undefined : "noopener noreferrer"}
+        data-link-policy={effectiveLinkPolicy}
+        data-remote-proxy={resolved.isRemoteProxied ? "true" : "false"}
+        title={tooltip}
+        onClick={(e) => {
+          if (shouldUseBuiltin) {
+            e.preventDefault();
+            triggerWebPreview(validHttpUrl);
+            return;
+          }
+          if (resolved.isRemoteProxied || isTauriDesktop()) {
+            e.preventDefault();
+            triggerSystemBrowser(validHttpUrl);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+          const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+          const menuW = 224;
+          const menuH = canOpenWebPreview ? 124 : 88;
+          const x = Math.max(8, Math.min(e.clientX, vw - menuW - 8));
+          const y = Math.max(8, Math.min(e.clientY, vh - menuH - 8));
+          openContextMenu({
+            url: validHttpUrl,
+            resolvedUrl: resolved.targetUrl,
+            isRemoteProxied: resolved.isRemoteProxied,
+            ...(resolved.isRemoteProxied && resolved.proxyPort
+              ? {
+                  remoteLabel: `${resolved.proxyNodeName || resolved.proxyNodeId || "远端节点"}:${resolved.proxyPort}`,
+                }
+              : {}),
+            x,
+            y,
+          });
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  // Safe fallback for non-file, non-http links (reject dangerous schemes silently)
+  const isSafeHref = Boolean(href && !/^(?:javascript|data|vbscript):/i.test(href.trim()));
+  return (
+    <a
+      href={isSafeHref ? href : undefined}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(e) => {
+        if (!isSafeHref) {
+          e.preventDefault();
+        }
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
+/**
+ * Module-level constant component map for `<ReactMarkdown components={...} />`.
+ * Keeps 100% stable React element type identity across renders so `<pre>`, `<table>`,
+ * `<code>`, and `<a>` DOM nodes are NEVER unmounted/remounted during parent re-renders
+ * (prevents scrollHeight collapse and upward scroll jumps).
+ */
+export const MARKDOWN_COMPONENTS: Components = Object.freeze({
+  pre: CodeBlockPre,
+  table: MarkdownTableWithToolbar,
+  code: MarkdownCodeElement,
+  a: MarkdownAnchorElement,
+});
+
+export function areActiveLinkContextsEqual(
+  a?: ActiveLinkContext,
+  b?: ActiveLinkContext,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.hubUrl === b.hubUrl &&
+    a.activeNodeId === b.activeNodeId &&
+    (a.activeNodeName ?? null) === (b.activeNodeName ?? null) &&
+    a.isLocalNode === b.isLocalNode
+  );
+}
+
+export function areMarkdownRendererPropsEqual(
+  prev: MarkdownRendererProps,
+  next: MarkdownRendererProps,
+): boolean {
+  return (
+    prev.content === next.content &&
+    prev.eventId === next.eventId &&
+    Boolean(prev.streaming) === Boolean(next.streaming) &&
+    prev.theme === next.theme &&
+    prev.linkOpenPolicy === next.linkOpenPolicy &&
+    prev.onFileClick === next.onFileClick &&
+    prev.onWebPreviewClick === next.onWebPreviewClick &&
+    areActiveLinkContextsEqual(prev.linkContext, next.linkContext)
+  );
+}
+
+export function buildMarkdownLinkTooltip(
+  validHttpUrl: string,
+  linkCtx: ActiveLinkContext,
+  policy: LinkOpenPolicy,
+): string {
+  const resolved = resolveAgentLinkUrl(validHttpUrl, linkCtx);
+  if (resolved.isRemoteProxied && resolved.proxyPort) {
+    const label = `${resolved.proxyNodeName || resolved.proxyNodeId || "远端节点"}:${resolved.proxyPort}`;
+    return policy === "builtin_for_dev_preview"
+      ? `通过 Hub 代理在右侧内置预览打开远端服务 (${label})`
+      : `通过 Hub 代理在浏览器打开远端服务 (${label})`;
+  }
+  const openTarget = decideLinkOpenTarget(validHttpUrl, policy);
+  if (openTarget === "builtin_preview") {
+    return `在右侧内置预览打开 (${validHttpUrl})`;
+  }
+  return `在系统浏览器打开 (${validHttpUrl})`;
+}
+
+function MarkdownRendererInner({
   content,
   eventId,
   streaming = false,
   theme,
   onFileClick,
   onWebPreviewClick,
+  linkContext,
+  linkOpenPolicy,
 }: MarkdownRendererProps) {
+  const globalLinkContext = useActiveLinkContext();
+  const globalLinkPolicy = useLinkOpenPolicy();
+  const effectiveLinkContext = linkContext ?? globalLinkContext;
+  const effectiveLinkPolicy = linkOpenPolicy ?? globalLinkPolicy;
+  const [contextMenu, setContextMenu] = useState<LinkContextMenuState | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const runtimeRef = useRef({
+    onFileClick,
+    onWebPreviewClick,
+    effectiveLinkContext,
+  });
+  runtimeRef.current = {
+    onFileClick,
+    onWebPreviewClick,
+    effectiveLinkContext,
+  };
+
+  useEffect(() => {
+    if (!contextMenu || typeof window === "undefined") return;
+    const closeMenu = () => setContextMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      closeMenu();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeMenu();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", closeMenu, true);
+    window.addEventListener("resize", closeMenu);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", closeMenu, true);
+      window.removeEventListener("resize", closeMenu);
+    };
+  }, [contextMenu]);
+
   const { cleanMarkdown, drafts } = useMemo(
     () => extractOutboundDrafts(content),
     [content],
@@ -641,231 +1118,190 @@ export function MarkdownRenderer({
   }, [cleanMarkdown, eventId, streaming]);
 
   const canOpenWebPreview = Boolean(onWebPreviewClick || onFileClick);
-  const triggerWebPreview = (url: string) => {
-    if (onWebPreviewClick) {
-      onWebPreviewClick(url);
+
+  const triggerWebPreview = useCallback((rawUrl: string) => {
+    const {
+      effectiveLinkContext: latestLinkCtx,
+      onWebPreviewClick: latestWebPreview,
+      onFileClick: latestFileClick,
+    } = runtimeRef.current;
+    const resolved = resolveAgentLinkUrl(rawUrl, latestLinkCtx);
+    const previewUrl = resolved.targetUrl;
+    if (latestWebPreview) {
+      latestWebPreview(previewUrl);
       return;
     }
-    if (onFileClick) {
-      const encoded = encodeWebPreviewDispatch(url);
+    if (latestFileClick) {
+      const encoded = encodeWebPreviewDispatch(previewUrl);
       if (encoded) {
-        onFileClick(encoded);
+        latestFileClick(encoded);
         return;
       }
     }
-    void openExternalUrl(url);
-  };
+    void openResolvedLinkInSystemBrowser(rawUrl, latestLinkCtx);
+  }, []);
+
+  const triggerSystemBrowser = useCallback((rawUrl: string) => {
+    void openResolvedLinkInSystemBrowser(rawUrl, runtimeRef.current.effectiveLinkContext);
+  }, []);
+
+  const openContextMenu = useCallback((menu: LinkContextMenuState) => {
+    setContextMenu(menu);
+  }, []);
+
+  const renderContextValue = useMemo<MarkdownRenderContextValue>(
+    () => ({
+      onFileClick,
+      canOpenWebPreview,
+      linkContext: effectiveLinkContext,
+      linkPolicy: effectiveLinkPolicy,
+      triggerWebPreview,
+      triggerSystemBrowser,
+      openContextMenu,
+    }),
+    [
+      onFileClick,
+      canOpenWebPreview,
+      effectiveLinkContext,
+      effectiveLinkPolicy,
+      triggerWebPreview,
+      triggerSystemBrowser,
+      openContextMenu,
+    ],
+  );
 
   return (
-    <div className="nous-markdown">
-      {segments.map((seg, idx) =>
-        seg.kind === "visual" ? (
-          <InlineVisualCard
-            key={seg.id}
-            id={seg.id}
-            title={seg.title}
-            html={seg.html}
-            theme={theme}
-          />
-        ) : (
-          <ReactMarkdown
-            key={`${eventId}_md_${idx}`}
-            remarkPlugins={REMARK_PLUGINS}
-            urlTransform={markdownUrlTransform}
-            rehypePlugins={
-              streaming && idx === segments.length - 1
-                ? REHYPE_PLUGINS_STREAMING
-                : REHYPE_PLUGINS_STATIC
-            }
-            components={{
-              pre: ({ children }) => <CodeBlockPre>{children}</CodeBlockPre>,
-              table: ({ children }) => (
-                <div className="md-table-wrap">
-                  <table>{children}</table>
+    <MarkdownRenderContext.Provider value={renderContextValue}>
+      <div className="nous-markdown">
+        {segments.map((seg, idx) =>
+          seg.kind === "visual" ? (
+            <InlineVisualCard
+              key={seg.id}
+              id={seg.id}
+              title={seg.title}
+              html={seg.html}
+              theme={theme}
+            />
+          ) : (
+            <ReactMarkdown
+              key={`md_${idx}`}
+              remarkPlugins={REMARK_PLUGINS}
+              urlTransform={markdownUrlTransform}
+              rehypePlugins={
+                streaming && idx === segments.length - 1
+                  ? REHYPE_PLUGINS_STREAMING
+                  : REHYPE_PLUGINS_STATIC
+              }
+              components={MARKDOWN_COMPONENTS}
+            >
+              {seg.content}
+            </ReactMarkdown>
+          ),
+        )}
+
+        {!streaming &&
+          drafts.map((draft, i) => (
+            <OutboundDraftCard key={`${eventId}_draft_${i}`} draft={draft} />
+          ))}
+
+        {contextMenu &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              ref={menuRef}
+              role="menu"
+              data-testid="md-link-context-menu"
+              aria-label="链接操作菜单"
+              style={{
+                position: "fixed",
+                left: contextMenu.x,
+                top: contextMenu.y,
+                zIndex: 1200,
+                minWidth: 210,
+                maxWidth: 280,
+                padding: 4,
+                borderRadius: "var(--radius-md)",
+                background: "var(--bg-surface)",
+                border: "1px solid var(--border-strong)",
+                boxShadow: "var(--shadow-md)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
+              }}
+            >
+              {contextMenu.remoteLabel && (
+                <div
+                  className="mono"
+                  style={{
+                    padding: "4px 8px",
+                    fontSize: 10.5,
+                    color: "var(--text-muted)",
+                    borderBottom: "1px solid var(--border-hairline)",
+                    marginBottom: 2,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  Hub 代理 · {contextMenu.remoteLabel}
                 </div>
-              ),
-              code: ({ className, children, ...rest }) => {
-                // Fenced code blocks always have a language-* or hljs class (or live inside <pre>)
-                const isBlockCode = Boolean(className && /\b(?:language-|hljs)\b/.test(className));
-                if (!isBlockCode && onFileClick && typeof children === "string") {
-                  const fileRef = parseClickableFileRef(children);
-                  if (fileRef) {
-                    const formattedRef = formatClickableFileRef(fileRef);
-                    return (
-                      <code
-                        {...rest}
-                        className="nous-file-ref"
-                        role="button"
-                        tabIndex={0}
-                        title={`在右侧「文件」面板预览 ${formattedRef}`}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          onFileClick(formattedRef);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            onFileClick(formattedRef);
-                          }
-                        }}
-                      >
-                        {children}
-                      </code>
-                    );
-                  }
-                }
-                return (
-                  <code className={className} {...rest}>
-                    {children}
-                  </code>
-                );
-              },
-              a: ({ href, children }) => {
-                const fileRef = href
-                  ? parseClickableFileRef(href, { allowBareKnownFiles: true })
-                  : null;
-                if (fileRef) {
-                  const formattedRef = formatClickableFileRef(fileRef);
-                  return (
-                    <a
-                      href={href}
-                      data-file-preview={formattedRef}
-                      title={`在右侧「文件」面板预览 ${formattedRef}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        if (onFileClick) {
-                          onFileClick(formattedRef);
-                        } else {
-                          void copyTextToClipboard(fileRef.path).then((ok) => {
-                            if (ok) toast.info(`已复制文件路径：${fileRef.path}`);
-                          });
-                        }
-                      }}
-                    >
-                      {children}
-                    </a>
-                  );
-                }
-
-                const validHttpUrl = href ? isPreviewableHttpUrl(href) : null;
-                if (validHttpUrl) {
-                  const isLocalDev = isLocalDevPreviewUrl(validHttpUrl);
-                  return (
-                    <>
-                      <a
-                        href={validHttpUrl}
-                        target={isLocalDev && canOpenWebPreview ? undefined : "_blank"}
-                        rel={isLocalDev && canOpenWebPreview ? undefined : "noopener noreferrer"}
-                        title={
-                          isLocalDev && canOpenWebPreview
-                            ? `在右侧「网页预览」中打开 ${validHttpUrl}`
-                            : validHttpUrl
-                        }
-                        onClick={(e) => {
-                          if (isLocalDev && canOpenWebPreview) {
-                            e.preventDefault();
-                            triggerWebPreview(validHttpUrl);
-                            return;
-                          }
-                          if (isTauriDesktop()) {
-                            e.preventDefault();
-                            void openExternalUrl(validHttpUrl);
-                          }
-                        }}
-                      >
-                        {children}
-                      </a>
-                      {canOpenWebPreview &&
-                        (isLocalDev ? (
-                          <button
-                            type="button"
-                            data-testid="md-open-external-btn"
-                            title="在外部浏览器打开"
-                            aria-label={`在外部浏览器打开 ${validHttpUrl}`}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              void openExternalUrl(validHttpUrl);
-                            }}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              verticalAlign: "middle",
-                              marginLeft: 3,
-                              padding: "1px 3px",
-                              border: "1px solid var(--border-hairline)",
-                              borderRadius: 4,
-                              background: "var(--bg-subtle)",
-                              color: "var(--text-muted)",
-                              cursor: "pointer",
-                              lineHeight: 1,
-                            }}
-                          >
-                            <ExternalLink size={10} />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="md-web-preview-btn"
-                            title="在右侧「网页预览」标签页中打开"
-                            aria-label={`在应用内预览 ${validHttpUrl}`}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              triggerWebPreview(validHttpUrl);
-                            }}
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              verticalAlign: "middle",
-                              marginLeft: 3,
-                              padding: "1px 3px",
-                              border: "1px solid var(--border-hairline)",
-                              borderRadius: 4,
-                              background: "var(--bg-subtle)",
-                              color: "var(--text-muted)",
-                              cursor: "pointer",
-                              lineHeight: 1,
-                            }}
-                          >
-                            <Globe size={10} />
-                          </button>
-                        ))}
-                    </>
-                  );
-                }
-
-                // Safe fallback for non-file, non-http links (reject dangerous schemes silently)
-                const isSafeHref = Boolean(href && !/^(?:javascript|data|vbscript):/i.test(href.trim()));
-                return (
-                  <a
-                    href={isSafeHref ? href : undefined}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    onClick={(e) => {
-                      if (!isSafeHref) {
-                        e.preventDefault();
-                      }
-                    }}
-                  >
-                    {children}
-                  </a>
-                );
-              },
-            }}
-          >
-            {seg.content}
-          </ReactMarkdown>
-        ),
-      )}
-
-      {!streaming &&
-        drafts.map((draft, i) => (
-          <OutboundDraftCard key={`${eventId}_draft_${i}`} draft={draft} />
-        ))}
-    </div>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="md-link-menu-system-browser"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ width: "100%", justifyContent: "flex-start", height: 28, padding: "0 8px", fontSize: 12 }}
+                onClick={() => {
+                  const targetUrl = contextMenu.url;
+                  setContextMenu(null);
+                  triggerSystemBrowser(targetUrl);
+                }}
+              >
+                <ExternalLink size={13} />
+                <span>在系统浏览器打开</span>
+              </button>
+              {canOpenWebPreview && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="md-link-menu-builtin-preview"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ width: "100%", justifyContent: "flex-start", height: 28, padding: "0 8px", fontSize: 12 }}
+                  onClick={() => {
+                    const targetUrl = contextMenu.url;
+                    setContextMenu(null);
+                    triggerWebPreview(targetUrl);
+                  }}
+                >
+                  <Globe size={13} />
+                  <span>在右侧内置预览打开</span>
+                </button>
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="md-link-menu-copy"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ width: "100%", justifyContent: "flex-start", height: 28, padding: "0 8px", fontSize: 12 }}
+                onClick={() => {
+                  const copyUrl = contextMenu.isRemoteProxied ? contextMenu.resolvedUrl : contextMenu.url;
+                  setContextMenu(null);
+                  void copyTextToClipboard(copyUrl).then((ok) => {
+                    if (ok) toast.success("已复制链接");
+                    else toast.error("复制链接失败");
+                  });
+                }}
+              >
+                <Copy size={13} />
+                <span>复制链接</span>
+              </button>
+            </div>,
+            document.body,
+          )}
+      </div>
+    </MarkdownRenderContext.Provider>
   );
 }
+
+export const MarkdownRenderer = memo(MarkdownRendererInner, areMarkdownRendererPropsEqual);

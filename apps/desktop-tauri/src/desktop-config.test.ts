@@ -65,7 +65,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.windows[0]?.create).toBe(false);
     expect(conf.app.windows[0]?.titleBarStyle).toBe("Overlay");
     expect(conf.app.windows[0]?.hiddenTitle).toBe(true);
-    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(true);
+    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(false);
     expect(conf.app.windows[0]?.preventOverflow).toBe(true);
     expect(conf.bundle.active).toBe(true);
     expect(conf.bundle.targets).toBe("all");
@@ -97,6 +97,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.security.csp).toContain("default-src 'self'");
     expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
     expect(conf.app.security.csp).toContain("img-src 'self' http: https: data: blob:");
+    expect(conf.app.security.csp).toContain("media-src 'self' http: https: blob: data:;");
     // Parent window MUST keep strict script-src 'self' (never unsafe-inline)
     expect(conf.app.security.csp).toContain("script-src 'self';");
     expect(conf.app.security.csp).toContain(
@@ -429,5 +430,36 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain("check_local_binary_update,");
     expect(libRs).toContain('sleep 0.45 && /usr/bin/open -a \\"$1\\"');
     expect(libRs).toContain("cancel_pending_main_window_hide(&app);");
+  });
+
+  it("registers Windows custom titlebar IPC, macOS sidebar vibrancy, and guarded open_route_window pop-out", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    for (const cmd of [
+      "window_minimize",
+      "window_toggle_maximize",
+      "window_close",
+      "window_is_maximized",
+      "window_start_dragging",
+      "open_route_window",
+    ]) {
+      expect(libRs).toContain(cmd);
+    }
+    expect(libRs).toContain("pub custom_titlebar: bool");
+    expect(libRs).toContain("pub mac_vibrancy: bool");
+    expect(libRs).toContain("Effect::Sidebar");
+    expect(libRs).toContain("EffectState::FollowsWindowActiveState");
+    expect(libRs).toContain("validate_popout_hash_route");
+    expect(libRs).toContain("handle_cockpit_new_window");
+    expect(libRs).toContain("handle_cockpit_navigation");
+    expect(libRs).toContain(".zoom_hotkeys_enabled(false)");
+    expect(libRs).not.toContain(".zoom_hotkeys_enabled(true)");
+
+    const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
+      windows: string[];
+      permissions: Array<string | { identifier: string }>;
+    };
+    expect(caps.windows).toContain("main");
+    expect(caps.windows).toContain("nous-popout-*");
+    expect(caps.permissions).toContain("core:window:allow-toggle-maximize");
   });
 });

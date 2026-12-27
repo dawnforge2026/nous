@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import type { Hono } from "hono";
 import { GuardrailError } from "@nous/core-engine";
 import {
@@ -6,32 +7,538 @@ import {
   AgentAnomalySeveritySchema,
   AgentAnomalyStatusSchema,
   AgentAnomalyStatusUpdateInputSchema,
+  computeTokenQuadrant,
+  TokenQuadrantSchema,
+  type ExternalDelegationRecord,
+  type FederationPeerConfig,
+  type RemoteSubTrace,
+  type RemoteSubTraceBot,
+  type RemoteSubTraceEdge,
+  type TaskTraceResponse,
+  type TokenQuadrant,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { getAnomalyService } from "../services/anomaly-service.js";
-import { parseObservatoryQuery } from "../utils/http-helpers.js";
+import { federationHttpRequest } from "../services/federation.js";
+import { gzipAsync, parseObservatoryQuery } from "../utils/http-helpers.js";
+
+export const REMOTE_TRACE_TIMEOUT_MS = 1_500;
+export const REMOTE_TRACE_CACHE_TTL_MS = 15_000;
+const REMOTE_TRACE_NEGATIVE_CACHE_TTL_MS = 5_000;
+const REMOTE_TRACE_MAX_CACHE_ENTRIES = 256;
+const REMOTE_TRACE_MAX_UNIQUE_FETCHES = 24;
+
+interface RuntimeFederationPeerEntry {
+  config: FederationPeerConfig;
+}
+
+interface RuntimeFederationServiceInternal {
+  peersById?: Map<string, RuntimeFederationPeerEntry>;
+  fetchImpl?: typeof fetch;
+  resolvePeerToken?: (peer: FederationPeerConfig) => string | null;
+}
+
+interface RemoteTraceCacheEntry {
+  value: RemoteSubTrace | null;
+  expiresAt: number;
+}
+
+const remoteTraceCacheByCtx = new WeakMap<HubContext, Map<string, RemoteTraceCacheEntry>>();
+const remoteTraceInFlightByCtx = new WeakMap<HubContext, Map<string, Promise<RemoteSubTrace | null>>>();
+
+function getRemoteTraceCache(ctx: HubContext): Map<string, RemoteTraceCacheEntry> {
+  let map = remoteTraceCacheByCtx.get(ctx);
+  if (!map) {
+    map = new Map<string, RemoteTraceCacheEntry>();
+    remoteTraceCacheByCtx.set(ctx, map);
+  }
+  return map;
+}
+
+function getRemoteTraceInFlight(ctx: HubContext): Map<string, Promise<RemoteSubTrace | null>> {
+  let map = remoteTraceInFlightByCtx.get(ctx);
+  if (!map) {
+    map = new Map<string, Promise<RemoteSubTrace | null>>();
+    remoteTraceInFlightByCtx.set(ctx, map);
+  }
+  return map;
+}
+
+function normalizeHubUrlBase(rawUrl: string | null | undefined): string {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`.toLowerCase();
+  } catch {
+    return rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+function resolvePeerAccessForDelegation(
+  ctx: HubContext,
+  delegation: ExternalDelegationRecord,
+): { peer: FederationPeerConfig; token: string; fetchImpl?: typeof fetch } | null {
+  const internal = ctx.services.federation as unknown as RuntimeFederationServiceInternal | undefined;
+  if (!internal?.peersById || !(internal.peersById instanceof Map) || internal.peersById.size === 0) {
+    return null;
+  }
+
+  const wantedUrl = normalizeHubUrlBase(delegation.remoteHubUrl);
+  const wantedLabel = delegation.targetHubLabel.trim().toLowerCase();
+  const wantedProfile = delegation.targetProfile?.trim().toLowerCase() ?? "";
+
+  let matchedPeer: FederationPeerConfig | null = null;
+  if (wantedUrl) {
+    for (const entry of internal.peersById.values()) {
+      if (normalizeHubUrlBase(entry.config.hubUrl) === wantedUrl) {
+        matchedPeer = entry.config;
+        break;
+      }
+    }
+  }
+  if (!matchedPeer && wantedLabel) {
+    for (const entry of internal.peersById.values()) {
+      const labelMatch = entry.config.label.trim().toLowerCase() === wantedLabel;
+      const profileMatch =
+        !wantedProfile ||
+        (entry.config.targetProfile?.trim().toLowerCase() ?? "") === wantedProfile;
+      if (labelMatch && profileMatch) {
+        matchedPeer = entry.config;
+        break;
+      }
+    }
+  }
+  if (!matchedPeer) return null;
+
+  const token =
+    typeof internal.resolvePeerToken === "function"
+      ? internal.resolvePeerToken(matchedPeer)
+      : null;
+  if (!token || !token.trim()) return null;
+
+  return {
+    peer: matchedPeer,
+    token: token.trim(),
+    fetchImpl: internal.fetchImpl,
+  };
+}
+
+function parseSafeQuadrant(raw: unknown): TokenQuadrant {
+  const parsed = TokenQuadrantSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    return computeTokenQuadrant({
+      inputTokens: typeof obj.grossInput === "number" ? obj.grossInput : 0,
+      cachedTokens: typeof obj.cachedInput === "number" ? obj.cachedInput : 0,
+      outputTokens: typeof obj.output === "number" ? obj.output : 0,
+    });
+  }
+  return computeTokenQuadrant({ inputTokens: 0, cachedTokens: 0, outputTokens: 0 });
+}
+
+function projectRemoteSubTrace(
+  raw: unknown,
+  remoteSessionId: string,
+  targetBotName: string,
+  syncedAt: number,
+): RemoteSubTrace | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.bots)) return null;
+
+  const rawBots = obj.bots as Array<Record<string, unknown>>;
+  const rootSessionId = typeof obj.rootSessionId === "string" ? obj.rootSessionId : "";
+  const normalizedTargetBot = targetBotName.trim().toLowerCase();
+
+  let entryBotId: string | null = null;
+  for (const b of rawBots) {
+    const botId = typeof b.botId === "string" ? b.botId.trim() : "";
+    if (!botId) continue;
+    const sessions = Array.isArray(b.sessions) ? (b.sessions as Array<Record<string, unknown>>) : [];
+    if (sessions.some((s) => typeof s.sessionId === "string" && s.sessionId === remoteSessionId)) {
+      entryBotId = botId;
+      break;
+    }
+  }
+  if (!entryBotId && rootSessionId) {
+    for (const b of rawBots) {
+      const botId = typeof b.botId === "string" ? b.botId.trim() : "";
+      if (!botId) continue;
+      const sessions = Array.isArray(b.sessions) ? (b.sessions as Array<Record<string, unknown>>) : [];
+      if (sessions.some((s) => typeof s.sessionId === "string" && s.sessionId === rootSessionId)) {
+        entryBotId = botId;
+        break;
+      }
+    }
+  }
+  if (!entryBotId && normalizedTargetBot) {
+    for (const b of rawBots) {
+      const botId = typeof b.botId === "string" ? b.botId.trim() : "";
+      const name = typeof b.name === "string" ? b.name.trim().toLowerCase() : "";
+      if (botId && name === normalizedTargetBot) {
+        entryBotId = botId;
+        break;
+      }
+    }
+  }
+
+  const bots: RemoteSubTraceBot[] = [];
+  for (const b of rawBots) {
+    const botId = typeof b.botId === "string" ? b.botId.trim() : "";
+    const name = typeof b.name === "string" ? b.name.trim() : botId;
+    if (!botId || !name) continue;
+    const nodeName =
+      typeof b.nodeName === "string" && b.nodeName.trim().length > 0
+        ? b.nodeName.trim()
+        : typeof b.nodeId === "string" && b.nodeId.trim().length > 0
+          ? b.nodeId.trim()
+          : undefined;
+    const status = typeof b.status === "string" && b.status.trim().length > 0 ? b.status.trim() : "idle";
+    const stepCount =
+      typeof b.stepCount === "number" && Number.isFinite(b.stepCount)
+        ? Math.max(0, Math.trunc(b.stepCount))
+        : 0;
+    const tokens = parseSafeQuadrant(b.tokens);
+    const isEntry = entryBotId ? botId === entryBotId : bots.length === 0;
+    bots.push({
+      botId,
+      name,
+      ...(nodeName ? { nodeName } : {}),
+      status,
+      stepCount,
+      tokens,
+      ...(isEntry ? { isEntryBot: true } : {}),
+    });
+  }
+
+  const edges: RemoteSubTraceEdge[] = [];
+  const rawEdges = Array.isArray(obj.edges) ? (obj.edges as Array<Record<string, unknown>>) : [];
+  for (const e of rawEdges) {
+    const fromBotId = typeof e.fromBotId === "string" ? e.fromBotId.trim() : "";
+    const toBotId = typeof e.toBotId === "string" ? e.toBotId.trim() : "";
+    if (!fromBotId || !toBotId) continue;
+    const kind: "delegation" | "fork" = e.kind === "fork" ? "fork" : "delegation";
+    const roundCount =
+      typeof e.roundCount === "number" && Number.isFinite(e.roundCount)
+        ? Math.max(0, Math.trunc(e.roundCount))
+        : 1;
+    const reportCount =
+      typeof e.reportCount === "number" && Number.isFinite(e.reportCount)
+        ? Math.max(0, Math.trunc(e.reportCount))
+        : undefined;
+    edges.push({
+      fromBotId,
+      toBotId,
+      kind,
+      roundCount,
+      ...(reportCount !== undefined ? { reportCount } : {}),
+    });
+  }
+
+  const summaryObj =
+    obj.summary && typeof obj.summary === "object" ? (obj.summary as Record<string, unknown>) : null;
+  let tokens: TokenQuadrant;
+  if (summaryObj?.tokens) {
+    tokens = parseSafeQuadrant(summaryObj.tokens);
+  } else {
+    let grossInput = 0;
+    let cachedInput = 0;
+    let uncachedInput = 0;
+    let output = 0;
+    let weightedCostUnits = 0;
+    for (const b of bots) {
+      grossInput += b.tokens.grossInput;
+      cachedInput += b.tokens.cachedInput;
+      uncachedInput += b.tokens.uncachedInput;
+      output += b.tokens.output;
+      weightedCostUnits += b.tokens.weightedCostUnits;
+    }
+    tokens = { grossInput, cachedInput, uncachedInput, output, weightedCostUnits };
+  }
+
+  return {
+    bots,
+    edges,
+    tokens,
+    syncedAt,
+  };
+}
+
+async function fetchRemoteSubTrace(params: {
+  ctx: HubContext;
+  peer: FederationPeerConfig;
+  token: string;
+  fetchImpl?: typeof fetch;
+  remoteSessionId: string;
+  targetBotName: string;
+  timeoutMs: number;
+  cacheTtlMs: number;
+}): Promise<RemoteSubTrace | null> {
+  const { ctx, peer, token, fetchImpl, remoteSessionId, targetBotName, timeoutMs, cacheTtlMs } = params;
+  const baseUrl = peer.hubUrl.replace(/\/+$/, "");
+  const cacheKey = `${normalizeHubUrlBase(baseUrl)}::${remoteSessionId}`;
+  const cache = getRemoteTraceCache(ctx);
+  const now = Date.now();
+
+  const cached = cache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+
+  const inFlight = getRemoteTraceInFlight(ctx);
+  const existingPromise = inFlight.get(cacheKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async (): Promise<RemoteSubTrace | null> => {
+    const startedAt = Date.now();
+    const encodedId = encodeURIComponent(remoteSessionId);
+    const primaryUrl = `${baseUrl}/api/v1/traces/${encodedId}`;
+    const fallbackUrl = `${baseUrl}/api/v1/sessions/${encodedId}/trace`;
+    const headers = { authorization: `Bearer ${token}` };
+
+    try {
+      let res = await federationHttpRequest(
+        primaryUrl,
+        { method: "GET", headers, timeoutMs },
+        fetchImpl,
+      );
+      if (res.status === 404) {
+        const remainingMs = timeoutMs - (Date.now() - startedAt);
+        if (remainingMs >= 250) {
+          res = await federationHttpRequest(
+            fallbackUrl,
+            { method: "GET", headers, timeoutMs: remainingMs },
+            fetchImpl,
+          );
+        }
+      }
+      if (!res.ok) {
+        return null;
+      }
+      const raw = await res.json();
+      return projectRemoteSubTrace(raw, remoteSessionId, targetBotName, Date.now());
+    } catch {
+      return null;
+    }
+  })();
+
+  inFlight.set(cacheKey, task);
+  try {
+    const result = await task;
+    if (cache.size >= REMOTE_TRACE_MAX_CACHE_ENTRIES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.delete(oldestKey);
+      }
+    }
+    cache.set(cacheKey, {
+      value: result,
+      expiresAt: Date.now() + (result ? cacheTtlMs : Math.min(cacheTtlMs, REMOTE_TRACE_NEGATIVE_CACHE_TTL_MS)),
+    });
+    return result;
+  } finally {
+    inFlight.delete(cacheKey);
+  }
+}
+
+/**
+ * Best-effort, deduplicated, time-bounded enrichment of `trace.externalDelegations`
+ * with remote sub-trace topology & token usage from configured federation peer Hubs.
+ * Never throws or blocks local trace delivery if a peer Hub is offline, unconfigured, or slow.
+ */
+export async function enrichTaskTraceWithRemoteSubTraces(
+  ctx: HubContext,
+  trace: TaskTraceResponse,
+  opts?: { timeoutMs?: number; cacheTtlMs?: number },
+): Promise<TaskTraceResponse> {
+  const externalDelegations = trace.externalDelegations;
+  if (!Array.isArray(externalDelegations) || externalDelegations.length === 0) {
+    return trace;
+  }
+
+  const timeoutMs = opts?.timeoutMs ?? REMOTE_TRACE_TIMEOUT_MS;
+  const cacheTtlMs = opts?.cacheTtlMs ?? REMOTE_TRACE_CACHE_TTL_MS;
+
+  type UniqueFetchSpec = {
+    dedupeKey: string;
+    peer: FederationPeerConfig;
+    token: string;
+    fetchImpl?: typeof fetch;
+    remoteSessionId: string;
+    targetBotName: string;
+  };
+
+  const uniqueSpecs = new Map<string, UniqueFetchSpec>();
+  const delegationToKey = new Map<string, string>();
+
+  for (const d of externalDelegations) {
+    if (d.remoteTrace) continue;
+    const remoteSessionId = d.remoteSessionId?.trim();
+    if (!remoteSessionId) continue;
+    const access = resolvePeerAccessForDelegation(ctx, d);
+    if (!access) continue;
+    const dedupeKey = `${normalizeHubUrlBase(access.peer.hubUrl)}::${remoteSessionId}`;
+    delegationToKey.set(d.id, dedupeKey);
+    if (!uniqueSpecs.has(dedupeKey) && uniqueSpecs.size < REMOTE_TRACE_MAX_UNIQUE_FETCHES) {
+      uniqueSpecs.set(dedupeKey, {
+        dedupeKey,
+        peer: access.peer,
+        token: access.token,
+        fetchImpl: access.fetchImpl,
+        remoteSessionId,
+        targetBotName: d.targetBotName,
+      });
+    }
+  }
+
+  const fetchedByKey = new Map<string, RemoteSubTrace | null>();
+  await Promise.all(
+    [...uniqueSpecs.values()].map(async (spec) => {
+      const remoteTrace = await fetchRemoteSubTrace({
+        ctx,
+        peer: spec.peer,
+        token: spec.token,
+        fetchImpl: spec.fetchImpl,
+        remoteSessionId: spec.remoteSessionId,
+        targetBotName: spec.targetBotName,
+        timeoutMs,
+        cacheTtlMs,
+      });
+      fetchedByKey.set(spec.dedupeKey, remoteTrace);
+    }),
+  );
+
+  const enrichedDelegations: ExternalDelegationRecord[] = externalDelegations.map((d) => {
+    if (d.remoteTrace) return d;
+    const key = delegationToKey.get(d.id);
+    if (!key) {
+      return { ...d, remoteTraceUnavailable: true };
+    }
+    const remoteTrace = fetchedByKey.get(key) ?? null;
+    if (remoteTrace) {
+      return {
+        ...d,
+        remoteTrace,
+        remoteTraceUnavailable: false,
+      };
+    }
+    return {
+      ...d,
+      remoteTraceUnavailable: true,
+    };
+  });
+
+  return {
+    ...trace,
+    summary: {
+      ...trace.summary,
+      externalDelegationCount: enrichedDelegations.length,
+    },
+    externalDelegations: enrichedDelegations,
+  };
+}
+
+const WORKSTREAM_TRACE_PATH_RE = /^\/api\/v1\/workstreams\/[^/]+\/trace$/;
 
 export function registerObservatoryRoutes(app: Hono, ctx: HubContext): void {
   // ---------- Phase 3 & v0.7.2: Native Observatory & Full-Tree Task Traces ----------
 
-  app.get("/api/v1/traces/:rootSessionId", (c) => {
+  const handleSessionTrace = async (rootSessionId: string): Promise<
+    | { ok: true; data: TaskTraceResponse }
+    | { ok: false; status: 400 | 404; error: string; message: string }
+  > => {
     try {
-      const rootSessionId = c.req.param("rootSessionId");
-      return c.json(
-        ctx.services.turnLifecycle.redactTaskTraceContinuityBriefs(
-          ctx.orchestrator.getTaskTrace(rootSessionId),
-        ),
+      const redacted = ctx.services.turnLifecycle.redactTaskTraceContinuityBriefs(
+        ctx.orchestrator.getTaskTrace(rootSessionId),
       );
+      const enriched = await enrichTaskTraceWithRemoteSubTraces(ctx, redacted);
+      return { ok: true, data: enriched };
     } catch (err) {
       if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
-        return c.json({ error: err.code, message: err.message }, 404);
+        return { ok: false, status: 404, error: err.code, message: err.message };
       }
       if (err instanceof GuardrailError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        return { ok: false, status: 400, error: err.code, message: err.message };
       }
       throw err;
     }
+  };
+
+  app.get("/api/v1/traces/:rootSessionId", async (c) => {
+    const result = await handleSessionTrace(c.req.param("rootSessionId"));
+    if (!result.ok) {
+      return c.json({ error: result.error, message: result.message }, result.status);
+    }
+    return c.json(result.data);
   });
+
+  app.get("/api/v1/sessions/:id/trace", async (c) => {
+    const result = await handleSessionTrace(c.req.param("id"));
+    if (!result.ok) {
+      return c.json({ error: result.error, message: result.message }, result.status);
+    }
+    return c.json(result.data);
+  });
+
+  // Post-response enrichment for GET /api/v1/workstreams/:id/trace (registered earlier in projects-workstreams)
+  // Preserves auth middleware, CORS headers, and gzip encoding transparently without modifying other route files.
+  const origFetch = app.fetch.bind(app);
+  app.fetch = (async (request: Request, ...rest: unknown[]): Promise<Response> => {
+    const response = await (origFetch as (req: Request, ...args: unknown[]) => Promise<Response>)(
+      request,
+      ...rest,
+    );
+    if (request.method !== "GET" || response.status !== 200) {
+      return response;
+    }
+    let pathname = "";
+    try {
+      pathname = new URL(request.url).pathname;
+    } catch {
+      return response;
+    }
+    if (!WORKSTREAM_TRACE_PATH_RE.test(pathname)) {
+      return response;
+    }
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().includes("application/json")) {
+      return response;
+    }
+
+    const rawBuf = Buffer.from(await response.arrayBuffer());
+    const isGzip = (response.headers.get("content-encoding") ?? "").toLowerCase() === "gzip";
+    try {
+      const jsonText = (isGzip ? gunzipSync(rawBuf) : rawBuf).toString("utf8");
+      const parsed = JSON.parse(jsonText) as TaskTraceResponse;
+      if (!Array.isArray(parsed.externalDelegations) || parsed.externalDelegations.length === 0) {
+        return new Response(rawBuf, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        });
+      }
+      const enriched = await enrichTaskTraceWithRemoteSubTraces(ctx, parsed);
+      const encodedJson = Buffer.from(JSON.stringify(enriched), "utf8");
+      const outBody = isGzip ? await gzipAsync(encodedJson) : encodedJson;
+      const outHeaders = new Headers(response.headers);
+      outHeaders.delete("content-length");
+      return new Response(new Uint8Array(outBody), {
+        status: response.status,
+        statusText: response.statusText,
+        headers: outHeaders,
+      });
+    } catch {
+      return new Response(rawBuf, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    }
+  }) as typeof app.fetch;
 
   app.get("/api/v1/observatory", (c) => {
     try {

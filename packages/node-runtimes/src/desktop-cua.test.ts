@@ -25,6 +25,7 @@ import {
   evaluateDesktopCuaPolicy,
   extractMacOsAppBundlePath,
   HARD_DENYLIST_APP_IDS,
+  isDefaultSafeNousSelfApp,
   isHardDenylistedApp,
   isProcessAlive,
   probeDesktopCuaCapabilities,
@@ -676,6 +677,40 @@ describe("DesktopCuaBridge, Hard-Denylist, Policy Engine & Doctor Probe", () => 
         denyAllowSession: true,
       });
     }
+
+    // 6. Nous Desktop Cockpit self-identifiers (`dev.nous.cockpit`, `Nous`, `Nous.app`, `Nous.exe`)
+    // work at L1 by default when Desktop CUA is enabled, while still respecting disabled & explicit denylistApps
+    const nousIdentities: DesktopCuaVerifiedAppIdentity[] = [
+      { appId: "dev.nous.cockpit", bundleId: "dev.nous.cockpit", pid: 4001 },
+      { appId: "Nous", pid: 4002 },
+      { appId: "Nous.app", executablePath: "/Applications/Nous.app/Contents/MacOS/Nous", pid: 4003 },
+      { appId: "Nous.exe", executablePath: "C:\\Users\\dev\\AppData\\Local\\Nous\\Nous.exe", pid: 4004 },
+    ];
+    for (const selfApp of nousIdentities) {
+      expect(isDefaultSafeNousSelfApp(selfApp)).toBe(true);
+      for (const op of ["read", "screenshot", "write"] as const) {
+        expect(evaluateDesktopCuaPolicy(writeAllowedPolicy, selfApp, op)).toMatchObject({
+          allowed: true,
+          policyDecision: "allow_l1",
+          denyAllowSession: false,
+        });
+      }
+      expect(evaluateDesktopCuaPolicy(disabledPolicy, selfApp, "write")).toMatchObject({
+        allowed: false,
+        reason: "DESKTOP_CUA_DISABLED",
+        policyDecision: "deny",
+      });
+    }
+    const deniedSelfPolicy = DesktopCuaPolicySchema.parse({
+      enabled: true,
+      mode: "allowlist_with_l2",
+      denylistApps: ["dev.nous.cockpit"],
+    });
+    expect(evaluateDesktopCuaPolicy(deniedSelfPolicy, nousIdentities[0]!, "write")).toMatchObject({
+      allowed: false,
+      reason: "APP_DENYLISTED",
+      policyDecision: "deny",
+    });
   });
 
   it("discovers helper binaries in deterministic OS priority order across macOS, Windows, and Linux", () => {

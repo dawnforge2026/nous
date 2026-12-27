@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { GitBranch, Layers, Plus } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight, GitBranch, Layers, Plus, Shield } from "lucide-react";
+import "../../styles/views-v2.css";
 import {
   bindSessionToWorkstream,
   formatCompactNumber,
@@ -13,6 +14,7 @@ import {
   type WorkstreamSummary,
 } from "../../lib/api.js";
 import { getSessionDerivedStateMeta } from "../../lib/rollover-chains.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 
 export interface InspectorInfoPaneProps {
@@ -24,10 +26,12 @@ export interface InspectorInfoPaneProps {
   node: NodeSummary | null;
   project: ProjectSummary | null;
   workstreams?: WorkstreamSummary[];
+  linkContext?: ActiveLinkContext;
   onOpenWorkstream?: (workstreamId: string) => void;
   onPromoteToWorkstream?: (session: SessionSummary) => void;
   onRefresh?: () => void;
   onOpenFile: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
   onEditBotKnowledge: (botId: string) => void;
 }
 
@@ -40,20 +44,27 @@ export function InspectorInfoPane({
   node,
   project,
   workstreams = [],
+  linkContext,
   onOpenWorkstream,
   onPromoteToWorkstream,
   onRefresh,
   onOpenFile,
+  onOpenWebPreview,
   onEditBotKnowledge,
 }: InspectorInfoPaneProps) {
+  const [soulExpanded, setSoulExpanded] = useState(false);
+  const [invariantsExpanded, setInvariantsExpanded] = useState(false);
   const [soulPreview, setSoulPreview] = useState<string>("");
   const [invariantsPreview, setInvariantsPreview] = useState<string>("");
+  const [knowledgeLoadedForBot, setKnowledgeLoadedForBot] = useState<string | null>(null);
   const [showQuickBind, setShowQuickBind] = useState(false);
   const [selectedWsId, setSelectedWsId] = useState("");
   const [bindingWs, setBindingWs] = useState(false);
 
+  // Lazy-fetch raw SOUL.md / INVARIANTS.md ONLY when user expands an accordion
   useEffect(() => {
-    if (!active || !bot) return;
+    if (!active || !bot || (!soulExpanded && !invariantsExpanded)) return;
+    if (knowledgeLoadedForBot === bot.id) return;
     let cancelled = false;
     void hubFetch<{ soulMd?: string; invariantsMd?: string }>(
       hubUrl,
@@ -63,13 +74,19 @@ export function InspectorInfoPane({
         if (!cancelled) {
           setSoulPreview(res.soulMd ?? "");
           setInvariantsPreview(res.invariantsMd ?? "");
+          setKnowledgeLoadedForBot(bot.id);
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [active, bot?.id, hubUrl]);
+  }, [active, bot?.id, hubUrl, soulExpanded, invariantsExpanded, knowledgeLoadedForBot]);
+
+  useEffect(() => {
+    setSoulExpanded(false);
+    setInvariantsExpanded(false);
+  }, [bot?.id]);
 
   if (!active) return null;
 
@@ -96,32 +113,11 @@ export function InspectorInfoPane({
   }
 
   return (
-    <div
-      style={{
-        flex: 1,
-        minHeight: 0,
-        overflowY: "auto",
-        padding: 14,
-        display: "flex",
-        flexDirection: "column",
-        gap: 14,
-      }}
-    >
+    <div className="v2-info-scroll" data-testid="inspector-info-pane">
       {session && (
-        <div
-          style={{
-            border: "1px solid var(--border-hairline)",
-            borderRadius: 10,
-            padding: 12,
-            background: "var(--bg-sidebar)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-            fontSize: 12.5,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ fontWeight: 600 }}>会话上下文</span>
+        <div className="v2-info-card" data-testid="inspector-session-context-card">
+          <div className="v2-info-row">
+            <span style={{ fontWeight: 650, color: "var(--text-primary)" }}>会话上下文</span>
             {activeSessionMeta && (
               <span className={`ui-badge ${activeSessionMeta.badgeClass}`}>
                 <span className={`status-dot ${activeSessionMeta.dotClass}`} />
@@ -129,41 +125,43 @@ export function InspectorInfoPane({
               </span>
             )}
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>会话 ID</span>
-            <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+          <div className="v2-info-row">
+            <span className="v2-info-label">会话 ID</span>
+            <span className="v2-info-val mono" title={session.id}>
               {session.id}
             </span>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>执行节点</span>
-            <span>{node ? formatNodeDisplay(node) : session.nodeId}</span>
+          <div className="v2-info-row">
+            <span className="v2-info-label">执行节点</span>
+            <span className="v2-info-val">{node ? formatNodeDisplay(node) : session.nodeId}</span>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>模型 / Effort</span>
-            <span className="mono">
+          <div className="v2-info-row">
+            <span className="v2-info-label">模型 / Effort</span>
+            <span className="v2-info-val mono">
               {session.model} · {session.effort}
             </span>
           </div>
           {session.branchName && (
-            <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>分支</span>
-              <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <div className="v2-info-row">
+              <span className="v2-info-label">分支</span>
+              <span className="v2-info-val mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                 <GitBranch size={12} /> {session.branchName}
               </span>
             </div>
           )}
           {session.worktreePath && (
             <div>
-              <div style={{ color: "var(--text-muted)", marginBottom: 2 }}>Worktree 目录</div>
-              <div className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
+              <div className="v2-info-label" style={{ marginBottom: 2, fontSize: 12 }}>
+                Worktree 目录
+              </div>
+              <div className="mono" style={{ fontSize: 11.5, wordBreak: "break-all", color: "var(--text-secondary)" }}>
                 {session.worktreePath}
               </div>
             </div>
           )}
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>累计 Token</span>
-            <span className="mono">
+          <div className="v2-info-row">
+            <span className="v2-info-label">累计 Token</span>
+            <span className="v2-info-val mono">
               {formatCompactNumber(session.totalInputTokens)} in /{" "}
               {formatCompactNumber(session.totalOutputTokens)} out
             </span>
@@ -179,8 +177,8 @@ export function InspectorInfoPane({
               gap: 6,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-              <span style={{ color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <div className="v2-info-row">
+              <span className="v2-info-label" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                 <Layers size={12} /> 所属需求
               </span>
               {session.workstreamId ? (
@@ -249,29 +247,18 @@ export function InspectorInfoPane({
       )}
 
       {project && !session && (
-        <div
-          style={{
-            border: "1px solid var(--border-hairline)",
-            borderRadius: 10,
-            padding: 12,
-            background: "var(--bg-sidebar)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-            fontSize: 12.5,
-          }}
-        >
-          <div style={{ fontWeight: 600 }}>项目概览</div>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--text-muted)" }}>名称</span>
+        <div className="v2-info-card">
+          <div style={{ fontWeight: 650 }}>项目概览</div>
+          <div className="v2-info-row">
+            <span className="v2-info-label">名称</span>
             <strong>{project.name}</strong>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--text-muted)" }}>默认分支</span>
+          <div className="v2-info-row">
+            <span className="v2-info-label">默认分支</span>
             <span className="mono">{project.defaultBranch}</span>
           </div>
           <div>
-            <div style={{ color: "var(--text-muted)", marginBottom: 2 }}>仓库路径</div>
+            <div className="v2-info-label" style={{ marginBottom: 2 }}>仓库路径</div>
             <div className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
               {project.repoPath}
             </div>
@@ -280,57 +267,72 @@ export function InspectorInfoPane({
       )}
 
       {bot && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <strong style={{ fontSize: 13 }}>{bot.name} · SOUL 速览</strong>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <button
+            type="button"
+            data-testid="inspector-edit-bot-knowledge-btn"
+            className="ui-btn ui-btn-sm"
+            style={{ width: "100%", justifyContent: "center" }}
+            onClick={() => onEditBotKnowledge(bot.id)}
+          >
+            <BookOpen size={13} />
+            <span>编辑 Bot 知识库 (SOUL)</span>
+          </button>
+
+          {/* Optional Collapsed Accordions — never dumps raw SOUL/INVARIANTS prose by default */}
+          <div className="v2-info-accordion" data-testid="inspector-soul-accordion">
             <button
               type="button"
-              className="ui-btn ui-btn-xs"
-              onClick={() => onEditBotKnowledge(bot.id)}
+              className="v2-info-accordion-trigger"
+              aria-expanded={soulExpanded}
+              onClick={() => setSoulExpanded((v) => !v)}
             >
-              在线编辑知识库
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <BookOpen size={13} color="var(--text-muted)" />
+                <span>{bot.name} · SOUL 设定</span>
+              </span>
+              {soulExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
-          </div>
-          <div
-            style={{
-              border: "1px solid var(--border-hairline)",
-              borderRadius: 10,
-              padding: 12,
-              fontSize: 12.5,
-              maxHeight: 260,
-              overflowY: "auto",
-            }}
-          >
-            <MarkdownRenderer
-              content={soulPreview || "_暂无 SOUL.md_"}
-              eventId={`soul_${bot.id}`}
-              theme={theme}
-              onFileClick={onOpenFile}
-            />
+            {soulExpanded && (
+              <div className="v2-info-accordion-body">
+                <MarkdownRenderer
+                  content={soulPreview || "_暂无 SOUL.md_"}
+                  eventId={`soul_${bot.id}`}
+                  theme={theme}
+                  onFileClick={onOpenFile}
+                  onWebPreviewClick={onOpenWebPreview}
+                  linkContext={linkContext}
+                />
+              </div>
+            )}
           </div>
 
-          {invariantsPreview && (
-            <>
-              <strong style={{ fontSize: 13 }}>生效的硬约束 (INVARIANTS)</strong>
-              <div
-                style={{
-                  border: "1px solid var(--border-hairline)",
-                  borderRadius: 10,
-                  padding: 12,
-                  fontSize: 12,
-                  maxHeight: 220,
-                  overflowY: "auto",
-                }}
-              >
+          <div className="v2-info-accordion" data-testid="inspector-invariants-accordion">
+            <button
+              type="button"
+              className="v2-info-accordion-trigger"
+              aria-expanded={invariantsExpanded}
+              onClick={() => setInvariantsExpanded((v) => !v)}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Shield size={13} color="var(--text-muted)" />
+                <span>生效硬约束 (INVARIANTS)</span>
+              </span>
+              {invariantsExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+            {invariantsExpanded && (
+              <div className="v2-info-accordion-body">
                 <MarkdownRenderer
-                  content={invariantsPreview}
+                  content={invariantsPreview || "_暂无自定义硬约束_"}
                   eventId={`inv_${bot.id}`}
                   theme={theme}
                   onFileClick={onOpenFile}
+                  onWebPreviewClick={onOpenWebPreview}
+                  linkContext={linkContext}
                 />
               </div>
-            </>
-          )}
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -92,6 +92,8 @@ export interface RightInspectorProps {
   initialWorktreePath?: string | null;
   initialDiffMode?: InspectorDiffMode;
   eventTick?: number;
+  /** Dedicated cron/wakeup tick incremented ONLY on `cron_updated` and WS reconnect (never on unrelated tool/plan events). */
+  cronEventTick?: number;
   /** Per-session checkpoint/rollback tick so Diff refreshes ONLY for this session without global eventTick flicker. */
   sessionCheckpointTick?: number;
   /** Optional left clearance (px) for macOS Overlay traffic lights when inspector is maximized. */
@@ -222,6 +224,7 @@ export function extractDelegatedChildIdsFromEvents(
 ): string[] {
   const found = new Set<string>();
   const delegateCallIds = new Set<string>();
+  const remoteCallIds = new Set<string>();
 
   const addId = (candidate: unknown) => {
     if (typeof candidate !== "string") return;
@@ -255,6 +258,10 @@ export function extractDelegatedChildIdsFromEvents(
     }
     if (typeof val === "object") {
       for (const [key, value] of Object.entries(val as Record<string, unknown>)) {
+        if (key === "remoteSessionId" || key === "remote_session_id") {
+          // Never treat cross-hub remote session IDs as local Hub sessions
+          continue;
+        }
         if (
           key === "childSessionId" ||
           key === "child_session_id" ||
@@ -295,6 +302,10 @@ export function extractDelegatedChildIdsFromEvents(
     if (evt.kind === "tool_call") {
       const callId = String(p.callId ?? evt.eventId);
       const name = String(p.name ?? "");
+      if (/federation|external_delegation/i.test(name)) {
+        remoteCallIds.add(callId);
+        continue;
+      }
       const desc = describeToolCall(name, p.input);
       const isDelegateTool = desc.category === "delegate" || /delegate|session_send/i.test(name);
       if (isDelegateTool) {
@@ -308,6 +319,7 @@ export function extractDelegatedChildIdsFromEvents(
 
     if (evt.kind === "tool_result") {
       const callId = String(p.callId ?? "");
+      if (remoteCallIds.has(callId)) continue;
       const isDelegateResult = delegateCallIds.has(callId);
       collectKeys(p, isDelegateResult);
       const outStr = typeof p.output === "string" ? p.output : JSON.stringify(p.output ?? "");

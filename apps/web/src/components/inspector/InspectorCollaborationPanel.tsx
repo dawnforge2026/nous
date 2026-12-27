@@ -47,13 +47,17 @@ import {
   TOKEN_METRIC_LABELS,
   type TokenMetricMode,
 } from "../../lib/rollover-chains.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
+  extractAggregatedFederatedTopology,
   formatExternalPrChipLabel,
   getExternalDelegationStatusMeta,
   isSafeExternalHttpUrl,
+  makeFederatedGroupKey,
   resolveRemoteSessionOpenUrl,
   TaskCollaborationGraph,
+  type FederatedBotGroup,
 } from "../TaskCollaborationGraph.js";
 import {
   computeTokenSankeyFlowTotal,
@@ -63,6 +67,20 @@ import {
 
 export const TRACE_METRIC_ORDER: readonly TokenMetricMode[] = ["gross", "uncached", "weighted"];
 export const TRACE_REFRESH_THROTTLE_MS = 1800;
+export type CollabStatusFilter = "all" | "running" | "abnormal";
+
+function isSessionRunningStatus(status: string): boolean {
+  return status === "running" || status === "checkpointing" || status === "pending";
+}
+
+function isSessionAbnormalStatus(status: string): boolean {
+  return (
+    status === "interrupted_unknown" ||
+    status === "awaiting_approval" ||
+    status === "failed" ||
+    status === "cancelled"
+  );
+}
 
 export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] }) {
   const [open, setOpen] = useState(false);
@@ -348,12 +366,16 @@ export function InspectorChildSessionStream({
   loading,
   theme,
   onOpenFile,
+  onOpenWebPreview,
+  linkContext,
 }: {
   sessionId: string | null;
   turns: ConversationTurn[];
   loading: boolean;
   theme: "light" | "dark";
   onOpenFile: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
+  linkContext?: ActiveLinkContext;
 }) {
   if (loading && turns.length === 0) {
     return (
@@ -408,6 +430,8 @@ export function InspectorChildSessionStream({
                 eventId={`child_${t.assistantFinal.eventId}`}
                 theme={theme}
                 onFileClick={onOpenFile}
+                onWebPreviewClick={onOpenWebPreview}
+                linkContext={linkContext}
               />
             )}
             {t.error && (
@@ -450,6 +474,8 @@ export interface InspectorCollaborationPanelProps {
   childLoading: boolean;
   onRefreshChildEvents: () => void;
   onOpenFile: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
+  linkContext?: ActiveLinkContext;
 }
 
 export function InspectorCollaborationPanel({
@@ -471,25 +497,123 @@ export function InspectorCollaborationPanel({
   childLoading,
   onRefreshChildEvents,
   onOpenFile,
+  onOpenWebPreview,
+  linkContext,
 }: InspectorCollaborationPanelProps) {
   const [copiedRoot, setCopiedRoot] = useState(false);
   const [selectedExternalId, setSelectedExternalId] = useState<string | null>(null);
+  const [selectedFederatedGroupKey, setSelectedFederatedGroupKey] = useState<string | null>(null);
+  const [groupStatusFilter, setGroupStatusFilter] = useState<"all" | "running" | "completed" | "failed">("all");
+  const [groupCompletedExpanded, setGroupCompletedExpanded] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<CollabStatusFilter>("all");
 
   const externalDelegations = trace.externalDelegations ?? [];
   const runningExternalCount = useMemo(
     () => externalDelegations.filter((d) => d.status === "running" || d.status === "pending").length,
     [externalDelegations],
   );
-  const selectedExternalDelegation: ExternalDelegationRecord | null = useMemo(() => {
-    if (!selectedExternalId) return null;
-    return externalDelegations.find((d) => d.id === selectedExternalId) ?? null;
-  }, [externalDelegations, selectedExternalId]);
+  const abnormalExternalCount = useMemo(
+    () => externalDelegations.filter((d) => d.status === "failed" || d.status === "cancelled").length,
+    [externalDelegations],
+  );
+  const filteredExternalDelegations = useMemo(() => {
+    if (statusFilter === "running") {
+      return externalDelegations.filter((d) => d.status === "running" || d.status === "pending");
+    }
+    if (statusFilter === "abnormal") {
+      return externalDelegations.filter((d) => d.status === "failed" || d.status === "cancelled");
+    }
+    // NEVER strip completed cross-Hub delegations from the topology graph — TaskCollaborationGraph
+    // aggregates them cleanly by (targetHubLabel, targetBotName) with a ×N edge!
+    return externalDelegations;
+  }, [externalDelegations, statusFilter]);
+
+  const filteredTrace = useMemo<TaskTraceResponse>(() => {
+    if (
+      statusFilter === "all" &&
+      filteredExternalDelegations.length === externalDelegations.length
+    ) {
+      return trace;
+    }
+    return {
+      ...trace,
+      externalDelegations: filteredExternalDelegations,
+    };
+  }, [trace, statusFilter, filteredExternalDelegations, externalDelegations.length]);
+
+  const federatedTopology = useMemo(
+    () => extractAggregatedFederatedTopology(trace),
+    [trace],
+  );
+
+  const selectedFederatedGroup: FederatedBotGroup | null = useMemo(() => {
+    if (selectedFederatedGroupKey) {
+      const matched = federatedTopology.groups.find((g) => g.groupKey === selectedFederatedGroupKey);
+      if (matched) return matched;
+    }
+    if (selectedExternalId) {
+      const ext = externalDelegations.find((d) => d.id === selectedExternalId);
+      if (ext) {
+        const key = makeFederatedGroupKey(ext.targetHubLabel, ext.targetBotName);
+        return federatedTopology.groups.find((g) => g.groupKey === key) ?? null;
+      }
+    }
+    return null;
+  }, [selectedFederatedGroupKey, selectedExternalId, federatedTopology.groups, externalDelegations]);
+
+  const totalDelegationSummaryText = useMemo(() => {
+    const localCount = trace.summary.delegationCount;
+    const extCount = externalDelegations.length;
+    const remoteSteps =
+      federatedTopology.groups.reduce((sum, g) => sum + g.totalStepCount, 0) +
+      federatedTopology.remoteHops.reduce((sum, h) => sum + h.stepCount, 0);
+    const totalSteps = trace.summary.stepCount + remoteSteps;
+    if (localCount > 0 && extCount > 0) {
+      return `本地委派 ${localCount} 轮 · 跨 Hub ${extCount} 轮 · ${totalSteps} 步`;
+    }
+    if (extCount > 0) {
+      return `跨 Hub 委派 ${extCount} 轮 · ${totalSteps} 步`;
+    }
+    return `委派 ${localCount} 轮 · ${totalSteps} 步`;
+  }, [
+    trace.summary.delegationCount,
+    trace.summary.stepCount,
+    externalDelegations.length,
+    federatedTopology.groups,
+    federatedTopology.remoteHops,
+  ]);
 
   const selectedBotColor = getBotVizColor(selectedBotIndex >= 0 ? selectedBotIndex : 0);
-  const botSessionsNewestFirst = useMemo(
-    () => (selectedBot ? [...selectedBot.sessions].reverse() : []),
-    [selectedBot],
-  );
+  const botSessionsNewestFirst = useMemo(() => {
+    const all = selectedBot ? [...selectedBot.sessions].reverse() : [];
+    if (statusFilter === "running") {
+      return all.filter((s) => isSessionRunningStatus(s.status));
+    }
+    if (statusFilter === "abnormal") {
+      return all.filter((s) => isSessionAbnormalStatus(s.status));
+    }
+    return all;
+  }, [selectedBot, statusFilter]);
+
+  const totalRunningCount = useMemo(() => {
+    let count = runningExternalCount;
+    for (const b of trace.bots) {
+      for (const s of b.sessions) {
+        if (isSessionRunningStatus(s.status)) count += 1;
+      }
+    }
+    return count;
+  }, [trace.bots, runningExternalCount]);
+
+  const totalAbnormalCount = useMemo(() => {
+    let count = abnormalExternalCount;
+    for (const b of trace.bots) {
+      for (const s of b.sessions) {
+        if (isSessionAbnormalStatus(s.status)) count += 1;
+      }
+    }
+    return count;
+  }, [trace.bots, abnormalExternalCount]);
   const nativeSubagentLanes = useMemo(
     () => extractNativeSubagentLanesFromTurns(childTurns),
     [childTurns],
@@ -668,100 +792,287 @@ export function InspectorCollaborationPanel({
     </div>
   );
 
-  const selectedExternalDetailCard = selectedExternalDelegation ? (() => {
-    const ext = selectedExternalDelegation;
-    const stMeta = getExternalDelegationStatusMeta(ext.status);
-    const remoteUrl = resolveRemoteSessionOpenUrl(ext);
-    const safePr = ext.prUrl && isSafeExternalHttpUrl(ext.prUrl) ? ext.prUrl : null;
+  const selectedExternalDetailCard = selectedFederatedGroup ? (() => {
+    const group = selectedFederatedGroup;
+    const stMeta = getExternalDelegationStatusMeta(group.effectiveStatus);
+    const orderedRounds = [...group.delegations].sort((a, b) => b.createdAt - a.createdAt);
+    const filteredRounds = orderedRounds.filter((d) => {
+      if (groupStatusFilter === "running") return d.status === "running" || d.status === "pending";
+      if (groupStatusFilter === "completed") return d.status === "completed";
+      if (groupStatusFilter === "failed") return d.status === "failed" || d.status === "cancelled";
+      return true;
+    });
+    const activeRounds = filteredRounds.filter((d) => d.status !== "completed");
+    const completedRounds = filteredRounds.filter((d) => d.status === "completed");
+    const collapseCompleted = groupStatusFilter === "all" && completedRounds.length > 2;
+    const visibleRounds =
+      collapseCompleted && !groupCompletedExpanded
+        ? [...activeRounds, ...completedRounds.slice(0, 2)]
+        : filteredRounds;
+    const hiddenCompletedCount =
+      collapseCompleted && !groupCompletedExpanded ? completedRounds.length - 2 : 0;
+    const groupHops = federatedTopology.remoteHops.filter((h) => h.groupKey === group.groupKey);
+    const groupMetricVal = group.tokens ? getTokenMetricValue(group.tokens, metric) : null;
+
     return (
       <div
-        data-external-detail-id={ext.id}
+        data-testid="federated-group-detail-card"
+        data-federated-detail-key={group.groupKey}
         style={{
           border: "1px dashed #d97706",
           borderRadius: "var(--radius-md)",
           background: "color-mix(in srgb, #f59e0b 5%, var(--bg-surface))",
-          padding: "9px 11px",
+          padding: "10px 12px",
           display: "flex",
           flexDirection: "column",
-          gap: 6,
+          gap: 8,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
             <Globe size={12} color="#b45309" />
             <span style={{ fontSize: 12.5, fontWeight: 650, color: "var(--text-primary)" }}>
-              {`${ext.targetHubLabel} / ${ext.targetBotName}`}
+              {`${group.targetHubLabel} / ${group.targetBotName}`}
             </span>
             <span className={`ui-badge ${stMeta.badgeClass}`.trim()} style={{ fontSize: 10.5 }}>
               {stMeta.label}
             </span>
             <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-              {`${ext.stepCount} 步`}
+              {`${group.delegationCount} 轮 · ${group.totalStepCount} 步`}
             </span>
-          </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            {remoteUrl && (
-              <a
-                href={remoteUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="ui-btn ui-btn-xs"
-                style={{ display: "inline-flex", alignItems: "center", gap: 4, textDecoration: "none" }}
-              >
-                <span>打开远端会话</span>
-                <ExternalLink size={10} />
-              </a>
+            {groupMetricVal !== null && (
+              <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                {`${TOKEN_METRIC_LABELS[metric]} ${formatTokenCompact(groupMetricVal)}`}
+              </span>
             )}
-            <button
-              type="button"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              onClick={() => setSelectedExternalId(null)}
-            >
-              收起
-            </button>
           </div>
-        </div>
-        <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text-primary)" }}>{ext.title}</div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11, color: "var(--text-muted)" }}>
-          <span className="mono">{`remote:${ext.remoteSessionId}`}</span>
-          {ext.branchName && (
-            <span className="ui-badge mono" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10.5 }}>
-              <GitBranch size={10} />
-              <span>{ext.branchName}</span>
-            </span>
-          )}
-          {safePr && (
-            <a
-              href={safePr}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="ui-badge ui-badge-accent mono"
-              style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10.5, textDecoration: "none" }}
-            >
-              <span>{formatExternalPrChipLabel(safePr)}</span>
-              <ExternalLink size={10} />
-            </a>
-          )}
-        </div>
-        {ext.summary && (
-          <div
-            style={{
-              fontSize: 12,
-              lineHeight: 1.5,
-              color: "var(--text-secondary)",
-              background: "var(--bg-subtle)",
-              borderRadius: "var(--radius-sm)",
-              padding: "6px 8px",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            onClick={() => {
+              setSelectedFederatedGroupKey(null);
+              setSelectedExternalId(null);
             }}
           >
-            {ext.summary}
+            收起
+          </button>
+        </div>
+
+        {/* Remote sub-trace downstream hops summary or unavailable notice */}
+        {groupHops.length > 0 ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11, color: "var(--text-secondary)" }}>
+            <span style={{ color: "var(--text-muted)" }}>远端下游子跳：</span>
+            {groupHops.map((hop) => (
+              <span
+                key={hop.nodeId}
+                className="ui-badge mono"
+                style={{
+                  fontSize: 10.5,
+                  border: "1px dashed color-mix(in srgb, #d97706 50%, var(--border-hairline))",
+                }}
+              >
+                {`${hop.name} · ${formatTokenCompact(getTokenMetricValue(hop.tokens, metric))} · ${hop.stepCount} 步`}
+              </span>
+            ))}
           </div>
+        ) : group.remoteTraceUnavailable ? (
+          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+            远端 Hub 子拓扑暂不可达或未配置凭据，以下展示已回传的跨 Hub 委派轮次记录。
+          </div>
+        ) : null}
+
+        {/* Per-group status filter strip */}
+        {group.delegationCount > 1 && (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+            <div className="nous-segmented" role="radiogroup" aria-label="该远端 Bot 委派状态筛选">
+              {(
+                [
+                  { id: "all" as const, label: `全部 (${group.delegationCount})` },
+                  { id: "running" as const, label: `运行中 (${group.runningCount})` },
+                  { id: "completed" as const, label: `已完成 (${group.completedCount})` },
+                  { id: "failed" as const, label: `异常 (${group.failedCount})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={groupStatusFilter === opt.id}
+                  className="nous-segmented-item"
+                  data-active={groupStatusFilter === opt.id ? "true" : "false"}
+                  style={{ fontSize: 10.5, padding: "2px 7px" }}
+                  onClick={() => setGroupStatusFilter(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Grouped delegation rounds list */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260, overflowY: "auto" }}>
+          {visibleRounds.length === 0 ? (
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "4px 2px" }}>
+              当前筛选条件下暂无委派轮次。
+            </div>
+          ) : (
+            visibleRounds.map((ext) => {
+              const rMeta = getExternalDelegationStatusMeta(ext.status);
+              const remoteUrl = resolveRemoteSessionOpenUrl(ext);
+              const safePr = ext.prUrl && isSafeExternalHttpUrl(ext.prUrl) ? ext.prUrl : null;
+              return (
+                <div
+                  key={ext.id}
+                  data-external-detail-id={ext.id}
+                  style={{
+                    border: "1px solid var(--border-hairline)",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-surface)",
+                    padding: "7px 9px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                      <span className={`ui-badge ${rMeta.badgeClass}`.trim()} style={{ fontSize: 10, flexShrink: 0 }}>
+                        {rMeta.label}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 550,
+                          color: "var(--text-primary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={ext.title}
+                      >
+                        {ext.title}
+                      </span>
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                        {`${ext.stepCount} 步`}
+                      </span>
+                      {remoteUrl && (
+                        <a
+                          href={remoteUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ui-btn ui-btn-xs"
+                          style={{ display: "inline-flex", alignItems: "center", gap: 3, textDecoration: "none", fontSize: 10.5 }}
+                        >
+                          <span>打开远端会话</span>
+                          <ExternalLink size={10} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 10.5, color: "var(--text-muted)" }}>
+                    <span className="mono">{`remote:${ext.remoteSessionId}`}</span>
+                    {ext.branchName && (
+                      <span className="ui-badge mono" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10 }}>
+                        <GitBranch size={9} />
+                        <span>{ext.branchName}</span>
+                      </span>
+                    )}
+                    {safePr && (
+                      <a
+                        href={safePr}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="ui-badge ui-badge-accent mono"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 10, textDecoration: "none" }}
+                      >
+                        <span>{formatExternalPrChipLabel(safePr)}</span>
+                        <ExternalLink size={9} />
+                      </a>
+                    )}
+                  </div>
+                  {ext.summary && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        lineHeight: 1.45,
+                        color: "var(--text-secondary)",
+                        background: "var(--bg-subtle)",
+                        borderRadius: "var(--radius-sm)",
+                        padding: "5px 7px",
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word",
+                      }}
+                    >
+                      {ext.summary}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Collapsible toggle for > 2 completed rounds inside selected federated group */}
+        {collapseCompleted && (
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs"
+            aria-expanded={groupCompletedExpanded}
+            onClick={() => setGroupCompletedExpanded((v) => !v)}
+            style={{ alignSelf: "flex-start", display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11 }}
+          >
+            {groupCompletedExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            <span>
+              {groupCompletedExpanded
+                ? "收起已完成历史轮次"
+                : `展开其余 ${hiddenCompletedCount} 项已完成轮次`}
+            </span>
+          </button>
         )}
       </div>
     );
   })() : null;
+
+  const collabStatusFilterStrip = (
+    <div className="v2-collab-filter-bar" data-testid="collab-status-filter-bar">
+      <div className="nous-segmented" role="radiogroup" aria-label="协作任务状态筛选">
+        {(
+          [
+            { id: "all" as const, label: "全部" },
+            {
+              id: "running" as const,
+              label: totalRunningCount > 0 ? `运行中 (${totalRunningCount})` : "运行中",
+            },
+            {
+              id: "abnormal" as const,
+              label: totalAbnormalCount > 0 ? `异常 (${totalAbnormalCount})` : "异常",
+            },
+          ] as const
+        ).map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            role="radio"
+            aria-checked={statusFilter === item.id}
+            className="nous-segmented-item"
+            data-active={statusFilter === item.id ? "true" : "false"}
+            style={{ fontSize: 11, padding: "2px 8px" }}
+            onClick={() => setStatusFilter(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+      {externalDelegations.length > 0 && (
+        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+          {`跨 Hub ${federatedTopology.groups.length} 节点 · ${externalDelegations.length} 轮（点击远端节点查看详情）`}
+        </span>
+      )}
+    </div>
+  );
 
   // =========================================================================
   // Maximized Mode (Full-Screen 2x2 Linked Layout)
@@ -774,6 +1085,7 @@ export function InspectorCollaborationPanel({
     return (
       <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
         {headerStrip}
+        {collabStatusFilterStrip}
 
         <div
           style={{
@@ -809,23 +1121,34 @@ export function InspectorCollaborationPanel({
             >
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
-                  跨机协作拓扑
+                  多跳协作拓扑
                 </span>
                 <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  委派 {trace.summary.delegationCount} 轮 · {trace.summary.stepCount} 步
+                  {totalDelegationSummaryText}
                 </span>
               </div>
               <TaskCollaborationGraph
-                trace={trace}
+                trace={filteredTrace}
                 activeSessionId={activeSessionId}
                 selectedBotId={selectedBot?.botId ?? null}
                 selectedExternalDelegationId={selectedExternalId}
+                selectedFederatedGroupKey={selectedFederatedGroupKey}
                 metric={metric}
                 mode="expanded"
-                onSelectBot={onSelectBot}
+                onSelectBot={(botId) => {
+                  setSelectedFederatedGroupKey(null);
+                  setSelectedExternalId(null);
+                  onSelectBot(botId);
+                }}
                 onSelectExternalDelegation={(id) =>
                   setSelectedExternalId((prev) => (prev === id ? null : id))
                 }
+                onSelectFederatedGroup={(groupKey) => {
+                  setSelectedExternalId(null);
+                  setGroupStatusFilter("all");
+                  setGroupCompletedExpanded(false);
+                  setSelectedFederatedGroupKey((prev) => (prev === groupKey ? null : groupKey));
+                }}
               />
               {selectedExternalDetailCard}
             </section>
@@ -1208,6 +1531,7 @@ export function InspectorCollaborationPanel({
   return (
     <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
       {headerStrip}
+      {collabStatusFilterStrip}
 
       <div
         style={{
@@ -1231,16 +1555,27 @@ export function InspectorCollaborationPanel({
           }}
         >
           <TaskCollaborationGraph
-            trace={trace}
+            trace={filteredTrace}
             activeSessionId={activeSessionId}
             selectedBotId={selectedBot?.botId ?? null}
             selectedExternalDelegationId={selectedExternalId}
+            selectedFederatedGroupKey={selectedFederatedGroupKey}
             metric={metric}
             mode="compact"
-            onSelectBot={onSelectBot}
+            onSelectBot={(botId) => {
+              setSelectedFederatedGroupKey(null);
+              setSelectedExternalId(null);
+              onSelectBot(botId);
+            }}
             onSelectExternalDelegation={(id) =>
               setSelectedExternalId((prev) => (prev === id ? null : id))
             }
+            onSelectFederatedGroup={(groupKey) => {
+              setSelectedExternalId(null);
+              setGroupStatusFilter("all");
+              setGroupCompletedExpanded(false);
+              setSelectedFederatedGroupKey((prev) => (prev === groupKey ? null : groupKey));
+            }}
           />
           {selectedExternalDetailCard}
           <TokenFinOpsSankey
@@ -1431,6 +1766,8 @@ export function InspectorCollaborationPanel({
                 loading={childLoading}
                 theme={theme}
                 onOpenFile={onOpenFile}
+                onOpenWebPreview={onOpenWebPreview}
+                linkContext={linkContext}
               />
             </div>
           </div>

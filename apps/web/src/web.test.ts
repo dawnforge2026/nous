@@ -3459,13 +3459,13 @@ describe("@nous/web cockpit utilities", () => {
     expect(runningHtml).toContain("· 当前：正在运行三端回归测试");
     expect(runningHtml).toContain("animate-spin");
 
-    // 2. Idle session with pending remaining step renders stopped/incomplete label (never "进行中 / 当前")
+    // 2. Idle session with pending remaining step renders calm paused label (never alarming orange "未完成" or "进行中")
     const idlePendingSummary = summarizeSessionPlan(partialPendingOnly, "idle")!;
     expect(resolveSessionPlanHeaderState(idlePendingSummary, "idle")).toEqual({
-      mode: "incomplete",
+      mode: "paused",
       isRunning: false,
-      label: "未完成 2/3",
-      stepPrefix: "· 停在：",
+      label: "待继续 · 2/3",
+      stepPrefix: "· 下一步：",
       stepText: "提交 PR",
     });
     const idlePendingHtml = renderToStaticMarkup(
@@ -3475,20 +3475,21 @@ describe("@nous/web cockpit utilities", () => {
         defaultExpanded: true,
       }),
     );
-    expect(idlePendingHtml).toContain('data-state="incomplete"');
-    expect(idlePendingHtml).toContain("未完成 2/3");
-    expect(idlePendingHtml).toContain("· 停在：提交 PR");
+    expect(idlePendingHtml).toContain('data-state="paused"');
+    expect(idlePendingHtml).toContain("待继续 · 2/3");
+    expect(idlePendingHtml).toContain("· 下一步：提交 PR");
+    expect(idlePendingHtml).not.toContain("未完成");
     expect(idlePendingHtml).not.toContain("进行中");
     expect(idlePendingHtml).not.toContain("· 当前：");
     expect(idlePendingHtml).not.toContain("animate-spin");
 
-    // 3. Idle/closed session with a stale `in_progress` plan entry (e.g. turn stopped on policy/hook block)
+    // 3. Idle/closed session with a stale `in_progress` plan entry (non-error pause vs true error)
     const idleStaleSummary = summarizeSessionPlan(partialWithInProgress, "idle")!;
     expect(resolveSessionPlanHeaderState(idleStaleSummary, "idle")).toEqual({
-      mode: "incomplete",
+      mode: "paused",
       isRunning: false,
-      label: "未完成 1/3",
-      stepPrefix: "· 停在：",
+      label: "待继续 · 1/3",
+      stepPrefix: "· 下一步：",
       stepText: "运行三端回归测试",
     });
     const idleStaleHtml = renderToStaticMarkup(
@@ -3498,16 +3499,16 @@ describe("@nous/web cockpit utilities", () => {
         defaultExpanded: true,
       }),
     );
-    expect(idleStaleHtml).toContain('data-state="incomplete"');
-    expect(idleStaleHtml).toContain("未完成 1/3");
-    expect(idleStaleHtml).toContain("· 停在：运行三端回归测试");
+    expect(idleStaleHtml).toContain('data-state="paused"');
+    expect(idleStaleHtml).toContain("待继续 · 1/3");
+    expect(idleStaleHtml).toContain("· 下一步：运行三端回归测试");
     expect(idleStaleHtml).not.toContain("进行中");
     expect(idleStaleHtml).not.toContain("· 当前：");
     expect(idleStaleHtml).not.toContain("animate-spin");
 
     // 4. Omitted sessionStatus falls back to plan entry inProgress state
     expect(resolveSessionPlanHeaderState(runningSummary).mode).toBe("running");
-    expect(resolveSessionPlanHeaderState(idlePendingSummary).mode).toBe("incomplete");
+    expect(resolveSessionPlanHeaderState(idlePendingSummary).mode).toBe("paused");
 
     // 5. Completed plans keep completed labels cleanly
     const completedPlan = {

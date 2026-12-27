@@ -10,7 +10,6 @@ import {
   Plus,
   RefreshCw,
   Save,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import {
@@ -771,23 +770,6 @@ export function ProjectView({
                           <GitCompare size={12} />
                           <span>实时 Diff</span>
                         </button>
-
-                        {onOpenInspector && (
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-xs"
-                            onClick={() =>
-                              onOpenInspector("terminal", {
-                                nodeId: project.nodeId,
-                                worktreePath: wt.path,
-                              })
-                            }
-                            title="在此 Worktree 打开交互终端"
-                          >
-                            <Terminal size={12} />
-                            <span>终端</span>
-                          </button>
-                        )}
 
                         {!isMain && (
                           <button

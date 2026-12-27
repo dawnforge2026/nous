@@ -10,8 +10,9 @@ import { applyMigrationV19 } from "./migrations/v19-approval-grants.js";
 import { applyMigrationV20 } from "./migrations/v20-session-worktrees.js";
 import { applyMigrationV21 } from "./migrations/v21-external-delegations.js";
 import { applyMigrationV22 } from "./migrations/v22-session-completion-callbacks.js";
+import { applyMigrationV23 } from "./migrations/v23-steer-recovery.js";
 
-export const SCHEMA_VERSION = 22;
+export const SCHEMA_VERSION = 23;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -846,6 +847,8 @@ export class CoreDatabase {
     applyMigrationV21(this.db);
     // Idempotent v22 migration: session_completion_callbacks for native target-Hub outbound callbacks
     applyMigrationV22(this.db);
+    // Idempotent v23 migration: pending_steer_recoveries for exact-once recovery of unconsumed prompt_followup steers
+    applyMigrationV23(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

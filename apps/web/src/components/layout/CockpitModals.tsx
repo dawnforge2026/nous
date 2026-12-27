@@ -1,4 +1,4 @@
-import type { Dispatch, SetStateAction } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
 import {
   bindSessionToWorkstream,
@@ -12,6 +12,12 @@ import {
   type WorkstreamSummary,
 } from "../../lib/api.js";
 import type { MainRoute, SidebarSection } from "../../lib/app-routing.js";
+import { inferIsLocalNode, setActiveLinkContext } from "../../lib/link-policy.js";
+import {
+  getDesktopRuntimeInfo,
+  isTauriDesktop,
+  type DesktopRuntimeInfo,
+} from "../../lib/tauri-bridge.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { CommandPalette } from "../CommandPalette.js";
 import {
@@ -88,6 +94,44 @@ export function CockpitModals({
   onRefreshSessions,
   onRefreshWorkstreams,
 }: CockpitModalsProps) {
+  const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
+
+  useEffect(() => {
+    if (!isTauriDesktop()) return;
+    let cancelled = false;
+    void getDesktopRuntimeInfo().then((info) => {
+      if (!cancelled) setDesktopInfo(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Keep reactive cloud-agent link context synchronized across the entire app (MarkdownRenderer, Inspector)
+  useEffect(() => {
+    let activeNodeId: string | null = null;
+    if (route.kind === "session") {
+      const sess = sessions.find((s) => s.id === route.sessionId);
+      activeNodeId = sess?.nodeId ?? (sess ? botById.get(sess.botId)?.defaultNodeId ?? null : null);
+    } else if (route.kind === "bot") {
+      activeNodeId = botById.get(route.botId)?.defaultNodeId ?? null;
+    } else if (route.kind === "project") {
+      activeNodeId = projects.find((p) => p.id === route.projectId)?.nodeId ?? null;
+    } else if (route.kind === "workstream") {
+      const wsSession = sessions.find((s) => s.workstreamId === route.workstreamId);
+      activeNodeId =
+        wsSession?.nodeId ??
+        (wsSession ? botById.get(wsSession.botId)?.defaultNodeId ?? null : null);
+    }
+    const activeNode = activeNodeId ? (nodes.find((n) => n.id === activeNodeId) ?? null) : null;
+    setActiveLinkContext({
+      hubUrl,
+      activeNodeId: activeNode?.id ?? activeNodeId,
+      activeNodeName: activeNode?.name ?? activeNodeId,
+      isLocalNode: inferIsLocalNode(activeNode, { desktopInfo, hubUrl }),
+    });
+  }, [route, sessions, botById, projects, workstreams, nodes, hubUrl, desktopInfo]);
+
   return (
     <>
       {/* Global Command Palette */}
