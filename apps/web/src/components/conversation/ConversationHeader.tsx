@@ -1,6 +1,8 @@
 import { useEffect, useMemo } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import type { ConversationTurn } from "../../lib/chat-stream.js";
+import { ConversationOutlinePopover } from "./ConversationOutlinePopover.js";
 import {
   ArrowLeft,
   BookOpen,
@@ -47,6 +49,8 @@ import type { BotHubSubTab } from "../../views/BotHubView.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { ContextWaterLevelPopover } from "../ui/ContextWaterLevelPopover.js";
 import type { InspectorOpenContext } from "./helpers.js";
+
+const EMPTY_BOOKMARKS: ReadonlySet<number> = new Set<number>();
 
 export interface RolloverChainInfo {
   segments: SessionSummary[];
@@ -115,6 +119,14 @@ export interface ConversationHeaderProps {
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   /** Optional direct toggle handler for RightInspector (falls back to open / native toggle event). */
   onToggleInspector?: () => void;
+  /** Optional Conversation Turn Outline navigator props (provided by ConversationStage). */
+  outlineTurns?: readonly ConversationTurn[];
+  outlineRunningTurnIndex?: number | null;
+  bookmarkedTurns?: ReadonlySet<number>;
+  onToggleTurnBookmark?: (turnIndex: number) => void;
+  onJumpToTurn?: (turnIndex: number) => void;
+  onJumpToEdge?: (edge: "top" | "bottom") => void;
+  paneFocused?: boolean;
 }
 
 export function ConversationHeader({
@@ -175,6 +187,13 @@ export function ConversationHeader({
   onPromoteToWorkstream,
   onOpenInspector,
   onToggleInspector,
+  outlineTurns,
+  outlineRunningTurnIndex = null,
+  bookmarkedTurns,
+  onToggleTurnBookmark,
+  onJumpToTurn,
+  onJumpToEdge,
+  paneFocused = true,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
@@ -659,11 +678,23 @@ export function ConversationHeader({
           </div>
         </div>
 
-        {/* RIGHT ZONE (Strictly 3 calm focal controls): Context Ring Pill + Inspector Toggle + ••• Overflow */}
+        {/* RIGHT ZONE: Optional Outline Navigator + Context Ring Pill + Inspector Toggle + ••• Overflow */}
         <div
           data-testid="conversation-header-actions"
           style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
         >
+          {outlineTurns && onJumpToTurn && onToggleTurnBookmark && (
+            <ConversationOutlinePopover
+              turns={outlineTurns}
+              bookmarkedTurns={bookmarkedTurns ?? EMPTY_BOOKMARKS}
+              runningTurnIndex={outlineRunningTurnIndex}
+              paneFocused={paneFocused}
+              onJumpToTurn={onJumpToTurn}
+              onJumpToEdge={onJumpToEdge}
+              onToggleBookmark={onToggleTurnBookmark}
+            />
+          )}
+
           {/* 1. Compact Context Water-Level Ring Pill + Token/Rollover Popover */}
           <ContextWaterLevelPopover
             contextWaterLevel={contextWaterLevel}

@@ -243,6 +243,10 @@ export interface ConversationStreamListProps {
   /** Optional initial state for in-conversation Cmd/Ctrl+F find bar (useful for tests). */
   initialFindOpen?: boolean;
   initialFindQuery?: string;
+  /** Optional target turn requested by the Conversation Turn Outline navigator. */
+  outlineJumpTarget?: { turnIndex: number; seq: number } | null;
+  /** Set of bookmarked turn indices for the active session (per-turn O(1) lookup). */
+  bookmarkedTurns?: ReadonlySet<number>;
 }
 
 function ConversationStreamListInner({
@@ -288,6 +292,8 @@ function ConversationStreamListInner({
   sharedTurnProps,
   initialFindOpen = false,
   initialFindQuery = "",
+  outlineJumpTarget = null,
+  bookmarkedTurns,
 }: ConversationStreamListProps) {
   // Progressive turn windowing for long sessions (>24 turns -> render latest 20 initially)
   const [visibleTurnCount, setVisibleTurnCount] = useState<number>(TURN_WINDOW_INITIAL_COUNT);
@@ -428,6 +434,41 @@ function ConversationStreamListInner({
     });
     return () => window.cancelAnimationFrame(raf);
   }, [findOpen, activeMatchKey, activeStreamSessionId, turns, windowed.startIndex, scrollContainerRef]);
+
+  const lastHandledOutlineJumpSeqRef = useRef<number>(0);
+
+  // Auto-expand progressive turn window if an Outline jump targets a collapsed earlier turn, then scroll smoothly to it
+  useEffect(() => {
+    if (!outlineJumpTarget) return;
+    const pos = turns.findIndex((t) => t.turnIndex === outlineJumpTarget.turnIndex);
+    if (pos >= 0 && pos < windowed.startIndex) {
+      setVisibleTurnCount((prev) => Math.max(prev, turns.length - pos + 2));
+      return;
+    }
+    if (lastHandledOutlineJumpSeqRef.current === outlineJumpTarget.seq) return;
+    lastHandledOutlineJumpSeqRef.current = outlineJumpTarget.seq;
+    if (typeof window === "undefined") return;
+    const targetKey = `${activeStreamSessionId}:${outlineJumpTarget.turnIndex}`;
+    const raf = window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const byIndex = container.querySelector<HTMLElement>(
+        `[data-turn-index="${outlineJumpTarget.turnIndex}"]`,
+      );
+      if (byIndex) {
+        byIndex.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      const nodes = container.querySelectorAll<HTMLElement>("[data-turn-key]");
+      for (const el of Array.from(nodes)) {
+        if (el.getAttribute("data-turn-key") === targetKey) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          break;
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [outlineJumpTarget, activeStreamSessionId, turns, windowed.startIndex, scrollContainerRef]);
 
   const handleStepMatch = useCallback(
     (delta: 1 | -1) => {
@@ -826,6 +867,7 @@ function ConversationStreamListInner({
                   segmentSessionId={activeStreamSessionId}
                   readOnly={isViewingOlderSegment}
                   isCurrentSegment={true}
+                  isBookmarked={bookmarkedTurns?.has(turn.turnIndex) ?? false}
                 />
               </div>
             );

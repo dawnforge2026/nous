@@ -63,6 +63,7 @@ function ConversationStageInner({
   topBarLeftInset = 0,
   isMacOverlay = false,
   inspectorOpen = false,
+  paneFocused = true,
   rolloverSegments,
   liveStepUsage = null,
   liveStreamRate = null,
@@ -247,6 +248,7 @@ function ConversationStageInner({
   const sharedTurnProps = useMemo(() => ({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
     activeStreamSessionId: stream.activeStreamSessionId, flashedTurn: stream.flashedTurn,
+    outlineFlashedTurn: stream.outlineFlashedTurn, onToggleBookmark: stream.toggleBookmark,
     editingTurn: actions.editingTurn, setEditingTurn: actions.setEditingTurn,
     rollbackEditTurnIndex: actions.rollbackEdit?.turnIndex ?? null,
     onStartRollbackEdit: actions.startRollbackEdit, onRollbackOnlyTurn: actions.openRollbackOnlyFromTurn,
@@ -265,7 +267,7 @@ function ConversationStageInner({
     onForkFromTurn: actions.openForkModal, onRollbackAndResend: actions.handleRollbackAndResend,
   }), [
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
-    stream.activeStreamSessionId, stream.flashedTurn, stream.liveAttachesToLastTurn,
+    stream.activeStreamSessionId, stream.flashedTurn, stream.outlineFlashedTurn, stream.toggleBookmark, stream.liveAttachesToLastTurn,
     stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
     stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, liveStreamRate, actions.editingTurn,
     actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
@@ -336,105 +338,60 @@ function ConversationStageInner({
       )}
 
       <ConversationHeader
-        session={session}
-        bot={bot}
-        node={node}
-        project={project}
+        session={session} bot={bot} node={node} project={project}
         activeStreamSessionId={stream.activeStreamSessionId}
-        topBarLeftInset={topBarLeftInset}
-        isMacOverlay={isMacOverlay}
-        inspectorOpen={inspectorOpen}
-        editingTitle={actions.editingTitle}
-        setEditingTitle={actions.setEditingTitle}
-        titleDraft={actions.titleDraft}
-        setTitleDraft={actions.setTitleDraft}
-        onSaveTitle={actions.handleSaveTitle}
-        refreshingTitle={actions.refreshingTitle}
+        topBarLeftInset={topBarLeftInset} isMacOverlay={isMacOverlay} inspectorOpen={inspectorOpen}
+        editingTitle={actions.editingTitle} setEditingTitle={actions.setEditingTitle}
+        titleDraft={actions.titleDraft} setTitleDraft={actions.setTitleDraft}
+        onSaveTitle={actions.handleSaveTitle} refreshingTitle={actions.refreshingTitle}
         onRefreshTitleFromGoal={actions.handleRefreshTitleFromGoal}
         onQuickUpgradeToWorkstream={actions.handleQuickUpgradeToWorkstream}
-        linkedWorkstream={linkedWorkstream}
-        selectableWorkstreams={selectableWorkstreams}
+        linkedWorkstream={linkedWorkstream} selectableWorkstreams={selectableWorkstreams}
         delegationChildCount={stream.delegationChildSessions.length}
-        workstreamModalOpen={actions.workstreamModalOpen}
-        setWorkstreamModalOpen={actions.setWorkstreamModalOpen}
-        wsDraftId={actions.wsDraftId}
-        setWsDraftId={actions.setWsDraftId}
-        wsDraftStageTag={actions.wsDraftStageTag}
-        setWsDraftStageTag={actions.setWsDraftStageTag}
-        wsDraftContextMode={actions.wsDraftContextMode}
-        setWsDraftContextMode={actions.setWsDraftContextMode}
-        wsIncludeSubtree={actions.wsIncludeSubtree}
-        setWsIncludeSubtree={actions.setWsIncludeSubtree}
-        savingWsLink={actions.savingWsLink}
-        onOpenWorkstreamModal={actions.openWorkstreamModal}
-        onSaveWorkstreamLink={actions.handleSaveWorkstreamLink}
-        onDetachWorkstream={actions.handleDetachWorkstream}
-        forkModalOpen={actions.forkModalOpen}
-        setForkModalOpen={actions.setForkModalOpen}
-        forkTargetTurn={actions.forkTargetTurn}
-        forkTitleDraft={actions.forkTitleDraft}
-        setForkTitleDraft={actions.setForkTitleDraft}
-        forkCloneWorktree={actions.forkCloneWorktree}
-        setForkCloneWorktree={actions.setForkCloneWorktree}
-        forkBranchDraft={actions.forkBranchDraft}
-        setForkBranchDraft={actions.setForkBranchDraft}
-        forkIncludeUncommitted={actions.forkIncludeUncommitted}
-        setForkIncludeUncommitted={actions.setForkIncludeUncommitted}
-        forking={actions.forking}
-        onOpenForkModal={actions.openForkModal}
-        onConfirmFork={actions.handleConfirmFork}
-        contextWaterLevel={stream.contextWaterLevel}
-        rolloverChainInfo={stream.rolloverChainInfo}
-        effectiveRolloverCount={stream.effectiveRolloverCount}
-        rolloverBadgeLabel={stream.rolloverBadgeLabel}
-        onOpenBot={onOpenBot}
-        onOpenSession={onOpenSession}
-        onOpenWorkstream={onOpenWorkstream}
-        onPromoteToWorkstream={onPromoteToWorkstream}
-        onOpenInspector={onOpenInspector}
+        workstreamModalOpen={actions.workstreamModalOpen} setWorkstreamModalOpen={actions.setWorkstreamModalOpen}
+        wsDraftId={actions.wsDraftId} setWsDraftId={actions.setWsDraftId}
+        wsDraftStageTag={actions.wsDraftStageTag} setWsDraftStageTag={actions.setWsDraftStageTag}
+        wsDraftContextMode={actions.wsDraftContextMode} setWsDraftContextMode={actions.setWsDraftContextMode}
+        wsIncludeSubtree={actions.wsIncludeSubtree} setWsIncludeSubtree={actions.setWsIncludeSubtree}
+        savingWsLink={actions.savingWsLink} onOpenWorkstreamModal={actions.openWorkstreamModal}
+        onSaveWorkstreamLink={actions.handleSaveWorkstreamLink} onDetachWorkstream={actions.handleDetachWorkstream}
+        forkModalOpen={actions.forkModalOpen} setForkModalOpen={actions.setForkModalOpen}
+        forkTargetTurn={actions.forkTargetTurn} forkTitleDraft={actions.forkTitleDraft}
+        setForkTitleDraft={actions.setForkTitleDraft} forkCloneWorktree={actions.forkCloneWorktree}
+        setForkCloneWorktree={actions.setForkCloneWorktree} forkBranchDraft={actions.forkBranchDraft}
+        setForkBranchDraft={actions.setForkBranchDraft} forkIncludeUncommitted={actions.forkIncludeUncommitted}
+        setForkIncludeUncommitted={actions.setForkIncludeUncommitted} forking={actions.forking}
+        onOpenForkModal={actions.openForkModal} onConfirmFork={actions.handleConfirmFork}
+        contextWaterLevel={stream.contextWaterLevel} rolloverChainInfo={stream.rolloverChainInfo}
+        effectiveRolloverCount={stream.effectiveRolloverCount} rolloverBadgeLabel={stream.rolloverBadgeLabel}
+        outlineTurns={stream.turns} outlineRunningTurnIndex={stream.isRunning ? (stream.lastTurn?.turnIndex ?? null) : null}
+        bookmarkedTurns={stream.bookmarkedTurns} onToggleTurnBookmark={stream.toggleBookmark}
+        onJumpToTurn={stream.jumpToTurn} onJumpToEdge={stream.jumpToEdge} paneFocused={paneFocused}
+        onOpenBot={onOpenBot} onOpenSession={onOpenSession} onOpenWorkstream={onOpenWorkstream}
+        onPromoteToWorkstream={onPromoteToWorkstream} onOpenInspector={onOpenInspector}
       />
 
       <ConversationStreamList
-        scrollContainerRef={stream.scrollContainerRef}
-        onContainerScroll={stream.handleContainerScroll}
-        onUserScrollIntent={stream.handleUserScrollIntent}
-        showScrollBottomBtn={stream.showScrollBottomBtn}
-        onScrollToBottom={stream.scrollToBottom}
-        theme={theme}
-        session={session}
-        bot={bot}
-        node={node}
-        project={project}
-        effectiveCwd={effectiveCwd}
-        pasteShortcutLabel={actions.pasteShortcutLabel}
+        scrollContainerRef={stream.scrollContainerRef} onContainerScroll={stream.handleContainerScroll}
+        onUserScrollIntent={stream.handleUserScrollIntent} showScrollBottomBtn={stream.showScrollBottomBtn}
+        onScrollToBottom={stream.scrollToBottom} theme={theme} session={session} bot={bot} node={node}
+        project={project} effectiveCwd={effectiveCwd} pasteShortcutLabel={actions.pasteShortcutLabel}
         activeStreamSessionId={stream.activeStreamSessionId}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
         unloadedPriorGenerationsCount={stream.unloadedPriorGenerations.length}
-        loadingPriorGen={stream.loadingPriorGen}
-        unloadedPriorAnchorLabel={stream.unloadedPriorAnchorLabel}
+        loadingPriorGen={stream.loadingPriorGen} unloadedPriorAnchorLabel={stream.unloadedPriorAnchorLabel}
         onLoadPriorGeneration={() => stream.handleLoadPriorGeneration()}
-        priorSegmentTimelines={stream.priorSegmentTimelines}
-        priorChainGenerations={stream.priorChainGenerations}
-        currentChainGen={stream.currentChainGen}
-        resolveRolloverDividerMeta={enrichedResolveRolloverDividerMeta}
-        hasMoreEvents={stream.hasMoreEvents}
-        loadingEvents={stream.loadingEvents}
-        loadingEarlierEvents={stream.loadingEarlierEvents}
-        onLoadEarlierEvents={stream.handleLoadEarlierEvents}
-        eventsLength={stream.events.length}
-        loadedPriorSegmentsLength={stream.loadedPriorSegments.length}
-        turns={stream.turns}
-        eventsByTurn={stream.eventsByTurn}
-        optimisticMsg={stream.optimisticMsg}
-        hasLiveStream={stream.hasLiveStream}
-        liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
-        liveText={stream.effectiveLiveText}
-        liveThinking={stream.effectiveLiveThinking}
-        liveStreamRate={liveStreamRate}
-        runningElapsedMs={stream.runningElapsedMs}
-        onOpenFile={handleOpenFile}
-        linkContext={sessionLinkContext}
-        sharedTurnProps={sharedTurnProps}
+        priorSegmentTimelines={stream.priorSegmentTimelines} priorChainGenerations={stream.priorChainGenerations}
+        currentChainGen={stream.currentChainGen} resolveRolloverDividerMeta={enrichedResolveRolloverDividerMeta}
+        hasMoreEvents={stream.hasMoreEvents} loadingEvents={stream.loadingEvents}
+        loadingEarlierEvents={stream.loadingEarlierEvents} onLoadEarlierEvents={stream.handleLoadEarlierEvents}
+        eventsLength={stream.events.length} loadedPriorSegmentsLength={stream.loadedPriorSegments.length}
+        turns={stream.turns} eventsByTurn={stream.eventsByTurn} optimisticMsg={stream.optimisticMsg}
+        hasLiveStream={stream.hasLiveStream} liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
+        liveText={stream.effectiveLiveText} liveThinking={stream.effectiveLiveThinking}
+        liveStreamRate={liveStreamRate} runningElapsedMs={stream.runningElapsedMs}
+        onOpenFile={handleOpenFile} linkContext={sessionLinkContext} sharedTurnProps={sharedTurnProps}
+        outlineJumpTarget={stream.outlineJumpTarget} bookmarkedTurns={stream.bookmarkedTurns}
       />
 
       {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}

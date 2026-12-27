@@ -22,6 +22,7 @@ import {
   isSessionTurnActive,
   mergeReloadedSessionEvents,
 } from "../../lib/rollback-ux.js";
+import { toggleTurnBookmark, useSessionBookmarks } from "../../lib/turn-bookmarks.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
 import {
   evaluateLiveRolloverEvent,
@@ -536,6 +537,14 @@ export function useConversationStream({
   const retainedLiveRef = useRef<RetainedLiveSnapshot | null>(null);
   const prevLastTurnSettlementRef = useRef<TurnSettlementSnapshot | null>(null);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
+  const [outlineJumpTarget, setOutlineJumpTarget] = useState<{
+    turnIndex: number;
+    seq: number;
+  } | null>(null);
+  const [outlineFlashedTurn, setOutlineFlashedTurn] = useState<number | null>(null);
+  const outlineJumpSeqRef = useRef(0);
+  const outlineFlashTimerRef = useRef<number | null>(null);
+  const bookmarkedTurns = useSessionBookmarks(activeStreamSessionId);
 
   // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -1741,6 +1750,70 @@ export function useConversationStream({
     [inPlaceTransitions],
   );
 
+  const toggleBookmark = useCallback(
+    (turnIndex: number) => {
+      toggleTurnBookmark(activeStreamSessionId, turnIndex);
+    },
+    [activeStreamSessionId],
+  );
+
+  const jumpToTurn = useCallback(
+    (turnIndex: number) => {
+      userAtBottomRef.current = false;
+      userLockedReadingRef.current = true;
+      outlineJumpSeqRef.current += 1;
+      setOutlineJumpTarget({ turnIndex, seq: outlineJumpSeqRef.current });
+      setOutlineFlashedTurn(turnIndex);
+      if (typeof window !== "undefined") {
+        if (outlineFlashTimerRef.current !== null) {
+          window.clearTimeout(outlineFlashTimerRef.current);
+        }
+        outlineFlashTimerRef.current = window.setTimeout(() => {
+          outlineFlashTimerRef.current = null;
+          setOutlineFlashedTurn(null);
+        }, 1800);
+      }
+    },
+    [],
+  );
+
+  const jumpToEdge = useCallback(
+    (edge: "top" | "bottom") => {
+      if (edge === "bottom") {
+        scrollToBottom("smooth");
+        return;
+      }
+      if (turns.length > 0) {
+        jumpToTurn(turns[0]!.turnIndex);
+        return;
+      }
+      const el = scrollContainerRef.current;
+      if (el) {
+        userAtBottomRef.current = false;
+        userLockedReadingRef.current = true;
+        el.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    [scrollToBottom, turns, jumpToTurn],
+  );
+
+  useEffect(() => {
+    setOutlineJumpTarget(null);
+    setOutlineFlashedTurn(null);
+    if (typeof window !== "undefined" && outlineFlashTimerRef.current !== null) {
+      window.clearTimeout(outlineFlashTimerRef.current);
+      outlineFlashTimerRef.current = null;
+    }
+  }, [activeStreamSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && outlineFlashTimerRef.current !== null) {
+        window.clearTimeout(outlineFlashTimerRef.current);
+      }
+    };
+  }, []);
+
   return {
     activeStreamSessionId,
     activeStreamSessionIdRef,
@@ -1758,6 +1831,12 @@ export function useConversationStream({
     effectiveLiveText,
     effectiveLiveThinking,
     flashedTurn,
+    outlineJumpTarget,
+    outlineFlashedTurn,
+    bookmarkedTurns,
+    toggleBookmark,
+    jumpToTurn,
+    jumpToEdge,
     scrollContainerRef,
     userAtBottomRef,
     userLockedReadingRef,

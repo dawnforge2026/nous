@@ -275,6 +275,7 @@ export function SplitSessionPane({
           topBarLeftInset={0}
           isMacOverlay={false}
           inspectorOpen={inspectorOpen}
+          paneFocused={focused}
           rolloverSegments={splitRolloverSegments}
           pendingApprovals={inbox?.pendingApprovals ?? []}
           pendingTakeovers={inbox?.pendingTakeovers ?? []}

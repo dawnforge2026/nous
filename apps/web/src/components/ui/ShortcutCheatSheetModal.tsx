@@ -38,6 +38,7 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       title: "对话 Conversation",
       items: [
         { label: "新建对话", keys: [fmt("N")] },
+        { label: "打开 / 关闭对话轮次大纲", keys: [fmt("O", { shift: true })] },
         { label: "命令面板 · 筛选系统命令", keys: [">"] },
         { label: "命令面板 · 筛选 Bot 军团", keys: ["@"] },
         { label: "命令面板 · 筛选需求与项目", keys: ["#"] },
