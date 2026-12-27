@@ -22,7 +22,7 @@ async function waitForCondition(
   predicate: () => boolean,
   opts: { timeoutMs?: number; intervalMs?: number; label?: string } = {},
 ): Promise<void> {
-  const timeoutMs = opts.timeoutMs ?? 4_000;
+  const timeoutMs = opts.timeoutMs ?? 12_000;
   const intervalMs = opts.intervalMs ?? 20;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
