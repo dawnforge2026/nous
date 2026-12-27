@@ -1315,6 +1315,65 @@ export interface InPlaceRolloverTransition {
   };
 }
 
+export const COMPOSER_TEXTAREA_MIN_HEIGHT_PX = 24;
+export const COMPOSER_TEXTAREA_MAX_HEIGHT_PX = 200;
+
+/**
+ * Computes the target pixel height for the composer `<textarea>` so empty initial render
+ * and single-line text share the exact same baseline (`0px` height jump on first keystroke),
+ * growing smoothly only when text wraps to line 2+ and clamping at `COMPOSER_TEXTAREA_MAX_HEIGHT_PX`.
+ */
+export function computeComposerTextareaHeight(
+  scrollHeight: number,
+  value?: string,
+): number {
+  if (value !== undefined && value.length === 0) {
+    return COMPOSER_TEXTAREA_MIN_HEIGHT_PX;
+  }
+  const safeScrollHeight = Number.isFinite(scrollHeight) ? scrollHeight : 0;
+  return Math.min(
+    COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+    Math.max(COMPOSER_TEXTAREA_MIN_HEIGHT_PX, Math.ceil(safeScrollHeight)),
+  );
+}
+
+/**
+ * Measures and applies the composer `<textarea>` height WITHOUT transiently collapsing its
+ * parent `.nous-composer-card` during the synchronous `height: auto` -> `scrollHeight` reflow.
+ * Locking `parent.style.minHeight` prevents flex sibling `.nous-stage-scroll` from momentarily
+ * expanding and clamping `scrollTop` backward in Chromium/WebKit while typing on line 2+.
+ */
+export function syncComposerTextareaHeight(
+  el: Pick<HTMLTextAreaElement, "value" | "scrollHeight" | "style" | "parentElement">,
+): number {
+  if (el.value.length === 0) {
+    el.style.height = `${COMPOSER_TEXTAREA_MIN_HEIGHT_PX}px`;
+    return COMPOSER_TEXTAREA_MIN_HEIGHT_PX;
+  }
+
+  const parent = el.parentElement;
+  const lockedParentHeight = parent
+    ? (typeof parent.getBoundingClientRect === "function"
+        ? parent.getBoundingClientRect().height
+        : 0) || parent.offsetHeight || 0
+    : 0;
+  const prevParentMinHeight = parent ? parent.style.minHeight : "";
+
+  try {
+    if (parent && lockedParentHeight > 0) {
+      parent.style.minHeight = `${lockedParentHeight}px`;
+    }
+    el.style.height = "auto";
+    const nextHeight = computeComposerTextareaHeight(el.scrollHeight, el.value);
+    el.style.height = `${nextHeight}px`;
+    return nextHeight;
+  } finally {
+    if (parent && lockedParentHeight > 0) {
+      parent.style.minHeight = prevParentMinHeight;
+    }
+  }
+}
+
 export function computeRolloverPriorPlanProgress(
   session: SessionSummary,
   segments: readonly SessionSummary[],

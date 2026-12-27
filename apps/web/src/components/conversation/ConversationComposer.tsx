@@ -60,6 +60,9 @@ import {
   type RollbackOnlyPlan,
 } from "../../lib/rollback-ux.js";
 import {
+  COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+  COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+  computeComposerTextareaHeight,
   formatAttachmentBytes,
   formatUploadProgressLabel,
   isImageAttachment,
@@ -67,6 +70,11 @@ import {
   PERMISSION_RANK,
   type PendingAttachment,
 } from "./helpers.js";
+export {
+  COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+  COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+  computeComposerTextareaHeight,
+};
 import {
   appendVideoFirstFrameFragment,
   resolveArtifactDownloadUrl,
@@ -1197,6 +1205,10 @@ export function ConversationComposer({
             }
             style={{
               width: "100%",
+              display: "block",
+              boxSizing: "border-box",
+              padding: 0,
+              margin: 0,
               border: "none",
               outline: "none",
               resize: "none",
@@ -1205,7 +1217,8 @@ export function ConversationComposer({
               fontFamily: "inherit",
               fontSize: 14,
               lineHeight: 1.55,
-              maxHeight: 200,
+              minHeight: COMPOSER_TEXTAREA_MIN_HEIGHT_PX,
+              maxHeight: COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
             }}
           />
 

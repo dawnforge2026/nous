@@ -25,28 +25,18 @@ import { useConversationStream } from "./conversation/useConversationStream.js";
 
 export * from "../lib/rollback-ux.js";
 export {
-  evaluateLiveRolloverEvent,
-  extractBodyHeartbeats,
-  filterDelegationChildSessions,
-  groupChildReportsForTurn,
-  highlightApprovalCommandLines,
-  resolveSessionPropSyncAction,
+  COMPOSER_TEXTAREA_MAX_HEIGHT_PX, COMPOSER_TEXTAREA_MIN_HEIGHT_PX, computeComposerTextareaHeight,
+  evaluateLiveRolloverEvent, extractBodyHeartbeats, filterDelegationChildSessions,
+  groupChildReportsForTurn, highlightApprovalCommandLines, resolveSessionPropSyncAction,
   shouldReloadConversationEvents,
-  type ConversationStageProps,
-  type GroupedChildReport,
-  type HighlightedCodeToken,
-  type InspectorOpenContext,
-  type LiveRolloverConsumptionDecision,
-  type LiveRolloverEvent,
+  type ConversationStageProps, type GroupedChildReport, type HighlightedCodeToken,
+  type InspectorOpenContext, type LiveRolloverConsumptionDecision, type LiveRolloverEvent,
   type SessionPropSyncAction,
 } from "./conversation/helpers.js";
 export {
-  computePrependRestoredScrollTop,
-  mergeLiveThinkingSnapshot,
-  resolveRunningTurnStartMs,
-  resolveRetainedLiveBuffers,
-  resolveScrollLockStateOnScroll,
-  shouldAutoFollowScroll,
+  computePrependRestoredScrollTop, mergeLiveThinkingSnapshot, resolveResizeScrollAdjustment,
+  resolveRunningTurnStartMs, resolveRetainedLiveBuffers, resolveScrollLockStateOnScroll,
+  resolveScrollStateOnUserSubmit, shouldAutoFollowScroll,
 } from "./conversation/useConversationStream.js";
 
 const EMPTY_LIST: never[] = [];
@@ -125,6 +115,7 @@ function ConversationStageInner({
     userAtBottomRef: stream.userAtBottomRef,
     lastProcessedLiveRolloverKeyRef: stream.lastProcessedLiveRolloverKeyRef,
     setOptimisticMsg: stream.setOptimisticMsg,
+    onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
     onConsumeLiveRollover,
     onOpenSession,

@@ -141,12 +141,17 @@ export interface ResolveScrollLockStateOnScrollParams {
   nowMs: number;
   lastUserScrollIntentAtMs: number;
   unlockWindowMs?: number;
+  /** Positive viewport shrink (prevClientHeight - nextClientHeight) when composer/dock grew before ResizeObserver ran. */
+  clientHeightShrinkDelta?: number;
+  /** Previous pinned-at-bottom state paired with `clientHeightShrinkDelta` to avoid false reading lock on composer growth. */
+  prevUserAtBottom?: boolean;
 }
 
 /**
  * Pure scroll-lock transition helper for `handleContainerScroll`.
  * Guarantees that a spontaneous browser/WKWebView layout shift or scroll spike near the bottom
- * NEVER unlocks `userLockedReading` unless an explicit user scroll intent occurred recently.
+ * NEVER unlocks `userLockedReading` unless an explicit user scroll intent occurred recently,
+ * and that a resize-driven shrink while pinned at bottom does not falsely lock reading.
  */
 export function resolveScrollLockStateOnScroll(
   params: ResolveScrollLockStateOnScrollParams,
@@ -157,7 +162,19 @@ export function resolveScrollLockStateOnScroll(
     nowMs,
     lastUserScrollIntentAtMs,
     unlockWindowMs = USER_SCROLL_INTENT_UNLOCK_WINDOW_MS,
+    clientHeightShrinkDelta = 0,
+    prevUserAtBottom = false,
   } = params;
+
+  if (
+    prevUserAtBottom &&
+    !prevUserLockedReading &&
+    clientHeightShrinkDelta > 0 &&
+    distanceFromBottom - clientHeightShrinkDelta < 72
+  ) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
+
   const atBottom = distanceFromBottom < 72;
   if (!atBottom) {
     return { userAtBottom: false, userLockedReading: true };
@@ -173,6 +190,89 @@ export function resolveScrollLockStateOnScroll(
     return { userAtBottom: true, userLockedReading: false };
   }
   return { userAtBottom: false, userLockedReading: true };
+}
+
+export interface ResolveResizeScrollAdjustmentParams {
+  prevClientHeight: number;
+  nextClientHeight: number;
+  scrollHeight: number;
+  scrollTop: number;
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+}
+
+export interface ResizeScrollAdjustment {
+  shouldPinToBottom: boolean;
+  nextScrollTop: number | null;
+  nextUserAtBottom: boolean;
+  nextUserLockedReading: boolean;
+}
+
+/**
+ * Pure ResizeObserver bottom-anchor compensation helper for `.nous-stage-scroll`.
+ * - When pinned at bottom (`userAtBottom && !userLockedReading`), keeps the viewport pinned to
+ *   `scrollHeight` so composer/dock growth never shifts bottom messages upward or triggers
+ *   false reading lock / scroll-to-bottom button.
+ * - When reading history (`userLockedReading` or `!userAtBottom`), NEVER modifies `scrollTop`
+ *   and preserves `userLockedReading` untouched.
+ */
+export function resolveResizeScrollAdjustment(
+  params: ResolveResizeScrollAdjustmentParams,
+): ResizeScrollAdjustment {
+  const {
+    prevClientHeight,
+    nextClientHeight,
+    scrollHeight,
+    userAtBottom,
+    userLockedReading,
+  } = params;
+
+  if (prevClientHeight <= 0 || nextClientHeight <= 0 || prevClientHeight === nextClientHeight) {
+    return {
+      shouldPinToBottom: false,
+      nextScrollTop: null,
+      nextUserAtBottom: userAtBottom,
+      nextUserLockedReading: userLockedReading,
+    };
+  }
+
+  if (userLockedReading || !userAtBottom) {
+    return {
+      shouldPinToBottom: false,
+      nextScrollTop: null,
+      nextUserAtBottom: false,
+      nextUserLockedReading: userLockedReading,
+    };
+  }
+
+  const canScroll = scrollHeight > nextClientHeight;
+  return {
+    shouldPinToBottom: canScroll,
+    nextScrollTop: canScroll ? scrollHeight : null,
+    nextUserAtBottom: true,
+    nextUserLockedReading: false,
+  };
+}
+
+export interface ScrollStateOnUserSubmit {
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+  showScrollBottomBtn: boolean;
+  shouldScrollToBottom: boolean;
+}
+
+/**
+ * Pure state transition when the user explicitly submits a message, quick reply, or live steer.
+ * Always clears `userLockedReading` and pins the viewport to the bottom so the user immediately
+ * sees their newly submitted message / steer pill and incoming assistant response.
+ */
+export function resolveScrollStateOnUserSubmit(): ScrollStateOnUserSubmit {
+  return {
+    userAtBottom: true,
+    userLockedReading: false,
+    showScrollBottomBtn: false,
+    shouldScrollToBottom: true,
+  };
 }
 
 /**
@@ -348,6 +448,8 @@ export function useConversationStream({
 
   // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastClientHeightRef = useRef<number>(0);
+  const submitScrollRafRef = useRef<number | null>(null);
   const userAtBottomRef = useRef(true);
   const userLockedReadingRef = useRef(false);
   const lastUserScrollIntentAtRef = useRef<number>(0);
@@ -615,6 +717,11 @@ export function useConversationStream({
     userAtBottomRef.current = true;
     userLockedReadingRef.current = false;
     lastUserScrollIntentAtRef.current = 0;
+    lastClientHeightRef.current = scrollContainerRef.current?.clientHeight ?? 0;
+    if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(submitScrollRafRef.current);
+      submitScrollRafRef.current = null;
+    }
     loadedEarlierRef.current = false;
     prependAnchorRef.current = null;
     setLoadingEvents(true);
@@ -1165,12 +1272,96 @@ export function useConversationStream({
     setShowScrollBottomBtn(false);
   }, []);
 
+  // Explicitly unlocks reading lock and pins viewport to bottom when the user actively submits
+  // a new message, quick reply, or mid-turn live steer.
+  const onUserSubmittedMessage = useCallback(() => {
+    const next = resolveScrollStateOnUserSubmit();
+    userAtBottomRef.current = next.userAtBottom;
+    userLockedReadingRef.current = next.userLockedReading;
+    setShowScrollBottomBtn(next.showScrollBottomBtn);
+
+    if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(submitScrollRafRef.current);
+      submitScrollRafRef.current = null;
+    }
+
+    const el = scrollContainerRef.current;
+    if (el && next.shouldScrollToBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      submitScrollRafRef.current = window.requestAnimationFrame(() => {
+        submitScrollRafRef.current = null;
+        const container = scrollContainerRef.current;
+        if (!container || userLockedReadingRef.current) return;
+        container.scrollTop = container.scrollHeight;
+        userAtBottomRef.current = true;
+        setShowScrollBottomBtn(false);
+      });
+    }
+  }, []);
+
+  // Cleanup any pending submit scroll rAF on unmount
+  useEffect(() => {
+    return () => {
+      if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(submitScrollRafRef.current);
+        submitScrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // ResizeObserver bottom-anchor compensation on `.nous-stage-scroll`:
+  // preserves bottom anchor with 0px drift when composer/dock grows while pinned at bottom,
+  // and NEVER alters `scrollTop` when the user is reading history (`userLockedReadingRef.current`).
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (el.clientHeight > 0) {
+      lastClientHeightRef.current = el.clientHeight;
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const nextClientHeight = container.clientHeight;
+      if (nextClientHeight <= 0) return;
+      const prevClientHeight = lastClientHeightRef.current;
+      lastClientHeightRef.current = nextClientHeight;
+      if (prevClientHeight <= 0 || prevClientHeight === nextClientHeight) return;
+
+      const adj = resolveResizeScrollAdjustment({
+        prevClientHeight,
+        nextClientHeight,
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+        userAtBottom: userAtBottomRef.current,
+        userLockedReading: userLockedReadingRef.current,
+      });
+      userAtBottomRef.current = adj.nextUserAtBottom;
+      userLockedReadingRef.current = adj.nextUserLockedReading;
+      if (adj.shouldPinToBottom && adj.nextScrollTop !== null) {
+        container.scrollTop = adj.nextScrollTop;
+        setShowScrollBottomBtn(false);
+      }
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
   // Explicit user scroll intent (wheel / touchmove / scrollbar pointerdown / keyboard scroll):
   // records fresh user gesture timestamp and immediately disarms programmatic auto-scroll when scrolling up.
   const handleUserScrollIntent = useCallback((directionHint?: "up" | "down" | "unknown") => {
     lastUserScrollIntentAtRef.current = Date.now();
     const el = scrollContainerRef.current;
     if (directionHint === "up") {
+      if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(submitScrollRafRef.current);
+        submitScrollRafRef.current = null;
+      }
       userLockedReadingRef.current = true;
       userAtBottomRef.current = false;
       return;
@@ -1186,16 +1377,30 @@ export function useConversationStream({
   const handleContainerScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const prevClientHeight = lastClientHeightRef.current;
+    const currentClientHeight = el.clientHeight;
+    const shrinkDelta =
+      prevClientHeight > 0 && currentClientHeight > 0 && currentClientHeight < prevClientHeight
+        ? prevClientHeight - currentClientHeight
+        : 0;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - currentClientHeight;
     const nextLockState = resolveScrollLockStateOnScroll({
       distanceFromBottom,
       prevUserLockedReading: userLockedReadingRef.current,
       nowMs: Date.now(),
       lastUserScrollIntentAtMs: lastUserScrollIntentAtRef.current,
+      clientHeightShrinkDelta: shrinkDelta,
+      prevUserAtBottom: userAtBottomRef.current,
     });
+    if (shrinkDelta > 0 && nextLockState.userAtBottom && !nextLockState.userLockedReading) {
+      lastClientHeightRef.current = currentClientHeight;
+      if (distanceFromBottom > 0) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
     userAtBottomRef.current = nextLockState.userAtBottom;
     userLockedReadingRef.current = nextLockState.userLockedReading;
-    const canScroll = el.scrollHeight > el.clientHeight + 80;
+    const canScroll = el.scrollHeight > currentClientHeight + 80;
     setShowScrollBottomBtn(!nextLockState.userAtBottom && canScroll);
 
     // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
@@ -1291,7 +1496,7 @@ export function useConversationStream({
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length]);
+  }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length, events.length]);
 
   const effectiveRolloverCount = Math.max(
     rolloverChain?.rolloverCount ?? 0,
@@ -1389,6 +1594,7 @@ export function useConversationStream({
     handleLoadPriorGeneration,
     handleLoadEarlierEvents,
     scrollToBottom,
+    onUserSubmittedMessage,
     handleContainerScroll,
     handleUserScrollIntent,
     resolveRolloverDividerMeta,

@@ -79,6 +79,7 @@ import {
   PERMISSION_RANK,
   revokeAttachmentPreviewUrl,
   SLASH_COMMANDS,
+  syncComposerTextareaHeight,
   VIDEO_EXT_RE,
   type InspectorOpenContext,
   type PendingAttachment,
@@ -100,6 +101,7 @@ export interface UseConversationActionsParams {
   userAtBottomRef: MutableRefObject<boolean>;
   lastProcessedLiveRolloverKeyRef: MutableRefObject<string>;
   setOptimisticMsg: Dispatch<SetStateAction<{ text: string; createdAt: number } | null>>;
+  onUserSubmittedMessage: () => void;
   performSeamlessRolloverHandoff: (params: {
     fromSessionId: string;
     toSessionId: string;
@@ -133,6 +135,7 @@ export function useConversationActions({
   userAtBottomRef,
   lastProcessedLiveRolloverKeyRef,
   setOptimisticMsg,
+  onUserSubmittedMessage,
   performSeamlessRolloverHandoff,
   onConsumeLiveRollover,
   onOpenSession,
@@ -335,26 +338,31 @@ export function useConversationActions({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const desktopPlatformRef = useRef<string | null>(null);
 
-  // Programmatic textarea value setter that avoids overwriting during normal typing (preserves macOS WKWebView Cmd+Z undo stack — P1-02)
-  const setPromptProgrammatically = useCallback((nextVal: string) => {
-    setPromptState(nextVal);
-    const el = textareaRef.current;
-    if (el && el.value !== nextVal) {
-      el.value = nextVal;
-      el.style.height = "auto";
-      el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
-    }
+  const applyTextareaHeight = useCallback((el: HTMLTextAreaElement) => {
+    syncComposerTextareaHeight(el);
   }, []);
+
+  // Programmatic textarea value setter that avoids overwriting during normal typing (preserves macOS WKWebView Cmd+Z undo stack — P1-02)
+  const setPromptProgrammatically = useCallback(
+    (nextVal: string) => {
+      setPromptState(nextVal);
+      const el = textareaRef.current;
+      if (el && el.value !== nextVal) {
+        el.value = nextVal;
+        applyTextareaHeight(el);
+      }
+    },
+    [applyTextareaHeight],
+  );
 
   // Hydrate initial uncontrolled textarea value on mount when restoring a persisted draft
   useEffect(() => {
     const el = textareaRef.current;
     if (el && promptRef.current && el.value !== promptRef.current) {
       el.value = promptRef.current;
-      el.style.height = "auto";
-      el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
+      applyTextareaHeight(el);
     }
-  }, []);
+  }, [applyTextareaHeight]);
 
   // Switch per-session drafts seamlessly without revoking objectURLs (only revoke on remove/send/evict)
   useEffect(() => {
@@ -389,9 +397,8 @@ export function useConversationActions({
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
-  }, []);
+    applyTextareaHeight(el);
+  }, [applyTextareaHeight]);
 
   const focusComposerEnd = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -1125,6 +1132,7 @@ export function useConversationActions({
     const targetSessionId = activeStreamSessionIdRef.current;
     setOptimisticMsg({ text: textToSend, createdAt: Date.now() });
     userAtBottomRef.current = true;
+    onUserSubmittedMessage();
     const res = await hubFetch<{
       sessionId?: string;
       rolledOverFrom?: string;
@@ -1242,6 +1250,7 @@ export function useConversationActions({
     setSending(true);
     try {
       if (isRunning) {
+        onUserSubmittedMessage();
         const res = await hubFetch<{ ok: boolean; mode?: string }>(
           hubUrl,
           `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/steer`,
