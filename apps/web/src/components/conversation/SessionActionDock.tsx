@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
+  ArrowDown,
   ArrowUpRight,
   Bot,
   CheckCircle2,
@@ -32,7 +33,7 @@ import {
   type SkillDraftRecord,
 } from "../../lib/api.js";
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
-import type { TurnApprovalItem, TurnTakeoverItem } from "../../lib/chat-stream.js";
+import type { ConversationTurn, TurnApprovalItem, TurnTakeoverItem } from "../../lib/chat-stream.js";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { BrowserTakeoverCard } from "./BrowserTakeoverCard.js";
@@ -99,12 +100,93 @@ export interface CollectSessionDockItemsParams {
   pendingDecisions?: readonly DecisionRequestRecord[];
   pendingTakeovers?: readonly BrowserTakeoverRecord[];
   pendingDrafts?: readonly SkillDraftRecord[];
+  /**
+   * Optional set of dock item keys (`approval:<id>`, `decision:<id>`, `takeover:<id>`)
+   * already rendered inline in the active conversation stream (`TurnBlock`).
+   * When provided, direct current-session/rollover-chain `approval`, `decision`, and `takeover`
+   * cards matching these keys are omitted from the expanded dock to prevent duplicate cards,
+   * while delegated child-session items and knowledge drafts are always preserved.
+   */
+  excludeInlineKeys?: ReadonlySet<string>;
+}
+
+/**
+ * Pure helper extracting dock item keys (`approval:<id>`, `decision:<id>`, `takeover:<id>`)
+ * for cards already rendered inline inside the active conversation turns (and any loaded
+ * prior rollover segment timelines).
+ */
+export function collectInlineRenderedDockKeys(
+  turns: readonly Pick<ConversationTurn, "approvals" | "decisions" | "takeovers">[],
+  priorSegmentTimelines?: readonly {
+    turns: readonly Pick<ConversationTurn, "approvals" | "decisions" | "takeovers">[];
+  }[],
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  const addFromTurns = (
+    list: readonly Pick<ConversationTurn, "approvals" | "decisions" | "takeovers">[],
+  ) => {
+    for (const turn of list) {
+      for (const appr of turn.approvals) {
+        if (appr.approvalId) keys.add(`approval:${appr.approvalId}`);
+      }
+      for (const dec of turn.decisions ?? []) {
+        if (dec.decisionId) keys.add(`decision:${dec.decisionId}`);
+      }
+      for (const tk of turn.takeovers ?? []) {
+        if (tk.takeoverId) keys.add(`takeover:${tk.takeoverId}`);
+      }
+    }
+  };
+  if (priorSegmentTimelines) {
+    for (const seg of priorSegmentTimelines) {
+      addFromTurns(seg.turns);
+    }
+  }
+  addFromTurns(turns);
+  return keys;
+}
+
+/**
+ * Scrolls the conversation stream container smoothly to the inline card corresponding to
+ * `item` (`approval`, `decision`, or `takeover`), falling back to `fallbackScrollToBottom`
+ * if the card is not currently mounted in the DOM (e.g. collapsed inside earlier turn window).
+ */
+export function scrollToInlineDockCard(
+  container: HTMLElement | null,
+  item: SessionDockItem,
+  fallbackScrollToBottom: (behavior?: ScrollBehavior) => void,
+): boolean {
+  if (container) {
+    const target =
+      item.kind === "approval"
+        ? { testid: '[data-testid="approval-card"]', attr: "data-approval-id", id: item.approval.approvalId }
+        : item.kind === "decision"
+          ? { testid: '[data-testid="decision-card"]', attr: "data-decision-id", id: item.decision.id }
+          : item.kind === "takeover"
+            ? { testid: '[data-testid="browser-takeover-card"]', attr: "data-takeover-id", id: item.takeover.id }
+            : null;
+    if (target) {
+      const cards = container.querySelectorAll<HTMLElement>(target.testid);
+      for (const el of Array.from(cards)) {
+        if (el.getAttribute(target.attr) === target.id) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          return true;
+        }
+      }
+    }
+  }
+  fallbackScrollToBottom("smooth");
+  return false;
 }
 
 /**
  * Pure selector collecting all pending approvals, decisions, browser takeovers, and
  * knowledge evolution drafts belonging to the current session, its rollover chain,
  * or any of its delegated child/descendant sessions (excluding independent forks).
+ *
+ * When `excludeInlineKeys` is passed, direct (non-child) `approval` / `decision` / `takeover`
+ * items already rendered inline in `TurnBlock` are excluded so `SessionActionDock` never
+ * stacks a duplicate card on top of the active inline card.
  */
 export function collectSessionDockItems(
   params: CollectSessionDockItemsParams,
@@ -121,6 +203,7 @@ export function collectSessionDockItems(
     pendingDecisions = [],
     pendingTakeovers = [],
     pendingDrafts = [],
+    excludeInlineKeys,
   } = params;
 
   const botById = new Map<string, BotSummary>(bots.map((b) => [b.id, b]));
@@ -213,12 +296,23 @@ export function collectSessionDockItems(
   const items: SessionDockItem[] = [];
   const seenKeys = new Set<string>();
 
+  const isExcludedInlineDirect = (
+    kind: SessionDockItem["kind"],
+    key: string,
+    prov: DockItemProvenance,
+  ): boolean => {
+    if (!excludeInlineKeys || excludeInlineKeys.size === 0) return false;
+    if (prov.isChildSession || kind === "draft") return false;
+    return excludeInlineKeys.has(key);
+  };
+
   for (const appr of pendingApprovals) {
     const key = `approval:${appr.approvalId}`;
     if (seenKeys.has(key)) continue;
     const prov = resolveProvenance(appr.sessionId, appr.botId, undefined, appr.sessionTitle);
     if (!prov) continue;
     seenKeys.add(key);
+    if (isExcludedInlineDirect("approval", key, prov)) continue;
     items.push({
       key,
       kind: "approval",
@@ -236,6 +330,7 @@ export function collectSessionDockItems(
     const prov = resolveProvenance(tk.sessionId, tk.botId, tk.botName, tk.sessionTitle);
     if (!prov) continue;
     seenKeys.add(key);
+    if (isExcludedInlineDirect("takeover", key, prov)) continue;
     items.push({
       key,
       kind: "takeover",
@@ -253,6 +348,7 @@ export function collectSessionDockItems(
     const prov = resolveProvenance(dec.sessionId, dec.botId, dec.botName, dec.sessionTitle);
     if (!prov) continue;
     seenKeys.add(key);
+    if (isExcludedInlineDirect("decision", key, prov)) continue;
     items.push({
       key,
       kind: "decision",
@@ -511,6 +607,20 @@ export interface SessionActionDockProps {
   pendingDecisions?: readonly DecisionRequestRecord[];
   pendingTakeovers?: readonly BrowserTakeoverRecord[];
   pendingDrafts?: readonly SkillDraftRecord[];
+  /**
+   * Keys (`approval:<id>`, `decision:<id>`, `takeover:<id>`) already rendered inline in
+   * `TurnBlock` for the active conversation stream. Direct items in this set are never
+   * duplicated as full cards inside the dock.
+   */
+  excludeInlineKeys?: ReadonlySet<string>;
+  /**
+   * When true (e.g. user scrolled up away from the bottom of the stream) and there are
+   * pending direct inline cards excluded from the dock, render a compact 1-line jump bar
+   * instead of returning `null`.
+   */
+  showInlineJumpBar?: boolean;
+  /** Callback invoked when clicking the compact 1-line jump bar to scroll to the inline card. */
+  onJumpToInlineCard?: (item: SessionDockItem) => void;
   defaultCollapsed?: boolean;
   initialActiveKey?: string | null;
   onInspectChildSession?: (childSessionId: string, focusBotId?: string) => void;
@@ -555,6 +665,9 @@ export function SessionActionDock({
   pendingDecisions = [],
   pendingTakeovers = [],
   pendingDrafts = [],
+  excludeInlineKeys,
+  showInlineJumpBar = false,
+  onJumpToInlineCard,
   defaultCollapsed = false,
   initialActiveKey = null,
   onInspectChildSession,
@@ -571,22 +684,8 @@ export function SessionActionDock({
   const [activeKey, setActiveKey] = useState<string | null>(initialActiveKey);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  const items = useMemo(
-    () =>
-      collectSessionDockItems({
-        session,
-        activeStreamSessionId,
-        rolloverSegments,
-        rolloverChainIds,
-        childSessions,
-        allSessions,
-        bots,
-        pendingApprovals,
-        pendingDecisions,
-        pendingTakeovers,
-        pendingDrafts,
-      }),
-    [
+  const { items, inlinePendingItems } = useMemo(() => {
+    const allCollected = collectSessionDockItems({
       session,
       activeStreamSessionId,
       rolloverSegments,
@@ -598,8 +697,38 @@ export function SessionActionDock({
       pendingDecisions,
       pendingTakeovers,
       pendingDrafts,
-    ],
-  );
+    });
+    if (!excludeInlineKeys || excludeInlineKeys.size === 0) {
+      return { items: allCollected, inlinePendingItems: [] as SessionDockItem[] };
+    }
+    const dockOnly: SessionDockItem[] = [];
+    const inlineOnly: SessionDockItem[] = [];
+    for (const item of allCollected) {
+      if (
+        !item.provenance.isChildSession &&
+        item.kind !== "draft" &&
+        excludeInlineKeys.has(item.key)
+      ) {
+        inlineOnly.push(item);
+      } else {
+        dockOnly.push(item);
+      }
+    }
+    return { items: dockOnly, inlinePendingItems: inlineOnly };
+  }, [
+    session,
+    activeStreamSessionId,
+    rolloverSegments,
+    rolloverChainIds,
+    childSessions,
+    allSessions,
+    bots,
+    pendingApprovals,
+    pendingDecisions,
+    pendingTakeovers,
+    pendingDrafts,
+    excludeInlineKeys,
+  ]);
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
@@ -613,7 +742,86 @@ export function SessionActionDock({
     }
   }, [items, activeKey]);
 
-  if (items.length === 0) return null;
+  if (items.length === 0) {
+    if (showInlineJumpBar && inlinePendingItems.length > 0) {
+      const targetItem = inlinePendingItems[0]!;
+      const hasUrgentInline = inlinePendingItems.some(
+        (i) => i.kind === "approval" || i.kind === "takeover",
+      );
+      const distinctKinds = new Set(inlinePendingItems.map((i) => i.kind));
+      const jumpLabel =
+        distinctKinds.size === 1
+          ? targetItem.kind === "approval"
+            ? "跳转至审批卡"
+            : targetItem.kind === "decision"
+              ? "跳转至决策卡"
+              : "跳转至接管卡"
+          : "跳转至待处理卡片";
+      const jumpAccent = hasUrgentInline ? "var(--status-warn)" : "var(--accent-primary)";
+      const jumpTint = hasUrgentInline
+        ? "color-mix(in srgb, var(--status-warn-bg) 75%, var(--bg-subtle))"
+        : "color-mix(in srgb, var(--accent-soft) 72%, var(--bg-subtle))";
+
+      return (
+        <section
+          data-testid="session-action-dock-jump-bar"
+          data-inline-pending-count={inlinePendingItems.length}
+          aria-label="跳转至会话内待处理卡片"
+          style={{
+            flexShrink: 0,
+            borderTop: `1px solid ${jumpAccent}`,
+            borderBottom: "1px solid var(--border-hairline)",
+            background: jumpTint,
+            padding: "4px 14px",
+            minHeight: 30,
+            display: "flex",
+            alignItems: "center",
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 780,
+              width: "100%",
+              margin: "0 auto",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <span
+              className={`ui-badge ${hasUrgentInline ? "ui-badge-warn" : "ui-badge-accent"}`}
+              data-testid="action-dock-jump-badge"
+              style={{ fontWeight: 650 }}
+            >
+              {hasUrgentInline ? <ShieldAlert size={11} /> : <HelpCircle size={11} />}
+              <span>待你处理 ({inlinePendingItems.length})</span>
+            </span>
+            <button
+              type="button"
+              data-testid="action-dock-jump-btn"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              onClick={() => onJumpToInlineCard?.(targetItem)}
+              style={{
+                height: 22,
+                padding: "0 8px",
+                fontSize: 11.5,
+                fontWeight: 600,
+                color: jumpAccent,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <span>{jumpLabel}</span>
+              <ArrowDown size={12} />
+            </button>
+          </div>
+        </section>
+      );
+    }
+    return null;
+  }
 
   const activeItem = items.find((item) => item.key === activeKey) ?? items[0]!;
   const childItemCount = items.filter((item) => item.provenance.isChildSession).length;

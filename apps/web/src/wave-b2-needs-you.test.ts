@@ -21,6 +21,7 @@ import {
   resolveChainAttention,
 } from "./hooks/useCockpitSessions.js";
 import {
+  collectInlineRenderedDockKeys,
   collectSessionDockItems,
   dispatchDockAnswerDecision,
   dispatchDockDismissDecision,
@@ -827,6 +828,156 @@ describe("Wave B2: Needs You Layered Governance", () => {
       decision: "allow_once",
     });
     expect(refreshSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("Wave 3.7: SessionActionDock omits already-inline direct approval/decision/takeover cards while retaining child-session items and drafts", () => {
+    const bots = [
+      makeBot({ id: "bot_coord", name: "Coordinator Bot" }),
+      makeBot({ id: "bot_coder", name: "Coder Bot" }),
+    ];
+    const nodes = [makeNode()];
+    const parentSess = makeSession({ id: "sess_parent_w37", botId: "bot_coord" });
+    const childSess = makeSession({
+      id: "sess_child_w37",
+      botId: "bot_coder",
+      parentSessionId: parentSess.id,
+      rootSessionId: parentSess.id,
+      edgeKind: "delegation",
+      title: "Child Deployment Task",
+    });
+
+    const directApproval = makeApproval({
+      approvalId: "appr_direct_inline",
+      sessionId: parentSess.id,
+      toolName: "execute",
+    });
+    const directDecision = makeDecision({
+      id: "dec_direct_inline",
+      sessionId: parentSess.id,
+      title: "Inline Decision",
+    });
+    const directTakeover = makeTakeover({
+      id: "tk_direct_inline",
+      sessionId: parentSess.id,
+    });
+    const childApproval = makeApproval({
+      approvalId: "appr_child_dock",
+      sessionId: childSess.id,
+      botId: "bot_coder",
+      toolName: "shell_exec",
+    });
+    const parentDraft = makeDraft({
+      id: "draft_parent_dock",
+      sourceSession: parentSess.id,
+      title: "Knowledge Draft Stays In Dock",
+    });
+
+    const inlineKeys = collectInlineRenderedDockKeys([
+      {
+        approvals: [
+          {
+            approvalId: directApproval.approvalId,
+            toolName: directApproval.toolName,
+            summary: directApproval.summary,
+            level: "L2",
+            createdAt: directApproval.createdAt,
+          },
+        ],
+        decisions: [
+          {
+            decisionId: directDecision.id,
+            title: directDecision.title,
+            question: directDecision.question,
+            options: directDecision.options,
+            multiSelect: false,
+            allowCustomText: true,
+            status: "pending",
+            createdAt: directDecision.createdAt,
+          },
+        ],
+        takeovers: [
+          {
+            takeoverId: directTakeover.id,
+            nodeId: directTakeover.nodeId,
+            profileId: directTakeover.profileId,
+            status: directTakeover.status,
+            reason: directTakeover.reason,
+            createdAt: directTakeover.createdAt,
+          },
+        ],
+      },
+    ]);
+
+    // 1. Direct inline approval/decision/takeover alone -> dock renders nothing when not scrolled away
+    const suppressedHtml = renderToStaticMarkup(
+      createElement(SessionActionDock, {
+        hubUrl: "http://127.0.0.1:4317",
+        session: parentSess,
+        bots,
+        nodes,
+        pendingApprovals: [directApproval],
+        pendingDecisions: [directDecision],
+        pendingTakeovers: [directTakeover],
+        excludeInlineKeys: inlineKeys,
+        showInlineJumpBar: false,
+      }),
+    );
+    expect(suppressedHtml).toBe("");
+
+    // 2. When user scrolled away (`showInlineJumpBar: true`), renders ONLY compact 1-line jump bar, never a duplicate card
+    const jumpBarHtml = renderToStaticMarkup(
+      createElement(SessionActionDock, {
+        hubUrl: "http://127.0.0.1:4317",
+        session: parentSess,
+        bots,
+        nodes,
+        pendingApprovals: [directApproval],
+        excludeInlineKeys: inlineKeys,
+        showInlineJumpBar: true,
+      }),
+    );
+    expect(jumpBarHtml).toContain('data-testid="session-action-dock-jump-bar"');
+    expect(jumpBarHtml).toContain("待你处理 (1)");
+    expect(jumpBarHtml).toContain("跳转至审批卡");
+    expect(jumpBarHtml).not.toContain('data-testid="approval-card"');
+
+    // 3. Delegated child approval + current-session knowledge draft STILL surface in dock while direct inline items stay excluded
+    const filtered = collectSessionDockItems({
+      session: parentSess,
+      childSessions: [childSess],
+      allSessions: [parentSess, childSess],
+      bots,
+      pendingApprovals: [directApproval, childApproval],
+      pendingDecisions: [directDecision],
+      pendingTakeovers: [directTakeover],
+      pendingDrafts: [parentDraft],
+      excludeInlineKeys: inlineKeys,
+    });
+    expect(filtered.map((i) => i.key)).toEqual([
+      "approval:appr_child_dock",
+      "draft:draft_parent_dock",
+    ]);
+
+    const mixedDockHtml = renderToStaticMarkup(
+      createElement(SessionActionDock, {
+        hubUrl: "http://127.0.0.1:4317",
+        session: parentSess,
+        childSessions: [childSess],
+        allSessions: [parentSess, childSess],
+        bots,
+        nodes,
+        pendingApprovals: [directApproval, childApproval],
+        pendingDecisions: [directDecision],
+        pendingTakeovers: [directTakeover],
+        pendingDrafts: [parentDraft],
+        excludeInlineKeys: inlineKeys,
+      }),
+    );
+    expect(mixedDockHtml).toContain('data-testid="session-action-dock"');
+    expect(mixedDockHtml).toContain("待你处理 (2)");
+    expect(mixedDockHtml).toContain('data-approval-id="appr_child_dock"');
+    expect(mixedDockHtml).not.toContain("appr_direct_inline");
+    expect(mixedDockHtml).not.toContain("Inline Decision");
   });
 
   it("TurnBlock renders DecisionCard AFTER assistant_final text in DOM order while keeping mid-turn ApprovalCard above assistant_final", () => {

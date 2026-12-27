@@ -58,6 +58,7 @@ import {
   type TerminalAttentionRecord,
 } from "../lib/api.js";
 import { DecisionCard } from "../components/DecisionCard.js";
+import { shouldShowGrantScopeHint } from "../components/conversation/StructuredApprovalCard.js";
 import {
   getTakeoverStatusMeta,
   resolveTakeoverThumbnailUrl,
@@ -1195,7 +1196,7 @@ export function NeedsYouView({
                             规则: {item.matchedRule}
                           </span>
                         )}
-                        {item.grantScopeHint && (
+                        {shouldShowGrantScopeHint(item.matchedRule, item.grantScopeHint) && (
                           <span
                             className="ui-badge mono"
                             data-testid="approval-scope-hint"

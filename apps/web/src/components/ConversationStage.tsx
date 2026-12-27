@@ -14,7 +14,7 @@ import "../styles/conversation-v2.css";
 import { ConversationHeader } from "./conversation/ConversationHeader.js";
 import { ConversationStreamList } from "./conversation/ConversationStreamList.js";
 import { enrichRolloverDividerMeta } from "./conversation/RolloverChapterDivider.js";
-import { SessionActionDock } from "./conversation/SessionActionDock.js";
+import { collectInlineRenderedDockKeys, scrollToInlineDockCard, SessionActionDock, type SessionDockItem } from "./conversation/SessionActionDock.js";
 import {
   computeRolloverPriorPlanProgress,
   type ConversationStageProps,
@@ -161,6 +161,15 @@ function ConversationStageInner({
   const composerMentionItems = useMemo(
     () => buildComposerMentionItems({ bots, workstreams: selectableWorkstreams, nodes, turns: stream.turns }),
     [bots, selectableWorkstreams, nodes, stream.turns],
+  );
+
+  const renderedInlineDockKeys = useMemo(
+    () => collectInlineRenderedDockKeys(stream.turns, stream.priorSegmentTimelines),
+    [stream.turns, stream.priorSegmentTimelines],
+  );
+  const handleJumpToInlineCard = useCallback(
+    (item: SessionDockItem) => scrollToInlineDockCard(stream.scrollContainerRef.current, item, stream.scrollToBottom),
+    [stream.scrollContainerRef, stream.scrollToBottom],
   );
 
   const handleQuickEditLastTurn = useCallback(() => {
@@ -435,34 +444,33 @@ function ConversationStageInner({
         onOpenScheduleInspector={() => onOpenInspector("schedule")} onOpenCollaborationInspector={() => onOpenInspector("child")}
       />
 
-      {/* Sticky In-Session Action Dock directly above Composer (current + rollover chain + delegated children) */}
+      {/* Sticky In-Session Action Dock directly above Composer (delegated children + drafts + non-inline fallback; never duplicates inline cards) */}
       <SessionActionDock
         hubUrl={hubUrl} theme={theme} session={session} activeStreamSessionId={stream.activeStreamSessionId}
         rolloverSegments={stream.rolloverChainInfo.segments} childSessions={stream.delegationChildSessions}
         allSessions={allSessions} bots={bots} nodes={nodes} pendingApprovals={pendingApprovals}
         pendingDecisions={pendingDecisions} pendingTakeovers={pendingTakeovers} pendingDrafts={pendingDrafts}
+        excludeInlineKeys={renderedInlineDockKeys} showInlineJumpBar={stream.showScrollBottomBtn}
+        onJumpToInlineCard={handleJumpToInlineCard}
         onInspectChildSession={(childSessionId, focusBotId) => onOpenInspector("child", { childSessionId, ...(focusBotId ? { focusBotId } : {}) })}
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
       <ConversationComposer
-        hubUrl={hubUrl}
-        session={session} isRunning={stream.isRunning} sending={actions.sending}
+        hubUrl={hubUrl} session={session} isRunning={stream.isRunning} sending={actions.sending}
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
         prompt={actions.prompt} setPromptState={actions.setPromptState}
         setPromptProgrammatically={actions.setPromptProgrammatically}
         syncTextareaHeight={actions.syncTextareaHeight} textareaRef={actions.textareaRef}
         fileInputRef={actions.fileInputRef} attachments={actions.attachments}
-        onRemoveAttachment={actions.removeAttachmentById}
-        onRetryAttachment={actions.handleRetryAttachment}
-        onUploadFiles={actions.handleUploadFiles}
-        onPaste={actions.handlePaste} matchedSlashCommands={actions.matchedSlashCommands}
-        showSlashHints={actions.showSlashHints} slashActiveIdx={actions.slashActiveIdx}
-        setSlashActiveIdx={actions.setSlashActiveIdx} executeSlashCommand={actions.executeSlashCommand}
-        modelGroups={actions.modelGroups} customModelInput={actions.customModelInput}
-        setCustomModelInput={actions.setCustomModelInput} onSwitchModel={actions.handleSwitchModel}
-        permissionLevel={actions.permissionLevel} setPermissionLevel={actions.setPermissionLevel}
-        botPermissionCeiling={actions.botPermissionCeiling}
+        onRemoveAttachment={actions.removeAttachmentById} onRetryAttachment={actions.handleRetryAttachment}
+        onUploadFiles={actions.handleUploadFiles} onPaste={actions.handlePaste}
+        matchedSlashCommands={actions.matchedSlashCommands} showSlashHints={actions.showSlashHints}
+        slashActiveIdx={actions.slashActiveIdx} setSlashActiveIdx={actions.setSlashActiveIdx}
+        executeSlashCommand={actions.executeSlashCommand} modelGroups={actions.modelGroups}
+        customModelInput={actions.customModelInput} setCustomModelInput={actions.setCustomModelInput}
+        onSwitchModel={actions.handleSwitchModel} permissionLevel={actions.permissionLevel}
+        setPermissionLevel={actions.setPermissionLevel} botPermissionCeiling={actions.botPermissionCeiling}
         botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
         pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}
         onCancelRollbackEdit={actions.cancelRollbackEdit} rollingBackTurn={actions.rollingBackTurn}
