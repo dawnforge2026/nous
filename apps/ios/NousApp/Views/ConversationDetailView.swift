@@ -556,6 +556,7 @@ struct ConversationDetailView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(NousTheme.canvas)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-plan-bar")
     }
 
@@ -811,6 +812,7 @@ struct ConversationDetailView: View {
         }
         .background(.ultraThinMaterial)
         .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-action-dock")
     }
 
@@ -1189,6 +1191,7 @@ private struct ThinkingDisclosureCard: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-thinking-card")
     }
 }
@@ -1321,6 +1324,7 @@ private struct GroupedToolTimelineCard: View {
             }
         }
         .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-tool-group")
     }
 }

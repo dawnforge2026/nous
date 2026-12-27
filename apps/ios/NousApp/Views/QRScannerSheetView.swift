@@ -142,7 +142,6 @@ struct QRScannerSheetView: View {
                 await checkCameraPermission()
             }
         }
-        .accessibilityIdentifier("qr-scanner-sheet")
     }
 
     // MARK: - QR & Link Mode

@@ -5,6 +5,7 @@ struct FleetView: View {
     @Bindable var store: MultiHubStore
     let onOpenSettings: () -> Void
     let onVoiceForBot: (BotSummary) -> Void
+    var onSelectSession: ((String) -> Void)? = nil
 
     private func latestSession(for bot: BotSummary) -> SessionSummary? {
         store.snapshot.sessions
@@ -164,8 +165,12 @@ struct FleetView: View {
                 if let existing = active {
                     Button {
                         Haptics.light()
-                        store.selectedTab = .sessions
-                        store.selectedSessionId = existing.id
+                        if let onSelectSession {
+                            onSelectSession(existing.id)
+                        } else {
+                            store.selectedTab = .sessions
+                            store.selectedSessionId = existing.id
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.uturn.forward")
@@ -199,6 +204,8 @@ struct FleetView: View {
             }
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fleet-bot-card-\(bot.slug)")
     }
 
     // MARK: - Workstream Row

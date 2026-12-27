@@ -11,6 +11,7 @@ private enum SessionFilter: Hashable {
 struct SessionsListView: View {
     @Bindable var store: MultiHubStore
     var startConversationAtTop: Bool = false
+    var useInlineNavigationDestination: Bool = true
     @State private var selectedFilter: SessionFilter = .all
     @State private var searchText: String = ""
     @State private var searchHits: [SessionSearchHit] = []
@@ -171,7 +172,7 @@ struct SessionsListView: View {
         .navigationTitle(L10n.tabSessions())
         .accessibilityIdentifier("sessions-list")
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: useInlineNavigationDestination ? .topBarLeading : .topBarTrailing) {
                 Button {
                     Haptics.light()
                     showNewSessionSheet = true
@@ -203,9 +204,12 @@ struct SessionsListView: View {
                 isSearching = false
             }
         }
-        .navigationDestination(item: $store.selectedSessionId) { sessionId in
-            ConversationDetailView(store: store, sessionId: sessionId, startAtTop: startConversationAtTop)
-        }
+        .modifier(ConditionalSessionNavigationDestination(
+            enabled: useInlineNavigationDestination,
+            selectedSessionId: $store.selectedSessionId,
+            store: store,
+            startConversationAtTop: startConversationAtTop
+        ))
         .refreshable {
             await store.refreshActiveHub()
         }
@@ -283,18 +287,18 @@ struct SessionsListView: View {
     private var filterChipStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                filterChip(L10n.t("All", "全部"), isSelected: selectedFilter == .all) {
+                filterChip(L10n.t("All", "全部"), isSelected: selectedFilter == .all, id: "sessions-filter-all") {
                     selectedFilter = .all
                 }
-                filterChip(L10n.t("Active", "活跃"), isSelected: selectedFilter == .active) {
+                filterChip(L10n.t("Active", "活跃"), isSelected: selectedFilter == .active, id: "sessions-filter-active") {
                     selectedFilter = .active
                 }
                 ForEach(store.snapshot.bots) { bot in
-                    filterChip(bot.name, isSelected: selectedFilter == .bot(bot.id)) {
+                    filterChip(bot.name, isSelected: selectedFilter == .bot(bot.id), id: "sessions-filter-bot-\(bot.slug)") {
                         selectedFilter = .bot(bot.id)
                     }
                 }
-                filterChip(L10n.t("Archived", "已归档"), isSelected: selectedFilter == .archived) {
+                filterChip(L10n.t("Archived", "已归档"), isSelected: selectedFilter == .archived, id: "sessions-filter-archived") {
                     selectedFilter = .archived
                 }
             }
@@ -304,7 +308,7 @@ struct SessionsListView: View {
         .background(NousTheme.surface)
     }
 
-    private func filterChip(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func filterChip(_ title: String, isSelected: Bool, id: String, action: @escaping () -> Void) -> some View {
         Button {
             Haptics.selection()
             action()
@@ -324,6 +328,7 @@ struct SessionsListView: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     // MARK: - Search Results
@@ -539,6 +544,11 @@ struct SessionsListView: View {
             }
         }
         .accessibilityIdentifier("session-row-\(session.id)")
+        .listRowBackground(
+            (!useInlineNavigationDestination && store.selectedSessionId == session.id)
+                ? NousTheme.accentSoft
+                : NousTheme.cardBackground
+        )
     }
 
     private func requestArchiveToggle(_ session: SessionSummary) {
@@ -709,6 +719,23 @@ struct NewSessionSheetView: View {
             )
             isCreating = false
             dismiss()
+        }
+    }
+}
+
+private struct ConditionalSessionNavigationDestination: ViewModifier {
+    let enabled: Bool
+    @Binding var selectedSessionId: String?
+    let store: MultiHubStore
+    let startConversationAtTop: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.navigationDestination(item: $selectedSessionId) { sessionId in
+                ConversationDetailView(store: store, sessionId: sessionId, startAtTop: startConversationAtTop)
+            }
+        } else {
+            content
         }
     }
 }

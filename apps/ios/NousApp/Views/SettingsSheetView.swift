@@ -155,6 +155,7 @@ struct SettingsSheetView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(L10n.t("Reveal encryption key", "显示或隐藏密钥"))
+                                .accessibilityIdentifier("settings-reveal-bark-key-button")
                             }
 
                             HStack(spacing: 8) {
@@ -168,6 +169,7 @@ struct SettingsSheetView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
+                                .accessibilityIdentifier("settings-generate-bark-key-button")
 
                                 if !barkEncryptionKeyB64.isEmpty {
                                     Button {
@@ -382,7 +384,6 @@ struct SettingsSheetView: View {
                 await store.refreshAuxiliaryData()
             }
         }
-        .accessibilityIdentifier("settings-sheet")
     }
 
     private func diagnosticsSummaryText() -> String {

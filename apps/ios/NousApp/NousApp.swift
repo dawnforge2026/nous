@@ -30,6 +30,7 @@ struct NousApp: App {
                 userDefaults: ephemeralDefaults
             )
             DemoShowcaseFixtures.hydrate(store: demoStore, route: showcaseConfig.route)
+            NousAppCoordinator.shared.attach(store: demoStore)
             _store = State(initialValue: demoStore)
             return
         }
@@ -39,7 +40,9 @@ struct NousApp: App {
         self.startConversationAtTop = false
         #endif
 
-        _store = State(initialValue: MultiHubStore())
+        let liveStore = MultiHubStore()
+        NousAppCoordinator.shared.attach(store: liveStore)
+        _store = State(initialValue: liveStore)
     }
 
     private var effectiveColorScheme: ColorScheme? {

@@ -6,6 +6,8 @@ struct RootCockpitView: View {
     var initialModalRoute: String? = nil
     var startConversationAtTop: Bool = false
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @State private var showHubSwitcher = false
     @State private var showSettings = false
     @State private var showQRScanner = false
@@ -17,6 +19,17 @@ struct RootCockpitView: View {
         ZStack(alignment: .top) {
             if store.hubs.isEmpty {
                 OnboardingView(store: store)
+            } else if horizontalSizeClass == .regular {
+                iPadCockpitView(
+                    store: store,
+                    startConversationAtTop: startConversationAtTop,
+                    onOpenHubSwitcher: { showHubSwitcher = true },
+                    onOpenSettings: { showSettings = true },
+                    onOpenVoice: { bot in
+                        voicePreferredBot = bot
+                        showVoiceSheet = true
+                    }
+                )
             } else {
                 TabView(selection: $store.selectedTab) {
                     NavigationStack {
@@ -25,10 +38,10 @@ struct RootCockpitView: View {
                     }
                     .tabItem {
                         Label(L10n.tabNeedsYou(), systemImage: "exclamationmark.bubble.fill")
+                            .accessibilityIdentifier("tab-needs-you")
                     }
                     .badge(store.snapshot.inbox.actionableCount)
                     .tag(CockpitTab.needsYou)
-                    .accessibilityIdentifier("tab-needs-you")
 
                     NavigationStack {
                         SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
@@ -36,9 +49,9 @@ struct RootCockpitView: View {
                     }
                     .tabItem {
                         Label(L10n.tabSessions(), systemImage: "bubble.left.and.bubble.right.fill")
+                            .accessibilityIdentifier("tab-sessions")
                     }
                     .tag(CockpitTab.sessions)
-                    .accessibilityIdentifier("tab-sessions")
 
                     NavigationStack {
                         FleetView(
@@ -53,9 +66,9 @@ struct RootCockpitView: View {
                     }
                     .tabItem {
                         Label(L10n.tabFleet(), systemImage: "cpu.fill")
+                            .accessibilityIdentifier("tab-fleet")
                     }
                     .tag(CockpitTab.fleet)
-                    .accessibilityIdentifier("tab-fleet")
                 }
                 .tint(NousTheme.accent)
             }
@@ -121,6 +134,7 @@ struct RootCockpitView: View {
             Text(store.revokedNotice ?? "")
         }
         .onAppear {
+            consumePendingVoiceRequestIfNeeded()
             guard !didApplyInitialModal, let route = initialModalRoute else { return }
             didApplyInitialModal = true
             switch route {
@@ -134,6 +148,16 @@ struct RootCockpitView: View {
                 break
             }
         }
+        .onChange(of: store.pendingVoiceSheetRequest) { _, _ in
+            consumePendingVoiceRequestIfNeeded()
+        }
+    }
+
+    private func consumePendingVoiceRequestIfNeeded() {
+        guard let request = store.pendingVoiceSheetRequest else { return }
+        store.pendingVoiceSheetRequest = nil
+        voicePreferredBot = store.resolveBot(matching: request.botQuery)
+        showVoiceSheet = true
     }
 
     @ToolbarContentBuilder
