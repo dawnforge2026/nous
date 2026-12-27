@@ -14,11 +14,13 @@ import type {
   BrowserProfileMetaUpsert,
   BrowserTakeoverRecord,
   CanonicalTurnEvent,
+  ClientDeviceRecord,
   CowStrategy,
   CronJob,
   CronScheduleMode,
   DecisionRequestRecord,
   DelegationWakePolicy,
+  DevicePushChannelSummary,
   EffortLevel,
   ExternalDelegationRecord,
   FailoverErrorClass,
@@ -32,6 +34,7 @@ import type {
   LifecycleTerminalReportStatus,
   McpServerConfig,
   McpToolGroup,
+  MobilePushEventKind,
   NodeCapabilities,
   ObservatoryOverview,
   OutboundResponse,
@@ -53,9 +56,12 @@ import type {
   SkillDraftKind,
   SkillDraftSourceKind,
   SkillDraftStatus,
+  SyncEntityType,
+  SyncOp,
   TaskTraceResponse,
   TerminalAttentionRecord,
   TerminalStatusEntry,
+  UpsertDevicePushChannelInput,
   WorkstreamCreateInput,
   WorkstreamDoc,
   WorkstreamDocSummary,
@@ -120,6 +126,17 @@ import {
 import { HistorySearchService } from "./orchestrator/history-search.js";
 import { HooksAndRelayService } from "./orchestrator/hooks.js";
 import { LifecycleReportService } from "./orchestrator/lifecycle.js";
+import {
+  DEFAULT_SYNC_CHANGELOG_MAX_AGE_MS,
+  DEFAULT_SYNC_CHANGELOG_MAX_ROWS,
+  hashClientDeviceToken,
+  MobileDevicesSyncService,
+  type ClientDeviceListFilter,
+  type DevicePushChannelInternalRecord,
+  type RegisterClientDeviceParams,
+  type SyncDeltaQueryResult,
+  type SyncWatermarks,
+} from "./orchestrator/mobile-devices-sync.js";
 import { NodeService } from "./orchestrator/nodes.js";
 import { ObservatoryService } from "./orchestrator/observatory.js";
 import { OutboxService } from "./orchestrator/outbox.js";
@@ -267,6 +284,16 @@ export {
   type UpdateExternalDelegationResult,
 } from "./orchestrator/external-delegations.js";
 export {
+  DEFAULT_SYNC_CHANGELOG_MAX_AGE_MS,
+  DEFAULT_SYNC_CHANGELOG_MAX_ROWS,
+  hashClientDeviceToken,
+  type ClientDeviceListFilter,
+  type DevicePushChannelInternalRecord,
+  type RegisterClientDeviceParams,
+  type SyncDeltaQueryResult,
+  type SyncWatermarks,
+} from "./orchestrator/mobile-devices-sync.js";
+export {
   narrowPermissionLevel,
   cleanSessionPreviewText,
   sanitizeSessionTitle,
@@ -311,6 +338,7 @@ export class CoreOrchestrator {
   private readonly failover: FailoverService;
   private readonly terminalAttention: TerminalAttentionService;
   private readonly hooksAndRelay: HooksAndRelayService;
+  private readonly mobileDevicesSync: MobileDevicesSyncService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -465,6 +493,7 @@ export class CoreOrchestrator {
     });
     this.terminalAttention = new TerminalAttentionService(this.ctx);
     this.hooksAndRelay = new HooksAndRelayService(this.ctx);
+    this.mobileDevicesSync = new MobileDevicesSyncService(this.ctx);
     this.backfillAutoSessionTitles();
   }
 
@@ -1956,6 +1985,10 @@ export class CoreOrchestrator {
     return this.hooksAndRelay.revokeRelayPeer(peerId, now);
   }
 
+  public upsertActiveRelayPeer(params: PairRelayPeerParams): RelayPeerRecord {
+    return this.hooksAndRelay.upsertActiveRelayPeer(params);
+  }
+
   // ---------- Cross-Hub Federation External Delegations (SQLite v21) ----------
 
   public createExternalDelegation(
@@ -2051,5 +2084,82 @@ export class CoreOrchestrator {
     now?: number;
   }): string[] {
     return this.completionCallbacks.enqueueTerminalCallbacksForSession(params);
+  }
+
+  // ---------- Mobile Client Devices, Delta Sync & Push Channels (SQLite v23) ----------
+
+  public registerClientDevice(params: RegisterClientDeviceParams): ClientDeviceRecord {
+    return this.mobileDevicesSync.registerClientDevice(params);
+  }
+
+  public getClientDevice(deviceId: string): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.getClientDevice(deviceId);
+  }
+
+  public getClientDeviceByFingerprint(fingerprint: string): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.getClientDeviceByFingerprint(fingerprint);
+  }
+
+  public authenticateClientDeviceByTokenHash(tokenHash: string): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.authenticateClientDeviceByTokenHash(tokenHash);
+  }
+
+  public listClientDevices(filter?: ClientDeviceListFilter): ClientDeviceRecord[] {
+    return this.mobileDevicesSync.listClientDevices(filter);
+  }
+
+  public touchClientDeviceLastSeen(deviceId: string, now = Date.now()): boolean {
+    return this.mobileDevicesSync.touchClientDeviceLastSeen(deviceId, now);
+  }
+
+  public revokeClientDevice(deviceId: string, now = Date.now()): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.revokeClientDevice(deviceId, now);
+  }
+
+  public recordSyncChange(
+    entityType: SyncEntityType,
+    entityId: string,
+    op: SyncOp = "upsert",
+    updatedAt = Date.now(),
+  ): number {
+    return this.mobileDevicesSync.recordSyncChange(entityType, entityId, op, updatedAt);
+  }
+
+  public pruneSyncChangelog(opts?: {
+    maxRows?: number;
+    maxAgeMs?: number;
+    now?: number;
+  }): number {
+    return this.mobileDevicesSync.pruneSyncChangelog(opts);
+  }
+
+  public getSyncWatermarks(): SyncWatermarks {
+    return this.mobileDevicesSync.getSyncWatermarks();
+  }
+
+  public listSyncChangesAfter(afterSyncSeq: number, limit = 200): SyncDeltaQueryResult {
+    return this.mobileDevicesSync.listSyncChangesAfter(afterSyncSeq, limit);
+  }
+
+  public upsertDevicePushChannel(
+    deviceId: string,
+    input: UpsertDevicePushChannelInput,
+    now = Date.now(),
+  ): DevicePushChannelSummary {
+    return this.mobileDevicesSync.upsertDevicePushChannel(deviceId, input, now);
+  }
+
+  public getDevicePushChannelSummary(deviceId: string): DevicePushChannelSummary | null {
+    return this.mobileDevicesSync.getDevicePushChannelSummary(deviceId);
+  }
+
+  public getDevicePushChannelInternal(deviceId: string): DevicePushChannelInternalRecord | null {
+    return this.mobileDevicesSync.getDevicePushChannelInternal(deviceId);
+  }
+
+  public listEnabledDevicePushChannelsForEvent(
+    eventKind: MobilePushEventKind,
+  ): DevicePushChannelInternalRecord[] {
+    return this.mobileDevicesSync.listEnabledDevicePushChannelsForEvent(eventKind);
   }
 }

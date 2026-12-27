@@ -9,6 +9,11 @@ import {
 } from "../auth.js";
 import type { HubContext } from "../context.js";
 import {
+  INTERNAL_RELAY_DEVICE_HEADER,
+  INTERNAL_RELAY_PEER_HEADER,
+  INTERNAL_RELAY_SECRET_HEADER,
+} from "../services/relay-tunnel.js";
+import {
   acceptsGzipEncoding,
   gzipAsync,
   HUB_JSON_GZIP_MIN_BYTES,
@@ -313,13 +318,21 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
       await next();
       return;
     }
-    const authed = ctx.isControlRequestAuthorized({
+    // Pre-auth device pairing endpoint is strictly authenticated by one-time ticket + Ed25519 signature
+    if (c.req.method === "POST" && reqPath === "/api/v1/devices/pair") {
+      await next();
+      return;
+    }
+    const authRes = ctx.resolveControlAuth({
       authorization: c.req.header("authorization"),
       cookie: c.req.header("cookie"),
+      internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+      internalRelayPeerId: c.req.header(INTERNAL_RELAY_PEER_HEADER),
+      internalRelayDeviceId: c.req.header(INTERNAL_RELAY_DEVICE_HEADER),
     });
-    if (!authed) {
+    if (!authRes.authorized) {
       return c.json(
-        { error: "UNAUTHORIZED", message: "Valid Hub API Bearer token or session cookie required" },
+        { error: "UNAUTHORIZED", message: "Valid Hub API Bearer token, device token, or session cookie required" },
         401,
       );
     }

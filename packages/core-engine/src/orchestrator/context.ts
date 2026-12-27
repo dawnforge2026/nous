@@ -6,6 +6,8 @@ import {
   type McpToolGroup,
   type SessionPlanSnapshot,
   type SessionStatus,
+  type SyncEntityType,
+  type SyncOp,
 } from "@nous/protocol";
 import type { CoreDatabase } from "../database.js";
 import { CoreEventBus, type DurableEventBroadcast } from "../event-bus.js";
@@ -53,12 +55,64 @@ export class OrchestratorContext {
   private readonly sessionMetricsUpdatedListeners = new Set<
     (info: SessionMetricsUpdatedNotification) => void
   >();
+  private syncInsertsSincePrune = 0;
 
   constructor(
     public readonly coreDb: CoreDatabase,
     public readonly eventBus: CoreEventBus,
     public readonly options: CoreOrchestratorOptions,
   ) {}
+
+  /**
+   * Atomically appends a monotonic `sync_changelog` entry inside the caller's SQLite transaction.
+   * Performs periodic bounded retention pruning (latest 50,000 rows and 7 days).
+   */
+  public recordSyncChangeInTx(
+    entityType: SyncEntityType,
+    entityId: string,
+    op: SyncOp = "upsert",
+    updatedAt = Date.now(),
+  ): number {
+    const id = entityId.trim();
+    if (!id) return 0;
+    const info = this.coreDb.db
+      .prepare(
+        `INSERT INTO sync_changelog (entity_type, entity_id, op, updated_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(entityType, id, op, updatedAt);
+    this.syncInsertsSincePrune += 1;
+    if (this.syncInsertsSincePrune >= 200) {
+      this.syncInsertsSincePrune = 0;
+      this.pruneSyncChangelogInTx({ now: updatedAt });
+    }
+    return Number(info.lastInsertRowid);
+  }
+
+  public pruneSyncChangelogInTx(opts?: {
+    maxRows?: number;
+    maxAgeMs?: number;
+    now?: number;
+  }): number {
+    const maxRows = Math.max(1, Math.trunc(opts?.maxRows ?? 50_000));
+    const maxAgeMs = Math.max(1_000, Math.trunc(opts?.maxAgeMs ?? 7 * 24 * 60 * 60 * 1000));
+    const now = opts?.now ?? Date.now();
+    const cutoff = now - maxAgeMs;
+    const byAge = this.coreDb.db
+      .prepare("DELETE FROM sync_changelog WHERE updated_at < ?")
+      .run(cutoff);
+    const byCount = this.coreDb.db
+      .prepare(
+        `DELETE FROM sync_changelog
+         WHERE sync_seq <= (
+           SELECT sync_seq FROM sync_changelog
+           ORDER BY sync_seq DESC
+           LIMIT 1 OFFSET ?
+         )`,
+      )
+      .run(maxRows);
+    return Number(byAge.changes ?? 0) + Number(byCount.changes ?? 0);
+  }
 
   public clearLiveStepState(sessionId: string): void {
     this.liveStepUsageBySession.delete(sessionId);

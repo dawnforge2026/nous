@@ -415,4 +415,39 @@ export class HooksAndRelayService {
       revokedAt: now,
     };
   }
+
+  /**
+   * Idempotently upserts/activates a `relay_peers` entry by fingerprint (used by 1-step QR device pairing).
+   */
+  public upsertActiveRelayPeer(params: PairRelayPeerParams): RelayPeerRecord {
+    const label = params.label.trim();
+    const publicKeyPem = params.publicKeyPem.trim();
+    const fingerprint = params.fingerprint.trim().toLowerCase();
+    if (!label) {
+      throw new GuardrailError("INVALID_RELAY_PEER", "Peer label is required");
+    }
+    if (!/^[a-f0-9]{64}$/.test(fingerprint)) {
+      throw new GuardrailError("INVALID_RELAY_PEER", "Peer fingerprint must be 64-char hex SHA-256");
+    }
+    const pairedAt = params.pairedAt ?? Date.now();
+    const existingByFp = this.getRelayPeerByFingerprint(fingerprint);
+    if (existingByFp) {
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE relay_peers
+           SET label = ?, public_key_pem = ?, status = 'active', paired_at = ?, revoked_at = NULL
+           WHERE peer_id = ?`,
+        )
+        .run(label, publicKeyPem, pairedAt, existingByFp.peerId);
+      return {
+        ...existingByFp,
+        label,
+        publicKeyPem,
+        status: "active",
+        pairedAt,
+        revokedAt: null,
+      };
+    }
+    return this.pairRelayPeer(params);
+  }
 }

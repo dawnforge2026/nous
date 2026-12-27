@@ -6,14 +6,27 @@ import { z } from "zod";
  */
 export const CLOUD_PORT_FORBIDDEN_BY_BOUNDARY = "CLOUD_PORT_FORBIDDEN_BY_BOUNDARY" as const;
 
+export interface CloudPortBoundaryOptions {
+  /**
+   * Explicit operator opt-in required to allow E2EE CloudPort Relay on the managed `work`
+   * profile when `networkBoundary === "lan_with_relay"`. Never enabled by default.
+   */
+  allowManagedProfileRelay?: boolean;
+}
+
 export function isCloudPortAllowedForBoundary(
   profile: string,
   networkBoundary: string,
+  opts?: CloudPortBoundaryOptions,
 ): boolean {
   const normProfile = profile.trim().toLowerCase();
   const normBoundary = networkBoundary.trim().toLowerCase();
-  if (normProfile === "work" || normBoundary === "intranet_only") {
+  // `intranet_only` unconditionally forbids CloudPort regardless of any opt-in flag
+  if (normBoundary === "intranet_only") {
     return false;
+  }
+  if (normProfile === "work") {
+    return normBoundary === "lan_with_relay" && opts?.allowManagedProfileRelay === true;
   }
   return true;
 }
@@ -32,12 +45,39 @@ export const HubRelayConfigSchema = z
     hubIdentityKeyPath: z.string().min(1).optional(),
     /** Explicitly allow cleartext `ws://` ONLY for loopback (`127.0.0.1` / `localhost` / `::1`) local tests. Defaults to `false`. */
     allowLocalInsecureWs: z.boolean().default(false),
+    /**
+     * Explicit operator opt-in required alongside `networkBoundary: "lan_with_relay"` to permit
+     * E2EE CloudPort relay on the managed `work` profile. NEVER enabled by `profile init`.
+     */
+    allowManagedProfileRelay: z.boolean().default(false),
+    /** Optional outbound HTTP CONNECT proxy URL (e.g. `http://127.0.0.1:7897`) for dialing the blind relay. */
+    proxyUrl: z.string().url().optional(),
     /** Optional room ID on the blind relay (defaults to Hub's Ed25519 public key SHA-256 fingerprint). */
     roomId: z.string().min(1).max(128).optional(),
     /** Optional reconnect delay in milliseconds (default 3000ms). */
     reconnectIntervalMs: z.number().int().min(200).max(60_000).default(3_000),
   })
   .superRefine((val, ctx) => {
+    if (val.proxyUrl) {
+      let parsedProxy: URL;
+      try {
+        parsedProxy = new URL(val.proxyUrl);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["proxyUrl"],
+          message: "proxyUrl must be a valid http:// or https:// proxy URL",
+        });
+        return;
+      }
+      if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["proxyUrl"],
+          message: `proxyUrl must use http:// or https://; got "${parsedProxy.protocol}"`,
+        });
+      }
+    }
     if (!val.relayUrl) return;
     let parsed: URL;
     try {
@@ -124,6 +164,7 @@ export const CloudPortStatusSchema = z.object({
   state: CloudPortConnectionStateSchema,
   reason: z.string().optional(),
   relayUrl: z.string().nullable().optional(),
+  roomId: z.string().nullable().optional(),
   hubFingerprint: z.string().nullable().optional(),
   hubPublicKeyPem: z.string().nullable().optional(),
   connectedPeerIds: z.array(z.string()).default([]),

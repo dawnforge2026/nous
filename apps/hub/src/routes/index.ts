@@ -4,6 +4,7 @@ import { registerBotRoutes } from "./bots.js";
 import { registerBrowserCuaRoutes } from "./browser-cua.js";
 import { registerCronDecisionsLifecycleRoutes } from "./cron-decisions-lifecycle.js";
 import { registerDesktopCuaRoutes } from "./desktop-cua.js";
+import { registerDevicesAndSyncRoutes } from "./devices-and-sync.js";
 import { registerFilesPreviewRoutes } from "./files-preview.js";
 import {
   registerFederationCallbackRoute,
@@ -36,6 +37,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerFederationCallbackRoute(app, ctx);
   registerMiddlewareAndPreAuthRoutes(app, ctx);
   registerHealthBootstrapRoutes(app, ctx);
+  registerDevicesAndSyncRoutes(app, ctx);
   registerNodeRoutes(app, ctx);
   registerBotRoutes(app, ctx);
   registerProviderRoutes(app, ctx);

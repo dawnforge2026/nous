@@ -696,6 +696,9 @@ export class SessionControlService {
     const info = this.ctx.coreDb.db
       .prepare("UPDATE jobs SET dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ?")
       .run(now, jobId);
+    if (Number(info.changes) > 0) {
+      this.ctx.recordSyncChangeInTx("job", jobId, "upsert", now);
+    }
     return Number(info.changes) > 0;
   }
 
@@ -713,6 +716,9 @@ export class SessionControlService {
         let dismissed = 0;
         for (const id of uniqueIds) {
           const info = stmt.run(now, id);
+          if (Number(info.changes) > 0) {
+            this.ctx.recordSyncChangeInTx("job", id, "upsert", now);
+          }
           dismissed += Number(info.changes);
         }
         return dismissed;
@@ -725,6 +731,9 @@ export class SessionControlService {
            AND dismissed_at IS NULL`,
       )
       .run(now);
+    if (Number(info.changes) > 0) {
+      this.ctx.recordSyncChangeInTx("job", "bulk_dismiss", "upsert", now);
+    }
     return Number(info.changes);
   }
 

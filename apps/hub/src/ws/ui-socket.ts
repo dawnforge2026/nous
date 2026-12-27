@@ -1,37 +1,95 @@
+import { randomUUID } from "node:crypto";
 import type { WebSocket } from "ws";
+import { UiWsSubscribeMessageSchema, type UiWsEphemeralMode } from "@nous/protocol";
 
 export const UI_WS_PING_INTERVAL_MS = 30_000;
 export const UI_WS_MAX_BUFFERED_BYTES = 1_048_576;
 
+export interface UiClientTransport {
+  readonly id: string;
+  readonly deviceId?: string;
+  readonly peerId?: string;
+  isOpen(): boolean;
+  bufferedAmount(): number;
+  send(raw: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+interface UiClientSubscriptionState {
+  deviceId?: string;
+  peerId?: string;
+  ephemeralMode: UiWsEphemeralMode;
+  activeSessionId: string | null;
+}
+
+export interface UiSocketHubOptions {
+  uiPingIntervalMs?: number;
+  getLatestSyncSeq?: () => number;
+}
+
+function extractEventSessionId(event: unknown): string | null {
+  if (!event || typeof event !== "object") return null;
+  const sid = (event as { sessionId?: unknown }).sessionId;
+  return typeof sid === "string" && sid.trim().length > 0 ? sid.trim() : null;
+}
+
 /**
- * Manages `/ws/ui` real-time client sockets, heartbeat ping/pong eviction,
- * and backpressure-aware broadcasts (dropping ephemeral deltas above 1 MiB
- * while always preserving durable events).
+ * Manages `/ws/ui` real-time client sockets (both direct WebSockets and virtual E2EE relay channels),
+ * heartbeat ping/pong eviction, selective ephemeral subscription filtering, per-device revocation close,
+ * and backpressure-aware broadcasts (dropping ephemeral deltas above 1 MiB while preserving durable events).
  */
 export class UiSocketHub {
   public readonly clients = new Set<WebSocket>();
   private readonly clientAlive = new WeakMap<WebSocket, boolean>();
+  private readonly wsState = new WeakMap<WebSocket, UiClientSubscriptionState>();
+  private readonly virtualClients = new Map<
+    string,
+    { transport: UiClientTransport; state: UiClientSubscriptionState }
+  >();
+  private readonly uiPingIntervalMs: number;
+  private readonly getLatestSyncSeq?: () => number;
   private heartbeatTimer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly uiPingIntervalMs = UI_WS_PING_INTERVAL_MS) {}
+  constructor(optsOrPingMs: number | UiSocketHubOptions = UI_WS_PING_INTERVAL_MS) {
+    if (typeof optsOrPingMs === "number") {
+      this.uiPingIntervalMs = optsOrPingMs;
+    } else {
+      this.uiPingIntervalMs = optsOrPingMs.uiPingIntervalMs ?? UI_WS_PING_INTERVAL_MS;
+      this.getLatestSyncSeq = optsOrPingMs.getLatestSyncSeq;
+    }
+  }
 
-  public handleUiSocket(ws: WebSocket, connectedNodeIds: string[]): void {
+  public handleUiSocket(
+    ws: WebSocket,
+    connectedNodeIds: string[],
+    opts?: { deviceId?: string },
+  ): void {
+    const state: UiClientSubscriptionState = {
+      ...(opts?.deviceId ? { deviceId: opts.deviceId } : {}),
+      ephemeralMode: "all",
+      activeSessionId: null,
+    };
     this.clients.add(ws);
     this.clientAlive.set(ws, true);
+    this.wsState.set(ws, state);
+
     ws.on("pong", () => {
       this.clientAlive.set(ws, true);
     });
     ws.on("message", (raw) => {
       this.clientAlive.set(ws, true);
-      try {
-        const msg = JSON.parse(raw.toString("utf-8")) as { type?: unknown };
-        if (msg.type === "ping" && ws.readyState === ws.OPEN) {
-          ws.send(JSON.stringify({ type: "pong" }));
-        }
-      } catch {
-        // Ignore malformed or non-JSON client frames on /ws/ui
-      }
+      this.handleControlFrame(
+        raw.toString("utf-8"),
+        state,
+        (reply) => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(reply);
+          }
+        },
+      );
     });
+
+    const latestSyncSeq = this.getLatestSyncSeq?.();
     ws.send(
       JSON.stringify({
         scope: "system",
@@ -39,6 +97,8 @@ export class UiSocketHub {
           type: "hello",
           connectedNodes: connectedNodeIds,
           supportsPing: true,
+          supportsSubscribe: true,
+          ...(latestSyncSeq !== undefined ? { latestSyncSeq } : {}),
           timestamp: Date.now(),
         },
       }),
@@ -51,18 +111,204 @@ export class UiSocketHub {
     });
   }
 
-  public broadcastUi(payload: { scope: string; event: unknown }): void {
-    if (this.clients.size === 0) return;
+  /**
+   * Attaches a virtual `/ws/ui` client bridged over an E2EE Relay tunnel, sharing identical
+   * `hello`, `ping`/`pong`, `subscribe` filtering, backpressure protection, and revocation close semantics.
+   */
+  public attachVirtualClient(
+    transport: UiClientTransport,
+    connectedNodeIds: string[],
+  ): {
+    id: string;
+    handleInboundText: (raw: string) => void;
+    detach: () => void;
+  } {
+    const id = transport.id || `vui_${randomUUID().slice(0, 10)}`;
+    const state: UiClientSubscriptionState = {
+      ...(transport.deviceId ? { deviceId: transport.deviceId } : {}),
+      ...(transport.peerId ? { peerId: transport.peerId } : {}),
+      ephemeralMode: "all",
+      activeSessionId: null,
+    };
+    this.virtualClients.set(id, { transport, state });
+
+    const latestSyncSeq = this.getLatestSyncSeq?.();
+    if (transport.isOpen()) {
+      transport.send(
+        JSON.stringify({
+          scope: "system",
+          event: {
+            type: "hello",
+            connectedNodes: connectedNodeIds,
+            supportsPing: true,
+            supportsSubscribe: true,
+            ...(latestSyncSeq !== undefined ? { latestSyncSeq } : {}),
+            timestamp: Date.now(),
+          },
+        }),
+      );
+    }
+
+    return {
+      id,
+      handleInboundText: (raw: string) => {
+        this.handleControlFrame(raw, state, (reply) => {
+          if (transport.isOpen()) {
+            transport.send(reply);
+          }
+        });
+      },
+      detach: () => {
+        this.virtualClients.delete(id);
+      },
+    };
+  }
+
+  private handleControlFrame(
+    rawText: string,
+    state: UiClientSubscriptionState,
+    sendReply: (serialized: string) => void,
+  ): void {
+    try {
+      const msg = JSON.parse(rawText) as { type?: unknown };
+      if (msg.type === "ping") {
+        sendReply(JSON.stringify({ type: "pong" }));
+        return;
+      }
+      if (msg.type === "subscribe") {
+        const parsed = UiWsSubscribeMessageSchema.safeParse(msg);
+        if (!parsed.success) return;
+        if (parsed.data.ephemeralMode !== undefined) {
+          state.ephemeralMode = parsed.data.ephemeralMode;
+        }
+        if (parsed.data.activeSessionId !== undefined) {
+          state.activeSessionId = parsed.data.activeSessionId;
+        }
+        sendReply(
+          JSON.stringify({
+            scope: "system",
+            event: {
+              type: "subscribed",
+              activeSessionId: state.activeSessionId,
+              ephemeralMode: state.ephemeralMode,
+              timestamp: Date.now(),
+            },
+          }),
+        );
+      }
+    } catch {
+      // Ignore malformed or non-JSON client frames on /ws/ui
+    }
+  }
+
+  private shouldDeliverToClient(
+    isEphemeral: boolean,
+    eventSessionId: string | null,
+    state: UiClientSubscriptionState | undefined,
+  ): boolean {
+    if (!isEphemeral || !state || state.ephemeralMode === "all") {
+      return true;
+    }
+    if (state.ephemeralMode === "none") {
+      return false;
+    }
+    // ephemeralMode === "active_only"
+    return Boolean(state.activeSessionId && eventSessionId && state.activeSessionId === eventSessionId);
+  }
+
+  public broadcastUi(payload: { scope: string; event: unknown; syncSeq?: number }): void {
+    if (this.clients.size === 0 && this.virtualClients.size === 0) return;
     const isEphemeral = payload.scope === "ephemeral";
-    const raw = JSON.stringify(payload);
+    const eventSessionId = isEphemeral ? extractEventSessionId(payload.event) : null;
+
+    let wirePayload = payload;
+    if (payload.scope === "durable" && payload.syncSeq === undefined && this.getLatestSyncSeq) {
+      const syncSeq = this.getLatestSyncSeq();
+      if (syncSeq > 0) {
+        wirePayload = { ...payload, syncSeq };
+      }
+    }
+
+    const raw = JSON.stringify(wirePayload);
     for (const ws of this.clients) {
       if (ws.readyState !== ws.OPEN) continue;
       if (isEphemeral && ws.bufferedAmount > UI_WS_MAX_BUFFERED_BYTES) {
         // Drop high-frequency ephemeral delta frames under socket backpressure; preserve durable events
         continue;
       }
+      if (!this.shouldDeliverToClient(isEphemeral, eventSessionId, this.wsState.get(ws))) {
+        continue;
+      }
       ws.send(raw);
     }
+
+    for (const [id, entry] of [...this.virtualClients.entries()]) {
+      if (!entry.transport.isOpen()) {
+        this.virtualClients.delete(id);
+        continue;
+      }
+      if (isEphemeral && entry.transport.bufferedAmount() > UI_WS_MAX_BUFFERED_BYTES) {
+        continue;
+      }
+      if (!this.shouldDeliverToClient(isEphemeral, eventSessionId, entry.state)) {
+        continue;
+      }
+      try {
+        entry.transport.send(raw);
+      } catch {
+        this.virtualClients.delete(id);
+      }
+    }
+  }
+
+  /**
+   * Immediately closes all direct `/ws/ui` and virtual relay UI clients bound to `deviceId`.
+   */
+  public disconnectDevice(deviceId: string, code = 4001, reason = "DEVICE_REVOKED"): number {
+    let closed = 0;
+    for (const ws of [...this.clients]) {
+      const state = this.wsState.get(ws);
+      if (state?.deviceId === deviceId) {
+        this.clients.delete(ws);
+        closed += 1;
+        try {
+          ws.close(code, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const [id, entry] of [...this.virtualClients.entries()]) {
+      if (entry.state.deviceId === deviceId) {
+        this.virtualClients.delete(id);
+        closed += 1;
+        try {
+          entry.transport.close(code, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return closed;
+  }
+
+  /**
+   * Immediately closes all virtual relay UI clients bound to `peerId`.
+   */
+  public disconnectPeer(peerId: string, code = 4001, reason = "PEER_REVOKED"): number {
+    let closed = 0;
+    for (const [id, entry] of [...this.virtualClients.entries()]) {
+      if (entry.state.peerId === peerId) {
+        this.virtualClients.delete(id);
+        closed += 1;
+        try {
+          entry.transport.close(code, reason);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return closed;
   }
 
   public startHeartbeat(): void {
@@ -111,5 +357,13 @@ export class UiSocketHub {
       ws.close();
     }
     this.clients.clear();
+    for (const entry of this.virtualClients.values()) {
+      try {
+        entry.transport.close(1001, "HUB_STOPPING");
+      } catch {
+        // ignore
+      }
+    }
+    this.virtualClients.clear();
   }
 }

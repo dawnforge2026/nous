@@ -203,6 +203,7 @@ describe("@nous/protocol Wave 3B: Hub Lifecycle Hooks & CloudPort Layer 1 Isolat
           enabled: true,
           relayUrl: "wss://relay.example.org",
           allowLocalInsecureWs: false,
+          allowManagedProfileRelay: false,
           reconnectIntervalMs: 3000,
         },
       },
@@ -268,5 +269,79 @@ describe("@nous/protocol Wave 3B: Hub Lifecycle Hooks & CloudPort Layer 1 Isolat
     const report3 = assertProfilesPhysicallyIsolated([work, cleanHomeRelay, cleanPersonalRelay]);
     expect(report3.isolated).toBe(true);
     expect(report3.violations).toEqual([]);
+  });
+
+  it("supports explicit dual opt-in (lan_with_relay + allowManagedProfileRelay) while intranet_only ALWAYS fails closed", () => {
+    // Existing defaults remain strictly fail-closed
+    expect(isCloudPortAllowedForBoundary("work", "intranet_only")).toBe(false);
+    expect(isCloudPortAllowedForBoundary("work", "intranet_only", { allowManagedProfileRelay: true })).toBe(false);
+    expect(isCloudPortAllowedForBoundary("work", "local_only")).toBe(false);
+    expect(isCloudPortAllowedForBoundary("work", "local_only", { allowManagedProfileRelay: true })).toBe(false);
+    expect(isCloudPortAllowedForBoundary("work", "lan", { allowManagedProfileRelay: true })).toBe(false);
+    expect(isCloudPortAllowedForBoundary("work", "lan_with_relay")).toBe(false);
+    expect(isCloudPortAllowedForBoundary("work", "lan_with_relay", { allowManagedProfileRelay: false })).toBe(false);
+    expect(isCloudPortAllowedForBoundary("home", "intranet_only", { allowManagedProfileRelay: true })).toBe(false);
+
+    // Dual opt-in on work profile -> allowed
+    expect(isCloudPortAllowedForBoundary("work", "lan_with_relay", { allowManagedProfileRelay: true })).toBe(true);
+    expect(isCloudPortAllowedForBoundary("home", "lan_with_relay")).toBe(true);
+
+    const workBase = buildDefaultProfileConfig("work", { baseDir: "/tmp/nous-proto-dual-optin" });
+    expect(workBase.networkBoundary).toBe("intranet_only");
+    expect(workBase.hub.relay).toBeUndefined();
+
+    // Reject work + lan_with_relay without allowManagedProfileRelay
+    const workMissingOptIn = NousProfileConfigSchema.safeParse({
+      ...workBase,
+      networkBoundary: "lan_with_relay",
+      hub: {
+        ...workBase.hub,
+        relay: {
+          enabled: true,
+          relayUrl: "wss://relay.example.org/ws",
+        },
+      },
+    });
+    expect(workMissingOptIn.success).toBe(false);
+
+    // Reject work + intranet_only EVEN WITH allowManagedProfileRelay: true
+    const workIntranetWithOptIn = NousProfileConfigSchema.safeParse({
+      ...workBase,
+      networkBoundary: "intranet_only",
+      hub: {
+        ...workBase.hub,
+        relay: {
+          enabled: true,
+          relayUrl: "wss://relay.example.org/ws",
+          allowManagedProfileRelay: true,
+        },
+      },
+    });
+    expect(workIntranetWithOptIn.success).toBe(false);
+
+    // Accept work + lan_with_relay + allowManagedProfileRelay: true + http proxyUrl
+    const workDualOptIn = NousProfileConfigSchema.safeParse({
+      ...workBase,
+      networkBoundary: "lan_with_relay",
+      hub: {
+        ...workBase.hub,
+        relay: {
+          enabled: true,
+          relayUrl: "wss://relay.example.org/ws",
+          allowManagedProfileRelay: true,
+          proxyUrl: "http://127.0.0.1:7897",
+        },
+      },
+    });
+    expect(workDualOptIn.success).toBe(true);
+
+    // Reject invalid proxyUrl scheme
+    expect(
+      HubRelayConfigSchema.safeParse({
+        enabled: true,
+        relayUrl: "wss://relay.example.org/ws",
+        proxyUrl: "socks5://127.0.0.1:1080",
+      }).success,
+    ).toBe(false);
   });
 });

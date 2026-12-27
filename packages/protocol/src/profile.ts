@@ -16,7 +16,12 @@ export const ProfileNameSchema = z
   .regex(/^[a-z0-9][a-z0-9_-]{0,31}$/, "Profile name must be lowercase alphanumeric with - or _");
 export type ProfileName = z.infer<typeof ProfileNameSchema>;
 
-export const NetworkBoundarySchema = z.enum(["intranet_only", "local_only", "lan"]);
+export const NetworkBoundarySchema = z.enum([
+  "intranet_only",
+  "local_only",
+  "lan",
+  "lan_with_relay",
+]);
 export type NetworkBoundary = z.infer<typeof NetworkBoundarySchema>;
 
 export const ChannelKindSchema = z.enum(["feishu", "telegram", "web", "webhook"]);
@@ -197,7 +202,9 @@ export const NousProfileConfigSchema = z.object({
 }).superRefine((cfg, ctx) => {
   if (
     cfg.hub.relay?.enabled === true &&
-    !isCloudPortAllowedForBoundary(cfg.profile, cfg.networkBoundary)
+    !isCloudPortAllowedForBoundary(cfg.profile, cfg.networkBoundary, {
+      allowManagedProfileRelay: cfg.hub.relay?.allowManagedProfileRelay === true,
+    })
   ) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -471,7 +478,9 @@ export function assertProfilesPhysicallyIsolated(
   for (const prof of profiles) {
     if (
       prof.hub.relay?.enabled === true &&
-      !isCloudPortAllowedForBoundary(prof.profile, prof.networkBoundary)
+      !isCloudPortAllowedForBoundary(prof.profile, prof.networkBoundary, {
+        allowManagedProfileRelay: prof.hub.relay?.allowManagedProfileRelay === true,
+      })
     ) {
       violations.push(
         `[${prof.profile}] ${CLOUD_PORT_FORBIDDEN_BY_BOUNDARY}: hub.relay.enabled is forbidden on profile "${prof.profile}" (networkBoundary="${prof.networkBoundary}")`,

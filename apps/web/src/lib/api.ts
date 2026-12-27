@@ -3635,6 +3635,107 @@ export async function revokeRelayPeer(
   );
 }
 
+// ---------- Mobile Client Foundation: Per-Device QR Pairing & Device Management ----------
+
+export type ClientDevicePlatform = "ios" | "android" | "desktop" | "web";
+export type ClientDeviceStatus = "active" | "revoked";
+
+export interface DevicePushChannelSummary {
+  deviceId: string;
+  provider: "bark" | "webhook" | "apns";
+  endpointUrl: string | null;
+  hasDeviceKeyOrToken: boolean;
+  deviceKeyHint: string | null;
+  hasEncryptionKey: boolean;
+  events: string[];
+  deepLinkScheme: string;
+  enabled: boolean;
+  updatedAt: number;
+}
+
+export interface ClientDeviceRecord {
+  deviceId: string;
+  label: string;
+  platform: ClientDevicePlatform;
+  publicKeyPem: string;
+  fingerprint: string;
+  scopes: string[];
+  status: ClientDeviceStatus;
+  pairedAt: number;
+  lastSeenAt: number | null;
+  revokedAt: number | null;
+  push?: DevicePushChannelSummary | null;
+}
+
+export interface PairingQrRelayInfo {
+  url: string;
+  roomId: string;
+  hubFingerprint: string;
+  hubPublicKeyPem: string;
+}
+
+export interface PairingQrPayload {
+  v: 1;
+  hubName: string;
+  profile: string;
+  networkBoundary: "intranet_only" | "local_only" | "lan" | "lan_with_relay";
+  directUrls: string[];
+  relay: PairingQrRelayInfo | null;
+  ticket: string;
+  exp: number;
+}
+
+export interface PairingTicketResponse {
+  ticket: string;
+  expiresAt: number;
+  qrPayload: PairingQrPayload;
+}
+
+export function encodePairingUri(qrPayload: PairingQrPayload): string {
+  const json = JSON.stringify(qrPayload);
+  const bytes = new TextEncoder().encode(json);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]!);
+  }
+  const b64url = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return `nous://pair?v=1&data=${b64url}`;
+}
+
+export async function fetchClientDevices(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<{ devices: ClientDeviceRecord[] }> {
+  return await hubFetch<{ devices: ClientDeviceRecord[] }>(
+    hubUrl,
+    "/api/v1/devices",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function createDevicePairingTicket(
+  hubUrl: string,
+  opts?: { ttlSec?: number; hubName?: string; scopes?: string[] },
+): Promise<PairingTicketResponse> {
+  return await hubFetch<PairingTicketResponse>(hubUrl, "/api/v1/devices/pairing-tickets", {
+    method: "POST",
+    body: JSON.stringify(opts ?? {}),
+  });
+}
+
+export async function revokeClientDevice(
+  hubUrl: string,
+  deviceId: string,
+): Promise<{ ok: boolean; device: ClientDeviceRecord; closedUiSockets: number }> {
+  return await hubFetch<{ ok: boolean; device: ClientDeviceRecord; closedUiSockets: number }>(
+    hubUrl,
+    `/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`,
+    {
+      method: "POST",
+    },
+  );
+}
+
 // ---------- Wave A1: Approval Engine Grants & Fine-Grained Rules ----------
 
 export async function fetchApprovalGrants(

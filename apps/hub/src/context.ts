@@ -22,6 +22,7 @@ import type {
   BrowserTakeoverRecord,
   CanonicalTurnEvent,
   ChannelRouteRule,
+  ClientDeviceScope,
   CloudPort,
   CronJob,
   DecisionRequestRecord,
@@ -66,6 +67,8 @@ import type {
 import type { ControlledToolGateway } from "./controlled-tools.js";
 import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
+import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
+import type { RelayTunnelService } from "./services/relay-tunnel.js";
 import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
 import type { UpdaterManifestService } from "./utils/updates.js";
 import type { WebBundleRegistry } from "./web-bundle.js";
@@ -248,6 +251,10 @@ export interface HubServerOptions {
   keysDir?: string;
   /** Optional fetch implementation for webhook Lifecycle Hooks (useful for deterministic testing). */
   hookWebhookFetch?: typeof fetch;
+  /** Optional fetch implementation for outbound mobile push notifications (Bark / Webhook; useful for tests). */
+  pushFetch?: typeof fetch;
+  /** Optional Apple APNs HTTP/2 provider implementation. */
+  apnsProvider?: ApnsPushProvider;
   /** Optional unidirectional cross-Hub federation peer registry (never persisted with plaintext tokens). */
   federationPeers?: HubFederationPeerRuntimeConfig[];
   /** Optional in-memory credentials map (e.g. from 0600 credentials.env) used to resolve peer `tokenEnv`. */
@@ -690,6 +697,22 @@ export interface FederationServiceFacade {
   ): Promise<void>;
 }
 
+export interface ControlAuthHeaders {
+  authorization?: string;
+  cookie?: string;
+  internalRelaySecret?: string;
+  internalRelayPeerId?: string;
+  internalRelayDeviceId?: string;
+}
+
+export interface ControlAuthResult {
+  authorized: boolean;
+  kind: "admin" | "device" | "none";
+  deviceId?: string;
+  peerId?: string;
+  scopes: ClientDeviceScope[];
+}
+
 export interface HubServices {
   turnLifecycle: TurnLifecycleServiceFacade;
   failover: FailoverServiceFacade;
@@ -702,6 +725,8 @@ export interface HubServices {
   lifecycle: LifecycleServiceFacade;
   outboxAndEvents: OutboxAndEventsServiceFacade;
   sessionFork: SessionForkServiceFacade;
+  mobilePush: MobilePushService;
+  relayTunnel: RelayTunnelService;
 }
 
 /**
@@ -765,9 +790,13 @@ export interface HubContext {
   resolveRequestBaseUrl(headers?: { host?: string; xForwardedProto?: string }): string;
   isOriginAllowed(origin: string, requestHost?: string): boolean;
   isControlRequestAuthorized(
-    headers: { authorization?: string; cookie?: string },
+    headers: ControlAuthHeaders,
     queryToken?: string | null,
   ): boolean;
+  resolveControlAuth(
+    headers: ControlAuthHeaders,
+    queryToken?: string | null,
+  ): ControlAuthResult;
 
   // UI & domain broadcasters
   broadcastUi(payload: { scope: string; event: unknown }): void;

@@ -208,6 +208,7 @@ export class SessionService {
       });
     }
 
+    this.ctx.recordSyncChangeInTx("session", id, "upsert", now);
     return this.getSession(id)!;
   }
 
@@ -447,6 +448,7 @@ export class SessionService {
           )
           .run(now, sessionId);
       }
+      this.ctx.recordSyncChangeInTx("session", sessionId, "upsert", now);
     });
     if (titleEvent) {
       this.ctx.eventBus.emitDurable(titleEvent);
@@ -676,6 +678,7 @@ export class SessionService {
     for (const id of sessionIds) {
       delSession.run(id);
       this.ctx.clearLiveStepState(id);
+      this.ctx.recordSyncChangeInTx("session", id, "delete");
     }
     // Prune orphaned lane/tree approval grants whose owning sessions no longer exist
     this.ctx.coreDb.db.exec(`

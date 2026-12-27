@@ -1,4 +1,5 @@
-import { WebSocket } from "ws";
+import { createHash, randomUUID } from "node:crypto";
+import { WebSocket, type ClientOptions } from "ws";
 import {
   isLoopbackHostname,
   type CloudPort,
@@ -6,18 +7,21 @@ import {
   type CloudPortEnvelope,
   type CloudPortStatus,
   type RelayPeerRecord,
+  type UiWsEphemeralMode,
 } from "@nous/protocol";
 import {
   computePublicKeyFingerprint,
   createSignedHandshakeHello,
   deriveSessionKeys,
   E2eeSessionCipher,
+  signRelayRegistration,
   verifySignedHandshakeHello,
   type EncryptedRelayFrame,
   type HandshakeHelloMessage,
   type IdentityKeyPair,
   type LocalHandshakeState,
 } from "./crypto.js";
+import { createHttpConnectProxyAgent } from "./proxy-agent.js";
 
 export interface NullCloudPortOptions {
   allowed: boolean;
@@ -27,7 +31,7 @@ export interface NullCloudPortOptions {
 
 /**
  * Zero-network hexagonal `CloudPort` implementation.
- * Unconditionally bound when `profile === "work"`, `networkBoundary === "intranet_only"`,
+ * Unconditionally bound when `profile === "work"` without dual opt-in, `networkBoundary === "intranet_only"`,
  * or when E2EE relay is disabled on a non-work profile.
  */
 export class NullCloudPort implements CloudPort {
@@ -48,6 +52,7 @@ export class NullCloudPort implements CloudPort {
       state: "disabled",
       ...(this.opts.reason ? { reason: this.opts.reason } : {}),
       relayUrl: null,
+      roomId: null,
       hubFingerprint: null,
       hubPublicKeyPem: null,
       connectedPeerIds: [],
@@ -80,9 +85,12 @@ export class NullCloudPort implements CloudPort {
   }
 }
 
-function assertRelayUrlTransportAllowed(relayUrl: string, allowLocalInsecureWs: boolean): void {
+function assertRelayUrlTransportAllowed(
+  relayUrl: string,
+  allowLocalInsecureWs: boolean,
+): "ws:" | "wss:" {
   const parsed = new URL(relayUrl);
-  if (parsed.protocol === "wss:") return;
+  if (parsed.protocol === "wss:") return "wss:";
   if (parsed.protocol === "ws:") {
     if (!isLoopbackHostname(parsed.hostname)) {
       throw new Error(
@@ -94,9 +102,20 @@ function assertRelayUrlTransportAllowed(relayUrl: string, allowLocalInsecureWs: 
         `RELAY_INSECURE_TRANSPORT: Loopback ws:// relayUrl "${relayUrl}" requires allowLocalInsecureWs=true`,
       );
     }
-    return;
+    return "ws:";
   }
   throw new Error(`RELAY_INVALID_URL: Unsupported relay protocol "${parsed.protocol}"`);
+}
+
+function buildWsClientOptions(
+  relayUrl: string,
+  targetProtocol: "ws:" | "wss:",
+  proxyUrl?: string,
+): ClientOptions | undefined {
+  if (!proxyUrl?.trim()) return undefined;
+  return {
+    agent: createHttpConnectProxyAgent(proxyUrl.trim(), targetProtocol),
+  };
 }
 
 export interface E2eeRelayCloudPortOptions {
@@ -104,6 +123,8 @@ export interface E2eeRelayCloudPortOptions {
   identity: IdentityKeyPair;
   roomId?: string;
   allowLocalInsecureWs?: boolean;
+  /** Optional outbound HTTP CONNECT proxy URL (e.g. `http://127.0.0.1:7897`). */
+  proxyUrl?: string;
   reconnectIntervalMs?: number;
   /** Live lookup by peerId OR SHA-256 fingerprint (must reflect revocations immediately). */
   resolvePeer: (peerIdOrFingerprint: string) => RelayPeerRecord | null;
@@ -119,8 +140,9 @@ interface ActivePeerTunnel {
 }
 
 /**
- * Self-hosted Zero-Knowledge E2EE `CloudPort` implementation for `home`/non-work Hubs.
- * - Connects outbound to a blind WebSocket relay
+ * Self-hosted Zero-Knowledge E2EE `CloudPort` implementation for allowed Hubs.
+ * - Connects outbound to a blind WebSocket relay (optionally via HTTP CONNECT proxy)
+ * - Authenticates registration via Ed25519 challenge-response (`nous-relay-reg-v1`)
  * - Authenticates remote peers via Ed25519 signatures over ephemeral X25519 ECDH handshakes
  * - Encrypts/decrypts all envelopes with HKDF-SHA256 + AES-256-GCM + strict monotonic sequence numbers
  * - Enforces immediate peer revocation on both handshake and active tunnels
@@ -129,6 +151,8 @@ export class E2eeRelayCloudPort implements CloudPort {
   public readonly kind = "e2ee_relay" as const;
 
   private readonly relayUrl: string;
+  private readonly targetProtocol: "ws:" | "wss:";
+  private readonly proxyUrl?: string;
   private readonly identity: IdentityKeyPair;
   private readonly roomId: string;
   private readonly reconnectIntervalMs: number;
@@ -150,8 +174,12 @@ export class E2eeRelayCloudPort implements CloudPort {
   >();
 
   constructor(opts: E2eeRelayCloudPortOptions) {
-    assertRelayUrlTransportAllowed(opts.relayUrl, Boolean(opts.allowLocalInsecureWs));
+    this.targetProtocol = assertRelayUrlTransportAllowed(
+      opts.relayUrl,
+      Boolean(opts.allowLocalInsecureWs),
+    );
     this.relayUrl = opts.relayUrl;
+    this.proxyUrl = opts.proxyUrl?.trim() || undefined;
     this.identity = opts.identity;
     this.roomId = opts.roomId?.trim() || opts.identity.fingerprint;
     this.reconnectIntervalMs = Math.max(200, opts.reconnectIntervalMs ?? 3_000);
@@ -174,6 +202,7 @@ export class E2eeRelayCloudPort implements CloudPort {
       portKind: "e2ee_relay",
       state: this.state,
       relayUrl: this.relayUrl,
+      roomId: this.roomId,
       hubFingerprint: this.identity.fingerprint,
       hubPublicKeyPem: this.identity.publicKeyPem,
       connectedPeerIds: [...this.tunnelsByPeerId.keys()],
@@ -296,7 +325,8 @@ export class E2eeRelayCloudPort implements CloudPort {
       }
       this.state = "connecting";
       this.lastError = null;
-      const ws = new WebSocket(this.relayUrl);
+      const wsOpts = buildWsClientOptions(this.relayUrl, this.targetProtocol, this.proxyUrl);
+      const ws = wsOpts ? new WebSocket(this.relayUrl, wsOpts) : new WebSocket(this.relayUrl);
       this.ws = ws;
       let settled = false;
 
@@ -313,22 +343,33 @@ export class E2eeRelayCloudPort implements CloudPort {
         }
       };
 
-      ws.on("open", () => {
-        ws.send(
-          JSON.stringify({
-            type: "register",
-            roomId: this.roomId,
-            role: "hub",
-            clientId: this.identity.fingerprint,
-          }),
-        );
-      });
-
+      // Attach message listener immediately to never miss server's immediate `challenge` frame
       ws.on("message", (raw) => {
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(raw.toString()) as Record<string, unknown>;
         } catch {
+          return;
+        }
+
+        if (msg.type === "challenge" && typeof msg.nonceB64 === "string") {
+          const signatureB64 = signRelayRegistration({
+            identity: this.identity,
+            role: "hub",
+            roomId: this.roomId,
+            clientId: this.identity.fingerprint,
+            nonceB64: msg.nonceB64,
+          });
+          ws.send(
+            JSON.stringify({
+              type: "register",
+              roomId: this.roomId,
+              role: "hub",
+              clientId: this.identity.fingerprint,
+              publicKeyPem: this.identity.publicKeyPem,
+              signatureB64,
+            }),
+          );
           return;
         }
 
@@ -507,15 +548,89 @@ export interface E2eeRelayPeerClientOptions {
   hubPublicKeyPem: string;
   roomId?: string;
   allowLocalInsecureWs?: boolean;
+  /** Optional outbound HTTP CONNECT proxy URL (e.g. `http://127.0.0.1:7897`). */
+  proxyUrl?: string;
   handshakeTimeoutMs?: number;
 }
 
+export interface RelayTunnelHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+  text(): string;
+  json<T = unknown>(): T;
+}
+
+export interface RelayVirtualWsChannel {
+  readonly channelId: string;
+  send(data: string | Record<string, unknown>): void;
+  close(code?: number, reason?: string): void;
+  onMessage(handler: (data: string) => void): () => void;
+  onClose(handler: (info: { code?: number; reason?: string }) => void): () => void;
+}
+
+export interface RelayBlobUploadResult {
+  uploadId: string;
+  artifact: {
+    id: string;
+    mimeType: string;
+    byteSize: number;
+    sha256: string;
+    sessionId?: string | null;
+    createdAt: number;
+  };
+  token: string;
+  downloadUrl: string;
+}
+
+interface PendingHttpRequest {
+  status: number;
+  headers: Record<string, string>;
+  chunked: boolean;
+  chunks: Map<number, Buffer>;
+  timer: NodeJS.Timeout;
+  resolve: (res: RelayTunnelHttpResponse) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingVirtualWsOpen {
+  timer: NodeJS.Timeout;
+  resolve: (channel: RelayVirtualWsChannel) => void;
+  reject: (err: Error) => void;
+}
+
+interface ActiveVirtualWsState {
+  channelId: string;
+  closed: boolean;
+  bufferedMessages: string[];
+  messageHandlers: Set<(data: string) => void>;
+  closeHandlers: Set<(info: { code?: number; reason?: string }) => void>;
+}
+
+interface PendingBlobUpload {
+  timer: NodeJS.Timeout;
+  resolve: (res: RelayBlobUploadResult) => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingTunnelPing {
+  sentAt: number;
+  timer: NodeJS.Timeout;
+  resolve: (res: { rttMs: number; serverTimestamp: number }) => void;
+  reject: (err: Error) => void;
+}
+
+const DEFAULT_BLOB_CHUNK_BYTES = 256 * 1024; // 256 KiB
+
 /**
  * Remote peer E2EE client that connects through a blind relay, performs the Ed25519-authenticated
- * ephemeral X25519 handshake with a pinned Hub public key, and exchanges encrypted envelopes.
+ * ephemeral X25519 handshake with a pinned Hub public key, and multiplexes HTTP, virtual `/ws/ui`,
+ * chunked blob uploads, and liveness pings over AES-256-GCM encrypted envelopes.
  */
 export class E2eeRelayPeerClient {
   private readonly relayUrl: string;
+  private readonly targetProtocol: "ws:" | "wss:";
+  private readonly proxyUrl?: string;
   private readonly peerIdentity: IdentityKeyPair;
   private readonly hubPublicKeyPem: string;
   private readonly hubFingerprint: string;
@@ -528,9 +643,19 @@ export class E2eeRelayPeerClient {
   private readonly messageHandlers = new Set<(envelope: CloudPortEnvelope) => void>();
   private readonly disconnectHandlers = new Set<(reason: string) => void>();
 
+  private readonly pendingHttp = new Map<string, PendingHttpRequest>();
+  private readonly pendingWsOpens = new Map<string, PendingVirtualWsOpen>();
+  private readonly activeVirtualWs = new Map<string, ActiveVirtualWsState>();
+  private readonly pendingBlobs = new Map<string, PendingBlobUpload>();
+  private readonly pendingPings = new Map<string, PendingTunnelPing>();
+
   constructor(opts: E2eeRelayPeerClientOptions) {
-    assertRelayUrlTransportAllowed(opts.relayUrl, Boolean(opts.allowLocalInsecureWs));
+    this.targetProtocol = assertRelayUrlTransportAllowed(
+      opts.relayUrl,
+      Boolean(opts.allowLocalInsecureWs),
+    );
     this.relayUrl = opts.relayUrl;
+    this.proxyUrl = opts.proxyUrl?.trim() || undefined;
     this.peerIdentity = opts.peerIdentity;
     this.hubPublicKeyPem = opts.hubPublicKeyPem;
     this.hubFingerprint = computePublicKeyFingerprint(opts.hubPublicKeyPem);
@@ -558,7 +683,8 @@ export class E2eeRelayPeerClient {
 
   public connect(): Promise<{ sessionId: string }> {
     return new Promise<{ sessionId: string }>((resolveReady, rejectReady) => {
-      const ws = new WebSocket(this.relayUrl);
+      const wsOpts = buildWsClientOptions(this.relayUrl, this.targetProtocol, this.proxyUrl);
+      const ws = wsOpts ? new WebSocket(this.relayUrl, wsOpts) : new WebSocket(this.relayUrl);
       this.ws = ws;
       let settled = false;
 
@@ -590,22 +716,38 @@ export class E2eeRelayPeerClient {
         }
       };
 
-      ws.on("open", () => {
-        ws.send(
-          JSON.stringify({
-            type: "register",
-            roomId: this.roomId,
-            role: "peer",
-            clientId: this.peerIdentity.fingerprint,
-          }),
-        );
-      });
-
+      // Attach message listener immediately to never miss server's immediate `challenge` frame
       ws.on("message", (raw) => {
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(raw.toString()) as Record<string, unknown>;
         } catch {
+          return;
+        }
+
+        if (msg.type === "challenge" && typeof msg.nonceB64 === "string") {
+          const signatureB64 = signRelayRegistration({
+            identity: this.peerIdentity,
+            role: "peer",
+            roomId: this.roomId,
+            clientId: this.peerIdentity.fingerprint,
+            nonceB64: msg.nonceB64,
+          });
+          ws.send(
+            JSON.stringify({
+              type: "register",
+              roomId: this.roomId,
+              role: "peer",
+              clientId: this.peerIdentity.fingerprint,
+              publicKeyPem: this.peerIdentity.publicKeyPem,
+              signatureB64,
+            }),
+          );
+          return;
+        }
+
+        if (msg.type === "error") {
+          finishErr(new Error(`RELAY_ERROR:${String(msg.code ?? "UNKNOWN")}`));
           return;
         }
 
@@ -646,6 +788,7 @@ export class E2eeRelayPeerClient {
           const reason = String(data.reason ?? "DISCONNECTED");
           this.cipher?.destroy();
           this.cipher = null;
+          this.failAllPendingRequests(reason);
           for (const h of this.disconnectHandlers) {
             try {
               h(reason);
@@ -688,6 +831,7 @@ export class E2eeRelayPeerClient {
         if (data.type === "cipher" && this.cipher) {
           try {
             const envelope = this.cipher.decryptEnvelope(data as unknown as EncryptedRelayFrame);
+            this.handleTunnelEnvelope(envelope);
             for (const h of this.messageHandlers) {
               try {
                 h(envelope);
@@ -705,6 +849,7 @@ export class E2eeRelayPeerClient {
         finishErr(err instanceof Error ? err : new Error(String(err)));
       });
       ws.on("close", () => {
+        this.failAllPendingRequests("RELAY_SOCKET_CLOSED");
         finishErr(new Error("RELAY_SOCKET_CLOSED"));
       });
     });
@@ -723,6 +868,287 @@ export class E2eeRelayPeerClient {
       }),
     );
     return frame;
+  }
+
+  public pingTunnel(timeoutMs = 5_000): Promise<{ rttMs: number; serverTimestamp: number }> {
+    const id = `ping_${randomUUID().slice(0, 12)}`;
+    const sentAt = Date.now();
+    return new Promise((resolvePing, rejectPing) => {
+      const timer = setTimeout(() => {
+        this.pendingPings.delete(id);
+        rejectPing(new Error("TUNNEL_PING_TIMEOUT"));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingPings.set(id, { sentAt, timer, resolve: resolvePing, reject: rejectPing });
+      try {
+        this.sendEnvelope({
+          type: "tunnel_ping",
+          id,
+          payload: { timestamp: sentAt },
+          timestamp: sentAt,
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingPings.delete(id);
+        rejectPing(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  public requestHttp(
+    method: string,
+    path: string,
+    opts: {
+      headers?: Record<string, string>;
+      body?: string | Buffer | Uint8Array;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<RelayTunnelHttpResponse> {
+    const id = `http_${randomUUID().slice(0, 12)}`;
+    const timeoutMs = Math.max(500, opts.timeoutMs ?? 15_000);
+    const bodyBuf =
+      opts.body === undefined
+        ? undefined
+        : typeof opts.body === "string"
+          ? Buffer.from(opts.body, "utf8")
+          : Buffer.from(opts.body);
+
+    return new Promise<RelayTunnelHttpResponse>((resolveReq, rejectReq) => {
+      const timer = setTimeout(() => {
+        this.pendingHttp.delete(id);
+        rejectReq(new Error(`TUNNEL_HTTP_TIMEOUT: ${method} ${path}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.pendingHttp.set(id, {
+        status: 0,
+        headers: {},
+        chunked: false,
+        chunks: new Map(),
+        timer,
+        resolve: resolveReq,
+        reject: rejectReq,
+      });
+
+      try {
+        this.sendEnvelope({
+          type: "http_req",
+          id,
+          payload: {
+            method: method.toUpperCase(),
+            path,
+            ...(opts.headers ? { headers: opts.headers } : {}),
+            ...(bodyBuf ? { bodyB64: bodyBuf.toString("base64") } : {}),
+          },
+          timestamp: Date.now(),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingHttp.delete(id);
+        rejectReq(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  public async openVirtualWs(
+    path: string,
+    opts: {
+      subscribe?: { activeSessionId?: string | null; ephemeralMode?: UiWsEphemeralMode };
+      onMessage?: (data: string) => void;
+      onClose?: (info: { code?: number; reason?: string }) => void;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<RelayVirtualWsChannel> {
+    const channelId = `vws_${randomUUID().slice(0, 12)}`;
+    const timeoutMs = Math.max(500, opts.timeoutMs ?? 10_000);
+
+    const state: ActiveVirtualWsState = {
+      channelId,
+      closed: false,
+      bufferedMessages: [],
+      messageHandlers: new Set(opts.onMessage ? [opts.onMessage] : []),
+      closeHandlers: new Set(opts.onClose ? [opts.onClose] : []),
+    };
+    this.activeVirtualWs.set(channelId, state);
+
+    const channel: RelayVirtualWsChannel = {
+      channelId,
+      send: (data) => {
+        if (state.closed) {
+          throw new Error("VIRTUAL_WS_CLOSED");
+        }
+        const serialized = typeof data === "string" ? data : JSON.stringify(data);
+        this.sendEnvelope({
+          type: "ws_frame",
+          id: channelId,
+          payload: { data: serialized },
+          timestamp: Date.now(),
+        });
+      },
+      close: (code = 1000, reason = "CLIENT_CLOSED") => {
+        if (state.closed) return;
+        state.closed = true;
+        this.activeVirtualWs.delete(channelId);
+        try {
+          this.sendEnvelope({
+            type: "ws_close",
+            id: channelId,
+            payload: { code, reason },
+            timestamp: Date.now(),
+          });
+        } catch {
+          // Best effort
+        }
+        for (const h of state.closeHandlers) {
+          try {
+            h({ code, reason });
+          } catch {
+            // Isolate
+          }
+        }
+      },
+      onMessage: (handler) => {
+        state.messageHandlers.add(handler);
+        if (state.bufferedMessages.length > 0) {
+          const queued = state.bufferedMessages.splice(0);
+          for (const msg of queued) {
+            try {
+              handler(msg);
+            } catch {
+              // Isolate handler errors
+            }
+          }
+        }
+        return () => {
+          state.messageHandlers.delete(handler);
+        };
+      },
+      onClose: (handler) => {
+        state.closeHandlers.add(handler);
+        return () => {
+          state.closeHandlers.delete(handler);
+        };
+      },
+    };
+
+    await new Promise<RelayVirtualWsChannel>((resolveOpen, rejectOpen) => {
+      const timer = setTimeout(() => {
+        this.pendingWsOpens.delete(channelId);
+        this.activeVirtualWs.delete(channelId);
+        rejectOpen(new Error(`VIRTUAL_WS_OPEN_TIMEOUT: ${path}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.pendingWsOpens.set(channelId, {
+        timer,
+        resolve: resolveOpen,
+        reject: rejectOpen,
+      });
+
+      try {
+        this.sendEnvelope({
+          type: "ws_open",
+          id: channelId,
+          payload: { path },
+          timestamp: Date.now(),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingWsOpens.delete(channelId);
+        this.activeVirtualWs.delete(channelId);
+        rejectOpen(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    if (opts.subscribe) {
+      channel.send({
+        type: "subscribe",
+        ...(opts.subscribe.activeSessionId !== undefined
+          ? { activeSessionId: opts.subscribe.activeSessionId }
+          : {}),
+        ...(opts.subscribe.ephemeralMode !== undefined
+          ? { ephemeralMode: opts.subscribe.ephemeralMode }
+          : {}),
+      });
+    }
+
+    return channel;
+  }
+
+  public uploadBlob(params: {
+    data: Buffer | Uint8Array;
+    mimeType: string;
+    sessionId?: string;
+    filename?: string;
+    chunkSize?: number;
+    timeoutMs?: number;
+  }): Promise<RelayBlobUploadResult> {
+    const uploadId = `blob_${randomUUID().slice(0, 12)}`;
+    const buf = Buffer.isBuffer(params.data) ? params.data : Buffer.from(params.data);
+    const sha256 = createHash("sha256").update(buf).digest("hex");
+    const chunkSize = Math.max(1024, Math.min(256 * 1024, params.chunkSize ?? DEFAULT_BLOB_CHUNK_BYTES));
+    const timeoutMs = Math.max(1_000, params.timeoutMs ?? 30_000);
+
+    return new Promise<RelayBlobUploadResult>((resolveUpload, rejectUpload) => {
+      const timer = setTimeout(() => {
+        this.pendingBlobs.delete(uploadId);
+        rejectUpload(new Error(`BLOB_UPLOAD_TIMEOUT: ${uploadId}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      this.pendingBlobs.set(uploadId, {
+        timer,
+        resolve: resolveUpload,
+        reject: rejectUpload,
+      });
+
+      try {
+        this.sendEnvelope({
+          type: "blob_init",
+          id: uploadId,
+          payload: {
+            uploadId,
+            mimeType: params.mimeType,
+            totalBytes: buf.byteLength,
+            sha256,
+            ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+            ...(params.filename ? { filename: params.filename } : {}),
+          },
+          timestamp: Date.now(),
+        });
+
+        let seq = 0;
+        for (let offset = 0; offset < buf.byteLength; offset += chunkSize) {
+          const slice = buf.subarray(offset, Math.min(buf.byteLength, offset + chunkSize));
+          this.sendEnvelope({
+            type: "blob_chunk",
+            id: uploadId,
+            payload: {
+              uploadId,
+              seq,
+              dataB64: slice.toString("base64"),
+            },
+            timestamp: Date.now(),
+          });
+          seq += 1;
+        }
+
+        this.sendEnvelope({
+          type: "blob_done",
+          id: uploadId,
+          payload: {
+            uploadId,
+            totalChunks: seq,
+            sha256,
+          },
+          timestamp: Date.now(),
+        });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingBlobs.delete(uploadId);
+        rejectUpload(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   /**
@@ -745,6 +1171,7 @@ export class E2eeRelayPeerClient {
     this.cipher?.destroy();
     this.cipher = null;
     this.pendingHandshake = null;
+    this.failAllPendingRequests("PEER_CLOSED");
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -766,6 +1193,205 @@ export class E2eeRelayPeerClient {
           resolveClose();
         }
       });
+    }
+  }
+
+  private makeHttpResponse(
+    status: number,
+    headers: Record<string, string>,
+    body: Buffer,
+  ): RelayTunnelHttpResponse {
+    return {
+      status,
+      headers,
+      body,
+      text: () => body.toString("utf8"),
+      json: <T = unknown>() => JSON.parse(body.toString("utf8")) as T,
+    };
+  }
+
+  private handleTunnelEnvelope(envelope: CloudPortEnvelope): void {
+    const id = envelope.id ?? "";
+    const payload = (envelope.payload ?? {}) as Record<string, unknown>;
+
+    if (envelope.type === "tunnel_pong") {
+      const pending = this.pendingPings.get(id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingPings.delete(id);
+      const now = Date.now();
+      pending.resolve({
+        rttMs: Math.max(0, now - pending.sentAt),
+        serverTimestamp: Number(payload.timestamp ?? now),
+      });
+      return;
+    }
+
+    if (envelope.type === "http_res") {
+      const pending = this.pendingHttp.get(id);
+      if (!pending) return;
+      const status = Number(payload.status ?? 500);
+      const headers =
+        payload.headers && typeof payload.headers === "object"
+          ? (payload.headers as Record<string, string>)
+          : {};
+      const chunked = Boolean(payload.chunked);
+      if (!chunked) {
+        clearTimeout(pending.timer);
+        this.pendingHttp.delete(id);
+        const body =
+          typeof payload.bodyB64 === "string"
+            ? Buffer.from(payload.bodyB64, "base64")
+            : Buffer.alloc(0);
+        pending.resolve(this.makeHttpResponse(status, headers, body));
+      } else {
+        pending.status = status;
+        pending.headers = headers;
+        pending.chunked = true;
+      }
+      return;
+    }
+
+    if (envelope.type === "http_res_chunk") {
+      const pending = this.pendingHttp.get(id);
+      if (!pending || !pending.chunked) return;
+      const seq = Number(payload.seq ?? 0);
+      const chunkBuf =
+        typeof payload.dataB64 === "string"
+          ? Buffer.from(payload.dataB64, "base64")
+          : Buffer.alloc(0);
+      pending.chunks.set(seq, chunkBuf);
+      if (payload.final === true) {
+        clearTimeout(pending.timer);
+        this.pendingHttp.delete(id);
+        const ordered = [...pending.chunks.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, buf]) => buf);
+        const body = Buffer.concat(ordered);
+        pending.resolve(this.makeHttpResponse(pending.status, pending.headers, body));
+      }
+      return;
+    }
+
+    if (envelope.type === "ws_opened") {
+      const pending = this.pendingWsOpens.get(id);
+      const state = this.activeVirtualWs.get(id);
+      if (!pending || !state) return;
+      clearTimeout(pending.timer);
+      this.pendingWsOpens.delete(id);
+      pending.resolve({
+        channelId: state.channelId,
+        send: () => {},
+        close: () => {},
+        onMessage: () => () => {},
+        onClose: () => () => {},
+      });
+      return;
+    }
+
+    if (envelope.type === "ws_frame") {
+      const state = this.activeVirtualWs.get(id);
+      if (!state || state.closed) return;
+      const data = typeof payload.data === "string" ? payload.data : "";
+      if (state.messageHandlers.size === 0) {
+        // Buffer immediate post-open frames (e.g. /ws/ui `hello`) until first subscriber attaches
+        if (state.bufferedMessages.length < 128) {
+          state.bufferedMessages.push(data);
+        }
+        return;
+      }
+      for (const h of state.messageHandlers) {
+        try {
+          h(data);
+        } catch {
+          // Isolate handler errors
+        }
+      }
+      return;
+    }
+
+    if (envelope.type === "ws_close") {
+      const code = typeof payload.code === "number" ? payload.code : undefined;
+      const reason = typeof payload.reason === "string" ? payload.reason : undefined;
+      const pending = this.pendingWsOpens.get(id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingWsOpens.delete(id);
+        this.activeVirtualWs.delete(id);
+        pending.reject(new Error(`VIRTUAL_WS_REJECTED:${reason ?? code ?? "CLOSED"}`));
+        return;
+      }
+      const state = this.activeVirtualWs.get(id);
+      if (!state || state.closed) return;
+      state.closed = true;
+      this.activeVirtualWs.delete(id);
+      for (const h of state.closeHandlers) {
+        try {
+          h({ code, reason });
+        } catch {
+          // Isolate
+        }
+      }
+      return;
+    }
+
+    if (envelope.type === "blob_result") {
+      const uploadId = typeof payload.uploadId === "string" ? payload.uploadId : id;
+      const pending = this.pendingBlobs.get(uploadId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingBlobs.delete(uploadId);
+      pending.resolve(payload as unknown as RelayBlobUploadResult);
+      return;
+    }
+
+    if (envelope.type === "blob_error") {
+      const uploadId = typeof payload.uploadId === "string" ? payload.uploadId : id;
+      const pending = this.pendingBlobs.get(uploadId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingBlobs.delete(uploadId);
+      pending.reject(
+        new Error(
+          `BLOB_UPLOAD_ERROR:${String(payload.error ?? "UNKNOWN")}:${String(payload.message ?? "")}`,
+        ),
+      );
+    }
+  }
+
+  private failAllPendingRequests(reason: string): void {
+    const err = new Error(`TUNNEL_DISCONNECTED:${reason}`);
+    for (const [id, pending] of this.pendingHttp.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingHttp.delete(id);
+      pending.reject(err);
+    }
+    for (const [id, pending] of this.pendingWsOpens.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingWsOpens.delete(id);
+      pending.reject(err);
+    }
+    for (const [id, state] of this.activeVirtualWs.entries()) {
+      if (state.closed) continue;
+      state.closed = true;
+      this.activeVirtualWs.delete(id);
+      for (const h of state.closeHandlers) {
+        try {
+          h({ code: 4001, reason });
+        } catch {
+          // Isolate
+        }
+      }
+    }
+    for (const [id, pending] of this.pendingBlobs.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingBlobs.delete(id);
+      pending.reject(err);
+    }
+    for (const [id, pending] of this.pendingPings.entries()) {
+      clearTimeout(pending.timer);
+      this.pendingPings.delete(id);
+      pending.reject(err);
     }
   }
 }

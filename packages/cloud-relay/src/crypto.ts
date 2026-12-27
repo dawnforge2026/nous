@@ -51,7 +51,13 @@ export interface EncryptedRelayFrame {
   authTagB64: string;
 }
 
-const PROTOCOL_DOMAIN = "nous-e2ee-v1";
+export const PROTOCOL_DOMAIN = "nous-e2ee-v1";
+export const RELAY_REG_DOMAIN = "nous-relay-reg-v1";
+export const DEVICE_PAIR_DOMAIN = "nous-pair-v1";
+export const ED25519_SPKI_DER_PREFIX_HEX = "302a300506032b6570032100";
+export const X25519_SPKI_DER_PREFIX_HEX = "302a300506032b656e032100";
+export const ED25519_PKCS8_DER_PREFIX_HEX = "302e020100300506032b657004220420";
+export const X25519_PKCS8_DER_PREFIX_HEX = "302e020100300506032b656e04220420";
 const AES_KEY_BYTES = 32;
 const NONCE_PREFIX_BYTES = 4;
 const GCM_AUTH_TAG_BYTES = 16;
@@ -121,7 +127,140 @@ export function loadOrCreateIdentityKeyPair(keyPath: string): IdentityKeyPair {
   return generated;
 }
 
-function buildHandshakeTranscript(params: {
+export function buildRelayRegistrationTranscript(params: {
+  role: RelayParticipantRole;
+  roomId: string;
+  clientId: string;
+  nonceB64: string;
+}): Buffer {
+  return Buffer.from(
+    [RELAY_REG_DOMAIN, params.role, params.roomId, params.clientId, params.nonceB64].join("|"),
+    "utf8",
+  );
+}
+
+export function signRelayRegistration(params: {
+  identity: IdentityKeyPair;
+  role: RelayParticipantRole;
+  roomId: string;
+  clientId: string;
+  nonceB64: string;
+}): string {
+  const transcript = buildRelayRegistrationTranscript({
+    role: params.role,
+    roomId: params.roomId,
+    clientId: params.clientId,
+    nonceB64: params.nonceB64,
+  });
+  const privKey = createPrivateKey(params.identity.privateKeyPem);
+  return cryptoSign(null, transcript, privKey).toString("base64");
+}
+
+export function verifyRelayRegistration(params: {
+  role: RelayParticipantRole;
+  roomId: string;
+  clientId: string;
+  nonceB64: string;
+  publicKeyPem: string;
+  signatureB64: string;
+}): { ok: true; fingerprint: string } | { ok: false; reason: string } {
+  let fingerprint: string;
+  let pubKey: KeyObject;
+  try {
+    fingerprint = computePublicKeyFingerprint(params.publicKeyPem);
+    pubKey = createPublicKey(params.publicKeyPem);
+  } catch {
+    return { ok: false, reason: "INVALID_PUBLIC_KEY" };
+  }
+  if (fingerprint !== params.clientId) {
+    return { ok: false, reason: "CLIENT_ID_FINGERPRINT_MISMATCH" };
+  }
+  if (params.role === "hub" && params.clientId !== params.roomId) {
+    return { ok: false, reason: "HUB_ROOM_ID_MISMATCH" };
+  }
+  const transcript = buildRelayRegistrationTranscript({
+    role: params.role,
+    roomId: params.roomId,
+    clientId: params.clientId,
+    nonceB64: params.nonceB64,
+  });
+  let sigBuf: Buffer;
+  try {
+    sigBuf = Buffer.from(params.signatureB64, "base64");
+  } catch {
+    return { ok: false, reason: "INVALID_SIGNATURE_ENCODING" };
+  }
+  if (sigBuf.byteLength !== 64) {
+    return { ok: false, reason: "INVALID_SIGNATURE_LENGTH" };
+  }
+  const valid = cryptoVerify(null, transcript, pubKey, sigBuf);
+  if (!valid) {
+    return { ok: false, reason: "INVALID_REGISTRATION_SIGNATURE" };
+  }
+  return { ok: true, fingerprint };
+}
+
+export function buildDevicePairingTranscript(params: {
+  ticket: string;
+  fingerprint: string;
+  label: string;
+  platform: string;
+}): Buffer {
+  return Buffer.from(
+    [DEVICE_PAIR_DOMAIN, params.ticket, params.fingerprint, params.label, params.platform].join("|"),
+    "utf8",
+  );
+}
+
+export function signDevicePairing(params: {
+  identity: IdentityKeyPair;
+  ticket: string;
+  label: string;
+  platform: string;
+}): string {
+  const transcript = buildDevicePairingTranscript({
+    ticket: params.ticket,
+    fingerprint: params.identity.fingerprint,
+    label: params.label,
+    platform: params.platform,
+  });
+  const privKey = createPrivateKey(params.identity.privateKeyPem);
+  return cryptoSign(null, transcript, privKey).toString("base64");
+}
+
+export function verifyDevicePairing(params: {
+  ticket: string;
+  label: string;
+  platform: string;
+  publicKeyPem: string;
+  signatureB64: string;
+}): { ok: true; fingerprint: string } | { ok: false; reason: string } {
+  let fingerprint: string;
+  let pubKey: KeyObject;
+  try {
+    fingerprint = computePublicKeyFingerprint(params.publicKeyPem);
+    pubKey = createPublicKey(params.publicKeyPem);
+  } catch {
+    return { ok: false, reason: "INVALID_PUBLIC_KEY" };
+  }
+  const transcript = buildDevicePairingTranscript({
+    ticket: params.ticket,
+    fingerprint,
+    label: params.label,
+    platform: params.platform,
+  });
+  const sigBuf = Buffer.from(params.signatureB64, "base64");
+  if (sigBuf.byteLength !== 64) {
+    return { ok: false, reason: "INVALID_SIGNATURE_LENGTH" };
+  }
+  const valid = cryptoVerify(null, transcript, pubKey, sigBuf);
+  if (!valid) {
+    return { ok: false, reason: "INVALID_PAIRING_SIGNATURE" };
+  }
+  return { ok: true, fingerprint };
+}
+
+export function buildHandshakeTranscript(params: {
   role: RelayParticipantRole;
   roomId: string;
   fingerprint: string;
@@ -387,14 +526,14 @@ export function deriveSessionKeys(params: {
   }
 }
 
-function deriveGcmNonce(prefix: Buffer, seq: number): Buffer {
+export function deriveGcmNonce(prefix: Buffer, seq: number): Buffer {
   const nonce = Buffer.alloc(12);
   prefix.copy(nonce, 0, 0, NONCE_PREFIX_BYTES);
   nonce.writeBigUInt64BE(BigInt(seq), NONCE_PREFIX_BYTES);
   return nonce;
 }
 
-function buildFrameAad(sessionId: string, direction: CipherDirection, seq: number): Buffer {
+export function buildFrameAad(sessionId: string, direction: CipherDirection, seq: number): Buffer {
   return Buffer.from(`${PROTOCOL_DOMAIN}|frame|${sessionId}|${direction}|${seq}`, "utf8");
 }
 

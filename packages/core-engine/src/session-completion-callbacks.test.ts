@@ -81,11 +81,11 @@ describe("@nous/core-engine SQLite v22: session_completion_callbacks, rollover m
 
     const coreDb = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(22);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(22);
       const meta = coreDb.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("22");
+      expect(Number(meta.value)).toBeGreaterThanOrEqual(22);
       expect(coreDb.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       coreDb.close();

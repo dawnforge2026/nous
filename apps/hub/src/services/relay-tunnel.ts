@@ -1,0 +1,585 @@
+import { createHash } from "node:crypto";
+import type { Hono } from "hono";
+import {
+  RelayTunnelBlobChunkPayloadSchema,
+  RelayTunnelBlobDonePayloadSchema,
+  RelayTunnelBlobInitPayloadSchema,
+  RelayTunnelHttpReqPayloadSchema,
+  RelayTunnelWsClosePayloadSchema,
+  RelayTunnelWsFramePayloadSchema,
+  RelayTunnelWsOpenPayloadSchema,
+  type CloudPortEnvelope,
+} from "@nous/protocol";
+import type { HubContext } from "../context.js";
+
+export const RELAY_TUNNEL_HTTP_CHUNK_BYTES = 256 * 1024; // 256 KiB
+export const INTERNAL_RELAY_SECRET_HEADER = "x-nous-internal-relay-secret";
+export const INTERNAL_RELAY_PEER_HEADER = "x-nous-internal-relay-peer";
+export const INTERNAL_RELAY_DEVICE_HEADER = "x-nous-internal-relay-device";
+
+interface ActiveVirtualWsEntry {
+  peerId: string;
+  channelId: string;
+  handleInboundText: (raw: string) => void;
+  detach: () => void;
+}
+
+interface PendingBlobUploadState {
+  peerId: string;
+  uploadId: string;
+  mimeType: string;
+  totalBytes: number;
+  expectedSha256: string;
+  sessionId?: string;
+  chunks: Map<number, Buffer>;
+  receivedBytes: number;
+  createdAt: number;
+}
+
+/**
+ * Hub-side E2EE Business Tunnel Multiplexer:
+ * Bridges `cloudPort.onPeerMessage(...)` directly into Hub's in-memory Hono app, `UiSocketHub`,
+ * and `ArtifactStore` without ever exposing static `NOUS_API_TOKEN` over the relay wire.
+ *
+ * Supported envelope types:
+ * - `http_req` -> `http_res` / `http_res_chunk` (chunked > 256 KiB)
+ * - `ws_open` / `ws_frame` / `ws_close` (virtual `/ws/ui` bridged into `UiSocketHub`)
+ * - `blob_init` / `blob_chunk` / `blob_done` -> `blob_ack` / `blob_result` / `blob_error`
+ * - `tunnel_ping` -> `tunnel_pong`
+ */
+export class RelayTunnelService {
+  private readonly virtualWsByKey = new Map<string, ActiveVirtualWsEntry>();
+  private readonly pendingBlobsByKey = new Map<string, PendingBlobUploadState>();
+  private unsubscribeCloudPort: (() => void) | null = null;
+
+  constructor(
+    private readonly ctx: HubContext,
+    private readonly getApp: () => Hono,
+    private readonly internalRelaySecret: string,
+  ) {}
+
+  public start(): void {
+    if (this.unsubscribeCloudPort) return;
+    this.unsubscribeCloudPort = this.ctx.cloudPort.onPeerMessage((peerId, envelope) => {
+      void this.handlePeerEnvelope(peerId, envelope).catch((err) => {
+        console.error("[nous hub] RelayTunnelService envelope error:", err);
+      });
+    });
+  }
+
+  public disconnectPeerChannels(peerId: string, reason = "PEER_REVOKED"): void {
+    this.ctx.uiSockets.disconnectPeer(peerId, 4001, reason);
+    for (const [key, entry] of [...this.virtualWsByKey.entries()]) {
+      if (entry.peerId === peerId) {
+        this.virtualWsByKey.delete(key);
+        entry.detach();
+      }
+    }
+    for (const [key, upload] of [...this.pendingBlobsByKey.entries()]) {
+      if (upload.peerId === peerId) {
+        this.pendingBlobsByKey.delete(key);
+      }
+    }
+  }
+
+  public dispose(): void {
+    if (this.unsubscribeCloudPort) {
+      this.unsubscribeCloudPort();
+      this.unsubscribeCloudPort = null;
+    }
+    for (const entry of this.virtualWsByKey.values()) {
+      entry.detach();
+    }
+    this.virtualWsByKey.clear();
+    this.pendingBlobsByKey.clear();
+  }
+
+  private resolveActivePeerAndDevice(peerId: string): {
+    peerId: string;
+    fingerprint: string;
+    deviceId?: string;
+  } | null {
+    const peer = this.ctx.orchestrator.getRelayPeer(peerId);
+    if (!peer || peer.status !== "active") {
+      return null;
+    }
+    const device = this.ctx.orchestrator.getClientDeviceByFingerprint(peer.fingerprint);
+    if (device && device.status !== "active") {
+      return null;
+    }
+    return {
+      peerId: peer.peerId,
+      fingerprint: peer.fingerprint,
+      ...(device ? { deviceId: device.deviceId } : {}),
+    };
+  }
+
+  private async handlePeerEnvelope(peerId: string, envelope: CloudPortEnvelope): Promise<void> {
+    const identity = this.resolveActivePeerAndDevice(peerId);
+    if (!identity) {
+      this.disconnectPeerChannels(peerId, "PEER_REVOKED");
+      this.ctx.cloudPort.disconnectPeer(peerId, "PEER_REVOKED");
+      return;
+    }
+
+    switch (envelope.type) {
+      case "tunnel_ping":
+        await this.ctx.cloudPort.sendToPeer(peerId, {
+          type: "tunnel_pong",
+          ...(envelope.id ? { id: envelope.id } : {}),
+          payload: {
+            timestamp: Date.now(),
+            echo: envelope.payload ?? null,
+          },
+          timestamp: Date.now(),
+        });
+        return;
+
+      case "http_req":
+        await this.handleHttpRequest(identity, envelope);
+        return;
+
+      case "ws_open":
+        await this.handleVirtualWsOpen(identity, envelope);
+        return;
+
+      case "ws_frame":
+        this.handleVirtualWsFrame(identity, envelope);
+        return;
+
+      case "ws_close":
+        this.handleVirtualWsClose(identity, envelope);
+        return;
+
+      case "blob_init":
+        await this.handleBlobInit(identity, envelope);
+        return;
+
+      case "blob_chunk":
+        await this.handleBlobChunk(identity, envelope);
+        return;
+
+      case "blob_done":
+        await this.handleBlobDone(identity, envelope);
+        return;
+
+      default:
+        // Ignore custom/application envelopes handled by other listeners
+        return;
+    }
+  }
+
+  private async handleHttpRequest(
+    identity: { peerId: string; fingerprint: string; deviceId?: string },
+    envelope: CloudPortEnvelope,
+  ): Promise<void> {
+    const reqId = envelope.id ?? "";
+    const parsed = RelayTunnelHttpReqPayloadSchema.safeParse(envelope.payload);
+    if (!parsed.success) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "http_res",
+        id: reqId,
+        payload: {
+          status: 400,
+          headers: { "content-type": "application/json" },
+          bodyB64: Buffer.from(
+            JSON.stringify({ error: "INVALID_HTTP_TUNNEL_REQUEST", message: parsed.error.message }),
+            "utf8",
+          ).toString("base64"),
+          chunked: false,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const { method, path, headers: rawHeaders, bodyB64 } = parsed.data;
+    if (!path.startsWith("/") || path.startsWith("//")) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "http_res",
+        id: reqId,
+        payload: {
+          status: 400,
+          headers: { "content-type": "application/json" },
+          bodyB64: Buffer.from(
+            JSON.stringify({ error: "INVALID_TUNNEL_PATH", message: "Path must start with /" }),
+            "utf8",
+          ).toString("base64"),
+          chunked: false,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const reqHeaders = new Headers();
+    if (rawHeaders) {
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        const lower = k.toLowerCase();
+        // Never allow remote peer to forge internal headers or hop-by-hop headers
+        if (
+          lower.startsWith("x-nous-internal-") ||
+          lower === "host" ||
+          lower === "connection" ||
+          lower === "content-length"
+        ) {
+          continue;
+        }
+        reqHeaders.set(k, v);
+      }
+    }
+    // Map authenticated E2EE peer identity to internal trusted header (static API token never crosses relay)
+    reqHeaders.set(INTERNAL_RELAY_SECRET_HEADER, this.internalRelaySecret);
+    reqHeaders.set(INTERNAL_RELAY_PEER_HEADER, identity.peerId);
+    if (identity.deviceId) {
+      reqHeaders.set(INTERNAL_RELAY_DEVICE_HEADER, identity.deviceId);
+    }
+
+    const hasBody = method !== "GET" && method !== "HEAD" && typeof bodyB64 === "string" && bodyB64.length > 0;
+    const reqInit: RequestInit = {
+      method,
+      headers: reqHeaders,
+      ...(hasBody ? { body: new Uint8Array(Buffer.from(bodyB64, "base64")) } : {}),
+    };
+
+    const request = new Request(`http://127.0.0.1${path}`, reqInit);
+    const response = await this.getApp().request(request);
+    const resBuf = Buffer.from(await response.arrayBuffer());
+    const resHeaders: Record<string, string> = {};
+    response.headers.forEach((v, k) => {
+      resHeaders[k] = v;
+    });
+
+    if (resBuf.byteLength <= RELAY_TUNNEL_HTTP_CHUNK_BYTES) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "http_res",
+        id: reqId,
+        payload: {
+          status: response.status,
+          headers: resHeaders,
+          bodyB64: resBuf.toString("base64"),
+          chunked: false,
+          totalBytes: resBuf.byteLength,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const totalChunks = Math.ceil(resBuf.byteLength / RELAY_TUNNEL_HTTP_CHUNK_BYTES);
+    await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+      type: "http_res",
+      id: reqId,
+      payload: {
+        status: response.status,
+        headers: resHeaders,
+        chunked: true,
+        totalBytes: resBuf.byteLength,
+        totalChunks,
+      },
+      timestamp: Date.now(),
+    });
+
+    for (let seq = 0; seq < totalChunks; seq += 1) {
+      const start = seq * RELAY_TUNNEL_HTTP_CHUNK_BYTES;
+      const slice = resBuf.subarray(start, Math.min(resBuf.byteLength, start + RELAY_TUNNEL_HTTP_CHUNK_BYTES));
+      const sent = await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "http_res_chunk",
+        id: reqId,
+        payload: {
+          seq,
+          dataB64: slice.toString("base64"),
+          final: seq === totalChunks - 1,
+        },
+        timestamp: Date.now(),
+      });
+      if (!sent) break;
+    }
+  }
+
+  private async handleVirtualWsOpen(
+    identity: { peerId: string; fingerprint: string; deviceId?: string },
+    envelope: CloudPortEnvelope,
+  ): Promise<void> {
+    const channelId = envelope.id?.trim() || "";
+    const parsed = RelayTunnelWsOpenPayloadSchema.safeParse(envelope.payload);
+    if (!channelId || !parsed.success) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "ws_close",
+        id: channelId,
+        payload: { code: 1008, reason: "INVALID_WS_OPEN" },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const path = parsed.data.path.split("?")[0] ?? "";
+    if (path !== "/ws/ui") {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "ws_close",
+        id: channelId,
+        payload: { code: 1008, reason: "UNSUPPORTED_VIRTUAL_WS_PATH" },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const mapKey = `${identity.peerId}:${channelId}`;
+    const existing = this.virtualWsByKey.get(mapKey);
+    if (existing) {
+      existing.detach();
+      this.virtualWsByKey.delete(mapKey);
+    }
+
+    let closed = false;
+    await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+      type: "ws_opened",
+      id: channelId,
+      payload: { path },
+      timestamp: Date.now(),
+    });
+
+    const attached = this.ctx.uiSockets.attachVirtualClient(
+      {
+        id: mapKey,
+        peerId: identity.peerId,
+        ...(identity.deviceId ? { deviceId: identity.deviceId } : {}),
+        isOpen: () => !closed && this.ctx.cloudPort.isEnabled(),
+        bufferedAmount: () => 0,
+        send: (raw: string) => {
+          if (closed) return;
+          void this.ctx.cloudPort.sendToPeer(identity.peerId, {
+            type: "ws_frame",
+            id: channelId,
+            payload: { data: raw },
+            timestamp: Date.now(),
+          });
+        },
+        close: (code = 1000, reason = "CLOSED") => {
+          if (closed) return;
+          closed = true;
+          this.virtualWsByKey.delete(mapKey);
+          void this.ctx.cloudPort.sendToPeer(identity.peerId, {
+            type: "ws_close",
+            id: channelId,
+            payload: { code, reason },
+            timestamp: Date.now(),
+          });
+        },
+      },
+      this.ctx.nodeBridge.listConnectedNodeIds(),
+    );
+
+    this.virtualWsByKey.set(mapKey, {
+      peerId: identity.peerId,
+      channelId,
+      handleInboundText: attached.handleInboundText,
+      detach: () => {
+        closed = true;
+        attached.detach();
+      },
+    });
+  }
+
+  private handleVirtualWsFrame(
+    identity: { peerId: string },
+    envelope: CloudPortEnvelope,
+  ): void {
+    const channelId = envelope.id?.trim() || "";
+    const parsed = RelayTunnelWsFramePayloadSchema.safeParse(envelope.payload);
+    if (!channelId || !parsed.success) return;
+    const entry = this.virtualWsByKey.get(`${identity.peerId}:${channelId}`);
+    if (!entry) return;
+    entry.handleInboundText(parsed.data.data);
+  }
+
+  private handleVirtualWsClose(
+    identity: { peerId: string },
+    envelope: CloudPortEnvelope,
+  ): void {
+    const channelId = envelope.id?.trim() || "";
+    RelayTunnelWsClosePayloadSchema.safeParse(envelope.payload);
+    const mapKey = `${identity.peerId}:${channelId}`;
+    const entry = this.virtualWsByKey.get(mapKey);
+    if (!entry) return;
+    this.virtualWsByKey.delete(mapKey);
+    entry.detach();
+  }
+
+  private async handleBlobInit(
+    identity: { peerId: string },
+    envelope: CloudPortEnvelope,
+  ): Promise<void> {
+    const parsed = RelayTunnelBlobInitPayloadSchema.safeParse(envelope.payload);
+    const uploadId =
+      parsed.success
+        ? parsed.data.uploadId
+        : (envelope.id ?? String((envelope.payload as { uploadId?: unknown })?.uploadId ?? ""));
+    if (!parsed.success) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "INVALID_BLOB_INIT",
+          message: parsed.error.message,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (parsed.data.totalBytes > this.ctx.maxArtifactUploadBytes) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "PAYLOAD_TOO_LARGE",
+          message: `Artifact upload exceeds maximum allowed size of ${this.ctx.maxArtifactUploadBytes} bytes`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const key = `${identity.peerId}:${uploadId}`;
+    this.pendingBlobsByKey.set(key, {
+      peerId: identity.peerId,
+      uploadId,
+      mimeType: parsed.data.mimeType,
+      totalBytes: parsed.data.totalBytes,
+      expectedSha256: parsed.data.sha256,
+      sessionId: parsed.data.sessionId,
+      chunks: new Map(),
+      receivedBytes: 0,
+      createdAt: Date.now(),
+    });
+
+    await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+      type: "blob_ack",
+      id: uploadId,
+      payload: { uploadId, status: "ready" },
+      timestamp: Date.now(),
+    });
+  }
+
+  private async handleBlobChunk(
+    identity: { peerId: string },
+    envelope: CloudPortEnvelope,
+  ): Promise<void> {
+    const parsed = RelayTunnelBlobChunkPayloadSchema.safeParse(envelope.payload);
+    if (!parsed.success) return;
+    const { uploadId, seq, dataB64 } = parsed.data;
+    const key = `${identity.peerId}:${uploadId}`;
+    const state = this.pendingBlobsByKey.get(key);
+    if (!state) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: { uploadId, error: "UPLOAD_NOT_FOUND", message: `Unknown blob upload: ${uploadId}` },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    const buf = Buffer.from(dataB64, "base64");
+    const prevChunk = state.chunks.get(seq);
+    const nextBytes = state.receivedBytes - (prevChunk?.byteLength ?? 0) + buf.byteLength;
+    if (nextBytes > this.ctx.maxArtifactUploadBytes) {
+      this.pendingBlobsByKey.delete(key);
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "PAYLOAD_TOO_LARGE",
+          message: `Artifact upload exceeds maximum allowed size of ${this.ctx.maxArtifactUploadBytes} bytes`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    state.chunks.set(seq, buf);
+    state.receivedBytes = nextBytes;
+  }
+
+  private async handleBlobDone(
+    identity: { peerId: string },
+    envelope: CloudPortEnvelope,
+  ): Promise<void> {
+    const parsed = RelayTunnelBlobDonePayloadSchema.safeParse(envelope.payload);
+    const uploadId = parsed.success ? parsed.data.uploadId : (envelope.id ?? "");
+    const key = `${identity.peerId}:${uploadId}`;
+    const state = this.pendingBlobsByKey.get(key);
+    this.pendingBlobsByKey.delete(key);
+
+    if (!parsed.success || !state) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "UPLOAD_NOT_FOUND",
+          message: `Unknown or invalid blob completion: ${uploadId}`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const ordered = [...state.chunks.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, b]) => b);
+    const data = Buffer.concat(ordered);
+
+    if (data.byteLength !== state.totalBytes) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "BLOB_SIZE_MISMATCH",
+          message: `Expected ${state.totalBytes} bytes, received ${data.byteLength}`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const actualSha256 = createHash("sha256").update(data).digest("hex");
+    const expectedSha256 = parsed.data.sha256 ?? state.expectedSha256;
+    if (actualSha256 !== expectedSha256) {
+      await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+        type: "blob_error",
+        id: uploadId,
+        payload: {
+          uploadId,
+          error: "BLOB_SHA256_MISMATCH",
+          message: `Expected sha256 ${expectedSha256}, computed ${actualSha256}`,
+        },
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    const meta = this.ctx.artifacts.put({
+      data,
+      mimeType: state.mimeType,
+      sessionId: state.sessionId,
+    });
+    const token = this.ctx.artifacts.signToken(meta.id);
+    const downloadUrl = `${this.ctx.getBaseUrl()}/api/v1/artifacts/${meta.id}?token=${token}`;
+
+    await this.ctx.cloudPort.sendToPeer(identity.peerId, {
+      type: "blob_result",
+      id: uploadId,
+      payload: {
+        uploadId,
+        artifact: meta,
+        token,
+        downloadUrl,
+      },
+      timestamp: Date.now(),
+    });
+  }
+}

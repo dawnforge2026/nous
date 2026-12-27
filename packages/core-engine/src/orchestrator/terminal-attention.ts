@@ -336,6 +336,10 @@ export class TerminalAttentionService {
           }
         }
       }
+
+      for (const item of [...opened, ...updated, ...resolved]) {
+        this.ctx.recordSyncChangeInTx("terminal_attention", item.id, "upsert", now);
+      }
     });
 
     const openItems = this.listTerminalAttention({ status: "open", nodeId });
@@ -365,6 +369,7 @@ export class TerminalAttentionService {
          WHERE id = ?`,
       )
       .run(now, now, id);
+    this.ctx.recordSyncChangeInTx("terminal_attention", id, "upsert", now);
     return this.getTerminalAttention(id);
   }
 
@@ -383,6 +388,7 @@ export class TerminalAttentionService {
          WHERE id = ?`,
       )
       .run(now, now, id);
+    this.ctx.recordSyncChangeInTx("terminal_attention", id, "upsert", now);
     return this.getTerminalAttention(id);
   }
 
@@ -425,6 +431,7 @@ export class TerminalAttentionService {
       );
       for (const row of rows) {
         upd.run(now, now, row.id);
+        this.ctx.recordSyncChangeInTx("terminal_attention", row.id, "upsert", now);
         targetIds.push(row.id);
       }
     });

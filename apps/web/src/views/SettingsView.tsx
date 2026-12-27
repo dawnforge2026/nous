@@ -5,6 +5,8 @@ import {
   Activity,
   AlertTriangle,
   Bookmark,
+  Check,
+  Copy,
   Download,
   KeyRound,
   Layers,
@@ -16,6 +18,7 @@ import {
   Moon,
   Plus,
   Power,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Save,
@@ -23,22 +26,30 @@ import {
   Settings,
   Shield,
   SlidersHorizontal,
+  Smartphone,
   Sun,
   Trash2,
   Wifi,
+  X,
 } from "lucide-react";
 import {
+  createDevicePairingTicket,
   deriveHubDisplayName,
+  encodePairingUri,
+  fetchClientDevices,
   fetchHubHookRuns,
   fetchHubHooks,
   fetchRelayPeers,
   fetchRelayStatus,
   getHubApiToken,
   pairRelayPeer,
+  revokeClientDevice,
   revokeRelayPeer,
+  type ClientDeviceRecord,
   type HubHookRecord,
   type HubHookRunRecord,
   type NodeSummary,
+  type PairingTicketResponse,
   type RelayPeerRecord,
   type RelayStatusResponse,
   type ResolvedTheme,
@@ -61,6 +72,7 @@ import {
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
+import { QrCodeSvg } from "../components/QrCodeSvg.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
 
 type SettingsSubTab = "general" | "invariants";
@@ -94,6 +106,7 @@ export interface SettingsViewProps {
   initialHooksData?: { hooks: HubHookRecord[]; runs: HubHookRunRecord[] };
   initialRelayStatus?: RelayStatusResponse | null;
   initialRelayPeers?: RelayPeerRecord[];
+  initialClientDevices?: ClientDeviceRecord[];
 }
 
 export function SettingsView({
@@ -122,6 +135,7 @@ export function SettingsView({
   initialHooksData,
   initialRelayStatus,
   initialRelayPeers,
+  initialClientDevices,
 }: SettingsViewProps) {
   const confirm = useConfirm();
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
@@ -172,6 +186,17 @@ export function SettingsView({
   const [pairLabelDraft, setPairLabelDraft] = useState("");
   const [pairKeyDraft, setPairKeyDraft] = useState("");
   const [pairingPeer, setPairingPeer] = useState(false);
+
+  // Mobile Client Foundation: Per-device QR Pairing & Paired Devices state
+  const [clientDevices, setClientDevices] = useState<ClientDeviceRecord[]>(
+    () => initialClientDevices ?? [],
+  );
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [deviceRevokingId, setDeviceRevokingId] = useState<string | null>(null);
+  const [pairingTicket, setPairingTicket] = useState<PairingTicketResponse | null>(null);
+  const [pairingTicketBusy, setPairingTicketBusy] = useState(false);
+  const [pairingSecondsLeft, setPairingSecondsLeft] = useState<number>(0);
+  const [pairingUriCopied, setPairingUriCopied] = useState(false);
 
   useEffect(() => {
     setUrlDraft(hubUrl);
@@ -249,15 +274,97 @@ export function SettingsView({
     }
   }
 
+  async function refreshClientDevices(signal?: AbortSignal) {
+    if (!hubUrl) return;
+    setDevicesLoading(true);
+    try {
+      const res = await fetchClientDevices(hubUrl, signal);
+      if (!signal?.aborted) {
+        setClientDevices(res.devices ?? []);
+      }
+    } catch {
+      // Ignore transient fetch errors during hub switch
+    } finally {
+      if (!signal?.aborted) setDevicesLoading(false);
+    }
+  }
+
   useEffect(() => {
     if (!hubUrl) return;
     const ctrl = new AbortController();
     void refreshHooksAndAudit(ctrl.signal);
     void refreshRelayState(ctrl.signal);
+    void refreshClientDevices(ctrl.signal);
     return () => {
       ctrl.abort();
     };
   }, [hubUrl]);
+
+  useEffect(() => {
+    if (!pairingTicket) {
+      setPairingSecondsLeft(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const secs = Math.max(0, Math.ceil((pairingTicket.expiresAt - Date.now()) / 1000));
+      setPairingSecondsLeft(secs);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [pairingTicket]);
+
+  async function handleGeneratePairingTicket() {
+    if (!hubUrl) return;
+    setPairingTicketBusy(true);
+    setPairingUriCopied(false);
+    try {
+      const ticketRes = await createDevicePairingTicket(hubUrl, {
+        ttlSec: 60,
+        hubName: deriveHubDisplayName(hubUrl),
+      });
+      setPairingTicket(ticketRes);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to create mobile pairing ticket");
+    } finally {
+      setPairingTicketBusy(false);
+    }
+  }
+
+  async function handleCopyPairingUri(uri: string) {
+    try {
+      await navigator.clipboard.writeText(uri);
+      setPairingUriCopied(true);
+      toast.success("Pairing URI copied");
+      window.setTimeout(() => setPairingUriCopied(false), 2000);
+    } catch {
+      toast.error("Clipboard copy unavailable");
+    }
+  }
+
+  async function handleRevokeClientDevice(device: ClientDeviceRecord) {
+    const ok = await confirm({
+      title: `Revoke device "${device.label}"?`,
+      description:
+        "Revoking immediately disconnects active /ws/ui sessions, E2EE relay tunnels, and disables push notifications for this device.",
+      detail: `${device.deviceId} · ${device.platform} · ${device.fingerprint}`,
+      confirmLabel: "Revoke Device",
+      variant: "danger",
+    });
+    if (!ok) return;
+    setDeviceRevokingId(device.deviceId);
+    try {
+      await revokeClientDevice(hubUrl, device.deviceId);
+      toast.success(`Revoked device "${device.label}"`);
+      await Promise.all([refreshClientDevices(), refreshRelayState()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to revoke device");
+    } finally {
+      setDeviceRevokingId(null);
+    }
+  }
 
   async function handlePairRelayPeer(e: React.FormEvent) {
     e.preventDefault();
@@ -1180,6 +1287,288 @@ export function SettingsView({
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+            </section>
+
+            {/* Mobile Devices & QR Pairing */}
+            <section
+              data-testid="mobile-devices-panel"
+              style={{
+                border: "1px solid var(--border-hairline)",
+                borderRadius: "var(--radius-md)",
+                padding: 18,
+                background: "var(--bg-surface)",
+                boxShadow: "var(--shadow-xs)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontWeight: 650,
+                    fontSize: 14,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Smartphone size={15} color="var(--accent-primary)" />
+                  <span>Mobile Devices &amp; Pairing</span>
+                  <span className="ui-badge mono">
+                    {clientDevices.filter((d) => d.status === "active").length} active
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    data-testid="pair-mobile-device-btn"
+                    className="ui-btn ui-btn-primary ui-btn-xs"
+                    disabled={pairingTicketBusy}
+                    onClick={() => void handleGeneratePairingTicket()}
+                  >
+                    {pairingTicketBusy ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <QrCode size={12} />
+                    )}
+                    <span>Pair Mobile Device</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-xs"
+                    disabled={devicesLoading}
+                    onClick={() => void refreshClientDevices()}
+                  >
+                    {devicesLoading ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : (
+                      <RefreshCw size={12} />
+                    )}
+                    <span>Refresh</span>
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                Pair native mobile clients with a 60-second single-use Ed25519 QR ticket. Each
+                device receives its own scoped credential and can be revoked instantaneously.
+              </div>
+
+              {pairingTicket && (() => {
+                const pairingUri = encodePairingUri(pairingTicket.qrPayload);
+                const hasRelay = Boolean(pairingTicket.qrPayload.relay);
+                const expired = pairingSecondsLeft <= 0;
+                return (
+                  <div
+                    data-testid="mobile-pairing-modal"
+                    style={{
+                      border: "1px solid var(--border-strong)",
+                      borderRadius: "var(--radius-md)",
+                      padding: 16,
+                      background: "var(--bg-muted, rgba(127, 127, 127, 0.05))",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: 13 }}>Scan with Nous Mobile</strong>
+                        <span
+                          data-testid="mobile-pairing-mode-badge"
+                          className={`ui-badge mono ${hasRelay ? "ui-badge-ok" : ""}`}
+                        >
+                          {hasRelay ? "Direct + Relay" : "Direct Only"}
+                        </span>
+                        <span
+                          data-testid="mobile-pairing-countdown"
+                          className="ui-badge mono"
+                          style={{
+                            color: expired ? "var(--status-error)" : undefined,
+                          }}
+                        >
+                          {expired ? "Expired" : `Expires in ${pairingSecondsLeft}s`}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          disabled={pairingTicketBusy}
+                          onClick={() => void handleGeneratePairingTicket()}
+                        >
+                          <RefreshCw size={12} />
+                          <span>Regenerate</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Close pairing QR"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => setPairingTicket(null)}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: 16,
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ opacity: expired ? 0.35 : 1, flexShrink: 0 }}>
+                        <QrCodeSvg value={pairingUri} sizePx={200} />
+                      </div>
+                      <div
+                        style={{
+                          flex: "1 1 240px",
+                          minWidth: 0,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          fontSize: 12,
+                        }}
+                      >
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Profile / Boundary: </span>
+                          <code className="mono">
+                            {pairingTicket.qrPayload.profile} ({pairingTicket.qrPayload.networkBoundary})
+                          </code>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Direct URLs: </span>
+                          <code className="mono" style={{ wordBreak: "break-all" }}>
+                            {pairingTicket.qrPayload.directUrls.join(", ") || hubUrl}
+                          </code>
+                        </div>
+                        <div>
+                          <span style={{ color: "var(--text-muted)" }}>Relay Transport: </span>
+                          <code className="mono" style={{ wordBreak: "break-all" }}>
+                            {pairingTicket.qrPayload.relay
+                              ? pairingTicket.qrPayload.relay.url
+                              : "Disabled (Direct LAN Only)"}
+                          </code>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          <input
+                            data-testid="mobile-pairing-uri-input"
+                            readOnly
+                            className="ui-input mono"
+                            style={{ fontSize: 11, flex: 1, minWidth: 0 }}
+                            value={pairingUri}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                          <button
+                            type="button"
+                            data-testid="mobile-pairing-copy-btn"
+                            className="ui-btn ui-btn-xs"
+                            onClick={() => void handleCopyPairingUri(pairingUri)}
+                          >
+                            {pairingUriCopied ? <Check size={12} /> : <Copy size={12} />}
+                            <span>{pairingUriCopied ? "Copied" : "Copy URI"}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {clientDevices.length === 0 ? (
+                <div
+                  data-testid="mobile-devices-empty"
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-muted)",
+                    padding: "10px 12px",
+                    borderRadius: "var(--radius-sm)",
+                    border: "1px dashed var(--border-hairline)",
+                  }}
+                >
+                  No paired mobile devices yet. Click "Pair Mobile Device" to generate a QR code.
+                </div>
+              ) : (
+                <div
+                  data-testid="mobile-devices-list"
+                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                >
+                  {clientDevices.map((dev) => (
+                    <div
+                      key={dev.deviceId}
+                      data-testid={`mobile-device-row-${dev.deviceId}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        padding: "8px 10px",
+                        borderRadius: "var(--radius-sm)",
+                        border: "1px solid var(--border-hairline)",
+                        fontSize: 12,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong>{dev.label}</strong>
+                          <span className="ui-badge mono">{dev.platform}</span>
+                          <span
+                            className={`ui-badge mono ${dev.status === "active" ? "ui-badge-ok" : ""}`}
+                          >
+                            {dev.status}
+                          </span>
+                          <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {dev.deviceId}
+                          </code>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          Last seen:{" "}
+                          {dev.lastSeenAt
+                            ? new Date(dev.lastSeenAt).toLocaleString()
+                            : "Never"}
+                        </div>
+                      </div>
+                      {dev.status === "active" && (
+                        <button
+                          type="button"
+                          data-testid={`revoke-device-btn-${dev.deviceId}`}
+                          className="ui-btn ui-btn-xs"
+                          disabled={deviceRevokingId === dev.deviceId}
+                          onClick={() => void handleRevokeClientDevice(dev)}
+                        >
+                          {deviceRevokingId === dev.deviceId ? (
+                            <Loader2 size={12} className="spin" />
+                          ) : (
+                            <Trash2 size={12} />
+                          )}
+                          <span>Revoke</span>
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               )}
             </section>
