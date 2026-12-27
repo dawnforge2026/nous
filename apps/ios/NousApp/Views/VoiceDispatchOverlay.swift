@@ -4,6 +4,7 @@ import SwiftUI
 struct VoiceDispatchOverlay: View {
     @Bindable var store: MultiHubStore
     let preferredBot: BotSummary?
+    var autoStartListening: Bool = false
     let onDismiss: () -> Void
 
     @State private var dispatcher = VoiceDispatcher()
@@ -19,109 +20,133 @@ struct VoiceDispatchOverlay: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
+                // Recognition Status & Target Pill
                 HStack {
                     Label(
-                        dispatcher.usingOnDeviceRecognition ? "On-Device Speech" : "Speech Recognition",
+                        dispatcher.usingOnDeviceRecognition
+                            ? L10n.t("On-Device Speech", "端侧离线识别")
+                            : L10n.t("Speech Recognition", "语音识别"),
                         systemImage: dispatcher.usingOnDeviceRecognition ? "lock.shield" : "waveform"
                     )
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(dispatcher.usingOnDeviceRecognition ? .green : .secondary)
+                    .foregroundStyle(dispatcher.usingOnDeviceRecognition ? NousTheme.ok : NousTheme.inkSecondary)
+
                     Spacer()
+
                     if let bot = effectiveBot {
-                        Text("Target: \(bot.name)")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        HStack(spacing: 5) {
+                            BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 18)
+                            Text(bot.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(NousTheme.accentSoft, in: Capsule())
                     }
                 }
                 .padding(.horizontal)
 
-                // Target Bot picker chips
+                // Target Bot Picker Chips
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(store.snapshot.bots) { bot in
                             let isSelected = effectiveBot?.id == bot.id
-                            Button(bot.name) {
+                            Button {
+                                Haptics.selection()
                                 selectedBotId = bot.id
+                            } label: {
+                                HStack(spacing: 6) {
+                                    BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 20)
+                                    Text(bot.name)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(isSelected ? NousTheme.accent : NousTheme.surfaceElevated, in: Capsule())
+                                .foregroundStyle(isSelected ? .white : NousTheme.inkPrimary)
                             }
                             .buttonStyle(.plain)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(isSelected ? Color.accentColor : Color.secondary.opacity(0.14), in: Capsule())
-                            .foregroundStyle(isSelected ? .white : .primary)
                         }
                     }
                     .padding(.horizontal)
                 }
 
-                // Editable transcript box (Confirm-Bar Mode)
-                TextEditor(text: $editablePrompt)
-                    .font(.body)
-                    .padding(10)
-                    .frame(minHeight: 110)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                // Live Audio Waveform Visualizer
+                AudioWaveformView(level: dispatcher.audioLevel, isListening: dispatcher.isListening)
+                    .frame(height: 36)
                     .padding(.horizontal)
+
+                // Editable Transcript Card
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.t("TRANSCRIPT", "语音转写内容"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    TextEditor(text: $editablePrompt)
+                        .font(.body)
+                        .scrollContentBackground(.hidden)
+                        .padding(10)
+                        .frame(minHeight: 96, maxHeight: 150)
+                        .calmCard(cornerRadius: 14, fill: NousTheme.surface, border: NousTheme.hairline)
+                }
+                .padding(.horizontal)
 
                 if let err = dispatcher.errorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal)
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(NousTheme.warn)
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal)
                 }
 
-                // Hold-to-Speak or Tap-to-Toggle Microphone button
-                HStack(spacing: 16) {
+                // Action Bar
+                HStack(spacing: 12) {
                     Button {
-                        if dispatcher.isListening {
-                            if let routed = dispatcher.stopListening() {
-                                editablePrompt = routed.prompt
-                                if let bot = routed.targetBot {
-                                    selectedBotId = bot.id
-                                }
-                                if store.voiceReleaseToSend && !routed.prompt.isEmpty {
-                                    dispatchNow()
-                                }
-                            }
-                        } else {
-                            Task {
-                                await dispatcher.startListening(
-                                    bots: store.snapshot.bots,
-                                    projects: store.snapshot.projects,
-                                    preferredBot: effectiveBot
-                                )
-                            }
-                        }
+                        toggleListening()
                     } label: {
                         Label(
-                            dispatcher.isListening ? "Stop Listening" : "Speak Task",
+                            dispatcher.isListening
+                                ? L10n.t("Stop", "停止录音")
+                                : L10n.t("Speak Task", "开始说话"),
                             systemImage: dispatcher.isListening ? "stop.circle.fill" : "mic.fill"
                         )
+                        .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(dispatcher.isListening ? .red : .accentColor)
+                    .tint(dispatcher.isListening ? NousTheme.danger : NousTheme.accent)
+                    .accessibilityIdentifier("voice-listen-toggle-button")
 
                     Button {
                         dispatchNow()
                     } label: {
-                        Label("Dispatch", systemImage: "paperplane.fill")
+                        Label(L10n.t("Dispatch", "发送任务"), systemImage: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(NousTheme.ok)
                     .disabled(editablePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || effectiveBot == nil)
+                    .accessibilityIdentifier("voice-dispatch-submit-button")
                 }
                 .padding(.horizontal)
-                Spacer()
+
+                Spacer(minLength: 0)
             }
-            .padding(.top)
-            .navigationTitle("Voice Dispatch")
+            .padding(.top, 12)
+            .background(NousTheme.canvas)
+            .navigationTitle(L10n.t("Voice Dispatch", "语音派单"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") {
+                    Button(L10n.t("Cancel", "取消")) {
                         dispatcher.cancel()
                         onDismiss()
                     }
@@ -137,6 +162,42 @@ struct VoiceDispatchOverlay: View {
                     editablePrompt = dispatcher.partialTranscript
                 }
             }
+            .task {
+                if autoStartListening && !store.isShowcaseMode {
+                    await dispatcher.startListening(
+                        bots: store.snapshot.bots,
+                        projects: store.snapshot.projects,
+                        preferredBot: effectiveBot
+                    )
+                }
+            }
+        }
+        .accessibilityIdentifier("voice-dispatch-overlay")
+    }
+
+    private func toggleListening() {
+        if dispatcher.isListening {
+            Haptics.light()
+            Task {
+                if let routed = await dispatcher.stopListeningAndFinalize() {
+                    editablePrompt = routed.prompt
+                    if let bot = routed.targetBot {
+                        selectedBotId = bot.id
+                    }
+                    if store.voiceReleaseToSend && !routed.prompt.isEmpty {
+                        dispatchNow()
+                    }
+                }
+            }
+        } else {
+            Haptics.medium()
+            Task {
+                await dispatcher.startListening(
+                    bots: store.snapshot.bots,
+                    projects: store.snapshot.projects,
+                    preferredBot: effectiveBot
+                )
+            }
         }
     }
 
@@ -144,10 +205,39 @@ struct VoiceDispatchOverlay: View {
         guard let bot = effectiveBot else { return }
         let prompt = editablePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
+        Haptics.success()
         dispatcher.cancel()
         onDismiss()
         Task {
             await store.startNewSession(botId: bot.id, title: String(prompt.prefix(48)), initialPrompt: prompt)
+        }
+    }
+}
+
+/// Live Calm Precision audio-level bar waveform driven by `VoiceDispatcher.audioLevel`.
+struct AudioWaveformView: View {
+    let level: Float
+    let isListening: Bool
+
+    private let barWeights: [CGFloat] = [0.35, 0.55, 0.80, 0.95, 0.72, 1.0, 0.88, 0.65, 0.92, 0.78, 0.50, 0.35]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.08, paused: !isListening)) { ctx in
+            let phase = ctx.date.timeIntervalSinceReferenceDate * 6.0
+            HStack(spacing: 4) {
+                ForEach(Array(barWeights.enumerated()), id: \.offset) { idx, weight in
+                    let wave = isListening
+                        ? (0.25 + 0.75 * CGFloat(max(0.15, level)) * weight * (0.7 + 0.3 * sin(phase + Double(idx) * 0.7)))
+                        : 0.14
+                    Capsule()
+                        .fill(isListening ? NousTheme.accent : NousTheme.hairline)
+                        .frame(width: 4, height: max(5, 32 * wave))
+                        .animation(.easeOut(duration: 0.1), value: level)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: isListening ? NousTheme.accent.opacity(0.3) : NousTheme.hairline)
         }
     }
 }

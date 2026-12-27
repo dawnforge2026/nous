@@ -1,6 +1,98 @@
 import CryptoKit
 import Foundation
 
+/// Synchronous-enqueue, serialized FIFO outbound text frame queue ensuring monotonic E2EE `seq`
+/// frames are transmitted strictly in order without concurrent `URLSessionWebSocketTask.send` races.
+final class OutboundTextSendQueue: @unchecked Sendable {
+    typealias Sender = @Sendable (String) async throws -> Void
+    typealias FailureHandler = @Sendable (Error) async -> Void
+
+    private struct Entry {
+        let text: String
+        let sender: Sender
+        let onFailure: FailureHandler
+    }
+
+    private let lock = NSLock()
+    private var queue: [Entry] = []
+    private var isDraining = false
+    private var drainTask: Task<Void, Never>?
+
+    /// Synchronously appends `text` in strict caller order and starts the single FIFO drain loop if idle.
+    func enqueue(_ text: String, sender: @escaping Sender, onFailure: @escaping FailureHandler) {
+        lock.withLock {
+            queue.append(Entry(text: text, sender: sender, onFailure: onFailure))
+            if !isDraining {
+                isDraining = true
+                drainTask = Task { [weak self] in
+                    await self?.drainLoop()
+                }
+            }
+        }
+    }
+
+    private func currentDrainTask() -> Task<Void, Never>? {
+        lock.withLock { drainTask }
+    }
+
+    private func popNextEntryOrStop() -> Entry? {
+        lock.withLock {
+            guard !queue.isEmpty else {
+                isDraining = false
+                drainTask = nil
+                return nil
+            }
+            return queue.removeFirst()
+        }
+    }
+
+    private func clearQueueAndStop() {
+        lock.withLock {
+            queue.removeAll()
+            isDraining = false
+            drainTask = nil
+        }
+    }
+
+    func waitUntilIdle() async {
+        while let task = currentDrainTask() {
+            await task.value
+        }
+    }
+
+    func reset() {
+        let task: Task<Void, Never>? = lock.withLock {
+            queue.removeAll()
+            let t = drainTask
+            drainTask = nil
+            isDraining = false
+            return t
+        }
+        task?.cancel()
+    }
+
+    private func drainLoop() async {
+        while true {
+            if Task.isCancelled {
+                clearQueueAndStop()
+                return
+            }
+
+            guard let next = popNextEntryOrStop() else {
+                return
+            }
+
+            do {
+                try await next.sender(next.text)
+            } catch {
+                clearQueueAndStop()
+                await next.onFailure(error)
+                return
+            }
+        }
+    }
+}
+
 /// Self-hosted E2EE Blind Relay transport implementing the full Nous E2EE v1 protocol:
 /// 1. Connects WebSocket to `wss://...` (loopback `ws://` ONLY with `allowLocalInsecureWs = true`)
 /// 2. Responds to blind relay `challenge` with Ed25519-signed `nous-relay-reg-v1` registration
@@ -26,6 +118,8 @@ public actor RelayTransport: HubTransport {
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
+    private var connectTask: Task<String, Error>?
+    private let outboundQueue = OutboundTextSendQueue()
     private var cipher: E2eeTunnelCipher?
     private var pendingHandshake: LocalHandshakeState?
     private var handshakeContinuation: CheckedContinuation<String, Error>?
@@ -87,6 +181,31 @@ public actor RelayTransport: HubTransport {
     }
 
     public func connect(timeoutSeconds: TimeInterval = 8) async throws -> String {
+        if let existing = cipher {
+            return existing.sessionId
+        }
+        if let inFlight = connectTask {
+            return try await inFlight.value
+        }
+
+        let task = Task<String, Error> { [weak self] in
+            guard let self else {
+                throw HubTransportError.disconnected("RELAY_TRANSPORT_DEALLOCATED")
+            }
+            return try await self.performConnect(timeoutSeconds: timeoutSeconds)
+        }
+        self.connectTask = task
+        do {
+            let sid = try await task.value
+            self.connectTask = nil
+            return sid
+        } catch {
+            self.connectTask = nil
+            throw error
+        }
+    }
+
+    private func performConnect(timeoutSeconds: TimeInterval) async throws -> String {
         if let existing = cipher {
             return existing.sessionId
         }
@@ -158,21 +277,34 @@ public actor RelayTransport: HubTransport {
         }
     }
 
+    /// Enqueues serialized wire frames synchronously in strict FIFO order so monotonic E2EE `seq` frames
+    /// never race or arrive out of order during concurrent HTTP requests or multi-chunk blob uploads.
+    private func enqueueOutboundText(_ text: String) {
+        guard let task = wsTask else { return }
+        outboundQueue.enqueue(
+            text,
+            sender: { frameText in
+                try await task.send(.string(frameText))
+            },
+            onFailure: { [weak self] error in
+                await self?.handleDisconnect(reason: error.localizedDescription, revoked: false)
+            }
+        )
+    }
+
     private func sendRawRelayJSON(_ dict: [String: Any]) throws {
-        guard let wsTask else {
+        guard wsTask != nil else {
             throw HubTransportError.disconnected("RELAY_NOT_CONNECTED")
         }
         let data = try JSONSerialization.data(withJSONObject: dict)
         guard let str = String(data: data, encoding: .utf8) else {
             throw HubTransportError.disconnected("JSON_ENCODING_FAILED")
         }
-        Task {
-            try? await wsTask.send(.string(str))
-        }
+        enqueueOutboundText(str)
     }
 
     private func sendEncryptedEnvelope(_ envelope: CloudPortEnvelope) throws {
-        guard let cipher, let wsTask else {
+        guard let cipher, wsTask != nil else {
             throw HubTransportError.disconnected("E2EE_PEER_NOT_CONNECTED")
         }
         let encoded = try JSONEncoder().encode(envelope)
@@ -190,9 +322,7 @@ public actor RelayTransport: HubTransport {
         guard let wireStr = String(data: wire, encoding: .utf8) else {
             throw HubTransportError.disconnected("WIRE_ENCODING_FAILED")
         }
-        Task {
-            try? await wsTask.send(.string(wireStr))
-        }
+        enqueueOutboundText(wireStr)
     }
 
     private func handleRawRelayText(_ text: String) async {
@@ -453,6 +583,7 @@ public actor RelayTransport: HubTransport {
     private func handleDisconnect(reason: String, revoked: Bool) async {
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        outboundQueue.reset()
         cipher?.destroy()
         cipher = nil
         pendingHandshake = nil

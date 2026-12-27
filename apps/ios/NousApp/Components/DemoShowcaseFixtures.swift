@@ -1,0 +1,798 @@
+#if DEBUG
+import Foundation
+import NousCore
+import SwiftUI
+
+enum ShowcaseRoute: String {
+    case onboarding
+    case needsYou
+    case sessions
+    case conversation
+    case fleet
+    case settings
+    case pairing
+    case voice
+}
+
+struct DebugLaunchConfig {
+    let isShowcaseEnabled: Bool
+    let route: ShowcaseRoute
+    let forcedTheme: ColorScheme?
+
+    var modalRoute: String? {
+        switch route {
+        case .settings, .pairing, .voice: return route.rawValue
+        default: return nil
+        }
+    }
+
+    static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> DebugLaunchConfig {
+        let enabled = arguments.contains("-nous-showcase")
+
+        var route: ShowcaseRoute = .needsYou
+        if let idx = arguments.firstIndex(of: "-nous-route"), idx + 1 < arguments.count {
+            let raw = arguments[idx + 1]
+            route = ShowcaseRoute(rawValue: raw) ?? .needsYou
+        }
+
+        var theme: ColorScheme? = nil
+        if let idx = arguments.firstIndex(of: "-nous-theme"), idx + 1 < arguments.count {
+            switch arguments[idx + 1].lowercased() {
+            case "light": theme = .light
+            case "dark": theme = .dark
+            default: theme = nil
+            }
+        }
+
+        return DebugLaunchConfig(isShowcaseEnabled: enabled, route: route, forcedTheme: theme)
+    }
+}
+
+/// Deterministic, realistic, 100% generic showcase fixtures for `#if DEBUG -nous-showcase`
+/// Simulator visual inspection and E2E verification across every screen and theme.
+@MainActor
+enum DemoShowcaseFixtures {
+    static func hydrate(store: MultiHubStore, route: ShowcaseRoute) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        if route == .onboarding {
+            store.loadShowcaseState(
+                hubs: [],
+                activeHubId: nil,
+                connectionStatus: ConnectionStatus(badge: .offline),
+                snapshot: CachedHubSnapshot(),
+                eventsBySessionId: [:],
+                selectedTab: .needsYou,
+                selectedSessionId: nil
+            )
+            return
+        }
+
+        let hubHome = HubProfile(
+            id: "hub_studio_main",
+            name: "Studio Hub",
+            profileName: "home",
+            networkBoundary: .lanWithRelay,
+            directUrls: ["http://192.168.1.42:8788"],
+            relay: PairingQrRelayInfo(
+                url: "wss://relay.example.org/ws",
+                roomId: String(repeating: "a", count: 64),
+                hubFingerprint: String(repeating: "a", count: 64),
+                hubPublicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----\n"
+            ),
+            deviceId: "dev_ios_studio_01",
+            deviceFingerprint: String(repeating: "c", count: 64),
+            hubFingerprint: String(repeating: "a", count: 64),
+            storagePolicy: .ephemeralEncrypted,
+            cacheTtlDays: 7,
+            pairedAt: nowMs - 86_400_000 * 3
+        )
+
+        let hubWork = HubProfile(
+            id: "hub_lab_intranet",
+            name: "Lab Intranet",
+            profileName: "work",
+            networkBoundary: .intranetOnly,
+            directUrls: ["http://10.24.8.15:8787"],
+            relay: nil,
+            deviceId: "dev_ios_lab_02",
+            deviceFingerprint: String(repeating: "d", count: 64),
+            hubFingerprint: String(repeating: "b", count: 64),
+            storagePolicy: .memoryOnly,
+            cacheTtlDays: 1,
+            pairedAt: nowMs - 86_400_000 * 10
+        )
+
+        let bots: [BotSummary] = [
+            BotSummary(
+                id: "bot_architect",
+                name: "Architect",
+                slug: "architect",
+                description: "Full-stack systems engineer for Rust, TypeScript & Swift architecture.",
+                defaultProjectId: "proj_nous",
+                defaultNodeId: "node_mac_studio",
+                defaultProvider: "codex-acp",
+                defaultModel: "gpt-5.4",
+                defaultEffort: "high"
+            ),
+            BotSummary(
+                id: "bot_qa",
+                name: "Verifier",
+                slug: "verifier",
+                description: "Autonomous black-box E2E verifier & regression sentinel.",
+                defaultProjectId: "proj_nous",
+                defaultNodeId: "node_linux_ci",
+                defaultProvider: "claude-acp",
+                defaultModel: "claude-sonnet-4-5",
+                defaultEffort: "medium"
+            ),
+            BotSummary(
+                id: "bot_ops",
+                name: "Ops Pilot",
+                slug: "ops",
+                description: "Cluster diagnostics, release packaging & cross-OS builds.",
+                defaultProjectId: "proj_relay",
+                defaultNodeId: "node_win_gpu",
+                defaultProvider: "gemini-acp",
+                defaultModel: "gemini-2.5-pro",
+                defaultEffort: "high"
+            ),
+            BotSummary(
+                id: "bot_research",
+                name: "Researcher",
+                slug: "research",
+                description: "Fast codebase synthesis, benchmarking & RFC drafting.",
+                defaultProjectId: "proj_nous",
+                defaultNodeId: "node_mac_studio",
+                defaultProvider: "claude-acp",
+                defaultModel: "claude-haiku-4-5",
+                defaultEffort: "low"
+            ),
+        ]
+
+        let nodes: [NodeSummary] = [
+            NodeSummary(
+                id: "node_mac_studio",
+                name: "Mac Studio M4",
+                platform: "darwin",
+                arch: "arm64",
+                status: "online",
+                capabilities: NodeCapabilities(
+                    acpProviders: ["codex-acp", "claude-acp", "gemini-acp"],
+                    herdrCore: true,
+                    agentBrowser: true,
+                    desktopCua: DesktopCuaCapabilities(available: true, backend: "macos-accessibility"),
+                    osSandbox: "seatbelt",
+                    cow: "apfs"
+                ),
+                lastHeartbeat: nowMs - 8_000,
+                cpuLoadPct: 24,
+                memoryUsedMb: 11_420,
+                agentVersion: "0.9.2"
+            ),
+            NodeSummary(
+                id: "node_linux_ci",
+                name: "Linux Build Box",
+                platform: "linux",
+                arch: "x64",
+                status: "online",
+                capabilities: NodeCapabilities(
+                    acpProviders: ["codex-acp", "claude-acp"],
+                    herdrCore: true,
+                    agentBrowser: true,
+                    desktopCua: DesktopCuaCapabilities(available: false),
+                    osSandbox: "bwrap",
+                    cow: "reflink"
+                ),
+                lastHeartbeat: nowMs - 14_000,
+                cpuLoadPct: 52,
+                memoryUsedMb: 6_840,
+                agentVersion: "0.9.2"
+            ),
+            NodeSummary(
+                id: "node_win_gpu",
+                name: "Win11 Workstation",
+                platform: "win32",
+                arch: "x64",
+                status: "offline",
+                capabilities: NodeCapabilities(
+                    acpProviders: ["codex-acp"],
+                    herdrCore: true,
+                    agentBrowser: false,
+                    desktopCua: DesktopCuaCapabilities(available: true, backend: "uiautomation"),
+                    osSandbox: "none",
+                    cow: "none"
+                ),
+                lastHeartbeat: nowMs - 42 * 60_000,
+                cpuLoadPct: nil,
+                memoryUsedMb: nil,
+                agentVersion: "0.9.1"
+            ),
+        ]
+
+        let projects: [ProjectSummary] = [
+            ProjectSummary(id: "proj_nous", name: "nous", nodeId: "node_mac_studio", repoPath: "/workspace/nous", defaultBranch: "main", defaultBotId: "bot_architect", nodeName: "Mac Studio M4", nodeOnline: true, activeSessionCount: 3),
+            ProjectSummary(id: "proj_relay", name: "cloud-relay", nodeId: "node_linux_ci", repoPath: "/workspace/cloud-relay", defaultBranch: "main", defaultBotId: "bot_ops", nodeName: "Linux Build Box", nodeOnline: true, activeSessionCount: 1),
+        ]
+
+        let workstreams: [WorkstreamSummary] = [
+            WorkstreamSummary(
+                id: "ws_ios_v2",
+                title: "iOS Calm Precision Overhaul",
+                status: "active",
+                phase: "verifying",
+                coordinatorBotId: "bot_architect",
+                briefMd: "Upgrade iOS companion to Calm Precision v2 adaptive surfaces, block-level Markdown tables, and rock-solid E2EE relay transport.",
+                tags: ["ios", "ux", "e2ee"],
+                activeSessionCount: 2,
+                totalSessionCount: 4,
+                activeWorktreeCount: 1,
+                docCount: 3,
+                createdAt: nowMs - 86_400_000 * 2,
+                updatedAt: nowMs - 180_000
+            ),
+            WorkstreamSummary(
+                id: "ws_relay_hardening",
+                title: "Relay Frame Ordering & Hot-Switch",
+                status: "active",
+                phase: "in_progress",
+                coordinatorBotId: "bot_ops",
+                briefMd: "Eliminate concurrent outbound E2EE sequence races and migrate /ws/ui seamlessly when LAN becomes reachable.",
+                tags: ["relay", "reliability"],
+                activeSessionCount: 1,
+                totalSessionCount: 2,
+                activeWorktreeCount: 1,
+                docCount: 2,
+                createdAt: nowMs - 86_400_000 * 4,
+                updatedAt: nowMs - 1_400_000
+            ),
+        ]
+
+        let showcasePlan = SessionPlanSnapshot(
+            planId: "plan_ios_v2",
+            entries: [
+                PlanEntry(content: "Audit NousCore transport & sync reliability invariants", status: "completed"),
+                PlanEntry(content: "Serialize RelayTransport FIFO outbound E2EE queue", status: "completed"),
+                PlanEntry(content: "Implement block-level Markdown tables & syntax highlighting", status: "in_progress", activeForm: "Verifying Markdown table & code rendering"),
+                PlanEntry(content: "Run SwiftPM unit suite & headless iOS Simulator E2E", status: "pending"),
+                PlanEntry(content: "Capture Light & Dark visual snapshots for QA review", status: "pending"),
+            ],
+            turnIndex: 3,
+            updatedAt: nowMs - 25_000
+        )
+
+        let showcaseSessionId = "sess_showcase_main"
+        let sessions: [SessionSummary] = [
+            SessionSummary(
+                id: showcaseSessionId,
+                botId: "bot_architect",
+                nodeId: "node_mac_studio",
+                title: "Calm Precision iOS Overhaul & E2EE Fixes",
+                projectId: "proj_nous",
+                workstreamId: "ws_ios_v2",
+                branchName: "feat/ios-calm-precision",
+                provider: "codex-acp",
+                model: "gpt-5.4",
+                effort: "high",
+                status: "running",
+                derivedState: .running,
+                pendingAttentionCount: 1,
+                turnCount: 4,
+                stepCount: 11,
+                latestPlan: showcasePlan,
+                archived: false,
+                pinned: true,
+                firstUserPreview: "Audit RelayTransport ordering and upgrade the iOS Markdown renderer.",
+                lastMessagePreview: "FIFO queue verified across 64 concurrent frames; Markdown table & syntax cards live.",
+                activeTurnStartedAt: nowMs - 48_000,
+                createdAt: nowMs - 3_600_000,
+                updatedAt: nowMs - 12_000
+            ),
+            SessionSummary(
+                id: "sess_release_gate",
+                botId: "bot_ops",
+                nodeId: "node_linux_ci",
+                title: "Production Release Gate Verification",
+                projectId: "proj_relay",
+                branchName: "release/v0.9.2",
+                provider: "gemini-acp",
+                model: "gemini-2.5-pro",
+                effort: "high",
+                status: "awaiting_approval",
+                derivedState: .needsYou,
+                pendingAttentionCount: 2,
+                turnCount: 3,
+                stepCount: 7,
+                archived: false,
+                pinned: true,
+                firstUserPreview: "Verify release checksums and prepare deployment command.",
+                lastMessagePreview: "Waiting for Hard L2 approval to rotate relay room keys.",
+                createdAt: nowMs - 7_200_000,
+                updatedAt: nowMs - 180_000
+            ),
+            SessionSummary(
+                id: "sess_qa_matrix",
+                botId: "bot_qa",
+                nodeId: "node_linux_ci",
+                title: "Cross-OS E2E Regression Matrix",
+                projectId: "proj_nous",
+                branchName: "feat/ios-calm-precision",
+                provider: "claude-acp",
+                model: "claude-sonnet-4-5",
+                effort: "medium",
+                status: "idle",
+                derivedState: .waitingWakeup,
+                pendingWakeupsCount: 1,
+                nextWakeupAt: nowMs + 900_000,
+                turnCount: 5,
+                stepCount: 14,
+                archived: false,
+                pinned: false,
+                firstUserPreview: "Monitor CI matrix and wake up in 15m to summarize results.",
+                lastMessagePreview: "Scheduled one-shot wakeup after macOS & Windows runners finish.",
+                createdAt: nowMs - 14_400_000,
+                updatedAt: nowMs - 900_000
+            ),
+            SessionSummary(
+                id: "sess_research_bench",
+                botId: "bot_research",
+                nodeId: "node_mac_studio",
+                title: "SQLite WAL Transaction Latency Benchmark",
+                projectId: "proj_nous",
+                provider: "claude-acp",
+                model: "claude-haiku-4-5",
+                effort: "low",
+                status: "idle",
+                derivedState: .idle,
+                turnCount: 2,
+                stepCount: 4,
+                archived: false,
+                pinned: false,
+                firstUserPreview: "Compare per-call sqlite3_open vs persistent actor connection.",
+                lastMessagePreview: "Persistent connection + BEGIN IMMEDIATE reduced p99 write time by 82%.",
+                createdAt: nowMs - 86_400_000,
+                updatedAt: nowMs - 21_600_000
+            ),
+            SessionSummary(
+                id: "sess_archived_old",
+                botId: "bot_architect",
+                nodeId: "node_mac_studio",
+                title: "Initial Crypto Golden Vector Parity",
+                projectId: "proj_nous",
+                provider: "codex-acp",
+                model: "gpt-5.4",
+                status: "closed",
+                derivedState: .closed,
+                turnCount: 6,
+                stepCount: 12,
+                archived: true,
+                pinned: false,
+                firstUserPreview: "Verify X25519 + HKDF-SHA256 + AES-GCM parity with TypeScript relay.",
+                lastMessagePreview: "All 14 golden vectors matched bit-for-bit.",
+                createdAt: nowMs - 86_400_000 * 5,
+                updatedAt: nowMs - 86_400_000 * 2
+            ),
+        ]
+
+        let approvals: [ApprovalRequest] = [
+            ApprovalRequest(
+                approvalId: "appr_hard_01",
+                sessionId: "sess_release_gate",
+                botId: "bot_ops",
+                nodeId: "node_linux_ci",
+                sessionTitle: "Production Release Gate Verification",
+                toolName: "shell_exec",
+                summary: "Rotate relay staging credentials and prune expired room tombstones",
+                commandPreview: """
+                set -euo pipefail
+                cd /workspace/cloud-relay
+                ./scripts/verify-room-checksums.sh --env staging
+                rm -rf /var/lib/nous-relay/expired-rooms/*
+                systemctl reload nous-relay.service
+                """,
+                matchedRule: "destructive_rm_rf",
+                matchedSnippet: "rm -rf /var/lib/nous-relay/expired-rooms/*",
+                denyAllowSession: true,
+                riskTier: .hardL2,
+                grantScopeHint: "Hard L2 actions always require single-use Face ID confirmation.",
+                level: "L2",
+                createdAt: nowMs - 32_000
+            ),
+            ApprovalRequest(
+                approvalId: "appr_soft_02",
+                sessionId: showcaseSessionId,
+                botId: "bot_architect",
+                nodeId: "node_mac_studio",
+                sessionTitle: "Calm Precision iOS Overhaul & E2EE Fixes",
+                toolName: "git_push",
+                summary: "Push verified feature branch feat/ios-calm-precision to origin",
+                commandPreview: "git push -u origin feat/ios-calm-precision",
+                matchedRule: "git_remote_write",
+                matchedSnippet: "git push",
+                denyAllowSession: false,
+                riskTier: .softL2,
+                grantScopeHint: "Granting Session allows git push within this branch session only.",
+                level: "L2",
+                createdAt: nowMs - 18_000
+            ),
+        ]
+
+        let decisions: [DecisionRequest] = [
+            DecisionRequest(
+                id: "dec_cache_policy",
+                sessionId: showcaseSessionId,
+                botId: "bot_architect",
+                botName: "Architect",
+                sessionTitle: "Calm Precision iOS Overhaul & E2EE Fixes",
+                title: "Default SQLite File Protection Level",
+                contextMd: """
+                Background delta sync runs when the phone wakes briefly while locked.
+                - `completeUntilFirstUserAuthentication` allows background refresh after first unlock.
+                - `complete` blocks SQLite writes whenever the screen locks.
+                """,
+                question: "Which iOS file protection class should be used for encrypted cache files?",
+                options: [
+                    DecisionOption(
+                        id: "opt_after_first_unlock",
+                        label: "After First Unlock (AES-256-GCM)",
+                        description: "Keeps payloads AES-GCM encrypted at rest while enabling seamless background delta catch-up.",
+                        recommended: true
+                    ),
+                    DecisionOption(
+                        id: "opt_complete_strict",
+                        label: "Strict Complete Protection",
+                        description: "Blocks all disk reads/writes when locked; defers background sync until unlock.",
+                        recommended: false
+                    ),
+                ],
+                multiSelect: false,
+                allowCustomText: true,
+                status: "pending",
+                createdAt: nowMs - 45_000
+            ),
+        ]
+
+        let failedJobs: [FailedJob] = [
+            FailedJob(
+                jobId: "job_fail_01",
+                runId: "run_win_01",
+                sessionId: "sess_qa_matrix",
+                botId: "bot_qa",
+                nodeId: "node_win_gpu",
+                sessionTitle: "Cross-OS E2E Regression Matrix",
+                errorText: "NODE_OFFLINE: Win11 Workstation missed 3 consecutive heartbeats during Playwright smoke.",
+                finishedAt: nowMs - 600_000,
+                createdAt: nowMs - 650_000
+            ),
+        ]
+
+        let pendingDrafts: [SkillDraftSummary] = [
+            SkillDraftSummary(
+                id: "draft_ios_tap",
+                kind: "invariant",
+                sourceSession: showcaseSessionId,
+                title: "Guard AVAudioEngine input format before installTap",
+                contentMd: "Always assert channelCount > 0 && sampleRate > 0 before calling inputNode.installTap on iOS Simulator.",
+                status: "proposed",
+                sourceBotName: "Architect",
+                createdAt: nowMs - 1_200_000
+            ),
+        ]
+
+        let inbox = InboxPayload(
+            generatedAt: nowMs,
+            pendingApprovals: approvals,
+            pendingDecisions: decisions,
+            pendingDrafts: pendingDrafts,
+            pendingTakeovers: [],
+            pendingTerminalAttention: [],
+            offlineNodes: [nodes[2]],
+            failedJobs: failedJobs
+        )
+
+        let showcaseMarkdown = """
+        ## Reliability Audit & Calm Precision Summary
+
+        Completed the full transport, cache, and UI v2 pass across `NousCore` and `NousApp`.
+
+        ### Verification Matrix
+
+        | Subsystem | Before | After | Status |
+        | :--- | :--- | :--- | :---: |
+        | Relay Outbound E2EE | Unstructured `Task {}` race | Synchronous FIFO queue | Verified |
+        | WS Reconnect | Dropped permanently | Capped backoff `1s..30s` | Verified |
+        | SQLite Cache | Per-call open/close | Persistent + `BEGIN IMMEDIATE` | Verified |
+        | Privacy Shield | Blurred Face ID prompts | `.background` only | Fixed |
+
+        ### Key Transport Fix
+
+        ```swift
+        // Strictly serialize encrypted frames in actor order
+        private func enqueueOutboundText(_ text: String) {
+            guard let task = wsTask else { return }
+            outboundQueue.enqueue(
+                text,
+                sender: { frameText in
+                    try await task.send(.string(frameText))
+                },
+                onFailure: { [weak self] error in
+                    await self?.handleDisconnect(reason: error.localizedDescription, revoked: false)
+                }
+            )
+        }
+        ```
+
+        > Relay-to-Direct hot-switches now migrate `/ws/ui` seamlessly without flashing offline.
+
+        - [x] Pre-validate `PairingQrPayload.exp` before dialing
+        - [x] Preserve `latestPlan` across `view=mobile` delta sync
+        - [ ] Complete final Simulator screenshot review
+        """
+
+        let showcaseEvents: [SessionEvent] = [
+            SessionEvent(
+                seq: 1,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "user_msg",
+                payload: .object(["text": .string("Audit NousCore transport reliability and upgrade the iOS conversation renderer to Calm Precision v2.")]),
+                createdAt: nowMs - 300_000
+            ),
+            SessionEvent(
+                seq: 2,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "thinking",
+                payload: .object(["text": .string("Checking RelayTransport send ordering, SmartRouter hot-switch callback, and EncryptedCacheStore transaction boundaries. The biggest risk is unstructured Task{} around wsTask.send after cipher.encrypt increments seq.")]),
+                createdAt: nowMs - 280_000
+            ),
+            SessionEvent(
+                seq: 3,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "subagent_spawn",
+                payload: .object(["subagentId": .string("sub_1"), "role": .string("Transport Auditor")]),
+                createdAt: nowMs - 270_000
+            ),
+            SessionEvent(
+                seq: 4,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "subagent_done",
+                payload: .object(["subagentId": .string("sub_1"), "role": .string("Transport Auditor"), "status": .string("completed")]),
+                createdAt: nowMs - 250_000
+            ),
+            SessionEvent(
+                seq: 5,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_start",
+                payload: .object(["toolCallId": .string("tc_1"), "name": .string("read_file"), "summary": .string("RelayTransport.swift")]),
+                createdAt: nowMs - 240_000
+            ),
+            SessionEvent(
+                seq: 6,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_end",
+                payload: .object(["toolCallId": .string("tc_1"), "name": .string("read_file"), "durationMs": .number(42), "output": .string("Read 731 lines of RelayTransport.swift")]),
+                createdAt: nowMs - 239_000
+            ),
+            SessionEvent(
+                seq: 7,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_start",
+                payload: .object(["toolCallId": .string("tc_2"), "name": .string("edit_file"), "summary": .string("Add OutboundTextSendQueue & coalesced connectTask")]),
+                createdAt: nowMs - 230_000
+            ),
+            SessionEvent(
+                seq: 8,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_end",
+                payload: .object(["toolCallId": .string("tc_2"), "name": .string("edit_file"), "durationMs": .number(118), "output": .string("Applied 3 edits cleanly")]),
+                createdAt: nowMs - 229_000
+            ),
+            SessionEvent(
+                seq: 9,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_start",
+                payload: .object(["toolCallId": .string("tc_3"), "name": .string("edit_file"), "summary": .string("SyncEngine backoff reconnect & plan preservation")]),
+                createdAt: nowMs - 220_000
+            ),
+            SessionEvent(
+                seq: 10,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_end",
+                payload: .object(["toolCallId": .string("tc_3"), "name": .string("edit_file"), "durationMs": .number(95), "output": .string("Applied backoff + hot-switch migration")]),
+                createdAt: nowMs - 219_000
+            ),
+            SessionEvent(
+                seq: 11,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_start",
+                payload: .object(["toolCallId": .string("tc_4"), "name": .string("edit_file"), "summary": .string("EncryptedCacheStore persistent SQLite + BEGIN IMMEDIATE")]),
+                createdAt: nowMs - 210_000
+            ),
+            SessionEvent(
+                seq: 12,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_end",
+                payload: .object(["toolCallId": .string("tc_4"), "name": .string("edit_file"), "durationMs": .number(84), "output": .string("SQLite transactions verified")]),
+                createdAt: nowMs - 209_000
+            ),
+            SessionEvent(
+                seq: 13,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_start",
+                payload: .object(["toolCallId": .string("tc_5"), "name": .string("write_file"), "summary": .string("MarkdownBlockParser.swift & CodeSyntaxTokenizer")]),
+                createdAt: nowMs - 200_000
+            ),
+            SessionEvent(
+                seq: 14,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_end",
+                payload: .object(["toolCallId": .string("tc_5"), "name": .string("write_file"), "durationMs": .number(63), "output": .string("Created MarkdownBlockParser.swift")]),
+                createdAt: nowMs - 199_000
+            ),
+            SessionEvent(
+                seq: 15,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_start",
+                payload: .object(["toolCallId": .string("tc_6"), "name": .string("run_command"), "summary": .string("swift test --filter NousCoreTests")]),
+                createdAt: nowMs - 190_000
+            ),
+            SessionEvent(
+                seq: 16,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "tool_end",
+                payload: .object(["toolCallId": .string("tc_6"), "name": .string("run_command"), "durationMs": .number(1380), "output": .string("Executed 24 tests, with 0 failures")]),
+                createdAt: nowMs - 188_000
+            ),
+            SessionEvent(
+                seq: 17,
+                sessionId: showcaseSessionId,
+                turnIndex: 1,
+                generation: 1,
+                kind: "assistant_final",
+                payload: .object(["finalText": .string(showcaseMarkdown)]),
+                createdAt: nowMs - 170_000
+            ),
+        ]
+
+        let cronJobs: [CronJobRecord] = [
+            CronJobRecord(
+                id: "cron_ci_wakeup",
+                name: "CI Matrix Status Check",
+                scheduleMode: "once",
+                cronExpr: "",
+                runAt: nowMs + 900_000,
+                kind: "turn",
+                botId: "bot_qa",
+                sessionId: "sess_qa_matrix",
+                enabled: true,
+                createdAt: nowMs - 1_800_000
+            ),
+            CronJobRecord(
+                id: "cron_nightly_distill",
+                name: "Nightly Friction Distill",
+                scheduleMode: "recurring",
+                cronExpr: "0 2 * * *",
+                timezone: "UTC",
+                kind: "compaction",
+                botId: "bot_research",
+                enabled: true,
+                lastRunAt: nowMs - 43_200_000,
+                createdAt: nowMs - 86_400_000 * 7
+            ),
+        ]
+
+        let catalog: [ProviderCatalogEntry] = [
+            ProviderCatalogEntry(
+                id: "codex-acp",
+                label: "OpenAI Codex",
+                defaultModel: "gpt-5.4",
+                models: [
+                    ProviderModelOption(id: "gpt-5.4", label: "GPT-5.4", contextWindowTokens: 200_000),
+                    ProviderModelOption(id: "gpt-5.4-mini", label: "GPT-5.4 Mini", contextWindowTokens: 200_000),
+                ]
+            ),
+            ProviderCatalogEntry(
+                id: "claude-acp",
+                label: "Anthropic Claude",
+                defaultModel: "claude-sonnet-4-5",
+                models: [
+                    ProviderModelOption(id: "claude-opus-4-5", label: "Claude Opus 4.5", contextWindowTokens: 200_000),
+                    ProviderModelOption(id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", contextWindowTokens: 200_000),
+                ]
+            ),
+        ]
+
+        let pairedDevices: [ClientDeviceRecord] = [
+            ClientDeviceRecord(
+                deviceId: hubHome.deviceId,
+                label: "Nous iPhone 17 Pro",
+                platform: "ios",
+                fingerprint: hubHome.deviceFingerprint,
+                scopes: ["mobile:read", "mobile:write"],
+                status: "active",
+                pairedAt: nowMs - 86_400_000 * 3,
+                lastSeenAt: nowMs - 5_000
+            ),
+            ClientDeviceRecord(
+                deviceId: "dev_ipad_studio",
+                label: "Studio iPad",
+                platform: "ios",
+                fingerprint: String(repeating: "e", count: 64),
+                scopes: ["mobile:read", "mobile:write"],
+                status: "active",
+                pairedAt: nowMs - 86_400_000 * 9,
+                lastSeenAt: nowMs - 7_200_000
+            ),
+        ]
+
+        let snapshot = CachedHubSnapshot(
+            latestSyncSeq: 418,
+            bots: bots,
+            nodes: nodes,
+            projects: projects,
+            workstreams: workstreams,
+            sessions: sessions,
+            inbox: inbox,
+            savedAtMs: nowMs
+        )
+
+        let targetTab: CockpitTab
+        var targetSessionId: String? = nil
+        switch route {
+        case .needsYou, .settings, .pairing, .voice, .onboarding:
+            targetTab = .needsYou
+        case .sessions:
+            targetTab = .sessions
+        case .conversation:
+            targetTab = .sessions
+            targetSessionId = showcaseSessionId
+        case .fleet:
+            targetTab = .fleet
+        }
+
+        store.loadShowcaseState(
+            hubs: [hubHome, hubWork],
+            activeHubId: hubHome.id,
+            connectionStatus: ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: "http://192.168.1.42:8788"),
+            snapshot: snapshot,
+            eventsBySessionId: [showcaseSessionId: showcaseEvents],
+            cronJobs: cronJobs,
+            providerCatalog: catalog,
+            pairedDevices: pairedDevices,
+            selectedTab: targetTab,
+            selectedSessionId: targetSessionId
+        )
+    }
+}
+#endif

@@ -7,8 +7,16 @@ public enum CockpitTab: Int, CaseIterable, Sendable {
     case fleet = 2
 }
 
+public enum AppAppearanceMode: String, Codable, Sendable, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+}
+
 /// Top-level `@MainActor @Observable` store managing multiple paired Hubs, active Hub sync state,
-/// QR device pairing, deep-link navigation, privacy shield / memoryOnly purge, and preferences.
+/// QR device pairing, deep-link navigation, privacy shield / memoryOnly purge, artifact fetching, and preferences.
 @MainActor
 @Observable
 public final class MultiHubStore: SyncEngineDelegate {
@@ -16,6 +24,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     private static let activeHubKey = "nous.ios.activeHubId.v1"
     private static let voiceReleaseToSendKey = "nous.ios.voice.releaseToSend.v1"
     private static let requireFaceIdKey = "nous.ios.security.requireFaceIdHardL2.v1"
+    private static let appearanceModeKey = "nous.ios.ui.appearanceMode.v1"
 
     public private(set) var hubs: [HubProfile] = []
     public var activeHubId: String?
@@ -25,14 +34,21 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     public private(set) var connectionStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
     public private(set) var activeSessionEvents: [SessionEvent] = []
+    public private(set) var hasMoreSessionEvents: Bool = false
+    public private(set) var isLoadingEarlierEvents: Bool = false
     public private(set) var streamingText: String = ""
     public private(set) var streamingThinking: String = ""
     public private(set) var activeTurnStartedAtMs: Int64?
     public private(set) var lastErrorMessage: String?
     public private(set) var revokedNotice: String?
     public private(set) var isSyncing: Bool = false
+    public private(set) var cronJobs: [CronJobRecord] = []
+    public private(set) var providerCatalog: [ProviderCatalogEntry] = []
+    public private(set) var pairedDevices: [ClientDeviceRecord] = []
     /// Populated when a `nous://pair?v=1&data=...` deep link opens the app (e.g. from native iOS Camera).
     public var pendingPairingUri: String?
+    /// True when booted via `#if DEBUG -nous-showcase` so connectActiveHub() does not overwrite fixture state.
+    public private(set) var isShowcaseMode: Bool = false
 
     public var voiceReleaseToSend: Bool {
         didSet { userDefaults.set(voiceReleaseToSend, forKey: Self.voiceReleaseToSendKey) }
@@ -42,12 +58,18 @@ public final class MultiHubStore: SyncEngineDelegate {
         didSet { userDefaults.set(requireFaceIdForHardL2, forKey: Self.requireFaceIdKey) }
     }
 
+    public var appearanceMode: AppAppearanceMode {
+        didSet { userDefaults.set(appearanceMode.rawValue, forKey: Self.appearanceModeKey) }
+    }
+
     private let keychain: KeychainStore
     private let cacheStore: EncryptedCacheStore
     private let biometricGuard: BiometricGuard
     private let userDefaults: UserDefaults
     private var activeEngine: SyncEngine?
     private var backgroundEnteredAt: Date?
+    private let artifactCache = NSCache<NSString, NSData>()
+    private var showcaseEventsBySessionId: [String: [SessionEvent]] = [:]
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -63,12 +85,69 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.requireFaceIdForHardL2 = userDefaults.object(forKey: Self.requireFaceIdKey) == nil
             ? true
             : userDefaults.bool(forKey: Self.requireFaceIdKey)
+        if let rawAppearance = userDefaults.string(forKey: Self.appearanceModeKey),
+           let parsed = AppAppearanceMode(rawValue: rawAppearance) {
+            self.appearanceMode = parsed
+        } else {
+            self.appearanceMode = .system
+        }
+        artifactCache.countLimit = 48
+        artifactCache.totalCostLimit = 48 * 1024 * 1024
         loadPersistedHubs()
     }
 
     public var activeHub: HubProfile? {
         guard let id = activeHubId else { return hubs.first }
         return hubs.first(where: { $0.id == id }) ?? hubs.first
+    }
+
+    public func clearError() {
+        lastErrorMessage = nil
+    }
+
+    public func clearRevokedNotice() {
+        revokedNotice = nil
+    }
+
+    // MARK: - Deterministic Showcase Hydration (`#if DEBUG -nous-showcase`)
+
+    public func loadShowcaseState(
+        hubs: [HubProfile],
+        activeHubId: String?,
+        connectionStatus: ConnectionStatus,
+        snapshot: CachedHubSnapshot,
+        eventsBySessionId: [String: [SessionEvent]],
+        cronJobs: [CronJobRecord] = [],
+        providerCatalog: [ProviderCatalogEntry] = [],
+        pairedDevices: [ClientDeviceRecord] = [],
+        selectedTab: CockpitTab = .needsYou,
+        selectedSessionId: String? = nil,
+        streamingText: String = "",
+        streamingThinking: String = ""
+    ) {
+        self.isShowcaseMode = true
+        self.hubs = hubs
+        self.activeHubId = activeHubId ?? hubs.first?.id
+        self.connectionStatus = connectionStatus
+        self.snapshot = snapshot
+        self.showcaseEventsBySessionId = eventsBySessionId
+        self.cronJobs = cronJobs
+        self.providerCatalog = providerCatalog
+        self.pairedDevices = pairedDevices
+        self.selectedTab = selectedTab
+        self.selectedSessionId = selectedSessionId
+        if let sid = selectedSessionId {
+            self.activeSessionEvents = eventsBySessionId[sid] ?? []
+            self.activeTurnStartedAtMs = snapshot.sessions.first(where: { $0.id == sid })?.activeTurnStartedAt
+        } else {
+            self.activeSessionEvents = []
+            self.activeTurnStartedAtMs = nil
+        }
+        self.streamingText = streamingText
+        self.streamingThinking = streamingThinking
+        self.hasMoreSessionEvents = selectedSessionId != nil
+        self.lastErrorMessage = nil
+        self.revokedNotice = nil
     }
 
     // MARK: - Persistence (Non-Secret Hub Metadata Only)
@@ -82,6 +161,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     private func savePersistedHubs() {
+        guard !isShowcaseMode else { return }
         if let encoded = try? JSONEncoder().encode(hubs) {
             userDefaults.set(encoded, forKey: Self.hubsStorageKey)
         }
@@ -96,6 +176,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func pairHub(payload: PairingQrPayload, deviceLabel: String = "Nous iOS") async throws -> HubProfile {
+        // Pre-validate expiry BEFORE dialing any Hub endpoint
+        try payload.validateNotExpired()
+
         let identity = NousIdentity()
         let signatureB64 = try identity.signDevicePairing(
             ticket: payload.ticket,
@@ -137,10 +220,25 @@ public final class MultiHubStore: SyncEngineDelegate {
                 if (200..<300).contains(res.status) {
                     pairResponse = try res.decode(PairDeviceResponse.self)
                     break
+                } else if res.status == 401 {
+                    // Distinguish pre-auth pairing ticket rejection from post-auth device revocation
+                    let detail = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw HubTransportError.httpError(
+                        status: 401,
+                        body: detail.isEmpty
+                            ? "Pairing ticket is invalid or expired. Generate a fresh QR code on your Hub."
+                            : "Pairing ticket rejected: \(detail)"
+                    )
                 } else {
                     let detail = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     attemptDiagnostics.append("\(urlString) (HTTP \(res.status)\(detail.isEmpty ? "" : ": \(detail.prefix(120))"))")
                 }
+            } catch let err as HubTransportError {
+                await direct.close()
+                if case .httpError(let status, _) = err, status == 401 {
+                    throw err
+                }
+                attemptDiagnostics.append("\(urlString) (\(err.localizedDescription))")
             } catch {
                 await direct.close()
                 attemptDiagnostics.append("\(urlString) (\(error.localizedDescription))")
@@ -179,6 +277,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         hubs.removeAll(where: { $0.id == hubId })
         hubs.insert(profile, at: 0)
         activeHubId = hubId
+        isShowcaseMode = false
         savePersistedHubs()
 
         await connectActiveHub()
@@ -192,14 +291,18 @@ public final class MultiHubStore: SyncEngineDelegate {
         activeHubId = hubId
         selectedSessionId = nil
         activeSessionEvents = []
+        hasMoreSessionEvents = false
         streamingText = ""
         streamingThinking = ""
         activeTurnStartedAtMs = nil
+        artifactCache.removeAllObjects()
         savePersistedHubs()
+        guard !isShowcaseMode else { return }
         await connectActiveHub()
     }
 
     public func connectActiveHub() async {
+        guard !isShowcaseMode else { return }
         if let engine = activeEngine {
             activeEngine = nil
             await engine.stop()
@@ -239,6 +342,7 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         do {
             try await engine.start()
+            Task { await self.refreshAuxiliaryData() }
         } catch {
             lastErrorMessage = error.localizedDescription
             connectionStatus = ConnectionStatus(badge: .offline)
@@ -246,6 +350,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func refreshActiveHub() async {
+        guard !isShowcaseMode else { return }
         guard let engine = activeEngine else {
             await connectActiveHub()
             return
@@ -255,8 +360,22 @@ public final class MultiHubStore: SyncEngineDelegate {
         do {
             try await engine.refreshDelta()
             lastErrorMessage = nil
+            await refreshAuxiliaryData()
         } catch {
             lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func refreshAuxiliaryData() async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        if let jobs = try? await engine.fetchCronJobs() {
+            self.cronJobs = jobs
+        }
+        if let catalog = try? await engine.fetchProviderModels() {
+            self.providerCatalog = catalog
+        }
+        if let devices = try? await engine.fetchDevices() {
+            self.pairedDevices = devices
         }
     }
 
@@ -281,36 +400,55 @@ public final class MultiHubStore: SyncEngineDelegate {
         if policy == .memoryOnly {
             try? await cacheStore.clearCache(hubId: hubId)
         }
-        if activeHubId == hubId {
+        if activeHubId == hubId && !isShowcaseMode {
             await connectActiveHub()
         }
     }
 
+    public func updateCacheTtlDays(_ ttlDays: Int, for hubId: String) {
+        guard let idx = hubs.firstIndex(where: { $0.id == hubId }) else { return }
+        hubs[idx].cacheTtlDays = max(1, min(90, ttlDays))
+        savePersistedHubs()
+    }
+
     public func clearCache(for hubId: String) async {
         try? await cacheStore.clearCache(hubId: hubId)
-        if activeHubId == hubId {
+        artifactCache.removeAllObjects()
+        if activeHubId == hubId && !isShowcaseMode {
             activeSessionEvents = []
         }
     }
 
     /// Invoked when app transitions to background/inactive or returns to active.
+    /// Ensures active connection + delta refresh for ALL storage policies on foreground return.
     public func handleScenePhaseChanged(isActive: Bool) {
+        guard !isShowcaseMode else { return }
         if !isActive {
-            backgroundEnteredAt = Date()
+            if backgroundEnteredAt == nil {
+                backgroundEnteredAt = Date()
+            }
         } else {
-            if let entered = backgroundEnteredAt,
-               Date().timeIntervalSince(entered) > 300,
-               activeHub?.storagePolicy == .memoryOnly {
-                Task {
+            let elapsed = backgroundEnteredAt.map { Date().timeIntervalSince($0) } ?? 0
+            backgroundEnteredAt = nil
+            guard activeHub != nil else { return }
+
+            Task {
+                if elapsed > 300, activeHub?.storagePolicy == .memoryOnly {
                     if let hid = activeHubId {
                         await cacheStore.clearMemoryCache(hubId: hid)
                     }
                     self.snapshot = CachedHubSnapshot()
                     self.activeSessionEvents = []
+                }
+                if self.activeEngine == nil || self.connectionStatus.badge == .offline {
+                    await self.connectActiveHub()
+                } else {
                     await self.refreshActiveHub()
                 }
+                if let sid = self.selectedSessionId {
+                    await self.refreshOpenSessionEvents(sid)
+                }
             }
-            backgroundEnteredAt = nil
         }
     }
 
@@ -346,16 +484,30 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     // MARK: - Session & Inbox Actions
 
-    public func openSession(_ sessionId: String) async {
+    public func openSession(_ sessionId: String, forceFullReload: Bool = false) async {
+        let isSwitchingSession = (selectedSessionId != sessionId)
         selectedSessionId = sessionId
-        streamingText = ""
-        streamingThinking = ""
+        if isSwitchingSession || forceFullReload {
+            streamingText = ""
+            streamingThinking = ""
+            hasMoreSessionEvents = false
+        }
+
+        if isShowcaseMode {
+            activeSessionEvents = showcaseEventsBySessionId[sessionId] ?? []
+            activeTurnStartedAtMs = snapshot.sessions.first(where: { $0.id == sessionId })?.activeTurnStartedAt
+            hasMoreSessionEvents = !activeSessionEvents.isEmpty
+            return
+        }
 
         guard let engine = activeEngine else { return }
         await engine.setActiveSession(sessionId)
 
-        let cached = await engine.loadCachedEvents(sessionId: sessionId)
-        if !cached.isEmpty {
+        let cached = forceFullReload ? [] : await engine.loadCachedEvents(sessionId: sessionId)
+        // Always replace activeSessionEvents immediately when switching sessions (never show previous session's events!)
+        if isSwitchingSession || forceFullReload {
+            activeSessionEvents = cached
+        } else if !cached.isEmpty && activeSessionEvents.isEmpty {
             activeSessionEvents = cached
         }
 
@@ -364,17 +516,19 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
 
         do {
-            let afterSeq = cached.last?.seq
+            let afterSeq = forceFullReload ? nil : cached.last?.seq
             let res = try await engine.fetchSessionEvents(sessionId: sessionId, afterSeq: afterSeq)
+            guard selectedSessionId == sessionId else { return }
             if afterSeq != nil {
-                var bySeq = Dictionary(uniqueKeysWithValues: activeSessionEvents.map { ($0.seq, $0) })
+                var bySeq = Dictionary(uniqueKeysWithValues: activeSessionEvents.filter { $0.seq > 0 }.map { ($0.seq, $0) })
                 for e in res.events { bySeq[e.seq] = e }
                 activeSessionEvents = bySeq.values.sorted(by: { $0.seq < $1.seq })
             } else {
                 activeSessionEvents = res.events
             }
+            hasMoreSessionEvents = res.hasMore
             activeTurnStartedAtMs = res.activeTurnStartedAt ?? res.session?.activeTurnStartedAt
-            if let thinking = res.liveThinking {
+            if let thinking = res.liveThinking, !thinking.isEmpty {
                 streamingThinking = thinking
             }
         } catch {
@@ -382,40 +536,268 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    public func startNewSession(botId: String, title: String? = nil, initialPrompt: String? = nil) async {
+    /// Quietly fetches any missed events for an already-open session without clearing streaming buffers.
+    private func refreshOpenSessionEvents(_ sessionId: String) async {
+        guard !isShowcaseMode, let engine = activeEngine, selectedSessionId == sessionId else { return }
+        let afterSeq = activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).max()
+        if let res = try? await engine.fetchSessionEvents(sessionId: sessionId, afterSeq: afterSeq) {
+            guard selectedSessionId == sessionId else { return }
+            if afterSeq != nil {
+                var bySeq = Dictionary(uniqueKeysWithValues: activeSessionEvents.filter { $0.seq > 0 }.map { ($0.seq, $0) })
+                for e in res.events { bySeq[e.seq] = e }
+                activeSessionEvents = bySeq.values.sorted(by: { $0.seq < $1.seq })
+            } else {
+                activeSessionEvents = res.events
+            }
+            hasMoreSessionEvents = res.hasMore
+        }
+    }
+
+    public func loadEarlierSessionEvents(sessionId: String) async {
+        guard !isLoadingEarlierEvents, hasMoreSessionEvents else { return }
+        if isShowcaseMode {
+            hasMoreSessionEvents = false
+            return
+        }
+        guard let engine = activeEngine else { return }
+        guard let earliestSeq = activeSessionEvents.filter({ $0.seq > 0 }).map(\.seq).min(), earliestSeq > 1 else {
+            hasMoreSessionEvents = false
+            return
+        }
+        isLoadingEarlierEvents = true
+        defer { isLoadingEarlierEvents = false }
+        do {
+            let res = try await engine.fetchSessionEvents(sessionId: sessionId, beforeSeq: earliestSeq, limit: 60)
+            guard selectedSessionId == sessionId else { return }
+            var bySeq = Dictionary(uniqueKeysWithValues: activeSessionEvents.map { ($0.seq, $0) })
+            for e in res.events { bySeq[e.seq] = e }
+            activeSessionEvents = bySeq.values.sorted(by: { $0.seq < $1.seq })
+            hasMoreSessionEvents = res.hasMore
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func startNewSession(
+        botId: String,
+        title: String? = nil,
+        projectId: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
+        initialPrompt: String? = nil
+    ) async {
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let newId = "sess_demo_\(Int.random(in: 100...999))"
+            let bot = snapshot.bots.first(where: { $0.id == botId })
+            let created = SessionSummary(
+                id: newId,
+                botId: botId,
+                nodeId: bot?.defaultNodeId ?? "node_mac",
+                title: title ?? initialPrompt.map { String($0.prefix(48)) } ?? "New Session",
+                projectId: projectId,
+                provider: bot?.defaultProvider ?? "codex-acp",
+                model: model ?? bot?.defaultModel ?? "gpt-5.4",
+                effort: effort ?? bot?.defaultEffort,
+                status: "idle",
+                derivedState: .idle,
+                firstUserPreview: initialPrompt,
+                createdAt: nowMs,
+                updatedAt: nowMs
+            )
+            snapshot.sessions.insert(created, at: 0)
+            if let prompt = initialPrompt, !prompt.isEmpty {
+                showcaseEventsBySessionId[newId] = [
+                    SessionEvent(
+                        seq: 1,
+                        sessionId: newId,
+                        turnIndex: 1,
+                        generation: 1,
+                        kind: "user_msg",
+                        payload: .object(["text": .string(prompt)]),
+                        createdAt: nowMs
+                    )
+                ]
+            }
+            selectedTab = .sessions
+            await openSession(newId)
+            return
+        }
+
         guard let engine = activeEngine else { return }
         do {
-            let created = try await engine.createSession(botId: botId, title: title)
+            let created = try await engine.createSession(
+                botId: botId,
+                title: title,
+                projectId: projectId,
+                model: model,
+                effort: effort
+            )
             selectedTab = .sessions
             await openSession(created.id)
             if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-                _ = try await engine.submitTurn(sessionId: created.id, prompt: prompt)
-                await openSession(created.id)
+                await sendTurnOrSteer(sessionId: created.id, text: prompt)
             }
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func updateSession(
+        sessionId: String,
+        title: String? = nil,
+        pinned: Bool? = nil,
+        archived: Bool? = nil,
+        includeSubtree: Bool? = nil
+    ) async {
+        if isShowcaseMode {
+            if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                if let title { snapshot.sessions[idx].title = title }
+                if let pinned { snapshot.sessions[idx].pinned = pinned }
+                if let archived { snapshot.sessions[idx].archived = archived }
+            }
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            _ = try await engine.updateSession(
+                sessionId: sessionId,
+                title: title,
+                pinned: pinned,
+                archived: archived,
+                includeSubtree: includeSubtree
+            )
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteSession(sessionId: String) async {
+        if isShowcaseMode {
+            snapshot.sessions.removeAll(where: { $0.id == sessionId })
+            if selectedSessionId == sessionId { selectedSessionId = nil }
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            try await engine.deleteSession(sessionId: sessionId)
+            if selectedSessionId == sessionId {
+                selectedSessionId = nil
+                activeSessionEvents = []
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func fetchArchivePreview(sessionId: String) async -> ArchiveLeakGuardSummary {
+        if isShowcaseMode {
+            let s = snapshot.sessions.first(where: { $0.id == sessionId })
+            let wakeups = s?.pendingWakeupsCount ?? 0
+            let delegations = s?.activeDelegationsCount ?? 0
+            return ArchiveLeakGuardSummary(
+                hasRisks: wakeups > 0 || delegations > 0,
+                pendingWakeupsCount: wakeups,
+                pendingDecisionsCount: 0,
+                activeDelegationsCount: delegations,
+                pendingApprovalsCount: 0
+            )
+        }
+        guard let engine = activeEngine else { return ArchiveLeakGuardSummary() }
+        return (try? await engine.fetchArchivePreview(sessionId: sessionId)) ?? ArchiveLeakGuardSummary()
+    }
+
+    public func switchSessionModel(
+        sessionId: String,
+        provider: String? = nil,
+        model: String,
+        effort: String? = nil
+    ) async {
+        if isShowcaseMode {
+            if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                if let provider { snapshot.sessions[idx].provider = provider }
+                snapshot.sessions[idx].model = model
+                snapshot.sessions[idx].effort = effort
+            }
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            _ = try await engine.switchSessionModel(sessionId: sessionId, provider: provider, model: model, effort: effort)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
     }
 
     public func sendTurnOrSteer(sessionId: String, text: String, artifacts: [ArtifactRef] = []) async {
-        guard let engine = activeEngine else { return }
         let isRunning = snapshot.sessions.first(where: { $0.id == sessionId })?.isActiveTurn ?? false
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        // Insert optimistic user bubble immediately WITHOUT wiping early WS streaming deltas
+        let optimisticId = "optimistic-\(UUID().uuidString)"
+        let nextSeq = (activeSessionEvents.map(\.seq).max() ?? 0) + 1
+        var payloadObj: [String: JSONValue] = ["text": .string(text)]
+        if !artifacts.isEmpty {
+            payloadObj["artifacts"] = .array(artifacts.map { art in
+                var dict: [String: JSONValue] = [
+                    "artifactId": .string(art.artifactId),
+                    "mime": .string(art.mime),
+                    "byteSize": .number(Double(art.byteSize)),
+                    "sha256": .string(art.sha256),
+                ]
+                if let fn = art.filename { dict["filename"] = .string(fn) }
+                if let url = art.downloadUrl { dict["downloadUrl"] = .string(url) }
+                return .object(dict)
+            })
+        }
+        let optimisticEvent = SessionEvent(
+            seq: nextSeq,
+            eventId: optimisticId,
+            sessionId: sessionId,
+            turnIndex: (snapshot.sessions.first(where: { $0.id == sessionId })?.turnCount ?? 0) + 1,
+            generation: 1,
+            kind: isRunning ? "user_steer" : "user_msg",
+            payload: .object(payloadObj),
+            createdAt: nowMs
+        )
+        if selectedSessionId == sessionId {
+            activeSessionEvents.append(optimisticEvent)
+        }
+
+        if isShowcaseMode {
+            showcaseEventsBySessionId[sessionId, default: []].append(optimisticEvent)
+            return
+        }
+
+        guard let engine = activeEngine else { return }
         do {
             if isRunning {
                 try await engine.steerSession(sessionId: sessionId, text: text, artifacts: artifacts)
             } else {
                 streamingText = ""
                 streamingThinking = ""
-                activeTurnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                activeTurnStartedAtMs = nowMs
                 _ = try await engine.submitTurn(sessionId: sessionId, prompt: text, artifacts: artifacts)
             }
-            await openSession(sessionId)
+            // Do NOT call openSession() here — it would wipe early streamingText arriving over WS!
+            try? await engine.refreshDelta()
         } catch {
+            // Roll back optimistic bubble on failure
+            activeSessionEvents.removeAll(where: { $0.eventId == optimisticId })
             lastErrorMessage = error.localizedDescription
         }
     }
 
     public func cancelSession(_ sessionId: String) async {
+        if isShowcaseMode {
+            streamingText = ""
+            streamingThinking = ""
+            activeTurnStartedAtMs = nil
+            return
+        }
         guard let engine = activeEngine else { return }
         do {
             try await engine.cancelSession(sessionId: sessionId)
@@ -426,16 +808,38 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func rollbackAndEdit(sessionId: String, targetTurnIndex: Int) async {
+        if isShowcaseMode {
+            activeSessionEvents.removeAll(where: { $0.turnIndex > targetTurnIndex })
+            showcaseEventsBySessionId[sessionId] = activeSessionEvents
+            streamingText = ""
+            streamingThinking = ""
+            activeTurnStartedAtMs = nil
+            return
+        }
         guard let engine = activeEngine else { return }
         do {
             try await engine.rollbackSession(sessionId: sessionId, targetTurnIndex: targetTurnIndex, chatOnly: true)
-            await openSession(sessionId)
+            await openSession(sessionId, forceFullReload: true)
         } catch {
             lastErrorMessage = error.localizedDescription
         }
     }
 
     public func resolveApproval(_ approval: ApprovalRequest, decision: ApprovalDecision) async {
+        if isShowcaseMode {
+            let remaining = snapshot.inbox.pendingApprovals.filter { $0.approvalId != approval.approvalId }
+            snapshot.inbox = InboxPayload(
+                generatedAt: snapshot.inbox.generatedAt,
+                pendingApprovals: remaining,
+                pendingDecisions: snapshot.inbox.pendingDecisions,
+                pendingDrafts: snapshot.inbox.pendingDrafts,
+                pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                offlineNodes: snapshot.inbox.offlineNodes,
+                failedJobs: snapshot.inbox.failedJobs
+            )
+            return
+        }
         guard let engine = activeEngine else { return }
         do {
             try await engine.resolveApproval(
@@ -450,6 +854,20 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func answerDecision(_ decision: DecisionRequest, optionIds: [String], customText: String?) async {
+        if isShowcaseMode {
+            let remaining = snapshot.inbox.pendingDecisions.filter { $0.id != decision.id }
+            snapshot.inbox = InboxPayload(
+                generatedAt: snapshot.inbox.generatedAt,
+                pendingApprovals: snapshot.inbox.pendingApprovals,
+                pendingDecisions: remaining,
+                pendingDrafts: snapshot.inbox.pendingDrafts,
+                pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                offlineNodes: snapshot.inbox.offlineNodes,
+                failedJobs: snapshot.inbox.failedJobs
+            )
+            return
+        }
         guard let engine = activeEngine else { return }
         do {
             try await engine.answerDecision(
@@ -463,7 +881,45 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    public func dismissDecision(_ decision: DecisionRequest, reason: String? = nil) async {
+        if isShowcaseMode {
+            let remaining = snapshot.inbox.pendingDecisions.filter { $0.id != decision.id }
+            snapshot.inbox = InboxPayload(
+                generatedAt: snapshot.inbox.generatedAt,
+                pendingApprovals: snapshot.inbox.pendingApprovals,
+                pendingDecisions: remaining,
+                pendingDrafts: snapshot.inbox.pendingDrafts,
+                pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                offlineNodes: snapshot.inbox.offlineNodes,
+                failedJobs: snapshot.inbox.failedJobs
+            )
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            try await engine.dismissDecision(decisionId: decision.id, reason: reason)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     public func retryFailedJob(_ job: FailedJob) async {
+        if isShowcaseMode {
+            let remaining = snapshot.inbox.failedJobs.filter { $0.jobId != job.jobId }
+            snapshot.inbox = InboxPayload(
+                generatedAt: snapshot.inbox.generatedAt,
+                pendingApprovals: snapshot.inbox.pendingApprovals,
+                pendingDecisions: snapshot.inbox.pendingDecisions,
+                pendingDrafts: snapshot.inbox.pendingDrafts,
+                pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                offlineNodes: snapshot.inbox.offlineNodes,
+                failedJobs: remaining
+            )
+            return
+        }
         guard let engine = activeEngine else { return }
         do {
             try await engine.retryFailedJob(jobId: job.jobId)
@@ -473,9 +929,79 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    public func dismissFailedJob(_ job: FailedJob) async {
+        if isShowcaseMode {
+            let remaining = snapshot.inbox.failedJobs.filter { $0.jobId != job.jobId }
+            snapshot.inbox = InboxPayload(
+                generatedAt: snapshot.inbox.generatedAt,
+                pendingApprovals: snapshot.inbox.pendingApprovals,
+                pendingDecisions: snapshot.inbox.pendingDecisions,
+                pendingDrafts: snapshot.inbox.pendingDrafts,
+                pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                offlineNodes: snapshot.inbox.offlineNodes,
+                failedJobs: remaining
+            )
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            try await engine.dismissFailedJob(jobId: job.jobId)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func runCronJob(_ job: CronJobRecord) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.runCronJob(id: job.id)
+            await refreshAuxiliaryData()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteCronJob(_ job: CronJobRecord) async {
+        if isShowcaseMode {
+            cronJobs.removeAll(where: { $0.id == job.id })
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            try await engine.deleteCronJob(id: job.id)
+            cronJobs.removeAll(where: { $0.id == job.id })
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     public func searchSessions(query: String) async -> [SessionSearchHit] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        if isShowcaseMode {
+            return snapshot.sessions.compactMap { s in
+                let title = s.displayTitle
+                let preview = s.lastMessagePreview ?? s.firstUserPreview ?? ""
+                if title.localizedCaseInsensitiveContains(q) || preview.localizedCaseInsensitiveContains(q) {
+                    return SessionSearchHit(
+                        sessionId: s.id,
+                        botId: s.botId,
+                        sessionTitle: title,
+                        turnIndex: max(1, s.turnCount),
+                        role: "assistant",
+                        snippet: preview.isEmpty ? title : preview,
+                        content: preview
+                    )
+                }
+                return nil
+            }
+        }
         guard let engine = activeEngine else { return [] }
-        return (try? await engine.searchSessions(query: query)) ?? []
+        return (try? await engine.searchSessions(query: q)) ?? []
     }
 
     public func uploadAttachment(data: Data, mimeType: String, sessionId: String?, filename: String?) async throws -> ArtifactRef {
@@ -483,6 +1009,7 @@ public final class MultiHubStore: SyncEngineDelegate {
             throw HubTransportError.disconnected("No active Hub connection")
         }
         let res = try await engine.uploadAttachment(data: data, mimeType: mimeType, sessionId: sessionId, filename: filename)
+        artifactCache.setObject(data as NSData, forKey: res.artifact.id as NSString, cost: data.count)
         return ArtifactRef(
             artifactId: res.artifact.id,
             mime: res.artifact.mimeType,
@@ -491,6 +1018,19 @@ public final class MultiHubStore: SyncEngineDelegate {
             filename: filename,
             downloadUrl: res.downloadUrl
         )
+    }
+
+    /// Loads raw artifact data via `HubTransport` (with in-memory `NSCache`), ensuring images render over BOTH Direct LAN and E2EE Relay.
+    public func fetchArtifactData(artifactId: String, downloadUrl: String? = nil) async throws -> Data {
+        if let cached = artifactCache.object(forKey: artifactId as NSString) {
+            return cached as Data
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("No active Hub connection")
+        }
+        let data = try await engine.fetchArtifactData(artifactId: artifactId, downloadUrl: downloadUrl)
+        artifactCache.setObject(data as NSData, forKey: artifactId as NSString, cost: data.count)
+        return data
     }
 
     public func fetchPushChannel() async throws -> DevicePushGetResponse {
@@ -540,10 +1080,24 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func syncEngineDidReceiveDurableEvent(_ event: SessionEvent) {
         guard event.sessionId == selectedSessionId else { return }
-        if event.kind == "assistant_final" || event.kind == "error" {
+        if event.kind == "assistant_final" || event.kind == "error" || event.kind == "cancelled" || event.kind == "rollback" {
             streamingText = ""
             streamingThinking = ""
             activeTurnStartedAtMs = nil
+        }
+        if event.kind == "rollback" {
+            Task { await self.openSession(event.sessionId, forceFullReload: true) }
+            return
+        }
+        // Replace optimistic user bubble when the matching durable user_msg/user_steer arrives
+        if event.kind == "user_msg" || event.kind == "user_steer" {
+            if let optIdx = activeSessionEvents.firstIndex(where: {
+                ($0.eventId?.hasPrefix("optimistic-") == true)
+                    && $0.kind == event.kind
+                    && $0.textContent == event.textContent
+            }) {
+                activeSessionEvents.remove(at: optIdx)
+            }
         }
         if !activeSessionEvents.contains(where: { $0.id == event.id }) {
             activeSessionEvents.append(event)
