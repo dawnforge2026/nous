@@ -121,6 +121,8 @@ export const MobilePushEventKindSchema = z.enum([
   "turn_failed",
   "approval_req",
   "decision_requested",
+  "browser_takeover_req",
+  "terminal_attention_opened",
 ]);
 export type MobilePushEventKind = z.infer<typeof MobilePushEventKindSchema>;
 
@@ -129,7 +131,43 @@ export const DEFAULT_MOBILE_PUSH_EVENTS: MobilePushEventKind[] = [
   "turn_failed",
   "approval_req",
   "decision_requested",
+  "browser_takeover_req",
+  "terminal_attention_opened",
 ];
+
+export const MAX_MUTED_PUSH_SESSIONS = 200;
+
+export const PushQuietHoursSchema = z.object({
+  enabled: z.boolean().default(false),
+  startHour: z.number().int().min(0).max(23),
+  startMinute: z.number().int().min(0).max(59),
+  endHour: z.number().int().min(0).max(23),
+  endMinute: z.number().int().min(0).max(59),
+  timezone: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .refine((tz) => {
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(0);
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Invalid IANA timezone"),
+  bypassHardL2: z.boolean().default(true),
+});
+export type PushQuietHours = z.infer<typeof PushQuietHoursSchema>;
+
+export const DevicePushPreferencesSchema = z.object({
+  quietHours: PushQuietHoursSchema.nullable().optional(),
+  mutedSessionIds: z
+    .array(z.string().trim().min(1).max(128))
+    .max(MAX_MUTED_PUSH_SESSIONS)
+    .optional(),
+});
+export type DevicePushPreferences = z.infer<typeof DevicePushPreferencesSchema>;
 
 export const UpsertDevicePushChannelInputSchema = z
   .object({
@@ -144,6 +182,11 @@ export const UpsertDevicePushChannelInputSchema = z
       .regex(/^[a-zA-Z][a-zA-Z0-9+.-]{0,31}$/, "Invalid deepLinkScheme")
       .optional(),
     enabled: z.boolean().optional(),
+    quietHours: PushQuietHoursSchema.nullable().optional(),
+    mutedSessionIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(MAX_MUTED_PUSH_SESSIONS)
+      .optional(),
   })
   .superRefine((val, ctx) => {
     if ((val.provider === "bark" || val.provider === "webhook") && val.endpointUrl) {
@@ -191,9 +234,39 @@ export const DevicePushChannelSummarySchema = z.object({
   events: z.array(MobilePushEventKindSchema),
   deepLinkScheme: z.string().min(1),
   enabled: z.boolean(),
+  quietHours: PushQuietHoursSchema.nullable(),
+  mutedSessionIds: z.array(z.string().min(1)),
   updatedAt: z.number().int().positive(),
 });
 export type DevicePushChannelSummary = z.infer<typeof DevicePushChannelSummarySchema>;
+
+export const MuteDevicePushSessionInputSchema = z.object({
+  sessionId: z.string().trim().min(1).max(128),
+  muted: z.boolean(),
+});
+export type MuteDevicePushSessionInput = z.infer<typeof MuteDevicePushSessionInputSchema>;
+
+export const UpdateClientDeviceInputSchema = z
+  .object({
+    label: z.string().trim().min(1).max(160).optional(),
+    scopes: z.array(ClientDeviceScopeSchema).min(1).optional(),
+  })
+  .refine((val) => val.label !== undefined || val.scopes !== undefined, {
+    message: "At least one of label or scopes must be provided",
+  });
+export type UpdateClientDeviceInput = z.infer<typeof UpdateClientDeviceInputSchema>;
+
+export const RotateDeviceTokenResponseSchema = z.object({
+  device: ClientDeviceRecordSchema,
+  deviceToken: z.string().min(1),
+});
+export type RotateDeviceTokenResponse = z.infer<typeof RotateDeviceTokenResponseSchema>;
+
+export const DeviceMeResponseSchema = z.object({
+  device: ClientDeviceRecordSchema,
+  push: DevicePushChannelSummarySchema.nullable(),
+});
+export type DeviceMeResponse = z.infer<typeof DeviceMeResponseSchema>;
 
 // ---------- E2EE Business Tunnel Multiplexer Contracts ----------
 

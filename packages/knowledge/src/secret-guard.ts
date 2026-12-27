@@ -75,7 +75,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
   },
   {
     label: "Nous API token",
-    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/i,
+    regex: /\bnous_(?:enroll_|dev_)?[a-f0-9]{16,}\b/i,
   },
   {
     label: "API key (sk-)",

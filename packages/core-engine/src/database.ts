@@ -12,8 +12,9 @@ import { applyMigrationV21 } from "./migrations/v21-external-delegations.js";
 import { applyMigrationV22 } from "./migrations/v22-session-completion-callbacks.js";
 import { applyMigrationV23 } from "./migrations/v23-steer-recovery.js";
 import { applyMigrationV24 } from "./migrations/v24-mobile-devices-and-sync.js";
+import { applyMigrationV25 } from "./migrations/v25-device-push-preferences.js";
 
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 25;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -852,6 +853,8 @@ export class CoreDatabase {
     applyMigrationV23(this.db);
     // Idempotent v24 migration: client_devices, sync_changelog, device_push_channels for mobile clients
     applyMigrationV24(this.db);
+    // Idempotent v25 migration: device_push_channels.preferences_json for quiet hours & muted sessions
+    applyMigrationV25(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

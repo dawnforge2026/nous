@@ -9,6 +9,7 @@ export * from "./migrations/v21-external-delegations.js";
 export * from "./migrations/v22-session-completion-callbacks.js";
 export * from "./migrations/v23-steer-recovery.js";
 export * from "./migrations/v24-mobile-devices-and-sync.js";
+export * from "./migrations/v25-device-push-preferences.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

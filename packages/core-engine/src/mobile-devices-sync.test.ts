@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyMigrationV23,
   applyMigrationV24,
+  applyMigrationV25,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -15,15 +16,15 @@ import {
 
 const SAMPLE_PEM = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----";
 
-describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_push_channels", () => {
-  it("boots fresh DB at SCHEMA_VERSION 24 and upgrades cleanly from v22 and both v23 variants with zero FK violations", () => {
+describe("@nous/core-engine SQLite v25: client_devices, sync_changelog & device_push_channels", () => {
+  it("boots fresh DB at SCHEMA_VERSION 25 and upgrades cleanly from v22, v23 variants, and v24 with zero FK violations", () => {
     const fresh = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(24);
+      expect(SCHEMA_VERSION).toBe(25);
       const meta = fresh.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("24");
+      expect(meta.value).toBe("25");
       expect(fresh.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
       const tables = (
@@ -35,11 +36,16 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
       expect(tables).toContain("client_devices");
       expect(tables).toContain("sync_changelog");
       expect(tables).toContain("device_push_channels");
+
+      const pushCols = (
+        fresh.db.prepare("PRAGMA table_info(device_push_channels)").all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(pushCols).toContain("preferences_json");
     } finally {
       fresh.close();
     }
 
-    // Standalone v22 -> v23 -> v24 idempotency & FK check
+    // Standalone v22 -> v23 -> v24 -> v25 idempotency & FK check
     const legacy = new DatabaseSync(":memory:");
     try {
       legacy.exec("PRAGMA foreign_keys = ON;");
@@ -50,15 +56,21 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
       applyMigrationV23(legacy); // 2nd call must be 100% idempotent
       applyMigrationV24(legacy);
       applyMigrationV24(legacy); // 2nd call must be 100% idempotent
+      applyMigrationV25(legacy);
+      applyMigrationV25(legacy); // 2nd call must be 100% idempotent
+      const cols = (
+        legacy.prepare("PRAGMA table_info(device_push_channels)").all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(cols).toContain("preferences_json");
       expect(legacy.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       legacy.close();
     }
 
     // Real file-backed v23 upgrade tests:
-    // (a) existing v23 DB with steer recovery only (from main) -> upgrades cleanly to v24
-    // (b) existing v23 DB with mobile tables only (from feat/ios-native-app) -> upgrades cleanly to v24
-    const dir = mkdtempSync(join(tmpdir(), "nous-v24-upgrade-"));
+    // (a) existing v23 DB with steer recovery only (from main) -> upgrades cleanly to v25
+    // (b) existing v23 DB with mobile tables only (from feat/ios-native-app) -> upgrades cleanly to v25
+    const dir = mkdtempSync(join(tmpdir(), "nous-v25-upgrade-"));
     try {
       for (const variant of ["main-v23", "mobile-v23"] as const) {
         const dbPath = join(dir, `${variant}.sqlite`);
@@ -78,7 +90,7 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
           const ver = upgraded.db
             .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
             .get() as { value: string };
-          expect(ver.value).toBe("24");
+          expect(ver.value).toBe("25");
           const upgradedTables = (
             upgraded.db
               .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -88,6 +100,10 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
           expect(upgradedTables).toContain("client_devices");
           expect(upgradedTables).toContain("sync_changelog");
           expect(upgradedTables).toContain("device_push_channels");
+          const pushCols = (
+            upgraded.db.prepare("PRAGMA table_info(device_push_channels)").all() as Array<{ name: string }>
+          ).map((c) => c.name);
+          expect(pushCols).toContain("preferences_json");
           expect(upgraded.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         } finally {
           upgraded.close();
@@ -142,20 +158,76 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
       // Partial update preserves stored secrets when omitted
       const updatedSummary = orch.upsertDevicePushChannel(dev.deviceId, {
         provider: "bark",
-        events: ["approval_req", "decision_requested"],
+        events: ["approval_req", "decision_requested", "browser_takeover_req", "terminal_attention_opened"],
+        quietHours: {
+          enabled: true,
+          startHour: 23,
+          startMinute: 0,
+          endHour: 7,
+          endMinute: 30,
+          timezone: "Asia/Shanghai",
+          bypassHardL2: true,
+        },
+        mutedSessionIds: ["sess_1", "sess_1", "sess_2"],
       });
       expect(updatedSummary.hasDeviceKeyOrToken).toBe(true);
       expect(updatedSummary.hasEncryptionKey).toBe(true);
-      expect(updatedSummary.events).toEqual(["approval_req", "decision_requested"]);
+      expect(updatedSummary.events).toEqual([
+        "approval_req",
+        "decision_requested",
+        "browser_takeover_req",
+        "terminal_attention_opened",
+      ]);
+      expect(updatedSummary.quietHours).toEqual({
+        enabled: true,
+        startHour: 23,
+        startMinute: 0,
+        endHour: 7,
+        endMinute: 30,
+        timezone: "Asia/Shanghai",
+        bypassHardL2: true,
+      });
+      expect(updatedSummary.mutedSessionIds).toEqual(["sess_1", "sess_2"]);
+
+      // Toggle per-session mute via setDevicePushSessionMuted
+      const afterMute = orch.setDevicePushSessionMuted(dev.deviceId, "sess_3", true);
+      expect(afterMute.mutedSessionIds).toEqual(["sess_1", "sess_2", "sess_3"]);
+      const afterUnmute = orch.setDevicePushSessionMuted(dev.deviceId, "sess_2", false);
+      expect(afterUnmute.mutedSessionIds).toEqual(["sess_1", "sess_3"]);
+
+      // Update device metadata & rotate token while preserving deviceId + push preferences
+      const renamed = orch.updateClientDevice(dev.deviceId, {
+        label: "Renamed iPhone",
+        scopes: ["full", "admin"],
+      });
+      expect(renamed?.label).toBe("Renamed iPhone");
+      expect(renamed?.scopes).toEqual(["full", "admin"]);
+
+      const rotatedRawToken = "nous_dev_secret_token_beta_002";
+      const rotated = orch.rotateClientDeviceToken(
+        dev.deviceId,
+        hashClientDeviceToken(rotatedRawToken),
+      );
+      expect(rotated?.deviceId).toBe(dev.deviceId);
+      expect(orch.authenticateClientDeviceByTokenHash(hashClientDeviceToken(rawToken))).toBeNull();
+      expect(
+        orch.authenticateClientDeviceByTokenHash(hashClientDeviceToken(rotatedRawToken))?.deviceId,
+      ).toBe(dev.deviceId);
+      expect(orch.getDevicePushChannelSummary(dev.deviceId)?.mutedSessionIds).toEqual([
+        "sess_1",
+        "sess_3",
+      ]);
 
       // Active channel appears in event lookup
       expect(orch.listEnabledDevicePushChannelsForEvent("approval_req")).toHaveLength(1);
+      expect(orch.listEnabledDevicePushChannelsForEvent("browser_takeover_req")).toHaveLength(1);
+      expect(orch.listEnabledDevicePushChannelsForEvent("terminal_attention_opened")).toHaveLength(1);
       expect(orch.listEnabledDevicePushChannelsForEvent("turn_completed")).toHaveLength(0);
 
       // Revoking device disables push channel & blocks token auth immediately
       const revoked = orch.revokeClientDevice(dev.deviceId);
       expect(revoked?.status).toBe("revoked");
-      expect(orch.authenticateClientDeviceByTokenHash(hashClientDeviceToken(rawToken))).toBeNull();
+      expect(orch.authenticateClientDeviceByTokenHash(hashClientDeviceToken(rotatedRawToken))).toBeNull();
       expect(orch.listEnabledDevicePushChannelsForEvent("approval_req")).toHaveLength(0);
       expect(orch.getDevicePushChannelSummary(dev.deviceId)?.enabled).toBe(false);
 

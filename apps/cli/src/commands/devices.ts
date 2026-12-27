@@ -5,6 +5,8 @@ import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers
  * - `nous devices list [--status all|active|revoked]`
  * - `nous devices pair-ticket [--ttl <15..300>] [--hub-name <name>] [--scopes <csv>]`
  * - `nous devices revoke <deviceId>`
+ * - `nous devices rotate-token --device <deviceId>`
+ * - `nous devices mute-session --device <deviceId> --session <sessionId> [--unmute]`
  */
 export function registerDevicesCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -59,6 +61,41 @@ export function registerDevicesCommands(ctx: CliContext): void {
       const res = await hubApi(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
         method: "POST",
       });
+      printOut(res, g.json);
+    });
+
+  devicesCmd
+    .command("rotate-token")
+    .description("Atomically rotate a paired device's bearer token (immediately invalidating the old token)")
+    .requiredOption("--device <deviceId>", "Paired device ID")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const deviceId = String(opts.device ?? "").trim();
+      const res = await hubApi(`/api/v1/devices/${encodeURIComponent(deviceId)}/rotate-token`, {
+        method: "POST",
+      });
+      printOut(res, g.json);
+    });
+
+  devicesCmd
+    .command("mute-session")
+    .description("Mute or unmute mobile push notifications for a specific session on a paired device")
+    .requiredOption("--device <deviceId>", "Paired device ID")
+    .requiredOption("--session <sessionId>", "Session ID to mute or unmute")
+    .option("--unmute", "Unmute push notifications for this session", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const deviceId = String(opts.device ?? "").trim();
+      const sessionId = String(opts.session ?? "").trim();
+      const muted = !Boolean(opts.unmute);
+      const res = await hubApi(
+        `/api/v1/devices/${encodeURIComponent(deviceId)}/push/mute-session`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ sessionId, muted }),
+        },
+      );
       printOut(res, g.json);
     });
 }

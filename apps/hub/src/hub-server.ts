@@ -116,10 +116,24 @@ import {
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
 import {
+  APNS_JWT_CACHE_TTL_MS,
+  APNS_PRODUCTION_BASE_URL,
+  APNS_SANDBOX_BASE_URL,
+  createApnsJwt,
+  NodeHttp2ApnsProvider,
+  resolveApnsProviderConfigFromEnv,
+  type ApnsJwtResult,
+  type NodeHttp2ApnsProviderConfig,
+} from "./services/apns-provider.js";
+import {
   buildMobilePushDeepLink,
   encryptBarkPayloadAes256Cbc,
+  isHardL2ApprovalPayload,
+  isInQuietHours,
   MobilePushService,
   type ApnsPushProvider,
+  type ApnsPushSendResult,
+  type DispatchPushOptions,
   type MobilePushDeliveryResult,
   type MobilePushPayload,
 } from "./services/mobile-push.js";
@@ -173,10 +187,14 @@ import { attachWsUpgradeRouter } from "./ws/upgrade-router.js";
 // Preserve 100% of named value, class, function, constant, interface, and type exports
 export {
   AnomalyService,
+  APNS_JWT_CACHE_TTL_MS,
+  APNS_PRODUCTION_BASE_URL,
+  APNS_SANDBOX_BASE_URL,
   BrowserLeaseRegistry,
   buildMobilePushDeepLink,
   classifyDesktopCuaError,
   compareSemver,
+  createApnsJwt,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
@@ -191,6 +209,8 @@ export {
   HubHookRegistry,
   inspectNodeUpgradeTransport,
   isDisallowedUpdateIp,
+  isHardL2ApprovalPayload,
+  isInQuietHours,
   isLoopbackBindHost,
   isLoopbackRemoteAddress,
   isUnderRemoteRoot,
@@ -198,17 +218,22 @@ export {
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
   MobilePushService,
+  NodeHttp2ApnsProvider,
   NodeNotConnectedError,
   NodeRpcError,
   normalizeBrowserAllowedDomains,
   normalizeRemotePath,
   parseSafeUpdateEndpointUrl,
   RelayTunnelService,
+  resolveApnsProviderConfigFromEnv,
   scanFederationOutboundDlp,
+  type ApnsJwtResult,
   type ApnsPushProvider,
+  type ApnsPushSendResult,
   type ControlAuthHeaders,
   type ControlAuthResult,
   type DesktopCuaMaterializedScreenshot,
+  type DispatchPushOptions,
   type EnrichedAgentAnomaly,
   type EnrichedBrowserTakeover,
   type EnrichedSkillDraft,
@@ -227,6 +252,7 @@ export {
   type LocalObserverHookHandler,
   type MobilePushDeliveryResult,
   type MobilePushPayload,
+  type NodeHttp2ApnsProviderConfig,
   type NodeTransportSecurityInfo,
   type ObserverHookHandlerContext,
   type RegisteredHookSummary,
@@ -826,9 +852,18 @@ export class HubServer {
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
+    const resolvedApnsProvider: ApnsPushProvider | undefined =
+      opts.apnsProvider ??
+      (opts.apnsConfig
+        ? new NodeHttp2ApnsProvider(opts.apnsConfig)
+        : (() => {
+            const envApns = resolveApnsProviderConfigFromEnv();
+            return envApns ? new NodeHttp2ApnsProvider(envApns) : undefined;
+          })());
     services.mobilePush = new MobilePushService(this.ctx, {
       fetchImpl: opts.pushFetch,
-      apnsProvider: opts.apnsProvider,
+      apnsProvider: resolvedApnsProvider,
+      now: opts.pushNow,
     });
     services.relayTunnel = new RelayTunnelService(
       this.ctx,
@@ -1331,6 +1366,10 @@ export class HubServer {
   }
 
   // ---------- Delegated Public API Methods ----------
+
+  public flushMobilePush(): Promise<void> {
+    return this.ctx.services.mobilePush.flushPending();
+  }
 
   public isNodeConnected(nodeId: string): boolean {
     return this.rawNodeBridge.isNodeConnected(nodeId);
