@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Bot,
+  Columns2,
   FolderGit2,
   Globe,
   Inbox,
@@ -36,7 +37,8 @@ import {
   type WorkstreamSearchMatchSource,
   type WorkstreamSummary,
 } from "../lib/api.js";
-import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
+import { formatShortcut, inspectorShortcutLabel, isMacOS } from "../lib/platform.js";
+import { dispatchOpenSplitSession } from "../hooks/useCockpitNavigation.js";
 import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
 import {
   ShortcutCheatSheetModal,
@@ -121,6 +123,8 @@ export interface CommandPaletteProps {
   inboxCount: number;
   pendingTakeoverCount?: number;
   onSelectSession: (sessionId: string, turnIndex?: number) => void;
+  /** Optional handler to open a session in Dual-Pane Split View (Alt+Enter or split button). */
+  onOpenSessionInSplit?: (sessionId: string) => void;
   onSelectBot: (botId: string) => void;
   onSelectProject: (projectId: string) => void;
   onSelectWorkstream?: (workstreamId: string) => void;
@@ -285,6 +289,7 @@ export function CommandPalette({
   inboxCount,
   pendingTakeoverCount = 0,
   onSelectSession,
+  onOpenSessionInSplit,
   onSelectBot,
   onSelectProject,
   onSelectWorkstream,
@@ -490,6 +495,16 @@ export function CommandPalette({
     fn();
   };
 
+  const openInSplit = (sessionId: string) => {
+    closeAfter(() => {
+      if (onOpenSessionInSplit) {
+        onOpenSessionInSplit(sessionId);
+      } else {
+        dispatchOpenSplitSession(sessionId);
+      }
+    });
+  };
+
   const applyScopePrefix = (prefix: ">" | "@" | "#") => {
     const next = `${prefix} ${cleanQuery}`.trimStart();
     setQuery(next);
@@ -500,6 +515,18 @@ export function CommandPalette({
     if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
       userNavigatedRef.current = true;
       return;
+    }
+    if (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      const selectedItem = dialogRef.current?.querySelector<HTMLElement>(
+        '[cmdk-item][aria-selected="true"]',
+      );
+      const splitSid = selectedItem?.getAttribute("data-session-id")?.trim();
+      if (splitSid) {
+        e.preventDefault();
+        e.stopPropagation();
+        openInSplit(splitSid);
+        return;
+      }
     }
     if (e.key === "Tab" && dialogRef.current) {
       const focusables = getFocusableElements(dialogRef.current);
@@ -694,6 +721,7 @@ export function CommandPalette({
                         <Command.Item
                           key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
                           value={ftsItemValue(hit, idx)}
+                          data-session-id={hit.sessionId}
                           onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
                         >
                           <div style={{ minWidth: 0, flex: 1 }}>
@@ -732,17 +760,33 @@ export function CommandPalette({
                           </div>
                           <div
                             style={{
-                              display: "flex",
-                              flexDirection: "column",
-                              alignItems: "flex-end",
-                              gap: 2,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
                               flexShrink: 0,
                               fontSize: 11,
                               color: "var(--text-muted)",
                             }}
                           >
-                            {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
-                            <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                            <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2 }}>
+                              {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
+                              <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`cmdk-split-fts-${hit.sessionId}`}
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ width: 22, height: 22, padding: 0 }}
+                              title="在分屏对比中打开 (Alt+Enter)"
+                              aria-label={`在分屏中打开 ${title}`}
+                              onClick={(ev) => {
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                openInSplit(hit.sessionId);
+                              }}
+                            >
+                              <Columns2 size={12} />
+                            </button>
                           </div>
                         </Command.Item>
                       );
@@ -797,6 +841,7 @@ export function CommandPalette({
                         <Command.Item
                           key={sess.id}
                           value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
+                          data-session-id={sess.id}
                           onSelect={() => closeAfter(() => onSelectSession(sess.id))}
                         >
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -818,7 +863,7 @@ export function CommandPalette({
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
-                              gap: 8,
+                              gap: 6,
                               flexShrink: 0,
                               fontSize: 11,
                               color: "var(--text-muted)",
@@ -826,6 +871,21 @@ export function CommandPalette({
                           >
                             <span className="mono">{botName ?? sess.botId}</span>
                             <span>{formatRelativeTime(sess.updatedAt)}</span>
+                            <button
+                              type="button"
+                              data-testid={`cmdk-split-session-${sess.id}`}
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ width: 22, height: 22, padding: 0 }}
+                              title="在分屏对比中打开 (Alt+Enter)"
+                              aria-label={`在分屏中打开 ${title}`}
+                              onClick={(ev) => {
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                openInSplit(sess.id);
+                              }}
+                            >
+                              <Columns2 size={12} />
+                            </button>
                           </span>
                         </Command.Item>
                       );
@@ -1056,7 +1116,7 @@ export function CommandPalette({
                   </button>
                 </div>
                 <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span>↑↓ 选择 · ↵ 打开</span>
+                  <span>↑↓ 选择 · ↵ 打开 · {isMacOS() ? "⌥↵" : "Alt+↵"} 分屏</span>
                   <span>·</span>
                   <span>? 快捷键</span>
                 </span>

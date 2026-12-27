@@ -19,6 +19,7 @@ import type { BotHubSubTab } from "../views/BotHubView.js";
 export const OPEN_SPLIT_SESSION_EVENT = "nous:open-split-session";
 export const CLOSE_SPLIT_SESSION_EVENT = "nous:close-split-session";
 export const SPLIT_PANEL_RATIO_STORAGE_KEY = "nous.split.panelRatio.v1";
+export const SPLIT_SESSION_ID_STORAGE_KEY = "nous.split.sessionId.v1";
 export const SPLIT_VIEW_MIN_WIDTH_PX = 980;
 export const DEFAULT_SPLIT_PANEL_RATIO = 50;
 export const MIN_SPLIT_PANEL_RATIO = 30;
@@ -149,6 +150,30 @@ export function saveSplitPanelRatio(pct: number): void {
   }
 }
 
+export function readSavedSplitSessionId(): string | null {
+  if (typeof sessionStorage === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(SPLIT_SESSION_ID_STORAGE_KEY)?.trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSplitSessionId(sessionId: string | null): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    const clean = sessionId?.trim() || "";
+    if (clean) {
+      sessionStorage.setItem(SPLIT_SESSION_ID_STORAGE_KEY, clean);
+    } else {
+      sessionStorage.removeItem(SPLIT_SESSION_ID_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
 export function dispatchOpenSplitSession(sessionId: string): void {
   const trimmed = sessionId.trim();
   if (!trimmed || typeof window === "undefined") return;
@@ -253,6 +278,22 @@ export function useCockpitNavigation(params: {
   const [inspectorTerminalNodeId, setInspectorTerminalNodeId] = useState<string | undefined>(undefined);
   const [inspectorTerminalName, setInspectorTerminalName] = useState<string | null>(null);
   const [inspectorFilePath, setInspectorFilePath] = useState<string | null>(null);
+  const [inspectedSessionId, setInspectedSessionId] = useState<string | null>(null);
+  const [splitSessionId, setSplitSessionIdState] = useState<string | null>(() =>
+    readSavedSplitSessionId(),
+  );
+
+  const openSplitSession = useCallback((sessionId: string) => {
+    const clean = sessionId.trim();
+    if (!clean) return;
+    setSplitSessionIdState(clean);
+    saveSplitSessionId(clean);
+  }, []);
+
+  const closeSplitSession = useCallback(() => {
+    setSplitSessionIdState(null);
+    saveSplitSessionId(null);
+  }, []);
 
   const hasInitialRoutedRef = useRef(Boolean(initialHashRouteRef.current));
   const knowledgeDirtyRef = useRef(false);
@@ -435,15 +476,21 @@ export function useCockpitNavigation(params: {
       if (ctx?.filePath !== undefined) {
         setInspectorFilePath(ctx.filePath);
       }
+      if (ctx?.sessionId !== undefined) {
+        setInspectedSessionId(ctx.sessionId || null);
+      }
       openInspectorPanel();
     },
     [openInspectorPanel],
   );
 
   const handleOpenInspectorFile = useCallback(
-    (filePath: string) => {
+    (filePath: string, sessionId?: string) => {
       setInspectorFilePath(filePath);
       setInspectorTab("files");
+      if (sessionId !== undefined) {
+        setInspectedSessionId(sessionId || null);
+      }
       openInspectorPanel();
     },
     [openInspectorPanel],
@@ -503,6 +550,11 @@ export function useCockpitNavigation(params: {
     setInspectorTerminalName,
     inspectorFilePath,
     setInspectorFilePath,
+    inspectedSessionId,
+    setInspectedSessionId,
+    splitSessionId,
+    openSplitSession,
+    closeSplitSession,
     sessionInspectorOpenPrefRef,
     inspectorOpenRef,
     inspectorChildSessionIdRef,

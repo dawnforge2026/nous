@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Code2,
   Copy,
@@ -22,8 +23,10 @@ import {
   Loader2,
   Maximize,
   Maximize2,
+  MessageSquarePlus,
   Minimize2,
   RefreshCw,
+  Search,
   Server,
   X,
   ZoomIn,
@@ -42,6 +45,7 @@ import {
   type NodeSummary,
   type RepoFileEntry,
 } from "../../lib/api.js";
+import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
   buildVscodeRemoteSshUri,
   inferIsLocalNode,
@@ -61,6 +65,22 @@ import {
   MarkdownRenderer,
   parseClickableFileRef,
 } from "../MarkdownRenderer.js";
+import { dispatchInsertComposerQuote } from "../conversation/useConversationActions.js";
+import {
+  FILE_PREVIEW_EXTENSION_LANGUAGE_MAP,
+  FILE_PREVIEW_LINE_HEIGHT_PX,
+  FILE_PREVIEW_MAX_HIGHLIGHT_LINES,
+  FILE_PREVIEW_OVERSCAN_LINES,
+  computeVirtualizedLineWindow,
+  findMatchingSourceLines,
+  formatFileQuoteReference,
+  highlightSourceLines,
+  parseHighlightedHtmlToLineTokens,
+  resolveFileHighlightLanguage,
+  resolveNextLineSelection,
+  type HighlightedSourceToken,
+  type VirtualizedLineWindow,
+} from "./file-preview-helpers.js";
 import {
   getAncestorDirPaths,
   getPathBasename,
@@ -68,6 +88,22 @@ import {
   normalizeRepoRelPath,
   sortRepoEntries,
 } from "./helpers.js";
+
+export {
+  FILE_PREVIEW_EXTENSION_LANGUAGE_MAP,
+  FILE_PREVIEW_LINE_HEIGHT_PX,
+  FILE_PREVIEW_MAX_HIGHLIGHT_LINES,
+  FILE_PREVIEW_OVERSCAN_LINES,
+  computeVirtualizedLineWindow,
+  findMatchingSourceLines,
+  formatFileQuoteReference,
+  highlightSourceLines,
+  parseHighlightedHtmlToLineTokens,
+  resolveFileHighlightLanguage,
+  resolveNextLineSelection,
+  type HighlightedSourceToken,
+  type VirtualizedLineWindow,
+};
 
 export interface LineHighlightRange {
   startLine: number;
@@ -258,6 +294,8 @@ export interface InspectorFilesPaneProps {
   onConsumedRequestedFilePath: () => void;
   onOpenFile?: (filePath: string) => void;
   onOpenWebPreview?: (url: string) => void;
+  /** Optional handler invoked when quoting `#Lstart-Lend` into the active composer. */
+  onQuoteToChat?: (quoteText: string) => void;
 }
 
 function revokeBlobUrl(url: string | null): void {
@@ -303,6 +341,7 @@ export function InspectorFilesPane({
   onConsumedRequestedFilePath,
   onOpenFile,
   onOpenWebPreview,
+  onQuoteToChat,
 }: InspectorFilesPaneProps) {
   const [dirEntries, setDirEntries] = useState<Record<string, RepoFileEntry[]>>({});
   const [dirTruncated, setDirTruncated] = useState<Record<string, boolean>>({});
@@ -357,6 +396,19 @@ export function InspectorFilesPane({
   const [quickOpenInput, setQuickOpenInput] = useState("");
   const [copiedPath, setCopiedPath] = useState(false);
   const [openingApp, setOpeningApp] = useState<"vscode" | "default" | null>(null);
+
+  // Virtualized source viewport & Shift+Click range anchor & scoped in-file Cmd+F state
+  const [sourceScrollTop, setSourceScrollTop] = useState(0);
+  const [sourceViewportHeight, setSourceViewportHeight] = useState(480);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatchIdx, setFindMatchIdx] = useState(0);
+  const findIme = useImeCompositionGuard();
+
+  const paneContainerRef = useRef<HTMLDivElement | null>(null);
+  const sourceScrollRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const selectionAnchorLineRef = useRef<number | null>(null);
 
   const dirEntriesRef = useRef(dirEntries);
   dirEntriesRef.current = dirEntries;
@@ -705,6 +757,16 @@ export function InspectorFilesPane({
     return text.replace(/\r\n/g, "\n").split("\n");
   }, [preview]);
 
+  const detectedLanguage = useMemo(
+    () => resolveFileHighlightLanguage(preview?.path ?? selectedFilePath ?? ""),
+    [preview?.path, selectedFilePath],
+  );
+
+  const highlightedLines = useMemo(
+    () => highlightSourceLines(codeLines, detectedLanguage),
+    [codeLines, detectedLanguage],
+  );
+
   const effectiveHighlight = useMemo(
     () =>
       highlightRange
@@ -717,15 +779,120 @@ export function InspectorFilesPane({
     [highlightRange, codeLines.length],
   );
 
-  // Smoothly auto-scroll to highlighted `startLine` when source lines render
+  const findMatches = useMemo(
+    () => (findOpen ? findMatchingSourceLines(codeLines, findQuery) : []),
+    [findOpen, codeLines, findQuery],
+  );
+  const findMatchSet = useMemo(() => new Set(findMatches), [findMatches]);
+  const clampedFindIdx =
+    findMatches.length > 0 ? Math.max(0, Math.min(findMatchIdx, findMatches.length - 1)) : -1;
+  const activeFindLine = clampedFindIdx >= 0 ? (findMatches[clampedFindIdx] ?? null) : null;
+
+  const virtualWindow = useMemo(
+    () =>
+      computeVirtualizedLineWindow({
+        totalLines: codeLines.length,
+        scrollTop: sourceScrollTop,
+        viewportHeight: sourceViewportHeight,
+      }),
+    [codeLines.length, sourceScrollTop, sourceViewportHeight],
+  );
+
+  // Track source scroll container height for accurate virtualization windowing
+  useEffect(() => {
+    const el = sourceScrollRef.current;
+    if (!el) return;
+    if (el.clientHeight > 0) {
+      setSourceViewportHeight(el.clientHeight);
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight > 0) {
+        setSourceViewportHeight(el.clientHeight);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [active, preview?.path, markdownMode]);
+
+  // Reset scroll position, selection anchor & find match cursor when switching files
+  useEffect(() => {
+    selectionAnchorLineRef.current = highlightRange?.startLine ?? null;
+    setSourceScrollTop(0);
+    setFindMatchIdx(0);
+    if (sourceScrollRef.current && !highlightRange) {
+      sourceScrollRef.current.scrollTop = 0;
+    }
+  }, [preview?.path]);
+
+  useEffect(() => {
+    setFindMatchIdx(0);
+  }, [findQuery]);
+
+  const scrollSourceToLine = useCallback(
+    (lineNum: number, behavior: ScrollBehavior = "smooth") => {
+      if (lineNum < 1) return;
+      const container = sourceScrollRef.current;
+      if (!container) {
+        const rowEl = highlightedRowRef.current;
+        if (rowEl && typeof rowEl.scrollIntoView === "function") {
+          rowEl.scrollIntoView({ behavior, block: "center" });
+        }
+        return;
+      }
+      const vh = container.clientHeight || sourceViewportHeight || 480;
+      const targetTop = Math.max(
+        0,
+        (lineNum - 1) * FILE_PREVIEW_LINE_HEIGHT_PX - Math.round(vh / 3),
+      );
+      setSourceScrollTop(targetTop);
+      if (typeof container.scrollTo === "function") {
+        container.scrollTo({ top: targetTop, behavior });
+      } else {
+        container.scrollTop = targetTop;
+      }
+    },
+    [sourceViewportHeight],
+  );
+
+  // Smoothly auto-scroll to highlighted `startLine` when source lines render (works with virtualization!)
   useEffect(() => {
     if (!effectiveHighlight) return;
     if (preview?.kind === "markdown" && markdownMode === "rendered") return;
-    const rowEl = highlightedRowRef.current;
-    if (rowEl && typeof rowEl.scrollIntoView === "function") {
-      rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [effectiveHighlight, preview?.path, preview?.kind, markdownMode, codeLines.length]);
+    scrollSourceToLine(effectiveHighlight.startLine, "smooth");
+  }, [effectiveHighlight, preview?.path, preview?.kind, markdownMode, codeLines.length, scrollSourceToLine]);
+
+  // Scroll to active in-file find match
+  useEffect(() => {
+    if (!findOpen || activeFindLine === null) return;
+    scrollSourceToLine(activeFindLine, "smooth");
+  }, [findOpen, activeFindLine, scrollSourceToLine]);
+
+  // Scoped in-file Cmd/Ctrl+F when focus lives inside `[data-testid="inspector-files-pane"]`
+  useEffect(() => {
+    if (!active || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f") {
+        return;
+      }
+      const paneEl = paneContainerRef.current;
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (!paneEl || !activeEl || !paneEl.contains(activeEl)) return;
+      if (!preview || (preview.kind !== "text" && preview.kind !== "markdown")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (preview.kind === "markdown" && markdownMode === "rendered") {
+        setMarkdownMode("source");
+      }
+      setFindOpen(true);
+      window.requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [active, preview, markdownMode]);
 
   const handleToggleDir = useCallback(
     (dirPath: string) => {
@@ -790,6 +957,17 @@ export function InspectorFilesPane({
   );
 
   const displayFullPath = preview?.path ?? selectedFilePath ?? "";
+
+  const handleQuoteSelectionToChat = useCallback(() => {
+    if (!displayFullPath || !effectiveHighlight) return;
+    const quote = formatFileQuoteReference(displayFullPath, effectiveHighlight, cwd);
+    if (onQuoteToChat) {
+      onQuoteToChat(quote);
+    } else {
+      dispatchInsertComposerQuote(quote, sessionId);
+    }
+    toast.success(`已引用 ${quote} 到对话输入框`);
+  }, [displayFullPath, effectiveHighlight, cwd, onQuoteToChat, sessionId]);
 
   const handleCopyPath = useCallback(async () => {
     if (!displayFullPath) return;
@@ -1275,20 +1453,31 @@ export function InspectorFilesPane({
         </div>
       );
     }
+    const visibleSlice = codeLines.slice(virtualWindow.startIndex, virtualWindow.endIndex);
     return (
       <table
         className="mono"
         data-testid="file-preview-source-table"
+        data-language={detectedLanguage ?? "plain"}
+        data-highlighted-syntax={highlightedLines ? "true" : "false"}
+        data-total-lines={codeLines.length}
+        data-rendered-lines={visibleSlice.length}
         style={{
           width: "100%",
           borderCollapse: "collapse",
           fontSize: 12,
-          lineHeight: 1.55,
+          lineHeight: `${FILE_PREVIEW_LINE_HEIGHT_PX}px`,
           tabSize: 2,
         }}
       >
         <tbody>
-          {codeLines.map((line, idx) => {
+          {virtualWindow.topSpacerHeight > 0 && (
+            <tr aria-hidden="true" data-virtual-spacer="top">
+              <td colSpan={2} style={{ height: virtualWindow.topSpacerHeight, padding: 0, border: "none" }} />
+            </tr>
+          )}
+          {visibleSlice.map((line, relIdx) => {
+            const idx = virtualWindow.startIndex + relIdx;
             const lineNum = idx + 1;
             const isHighlighted = Boolean(
               effectiveHighlight &&
@@ -1296,24 +1485,45 @@ export function InspectorFilesPane({
                 lineNum <= effectiveHighlight.endLine,
             );
             const isStartRow = Boolean(effectiveHighlight && lineNum === effectiveHighlight.startLine);
+            const isFindMatch = findMatchSet.has(lineNum);
+            const isActiveFind = activeFindLine === lineNum;
+            const lineTokens = highlightedLines?.[idx];
+
             return (
               <tr
                 key={idx}
                 ref={isStartRow ? highlightedRowRef : undefined}
                 data-line={lineNum}
                 data-highlighted={isHighlighted ? "true" : "false"}
+                data-find-match={isFindMatch ? "true" : undefined}
+                data-find-active={isActiveFind ? "true" : undefined}
                 style={{
-                  background: isHighlighted
-                    ? "color-mix(in srgb, var(--accent-primary) 14%, transparent)"
-                    : undefined,
+                  height: FILE_PREVIEW_LINE_HEIGHT_PX,
+                  background: isActiveFind
+                    ? "color-mix(in srgb, var(--status-warn) 26%, transparent)"
+                    : isHighlighted
+                      ? "color-mix(in srgb, var(--accent-primary) 14%, transparent)"
+                      : isFindMatch
+                        ? "color-mix(in srgb, var(--status-warn) 12%, transparent)"
+                        : undefined,
                 }}
               >
                 <td
-                  onClick={() => setHighlightRange({ startLine: lineNum, endLine: lineNum })}
-                  title={`点击高亮第 ${lineNum} 行`}
+                  onClick={(e) => {
+                    const next = resolveNextLineSelection(
+                      effectiveHighlight,
+                      selectionAnchorLineRef.current,
+                      lineNum,
+                      e.shiftKey,
+                    );
+                    selectionAnchorLineRef.current = next.nextAnchor;
+                    setHighlightRange(next.range);
+                  }}
+                  title={`点击高亮第 ${lineNum} 行（Shift+点击选择行范围）`}
                   style={{
                     width: 1,
-                    minWidth: 40,
+                    minWidth: 44,
+                    height: FILE_PREVIEW_LINE_HEIGHT_PX,
                     padding: "0 10px 0 8px",
                     textAlign: "right",
                     verticalAlign: "top",
@@ -1336,17 +1546,42 @@ export function InspectorFilesPane({
                 </td>
                 <td
                   style={{
+                    height: FILE_PREVIEW_LINE_HEIGHT_PX,
                     padding: "0 12px",
                     whiteSpace: "pre",
                     color: "var(--text-primary)",
                     verticalAlign: "top",
                   }}
                 >
-                  {line || " "}
+                  {lineTokens !== undefined ? (
+                    <code
+                      className="hljs"
+                      style={{ background: "transparent", padding: 0, font: "inherit" }}
+                    >
+                      {lineTokens.length > 0
+                        ? lineTokens.map((tok, tokIdx) =>
+                            tok.className ? (
+                              <span key={tokIdx} className={tok.className}>
+                                {tok.text}
+                              </span>
+                            ) : (
+                              tok.text
+                            ),
+                          )
+                        : " "}
+                    </code>
+                  ) : (
+                    line || " "
+                  )}
                 </td>
               </tr>
             );
           })}
+          {virtualWindow.bottomSpacerHeight > 0 && (
+            <tr aria-hidden="true" data-virtual-spacer="bottom">
+              <td colSpan={2} style={{ height: virtualWindow.bottomSpacerHeight, padding: 0, border: "none" }} />
+            </tr>
+          )}
         </tbody>
       </table>
     );
@@ -1354,8 +1589,16 @@ export function InspectorFilesPane({
 
   return (
     <div
+      ref={paneContainerRef}
+      tabIndex={-1}
       data-testid="inspector-files-pane"
-      style={{ flex: 1, minHeight: 0, display: active ? "flex" : "none", flexDirection: "column" }}
+      style={{
+        flex: 1,
+        minHeight: 0,
+        display: active ? "flex" : "none",
+        flexDirection: "column",
+        outline: "none",
+      }}
     >
       {/* Top Breadcrumb & Universal Toolbar */}
       <div
@@ -1846,6 +2089,28 @@ export function InspectorFilesPane({
                       maxWidth: "100%",
                     }}
                   >
+                    {/* Compact Quote Line Range to Active Chat Composer */}
+                    {effectiveHighlight &&
+                      preview &&
+                      (preview.kind === "text" ||
+                        (preview.kind === "markdown" && markdownMode === "source")) && (
+                        <button
+                          type="button"
+                          data-testid="file-preview-quote-btn"
+                          className="ui-btn ui-btn-primary ui-btn-xs"
+                          onClick={handleQuoteSelectionToChat}
+                          title="将所选行范围作为 @path#Lstart-Lend 插入当前对话输入框"
+                          style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                        >
+                          <MessageSquarePlus size={11} />
+                          <span>
+                            {effectiveHighlight.startLine === effectiveHighlight.endLine
+                              ? `引用 #L${effectiveHighlight.startLine} 到对话`
+                              : `引用 #L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine} 到对话`}
+                          </span>
+                        </button>
+                      )}
+
                     {/* Markdown Rendered / Source Toggle */}
                     {preview?.kind === "markdown" && (
                       <div
@@ -2112,8 +2377,109 @@ export function InspectorFilesPane({
                   </div>
                 )}
 
+                {/* Scoped In-File Find Bar (Cmd/Ctrl+F inside InspectorFilesPane) */}
+                {findOpen && (preview?.kind === "text" || preview?.kind === "markdown") && (
+                  <div
+                    data-testid="file-preview-find-bar"
+                    role="search"
+                    aria-label="在当前文件中查找"
+                    style={{
+                      padding: "5px 10px",
+                      borderBottom: "1px solid var(--border-hairline)",
+                      background: "var(--bg-sidebar)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Search size={12.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                    <input
+                      ref={findInputRef}
+                      type="text"
+                      data-testid="file-preview-find-input"
+                      className="ui-input mono"
+                      value={findQuery}
+                      onChange={(e) => setFindQuery(e.target.value)}
+                      placeholder="在当前文件中查找..."
+                      aria-label="搜索文件内容"
+                      style={{ flex: 1, minWidth: 0, height: 24, padding: "0 8px", fontSize: 11.5 }}
+                      {...findIme.compositionProps}
+                      onKeyDown={(e) => {
+                        if (findIme.isImeEnterOrComposing(e)) return;
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setFindOpen(false);
+                          return;
+                        }
+                        if (e.key === "Enter" && findMatches.length > 0) {
+                          e.preventDefault();
+                          const delta = e.shiftKey ? -1 : 1;
+                          setFindMatchIdx(
+                            (prev) => (prev + delta + findMatches.length) % findMatches.length,
+                          );
+                        }
+                      }}
+                    />
+                    <span
+                      data-testid="file-preview-find-counter"
+                      className="mono"
+                      style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}
+                    >
+                      {findMatches.length > 0
+                        ? `${clampedFindIdx + 1} / ${findMatches.length}`
+                        : findQuery.trim()
+                          ? "0 / 0"
+                          : ""}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="file-preview-find-prev"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={findMatches.length === 0}
+                      onClick={() =>
+                        setFindMatchIdx(
+                          (prev) => (prev - 1 + findMatches.length) % findMatches.length,
+                        )
+                      }
+                      aria-label="上一处匹配"
+                      style={{ width: 22, padding: 0 }}
+                    >
+                      <ChevronUp size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="file-preview-find-next"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={findMatches.length === 0}
+                      onClick={() =>
+                        setFindMatchIdx((prev) => (prev + 1) % findMatches.length)
+                      }
+                      aria-label="下一处匹配"
+                      style={{ width: 22, padding: 0 }}
+                    >
+                      <ChevronDown size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="file-preview-find-close"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => setFindOpen(false)}
+                      aria-label="关闭文件查找"
+                      style={{ width: 22, padding: 0 }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
+
                 {/* Preview Body */}
                 <div
+                  ref={sourceScrollRef}
+                  onScroll={(e) => {
+                    const top = e.currentTarget.scrollTop;
+                    setSourceScrollTop(top);
+                  }}
                   style={{
                     flex: 1,
                     minHeight: 0,

@@ -22,6 +22,8 @@ import {
   isSessionTurnActive,
   mergeReloadedSessionEvents,
 } from "../../lib/rollback-ux.js";
+import { useSessionLiveStream } from "../../lib/live-stream-store.js";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
 import {
   evaluateLiveRolloverEvent,
@@ -38,8 +40,10 @@ export interface UseConversationStreamParams {
   hubUrl: string;
   session: SessionSummary;
   childSessions: SessionSummary[];
-  liveText: string;
-  liveThinking: string;
+  /** Optional explicit override (when omitted, subscribed per-session from `liveStreamStore`). */
+  liveText?: string;
+  /** Optional explicit override (when omitted, subscribed per-session from `liveStreamStore`). */
+  liveThinking?: string;
   /** Optional terminal durable events hydrated directly from `/ws/ui` before HTTP catch-up resolves. */
   liveDurableEvents?: readonly DurableEventRecord[];
   eventTick: number;
@@ -48,6 +52,7 @@ export interface UseConversationStreamParams {
   highlightTurnIndex?: number | null;
   rolloverSegments?: SessionSummary[];
   liveStepUsage?: LiveStepUsage | null;
+  liveStreamRate?: LiveStreamRateSnapshot | null;
   liveRolloverEvent?: LiveRolloverEvent | null;
   onConsumeLiveRollover?: () => void;
   onSeamlessSessionRollover?: (
@@ -473,15 +478,16 @@ export function useConversationStream({
   hubUrl,
   session,
   childSessions,
-  liveText,
-  liveThinking,
-  liveDurableEvents,
+  liveText: liveTextProp,
+  liveThinking: liveThinkingProp,
+  liveDurableEvents: liveDurableEventsProp,
   eventTick,
   lastEventSessionId,
   reconnectTick,
   highlightTurnIndex = null,
   rolloverSegments,
-  liveStepUsage = null,
+  liveStepUsage: liveStepUsageProp,
+  liveStreamRate: liveStreamRateProp,
   liveRolloverEvent = null,
   onConsumeLiveRollover,
   onSeamlessSessionRollover,
@@ -494,6 +500,22 @@ export function useConversationStream({
   const [activeStreamSessionId, setActiveStreamSessionId] = useState<string>(session.id);
   const activeStreamSessionIdRef = useRef<string>(session.id);
   const streamLaneIdRef = useRef<string>(session.logicalLaneId?.trim() || session.id);
+
+  // Scoped per-session external store subscription (0 re-renders for unrelated sessions or AppShell)
+  const hasExplicitLiveProps =
+    liveTextProp !== undefined &&
+    liveThinkingProp !== undefined &&
+    liveStepUsageProp !== undefined &&
+    liveStreamRateProp !== undefined &&
+    liveDurableEventsProp !== undefined;
+  const storeLive = useSessionLiveStream(hasExplicitLiveProps ? null : activeStreamSessionId);
+  const liveText = liveTextProp !== undefined ? liveTextProp : storeLive.liveText;
+  const liveThinking = liveThinkingProp !== undefined ? liveThinkingProp : storeLive.liveThinking;
+  const liveDurableEvents =
+    liveDurableEventsProp !== undefined ? liveDurableEventsProp : storeLive.liveDurableEvents;
+  const liveStepUsage = liveStepUsageProp !== undefined ? liveStepUsageProp : storeLive.liveStepUsage;
+  const liveStreamRate =
+    liveStreamRateProp !== undefined ? liveStreamRateProp : storeLive.liveStreamRate;
   const [rolloverChain, setRolloverChain] = useState<RolloverChainResponse | null>(null);
   const rolloverChainRef = useRef<RolloverChainResponse | null>(null);
   rolloverChainRef.current = rolloverChain;
@@ -1757,6 +1779,7 @@ export function useConversationStream({
     runningElapsedMs,
     effectiveLiveText,
     effectiveLiveThinking,
+    effectiveLiveStreamRate: liveStreamRate,
     flashedTurn,
     scrollContainerRef,
     userAtBottomRef,

@@ -2006,7 +2006,7 @@ describe("@nous/web cockpit utilities", () => {
     expect(appSrc).toContain("liveRolloverEvent={liveRolloverEvent}");
     expect(appSrc).toContain("onSeamlessSessionRollover={cockpit.handleSeamlessSessionRollover}");
     expect(appSrc).toContain("onSeamlessSessionRollover={onSeamlessSessionRollover}");
-    expect(appSrc).toContain("liveStepUsageBySession={ws.liveStepUsageBySession}");
+    expect(appSrc).toContain("liveStreamStore.setStepUsageBatch(");
     expect(appSrc).toContain("initialFocusBotId={nav.inspectorFocusBotId}");
     expect(appSrc).toContain("onClearInitialFocusBotId={nav.handleClearInitialFocusBotId}");
     expect(appSrc).toContain("onOpenSessionWithTrace={");
@@ -2416,7 +2416,7 @@ describe("@nous/web cockpit utilities", () => {
     const stageSrc = readConversationStageBundle(srcRoot);
     expect(appSrc).toContain("const handleConsumeLiveRollover = useCallback(");
     expect(appSrc).toContain("onConsumeLiveRollover={cockpit.handleConsumeLiveRollover}");
-    expect(appSrc).toContain("onConsumeLiveRollover={onConsumeLiveRollover}");
+    expect(appSrc).toContain("onConsumeLiveRollover={handleStageConsumeLiveRollover}");
     expect(appSrc).toContain("retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId)");
     expect(appSrc).not.toContain("prevEv.fromSessionId === routeSessionId");
     expect(stageSrc).toContain("onConsumeLiveRollover?: () => void;");

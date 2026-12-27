@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
@@ -78,8 +78,20 @@ import {
   stripMarkdownSummary,
   type FoldedSessionChain,
 } from "../lib/rollover-chains.js";
-import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+
+const LazyBotKnowledgeEditor = lazy(() =>
+  import("../components/BotKnowledgeEditor.js").then((m) => ({ default: m.BotKnowledgeEditor })),
+);
+
+function BotKnowledgeSkeleton() {
+  return (
+    <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="nous-skeleton" style={{ height: 28, width: "44%" }} />
+      <div className="nous-skeleton" style={{ height: 280, width: "100%" }} />
+    </div>
+  );
+}
 
 export type BotHubSubTab = "chats" | "knowledge" | "cron" | "settings";
 
@@ -1843,19 +1855,21 @@ export function BotHubView({
 
         {subTab === "knowledge" && (
           <div style={{ flex: 1, minHeight: 0, height: "100%" }}>
-            <BotKnowledgeEditor
-              key={bot.id}
-              hubUrl={hubUrl}
-              botId={bot.id}
-              theme={theme}
-              enabledSkills={bot.enabledSkills}
-              skillPacks={bot.skillPacks}
-              onOpenPromptPreview={openPromptPreview}
-              onDirtyChange={(dirty) => {
-                knowledgeDirtyRef.current = dirty;
-                setKnowledgeDirty(dirty);
-              }}
-            />
+            <Suspense fallback={<BotKnowledgeSkeleton />}>
+              <LazyBotKnowledgeEditor
+                key={bot.id}
+                hubUrl={hubUrl}
+                botId={bot.id}
+                theme={theme}
+                enabledSkills={bot.enabledSkills}
+                skillPacks={bot.skillPacks}
+                onOpenPromptPreview={openPromptPreview}
+                onDirtyChange={(dirty) => {
+                  knowledgeDirtyRef.current = dirty;
+                  setKnowledgeDirty(dirty);
+                }}
+              />
+            </Suspense>
           </div>
         )}
 

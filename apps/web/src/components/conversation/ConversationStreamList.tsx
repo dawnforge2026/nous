@@ -169,6 +169,26 @@ export function stepSearchMatchIndex(currentIndex: number, total: number, delta:
   return (currentIndex + delta + total) % total;
 }
 
+/**
+ * Pure guard for in-conversation `Cmd/Ctrl+F` shortcut scoping:
+ * - Strictly ignores unfocused panes in Split View (prevents dual-open & focus theft).
+ * - Defers to in-file search when focus is inside `[data-testid="inspector-files-pane"]`.
+ */
+export function shouldHandleConversationFindShortcut(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key">,
+  opts: { isFocusedPane: boolean; activeElement?: Element | null },
+): boolean {
+  if (!opts.isFocusedPane) return false;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f") {
+    return false;
+  }
+  const activeEl = opts.activeElement;
+  if (activeEl && typeof activeEl.closest === "function" && activeEl.closest('[data-testid="inspector-files-pane"]')) {
+    return false;
+  }
+  return true;
+}
+
 export type SharedTurnBlockProps = Omit<
   ConversationTurnBlockProps,
   "turn" | "turnEvents" | "segmentSessionId" | "readOnly" | "isCurrentSegment"
@@ -240,6 +260,8 @@ export interface ConversationStreamListProps {
   onOpenFile: (filePath: string) => void;
   linkContext?: ActiveLinkContext;
   sharedTurnProps: SharedTurnBlockProps;
+  /** True when this pane owns keyboard focus in Split View (defaults to true). */
+  isFocusedPane?: boolean;
   /** Optional initial state for in-conversation Cmd/Ctrl+F find bar (useful for tests). */
   initialFindOpen?: boolean;
   initialFindQuery?: string;
@@ -286,6 +308,7 @@ function ConversationStreamListInner({
   onOpenFile,
   linkContext,
   sharedTurnProps,
+  isFocusedPane = true,
   initialFindOpen = false,
   initialFindQuery = "",
 }: ConversationStreamListProps) {
@@ -362,16 +385,21 @@ function ConversationStreamListInner({
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !isFocusedPane) return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+      if (
+        shouldHandleConversationFindShortcut(e, {
+          isFocusedPane,
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        })
+      ) {
         e.preventDefault();
         openFindBar();
       }
     };
     window.addEventListener("keydown", onWindowKeyDown);
     return () => window.removeEventListener("keydown", onWindowKeyDown);
-  }, [openFindBar]);
+  }, [openFindBar, isFocusedPane]);
 
   const allSearchEntries = useMemo(() => {
     const list: Array<{ key: string; turn: ConversationTurn }> = [];

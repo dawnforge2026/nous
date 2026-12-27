@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -51,9 +51,11 @@ import {
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
 import type { TurnApprovalItem, TurnTakeoverItem } from "../../lib/chat-stream.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
+import { isEditableOrTerminalElement } from "../../lib/app-routing.js";
 import {
   buildVisibleNeedsYouFilterTabs,
   getTerminalAttentionStateMeta,
+  resolveEffectiveNeedsYouFilter,
   type NeedsYouFilterId,
   type TerminalAttentionTarget,
 } from "../../views/NeedsYouView.js";
@@ -66,26 +68,124 @@ import { StructuredApprovalCard } from "../conversation/StructuredApprovalCard.j
 export type NeedsYouDrawerFilter = NeedsYouFilterId | "alerts";
 
 /**
- * Pure Escape-key handler for NeedsYouDrawer so keyboard dismissal is cleanly testable
- * and never triggers while IME composition is active.
+ * Steps the keyboard-focused triage card index on `J` (+1) / `K` (-1) with wrap-around.
+ */
+export function stepNeedsYouTriageIndex(
+  currentIndex: number,
+  total: number,
+  direction: "j" | "k",
+): number {
+  if (total <= 0) return -1;
+  if (currentIndex < 0 || currentIndex >= total) {
+    return direction === "j" ? 0 : total - 1;
+  }
+  const delta = direction === "j" ? 1 : -1;
+  return (currentIndex + delta + total) % total;
+}
+
+/**
+ * Returns keyboard-focusable elements inside the drawer container for accessible Tab focus trapping.
+ */
+export function getDrawerFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container || typeof container.querySelectorAll !== "function") return [];
+  const selectors = [
+    'button:not([disabled]):not([tabindex="-1"])',
+    'input:not([disabled]):not([tabindex="-1"])',
+    'textarea:not([disabled]):not([tabindex="-1"])',
+    'select:not([disabled]):not([tabindex="-1"])',
+    'a[href]:not([tabindex="-1"])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(",");
+  return [...container.querySelectorAll<HTMLElement>(selectors)].filter((el) => {
+    if (el.getAttribute("aria-hidden") === "true" || el.hidden) return false;
+    return el.style?.display !== "none" && el.style?.visibility !== "hidden";
+  });
+}
+
+export interface NeedsYouDrawerKeyDownOptions {
+  container?: HTMLElement | null;
+  activeElement?: Element | null;
+  onStepCard?: (direction: "j" | "k") => void;
+  onOpenFocusedSession?: () => boolean;
+}
+
+/**
+ * Pure keyboard handler for NeedsYouDrawer:
+ * - `Escape` closes the drawer (IME-safe)
+ * - `Tab` / `Shift+Tab` traps focus inside the drawer dialog
+ * - `J` / `K` navigates triage cards and `O` opens the focused card's session when not in an input
  */
 export function handleNeedsYouDrawerKeyDown(
   e: {
     key: string;
+    shiftKey?: boolean;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
     isComposing?: boolean;
     defaultPrevented?: boolean;
+    target?: EventTarget | null;
     preventDefault: () => void;
     stopPropagation?: () => void;
   },
   onClose: () => void,
+  opts?: NeedsYouDrawerKeyDownOptions,
 ): boolean {
-  if (e.key !== "Escape" || e.isComposing || e.defaultPrevented) {
+  if (e.isComposing || e.defaultPrevented) {
     return false;
   }
-  e.preventDefault();
-  e.stopPropagation?.();
-  onClose();
-  return true;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation?.();
+    onClose();
+    return true;
+  }
+  if (e.key === "Tab" && opts?.container) {
+    const focusables = getDrawerFocusableElements(opts.container);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      opts.container.focus();
+      return true;
+    }
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+    const active = opts.activeElement ?? (typeof document !== "undefined" ? document.activeElement : null);
+    if (e.shiftKey) {
+      if (active === first || !opts.container.contains(active)) {
+        e.preventDefault();
+        last.focus();
+        return true;
+      }
+    } else if (active === last || !opts.container.contains(active)) {
+      e.preventDefault();
+      first.focus();
+      return true;
+    }
+    return false;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) {
+    return false;
+  }
+  const targetEl =
+    e.target && typeof (e.target as Element).closest === "function"
+      ? (e.target as Element)
+      : null;
+  if (isEditableOrTerminalElement(targetEl)) {
+    return false;
+  }
+  const lower = e.key.toLowerCase();
+  if ((lower === "j" || lower === "k") && opts?.onStepCard) {
+    e.preventDefault();
+    opts.onStepCard(lower);
+    return true;
+  }
+  if (lower === "o" && opts?.onOpenFocusedSession) {
+    if (opts.onOpenFocusedSession()) {
+      e.preventDefault();
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function dispatchDrawerApprovalResolve(args: {
@@ -282,7 +382,7 @@ export interface NeedsYouDrawerProps {
  * can triage and resolve approvals, decisions, takeovers, drafts, and terminal attentions
  * without unmounting the active ConversationStage or losing scroll/composer drafts.
  */
-export function NeedsYouDrawer({
+function NeedsYouDrawerInner({
   open,
   onClose,
   onExpandFullView,
@@ -308,21 +408,15 @@ export function NeedsYouDrawer({
   const [filter, setFilter] = useState<NeedsYouDrawerFilter>(initialFilter);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [replyDraftById, setReplyDraftById] = useState<Record<string, string>>({});
+  const [focusedCardIdx, setFocusedCardIdx] = useState<number>(-1);
   const terminalIme = useImeCompositionGuard();
+
+  const dialogRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const closedByNavigationRef = useRef(false);
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
-
-  useEffect(() => {
-    if (!open || typeof window === "undefined") return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      handleNeedsYouDrawerKeyDown(e, onClose);
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose]);
-
-  if (!open) return null;
 
   const decisions: DecisionRequestRecord[] = inbox?.pendingDecisions ?? [];
   const approvals: PendingApprovalRecord[] = inbox?.pendingApprovals ?? [];
@@ -348,14 +442,166 @@ export function NeedsYouDrawer({
   );
   const allClear = effectiveTotalCount === 0;
 
-  const showDecisions = (filter === "all" || filter === "decisions") && decisions.length > 0;
-  const showApprovals = (filter === "all" || filter === "approvals") && approvals.length > 0;
-  const showTakeovers = (filter === "all" || filter === "takeovers") && takeovers.length > 0;
-  const showDrafts = (filter === "all" || filter === "drafts") && drafts.length > 0;
-  const showTerminals = (filter === "all" || filter === "terminals") && terminalAttention.length > 0;
-  const showNodes = (filter === "all" || filter === "nodes" || filter === "alerts") && offlineNodes.length > 0;
-  const showFailed = (filter === "all" || filter === "failed" || filter === "alerts") && failedJobs.length > 0;
+  const effectiveFilter = resolveEffectiveNeedsYouFilter(filter, {
+    total: effectiveTotalCount,
+    decisions: decisions.length,
+    approvals: approvals.length,
+    takeovers: takeovers.length,
+    drafts: drafts.length,
+    terminals: terminalAttention.length,
+    nodes: offlineNodes.length,
+    failed: failedJobs.length,
+  });
+
+  useEffect(() => {
+    if (effectiveFilter !== filter) {
+      setFilter("all");
+    }
+  }, [effectiveFilter, filter]);
+
+  const showDecisions = (effectiveFilter === "all" || effectiveFilter === "decisions") && decisions.length > 0;
+  const showApprovals = (effectiveFilter === "all" || effectiveFilter === "approvals") && approvals.length > 0;
+  const showTakeovers = (effectiveFilter === "all" || effectiveFilter === "takeovers") && takeovers.length > 0;
+  const showDrafts = (effectiveFilter === "all" || effectiveFilter === "drafts") && drafts.length > 0;
+  const showTerminals = (effectiveFilter === "all" || effectiveFilter === "terminals") && terminalAttention.length > 0;
+  const showNodes = (effectiveFilter === "all" || effectiveFilter === "nodes" || effectiveFilter === "alerts") && offlineNodes.length > 0;
+  const showFailed = (effectiveFilter === "all" || effectiveFilter === "failed" || effectiveFilter === "alerts") && failedJobs.length > 0;
   const showAlerts = showNodes || showFailed;
+
+  const triageCards = useMemo(() => {
+    const list: Array<{ key: string; sessionId?: string }> = [];
+    if (showDecisions) {
+      for (const item of decisions) list.push({ key: `decision:${item.id}`, sessionId: item.sessionId });
+    }
+    if (showApprovals) {
+      for (const item of approvals) list.push({ key: `approval:${item.approvalId}`, sessionId: item.sessionId });
+    }
+    if (showTakeovers) {
+      for (const item of takeovers) list.push({ key: `takeover:${item.id}`, sessionId: item.sessionId });
+    }
+    if (showDrafts) {
+      for (const draft of drafts) list.push({ key: `draft:${draft.id}`, sessionId: draft.sourceSession });
+    }
+    if (showTerminals) {
+      for (const item of terminalAttention) list.push({ key: `terminal:${item.id}` });
+    }
+    if (showNodes) {
+      for (const n of offlineNodes) list.push({ key: `node:${n.id}` });
+    }
+    if (showFailed) {
+      for (const job of failedJobs.slice(0, 6)) list.push({ key: `job:${job.jobId}`, sessionId: job.sessionId });
+    }
+    return list;
+  }, [
+    showDecisions,
+    decisions,
+    showApprovals,
+    approvals,
+    showTakeovers,
+    takeovers,
+    showDrafts,
+    drafts,
+    showTerminals,
+    terminalAttention,
+    showNodes,
+    offlineNodes,
+    showFailed,
+    failedJobs,
+  ]);
+
+  const triageCardsRef = useRef(triageCards);
+  triageCardsRef.current = triageCards;
+  const focusedCardIdxRef = useRef(focusedCardIdx);
+  focusedCardIdxRef.current = focusedCardIdx;
+
+  // Focus on open + restore previous focus on close/Escape
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (open) {
+      closedByNavigationRef.current = false;
+      setFocusedCardIdx(-1);
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const rafId = window.requestAnimationFrame(() => {
+        const container = dialogRef.current;
+        if (!container) return;
+        const focusables = getDrawerFocusableElements(container);
+        if (focusables.length > 0) {
+          focusables[0]!.focus();
+        } else {
+          container.focus();
+        }
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    if (!closedByNavigationRef.current && previousFocusRef.current) {
+      const prevEl = previousFocusRef.current;
+      previousFocusRef.current = null;
+      window.requestAnimationFrame(() => {
+        if (prevEl.isConnected) prevEl.focus();
+      });
+    } else {
+      previousFocusRef.current = null;
+    }
+    return undefined;
+  }, [open]);
+
+  // Clamp focused card index when items shrink
+  useEffect(() => {
+    if (focusedCardIdx >= triageCards.length) {
+      setFocusedCardIdx(triageCards.length > 0 ? triageCards.length - 1 : -1);
+    }
+  }, [focusedCardIdx, triageCards.length]);
+
+  // Scroll keyboard-selected triage card into view
+  useEffect(() => {
+    if (!open || focusedCardIdx < 0) return;
+    const key = triageCards[focusedCardIdx]?.key;
+    if (!key || !dialogRef.current) return;
+    const el = dialogRef.current.querySelector<HTMLElement>(`[data-triage-key="${key}"]`);
+    el?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  }, [open, focusedCardIdx, triageCards]);
+
+  // Escape dismissal, Tab focus-trap, and J/K/O keyboard triage
+  useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      handleNeedsYouDrawerKeyDown(e, onClose, {
+        container: dialogRef.current,
+        activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        onStepCard: (dir) => {
+          setFocusedCardIdx((prev) =>
+            stepNeedsYouTriageIndex(prev, triageCardsRef.current.length, dir),
+          );
+        },
+        onOpenFocusedSession: () => {
+          const cards = triageCardsRef.current;
+          const idx = focusedCardIdxRef.current >= 0 ? focusedCardIdxRef.current : 0;
+          const sid = cards[idx]?.sessionId;
+          if (!sid) return false;
+          closedByNavigationRef.current = true;
+          onClose();
+          onOpenSession(sid);
+          return true;
+        },
+      });
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose, onOpenSession]);
+
+  if (!open) return null;
+
+  const focusedCardKey = focusedCardIdx >= 0 ? (triageCards[focusedCardIdx]?.key ?? null) : null;
+  const cardFocusStyle = (key: string): React.CSSProperties | undefined =>
+    focusedCardKey === key
+      ? {
+          outline: "2px solid var(--accent-primary)",
+          outlineOffset: 2,
+          borderRadius: "var(--radius-md)",
+        }
+      : undefined;
+
   const filterEmpty =
     !allClear &&
     !showDecisions &&
@@ -566,6 +812,8 @@ export function NeedsYouDrawer({
         }}
       />
       <aside
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="待你处理抽屉"
@@ -585,6 +833,7 @@ export function NeedsYouDrawer({
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
+          outline: "none",
         }}
       >
         {/* Drawer Header */}
@@ -632,7 +881,10 @@ export function NeedsYouDrawer({
               type="button"
               data-testid="needs-you-drawer-expand-btn"
               className="ui-btn ui-btn-xs"
-              onClick={onExpandFullView}
+              onClick={() => {
+                closedByNavigationRef.current = true;
+                onExpandFullView();
+              }}
               title="切换到全屏待你处理总台"
             >
               <Maximize2 size={12} />
@@ -671,10 +923,10 @@ export function NeedsYouDrawer({
                       key={tab.id}
                       type="button"
                       role="tab"
-                      aria-selected={filter === tab.id}
+                      aria-selected={effectiveFilter === tab.id}
                       data-testid={`drawer-filter-${tab.id}`}
                       className="nous-segmented-item"
-                      data-active={filter === tab.id}
+                      data-active={effectiveFilter === tab.id}
                       style={{ height: 25, padding: "0 9px", fontSize: 12 }}
                       onClick={() => setFilter(tab.id)}
                     >
@@ -751,36 +1003,45 @@ export function NeedsYouDrawer({
               {decisions.map((item) => {
                 const botLabel =
                   item.botName || botById.get(item.botId)?.name || item.botId || "Bot";
+                const tKey = `decision:${item.id}`;
                 return (
-                  <DecisionCard
+                  <div
                     key={item.id}
-                    theme={theme}
-                    busy={busyId === `decision:${item.id}`}
-                    decision={{
-                      id: item.id,
-                      sessionId: item.sessionId,
-                      botLabel,
-                      sessionTitle: item.sessionTitle,
-                      title: item.title,
-                      contextMd: item.contextMd,
-                      question: item.question,
-                      options: item.options,
-                      multiSelect: item.multiSelect,
-                      allowCustomText: item.allowCustomText,
-                      status: item.status,
-                      selectedOptionIds: item.selectedOptionIds,
-                      customText: item.customText,
-                      answeredBy: item.answeredBy,
-                      createdAt: item.createdAt,
-                      answeredAt: item.answeredAt,
-                    }}
-                    onOpenSession={(sid) => {
-                      onClose();
-                      onOpenSession(sid);
-                    }}
-                    onAnswer={(id, payload) => void handleAnswerDecision(id, payload)}
-                    onDismiss={(id) => void handleDismissDecision(id)}
-                  />
+                    data-triage-card="true"
+                    data-triage-key={tKey}
+                    data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
+                    style={cardFocusStyle(tKey)}
+                  >
+                    <DecisionCard
+                      theme={theme}
+                      busy={busyId === `decision:${item.id}`}
+                      decision={{
+                        id: item.id,
+                        sessionId: item.sessionId,
+                        botLabel,
+                        sessionTitle: item.sessionTitle,
+                        title: item.title,
+                        contextMd: item.contextMd,
+                        question: item.question,
+                        options: item.options,
+                        multiSelect: item.multiSelect,
+                        allowCustomText: item.allowCustomText,
+                        status: item.status,
+                        selectedOptionIds: item.selectedOptionIds,
+                        customText: item.customText,
+                        answeredBy: item.answeredBy,
+                        createdAt: item.createdAt,
+                        answeredAt: item.answeredAt,
+                      }}
+                      onOpenSession={(sid) => {
+                        closedByNavigationRef.current = true;
+                        onClose();
+                        onOpenSession(sid);
+                      }}
+                      onAnswer={(id, payload) => void handleAnswerDecision(id, payload)}
+                      onDismiss={(id) => void handleDismissDecision(id)}
+                    />
+                  </div>
                 );
               })}
             </section>
@@ -798,11 +1059,15 @@ export function NeedsYouDrawer({
               </div>
               {approvals.map((item) => {
                 const botLabel = botById.get(item.botId)?.name ?? item.botId;
+                const tKey = `approval:${item.approvalId}`;
                 return (
                   <div
                     key={item.approvalId}
                     data-testid="drawer-approval-item"
-                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                    data-triage-card="true"
+                    data-triage-key={tKey}
+                    data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
+                    style={{ display: "flex", flexDirection: "column", gap: 4, ...cardFocusStyle(tKey) }}
                   >
                     <div
                       style={{
@@ -876,11 +1141,15 @@ export function NeedsYouDrawer({
                   (item.botId ? botById.get(item.botId)?.name : undefined) ||
                   item.botId ||
                   "Bot";
+                const tKey = `takeover:${item.id}`;
                 return (
                   <div
                     key={item.id}
                     data-testid="drawer-takeover-item"
-                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                    data-triage-card="true"
+                    data-triage-key={tKey}
+                    data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
+                    style={{ display: "flex", flexDirection: "column", gap: 4, ...cardFocusStyle(tKey) }}
                   >
                     <div
                       style={{
@@ -944,10 +1213,14 @@ export function NeedsYouDrawer({
                   null;
                 const isScoped = draft.kind === "skill" || draft.kind === "invariant";
                 const isBusy = busyId === `draft:${draft.id}`;
+                const tKey = `draft:${draft.id}`;
                 return (
                   <div
                     key={draft.id}
                     data-testid="drawer-draft-card"
+                    data-triage-card="true"
+                    data-triage-key={tKey}
+                    data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
                     style={{
                       border: "1px solid var(--border-hairline)",
                       borderRadius: "var(--radius-md)",
@@ -956,6 +1229,7 @@ export function NeedsYouDrawer({
                       display: "flex",
                       flexDirection: "column",
                       gap: 8,
+                      ...cardFocusStyle(tKey),
                     }}
                   >
                     <div
@@ -1082,10 +1356,14 @@ export function NeedsYouDrawer({
                 const terminalLabel = item.terminalName || item.terminalAddress;
                 const draft = replyDraftById[item.id] ?? "";
                 const isBusy = busyId === `terminal:${item.id}`;
+                const tKey = `terminal:${item.id}`;
                 return (
                   <div
                     key={item.id}
                     data-testid="drawer-terminal-card"
+                    data-triage-card="true"
+                    data-triage-key={tKey}
+                    data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
                     style={{
                       border: "1px solid var(--status-warn)",
                       borderRadius: "var(--radius-md)",
@@ -1094,6 +1372,7 @@ export function NeedsYouDrawer({
                       display: "flex",
                       flexDirection: "column",
                       gap: 8,
+                      ...cardFocusStyle(tKey),
                     }}
                   >
                     <div
@@ -1251,73 +1530,103 @@ export function NeedsYouDrawer({
               ))}
 
               {showFailed &&
-                failedJobs.slice(0, 6).map((job) => (
-                <div
-                  key={job.jobId}
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-md)",
-                    padding: "9px 12px",
-                    background: "var(--bg-surface)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12.5 }}>
-                      {botById.get(job.botId)?.name ?? job.botId} · {job.sessionTitle || job.sessionId}
-                    </div>
+                failedJobs.slice(0, 6).map((job) => {
+                  const tKey = `job:${job.jobId}`;
+                  return (
                     <div
+                      key={job.jobId}
+                      data-triage-card="true"
+                      data-triage-key={tKey}
+                      data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
                       style={{
-                        fontSize: 11.5,
-                        color: "var(--status-danger)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-md)",
+                        padding: "9px 12px",
+                        background: "var(--bg-surface)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        ...cardFocusStyle(tKey),
                       }}
                     >
-                      {job.errorText || "执行异常中断"}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                          {botById.get(job.botId)?.name ?? job.botId} · {job.sessionTitle || job.sessionId}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--status-danger)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {job.errorText || "执行异常中断"}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 5 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-primary ui-btn-xs"
+                          disabled={busyId === `job:${job.jobId}`}
+                          onClick={() => void handleRetryJob(job)}
+                        >
+                          <RotateCcw size={11} />
+                          <span>重试</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          onClick={() => {
+                            closedByNavigationRef.current = true;
+                            onClose();
+                            onOpenSession(job.sessionId);
+                          }}
+                        >
+                          会话
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          disabled={busyId === `job:${job.jobId}`}
+                          onClick={() => void handleDismissJob(job.jobId)}
+                        >
+                          <Check size={11} />
+                          <span>忽略</span>
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                  <div style={{ display: "flex", gap: 5 }}>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-primary ui-btn-xs"
-                      disabled={busyId === `job:${job.jobId}`}
-                      onClick={() => void handleRetryJob(job)}
-                    >
-                      <RotateCcw size={11} />
-                      <span>重试</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-xs"
-                      onClick={() => {
-                        onClose();
-                        onOpenSession(job.sessionId);
-                      }}
-                    >
-                      会话
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={busyId === `job:${job.jobId}`}
-                      onClick={() => void handleDismissJob(job.jobId)}
-                    >
-                      <Check size={11} />
-                      <span>忽略</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
+                  );
+                })}
             </section>
           )}
         </div>
+        {!allClear && (
+          <div
+            data-testid="drawer-keyboard-hint"
+            className="mono"
+            style={{
+              padding: "6px 14px",
+              borderTop: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              fontSize: 11,
+              color: "var(--text-muted)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexShrink: 0,
+            }}
+          >
+            <span>J / K 切换卡片 · O 打开会话</span>
+            <span>Tab 切换控件 · Esc 关闭</span>
+          </div>
+        )}
       </aside>
     </>
   );
 }
+
+export const NeedsYouDrawer = memo(NeedsYouDrawerInner);

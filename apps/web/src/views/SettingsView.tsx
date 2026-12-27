@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   Activity,
@@ -66,7 +66,12 @@ import {
   saveComposerSendShortcut,
   type ComposerSendShortcut,
 } from "../lib/ime.js";
-import { classifyHubNetwork, isMacOS, macDragRegionProps } from "../lib/platform.js";
+import {
+  classifyHubNetwork,
+  copyTextToClipboard,
+  isMacOS,
+  macDragRegionProps,
+} from "../lib/platform.js";
 import {
   getAutostartEnabled,
   getConfiguredUpdaterEndpoint,
@@ -79,12 +84,24 @@ import {
   type LocalProfileSummary,
   type WebBundleStatus,
 } from "../lib/tauri-bridge.js";
-import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { QrCodeSvg } from "../components/QrCodeSvg.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
+
+const LazyBotKnowledgeEditor = lazy(() =>
+  import("../components/BotKnowledgeEditor.js").then((m) => ({ default: m.BotKnowledgeEditor })),
+);
+
+function KnowledgeEditorSkeleton() {
+  return (
+    <div style={{ padding: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="nous-skeleton" style={{ height: 28, width: "48%" }} />
+      <div className="nous-skeleton" style={{ height: 260, width: "100%" }} />
+    </div>
+  );
+}
 import {
   loadUiDensity,
   saveUiDensity,
@@ -94,6 +111,40 @@ import {
 
 export type SettingsSectionId = "appearance" | "hub" | "nodes" | "invariants" | "advanced";
 export { loadUiDensity, saveUiDensity, UI_DENSITY_STORAGE_KEY, type UiDensityPreference };
+
+export const MOBILE_PAIRING_POLL_INTERVAL_MS = 2_000;
+
+/**
+ * Pure section-scoped lazy-fetch policy for SettingsView:
+ * - `"hub"` fetches paired mobile client devices only
+ * - `"advanced"` fetches Hub lifecycle hooks & E2EE relay state only
+ * - `"appearance"`, `"nodes"`, `"invariants"` trigger 0 unnecessary Settings API fetches
+ */
+export function shouldFetchSettingsSectionData(section: SettingsSectionId): {
+  fetchClientDevices: boolean;
+  fetchHooksAndRelay: boolean;
+} {
+  return {
+    fetchClientDevices: section === "hub",
+    fetchHooksAndRelay: section === "advanced",
+  };
+}
+
+/**
+ * Detects a newly paired active mobile device compared against the baseline device IDs
+ * captured when the current QR pairing ticket was issued.
+ */
+export function detectNewlyPairedDevice(
+  baselineDeviceIds: ReadonlySet<string>,
+  nextDevices: readonly ClientDeviceRecord[],
+): ClientDeviceRecord | null {
+  for (const dev of nextDevices) {
+    if (dev.status === "active" && !baselineDeviceIds.has(dev.deviceId)) {
+      return dev;
+    }
+  }
+  return null;
+}
 
 export interface SettingsViewProps {
   hubUrl: string;
@@ -244,6 +295,9 @@ export function SettingsView({
   const [pairingTicketBusy, setPairingTicketBusy] = useState(false);
   const [pairingSecondsLeft, setPairingSecondsLeft] = useState<number>(0);
   const [pairingUriCopied, setPairingUriCopied] = useState(false);
+  const pairingBaselineDeviceIdsRef = useRef<Set<string>>(new Set());
+  const clientDevicesRef = useRef<ClientDeviceRecord[]>(clientDevices);
+  clientDevicesRef.current = clientDevices;
 
   useEffect(() => {
     setUrlDraft(hubUrl);
@@ -359,14 +413,22 @@ export function SettingsView({
 
   useEffect(() => {
     if (!hubUrl) return;
+    const policy = shouldFetchSettingsSectionData(activeSection);
+    if (!policy.fetchClientDevices && !policy.fetchHooksAndRelay) {
+      return;
+    }
     const ctrl = new AbortController();
-    void refreshHooksAndAudit(ctrl.signal);
-    void refreshRelayState(ctrl.signal);
-    void refreshClientDevices(ctrl.signal);
+    if (policy.fetchClientDevices) {
+      void refreshClientDevices(ctrl.signal);
+    }
+    if (policy.fetchHooksAndRelay) {
+      void refreshHooksAndAudit(ctrl.signal);
+      void refreshRelayState(ctrl.signal);
+    }
     return () => {
       ctrl.abort();
     };
-  }, [hubUrl]);
+  }, [hubUrl, activeSection]);
 
   useEffect(() => {
     if (!pairingTicket) {
@@ -384,51 +446,90 @@ export function SettingsView({
     };
   }, [pairingTicket]);
 
+  // Poll paired devices every 2s while an unexpired pairing QR is visible; auto-close on match!
+  useEffect(() => {
+    if (!hubUrl || !pairingTicket || pairingSecondsLeft <= 0 || activeSection !== "hub") {
+      return;
+    }
+    let cancelled = false;
+    let activeCtrl: AbortController | null = null;
+    const poll = async () => {
+      if (cancelled || Date.now() >= pairingTicket.expiresAt) return;
+      activeCtrl?.abort();
+      const ctrl = new AbortController();
+      activeCtrl = ctrl;
+      try {
+        const res = await fetchClientDevices(hubUrl, ctrl.signal);
+        if (cancelled || ctrl.signal.aborted) return;
+        const nextList = res.devices ?? [];
+        setClientDevices(nextList);
+        const newlyPaired = detectNewlyPairedDevice(pairingBaselineDeviceIdsRef.current, nextList);
+        if (newlyPaired) {
+          setPairingTicket(null);
+          toast.success(`移动端设备「${newlyPaired.label}」配对成功`);
+        }
+      } catch {
+        // Ignore transient polling errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, MOBILE_PAIRING_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      activeCtrl?.abort();
+    };
+  }, [hubUrl, pairingTicket, pairingSecondsLeft > 0, activeSection]);
+
   async function handleGeneratePairingTicket() {
     if (!hubUrl) return;
     setPairingTicketBusy(true);
     setPairingUriCopied(false);
     try {
+      pairingBaselineDeviceIdsRef.current = new Set(
+        clientDevicesRef.current.filter((d) => d.status === "active").map((d) => d.deviceId),
+      );
       const ticketRes = await createDevicePairingTicket(hubUrl, {
         ttlSec: 60,
         hubName: deriveHubDisplayName(hubUrl),
       });
       setPairingTicket(ticketRes);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to create mobile pairing ticket");
+      toast.error(err instanceof Error ? err.message : "生成移动端配对二维码失败");
     } finally {
       setPairingTicketBusy(false);
     }
   }
 
   async function handleCopyPairingUri(uri: string) {
-    try {
-      await navigator.clipboard.writeText(uri);
+    const ok = await copyTextToClipboard(uri);
+    if (ok) {
       setPairingUriCopied(true);
-      toast.success("Pairing URI copied");
+      toast.success("已复制配对 URI");
       window.setTimeout(() => setPairingUriCopied(false), 2000);
-    } catch {
-      toast.error("Clipboard copy unavailable");
+    } else {
+      toast.error("复制配对 URI 失败，请手动选中复制");
     }
   }
 
   async function handleRevokeClientDevice(device: ClientDeviceRecord) {
     const ok = await confirm({
-      title: `Revoke device "${device.label}"?`,
+      title: `吊销移动端设备「${device.label}」？`,
       description:
-        "Revoking immediately disconnects active /ws/ui sessions, E2EE relay tunnels, and disables push notifications for this device.",
+        "吊销后将立即断开该设备的 /ws/ui 实时会话与 E2EE 中继隧道，并停用推送通知。",
       detail: `${device.deviceId} · ${device.platform} · ${device.fingerprint}`,
-      confirmLabel: "Revoke Device",
+      confirmLabel: "确认吊销设备",
       variant: "danger",
     });
     if (!ok) return;
     setDeviceRevokingId(device.deviceId);
     try {
       await revokeClientDevice(hubUrl, device.deviceId);
-      toast.success(`Revoked device "${device.label}"`);
+      toast.success(`已吊销设备「${device.label}」`);
       await Promise.all([refreshClientDevices(), refreshRelayState()]);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to revoke device");
+      toast.error(err instanceof Error ? err.message : "吊销移动端设备失败");
     } finally {
       setDeviceRevokingId(null);
     }
@@ -1162,9 +1263,9 @@ export function SettingsView({
                     }}
                   >
                     <Smartphone size={15} color="var(--accent-primary)" />
-                    <span>Mobile Devices &amp; Pairing</span>
+                    <span>移动端设备与扫码配对</span>
                     <span className="ui-badge mono">
-                      {clientDevices.filter((d) => d.status === "active").length} active
+                      {clientDevices.filter((d) => d.status === "active").length} 台已配对
                     </span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1176,11 +1277,11 @@ export function SettingsView({
                       onClick={() => void handleGeneratePairingTicket()}
                     >
                       {pairingTicketBusy ? (
-                        <Loader2 size={12} className="spin" />
+                        <Loader2 size={12} className="animate-spin" />
                       ) : (
                         <QrCode size={12} />
                       )}
-                      <span>Pair Mobile Device</span>
+                      <span>配对移动端设备</span>
                     </button>
                     <button
                       type="button"
@@ -1189,18 +1290,17 @@ export function SettingsView({
                       onClick={() => void refreshClientDevices()}
                     >
                       {devicesLoading ? (
-                        <Loader2 size={12} className="spin" />
+                        <Loader2 size={12} className="animate-spin" />
                       ) : (
                         <RefreshCw size={12} />
                       )}
-                      <span>Refresh</span>
+                      <span>刷新</span>
                     </button>
                   </div>
                 </div>
 
                 <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  Pair native mobile clients with a 60-second single-use Ed25519 QR ticket. Each
-                  device receives its own scoped credential and can be revoked instantaneously.
+                  通过 60 秒一次性 Ed25519 二维码凭据配对原生移动端客户端。每台设备拥有独立作用域凭据，支持随时即时吊销。
                 </div>
 
                 {pairingTicket && (() => {
@@ -1230,21 +1330,21 @@ export function SettingsView({
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 13 }}>Scan with Nous Mobile</strong>
+                          <strong style={{ fontSize: 13 }}>使用 Nous 移动端扫码配对</strong>
                           <span
                             data-testid="mobile-pairing-mode-badge"
                             className={`ui-badge mono ${hasRelay ? "ui-badge-ok" : ""}`}
                           >
-                            {hasRelay ? "Direct + Relay" : "Direct Only"}
+                            {hasRelay ? "直连 + 中继" : "仅局域网直连"}
                           </span>
                           <span
                             data-testid="mobile-pairing-countdown"
                             className="ui-badge mono"
                             style={{
-                              color: expired ? "var(--status-error)" : undefined,
+                              color: expired ? "var(--status-danger)" : undefined,
                             }}
                           >
-                            {expired ? "Expired" : `Expires in ${pairingSecondsLeft}s`}
+                            {expired ? "已过期" : `有效期剩余 ${pairingSecondsLeft}s`}
                           </span>
                         </div>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1255,11 +1355,11 @@ export function SettingsView({
                             onClick={() => void handleGeneratePairingTicket()}
                           >
                             <RefreshCw size={12} />
-                            <span>Regenerate</span>
+                            <span>重新生成</span>
                           </button>
                           <button
                             type="button"
-                            aria-label="Close pairing QR"
+                            aria-label="关闭配对二维码"
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             onClick={() => setPairingTicket(null)}
                           >
@@ -1290,23 +1390,23 @@ export function SettingsView({
                           }}
                         >
                           <div>
-                            <span style={{ color: "var(--text-muted)" }}>Profile / Boundary: </span>
+                            <span style={{ color: "var(--text-muted)" }}>实例 / 网络边界：</span>
                             <code className="mono">
                               {pairingTicket.qrPayload.profile} ({pairingTicket.qrPayload.networkBoundary})
                             </code>
                           </div>
                           <div>
-                            <span style={{ color: "var(--text-muted)" }}>Direct URLs: </span>
+                            <span style={{ color: "var(--text-muted)" }}>直连地址：</span>
                             <code className="mono" style={{ wordBreak: "break-all" }}>
                               {pairingTicket.qrPayload.directUrls.join(", ") || hubUrl}
                             </code>
                           </div>
                           <div>
-                            <span style={{ color: "var(--text-muted)" }}>Relay Transport: </span>
+                            <span style={{ color: "var(--text-muted)" }}>中继通道：</span>
                             <code className="mono" style={{ wordBreak: "break-all" }}>
                               {pairingTicket.qrPayload.relay
                                 ? pairingTicket.qrPayload.relay.url
-                                : "Disabled (Direct LAN Only)"}
+                                : "未启用（仅局域网直连）"}
                             </code>
                           </div>
                           <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -1325,7 +1425,7 @@ export function SettingsView({
                               onClick={() => void handleCopyPairingUri(pairingUri)}
                             >
                               {pairingUriCopied ? <Check size={12} /> : <Copy size={12} />}
-                              <span>{pairingUriCopied ? "Copied" : "Copy URI"}</span>
+                              <span>{pairingUriCopied ? "已复制" : "复制 URI"}</span>
                             </button>
                           </div>
                         </div>
@@ -1345,7 +1445,7 @@ export function SettingsView({
                       border: "1px dashed var(--border-hairline)",
                     }}
                   >
-                    No paired mobile devices yet. Click "Pair Mobile Device" to generate a QR code.
+                    暂未配对任何移动端设备。点击「配对移动端设备」生成配对二维码。
                   </div>
                 ) : (
                   <div
@@ -1375,17 +1475,17 @@ export function SettingsView({
                             <span
                               className={`ui-badge mono ${dev.status === "active" ? "ui-badge-ok" : ""}`}
                             >
-                              {dev.status}
+                              {dev.status === "active" ? "活跃" : "已吊销"}
                             </span>
                             <code className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
                               {dev.deviceId}
                             </code>
                           </div>
                           <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            Last seen:{" "}
+                            最近活跃：
                             {dev.lastSeenAt
                               ? new Date(dev.lastSeenAt).toLocaleString()
-                              : "Never"}
+                              : "从未上线"}
                           </div>
                         </div>
                         {dev.status === "active" && (
@@ -1397,11 +1497,11 @@ export function SettingsView({
                             onClick={() => void handleRevokeClientDevice(dev)}
                           >
                             {deviceRevokingId === dev.deviceId ? (
-                              <Loader2 size={12} className="spin" />
+                              <Loader2 size={12} className="animate-spin" />
                             ) : (
                               <Trash2 size={12} />
                             )}
-                            <span>Revoke</span>
+                            <span>吊销</span>
                           </button>
                         )}
                       </div>
@@ -1506,15 +1606,17 @@ export function SettingsView({
               </span>
             </div>
             <div style={{ flex: 1, minHeight: 0 }}>
-              <BotKnowledgeEditor
-                hubUrl={hubUrl}
-                botId={null}
-                theme={resolvedTheme}
-                onDirtyChange={(dirty) => {
-                  knowledgeDirtyRef.current = dirty;
-                  onKnowledgeDirtyChange?.(dirty);
-                }}
-              />
+              <Suspense fallback={<KnowledgeEditorSkeleton />}>
+                <LazyBotKnowledgeEditor
+                  hubUrl={hubUrl}
+                  botId={null}
+                  theme={resolvedTheme}
+                  onDirtyChange={(dirty) => {
+                    knowledgeDirtyRef.current = dirty;
+                    onKnowledgeDirtyChange?.(dirty);
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         )}
@@ -1657,7 +1759,7 @@ export function SettingsView({
                       disabled={bundleSyncBusy || bundleResetBusy || !hubUrl}
                       onClick={() => void handleSyncHubWebBundle()}
                     >
-                      {bundleSyncBusy ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                      {bundleSyncBusy ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
                       <span>{bundleSyncBusy ? "同步校验中..." : "立即同步 Hub 前端"}</span>
                     </button>
                     {isHotReloadActive && (
@@ -1690,7 +1792,7 @@ export function SettingsView({
                     disabled={hooksLoading || !hubUrl}
                     onClick={() => void refreshHooksAndAudit()}
                   >
-                    {hooksLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                    {hooksLoading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
                     <span>刷新审计</span>
                   </button>
                 </div>
@@ -1808,7 +1910,7 @@ export function SettingsView({
                         disabled={relayLoading}
                         onClick={() => void refreshRelayState()}
                       >
-                        {relayLoading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                        {relayLoading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
                         <span>刷新</span>
                       </button>
                     </div>
@@ -1869,7 +1971,7 @@ export function SettingsView({
                       />
                       <div style={{ display: "flex", gap: 8 }}>
                         <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm" disabled={pairingPeer}>
-                          {pairingPeer ? <Loader2 size={13} className="spin" /> : <KeyRound size={13} />}
+                          {pairingPeer ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}
                           <span>保存配对公钥</span>
                         </button>
                         <button
@@ -1932,7 +2034,7 @@ export function SettingsView({
                               onClick={() => void handleRevokeRelayPeer(peer)}
                             >
                               {relayRevokingId === peer.peerId ? (
-                                <Loader2 size={12} className="spin" />
+                                <Loader2 size={12} className="animate-spin" />
                               ) : (
                                 <Trash2 size={12} />
                               )}

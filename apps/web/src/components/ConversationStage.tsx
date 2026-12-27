@@ -56,6 +56,7 @@ function ConversationStageInner({
   liveText,
   liveThinking,
   liveDurableEvents,
+  isFocusedPane = true,
   eventTick,
   lastEventSessionId,
   reconnectTick,
@@ -64,8 +65,8 @@ function ConversationStageInner({
   isMacOverlay = false,
   inspectorOpen = false,
   rolloverSegments,
-  liveStepUsage = null,
-  liveStreamRate = null,
+  liveStepUsage,
+  liveStreamRate,
   liveRolloverEvent = null,
   onConsumeLiveRollover,
   onSeamlessSessionRollover,
@@ -81,50 +82,23 @@ function ConversationStageInner({
   const onCleanSessionResetRef = useRef<() => void>(() => undefined);
 
   const stream = useConversationStream({
-    hubUrl,
-    session,
-    childSessions,
-    liveText,
-    liveThinking,
-    liveDurableEvents,
-    eventTick,
-    lastEventSessionId,
-    reconnectTick,
-    highlightTurnIndex,
-    rolloverSegments,
-    liveStepUsage,
-    liveRolloverEvent,
-    onConsumeLiveRollover,
-    onSeamlessSessionRollover,
-    onClearHighlightTurn,
-    onOpenSession,
-    onRefresh,
-    onCleanSessionResetRef,
+    hubUrl, session, childSessions, liveText, liveThinking, liveDurableEvents,
+    eventTick, lastEventSessionId, reconnectTick, highlightTurnIndex, rolloverSegments,
+    liveStepUsage, liveStreamRate, liveRolloverEvent, onConsumeLiveRollover,
+    onSeamlessSessionRollover, onClearHighlightTurn, onOpenSession, onRefresh, onCleanSessionResetRef,
   });
 
   const actions = useConversationActions({
-    hubUrl,
-    session,
-    bot,
-    node,
-    bots,
-    effectiveCwd,
-    isRunning: stream.isRunning,
-    turns: stream.turns,
+    hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane,
+    isRunning: stream.isRunning, turns: stream.turns,
     activeStreamSessionId: stream.activeStreamSessionId,
     activeStreamSessionIdRef: stream.activeStreamSessionIdRef,
-    rolloverChainRef: stream.rolloverChainRef,
-    loadedEarlierRef: stream.loadedEarlierRef,
+    rolloverChainRef: stream.rolloverChainRef, loadedEarlierRef: stream.loadedEarlierRef,
     userAtBottomRef: stream.userAtBottomRef,
     lastProcessedLiveRolloverKeyRef: stream.lastProcessedLiveRolloverKeyRef,
-    setOptimisticMsg: stream.setOptimisticMsg,
-    onUserSubmittedMessage: stream.onUserSubmittedMessage,
+    setOptimisticMsg: stream.setOptimisticMsg, onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
-    onConsumeLiveRollover,
-    onOpenSession,
-    onRefresh,
-    onOpenInspector,
-    onCreateNewSessionForBot,
+    onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
   });
 
   onCleanSessionResetRef.current = () => {
@@ -254,7 +228,7 @@ function ConversationStageInner({
     latestFinalTurnIndex: stream.latestFinalTurnIndex, isRunning: stream.isRunning,
     sending: actions.sending, rollingBackTurn: actions.rollingBackTurn, forking: actions.forking,
     runningElapsedMs: stream.runningElapsedMs, liveText: stream.effectiveLiveText, liveThinking: stream.effectiveLiveThinking,
-    liveStreamRate,
+    liveStreamRate: stream.effectiveLiveStreamRate,
     copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
     busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
     resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
@@ -267,7 +241,7 @@ function ConversationStageInner({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
     stream.activeStreamSessionId, stream.flashedTurn, stream.liveAttachesToLastTurn,
     stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
-    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, liveStreamRate, actions.editingTurn,
+    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, stream.effectiveLiveStreamRate, actions.editingTurn,
     actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
     actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
     actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
@@ -291,6 +265,7 @@ function ConversationStageInner({
       onDragOver={(e) => {
         if (e.dataTransfer?.types?.includes("Files")) {
           e.preventDefault();
+          e.stopPropagation();
           actions.setDragHoverActive(true);
         }
       }}
@@ -300,6 +275,7 @@ function ConversationStageInner({
       onDrop={(e) => {
         if (e.dataTransfer?.files?.length) {
           e.preventDefault();
+          e.stopPropagation();
           actions.setDragHoverActive(false);
           void actions.handleUploadFiles(e.dataTransfer.files);
         }
@@ -430,8 +406,9 @@ function ConversationStageInner({
         liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
         liveText={stream.effectiveLiveText}
         liveThinking={stream.effectiveLiveThinking}
-        liveStreamRate={liveStreamRate}
+        liveStreamRate={stream.effectiveLiveStreamRate}
         runningElapsedMs={stream.runningElapsedMs}
+        isFocusedPane={isFocusedPane}
         onOpenFile={handleOpenFile}
         linkContext={sessionLinkContext}
         sharedTurnProps={sharedTurnProps}

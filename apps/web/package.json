@@ -37,8 +37,7 @@
     "rehype-highlight": "^7.0.2",
     "remark-gfm": "^4.0.1",
     "sonner": "^2.0.8",
-    "tailwindcss": "^4.3.5",
-    "use-stick-to-bottom": "^1.1.6"
+    "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
     "@types/react": "^19.1.2",

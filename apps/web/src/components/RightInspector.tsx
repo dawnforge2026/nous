@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Clock,
@@ -27,12 +27,16 @@ import {
   type TraceAbortRecoveryInput,
   type TraceAbortRecoveryResult,
 } from "./inspector/helpers.js";
-import { InspectorCollaborationPanel } from "./inspector/InspectorCollaborationPanel.js";
-import { InspectorDiffPane } from "./inspector/InspectorDiffPane.js";
-import { InspectorFilesPane } from "./inspector/InspectorFilesPane.js";
 import { InspectorInfoPane } from "./inspector/InspectorInfoPane.js";
 import { InspectorSchedulePane } from "./inspector/InspectorSchedulePane.js";
 import { InspectorWebPreviewPane } from "./inspector/InspectorWebPreviewPane.js";
+import {
+  InspectorLazySkeleton,
+  InspectorSplitPanePill,
+  LazyInspectorCollaborationPanel,
+  LazyInspectorDiffPane,
+  LazyInspectorFilesPane,
+} from "./inspector/lazy-panes.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
 
 export {
@@ -53,7 +57,7 @@ function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "termin
   return tab === "terminal" ? "info" : tab;
 }
 
-export function RightInspector({
+function RightInspectorInner({
   hubUrl,
   theme,
   tab,
@@ -65,6 +69,7 @@ export function RightInspector({
   bot,
   node,
   project = null,
+  splitPaneIndicator = null,
   nodes,
   bots: _bots,
   workstreams = [],
@@ -133,9 +138,14 @@ export function RightInspector({
   const incomingWebDispatch = decodeWebPreviewDispatch(initialFilePath);
   const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
 
+  const [visitedDiff, setVisitedDiff] = useState(effectiveActiveTab === "diff");
+  const [visitedFiles, setVisitedFiles] = useState(effectiveActiveTab === "files");
+
   useEffect(() => {
+    if (effectiveActiveTab === "diff") setVisitedDiff(true);
     if (effectiveActiveTab === "files" || effectiveActiveTab === "web") {
       setLastPreviewSubTab(effectiveActiveTab);
+      if (effectiveActiveTab === "files") setVisitedFiles(true);
     }
   }, [effectiveActiveTab]);
 
@@ -327,22 +337,28 @@ export function RightInspector({
         </div>
       </div>
 
+      {splitPaneIndicator && <InspectorSplitPanePill {...splitPaneIndicator} />}
+
       <div className="v2-inspector-body">
-        <InspectorDiffPane
-          active={activeTab === "diff"}
-          hubUrl={hubUrl}
-          theme={theme}
-          session={session}
-          effectiveNodeId={effectiveNodeId}
-          effectiveWorktreePath={effectiveWorktreePath}
-          effectiveBaseRef={effectiveBaseRef}
-          initialDiffRange={initialDiffRange}
-          initialWorktreePath={initialWorktreePath}
-          initialDiffMode={initialDiffMode}
-          sessionCheckpointTick={sessionCheckpointTick}
-          onSendReviewComments={onSendReviewComments}
-          onRefresh={onRefresh}
-        />
+        {(visitedDiff || activeTab === "diff") && (
+          <Suspense fallback={<InspectorLazySkeleton />}>
+            <LazyInspectorDiffPane
+              active={activeTab === "diff"}
+              hubUrl={hubUrl}
+              theme={theme}
+              session={session}
+              effectiveNodeId={effectiveNodeId}
+              effectiveWorktreePath={effectiveWorktreePath}
+              effectiveBaseRef={effectiveBaseRef}
+              initialDiffRange={initialDiffRange}
+              initialWorktreePath={initialWorktreePath}
+              initialDiffMode={initialDiffMode}
+              sessionCheckpointTick={sessionCheckpointTick}
+              onSendReviewComments={onSendReviewComments}
+              onRefresh={onRefresh}
+            />
+          </Suspense>
+        )}
 
         {activeTab === "child" && (
           <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
@@ -351,11 +367,7 @@ export function RightInspector({
                 请先打开一个会话，以查看该任务树的跨机委派拓扑与 Token 成本流向。
               </div>
             ) : collab.traceLoading && !collab.liveTrace ? (
-              <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="nous-skeleton" style={{ height: 32, width: "100%" }} />
-                <div className="nous-skeleton" style={{ height: 148, width: "100%" }} />
-                <div className="nous-skeleton" style={{ height: 54, width: "100%" }} />
-              </div>
+              <InspectorLazySkeleton />
             ) : collab.traceError && !collab.liveTrace ? (
               <div style={{ padding: 20, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 10, color: "var(--text-muted)", textAlign: "center" }}>
                 <AlertTriangle size={20} color="var(--status-danger)" />
@@ -367,28 +379,30 @@ export function RightInspector({
                 </button>
               </div>
             ) : collab.liveTrace ? (
-              <InspectorCollaborationPanel
-                trace={collab.liveTrace}
-                maximized={maximized}
-                theme={theme}
-                activeSessionId={session.id}
-                metric={collab.traceMetric}
-                onChangeMetric={collab.setTraceMetric}
-                selectedBot={collab.selectedTraceBot}
-                selectedBotIndex={collab.selectedTraceBotIndex}
-                selectedSession={collab.selectedTraceSession}
-                onSelectBot={collab.handleSelectTraceBot}
-                onSelectSession={collab.handleSelectTraceSession}
-                onOpenSessionInMain={onPromoteChildToMain}
-                onRefreshTrace={collab.refreshTrace}
-                traceRefreshing={collab.traceRefreshing}
-                childTurns={collab.childTurns}
-                childLoading={collab.childLoading}
-                onRefreshChildEvents={collab.refreshChildEvents}
-                onOpenFile={handleOpenFileFromMarkdown}
-                onOpenWebPreview={handleOpenWebPreview}
-                linkContext={collabLinkContext}
-              />
+              <Suspense fallback={<InspectorLazySkeleton />}>
+                <LazyInspectorCollaborationPanel
+                  trace={collab.liveTrace}
+                  maximized={maximized}
+                  theme={theme}
+                  activeSessionId={session.id}
+                  metric={collab.traceMetric}
+                  onChangeMetric={collab.setTraceMetric}
+                  selectedBot={collab.selectedTraceBot}
+                  selectedBotIndex={collab.selectedTraceBotIndex}
+                  selectedSession={collab.selectedTraceSession}
+                  onSelectBot={collab.handleSelectTraceBot}
+                  onSelectSession={collab.handleSelectTraceSession}
+                  onOpenSessionInMain={onPromoteChildToMain}
+                  onRefreshTrace={collab.refreshTrace}
+                  traceRefreshing={collab.traceRefreshing}
+                  childTurns={collab.childTurns}
+                  childLoading={collab.childLoading}
+                  onRefreshChildEvents={collab.refreshChildEvents}
+                  onOpenFile={handleOpenFileFromMarkdown}
+                  onOpenWebPreview={handleOpenWebPreview}
+                  linkContext={collabLinkContext}
+                />
+              </Suspense>
             ) : (
               <div style={{ padding: 20, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.65 }}>
                 当前会话暂无可展示的任务协作记录。
@@ -439,51 +453,33 @@ export function RightInspector({
           </div>
         )}
 
-        <InspectorFilesPane
-          hubUrl={hubUrl}
-          theme={theme}
-          sessionId={session?.id ?? null}
-          nodeId={resolvedNodeId}
-          node={resolvedNode}
-          isLocalNode={resolvedIsLocalNode}
-          cwd={effectiveWorktreePath}
-          maximized={maximized}
-          onToggleMaximize={onToggleMaximize}
-          active={effectiveActiveTab === "files"}
-          requestedFilePath={pendingOpenFilePath}
-          onConsumedRequestedFilePath={() => setPendingOpenFilePath(null)}
-          onOpenFile={handleOpenFileFromMarkdown}
-          onOpenWebPreview={handleOpenWebPreview}
-        />
+        {(visitedFiles || effectiveActiveTab === "files") && (
+          <Suspense fallback={<InspectorLazySkeleton />}>
+            <LazyInspectorFilesPane
+              hubUrl={hubUrl} theme={theme} sessionId={session?.id ?? null} nodeId={resolvedNodeId}
+              node={resolvedNode} isLocalNode={resolvedIsLocalNode} cwd={effectiveWorktreePath}
+              maximized={maximized} onToggleMaximize={onToggleMaximize} active={effectiveActiveTab === "files"}
+              requestedFilePath={pendingOpenFilePath} onConsumedRequestedFilePath={() => setPendingOpenFilePath(null)}
+              onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview}
+            />
+          </Suspense>
+        )}
 
         <InspectorWebPreviewPane
-          active={effectiveActiveTab === "web"}
-          requestedUrl={pendingWebPreviewUrl}
+          active={effectiveActiveTab === "web"} requestedUrl={pendingWebPreviewUrl}
           onConsumedRequestedUrl={() => setPendingWebPreviewUrl(null)}
-          hubUrl={hubUrl}
-          node={resolvedNode}
-          nodes={nodes}
-          isLocalNode={resolvedIsLocalNode}
+          hubUrl={hubUrl} node={resolvedNode} nodes={nodes} isLocalNode={resolvedIsLocalNode}
         />
 
         <InspectorInfoPane
-          active={activeTab === "info"}
-          hubUrl={hubUrl}
-          theme={theme}
-          session={session}
-          bot={bot}
-          node={node}
-          project={project}
-          workstreams={workstreams}
-          linkContext={inspectorLinkContext}
-          onOpenWorkstream={onOpenWorkstream}
-          onPromoteToWorkstream={onPromoteToWorkstream}
-          onRefresh={onRefresh}
-          onOpenFile={handleOpenFileFromMarkdown}
-          onOpenWebPreview={handleOpenWebPreview}
-          onEditBotKnowledge={onEditBotKnowledge}
+          active={activeTab === "info"} hubUrl={hubUrl} theme={theme} session={session} bot={bot}
+          node={node} project={project} workstreams={workstreams} linkContext={inspectorLinkContext}
+          onOpenWorkstream={onOpenWorkstream} onPromoteToWorkstream={onPromoteToWorkstream} onRefresh={onRefresh}
+          onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onEditBotKnowledge={onEditBotKnowledge}
         />
       </div>
     </aside>
   );
 }
+
+export const RightInspector = memo(RightInspectorInner);

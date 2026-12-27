@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import {
@@ -9,6 +10,7 @@ import {
   Bot,
   Check,
   Clock,
+  Download,
   Globe,
   Pause,
   Play,
@@ -16,6 +18,7 @@ import {
   Rocket,
   Search,
   Server,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -70,6 +73,208 @@ export type ObservatoryWindowRange = Extract<ObservatoryRange, "today" | "7d" | 
 export type DailyChartMode = "net" | "gross";
 export type ObservatoryRecentRunFilter = "all" | "delegation" | "rollover" | "abnormal";
 export type CronScopeFilter = "recurring" | "once" | "all";
+
+export interface ObservatoryPricingRates {
+  uncachedInputPerMillionUsd: number;
+  cachedInputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
+export const OBSERVATORY_PRICING_RATES_STORAGE_KEY = "nous.observatory.pricingRates.v1";
+
+export const DEFAULT_OBSERVATORY_PRICING_RATES: Readonly<ObservatoryPricingRates> = Object.freeze({
+  uncachedInputPerMillionUsd: 3.0,
+  cachedInputPerMillionUsd: 0.3,
+  outputPerMillionUsd: 15.0,
+});
+
+function sanitizeRateValue(val: unknown, fallback: number): number {
+  const num = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Number(num.toFixed(4));
+}
+
+export function loadObservatoryPricingRates(): ObservatoryPricingRates {
+  if (typeof localStorage === "undefined") {
+    return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
+  }
+  try {
+    const raw = localStorage.getItem(OBSERVATORY_PRICING_RATES_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
+    const parsed = JSON.parse(raw) as Partial<ObservatoryPricingRates>;
+    return {
+      uncachedInputPerMillionUsd: sanitizeRateValue(
+        parsed.uncachedInputPerMillionUsd,
+        DEFAULT_OBSERVATORY_PRICING_RATES.uncachedInputPerMillionUsd,
+      ),
+      cachedInputPerMillionUsd: sanitizeRateValue(
+        parsed.cachedInputPerMillionUsd,
+        DEFAULT_OBSERVATORY_PRICING_RATES.cachedInputPerMillionUsd,
+      ),
+      outputPerMillionUsd: sanitizeRateValue(
+        parsed.outputPerMillionUsd,
+        DEFAULT_OBSERVATORY_PRICING_RATES.outputPerMillionUsd,
+      ),
+    };
+  } catch {
+    return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
+  }
+}
+
+export function saveObservatoryPricingRates(rates: ObservatoryPricingRates): ObservatoryPricingRates {
+  const normalized: ObservatoryPricingRates = {
+    uncachedInputPerMillionUsd: sanitizeRateValue(
+      rates.uncachedInputPerMillionUsd,
+      DEFAULT_OBSERVATORY_PRICING_RATES.uncachedInputPerMillionUsd,
+    ),
+    cachedInputPerMillionUsd: sanitizeRateValue(
+      rates.cachedInputPerMillionUsd,
+      DEFAULT_OBSERVATORY_PRICING_RATES.cachedInputPerMillionUsd,
+    ),
+    outputPerMillionUsd: sanitizeRateValue(
+      rates.outputPerMillionUsd,
+      DEFAULT_OBSERVATORY_PRICING_RATES.outputPerMillionUsd,
+    ),
+  };
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(OBSERVATORY_PRICING_RATES_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore restricted storage
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Computes a client-side estimated USD spend from token counters and configurable $/1M token rates.
+ */
+export function estimateObservatoryUsdSpend(
+  tokens: { uncachedInput: number; cachedInput: number; output: number },
+  rates: ObservatoryPricingRates = DEFAULT_OBSERVATORY_PRICING_RATES,
+): number {
+  const uncached = Math.max(0, Number.isFinite(tokens.uncachedInput) ? tokens.uncachedInput : 0);
+  const cached = Math.max(0, Number.isFinite(tokens.cachedInput) ? tokens.cachedInput : 0);
+  const output = Math.max(0, Number.isFinite(tokens.output) ? tokens.output : 0);
+  const usd =
+    (uncached / 1_000_000) * Math.max(0, rates.uncachedInputPerMillionUsd) +
+    (cached / 1_000_000) * Math.max(0, rates.cachedInputPerMillionUsd) +
+    (output / 1_000_000) * Math.max(0, rates.outputPerMillionUsd);
+  return Number.isFinite(usd) ? usd : 0;
+}
+
+export function formatEstimatedUsd(usd: number): string {
+  const safe = Number.isFinite(usd) && usd > 0 ? usd : 0;
+  if (safe > 0 && safe < 0.01) {
+    return `~$${safe.toFixed(4)}`;
+  }
+  return `~$${safe.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+/**
+ * Pure RFC 4180 CSV field escaper with spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`).
+ */
+export function escapeCsvField(raw: string | number | null | undefined): string {
+  const str = raw === null || raw === undefined ? "" : String(raw);
+  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[,"\r\n]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
+/**
+ * Builds an RFC 4180 CSV export covering daily token usage & per-Bot breakdown with estimated USD spend.
+ */
+export function buildObservatoryUsageCsv(params: {
+  range: ObservatoryWindowRange;
+  dailyUsage: readonly ObservatoryDailyUsage[];
+  byBot: readonly ObservatoryBotUsage[];
+  rates?: ObservatoryPricingRates;
+}): string {
+  const rates = params.rates ?? DEFAULT_OBSERVATORY_PRICING_RATES;
+  const rows: string[] = [];
+  rows.push(
+    [
+      "section",
+      "range",
+      "date_or_bot",
+      "sessions",
+      "steps",
+      "uncached_input_tokens",
+      "cached_input_tokens",
+      "output_tokens",
+      "cache_hit_pct",
+      "estimated_usd",
+    ]
+      .map(escapeCsvField)
+      .join(","),
+  );
+
+  for (const d of params.dailyUsage) {
+    const uncached = Math.max(0, d.uncachedInput);
+    const cached = Math.max(0, d.cachedInput);
+    const output = Math.max(0, d.output);
+    const cachePct = computeCacheHitPercent(uncached + cached, cached);
+    const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
+    rows.push(
+      [
+        "daily",
+        params.range,
+        d.date,
+        d.sessions,
+        d.steps,
+        uncached,
+        cached,
+        output,
+        `${cachePct}%`,
+        estUsd.toFixed(4),
+      ]
+        .map(escapeCsvField)
+        .join(","),
+    );
+  }
+
+  for (const b of params.byBot) {
+    const uncached = Math.max(0, b.uncachedInput);
+    const cached = Math.max(0, b.cachedInput);
+    const output = Math.max(0, b.output);
+    const cachePct = formatRatioPercent(b.cacheHitRatio, b.grossInput, b.cachedInput);
+    const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
+    rows.push(
+      [
+        "bot",
+        params.range,
+        b.name,
+        b.sessionCount,
+        "",
+        uncached,
+        cached,
+        output,
+        `${cachePct}%`,
+        estUsd.toFixed(4),
+      ]
+        .map(escapeCsvField)
+        .join(","),
+    );
+  }
+
+  return rows.join("\r\n");
+}
+
+/**
+ * Pure guard avoiding redundant `range="7d"` fetch on initial mount when `overview` prop is already hydrated.
+ */
+export function shouldSkipInitialObservatoryFetch(params: {
+  range: ObservatoryWindowRange;
+  hasHydratedOverview: boolean;
+  hasFetchedForCurrentHub: boolean;
+}): boolean {
+  return params.range === "7d" && params.hasHydratedOverview && !params.hasFetchedForCurrentHub;
+}
 
 export function filterCronJobsByScope(
   jobs: readonly CronJobRecord[],
@@ -385,6 +590,19 @@ export function ObservatoryView({
 
   const [windowedOverview, setWindowedOverview] = useState<ObservatoryOverview | null>(null);
   const [loadingWindow, setLoadingWindow] = useState(false);
+  const [pricingRates, setPricingRates] = useState<ObservatoryPricingRates>(() =>
+    loadObservatoryPricingRates(),
+  );
+  const [rateDraft, setRateDraft] = useState<ObservatoryPricingRates>(() =>
+    loadObservatoryPricingRates(),
+  );
+  const [ratePopoverOpen, setRatePopoverOpen] = useState(false);
+  const fetchedForHubRef = useRef<{ hubUrl: string; fetched: boolean }>({
+    hubUrl,
+    fetched: false,
+  });
+  const overviewHydratedRef = useRef<boolean>(overview !== null);
+  overviewHydratedRef.current = overview !== null;
 
   const [compacting, setCompacting] = useState(false);
   const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
@@ -447,13 +665,15 @@ export function ObservatoryView({
   );
 
   useEffect(() => {
+    if (subTab !== "anomalies") return;
     const ctrl = new AbortController();
     void loadAnomalies(ctrl.signal);
     return () => ctrl.abort();
-  }, [loadAnomalies]);
+  }, [subTab, loadAnomalies]);
 
   const loadWindowedOverview = useCallback(
     async (signal?: AbortSignal) => {
+      fetchedForHubRef.current = { hubUrl, fetched: true };
       setLoadingWindow(true);
       try {
         const res = await fetchObservatory(hubUrl, { range, signal });
@@ -474,17 +694,33 @@ export function ObservatoryView({
   );
 
   useEffect(() => {
-    const ctrl = new AbortController();
+    if (fetchedForHubRef.current.hubUrl !== hubUrl) {
+      fetchedForHubRef.current = { hubUrl, fetched: false };
+      setWindowedOverview(null);
+    }
     setHoveredDay(null);
+    if (
+      shouldSkipInitialObservatoryFetch({
+        range,
+        hasHydratedOverview: overviewHydratedRef.current,
+        hasFetchedForCurrentHub: fetchedForHubRef.current.fetched,
+      })
+    ) {
+      return;
+    }
+    const ctrl = new AbortController();
     void loadWindowedOverview(ctrl.signal);
     return () => ctrl.abort();
-  }, [loadWindowedOverview]);
+  }, [hubUrl, range, loadWindowedOverview]);
 
   const activeOverview = windowedOverview ?? overview;
 
   async function handleManualRefresh() {
     onRefresh();
-    await Promise.all([loadWindowedOverview(), loadAnomalies()]);
+    await Promise.all([
+      loadWindowedOverview(),
+      ...(subTab === "anomalies" ? [loadAnomalies()] : []),
+    ]);
   }
 
   async function handleScanAnomalies() {
@@ -658,6 +894,36 @@ export function ObservatoryView({
   const safeCacheHitPct = activeOverview
     ? formatRatioPercent(activeOverview.tokens.cacheHitRatio, totalInput, totalCached)
     : 0;
+  const estimatedUsdSpend = useMemo(
+    () =>
+      estimateObservatoryUsdSpend(
+        { uncachedInput, cachedInput: totalCached, output: totalOutput },
+        pricingRates,
+      ),
+    [uncachedInput, totalCached, totalOutput, pricingRates],
+  );
+
+  const handleExportUsageCsv = useCallback(() => {
+    const csv = buildObservatoryUsageCsv({
+      range,
+      dailyUsage: activeOverview?.dailyUsage ?? [],
+      byBot: activeOverview?.byBot ?? [],
+      rates: pricingRates,
+    });
+    const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `nous-observatory-usage-${range}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast.success("已导出用量统计 CSV");
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 4_000);
+    }
+  }, [range, activeOverview?.dailyUsage, activeOverview?.byBot, pricingRates]);
 
   const dailyUsage: ObservatoryDailyUsage[] = activeOverview?.dailyUsage ?? [];
   const byBot: ObservatoryBotUsage[] = activeOverview?.byBot ?? [];
@@ -933,31 +1199,44 @@ export function ObservatoryView({
                 <section className="v2-obs-card">
                   <div className="v2-obs-card-head">
                     <h2 className="v2-obs-card-title">Token 用量与缓存结构</h2>
-                    <div
-                      className="nous-segmented"
-                      role="radiogroup"
-                      aria-label="按天柱状图口径切换"
-                    >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <button
                         type="button"
-                        role="radio"
-                        aria-checked={dailyMode === "net"}
-                        className="nous-segmented-item"
-                        data-active={dailyMode === "net"}
-                        onClick={() => setDailyMode("net")}
+                        data-testid="observatory-export-csv-btn"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        onClick={handleExportUsageCsv}
+                        disabled={dailyUsage.length === 0 && byBot.length === 0}
+                        title="导出按日及按 Bot 用量明细（RFC 4180 CSV）"
                       >
-                        净新增 / 输出
+                        <Download size={12} />
+                        <span>导出 CSV</span>
                       </button>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={dailyMode === "gross"}
-                        className="nous-segmented-item"
-                        data-active={dailyMode === "gross"}
-                        onClick={() => setDailyMode("gross")}
+                      <div
+                        className="nous-segmented"
+                        role="radiogroup"
+                        aria-label="按天柱状图口径切换"
                       >
-                        含缓存总量
-                      </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={dailyMode === "net"}
+                          className="nous-segmented-item"
+                          data-active={dailyMode === "net"}
+                          onClick={() => setDailyMode("net")}
+                        >
+                          净新增 / 输出
+                        </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={dailyMode === "gross"}
+                          className="nous-segmented-item"
+                          data-active={dailyMode === "gross"}
+                          onClick={() => setDailyMode("gross")}
+                        >
+                          含缓存总量
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -992,6 +1271,145 @@ export function ObservatoryView({
                         </div>
                       </div>
                     ))}
+                    <div style={{ minWidth: 0 }} data-testid="observatory-usd-kpi">
+                      <div
+                        className="v2-obs-kpi-label"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      >
+                        <span>参考估算花费</span>
+                        <Popover.Root
+                          open={ratePopoverOpen}
+                          onOpenChange={(nextOpen) => {
+                            setRatePopoverOpen(nextOpen);
+                            if (nextOpen) setRateDraft(pricingRates);
+                          }}
+                        >
+                          <Popover.Trigger asChild>
+                            <button
+                              type="button"
+                              data-testid="observatory-pricing-config-btn"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ height: 18, width: 18, padding: 0 }}
+                              title="配置前端参考估算单价 ($ / 1M Tokens)"
+                              aria-label="配置参考估算单价"
+                            >
+                              <SlidersHorizontal size={11} />
+                            </button>
+                          </Popover.Trigger>
+                          <Popover.Portal>
+                            <Popover.Content
+                              align="end"
+                              sideOffset={6}
+                              style={{
+                                zIndex: 1200,
+                                width: 256,
+                                padding: 12,
+                                borderRadius: "var(--radius-md)",
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-strong)",
+                                boxShadow: "var(--shadow-md)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                                fontSize: 12,
+                              }}
+                            >
+                              <div style={{ fontWeight: 650 }}>参考估算单价 ($ / 1M Tokens)</div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                                仅用于前端按量估算，不代表实际账单结算金额。
+                              </div>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span>净新增输入</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0"
+                                  className="ui-input mono"
+                                  style={{ width: 88, height: 24, fontSize: 11.5 }}
+                                  value={rateDraft.uncachedInputPerMillionUsd}
+                                  onChange={(e) =>
+                                    setRateDraft((p) => ({
+                                      ...p,
+                                      uncachedInputPerMillionUsd: Number(e.target.value),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span>缓存读取</span>
+                                <input
+                                  type="number"
+                                  step="0.05"
+                                  min="0"
+                                  className="ui-input mono"
+                                  style={{ width: 88, height: 24, fontSize: 11.5 }}
+                                  value={rateDraft.cachedInputPerMillionUsd}
+                                  onChange={(e) =>
+                                    setRateDraft((p) => ({
+                                      ...p,
+                                      cachedInputPerMillionUsd: Number(e.target.value),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span>模型输出</span>
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min="0"
+                                  className="ui-input mono"
+                                  style={{ width: 88, height: 24, fontSize: 11.5 }}
+                                  value={rateDraft.outputPerMillionUsd}
+                                  onChange={(e) =>
+                                    setRateDraft((p) => ({
+                                      ...p,
+                                      outputPerMillionUsd: Number(e.target.value),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 4 }}>
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                                  onClick={() => {
+                                    const reset = saveObservatoryPricingRates({
+                                      ...DEFAULT_OBSERVATORY_PRICING_RATES,
+                                    });
+                                    setPricingRates(reset);
+                                    setRateDraft(reset);
+                                    setRatePopoverOpen(false);
+                                    toast.success("已恢复默认参考单价");
+                                  }}
+                                >
+                                  重置默认
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-primary ui-btn-xs"
+                                  onClick={() => {
+                                    const saved = saveObservatoryPricingRates(rateDraft);
+                                    setPricingRates(saved);
+                                    setRatePopoverOpen(false);
+                                    toast.success("已保存估算单价");
+                                  }}
+                                >
+                                  保存
+                                </button>
+                              </div>
+                            </Popover.Content>
+                          </Popover.Portal>
+                        </Popover.Root>
+                      </div>
+                      <div
+                        className="v2-obs-kpi-value mono"
+                        style={{ color: "var(--text-primary)" }}
+                        title={`客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`}
+                      >
+                        {formatEstimatedUsd(estimatedUsdSpend)}
+                      </div>
+                    </div>
                   </div>
 
                   {/* Daily Stacked Bar Chart with Y-Axis Ticks, Dashed Gridlines & Rich Hover Tooltip */}
@@ -1064,13 +1482,14 @@ export function ObservatoryView({
                                   key={d.date}
                                   className="nous-obs-daily-col"
                                   tabIndex={0}
+                                  role="button"
+                                  aria-label={`${d.date}，净新增输入 ${formatTokenCompact(uncached)}，缓存读取 ${formatTokenCompact(cached)} (${dayCachePct}%)，模型输出 ${formatTokenCompact(output)}，共 ${d.steps} 步`}
                                   title={tooltip}
                                   onMouseEnter={() => setHoveredDay(d)}
                                   onMouseLeave={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
                                   onFocus={() => setHoveredDay(d)}
                                   onBlur={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
                                   style={{
-                                    outline: "none",
                                     opacity: hoveredDay && !isHovered ? 0.58 : 1,
                                     transition: "opacity 120ms ease",
                                   }}

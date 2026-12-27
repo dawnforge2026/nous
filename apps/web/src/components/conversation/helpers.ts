@@ -56,6 +56,8 @@ export interface InspectorOpenContext {
   worktreePath?: string;
   diffMode?: InspectorDiffMode;
   filePath?: string;
+  /** Session ID of the Split View pane that triggered opening the Inspector. */
+  sessionId?: string;
 }
 
 export interface LiveRolloverEvent {
@@ -80,10 +82,14 @@ export interface ConversationStageProps {
   nodes: NodeSummary[];
   workstreams?: WorkstreamSummary[];
   childSessions: SessionSummary[];
-  liveText: string;
-  liveThinking: string;
+  /** Optional explicit override; when omitted, subscribed per-session from `liveStreamStore`. */
+  liveText?: string;
+  /** Optional explicit override; when omitted, subscribed per-session from `liveStreamStore`. */
+  liveThinking?: string;
   /** Optional terminal durable events hydrated directly from `/ws/ui` before HTTP catch-up resolves. */
   liveDurableEvents?: readonly DurableEventRecord[];
+  /** True when this pane owns keyboard/drop focus (always true outside Split View). */
+  isFocusedPane?: boolean;
   eventTick: number;
   /** Session ID associated with the latest durable WS `eventTick` (isolates reloads to active session — FE-P1-1). */
   lastEventSessionId?: string | null;
