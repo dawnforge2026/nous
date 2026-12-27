@@ -14,6 +14,30 @@ import {
 } from "@nous/protocol";
 import type { HealthSnapshot, HubContext, LifecycleServiceFacade } from "../context.js";
 
+export interface ActiveSiblingSessionSummary {
+  id: string;
+  botId: string;
+  title: string | null;
+  status: string;
+}
+
+export class ActiveSessionsRunningError extends GuardrailError {
+  public readonly activeSessions: ActiveSiblingSessionSummary[];
+
+  constructor(action: LifecycleAction, activeSessions: ActiveSiblingSessionSummary[]) {
+    const preview = activeSessions
+      .slice(0, 10)
+      .map((s) => `${s.id} (${s.title ? `"${s.title}", ` : ""}status=${s.status})`)
+      .join("; ");
+    super(
+      "ACTIVE_SESSIONS_RUNNING",
+      `ACTIVE_SESSIONS_RUNNING: Refusing lifecycle ${action} while ${activeSessions.length} active sibling session(s) are running: ${preview}. Wait for them to finish or explicitly pass force=true.`,
+    );
+    this.name = "ActiveSessionsRunningError";
+    this.activeSessions = activeSessions;
+  }
+}
+
 export class LifecycleService implements LifecycleServiceFacade {
   private lifecycleStartupTimer: NodeJS.Timeout | null = null;
   private lifecycleRetryTimer: NodeJS.Timeout | null = null;
@@ -161,9 +185,34 @@ export class LifecycleService implements LifecycleServiceFacade {
     healthTimeoutSec: number;
     noRollback: boolean;
     detached: boolean;
+    force?: boolean;
     reportSessionId?: string | null;
     reportBotId?: string | null;
   }) {
+    const originSessionId = params.reportSessionId?.trim() || null;
+
+    if ((params.action === "restart" || params.action === "upgrade") && params.force !== true) {
+      const rows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT id, bot_id, title, status
+           FROM sessions
+           WHERE status IN ('running', 'awaiting_approval', 'checkpointing')
+           ORDER BY updated_at DESC`,
+        )
+        .all() as Array<{ id: string; bot_id: string; title: string | null; status: string }>;
+      const activeSiblings: ActiveSiblingSessionSummary[] = rows
+        .filter((row) => row.id !== originSessionId)
+        .map((row) => ({
+          id: row.id,
+          botId: row.bot_id,
+          title: row.title ?? null,
+          status: row.status,
+        }));
+      if (activeSiblings.length > 0) {
+        throw new ActiveSessionsRunningError(params.action, activeSiblings);
+      }
+    }
+
     if (!this.ctx.lifecycleLauncher) {
       throw new GuardrailError(
         "LIFECYCLE_LAUNCHER_UNAVAILABLE",
@@ -185,7 +234,6 @@ export class LifecycleService implements LifecycleServiceFacade {
         : params.fromRelease?.trim() || params.fromLocal?.trim() || this.ctx.hubVersion;
 
     let originBotId = params.reportBotId?.trim() || null;
-    const originSessionId = params.reportSessionId?.trim() || null;
     if (originSessionId && !originBotId) {
       originBotId = this.ctx.orchestrator.getSession(originSessionId)?.botId ?? null;
     }

@@ -892,6 +892,12 @@ export function formatToolPayload(value: unknown): string {
 }
 
 const FILE_EXT_RE = /\.[a-z0-9]{1,8}(?:[\s"'`)\]]|$)/i;
+const PLAN_UPDATE_TOOL_RE =
+  /^(?:run\s+)?(?:update_steps|todo_write|todowrite|update_plan|set_plan|write_todos)$/i;
+const FILE_PREFIX_READ_RE = /^file(?:\s*[:：]|\s+)\S+/i;
+const SHELL_SCRIPT_CMD_RE =
+  /^(?:\/bin\/(?:ba|z)?sh|bash|sh|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?|python3?|node|cd|git|pnpm|npm|yarn|npx|cargo|curl|wget|docker|kubectl|make|cmake|go|pytest|vitest|jest)\s+/i;
+const SHELL_OPERATOR_RE = /(?:&&|\|\||\$\(|<<)/;
 const FILE_READ_RE =
   /(?:^|[\s:_/-])(read|read_file|view|view_file|cat|head|tail|grep|rg|search|find|glob|list|list_dir|ls|stat)(?:$|[\s:_/-])/i;
 const FILE_EDIT_RE =
@@ -910,8 +916,10 @@ const COMPUTER_MCP_RE =
 export function describeToolCall(
   name: string,
   input: unknown,
+  toolCategory?: string,
 ): { label: string; detail: string; category: ToolExecutionStep["category"] } {
   const cleanName = name.trim();
+  const firstLine = cleanName.split(/\r?\n/, 1)[0]?.trim() || cleanName;
   const lower = cleanName.toLowerCase();
   const obj = unwrapToolInput(input);
   const pick = (...keys: string[]) => {
@@ -922,8 +930,66 @@ export function describeToolCall(
     return "";
   };
 
-  // 1. Prioritize file read / edit / shell BEFORE loose `delegate` substring so filenames like
-  //    `Read nous_bot_delegate.json` or `cat delegate_config.yaml` are never misclassified (P1-08).
+  // 0. Plan / task-checklist update tools (`update_steps`, `Run update_steps`, `todo_write`, `update_plan`)
+  // must NEVER render as `执行命令` (`exec`) even on legacy events with `toolCategory: "shell"`.
+  if (PLAN_UPDATE_TOOL_RE.test(cleanName)) {
+    return {
+      label: "更新计划",
+      detail: cleanName,
+      category: "other",
+    };
+  }
+
+  // 1. Honor authoritative backend `toolCategory` when provided so shell script body keywords
+  //    (e.g. `list`/`read`/`stat` inside `python3 - <<'PY'`) never override shell classification,
+  //    and ACP file-read titles (`File <path>`) render accurately as `读取与检索`.
+  const normalizedCategory = typeof toolCategory === "string" ? toolCategory.trim().toLowerCase() : "";
+  if (normalizedCategory === "shell") {
+    const cmd = pick("command", "CommandLine", "commandLine", "cmd", "script");
+    return {
+      label: "执行命令",
+      detail: (cmd ? cmd : firstLine).replace(/\s+/g, " ").slice(0, 96),
+      category: "exec",
+    };
+  }
+  if (normalizedCategory === "file_read") {
+    const target = pick("path", "filePath", "file_path", "AbsolutePath", "file", "query", "pattern", "dir");
+    return {
+      label: "读取与检索",
+      detail: target ? `${cleanName} · ${target}` : cleanName,
+      category: "read",
+    };
+  }
+  if (normalizedCategory === "file_edit") {
+    const target = pick("path", "filePath", "file_path", "TargetFile", "targetFile", "branch");
+    return {
+      label: "修改工作区",
+      detail: target ? `${cleanName} · ${target}` : cleanName,
+      category: "edit",
+    };
+  }
+  if (normalizedCategory === "delegate") {
+    const targetBot = pick("targetBot", "target_bot", "botName", "bot_name", "botId", "bot_id", "bot", "target");
+    const task = pick("task", "prompt", "instruction", "message", "goal");
+    return {
+      label: targetBot ? `跨机委派 · ${targetBot}` : "跨机委派子任务",
+      detail: task.replace(/\s+/g, " ").slice(0, 96),
+      category: "delegate",
+    };
+  }
+  if (normalizedCategory === "browser") {
+    const url = pick("url", "action", "selector");
+    return { label: `浏览器 · ${cleanName}`, detail: url.slice(0, 80), category: "browser" };
+  }
+  if (normalizedCategory === "computer") {
+    const target = pick("action", "windowId", "window_id", "appId", "app_id", "app", "ref", "target");
+    return { label: `桌面操控 · ${cleanName}`, detail: target.slice(0, 80), category: "computer" };
+  }
+
+  // 2. Fallback heuristic (when `toolCategory` is omitted, `"mcp"`, or `"other"`):
+  //    Prioritize explicit multi-line scripts / shell commands and file read/edit BEFORE loose
+  //    `delegate` substring so filenames like `Read nous_bot_delegate.json` or multi-line python
+  //    scripts containing `read`/`list`/`stat` are never misclassified.
   const isExplicitDelegateTool =
     DELEGATE_TOOL_RE.test(lower) ||
     (lower.includes("nous_bot_delegate") && !FILE_EXT_RE.test(lower) && !FILE_READ_RE.test(lower) && !FILE_EDIT_RE.test(lower));
@@ -933,7 +999,24 @@ export function describeToolCall(
       COMPUTER_RPC_RE.test(cleanName) ||
       COMPUTER_MCP_RE.test(cleanName));
 
-  if (!isExplicitDelegateTool && !isExplicitComputerTool && FILE_READ_RE.test(cleanName)) {
+  const hasNewline = /[\r\n]/.test(cleanName);
+  const isShellCommandOrScript =
+    hasNewline || SHELL_SCRIPT_CMD_RE.test(firstLine) || SHELL_OPERATOR_RE.test(firstLine);
+
+  if (!isExplicitDelegateTool && !isExplicitComputerTool && isShellCommandOrScript) {
+    const cmd = pick("command", "CommandLine", "commandLine", "cmd", "script");
+    return {
+      label: "执行命令",
+      detail: (cmd ? cmd : firstLine).replace(/\s+/g, " ").slice(0, 96),
+      category: "exec",
+    };
+  }
+
+  if (
+    !isExplicitDelegateTool &&
+    !isExplicitComputerTool &&
+    (FILE_PREFIX_READ_RE.test(cleanName) || FILE_READ_RE.test(cleanName))
+  ) {
     const target = pick("path", "filePath", "file_path", "AbsolutePath", "file", "query", "pattern", "dir");
     return {
       label: "读取与检索",
@@ -960,7 +1043,7 @@ export function describeToolCall(
     };
   }
 
-  // 2. Real delegation tool (with unwrapped MCP Arguments support)
+  // 3. Real delegation tool (with unwrapped MCP Arguments support)
   if (isExplicitDelegateTool || (lower.includes("delegate") && !FILE_EXT_RE.test(lower))) {
     const targetBot = pick("targetBot", "target_bot", "botName", "bot_name", "botId", "bot_id", "bot", "target");
     const task = pick("task", "prompt", "instruction", "message", "goal");
@@ -1780,7 +1863,11 @@ export function buildConversationTimeline(
       case "tool_call": {
         const callId = String(p.callId ?? evt.eventId);
         const name = String(p.name ?? "tool");
-        const desc = describeToolCall(name, p.input);
+        const desc = describeToolCall(
+          name,
+          p.input,
+          typeof p.toolCategory === "string" ? p.toolCategory : undefined,
+        );
         const parsedPrefix = parseSubagentCallIdPrefix(callId);
         const isSubagentTool = Boolean(p.isSubagentTool === true || parsedPrefix);
         const subagentId =

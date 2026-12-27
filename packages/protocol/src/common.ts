@@ -590,7 +590,17 @@ export function classifyToolCategory(toolName: string): ToolCategory {
     return "mcp";
   }
 
-  // 4. Shell / terminal execution & multi-line command scripts
+  // 4b. Plan / checklist update tools (e.g. `update_steps`, `Run update_steps`, `todo_write`, `update_plan`)
+  // must NOT match the generic `run ` shell prefix or `update ` file-edit prefix.
+  if (
+    /^(?:run\s+)?(?:update_steps|todo_write|todowrite|update_plan|set_plan|write_todos)$/i.test(
+      singleLine,
+    )
+  ) {
+    return "other";
+  }
+
+  // 5. Shell / terminal execution & multi-line command scripts
   if (
     hasNewline ||
     /^(?:bash|sh|zsh|shell|execute|exec|terminal|run_command|run_shell_command|command|command_status|send_command_input|pty)$/i.test(
