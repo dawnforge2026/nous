@@ -1285,6 +1285,7 @@ export function SettingsView({
                     </button>
                     <button
                       type="button"
+                      data-testid="refresh-mobile-devices-btn"
                       className="ui-btn ui-btn-xs"
                       disabled={devicesLoading || !hubUrl}
                       onClick={() => void refreshClientDevices()}
@@ -1333,6 +1334,7 @@ export function SettingsView({
                           <strong style={{ fontSize: 13 }}>使用 Nous 移动端扫码配对</strong>
                           <span
                             data-testid="mobile-pairing-mode-badge"
+                            data-mode={hasRelay ? "relay" : "direct"}
                             className={`ui-badge mono ${hasRelay ? "ui-badge-ok" : ""}`}
                           >
                             {hasRelay ? "直连 + 中继" : "仅局域网直连"}
@@ -1473,6 +1475,8 @@ export function SettingsView({
                             <strong>{dev.label}</strong>
                             <span className="ui-badge mono">{dev.platform}</span>
                             <span
+                              data-testid={`mobile-device-status-${dev.deviceId}`}
+                              data-status={dev.status}
                               className={`ui-badge mono ${dev.status === "active" ? "ui-badge-ok" : ""}`}
                             >
                               {dev.status === "active" ? "活跃" : "已吊销"}
