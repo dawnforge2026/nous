@@ -36,6 +36,10 @@ use web_bundle::{
 
 const TRAY_ID: &str = "nous-tray";
 const KEYRING_SERVICE: &str = "dev.nous.cockpit.hub";
+pub const ENV_NOUS_TEST_INSTANCE: &str = "NOUS_TEST_INSTANCE";
+pub const ENV_NOUS_TEST_DATA_DIR: &str = "NOUS_TEST_DATA_DIR";
+pub const ENV_NOUS_START_HIDDEN: &str = "NOUS_START_HIDDEN";
+pub const ENV_NOUS_QUIT_ON_CLOSE: &str = "NOUS_QUIT_ON_CLOSE";
 pub const TRAY_ICON_SIZE: u32 = 32;
 pub const DEFAULT_WINDOW_WIDTH: f64 = 1360.0;
 pub const DEFAULT_WINDOW_HEIGHT: f64 = 860.0;
@@ -930,6 +934,105 @@ pub fn detect_local_binary_update(
     }
 }
 
+fn parse_env_truthy(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+pub fn is_test_instance_enabled_from(raw: Option<&str>) -> bool {
+    parse_env_truthy(raw)
+}
+
+pub fn is_test_instance_enabled() -> bool {
+    is_test_instance_enabled_from(std::env::var(ENV_NOUS_TEST_INSTANCE).ok().as_deref())
+}
+
+pub fn resolve_test_data_dir_in(
+    test_instance: bool,
+    explicit_dir: Option<&str>,
+    base_temp_dir: &Path,
+) -> Option<PathBuf> {
+    if !test_instance {
+        return None;
+    }
+    if let Some(dir) = explicit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    Some(base_temp_dir.join(format!(
+        "nous-desktop-test-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    )))
+}
+
+pub fn resolve_test_data_dir() -> Option<PathBuf> {
+    resolve_test_data_dir_in(
+        is_test_instance_enabled(),
+        std::env::var(ENV_NOUS_TEST_DATA_DIR).ok().as_deref(),
+        &std::env::temp_dir(),
+    )
+}
+
+pub fn should_skip_single_instance(test_instance: bool) -> bool {
+    test_instance
+}
+
+pub fn should_skip_keyring(test_instance: bool) -> bool {
+    test_instance
+}
+
+pub fn should_quit_on_close(test_instance: bool, quit_on_close_env: Option<&str>) -> bool {
+    test_instance || parse_env_truthy(quit_on_close_env)
+}
+
+pub fn should_start_hidden_from(start_hidden_env: Option<&str>) -> bool {
+    parse_env_truthy(start_hidden_env)
+}
+
+pub fn should_start_hidden() -> bool {
+    should_start_hidden_from(std::env::var(ENV_NOUS_START_HIDDEN).ok().as_deref())
+}
+
+/// Ephemeral in-memory credential store used when `NOUS_TEST_INSTANCE=1` so automated tests
+/// never read from or mutate the user's native OS Keychain / Credential Manager / Secret Service.
+#[derive(Default)]
+pub struct InMemoryCredentialStore {
+    entries: Mutex<HashMap<String, String>>,
+}
+
+impl InMemoryCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn save(&self, key: String, token: String) -> Result<bool, String> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| "In-memory credential store lock poisoned".to_string())?;
+        guard.insert(key, token);
+        Ok(true)
+    }
+
+    pub fn load(&self, key: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn delete(&self, key: &str) -> bool {
+        self.entries
+            .lock()
+            .map(|mut guard| {
+                guard.remove(key);
+                true
+            })
+            .unwrap_or(false)
+    }
+}
+
 pub struct DesktopState {
     profile: Mutex<String>,
     hub_url: Mutex<String>,
@@ -941,6 +1044,9 @@ pub struct DesktopState {
     hide_seq: AtomicU64,
     launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
+    test_instance: bool,
+    test_data_dir: Option<PathBuf>,
+    test_credentials: InMemoryCredentialStore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2456,9 +2562,14 @@ async fn save_and_open_remote_preview_file(
     }
     let normalized_app = normalize_open_file_app(&app)?.to_string();
     let cache_root = app_handle
-        .path()
-        .app_cache_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("dev.nous.cockpit"));
+        .try_state::<DesktopState>()
+        .and_then(|s| s.test_data_dir.as_ref().map(|d| d.join("cache")))
+        .unwrap_or_else(|| {
+            app_handle
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("dev.nous.cockpit"))
+        });
     tauri::async_runtime::spawn_blocking(move || {
         let local_copy = write_remote_preview_file_in(
             &cache_root,
@@ -2721,9 +2832,17 @@ pub fn format_keyring_save_error(stage: &str, detail: &str) -> String {
 /// Persists a Hub API token in the native OS credential store.
 /// Returns `Ok(true)` on success and `Err(actionable_message)` on validation or keyring failure
 /// so the Web UI can display a clear error toast.
+/// In `NOUS_TEST_INSTANCE=1` mode, stores credentials only in memory so OS Keychain is untouched.
 #[tauri::command]
-async fn save_hub_credential(hub_url: String, token: String) -> Result<bool, String> {
+async fn save_hub_credential(
+    state: State<'_, DesktopState>,
+    hub_url: String,
+    token: String,
+) -> Result<bool, String> {
     let (key, clean_token) = validate_save_hub_credential_inputs(&hub_url, &token)?;
+    if should_skip_keyring(state.test_instance) {
+        return state.test_credentials.save(key, clean_token);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let entry = keyring::Entry::new(KEYRING_SERVICE, &key)
             .map_err(|e| format_keyring_save_error("access", &e.to_string()))?;
@@ -2737,10 +2856,16 @@ async fn save_hub_credential(hub_url: String, token: String) -> Result<bool, Str
 }
 
 #[tauri::command]
-async fn load_hub_credential(hub_url: String) -> Result<Option<String>, String> {
+async fn load_hub_credential(
+    state: State<'_, DesktopState>,
+    hub_url: String,
+) -> Result<Option<String>, String> {
     let Some(key) = normalize_hub_credential_key(&hub_url) else {
         return Ok(None);
     };
+    if should_skip_keyring(state.test_instance) {
+        return Ok(state.test_credentials.load(&key));
+    }
     tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
         Ok(entry) => match entry.get_password() {
             Ok(secret) if !secret.trim().is_empty() => Ok(Some(secret)),
@@ -2754,10 +2879,16 @@ async fn load_hub_credential(hub_url: String) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
-async fn delete_hub_credential(hub_url: String) -> Result<bool, String> {
+async fn delete_hub_credential(
+    state: State<'_, DesktopState>,
+    hub_url: String,
+) -> Result<bool, String> {
     let Some(key) = normalize_hub_credential_key(&hub_url) else {
         return Ok(false);
     };
+    if should_skip_keyring(state.test_instance) {
+        return Ok(state.test_credentials.delete(&key));
+    }
     tauri::async_runtime::spawn_blocking(move || match keyring::Entry::new(KEYRING_SERVICE, &key) {
         Ok(entry) => match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(true),
@@ -3525,7 +3656,12 @@ fn arm_web_bundle_boot_watchdog(
     });
 }
 
-fn resolve_hub_token_for_web_bundle(hub_url: &str, explicit_token: Option<String>) -> Option<String> {
+fn resolve_hub_token_for_web_bundle(
+    hub_url: &str,
+    explicit_token: Option<String>,
+    skip_keyring: bool,
+    in_memory_token: Option<String>,
+) -> Option<String> {
     if let Some(tok) = explicit_token
         .as_deref()
         .map(str::trim)
@@ -3533,12 +3669,21 @@ fn resolve_hub_token_for_web_bundle(hub_url: &str, explicit_token: Option<String
     {
         return Some(tok.to_string());
     }
+    if let Some(tok) = in_memory_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok.to_string());
+    }
     let normalized = normalize_hub_credential_key(hub_url)?;
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &normalized) {
-        if let Ok(secret) = entry.get_password() {
-            let trimmed = secret.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+    if !skip_keyring {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &normalized) {
+            if let Ok(secret) = entry.get_password() {
+                let trimmed = secret.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
@@ -3583,9 +3728,22 @@ async fn sync_hub_web_bundle(
         return Err("Invalid Hub URL: expected http:// or https://".to_string());
     }
 
+    let (skip_keyring, in_memory_token) = app
+        .try_state::<DesktopState>()
+        .map(|s| {
+            let skip = should_skip_keyring(s.test_instance);
+            let mem = if skip {
+                normalize_hub_credential_key(&trimmed_url)
+                    .and_then(|k| s.test_credentials.load(&k))
+            } else {
+                None
+            };
+            (skip, mem)
+        })
+        .unwrap_or((false, None));
     let url_for_token = trimmed_url.clone();
     let resolved_token = tauri::async_runtime::spawn_blocking(move || {
-        resolve_hub_token_for_web_bundle(&url_for_token, token)
+        resolve_hub_token_for_web_bundle(&url_for_token, token, skip_keyring, in_memory_token)
     })
     .await
     .unwrap_or(None);
@@ -3944,15 +4102,25 @@ fn dispatch_app_menu_event(app: &AppHandle, id: &str) {
 pub fn run() {
     let initial_profile = std::env::var("NOUS_PROFILE").unwrap_or_else(|_| "work".to_string());
     let initial_hub_url = resolve_profile_hub_url(&initial_profile);
+    let test_instance = is_test_instance_enabled();
+    let test_data_dir = resolve_test_data_dir();
+    let start_hidden = should_start_hidden();
+    if let Some(ref dir) = test_data_dir {
+        let _ = fs::create_dir_all(dir);
+    }
 
-    let builder = tauri::Builder::default();
+    let mut builder = tauri::Builder::default();
     // Single-instance MUST be registered first so secondary launches immediately hand off & exit.
+    // Skipped in `NOUS_TEST_INSTANCE=1` mode so automated tests never collide with or steal focus
+    // from the user's running production desktop app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        focus_main_window(app);
-    }));
+    if !should_skip_single_instance(test_instance) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_main_window(app);
+        }));
+    }
 
-    let app = builder
+    builder = builder
         .register_uri_scheme_protocol(NOUS_APP_SCHEME, |ctx, request| {
             build_nous_app_http_response(ctx.app_handle(), &request)
         })
@@ -3962,13 +4130,20 @@ pub fn run() {
                 state.as_deref().map(|s| &s.inline_visuals),
                 &request,
             )
-        })
-        // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly).
-        .plugin(
+        });
+
+    // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly).
+    // Skipped in `NOUS_TEST_INSTANCE=1` mode so user `.window-state.json` is never modified.
+    if !test_instance {
+        builder = builder.plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
                 .build(),
-        )
+        );
+    }
+
+    let test_data_dir_for_setup = test_data_dir.clone();
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -3989,6 +4164,9 @@ pub fn run() {
             hide_seq: AtomicU64::new(0),
             launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
+            test_instance,
+            test_data_dir,
+            test_credentials: InMemoryCredentialStore::new(),
         })
         .manage(QuitGuardState::new())
         .invoke_handler(tauri::generate_handler![
@@ -4047,13 +4225,13 @@ pub fn run() {
                 dispatch_app_menu_event(app, id);
             }
         })
-        .setup(|app| {
-            // Initialize persistent Web Bundle cache store under `<app_data_dir>/web-bundles/`.
-            let web_bundles_root = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("dev.nous.cockpit"))
-                .join("web-bundles");
+        .setup(move |app| {
+            // Initialize persistent Web Bundle cache store under `<app_data_dir>/web-bundles/`
+            // (or `<NOUS_TEST_DATA_DIR>/web-bundles/` in isolated test-instance mode).
+            let web_bundles_root = web_bundle::resolve_web_bundles_root_dir(
+                app.path().app_data_dir().ok(),
+                test_data_dir_for_setup.as_deref(),
+            );
             let web_bundle_store = Arc::new(WebBundleStore::new(
                 web_bundles_root,
                 env!("CARGO_PKG_VERSION").to_string(),
@@ -4082,7 +4260,17 @@ pub fn run() {
             let app_for_new_win = app.handle().clone();
             let app_for_nav = app.handle().clone();
 
-            let main_win = WebviewWindowBuilder::from_config(app.handle(), &win_config)?
+            let mut win_builder = WebviewWindowBuilder::from_config(app.handle(), &win_config)?;
+            if let Some(ref test_dir) = test_data_dir_for_setup {
+                let webview_data_dir = test_dir.join("webview-data");
+                let _ = fs::create_dir_all(&webview_data_dir);
+                win_builder = win_builder.data_directory(webview_data_dir);
+            }
+            if start_hidden {
+                win_builder = win_builder.visible(false);
+            }
+
+            let main_win = win_builder
                 .on_new_window(move |url, _features| {
                     if is_allowed_external_url(url.as_str()) {
                         let _ = app_for_new_win
@@ -4135,47 +4323,53 @@ pub fn run() {
             // Clamp initial/restored window safely inside the active monitor's usable work area
             // (prevents Windows 1279x727 taskbar clipping and off-screen restores).
             let _ = main_win;
-            if let Some(main_window) = app.get_window("main") {
-                clamp_window_to_monitor_work_area(&main_window);
+            if !start_hidden {
+                if let Some(main_window) = app.get_window("main") {
+                    clamp_window_to_monitor_work_area(&main_window);
+                }
             }
 
             // Attach full localized macOS application menu bar (Windows/Linux keep clean frameless
             // topbar without a light-mode native Win32/GTK menu strip).
             #[cfg(target_os = "macos")]
-            {
+            if !test_instance {
                 let app_menu = build_app_menu(app)?;
                 app.set_menu(app_menu)?;
             }
 
             // Build localized Chinese system tray menu listing ONLY actually discovered local profiles.
-            let discovered_profiles =
-                discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
-            let tray_menu = build_tray_menu(app, &discovered_profiles)?;
-            let tray_icon = Image::new_owned(
-                render_branded_tray_icon_rgba("degraded"),
-                TRAY_ICON_SIZE,
-                TRAY_ICON_SIZE,
-            );
+            // Skipped in `NOUS_TEST_INSTANCE=1` mode so test instances never leave lingering tray
+            // icons or collide with headless environments lacking a StatusNotifier daemon.
+            if !test_instance {
+                let discovered_profiles =
+                    discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
+                let tray_menu = build_tray_menu(app, &discovered_profiles)?;
+                let tray_icon = Image::new_owned(
+                    render_branded_tray_icon_rgba("degraded"),
+                    TRAY_ICON_SIZE,
+                    TRAY_ICON_SIZE,
+                );
 
-            let _tray = TrayIconBuilder::with_id(TRAY_ID)
-                .icon(tray_icon)
-                .tooltip("Nous Agent OS Cockpit")
-                .menu(&tray_menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| {
-                    dispatch_tray_menu_event(app, event.id.as_ref());
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let _ = toggle_main_window(tray.app_handle().clone());
-                    }
-                })
-                .build(app)?;
+                let _tray = TrayIconBuilder::with_id(TRAY_ID)
+                    .icon(tray_icon)
+                    .tooltip("Nous Agent OS Cockpit")
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| {
+                        dispatch_tray_menu_event(app, event.id.as_ref());
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let _ = toggle_main_window(tray.app_handle().clone());
+                        }
+                    })
+                    .build(app)?;
+            }
 
             Ok(())
         })
@@ -4236,14 +4430,19 @@ pub fn run() {
                     }
                 }
             }
-            // Hide to tray on close unless confirmed quit or NOUS_QUIT_ON_CLOSE=1
+            // Hide to tray on close unless confirmed quit, NOUS_QUIT_ON_CLOSE=1, or NOUS_TEST_INSTANCE=1
             WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle();
                 hide_web_preview_webview(app);
-                let quitting = app
+                let (quitting, test_instance_active) = app
                     .try_state::<DesktopState>()
-                    .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
-                if !quitting && std::env::var("NOUS_QUIT_ON_CLOSE").as_deref() != Ok("1") {
+                    .map(|s| (s.is_quitting.load(Ordering::SeqCst), s.test_instance))
+                    .unwrap_or((false, false));
+                let quit_on_close = should_quit_on_close(
+                    test_instance_active,
+                    std::env::var(ENV_NOUS_QUIT_ON_CLOSE).ok().as_deref(),
+                );
+                if !quitting && !quit_on_close {
                     api.prevent_close();
                     hide_main_window_safely(app, window);
                 }
@@ -5696,5 +5895,82 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(cache_dir);
+    }
+
+    #[test]
+    fn test_instance_isolation_helpers_and_in_memory_credentials() {
+        // is_test_instance_enabled_from
+        assert!(!is_test_instance_enabled_from(None));
+        assert!(!is_test_instance_enabled_from(Some("")));
+        assert!(!is_test_instance_enabled_from(Some("0")));
+        assert!(!is_test_instance_enabled_from(Some("false")));
+        assert!(is_test_instance_enabled_from(Some("1")));
+        assert!(is_test_instance_enabled_from(Some("true")));
+        assert!(is_test_instance_enabled_from(Some("YES")));
+        assert!(is_test_instance_enabled_from(Some("  on  ")));
+
+        // Default environment in normal test runs does not set NOUS_TEST_INSTANCE unless explicitly provided
+        let _ = is_test_instance_enabled();
+        let _ = resolve_test_data_dir();
+        let _ = should_start_hidden();
+
+        // resolve_test_data_dir_in
+        let base_tmp = PathBuf::from("/tmp/nous-unit-base");
+        assert_eq!(resolve_test_data_dir_in(false, None, &base_tmp), None);
+        assert_eq!(
+            resolve_test_data_dir_in(false, Some("/tmp/explicit"), &base_tmp),
+            None
+        );
+        assert_eq!(
+            resolve_test_data_dir_in(true, Some("  /tmp/explicit-test-dir  "), &base_tmp),
+            Some(PathBuf::from("/tmp/explicit-test-dir"))
+        );
+        let auto_dir = resolve_test_data_dir_in(true, None, &base_tmp)
+            .expect("test_instance=true without explicit dir must generate temp subdir");
+        assert!(auto_dir.starts_with(&base_tmp));
+        let auto_name = auto_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        assert!(auto_name.starts_with("nous-desktop-test-"));
+
+        let auto_dir_blank = resolve_test_data_dir_in(true, Some("   "), &base_tmp)
+            .expect("blank explicit dir must fall back to generated temp subdir");
+        assert!(auto_dir_blank.starts_with(&base_tmp));
+        assert_ne!(auto_dir, auto_dir_blank);
+
+        // should_skip_single_instance & should_skip_keyring
+        assert!(!should_skip_single_instance(false));
+        assert!(should_skip_single_instance(true));
+        assert!(!should_skip_keyring(false));
+        assert!(should_skip_keyring(true));
+
+        // should_quit_on_close
+        assert!(!should_quit_on_close(false, None));
+        assert!(!should_quit_on_close(false, Some("0")));
+        assert!(should_quit_on_close(false, Some("1")));
+        assert!(should_quit_on_close(false, Some("true")));
+        assert!(should_quit_on_close(true, None));
+        assert!(should_quit_on_close(true, Some("0")));
+
+        // should_start_hidden_from
+        assert!(!should_start_hidden_from(None));
+        assert!(!should_start_hidden_from(Some("0")));
+        assert!(!should_start_hidden_from(Some("false")));
+        assert!(should_start_hidden_from(Some("1")));
+        assert!(should_start_hidden_from(Some("TRUE")));
+
+        // InMemoryCredentialStore isolates test credentials completely from OS Keychain
+        let creds = InMemoryCredentialStore::new();
+        assert_eq!(creds.load("http://127.0.0.1:8787"), None);
+        assert!(creds
+            .save("http://127.0.0.1:8787".to_string(), "tok-test-123".to_string())
+            .unwrap());
+        assert_eq!(
+            creds.load("http://127.0.0.1:8787").as_deref(),
+            Some("tok-test-123")
+        );
+        assert!(creds.delete("http://127.0.0.1:8787"));
+        assert_eq!(creds.load("http://127.0.0.1:8787"), None);
     }
 }
