@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { verifyRelayRegistration } from "./crypto.js";
@@ -26,6 +27,8 @@ export interface BlindRelayServerOptions {
   maxConnectionsPerIp?: number;
   /** Maximum upgrade attempts per minute per IP (default 600; 0 disables). */
   rateLimitPerMinute?: number;
+  /** Optional TLS credentials to serve `wss://` / `https://` directly. */
+  tls?: { key: string | Buffer; cert: string | Buffer };
   /** Optional observer called with opaque forwarded wire frames (for auditing/testing). */
   onOpaqueFrame?: (frame: BlindRelayObservedFrame) => void;
 }
@@ -177,13 +180,15 @@ export function createBlindRelayServer(
     return host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   }
 
+  const hasTls = Boolean(opts.tls);
+
   return {
     get url(): string {
-      return `ws://${dialHost()}:${boundPort}`;
+      return `${hasTls ? "wss" : "ws"}://${dialHost()}:${boundPort}`;
     },
 
     get healthUrl(): string {
-      return `http://${dialHost()}:${boundPort}/healthz`;
+      return `${hasTls ? "https" : "http"}://${dialHost()}:${boundPort}/healthz`;
     },
 
     getStats(): BlindRelayServerStats {
@@ -205,7 +210,7 @@ export function createBlindRelayServer(
         maxPayload: maxFrameBytes,
       });
 
-      httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
         const reqPath = (req.url ?? "/").split("?")[0];
         if (req.method === "GET" && reqPath === "/healthz") {
           const payload = JSON.stringify({
@@ -230,7 +235,11 @@ export function createBlindRelayServer(
           "content-length": Buffer.byteLength(body),
         });
         res.end(body);
-      });
+      };
+
+      httpServer = opts.tls
+        ? (createHttpsServer(opts.tls, requestHandler) as unknown as Server)
+        : createServer(requestHandler);
 
       httpServer.on("upgrade", (req, socket, head) => {
         const ip = extractClientIp(req);

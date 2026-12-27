@@ -1,4 +1,5 @@
 import { createDecipheriv, createHmac, randomBytes } from "node:crypto";
+import net, { type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -683,4 +684,73 @@ describe("@nous/hub Mobile Client Foundation: Dual Opt-In, QR Pairing, Delta Syn
       error: "APNS_PROVIDER_NOT_CONFIGURED",
     });
   });
+
+  it("does not crash HubServer.start() when relayUrl is offline at boot, serves /api/v1/health, reports lastError, and reconnects automatically when relay comes online", async () => {
+    // Reserve an ephemeral loopback port that is currently offline
+    const probe = net.createServer();
+    await new Promise<void>((resolveListen) => probe.listen(0, "127.0.0.1", resolveListen));
+    const offlinePort = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolveClose) => probe.close(() => resolveClose()));
+
+    const hub = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: ":memory:",
+      apiToken: "resilient-boot-token",
+      profileName: "home",
+      networkBoundary: "lan_with_relay",
+      relay: {
+        enabled: true,
+        relayUrl: `ws://127.0.0.1:${offlinePort}`,
+        allowLocalInsecureWs: true,
+        reconnectIntervalMs: 200,
+      },
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+      lifecycleResumeDelayMs: 0,
+    });
+
+    // HubServer.start() MUST succeed even though relay is unreachable at boot
+    const hubInfo = await hub.start();
+    cleanupCallbacks.push(() => hub.stop());
+
+    const authHeaders = { authorization: "Bearer resilient-boot-token" };
+
+    // Local control plane /api/v1/health MUST remain 200 OK
+    const healthRes = await fetch(`${hubInfo.baseUrl}/api/v1/health`, { headers: authHeaders });
+    expect(healthRes.status).toBe(200);
+
+    // /api/v1/relay/status MUST report degraded state + non-empty lastError
+    const statusBeforeRes = await fetch(`${hubInfo.baseUrl}/api/v1/relay/status`, {
+      headers: authHeaders,
+    });
+    expect(statusBeforeRes.status).toBe(200);
+    const statusBefore = (await statusBeforeRes.json()) as {
+      state: string;
+      lastError: string | null;
+      enabled: boolean;
+    };
+    expect(statusBefore.enabled).toBe(true);
+    expect(["disconnected", "error", "connecting"]).toContain(statusBefore.state);
+    expect(typeof statusBefore.lastError).toBe("string");
+    expect(statusBefore.lastError!.length).toBeGreaterThan(0);
+
+    // Bring the blind relay online on the previously offline port -> CloudPort MUST reconnect automatically
+    const lateRelay = createBlindRelayServer({ host: "127.0.0.1", port: offlinePort });
+    await lateRelay.start();
+    cleanupCallbacks.push(() => lateRelay.stop());
+
+    await waitFor(() => hub.cloudPort.getStatus().state === "connected", 6_000);
+
+    const statusAfterRes = await fetch(`${hubInfo.baseUrl}/api/v1/relay/status`, {
+      headers: authHeaders,
+    });
+    expect(statusAfterRes.status).toBe(200);
+    const statusAfter = (await statusAfterRes.json()) as {
+      state: string;
+      lastError: string | null;
+    };
+    expect(statusAfter.state).toBe("connected");
+    expect(statusAfter.lastError).toBeNull();
+  }, 15_000);
 });

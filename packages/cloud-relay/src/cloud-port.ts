@@ -108,14 +108,20 @@ function assertRelayUrlTransportAllowed(
 }
 
 function buildWsClientOptions(
-  relayUrl: string,
   targetProtocol: "ws:" | "wss:",
   proxyUrl?: string,
+  rejectUnauthorized?: boolean,
 ): ClientOptions | undefined {
-  if (!proxyUrl?.trim()) return undefined;
-  return {
-    agent: createHttpConnectProxyAgent(proxyUrl.trim(), targetProtocol),
-  };
+  const opts: ClientOptions = {};
+  if (proxyUrl?.trim()) {
+    opts.agent = createHttpConnectProxyAgent(proxyUrl.trim(), targetProtocol, {
+      ...(rejectUnauthorized !== undefined ? { rejectUnauthorized } : {}),
+    });
+  }
+  if (rejectUnauthorized !== undefined) {
+    opts.rejectUnauthorized = rejectUnauthorized;
+  }
+  return Object.keys(opts).length > 0 ? opts : undefined;
 }
 
 export interface E2eeRelayCloudPortOptions {
@@ -125,6 +131,8 @@ export interface E2eeRelayCloudPortOptions {
   allowLocalInsecureWs?: boolean;
   /** Optional outbound HTTP CONNECT proxy URL (e.g. `http://127.0.0.1:7897`). */
   proxyUrl?: string;
+  /** Optional TLS verification toggle (defaults to `true`; override only in self-signed local TLS tests). */
+  rejectUnauthorized?: boolean;
   reconnectIntervalMs?: number;
   /** Live lookup by peerId OR SHA-256 fingerprint (must reflect revocations immediately). */
   resolvePeer: (peerIdOrFingerprint: string) => RelayPeerRecord | null;
@@ -153,6 +161,7 @@ export class E2eeRelayCloudPort implements CloudPort {
   private readonly relayUrl: string;
   private readonly targetProtocol: "ws:" | "wss:";
   private readonly proxyUrl?: string;
+  private readonly rejectUnauthorized?: boolean;
   private readonly identity: IdentityKeyPair;
   private readonly roomId: string;
   private readonly reconnectIntervalMs: number;
@@ -180,6 +189,7 @@ export class E2eeRelayCloudPort implements CloudPort {
     );
     this.relayUrl = opts.relayUrl;
     this.proxyUrl = opts.proxyUrl?.trim() || undefined;
+    this.rejectUnauthorized = opts.rejectUnauthorized;
     this.identity = opts.identity;
     this.roomId = opts.roomId?.trim() || opts.identity.fingerprint;
     this.reconnectIntervalMs = Math.max(200, opts.reconnectIntervalMs ?? 3_000);
@@ -214,7 +224,14 @@ export class E2eeRelayCloudPort implements CloudPort {
 
   public async start(): Promise<void> {
     this.stopped = false;
-    await this.connectOnce();
+    try {
+      await this.connectOnce();
+    } catch (err) {
+      if (!this.stopped) {
+        this.scheduleReconnect();
+      }
+      throw err;
+    }
   }
 
   public async stop(): Promise<void> {
@@ -324,9 +341,24 @@ export class E2eeRelayCloudPort implements CloudPort {
         return;
       }
       this.state = "connecting";
-      this.lastError = null;
-      const wsOpts = buildWsClientOptions(this.relayUrl, this.targetProtocol, this.proxyUrl);
-      const ws = wsOpts ? new WebSocket(this.relayUrl, wsOpts) : new WebSocket(this.relayUrl);
+      const wsOpts = buildWsClientOptions(
+        this.targetProtocol,
+        this.proxyUrl,
+        this.rejectUnauthorized,
+      );
+      let ws: WebSocket;
+      try {
+        ws = wsOpts ? new WebSocket(this.relayUrl, wsOpts) : new WebSocket(this.relayUrl);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.state = "error";
+        this.lastError = error.message;
+        if (!this.stopped) {
+          this.scheduleReconnect();
+        }
+        rejectReady(error);
+        return;
+      }
       this.ws = ws;
       let settled = false;
 
@@ -550,6 +582,8 @@ export interface E2eeRelayPeerClientOptions {
   allowLocalInsecureWs?: boolean;
   /** Optional outbound HTTP CONNECT proxy URL (e.g. `http://127.0.0.1:7897`). */
   proxyUrl?: string;
+  /** Optional TLS verification toggle (defaults to `true`; override only in self-signed local TLS tests). */
+  rejectUnauthorized?: boolean;
   handshakeTimeoutMs?: number;
 }
 
@@ -631,6 +665,7 @@ export class E2eeRelayPeerClient {
   private readonly relayUrl: string;
   private readonly targetProtocol: "ws:" | "wss:";
   private readonly proxyUrl?: string;
+  private readonly rejectUnauthorized?: boolean;
   private readonly peerIdentity: IdentityKeyPair;
   private readonly hubPublicKeyPem: string;
   private readonly hubFingerprint: string;
@@ -656,6 +691,7 @@ export class E2eeRelayPeerClient {
     );
     this.relayUrl = opts.relayUrl;
     this.proxyUrl = opts.proxyUrl?.trim() || undefined;
+    this.rejectUnauthorized = opts.rejectUnauthorized;
     this.peerIdentity = opts.peerIdentity;
     this.hubPublicKeyPem = opts.hubPublicKeyPem;
     this.hubFingerprint = computePublicKeyFingerprint(opts.hubPublicKeyPem);
@@ -683,7 +719,11 @@ export class E2eeRelayPeerClient {
 
   public connect(): Promise<{ sessionId: string }> {
     return new Promise<{ sessionId: string }>((resolveReady, rejectReady) => {
-      const wsOpts = buildWsClientOptions(this.relayUrl, this.targetProtocol, this.proxyUrl);
+      const wsOpts = buildWsClientOptions(
+        this.targetProtocol,
+        this.proxyUrl,
+        this.rejectUnauthorized,
+      );
       const ws = wsOpts ? new WebSocket(this.relayUrl, wsOpts) : new WebSocket(this.relayUrl);
       this.ws = ws;
       let settled = false;

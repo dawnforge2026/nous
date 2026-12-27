@@ -1163,7 +1163,14 @@ export class HubServer {
     this.ctx.services.browser.hydratePausedLeasesFromOpenTakeovers();
     await this.channels.startAll();
     if (this.cloudPort.isEnabled()) {
-      await this.cloudPort.start();
+      try {
+        await this.cloudPort.start();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[nous hub] E2EE CloudPort relay failed initial connect (${message}); Hub startup will continue and CloudPort will retry in background`,
+        );
+      }
     }
     this.outbox.start();
     this.cron.start();

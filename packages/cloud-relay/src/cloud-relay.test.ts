@@ -1,4 +1,6 @@
+import { createSign, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,6 +8,7 @@ import type { CloudPortEnvelope, RelayPeerRecord } from "@nous/protocol";
 import {
   computePublicKeyFingerprint,
   createBlindRelayServer,
+  createHttpConnectProxyAgent,
   createSignedHandshakeHello,
   deriveSessionKeys,
   E2eeRelayCloudPort,
@@ -353,7 +356,254 @@ describe("@nous/cloud-relay: Pure Node 22 E2EE Crypto & Zero-Knowledge Blind Rel
       await relay.stop();
     }
   });
+
+  it("tunnels wss:// blind relay traffic through an HTTP CONNECT proxy using https.Agent with SNI & rejectUnauthorized", async () => {
+    // 1. Verify protocol property on returned agents
+    const wssAgent = createHttpConnectProxyAgent("http://127.0.0.1:7897", "wss:");
+    const wsAgent = createHttpConnectProxyAgent("http://127.0.0.1:7897", "ws:");
+    expect((wssAgent as unknown as { protocol: string }).protocol).toBe("https:");
+    expect((wsAgent as unknown as { protocol: string }).protocol).toBe("http:");
+
+    // 2. Start ephemeral local TLS (wss://) blind relay + local HTTP CONNECT proxy
+    const selfSigned = generateEphemeralSelfSignedCert("localhost");
+    const observedFrames: BlindRelayObservedFrame[] = [];
+    const tlsRelay = createBlindRelayServer({
+      host: "127.0.0.1",
+      port: 0,
+      tls: selfSigned,
+      onOpaqueFrame: (f) => observedFrames.push(f),
+    });
+    const relayInfo = await tlsRelay.start();
+    const wssLocalhostUrl = `wss://localhost:${relayInfo.port}`;
+
+    const connectRequests: string[] = [];
+    const openProxySockets = new Set<net.Socket>();
+    const proxyServer = net.createServer((clientSocket) => {
+      openProxySockets.add(clientSocket);
+      clientSocket.once("close", () => openProxySockets.delete(clientSocket));
+      let reqBuf = Buffer.alloc(0);
+      const onData = (chunk: Buffer) => {
+        reqBuf = Buffer.concat([reqBuf, chunk]);
+        const sep = reqBuf.indexOf("\r\n\r\n");
+        if (sep === -1) return;
+        clientSocket.removeListener("data", onData);
+        const firstLine = reqBuf.subarray(0, sep).toString("latin1").split("\r\n")[0] ?? "";
+        const head = reqBuf.subarray(sep + 4);
+        const match = /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]/i.exec(firstLine);
+        if (!match) {
+          clientSocket.end("HTTP/1.1 405 Method Not Allowed\r\n\r\n");
+          return;
+        }
+        const authority = match[1]!;
+        connectRequests.push(authority);
+        const [rawHost, rawPort] = authority.split(":");
+        const targetHost = rawHost === "localhost" ? "127.0.0.1" : rawHost || "127.0.0.1";
+        const targetPort = Number.parseInt(rawPort || "443", 10);
+        const upstream = net.connect(targetPort, targetHost, () => {
+          clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (head.byteLength > 0) upstream.write(head);
+          upstream.pipe(clientSocket);
+          clientSocket.pipe(upstream);
+        });
+        openProxySockets.add(upstream);
+        upstream.once("close", () => openProxySockets.delete(upstream));
+        upstream.on("error", () => clientSocket.destroy());
+        clientSocket.on("error", () => upstream.destroy());
+      };
+      clientSocket.on("data", onData);
+    });
+    await new Promise<void>((resolveListen) => proxyServer.listen(0, "127.0.0.1", resolveListen));
+    const proxyPort = (proxyServer.address() as AddressInfo).port;
+    const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+    const hubIdentity = generateIdentityKeyPair();
+    const peerIdentity = generateIdentityKeyPair();
+    const peerRec: RelayPeerRecord = {
+      peerId: "peer_tls_proxy",
+      label: "TLS Proxy Peer",
+      publicKeyPem: peerIdentity.publicKeyPem,
+      fingerprint: peerIdentity.fingerprint,
+      status: "active",
+      pairedAt: Date.now(),
+      lastSeenAt: null,
+      revokedAt: null,
+    };
+
+    const hubReceived: Array<{ peerId: string; envelope: CloudPortEnvelope }> = [];
+    const peerReceived: CloudPortEnvelope[] = [];
+
+    const cloudPort = new E2eeRelayCloudPort({
+      relayUrl: wssLocalhostUrl,
+      proxyUrl,
+      rejectUnauthorized: false, // Test-only for ephemeral self-signed localhost TLS cert
+      identity: hubIdentity,
+      resolvePeer: (k) => (k === peerRec.peerId || k === peerRec.fingerprint ? peerRec : null),
+      listPeers: () => [peerRec],
+    });
+    cloudPort.onPeerMessage((peerId, envelope) => hubReceived.push({ peerId, envelope }));
+
+    const peerClient = new E2eeRelayPeerClient({
+      relayUrl: wssLocalhostUrl,
+      proxyUrl,
+      rejectUnauthorized: false,
+      peerIdentity,
+      hubPublicKeyPem: hubIdentity.publicKeyPem,
+    });
+    peerClient.onMessage((env) => peerReceived.push(env));
+
+    try {
+      // Default rejectUnauthorized (true) MUST reject self-signed cert over CONNECT tunnel
+      const strictClient = new E2eeRelayPeerClient({
+        relayUrl: wssLocalhostUrl,
+        proxyUrl,
+        peerIdentity,
+        hubPublicKeyPem: hubIdentity.publicKeyPem,
+        handshakeTimeoutMs: 3_000,
+      });
+      await expect(strictClient.connect()).rejects.toThrow();
+      await strictClient.close();
+
+      // Both Hub & Peer connect over wss:// through HTTP CONNECT proxy
+      await cloudPort.start();
+      expect(cloudPort.getStatus().state).toBe("connected");
+
+      const { sessionId } = await peerClient.connect();
+      expect(sessionId).toMatch(/^[a-f0-9]{32}$/);
+      expect(connectRequests.filter((r) => r === `localhost:${relayInfo.port}`).length).toBeGreaterThanOrEqual(2);
+
+      // Exchange encrypted envelopes bidirectionally
+      peerClient.sendEnvelope({
+        type: "ping_tls",
+        id: "tls_1",
+        payload: { secret: "WSS_PROXY_SECRET_FROM_PEER" },
+        timestamp: Date.now(),
+      });
+      await waitFor(() => hubReceived.length === 1);
+      expect(hubReceived[0]?.envelope.payload).toEqual({ secret: "WSS_PROXY_SECRET_FROM_PEER" });
+
+      const ok = await cloudPort.sendToPeer(peerRec.peerId, {
+        type: "pong_tls",
+        id: "tls_2",
+        payload: { secret: "WSS_PROXY_SECRET_FROM_HUB" },
+        timestamp: Date.now(),
+      });
+      expect(ok).toBe(true);
+      await waitFor(() => peerReceived.length === 1);
+      expect(peerReceived[0]?.payload).toEqual({ secret: "WSS_PROXY_SECRET_FROM_HUB" });
+
+      // Blind relay NEVER sees plaintext secrets
+      for (const frame of observedFrames) {
+        expect(frame.rawPayload).not.toContain("WSS_PROXY_SECRET_FROM_PEER");
+        expect(frame.rawPayload).not.toContain("WSS_PROXY_SECRET_FROM_HUB");
+      }
+    } finally {
+      await peerClient.close();
+      await cloudPort.stop();
+      await tlsRelay.stop();
+      for (const sock of openProxySockets) {
+        sock.destroy();
+      }
+      await new Promise<void>((r) => proxyServer.close(() => r()));
+    }
+  }, 15_000);
 });
+
+// Minimal zero-dependency ASN.1 DER encoder for ephemeral test-only self-signed X.509 v3 cert (cross-OS, no openssl CLI)
+function derLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+function derTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.byteLength), content]);
+}
+function derSeq(...items: Buffer[]): Buffer {
+  return derTag(0x30, Buffer.concat(items));
+}
+function derSet(...items: Buffer[]): Buffer {
+  return derTag(0x31, Buffer.concat(items));
+}
+function derInt(value: number | Buffer): Buffer {
+  const buf = typeof value === "number" ? Buffer.from([value]) : Buffer.from(value);
+  const prefixed = (buf[0]! & 0x80) !== 0 ? Buffer.concat([Buffer.from([0x00]), buf]) : buf;
+  return derTag(0x02, prefixed);
+}
+function derOid(oid: string): Buffer {
+  const parts = oid.split(".").map((p) => Number.parseInt(p, 10));
+  const out: number[] = [parts[0]! * 40 + parts[1]!];
+  for (let i = 2; i < parts.length; i += 1) {
+    let v = parts[i]!;
+    const stack: number[] = [v & 0x7f];
+    v >>= 7;
+    while (v > 0) {
+      stack.unshift((v & 0x7f) | 0x80);
+      v >>= 7;
+    }
+    out.push(...stack);
+  }
+  return derTag(0x06, Buffer.from(out));
+}
+function derBitString(bytes: Buffer): Buffer {
+  return derTag(0x03, Buffer.concat([Buffer.from([0x00]), bytes]));
+}
+function derUtcTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const s =
+    pad(date.getUTCFullYear() % 100) +
+    pad(date.getUTCMonth() + 1) +
+    pad(date.getUTCDate()) +
+    pad(date.getUTCHours()) +
+    pad(date.getUTCMinutes()) +
+    pad(date.getUTCSeconds()) +
+    "Z";
+  return derTag(0x17, Buffer.from(s, "ascii"));
+}
+
+function generateEphemeralSelfSignedCert(commonName: string): { key: string; cert: string } {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "der" },
+  });
+  const ecdsaWithSha256 = derSeq(derOid("1.2.840.10045.4.3.2"));
+  const cnAttr = derSeq(derOid("2.5.4.3"), derTag(0x0c, Buffer.from(commonName, "utf8")));
+  const name = derSeq(derSet(cnAttr));
+  const notBefore = new Date(Date.now() - 60_000);
+  const notAfter = new Date(Date.now() + 86_400_000);
+  const validity = derSeq(derUtcTime(notBefore), derUtcTime(notAfter));
+  // SAN extension: DNS:localhost + IP:127.0.0.1
+  const sanValue = derSeq(
+    derTag(0x82, Buffer.from(commonName, "ascii")),
+    derTag(0x87, Buffer.from([127, 0, 0, 1])),
+  );
+  const sanExt = derSeq(derOid("2.5.29.17"), derTag(0x04, sanValue));
+  const extensions = derTag(0xa3, derSeq(sanExt));
+
+  const tbs = derSeq(
+    derTag(0xa0, derInt(2)), // v3
+    derInt(1),
+    ecdsaWithSha256,
+    name,
+    validity,
+    name,
+    Buffer.from(publicKey),
+    extensions,
+  );
+  const signer = createSign("SHA256");
+  signer.update(tbs);
+  const sig = signer.sign(privateKey);
+  const certDer = derSeq(tbs, ecdsaWithSha256, derBitString(sig));
+  const certB64 = certDer.toString("base64").replace(/(.{64})/g, "$1\n").trim();
+  return {
+    key: privateKey,
+    cert: `-----BEGIN CERTIFICATE-----\n${certB64}\n-----END CERTIFICATE-----\n`,
+  };
+}
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
