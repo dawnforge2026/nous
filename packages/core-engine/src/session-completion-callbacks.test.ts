@@ -307,4 +307,283 @@ describe("@nous/core-engine SQLite v22: session_completion_callbacks, rollover m
       coreDb.close();
     }
   });
+
+  it("detects pending async continuations accurately across child sessions, batches, child reports, wakeups, decisions, browser takeovers, and chained external delegations", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      const { bot, session: parent } = seedSession(orch);
+
+      // Baseline idle session with no async work -> not waiting
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+      expect(orch.hasPendingAsyncContinuation("sess_nonexistent")).toEqual({ waiting: false });
+
+      // 1. Active delegated child session (running / awaiting_approval / checkpointing / paused)
+      const child = orch.createSession({
+        botId: bot.id,
+        parentSessionId: parent.id,
+        title: "QA Child",
+      });
+      // Idle child does NOT block
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      for (const activeStatus of ["running", "awaiting_approval", "checkpointing", "paused"] as const) {
+        coreDb.db
+          .prepare("UPDATE sessions SET status = ? WHERE id = ?")
+          .run(activeStatus, child.id);
+        expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+          waiting: true,
+          reason: "active_child_delegation",
+        });
+      }
+
+      // Completed (idle), closed, or failed child does NOT block
+      coreDb.db.prepare("UPDATE sessions SET status = 'idle' WHERE id = ?").run(child.id);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // Rolled-over child whose successor is still running DOES block
+      coreDb.db
+        .prepare("UPDATE sessions SET peak_context_tokens = context_window_tokens WHERE id = ?")
+        .run(child.id);
+      const childTurn = orch.submitTurn({
+        callerId: "test",
+        requestId: "req-child-rollover-1",
+        sessionId: child.id,
+        userPrompt: "Continue child after rollover",
+        cwd: "/workspaces/target",
+      });
+      expect(childTurn.rolledOverFrom).toBe(child.id);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "active_child_delegation",
+      });
+
+      // Mark rolled-over child failed -> no longer active -> not waiting
+      orch.ingestTurnEvent({
+        sessionId: childTurn.sessionId,
+        runId: childTurn.runId,
+        generation: 1,
+        event: { type: "error", code: "CHILD_FAILED", message: "Child failed", retryable: false },
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // 2. Open delegation batch blocks until flushed/completed/cancelled
+      const batchChild1 = orch.createSession({
+        botId: bot.id,
+        parentSessionId: parent.id,
+        title: "Batch Child 1",
+      });
+      const batchChild2 = orch.createSession({
+        botId: bot.id,
+        parentSessionId: parent.id,
+        title: "Batch Child 2",
+      });
+      const batch = orch.createDelegationBatch({
+        parentSessionId: parent.id,
+        wakePolicy: "wait_all",
+        expectedSessions: [batchChild1.id, batchChild2.id],
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "open_delegation_batch",
+      });
+      orch.recordBatchChildCompletion(batch.id, batchChild1.id, "succeeded");
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "open_delegation_batch",
+      });
+      orch.recordBatchChildCompletion(batch.id, batchChild2.id, "succeeded");
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // 3. Undelivered pending child report blocks until consumed
+      const report = orch.enqueuePendingChildReport({
+        parentSessionId: parent.id,
+        childSessionId: batchChild1.id,
+        botName: "MaintainerBot",
+        status: "succeeded",
+        summaryText: "Child finished",
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "pending_child_report",
+      });
+      orch.markPendingChildReportsConsumed([report.id]);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // 4. Unfired one-shot wakeup blocks; recurring cron & fired/cancelled one-shot do NOT
+      const recurring = orch.createCronJob({
+        name: "Recurring Check",
+        scheduleMode: "recurring",
+        cronExpr: "*/5 * * * *",
+        sessionId: parent.id,
+        prompt: "Periodic check",
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      const wakeup = orch.createCronJob({
+        name: "Delayed Resume",
+        scheduleMode: "once",
+        runAt: Date.now() + 60_000,
+        sessionId: parent.id,
+        prompt: "Resume after delay",
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "pending_one_shot_wakeup",
+      });
+      orch.cancelOneShotWakeup(wakeup.id, { sessionId: parent.id });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+      orch.deleteCronJob(recurring.id);
+
+      // 5. Pending decision (and answered-but-undispatched decision) blocks until resume dispatched or dismissed
+      const decision = orch.createDecisionRequest({
+        sessionId: parent.id,
+        title: "Choose deployment strategy",
+        question: "Proceed with canary?",
+        options: [
+          { id: "yes", label: "Yes" },
+          { id: "no", label: "No" },
+        ],
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "pending_decision",
+      });
+      orch.answerDecisionRequest(decision.id, { selectedOptionIds: ["yes"] });
+      // Answered while resume not yet dispatched -> still pending continuation
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "pending_decision",
+      });
+      orch.markDecisionResumeDispatched(decision.id);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      const dismissedDec = orch.createDecisionRequest({
+        sessionId: parent.id,
+        title: "Optional confirm",
+        question: "Continue?",
+        options: [
+          { id: "ok", label: "OK" },
+          { id: "cancel", label: "Cancel" },
+        ],
+      });
+      orch.dismissDecisionRequest(dismissedDec.id);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // 6. Active browser takeover blocks until resolved & resume dispatched
+      const takeover = orch.createBrowserTakeover({
+        sessionId: parent.id,
+        nodeId: "node-cb-1",
+        profileId: "default",
+        origin: "bot_request",
+        reason: "SSO login needed",
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "pending_browser_takeover",
+      });
+      orch.resolveBrowserTakeover(takeover.id, {
+        status: "completed",
+        resolvedBy: "owner",
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "pending_browser_takeover",
+      });
+      orch.markTakeoverResumeDispatched(takeover.id);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // 7. Chained external delegation: ONLY blocks when running/pending AND wakeParentOnComplete = true
+      const nonWakingExt = orch.createExternalDelegation({
+        parentSessionId: parent.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "RemoteWorker",
+        remoteSessionId: "sess_remote_nowake",
+        title: "Fire-and-forget external task",
+        wakePolicy: "immediate",
+        status: "running",
+        stepCount: 0,
+        wakeParentOnComplete: false,
+      });
+      expect(nonWakingExt.record.wakeParentOnComplete).toBe(false);
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      const wakingExt = orch.createExternalDelegation({
+        parentSessionId: parent.id,
+        targetHubLabel: "Peer Hub",
+        targetBotName: "RemoteWorker",
+        remoteSessionId: "sess_remote_wake",
+        title: "Blocking external task",
+        wakePolicy: "immediate",
+        status: "running",
+        stepCount: 0,
+        wakeParentOnComplete: true,
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({
+        waiting: true,
+        reason: "active_external_delegation",
+      });
+
+      orch.updateExternalDelegation(wakingExt.record.id, {
+        status: "completed",
+        summary: "Remote task completed",
+      });
+      expect(orch.hasPendingAsyncContinuation(parent.id)).toEqual({ waiting: false });
+
+      // 8. Forced progress callback (`minIntervalMs: 0, force: true`) updates summary & supersedes stale pending progress without wiping token
+      const cb = orch.registerSessionCompletionCallback({
+        sessionId: parent.id,
+        url: "http://127.0.0.1:8787/api/v1/federation/callbacks/extdel_defer",
+        token: "extcb_keep_alive_token",
+        now: 10_000,
+      });
+      const firstProg = orch.enqueueFederationProgressCallbacksIfDue({
+        sessionId: parent.id,
+        generation: 1,
+        stepCount: 2,
+        minIntervalMs: 15_000,
+        now: 11_000,
+      });
+      expect(firstProg).toHaveLength(1);
+
+      const syntheticSecret = ["ghp", "_progressSecret1234567890"].join("");
+      const forcedProg = orch.enqueueFederationProgressCallbacksIfDue({
+        sessionId: parent.id,
+        generation: 1,
+        stepCount: 2, // same stepCount as last sent!
+        summary: `Waiting for child QA (redacted ${syntheticSecret})`,
+        branchName: "feat/callback-v22",
+        minIntervalMs: 0,
+        force: true,
+        now: 11_050,
+      });
+      expect(forcedProg).toHaveLength(1);
+      const retiredOld = coreDb.db
+        .prepare("SELECT status FROM outbox_effects WHERE id = ?")
+        .get(firstProg[0]!) as { status: string };
+      expect(retiredOld.status).toBe("retired");
+
+      const forcedRow = coreDb.db
+        .prepare("SELECT payload_json FROM outbox_effects WHERE id = ?")
+        .get(forcedProg[0]!) as { payload_json: string };
+      expect(forcedRow.payload_json).not.toContain(syntheticSecret);
+      expect(forcedRow.payload_json).not.toContain("extcb_keep_alive_token");
+      expect(JSON.parse(forcedRow.payload_json)).toMatchObject({
+        callbackId: cb.id,
+        terminal: false,
+        body: {
+          status: "running",
+          stepCount: 2,
+          branchName: "feat/callback-v22",
+        },
+      });
+      expect(JSON.parse(forcedRow.payload_json).body.summary).toContain("Waiting for child QA");
+
+      const cbAfterProgress = orch.getSessionCompletionCallback(cb.id)!;
+      expect(cbAfterProgress.terminalSentAt).toBeNull();
+      expect(cbAfterProgress.callbackToken).toBe("extcb_keep_alive_token");
+    } finally {
+      coreDb.close();
+    }
+  });
 });

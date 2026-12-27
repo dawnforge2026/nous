@@ -51,6 +51,20 @@ export interface FederationNotifyCallbackOutboxPayload {
   body: FederationCallbackDeliveryBody;
 }
 
+export type PendingAsyncContinuationReason =
+  | "active_child_delegation"
+  | "open_delegation_batch"
+  | "pending_child_report"
+  | "pending_one_shot_wakeup"
+  | "pending_decision"
+  | "pending_browser_takeover"
+  | "active_external_delegation";
+
+export interface PendingAsyncContinuationResult {
+  waiting: boolean;
+  reason?: PendingAsyncContinuationReason;
+}
+
 export const DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS = 15_000;
 
 export class SessionCompletionCallbackService {
@@ -190,17 +204,221 @@ export class SessionCompletionCallbackService {
     return Number(info.changes) > 0;
   }
 
+  private resolveLogicalLaneSessionIds(sess: SessionRecord): string[] {
+    const laneId = sess.logicalLaneId || sess.id;
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id FROM sessions
+         WHERE id = ?
+            OR (logical_lane_id = ? AND edge_kind != 'fork')`,
+      )
+      .all(sess.id, laneId) as Array<{ id: string }>;
+    const ids = new Set<string>([sess.id]);
+    for (const r of rows) {
+      if (r.id) ids.add(String(r.id));
+    }
+    return [...ids];
+  }
+
+  /**
+   * Checks authoritative SQLite state to determine whether `sessionId` (or its active logical lane)
+   * is waiting on an asynchronous continuation that will resume/wake this session for a subsequent turn:
+   * - active delegated child sessions (direct or rolled-over descendants of this lane);
+   * - open/uncompleted `delegation_batches` with non-closed pending expected child sessions;
+   * - undelivered `pending_child_reports` (excluding cancelled batches);
+   * - unfired enabled one-shot `cron_jobs` wakeups;
+   * - pending `decision_requests` or answered decisions awaiting resume dispatch;
+   * - open `browser_takeovers` or resolved takeovers awaiting resume dispatch;
+   * - active chained `external_delegations` with `wake_parent_on_complete = 1`.
+   */
+  public hasPendingAsyncContinuation(sessionId: string): PendingAsyncContinuationResult {
+    const sess = this.deps.getSession(sessionId);
+    if (!sess || sess.status === "closed" || sess.archived) {
+      return { waiting: false };
+    }
+
+    const laneSessionIds = this.resolveLogicalLaneSessionIds(sess);
+    const lanePlaceholders = laneSessionIds.map(() => "?").join(", ");
+
+    // 1. Active delegated child sessions (including rolled-over child lanes)
+    const activeChildRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT s.id
+         FROM sessions s
+         WHERE s.archived = 0
+           AND s.rolled_over_to IS NULL
+           AND s.id NOT IN (${lanePlaceholders})
+           AND (
+             s.status IN ('running', 'queued', 'awaiting_approval', 'checkpointing', 'paused')
+             OR EXISTS (
+               SELECT 1 FROM jobs j
+               WHERE j.session_id = s.id
+                 AND j.state IN ('queued', 'running', 'waiting_approval', 'checkpointing')
+             )
+           )
+           AND (
+             (s.parent_session_id IN (${lanePlaceholders}) AND s.edge_kind IN ('delegation', 'delegate'))
+             OR (
+               s.edge_kind = 'rollover'
+               AND s.logical_lane_id IN (
+                 SELECT c.logical_lane_id
+                 FROM sessions c
+                 WHERE c.parent_session_id IN (${lanePlaceholders})
+                   AND c.edge_kind IN ('delegation', 'delegate')
+               )
+             )
+           )
+         LIMIT 1`,
+      )
+      .get(...laneSessionIds, ...laneSessionIds, ...laneSessionIds) as { id: string } | undefined;
+    if (activeChildRow) {
+      return { waiting: true, reason: "active_child_delegation" };
+    }
+
+    // 2. Open/uncompleted delegation batches for this parent lane
+    const openBatches = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, expected_sessions, completed_sessions
+         FROM delegation_batches
+         WHERE parent_session_id IN (${lanePlaceholders})
+           AND status = 'open'`,
+      )
+      .all(...laneSessionIds) as Array<{
+      id: string;
+      expected_sessions: string;
+      completed_sessions: string;
+    }>;
+    for (const batch of openBatches) {
+      let expected: string[] = [];
+      let completed: string[] = [];
+      try {
+        const parsed = JSON.parse(batch.expected_sessions);
+        if (Array.isArray(parsed)) {
+          expected = parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        }
+      } catch {
+        expected = [];
+      }
+      try {
+        const parsed = JSON.parse(batch.completed_sessions);
+        if (Array.isArray(parsed)) {
+          completed = parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        }
+      } catch {
+        completed = [];
+      }
+      const completedSet = new Set(completed);
+      for (const childId of expected) {
+        if (completedSet.has(childId)) continue;
+        const childSess = this.deps.getSession(childId);
+        if (childSess && (childSess.archived || childSess.status === "closed")) continue;
+        return { waiting: true, reason: "open_delegation_batch" };
+      }
+    }
+
+    // 3. Undelivered pending child reports (excluding cancelled batches)
+    const pendingReportRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT r.id
+         FROM pending_child_reports r
+         LEFT JOIN delegation_batches b ON b.id = r.batch_id
+         WHERE r.parent_session_id IN (${lanePlaceholders})
+           AND r.consumed_at IS NULL
+           AND (r.batch_id IS NULL OR b.status IS NULL OR b.status != 'cancelled')
+         LIMIT 1`,
+      )
+      .get(...laneSessionIds) as { id: string } | undefined;
+    if (pendingReportRow) {
+      return { waiting: true, reason: "pending_child_report" };
+    }
+
+    // 4. Unfired enabled one-shot scheduled wakeups targeting this session lane
+    const pendingWakeupRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id
+         FROM cron_jobs
+         WHERE schedule_mode = 'once'
+           AND enabled = 1
+           AND fired_at IS NULL
+           AND session_id IN (${lanePlaceholders})
+         LIMIT 1`,
+      )
+      .get(...laneSessionIds) as { id: string } | undefined;
+    if (pendingWakeupRow) {
+      return { waiting: true, reason: "pending_one_shot_wakeup" };
+    }
+
+    // 5. Pending decision requests (or answered decisions whose resume turn has not dispatched yet)
+    const pendingDecisionRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id
+         FROM decision_requests
+         WHERE (session_id IN (${lanePlaceholders}) AND status = 'pending')
+            OR (
+              session_id = ?
+              AND status = 'answered'
+              AND resume_dispatched_at IS NULL
+              AND requested_generation = ?
+            )
+         LIMIT 1`,
+      )
+      .get(...laneSessionIds, sess.id, sess.generation) as { id: string } | undefined;
+    if (pendingDecisionRow) {
+      return { waiting: true, reason: "pending_decision" };
+    }
+
+    // 6. Active open browser takeovers (or resolved takeovers whose resume turn has not dispatched yet)
+    const pendingTakeoverRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id
+         FROM browser_takeovers
+         WHERE (session_id IN (${lanePlaceholders}) AND status IN ('waiting_human', 'in_progress'))
+            OR (
+              session_id = ?
+              AND status IN ('completed', 'cancelled')
+              AND resume_dispatched_at IS NULL
+              AND requested_generation = ?
+            )
+         LIMIT 1`,
+      )
+      .get(...laneSessionIds, sess.id, sess.generation) as { id: string } | undefined;
+    if (pendingTakeoverRow) {
+      return { waiting: true, reason: "pending_browser_takeover" };
+    }
+
+    // 7. Active chained external delegations configured to wake this parent session on completion
+    const activeExtDelRow = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id
+         FROM external_delegations
+         WHERE parent_session_id IN (${lanePlaceholders})
+           AND status IN ('pending', 'running')
+           AND wake_parent_on_complete = 1
+         LIMIT 1`,
+      )
+      .get(...laneSessionIds) as { id: string } | undefined;
+    if (activeExtDelRow) {
+      return { waiting: true, reason: "active_external_delegation" };
+    }
+
+    return { waiting: false };
+  }
+
   /**
    * Enqueues throttled `status: "running"` progress callbacks for all active callback
-   * registrations on `sessionId` whose `stepCount` has advanced and whose throttle window
-   * (`minIntervalMs`, default 15s) has elapsed since `last_sent_at` (or immediately on first step).
+   * registrations on `sessionId` whose `stepCount` has advanced (or unconditionally when `force`
+   * is true) and whose throttle window (`minIntervalMs`, default 15s) has elapsed since
+   * `last_sent_at` (or immediately on first step).
    */
   public enqueueProgressCallbacksIfDue(params: {
     sessionId: string;
     generation: number;
     stepCount: number;
+    summary?: string;
     branchName?: string;
+    prUrl?: string;
     minIntervalMs?: number;
+    force?: boolean;
     now?: number;
   }): string[] {
     const now = params.now ?? Date.now();
@@ -209,7 +427,13 @@ export class SessionCompletionCallbackService {
         ? Math.max(0, Math.trunc(params.minIntervalMs))
         : DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS;
     const stepCount = Math.max(0, Math.trunc(params.stepCount));
+    const force = Boolean(params.force);
+    const safeSummary = this.sanitizeOptionalSummary(params.summary);
     const cleanBranch = params.branchName?.trim() || undefined;
+    const safePrUrl =
+      typeof params.prUrl === "string" && isSafeFederationHttpUrl(params.prUrl)
+        ? params.prUrl.trim()
+        : undefined;
 
     return this.ctx.coreDb.transaction(() => {
       const activeRows = this.ctx.coreDb.db
@@ -223,17 +447,26 @@ export class SessionCompletionCallbackService {
 
       const existingEffects = this.ctx.coreDb.db
         .prepare(
-          `SELECT payload_json FROM outbox_effects
+          `SELECT id, status, payload_json FROM outbox_effects
            WHERE session_id = ? AND effect_type = 'federation.notify_callback'
              AND status IN ('pending', 'inflight')`,
         )
-        .all(params.sessionId) as Array<{ payload_json: string }>;
-      const busyCallbackIds = new Set<string>();
+        .all(params.sessionId) as Array<{ id: string; status: string; payload_json: string }>;
+      const terminalOrInflightCallbackIds = new Set<string>();
+      const pendingProgressIdsByCallback = new Map<string, string[]>();
       for (const eff of existingEffects) {
         try {
-          const parsed = JSON.parse(eff.payload_json) as { callbackId?: unknown };
-          if (typeof parsed.callbackId === "string" && parsed.callbackId) {
-            busyCallbackIds.add(parsed.callbackId);
+          const parsed = JSON.parse(eff.payload_json) as {
+            callbackId?: unknown;
+            terminal?: unknown;
+          };
+          if (typeof parsed.callbackId !== "string" || !parsed.callbackId) continue;
+          if (parsed.terminal === true || eff.status === "inflight") {
+            terminalOrInflightCallbackIds.add(parsed.callbackId);
+          } else if (eff.status === "pending") {
+            const list = pendingProgressIdsByCallback.get(parsed.callbackId) ?? [];
+            list.push(eff.id);
+            pendingProgressIdsByCallback.set(parsed.callbackId, list);
           }
         } catch {
           // ignore malformed payload
@@ -241,9 +474,14 @@ export class SessionCompletionCallbackService {
       }
 
       const enqueuedIds: string[] = [];
+      const retirePendingStmt = this.ctx.coreDb.db.prepare(
+        `UPDATE outbox_effects
+         SET status = 'retired', last_error = 'superseded_by_progress', updated_at = ?
+         WHERE id = ? AND status = 'pending'`,
+      );
       const updCb = this.ctx.coreDb.db.prepare(
         `UPDATE session_completion_callbacks
-         SET last_sent_step_count = ?, last_sent_at = ?, updated_at = ?
+         SET last_sent_step_count = MAX(last_sent_step_count, ?), last_sent_at = ?, updated_at = ?
          WHERE id = ?`,
       );
       const insOutbox = this.ctx.coreDb.db.prepare(
@@ -254,9 +492,16 @@ export class SessionCompletionCallbackService {
 
       for (const rawRow of activeRows) {
         const cb = this.mapRow(rawRow);
-        if (stepCount <= cb.lastSentStepCount) continue;
+        if (!force && stepCount <= cb.lastSentStepCount) continue;
         if (cb.lastSentAt !== null && now - cb.lastSentAt < minIntervalMs) continue;
-        if (busyCallbackIds.has(cb.id)) continue;
+        if (terminalOrInflightCallbackIds.has(cb.id)) continue;
+        const pendingIds = pendingProgressIdsByCallback.get(cb.id);
+        if (pendingIds && pendingIds.length > 0) {
+          if (!force) continue;
+          for (const effId of pendingIds) {
+            retirePendingStmt.run(now, effId);
+          }
+        }
 
         const payload: FederationNotifyCallbackOutboxPayload = {
           callbackId: cb.id,
@@ -265,7 +510,9 @@ export class SessionCompletionCallbackService {
           body: {
             status: "running",
             stepCount,
+            ...(safeSummary ? { summary: safeSummary } : {}),
             ...(cleanBranch ? { branchName: cleanBranch } : {}),
+            ...(safePrUrl ? { prUrl: safePrUrl } : {}),
           },
         };
         const effectId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
