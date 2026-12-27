@@ -9,6 +9,7 @@ import { registerBotsCommands } from "./commands/bots.js";
 import { registerBrowserCommands } from "./commands/browser.js";
 import { registerComputerCommands } from "./commands/computer.js";
 import { registerCronOpsCommands } from "./commands/cron-ops.js";
+import { registerDevicesCommands } from "./commands/devices.js";
 import { registerGitPtyCommands } from "./commands/git-pty.js";
 import { registerInboxDecisionCommands } from "./commands/inbox-decisions.js";
 import { registerDraftsCommand, registerKnowledgeCommands } from "./commands/knowledge.js";
@@ -64,6 +65,7 @@ export function buildCli(): Command {
   registerGitPtyCommands(ctx);
   registerBrowserCommands(ctx);
   registerComputerCommands(ctx);
+  registerDevicesCommands(ctx);
 
   return program;
 }

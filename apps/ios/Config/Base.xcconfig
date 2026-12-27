@@ -1,0 +1,14 @@
+// Nous iOS Base Build Configuration (100% Open-Source, Zero Signing Info)
+// Do NOT add Team IDs, Apple IDs, personal Bundle IDs, or provisioning profiles here.
+// Copy Local.xcconfig.example to Local.xcconfig (gitignored) for local device signing.
+
+NOUS_BUNDLE_ID = com.example.nous.ios
+PRODUCT_BUNDLE_IDENTIFIER = $(NOUS_BUNDLE_ID)
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Automatic
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+SWIFT_VERSION = 6.0
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+#include? "Local.xcconfig"

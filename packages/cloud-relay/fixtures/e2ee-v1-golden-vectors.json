@@ -1,0 +1,196 @@
+{
+  "specVersion": 1,
+  "protocolDomain": "nous-e2ee-v1",
+  "relayRegistrationDomain": "nous-relay-reg-v1",
+  "devicePairingDomain": "nous-pair-v1",
+  "derPrefixes": {
+    "ed25519SpkiDerPrefixHex": "302a300506032b6570032100",
+    "x25519SpkiDerPrefixHex": "302a300506032b656e032100",
+    "ed25519Pkcs8DerPrefixHex": "302e020100300506032b657004220420",
+    "x25519Pkcs8DerPrefixHex": "302e020100300506032b656e04220420"
+  },
+  "identities": {
+    "hubEd25519": {
+      "rawPrivateKeyHex": "988cd69d0b5823a02976224ce0d2dc15b682a582b28f1880e0c1effac377f5dc",
+      "rawPublicKeyHex": "2c52452a5db31fd63436a9f2f7c8e46ae6d271351d722ee714eb06e346d13231",
+      "spkiDerHex": "302a300506032b65700321002c52452a5db31fd63436a9f2f7c8e46ae6d271351d722ee714eb06e346d13231",
+      "spkiDerB64": "MCowBQYDK2VwAyEALFJFKl2zH9Y0Nqny98jkaubScTUdci7nFOsG40bRMjE=",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEALFJFKl2zH9Y0Nqny98jkaubScTUdci7nFOsG40bRMjE=\n-----END PUBLIC KEY-----\n",
+      "fingerprint": "b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2"
+    },
+    "peerEd25519": {
+      "rawPrivateKeyHex": "3bcbb6aa7a72f6a9531261562bb280a12f599efe0ff0294a78c69c2d484844f4",
+      "rawPublicKeyHex": "6dc0a88f55637b340244611245a459847ca425947e2ae60de8c490548529c1bb",
+      "spkiDerHex": "302a300506032b65700321006dc0a88f55637b340244611245a459847ca425947e2ae60de8c490548529c1bb",
+      "spkiDerB64": "MCowBQYDK2VwAyEAbcCoj1VjezQCRGESRaRZhHykJZR+KuYN6MSQVIUpwbs=",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAbcCoj1VjezQCRGESRaRZhHykJZR+KuYN6MSQVIUpwbs=\n-----END PUBLIC KEY-----\n",
+      "fingerprint": "5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8"
+    }
+  },
+  "ephemeralKeys": {
+    "hubX25519": {
+      "rawPrivateKeyHex": "44c9ce9db7b0e01dcebe890e740d2d5f18c04f85fcb34c55c82847ac5031a2e2",
+      "rawPublicKeyHex": "ee124f240e34cf30c1d5f8327c3af8b266a9e354532f88fbe39deae830f18b39",
+      "spkiDerHex": "302a300506032b656e032100ee124f240e34cf30c1d5f8327c3af8b266a9e354532f88fbe39deae830f18b39",
+      "spkiDerB64": "MCowBQYDK2VuAyEA7hJPJA40zzDB1fgyfDr4smap41RTL4j7453q6DDxizk=",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEA7hJPJA40zzDB1fgyfDr4smap41RTL4j7453q6DDxizk=\n-----END PUBLIC KEY-----\n"
+    },
+    "peerX25519": {
+      "rawPrivateKeyHex": "959ea2ce6d8d294eda41f9a760ef08b179710fb8cd5bdd25d415c6047d95dbcf",
+      "rawPublicKeyHex": "ff5eb75d3a1cd9f399dc40c4743a1b287a49cbda23890ae604ac10753d32063f",
+      "spkiDerHex": "302a300506032b656e032100ff5eb75d3a1cd9f399dc40c4743a1b287a49cbda23890ae604ac10753d32063f",
+      "spkiDerB64": "MCowBQYDK2VuAyEA/163XToc2fOZ3EDEdDobKHpJy9ojiQrmBKwQdT0yBj8=",
+      "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VuAyEA/163XToc2fOZ3EDEdDobKHpJy9ojiQrmBKwQdT0yBj8=\n-----END PUBLIC KEY-----\n"
+    }
+  },
+  "registration": {
+    "challengeNonceB64": "pUC6+iYMmhwBfgpVBvZwfE4bDzHp73PWwh5l+Vo4910=",
+    "hubTranscriptUtf8": "nous-relay-reg-v1|hub|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|pUC6+iYMmhwBfgpVBvZwfE4bDzHp73PWwh5l+Vo4910=",
+    "hubSignatureB64": "DpMqm9RWRmglOBJaCrUiWZnlTNkvxNgu46p5qQEkKgj9slatAdHLx41yoVfO4r+b68kVnjF01EjdTiNXsFxgDg==",
+    "peerTranscriptUtf8": "nous-relay-reg-v1|peer|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8|pUC6+iYMmhwBfgpVBvZwfE4bDzHp73PWwh5l+Vo4910=",
+    "peerSignatureB64": "79FxQSHR00tQQgl0Yyad5Xra1sJ2OsVaxaHs9z6Pv/FoENzKDQWjK5rebSDsF5gXhuQtBjApNmbwIyxR6l+cBQ=="
+  },
+  "devicePairing": {
+    "ticket": "a1872d4b04997942de946791666df90ccf6473befc89907cd485415c89e32803",
+    "label": "Test Mobile Device",
+    "platform": "ios",
+    "transcriptUtf8": "nous-pair-v1|a1872d4b04997942de946791666df90ccf6473befc89907cd485415c89e32803|5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8|Test Mobile Device|ios",
+    "signatureB64": "4CGM5G45nS7t+z36Av5/Yqe8XiyVD1mSpH7UJKs8j4l3xVxlozi8shnMdPHsdbrBOwleUzTQTMcWm6xp9kaaDQ=="
+  },
+  "handshake": {
+    "roomId": "b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2",
+    "hubHello": {
+      "type": "handshake_hello",
+      "role": "hub",
+      "roomId": "b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2",
+      "fingerprint": "b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2",
+      "expectedPeerFingerprint": "5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8",
+      "ephemeralPublicKeyB64": "MCowBQYDK2VuAyEA7hJPJA40zzDB1fgyfDr4smap41RTL4j7453q6DDxizk=",
+      "nonceB64": "DqSXKqX6F9Gm6T7MhOBiB/TpbL6xEa4Mbs4G8NOH30o=",
+      "signatureB64": "k1oqRbfYdxVIN2ItBz8vd6sXpGKNGggRX0/X/ozlu7KPPLz3xeNxLVpcrW0pkt9B+3I4NEzDkf3dW/P3Txo5DA=="
+    },
+    "hubTranscriptUtf8": "nous-e2ee-v1|handshake|hub|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8|MCowBQYDK2VuAyEA7hJPJA40zzDB1fgyfDr4smap41RTL4j7453q6DDxizk=|DqSXKqX6F9Gm6T7MhOBiB/TpbL6xEa4Mbs4G8NOH30o=",
+    "hubTranscriptHex": "6e6f75732d653265652d76317c68616e647368616b657c6875627c623538663061393761663063393362383362383833313234363965363365643836643566323632653436356338653936313063636434623938636235393663327c623538663061393761663063393362383362383833313234363965363365643836643566323632653436356338653936313063636434623938636235393663327c356630666338343438666230333435613737663562303732623865313732393030626336336138636132383938343831646235616565373866656337383464387c4d436f77425159444b3256754179454137684a504a4134307a7a44423166677966447234736d6170343152544c346a373435337136444478697a6b3d7c447153584b7158364639476d3654374d684f4269422f5470624c36784561344d62733447384e4f4833306f3d",
+    "peerHello": {
+      "type": "handshake_hello",
+      "role": "peer",
+      "roomId": "b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2",
+      "fingerprint": "5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8",
+      "expectedPeerFingerprint": "b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2",
+      "ephemeralPublicKeyB64": "MCowBQYDK2VuAyEA/163XToc2fOZ3EDEdDobKHpJy9ojiQrmBKwQdT0yBj8=",
+      "nonceB64": "KtAX4+Ox6MD9+Fw+Ug+YWtoPrTkOk71rq4YT4g+caPM=",
+      "signatureB64": "+1uKT7AcioHh3F+HaM09ukRJXhce7+F9CaKLtVVEZOVAjgX1RV2CvMqfRQtdyMeWss8tG6NSHutg8z8V96R0Bw=="
+    },
+    "peerTranscriptUtf8": "nous-e2ee-v1|handshake|peer|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|MCowBQYDK2VuAyEA/163XToc2fOZ3EDEdDobKHpJy9ojiQrmBKwQdT0yBj8=|KtAX4+Ox6MD9+Fw+Ug+YWtoPrTkOk71rq4YT4g+caPM=",
+    "peerTranscriptHex": "6e6f75732d653265652d76317c68616e647368616b657c706565727c623538663061393761663063393362383362383833313234363965363365643836643566323632653436356338653936313063636434623938636235393663327c356630666338343438666230333435613737663562303732623865313732393030626336336138636132383938343831646235616565373866656337383464387c623538663061393761663063393362383362383833313234363965363365643836643566323632653436356338653936313063636434623938636235393663327c4d436f77425159444b325675417945412f31363358546f6332664f5a3345444564446f624b48704a79396f6a6951726d424b775164543079426a383d7c4b744158342b4f78364d44392b46772b55672b5957746f5072546b4f6b3731727134595434672b6361504d3d"
+  },
+  "keyDerivation": {
+    "sharedSecretHex": "0be8fe67c79d05fd81f1be587d4bda3689e9d1b0179cb6997fd7128f241ba279",
+    "saltPreimageUtf8": "nous-e2ee-v1|salt|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|b58f0a97af0c93b83b88312469e63ed86d5f262e465c8e9610ccd4b98cb596c2|5f0fc8448fb0345a77f5b072b8e172900bc63a8ca2898481db5aee78fec784d8|DqSXKqX6F9Gm6T7MhOBiB/TpbL6xEa4Mbs4G8NOH30o=|KtAX4+Ox6MD9+Fw+Ug+YWtoPrTkOk71rq4YT4g+caPM=|MCowBQYDK2VuAyEA7hJPJA40zzDB1fgyfDr4smap41RTL4j7453q6DDxizk=|MCowBQYDK2VuAyEA/163XToc2fOZ3EDEdDobKHpJy9ojiQrmBKwQdT0yBj8=",
+    "saltHex": "0149a5ef095331fce1f141cc4bd79e8d0eea778ec7e394ac44ab9da06d305e4f",
+    "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+    "hkdfInfo": {
+      "hubToPeerKey": "nous-e2ee-v1:key:hub_to_peer",
+      "peerToHubKey": "nous-e2ee-v1:key:peer_to_hub",
+      "hubToPeerNoncePrefix": "nous-e2ee-v1:nonce:hub_to_peer",
+      "peerToHubNoncePrefix": "nous-e2ee-v1:nonce:peer_to_hub"
+    },
+    "hubToPeerKeyHex": "20f078f40218ab38a80a864836f21970d607af7af2ed194baca2efff10406a76",
+    "peerToHubKeyHex": "2637ff36fb90d3b0839567f72e161a7fd3a34923d57ea11f6f1a5c173941e52d",
+    "hubToPeerNoncePrefixHex": "fad77b93",
+    "peerToHubNoncePrefixHex": "c9523f7a"
+  },
+  "frames": [
+    {
+      "seq": 1,
+      "direction": "peer_to_hub",
+      "nonceHex": "c9523f7a0000000000000001",
+      "aadUtf8": "nous-e2ee-v1|frame|4ff4ba44a06eeb939449a45720dad0dc|peer_to_hub|1",
+      "aadHex": "6e6f75732d653265652d76317c6672616d657c34666634626134346130366565623933393434396134353732306461643064637c706565725f746f5f6875627c31",
+      "plaintextUtf8": "{\"type\":\"tunnel_ping\",\"id\":\"ping_1\",\"payload\":{\"timestamp\":1700000000000},\"timestamp\":1700000000000}",
+      "plaintextHex": "7b2274797065223a2274756e6e656c5f70696e67222c226964223a2270696e675f31222c227061796c6f6164223a7b2274696d657374616d70223a313730303030303030303030307d2c2274696d657374616d70223a313730303030303030303030307d",
+      "frame": {
+        "type": "cipher",
+        "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+        "direction": "peer_to_hub",
+        "seq": 1,
+        "ciphertextB64": "VqZlPeEfdd/ELYKDJ2C3B8xsvAIS679I2pK/tJeGGk/DOBUnDVEciyZvoe5Qk4nubYH8+NOt7ZRB1qrT72DjwLURt3PRwPIxn2+lM/gH2xHUFOCpg0MNrhdZq739jtEWPL7WXw==",
+        "authTagB64": "AlgoMuV4fm5XeAbzjgiJOA=="
+      },
+      "ciphertextHex": "56a6653de11f75dfc42d82832760b707cc6cbc0212ebbf48da92bfb497861a4fc33815270d511c8b266fa1ee509389ee6d81fcf8d3aded9441d6aad3ef60e3c0b511b773d1c0f2319f6fa533f807db11d414e0a983430dae1759abbdfd8ed1163cbed65f",
+      "authTagHex": "02582832e5787e6e577806f38e088938"
+    },
+    {
+      "seq": 2,
+      "direction": "peer_to_hub",
+      "nonceHex": "c9523f7a0000000000000002",
+      "aadUtf8": "nous-e2ee-v1|frame|4ff4ba44a06eeb939449a45720dad0dc|peer_to_hub|2",
+      "aadHex": "6e6f75732d653265652d76317c6672616d657c34666634626134346130366565623933393434396134353732306461643064637c706565725f746f5f6875627c32",
+      "plaintextUtf8": "{\"type\":\"http_req\",\"id\":\"req_1\",\"payload\":{\"method\":\"GET\",\"path\":\"/api/v1/bootstrap?view=mobile\"},\"timestamp\":1700000001000}",
+      "plaintextHex": "7b2274797065223a22687474705f726571222c226964223a227265715f31222c227061796c6f6164223a7b226d6574686f64223a22474554222c2270617468223a222f6170692f76312f626f6f7473747261703f766965773d6d6f62696c65227d2c2274696d657374616d70223a313730303030303030313030307d",
+      "frame": {
+        "type": "cipher",
+        "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+        "direction": "peer_to_hub",
+        "seq": 2,
+        "ciphertextB64": "8UGV7A1dMdmngZl8LWCuobiAeUrR/TpfezQtHsKeI7y+7Gt5LlxRxZmiHOhsqx89gNjMn9CJueJEVA1HkSI3kCvKllRENwilGgdg5LSLEHC++JPbABp2xETVY2BNV7CCiQeHNHf8dtmYa0KaItjUZDNXVVn2SGklQ4JbSw==",
+        "authTagB64": "Baj16eHgDqG+71XDs8PQXQ=="
+      },
+      "ciphertextHex": "f14195ec0d5d31d9a781997c2d60aea1b880794ad1fd3a5f7b342d1ec29e23bcbeec6b792e5c51c599a21ce86cab1f3d80d8cc9fd089b9e244540d47912237902bca9654443708a51a0760e4b48b1070bef893db001a76c444d563604d57b0828907873477fc76d9986b429a22d8d46433575559f648692543825b4b",
+      "authTagHex": "05a8f5e9e1e00ea1beef55c3b3c3d05d"
+    },
+    {
+      "seq": 3,
+      "direction": "peer_to_hub",
+      "nonceHex": "c9523f7a0000000000000003",
+      "aadUtf8": "nous-e2ee-v1|frame|4ff4ba44a06eeb939449a45720dad0dc|peer_to_hub|3",
+      "aadHex": "6e6f75732d653265652d76317c6672616d657c34666634626134346130366565623933393434396134353732306461643064637c706565725f746f5f6875627c33",
+      "plaintextUtf8": "{\"type\":\"ws_frame\",\"id\":\"vws_1\",\"payload\":{\"data\":\"{\\\"type\\\":\\\"subscribe\\\",\\\"ephemeralMode\\\":\\\"active_only\\\"}\"},\"timestamp\":1700000002000}",
+      "plaintextHex": "7b2274797065223a2277735f6672616d65222c226964223a227677735f31222c227061796c6f6164223a7b2264617461223a227b5c22747970655c223a5c227375627363726962655c222c5c22657068656d6572616c4d6f64655c223a5c226163746976655f6f6e6c795c227d227d2c2274696d657374616d70223a313730303030303030323030307d",
+      "frame": {
+        "type": "cipher",
+        "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+        "direction": "peer_to_hub",
+        "seq": 3,
+        "ciphertextB64": "7HMNaRDuP/TtFSVpRYefphkw7D0Vpkq8LQ6gKD0+7D0m92t9YC3XVRgDCLrKex2uokYOEN4AHexMLPsM9gFvEdTzbuJLVziREym6PKcwHrebYRJ0Ojh79EJiQkZnsQX/ite69AzgyfCKOrpf7uYt7TyDnBkV32QczsNh9KepqcC4nESf3/v+HkUW",
+        "authTagB64": "r4ZP9reIhtiTCyNb72NaxQ=="
+      },
+      "ciphertextHex": "ec730d6910ee3ff4ed15256945879fa61930ec3d15a64abc2d0ea0283d3eec3d26f76b7d602dd755180308baca7b1daea2460e10de001dec4c2cfb0cf6016f11d4f36ee24b5738911329ba3ca7301eb79b6112743a387bf44262424667b105ff8ad7baf40ce0c9f08a3aba5feee62ded3c839c1915df641ccec361f4a7a9a9c0b89c449fdffbfe1e4516",
+      "authTagHex": "af864ff6b78886d8930b235bef635ac5"
+    }
+  ],
+  "negativeCases": {
+    "tamperedCiphertextFrame": {
+      "type": "cipher",
+      "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+      "direction": "peer_to_hub",
+      "seq": 1,
+      "ciphertextB64": "qaZlPeEfdd/ELYKDJ2C3B8xsvAIS679I2pK/tJeGGk/DOBUnDVEciyZvoe5Qk4nubYH8+NOt7ZRB1qrT72DjwLURt3PRwPIxn2+lM/gH2xHUFOCpg0MNrhdZq739jtEWPL7WXw==",
+      "authTagB64": "AlgoMuV4fm5XeAbzjgiJOA=="
+    },
+    "tamperedAuthTagFrame": {
+      "type": "cipher",
+      "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+      "direction": "peer_to_hub",
+      "seq": 1,
+      "ciphertextB64": "VqZlPeEfdd/ELYKDJ2C3B8xsvAIS679I2pK/tJeGGk/DOBUnDVEciyZvoe5Qk4nubYH8+NOt7ZRB1qrT72DjwLURt3PRwPIxn2+lM/gH2xHUFOCpg0MNrhdZq739jtEWPL7WXw==",
+      "authTagB64": "A1goMuV4fm5XeAbzjgiJOA=="
+    },
+    "wrongDirectionFrame": {
+      "type": "cipher",
+      "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+      "direction": "hub_to_peer",
+      "seq": 1,
+      "ciphertextB64": "VqZlPeEfdd/ELYKDJ2C3B8xsvAIS679I2pK/tJeGGk/DOBUnDVEciyZvoe5Qk4nubYH8+NOt7ZRB1qrT72DjwLURt3PRwPIxn2+lM/gH2xHUFOCpg0MNrhdZq739jtEWPL7WXw==",
+      "authTagB64": "AlgoMuV4fm5XeAbzjgiJOA=="
+    },
+    "replayedSeqFrame": {
+      "type": "cipher",
+      "sessionId": "4ff4ba44a06eeb939449a45720dad0dc",
+      "direction": "peer_to_hub",
+      "seq": 1,
+      "ciphertextB64": "VqZlPeEfdd/ELYKDJ2C3B8xsvAIS679I2pK/tJeGGk/DOBUnDVEciyZvoe5Qk4nubYH8+NOt7ZRB1qrT72DjwLURt3PRwPIxn2+lM/gH2xHUFOCpg0MNrhdZq739jtEWPL7WXw==",
+      "authTagB64": "AlgoMuV4fm5XeAbzjgiJOA=="
+    }
+  }
+}

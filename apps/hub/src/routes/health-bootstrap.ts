@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import type { Hono } from "hono";
-import { GuardrailError } from "@nous/core-engine";
+import { GuardrailError, type SessionRecord } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import {
   INLINE_SAFE_ARTIFACT_MIMES,
@@ -17,6 +17,72 @@ import {
   parseSafeUpdateEndpointUrl,
 } from "../utils/updates.js";
 import { WebBundleLimitError } from "../web-bundle.js";
+
+const MOBILE_WORKSTREAM_BRIEF_MAX_CHARS = 512;
+
+export function trimSessionForMobile(session: SessionRecord): SessionRecord {
+  return {
+    ...session,
+    continuityBrief: null,
+    latestPlan: null,
+  };
+}
+
+export function trimWorkstreamForMobile<T extends { briefMd: string; closureSummary?: string | null }>(
+  ws: T,
+): T {
+  return {
+    ...ws,
+    briefMd:
+      ws.briefMd.length > MOBILE_WORKSTREAM_BRIEF_MAX_CHARS
+        ? `${ws.briefMd.slice(0, MOBILE_WORKSTREAM_BRIEF_MAX_CHARS)}…`
+        : ws.briefMd,
+    ...(ws.closureSummary && ws.closureSummary.length > MOBILE_WORKSTREAM_BRIEF_MAX_CHARS
+      ? { closureSummary: `${ws.closureSummary.slice(0, MOBILE_WORKSTREAM_BRIEF_MAX_CHARS)}…` }
+      : {}),
+  };
+}
+
+// Unified "Needs You" Inbox (L2 approvals + pending decisions + knowledge drafts + browser takeovers + terminal attention + offline nodes + non-dismissed failed jobs)
+export function buildInboxPayload(ctx: HubContext) {
+  const nodesById = new Map(ctx.orchestrator.listNodes().map((n) => [n.id, n]));
+  const pendingApprovals = ctx.orchestrator.listPendingApprovals(100);
+  const pendingDecisions = ctx.orchestrator
+    .listPendingDecisions({ limit: 100 })
+    .map((d) => ctx.services.decisions.enrichDecisionRequest(d));
+  const pendingDrafts = ctx.orchestrator
+    .listSkillDrafts("proposed")
+    .map((d) => ctx.services.knowledge.enrichDraftWithSourceBot(d));
+  const pendingTakeovers = ctx.orchestrator
+    .listPendingBrowserTakeovers()
+    .map((t) => ctx.services.browser.enrichBrowserTakeover(t));
+  const pendingTerminalAttention = ctx.orchestrator
+    .listTerminalAttention({ status: "open", limit: 100 })
+    .map((item) => ({
+      ...item,
+      nodeName: nodesById.get(item.nodeId)?.name ?? item.nodeId,
+    }));
+  const offlineNodes = ctx.orchestrator.listOfflineNodesForInbox();
+  const failedJobs = ctx.orchestrator.listActiveFailedJobs(200);
+  return {
+    generatedAt: Date.now(),
+    pendingApprovals,
+    pendingDecisions,
+    pendingDrafts,
+    pendingTakeovers,
+    pendingTerminalAttention,
+    offlineNodes,
+    failedJobs,
+    totalCount:
+      pendingApprovals.length +
+      pendingDecisions.length +
+      pendingDrafts.length +
+      pendingTakeovers.length +
+      pendingTerminalAttention.length +
+      offlineNodes.length +
+      failedJobs.length,
+  };
+}
 
 function isClientStreamAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -76,54 +142,15 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     });
   });
 
-  // Unified "Needs You" Inbox (L2 approvals + pending decisions + knowledge drafts + browser takeovers + terminal attention + offline nodes + non-dismissed failed jobs)
-  const buildInboxPayload = () => {
-    const nodesById = new Map(ctx.orchestrator.listNodes().map((n) => [n.id, n]));
-    const pendingApprovals = ctx.orchestrator.listPendingApprovals(100);
-    const pendingDecisions = ctx.orchestrator
-      .listPendingDecisions({ limit: 100 })
-      .map((d) => ctx.services.decisions.enrichDecisionRequest(d));
-    const pendingDrafts = ctx.orchestrator
-      .listSkillDrafts("proposed")
-      .map((d) => ctx.services.knowledge.enrichDraftWithSourceBot(d));
-    const pendingTakeovers = ctx.orchestrator
-      .listPendingBrowserTakeovers()
-      .map((t) => ctx.services.browser.enrichBrowserTakeover(t));
-    const pendingTerminalAttention = ctx.orchestrator
-      .listTerminalAttention({ status: "open", limit: 100 })
-      .map((item) => ({
-        ...item,
-        nodeName: nodesById.get(item.nodeId)?.name ?? item.nodeId,
-      }));
-    const offlineNodes = ctx.orchestrator.listOfflineNodesForInbox();
-    const failedJobs = ctx.orchestrator.listActiveFailedJobs(200);
-    return {
-      generatedAt: Date.now(),
-      pendingApprovals,
-      pendingDecisions,
-      pendingDrafts,
-      pendingTakeovers,
-      pendingTerminalAttention,
-      offlineNodes,
-      failedJobs,
-      totalCount:
-        pendingApprovals.length +
-        pendingDecisions.length +
-        pendingDrafts.length +
-        pendingTakeovers.length +
-        pendingTerminalAttention.length +
-        offlineNodes.length +
-        failedJobs.length,
-    };
-  };
-
   // Single-RTT Hub bootstrap payload for instant multi-Hub switching & cold boot
   app.get("/api/v1/bootstrap", (c) => {
+    const mobileView = c.req.query("view")?.trim().toLowerCase() === "mobile";
     const nodes = ctx.orchestrator.listNodes();
     const bots = ctx.orchestrator.listBots();
-    const sessions = ctx.orchestrator
+    const rawSessions = ctx.orchestrator
       .listSessions()
       .map((s) => ctx.services.turnLifecycle.mergeLiveSessionUsage(s));
+    const sessions = mobileView ? rawSessions.map(trimSessionForMobile) : rawSessions;
     const nodesById = new Map(nodes.map((n) => [n.id, n]));
     const projects = ctx.orchestrator.listProjects().map((proj) => {
       const node = nodesById.get(proj.nodeId);
@@ -136,8 +163,10 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
         activeSessionCount: projSessions.length,
       };
     });
-    const workstreams = ctx.orchestrator.listWorkstreams({ status: "all" });
-    const inbox = buildInboxPayload();
+    const rawWorkstreams = ctx.orchestrator.listWorkstreams({ status: "all" });
+    const workstreams = mobileView ? rawWorkstreams.map(trimWorkstreamForMobile) : rawWorkstreams;
+    const inbox = buildInboxPayload(ctx);
+    const { latestSyncSeq } = ctx.orchestrator.getSyncWatermarks();
     let webBundleId: string | null = null;
     try {
       const manifest = ctx.webBundles.getManifest();
@@ -150,6 +179,8 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     return c.json({
       authenticated: true,
       webBundleId,
+      latestSyncSeq,
+      networkBoundary: ctx.networkBoundary,
       nodes,
       bots,
       sessions,
@@ -159,8 +190,8 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     });
   });
 
-  app.get("/api/v1/inbox", (c) => c.json(buildInboxPayload()));
-  app.get("/api/v1/needs-you", (c) => c.json(buildInboxPayload()));
+  app.get("/api/v1/inbox", (c) => c.json(buildInboxPayload(ctx)));
+  app.get("/api/v1/needs-you", (c) => c.json(buildInboxPayload(ctx)));
 
   app.get("/api/v1/providers/models", (c) => {
     return c.json({ providers: ctx.services.turnLifecycle.buildProviderModelCatalog() });

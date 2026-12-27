@@ -8,6 +8,11 @@ import {
   type NodeTransportSecurityInfo,
 } from "../desktop-cua-helpers.js";
 
+export interface WsUpgradeAuthResult {
+  authorized: boolean;
+  deviceId?: string;
+}
+
 export interface WsUpgradeRouterDeps {
   getBoundPort: () => number;
   isOriginAllowed: (origin: string, requestHost?: string) => boolean;
@@ -15,12 +20,16 @@ export interface WsUpgradeRouterDeps {
     headers: { authorization?: string; cookie?: string },
     queryToken?: string | null,
   ) => boolean;
+  resolveControlAuth?: (
+    headers: { authorization?: string; cookie?: string },
+    queryToken?: string | null,
+  ) => WsUpgradeAuthResult;
   handleNodeSocket: (
     ws: WebSocket,
     upgradeAuthHeader?: string,
     transportInfo?: NodeTransportSecurityInfo,
   ) => void;
-  handleUiSocket: (ws: WebSocket) => void;
+  handleUiSocket: (ws: WebSocket, opts?: { deviceId?: string }) => void;
   handleBrowserProxySocket: (
     ws: WebSocket,
     nodeId: string,
@@ -80,20 +89,21 @@ export function attachWsUpgradeRouter(
     }
 
     if (urlPath === "/ws/ui") {
-      const authed = deps.isControlRequestAuthorized(
-        {
-          authorization:
-            typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-          cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
-        },
-        fullUrl.searchParams.get("token"),
-      );
-      if (!authed) {
+      const authHeaders = {
+        authorization:
+          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+        cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
+      };
+      const queryToken = fullUrl.searchParams.get("token");
+      const authRes: WsUpgradeAuthResult = deps.resolveControlAuth
+        ? deps.resolveControlAuth(authHeaders, queryToken)
+        : { authorized: deps.isControlRequestAuthorized(authHeaders, queryToken) };
+      if (!authRes.authorized) {
         rejectUpgrade(socket, 401, "UNAUTHORIZED");
         return;
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        deps.handleUiSocket(ws);
+        deps.handleUiSocket(ws, authRes.deviceId ? { deviceId: authRes.deviceId } : undefined);
       });
       return;
     }

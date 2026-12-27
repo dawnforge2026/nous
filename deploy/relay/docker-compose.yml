@@ -1,0 +1,52 @@
+# Self-Hosted Zero-Knowledge Nous Blind Relay + Caddy Auto-HTTPS
+# Usage:
+#   cp Caddyfile.example Caddyfile   # Set your relay domain
+#   docker compose up -d --build
+services:
+  nous-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/relay/Dockerfile
+    restart: unless-stopped
+    environment:
+      RELAY_HOST: "0.0.0.0"
+      RELAY_PORT: "9443"
+      RELAY_MAX_FRAME_BYTES: "1048576"
+      RELAY_IDLE_TIMEOUT_MS: "300000"
+      RELAY_MAX_PEERS_PER_ROOM: "64"
+    expose:
+      - "9443"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9443/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      nous-relay:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  # Optional self-hosted Bark push server for E2EE iOS push notifications (uncomment to enable):
+  # bark-server:
+  #   image: finab/bark-server:latest
+  #   restart: unless-stopped
+  #   expose:
+  #     - "8080"
+  #   volumes:
+  #     - bark_data:/data
+
+volumes:
+  caddy_data:
+  caddy_config:
+  # bark_data:

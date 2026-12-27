@@ -96,6 +96,7 @@ export class NodeService {
         memoryUsedMb,
         agentVersion,
       );
+    this.ctx.recordSyncChangeInTx("node", params.id, "upsert", now);
     return this.getNode(params.id)!;
   }
 
@@ -180,13 +181,17 @@ export class NodeService {
     this.ctx.coreDb.db
       .prepare("UPDATE nodes SET offline_dismissed_at = ? WHERE id = ?")
       .run(now, nodeId);
+    this.ctx.recordSyncChangeInTx("node", nodeId, "upsert", now);
     return { nodeId: existing.id, dismissedAt: now };
   }
 
   public markNodeOffline(nodeId: string): void {
-    this.ctx.coreDb.db
+    const info = this.ctx.coreDb.db
       .prepare("UPDATE nodes SET status = 'offline' WHERE id = ?")
       .run(nodeId);
+    if (Number(info.changes ?? 0) > 0) {
+      this.ctx.recordSyncChangeInTx("node", nodeId, "upsert");
+    }
   }
 
   public touchNodeHeartbeat(
@@ -339,6 +344,7 @@ export class NodeService {
       this.ctx.coreDb.db.prepare("DELETE FROM browser_profiles_meta WHERE node_id = ?").run(nodeId);
       this.ctx.coreDb.db.prepare("DELETE FROM worktrees WHERE node_id = ?").run(nodeId);
       this.ctx.coreDb.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
+      this.ctx.recordSyncChangeInTx("node", nodeId, "delete", now);
     });
 
     return {
@@ -394,6 +400,7 @@ export class NodeService {
       this.ctx.coreDb.db
         .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
         .run(now, nodeId);
+      this.ctx.recordSyncChangeInTx("node", nodeId, "upsert", now);
 
       const inflightJobs = this.ctx.coreDb.db
         .prepare(

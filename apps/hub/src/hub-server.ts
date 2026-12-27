@@ -1,5 +1,5 @@
 import { serve, type ServerType } from "@hono/node-server";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -23,6 +23,7 @@ import {
   CoreEventBus,
   CoreOrchestrator,
   GuardrailError,
+  hashClientDeviceToken,
   HubCronScheduler,
   OutboxWorker,
   type SessionRecord,
@@ -59,6 +60,8 @@ import {
   type PausedBrowserLeaseEntry,
 } from "./browser-takeover-helpers.js";
 import type {
+  ControlAuthHeaders,
+  ControlAuthResult,
   EnrichedSkillDraft,
   FederationDelegateResult,
   HubContext,
@@ -113,6 +116,15 @@ import {
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
 import {
+  buildMobilePushDeepLink,
+  encryptBarkPayloadAes256Cbc,
+  MobilePushService,
+  type ApnsPushProvider,
+  type MobilePushDeliveryResult,
+  type MobilePushPayload,
+} from "./services/mobile-push.js";
+import { RelayTunnelService } from "./services/relay-tunnel.js";
+import {
   broadcastNodeStatus,
   broadcastWorkstreamUpdate,
   createChannelGatewayHost,
@@ -162,12 +174,14 @@ import { attachWsUpgradeRouter } from "./ws/upgrade-router.js";
 export {
   AnomalyService,
   BrowserLeaseRegistry,
+  buildMobilePushDeepLink,
   classifyDesktopCuaError,
   compareSemver,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
   DesktopCuaHubError,
+  encryptBarkPayloadAes256Cbc,
   extractDesktopCuaErrorCode,
   extractFirstSafePullRequestUrl,
   FederationCallbackDeliveryError,
@@ -183,12 +197,17 @@ export {
   isWildcardBindHost,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
+  MobilePushService,
   NodeNotConnectedError,
   NodeRpcError,
   normalizeBrowserAllowedDomains,
   normalizeRemotePath,
   parseSafeUpdateEndpointUrl,
+  RelayTunnelService,
   scanFederationOutboundDlp,
+  type ApnsPushProvider,
+  type ControlAuthHeaders,
+  type ControlAuthResult,
   type DesktopCuaMaterializedScreenshot,
   type EnrichedAgentAnomaly,
   type EnrichedBrowserTakeover,
@@ -206,6 +225,8 @@ export {
   type InteractiveProfileLock,
   type LocalGuardHookHandler,
   type LocalObserverHookHandler,
+  type MobilePushDeliveryResult,
+  type MobilePushPayload,
   type NodeTransportSecurityInfo,
   type ObserverHookHandlerContext,
   type RegisteredHookSummary,
@@ -266,6 +287,8 @@ export class HubServer {
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
   private readonly cookieSecret: string;
+  private readonly internalRelayDispatchSecret: string;
+  private readonly deviceLastSeenTouchAt = new Map<string, number>();
   private readonly extraAllowedOrigins: Set<string>;
   private readonly ephemeralTempDirs: string[] = [];
 
@@ -350,10 +373,12 @@ export class HubServer {
       : envBoundaryRaw && NetworkBoundarySchema.safeParse(envBoundaryRaw).success
         ? NetworkBoundarySchema.parse(envBoundaryRaw)
         : defaultBoundary;
-    this.cloudPortAllowed = isCloudPortAllowedForBoundary(profileName, this.networkBoundary);
     const parsedRelay = opts.relay ? HubRelayConfigSchema.parse(opts.relay) : undefined;
+    this.cloudPortAllowed = isCloudPortAllowedForBoundary(profileName, this.networkBoundary, {
+      allowManagedProfileRelay: parsedRelay?.allowManagedProfileRelay === true,
+    });
 
-    // Layer 2 Hard Isolation Boot Guard: `work` / `intranet_only` MUST NEVER boot with relay enabled
+    // Layer 2 Hard Isolation Boot Guard: `work` (without dual opt-in) / `intranet_only` MUST NEVER boot with relay enabled
     if (!this.cloudPortAllowed && parsedRelay?.enabled === true) {
       throw new GuardrailError(
         CLOUD_PORT_FORBIDDEN_BY_BOUNDARY,
@@ -397,6 +422,7 @@ export class HubServer {
 
     this.apiToken = opts.apiToken ?? process.env.NOUS_API_TOKEN ?? generateApiToken();
     this.cookieSecret = `${hmacSecret}:nous-session-cookie`;
+    this.internalRelayDispatchSecret = randomBytes(32).toString("hex");
     const envAllowedOrigins = (process.env.NOUS_ALLOWED_ORIGINS ?? "")
       .split(",")
       .map((o) => o.trim())
@@ -478,6 +504,7 @@ export class HubServer {
       this.cloudPort = new E2eeRelayCloudPort({
         relayUrl: parsedRelay.relayUrl,
         allowLocalInsecureWs: parsedRelay.allowLocalInsecureWs,
+        proxyUrl: parsedRelay.proxyUrl,
         reconnectIntervalMs: parsedRelay.reconnectIntervalMs,
         roomId: parsedRelay.roomId,
         identity,
@@ -544,7 +571,10 @@ export class HubServer {
     );
 
     // WebSocket transport layer
-    this.uiSockets = new UiSocketHub(uiPingIntervalMs);
+    this.uiSockets = new UiSocketHub({
+      uiPingIntervalMs,
+      getLatestSyncSeq: () => this.orchestrator.getSyncWatermarks().latestSyncSeq,
+    });
     this.uiClients = this.uiSockets.clients;
     const broadcastUi = (payload: { scope: string; event: unknown }) =>
       this.uiSockets.broadcastUi(payload);
@@ -715,6 +745,8 @@ export class HubServer {
       isOriginAllowed: (origin, requestHost) => this.isOriginAllowed(origin, requestHost),
       isControlRequestAuthorized: (headers, queryToken) =>
         this.isControlRequestAuthorized(headers, queryToken),
+      resolveControlAuth: (headers, queryToken) =>
+        this.resolveControlAuth(headers, queryToken),
       broadcastUi,
       broadcastWorkstreamUpdate: (workstreamId, action, extra) =>
         broadcastWorkstreamUpdate(broadcastUi, workstreamId, action, extra),
@@ -794,12 +826,23 @@ export class HubServer {
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
+    services.mobilePush = new MobilePushService(this.ctx, {
+      fetchImpl: opts.pushFetch,
+      apnsProvider: opts.apnsProvider,
+    });
+    services.relayTunnel = new RelayTunnelService(
+      this.ctx,
+      () => this.app,
+      this.internalRelayDispatchSecret,
+    );
 
     // Register all 45 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);
     services.outboxAndEvents.registerOutboxHandlers();
     this.unsubscribeBus = services.outboxAndEvents.wireDurableEventListeners();
     this.unsubscribeUiBridges = wireUiEventBridges(this.ctx);
+    services.mobilePush.start();
+    services.relayTunnel.start();
 
     this.unsubscribeSessionHooks = this.orchestrator.onSessionLifecycle((evt) => {
       this.hooks.dispatchObserver(evt.kind, {
@@ -992,22 +1035,93 @@ export class HubServer {
     return defaults.has(norm);
   }
 
-  private isControlRequestAuthorized(
-    headers: { authorization?: string; cookie?: string },
+  private touchDeviceLastSeenThrottled(deviceId: string): void {
+    const now = Date.now();
+    const last = this.deviceLastSeenTouchAt.get(deviceId) ?? 0;
+    if (now - last >= 30_000) {
+      this.deviceLastSeenTouchAt.set(deviceId, now);
+      try {
+        this.orchestrator.touchClientDeviceLastSeen(deviceId, now);
+      } catch {
+        // Best-effort last_seen update
+      }
+    }
+  }
+
+  private resolveControlAuth(
+    headers: ControlAuthHeaders,
     queryToken?: string | null,
-  ): boolean {
+  ): ControlAuthResult {
     const bearer = extractBearerToken(headers.authorization);
     if (bearer && timingSafeTokenEqual(bearer, this.apiToken)) {
-      return true;
+      return { authorized: true, kind: "admin", scopes: ["full", "admin"] };
     }
     const cookieVal = parseCookieValue(headers.cookie, SESSION_COOKIE_NAME);
     if (cookieVal && verifySessionCookie(this.cookieSecret, cookieVal)) {
-      return true;
+      return { authorized: true, kind: "admin", scopes: ["full", "admin"] };
     }
     if (queryToken && timingSafeTokenEqual(queryToken, this.apiToken)) {
-      return true;
+      return { authorized: true, kind: "admin", scopes: ["full", "admin"] };
     }
-    return false;
+
+    // Internal in-memory E2EE relay dispatch (authenticated by unforgeable per-instance secret + live peer/device check)
+    if (
+      headers.internalRelaySecret &&
+      headers.internalRelayPeerId &&
+      timingSafeTokenEqual(headers.internalRelaySecret, this.internalRelayDispatchSecret)
+    ) {
+      const peer = this.orchestrator.getRelayPeer(headers.internalRelayPeerId);
+      if (peer && peer.status === "active") {
+        const device = headers.internalRelayDeviceId
+          ? this.orchestrator.getClientDevice(headers.internalRelayDeviceId)
+          : this.orchestrator.getClientDeviceByFingerprint(peer.fingerprint);
+        if (device) {
+          if (device.status !== "active") {
+            return { authorized: false, kind: "none", scopes: [] };
+          }
+          this.touchDeviceLastSeenThrottled(device.deviceId);
+          return {
+            authorized: true,
+            kind: "device",
+            deviceId: device.deviceId,
+            peerId: peer.peerId,
+            scopes: device.scopes,
+          };
+        }
+        return {
+          authorized: true,
+          kind: "device",
+          peerId: peer.peerId,
+          scopes: ["full"],
+        };
+      }
+      return { authorized: false, kind: "none", scopes: [] };
+    }
+
+    // Per-device scoped bearer token (or WS query token) backed by client_devices.token_hash
+    const candidateToken = bearer ?? (queryToken?.trim() || null);
+    if (candidateToken) {
+      const tokenHash = hashClientDeviceToken(candidateToken);
+      const device = this.orchestrator.authenticateClientDeviceByTokenHash(tokenHash);
+      if (device) {
+        this.touchDeviceLastSeenThrottled(device.deviceId);
+        return {
+          authorized: true,
+          kind: "device",
+          deviceId: device.deviceId,
+          scopes: device.scopes,
+        };
+      }
+    }
+
+    return { authorized: false, kind: "none", scopes: [] };
+  }
+
+  private isControlRequestAuthorized(
+    headers: ControlAuthHeaders,
+    queryToken?: string | null,
+  ): boolean {
+    return this.resolveControlAuth(headers, queryToken).authorized;
   }
 
   // ---------- Lifecycle (start / stop) ----------
@@ -1064,10 +1178,12 @@ export class HubServer {
       isOriginAllowed: (origin, reqHost) => this.isOriginAllowed(origin, reqHost),
       isControlRequestAuthorized: (headers, queryToken) =>
         this.isControlRequestAuthorized(headers, queryToken),
+      resolveControlAuth: (headers, queryToken) =>
+        this.resolveControlAuth(headers, queryToken),
       handleNodeSocket: (ws, upgradeAuth, transportInfo) =>
         this.nodeBridge.handleNodeSocket(ws, upgradeAuth, transportInfo),
-      handleUiSocket: (ws) =>
-        this.uiSockets.handleUiSocket(ws, this.nodeBridge.listConnectedNodeIds()),
+      handleUiSocket: (ws, uiOpts) =>
+        this.uiSockets.handleUiSocket(ws, this.nodeBridge.listConnectedNodeIds(), uiOpts),
       handleBrowserProxySocket: (ws, nodeId, profileId, opts) =>
         this.browserStream.handleBrowserProxySocket(ws, nodeId, profileId, opts),
       handlePtyProxySocket: (ws, nodeId, name, opts) =>
@@ -1080,7 +1196,14 @@ export class HubServer {
     this.ctx.services.browser.hydratePausedLeasesFromOpenTakeovers();
     await this.channels.startAll();
     if (this.cloudPort.isEnabled()) {
-      await this.cloudPort.start();
+      try {
+        await this.cloudPort.start();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[nous hub] E2EE CloudPort relay failed initial connect (${message}); Hub startup will continue and CloudPort will retry in background`,
+        );
+      }
     }
     this.outbox.start();
     this.cron.start();
@@ -1159,6 +1282,8 @@ export class HubServer {
     this.unsubscribeSessionHooks();
     this.unsubscribeBus();
     this.unsubscribeUiBridges();
+    this.ctx.services.mobilePush.stop();
+    this.ctx.services.relayTunnel.dispose();
     await this.hooks.dispose();
     await this.cloudPort.stop();
     this.tools.dispose();

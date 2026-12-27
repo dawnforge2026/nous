@@ -425,6 +425,8 @@ export class TurnService {
           now,
           now,
         );
+      this.ctx.recordSyncChangeInTx("session", activeSess.id, "upsert", now);
+      this.ctx.recordSyncChangeInTx("job", jobId, "upsert", now);
 
       // Auto-supersede any pending decision cards if the owner replies directly in the session chat
       const isDirectOwnerReply =
@@ -1251,6 +1253,8 @@ export class TurnService {
                WHERE run_id = ?`,
             )
             .run(nextJobState, nextJobState, now, params.runId);
+          this.ctx.recordSyncChangeInTx("session", locked.id, "upsert", now);
+          this.ctx.recordSyncChangeInTx("job", params.runId, "upsert", now);
           if (nextJobState === "succeeded") {
             const cleared = this.ctx.autoDismissPriorFailedJobsInTx({
               sessionId: locked.id,
@@ -1319,7 +1323,9 @@ export class TurnService {
           const cpJobInfo = this.ctx.coreDb.db
             .prepare("UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE run_id = ? AND state = 'checkpointing'")
             .run(now, params.runId);
+          this.ctx.recordSyncChangeInTx("session", locked.id, "upsert", now);
           if (Number(cpJobInfo.changes) > 0) {
+            this.ctx.recordSyncChangeInTx("job", params.runId, "upsert", now);
             const cleared = this.ctx.autoDismissPriorFailedJobsInTx({
               sessionId: locked.id,
               runId: params.runId,
@@ -1351,6 +1357,8 @@ export class TurnService {
           this.ctx.coreDb.db
             .prepare("UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ? WHERE run_id = ?")
             .run(ev.message, now, params.runId);
+          this.ctx.recordSyncChangeInTx("session", locked.id, "upsert", now);
+          this.ctx.recordSyncChangeInTx("job", params.runId, "upsert", now);
           this.ctx.coreDb.db
             .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
             .run(ev.message, now, params.runId);
@@ -1408,6 +1416,8 @@ export class TurnService {
         req,
         now,
       );
+      this.ctx.recordSyncChangeInTx("approval", req.approvalId, "upsert", now);
+      this.ctx.recordSyncChangeInTx("session", sess.id, "upsert", now);
     });
     if (published) this.ctx.eventBus.emitDurable(published);
     return true;
@@ -1517,6 +1527,8 @@ export class TurnService {
         resolution,
         now,
       );
+      this.ctx.recordSyncChangeInTx("approval", params.approvalId, "upsert", now);
+      this.ctx.recordSyncChangeInTx("session", sess.id, "upsert", now);
 
       if (params.dispatchToNode !== false) {
         const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;

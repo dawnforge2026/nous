@@ -116,6 +116,7 @@ export function registerRelayRoutes(app: Hono, ctx: HubContext): void {
       return c.json({ error: "RELAY_PEER_NOT_FOUND", message: `Unknown relay peer: ${peerId}` }, 404);
     }
     ctx.cloudPort.disconnectPeer(peerId, "PEER_REVOKED");
+    ctx.services.relayTunnel.disconnectPeerChannels(peerId, "PEER_REVOKED");
     return c.json({ ok: true, peer: revoked });
   });
 }

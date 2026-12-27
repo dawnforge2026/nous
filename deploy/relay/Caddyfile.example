@@ -1,0 +1,29 @@
+# Replace with your public domain pointing to this host.
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates.
+relay.example.org {
+  encode gzip
+
+  # Liveness probe for load balancers / uptime monitors
+  handle /healthz {
+    reverse_proxy nous-relay:9443
+  }
+
+  # Zero-knowledge WebSocket relay endpoint (wss://relay.example.org/ws)
+  handle /ws* {
+    reverse_proxy nous-relay:9443 {
+      header_up X-Forwarded-For {remote_host}
+    }
+  }
+
+  # Also allow direct root WebSocket upgrade (wss://relay.example.org)
+  handle {
+    reverse_proxy nous-relay:9443 {
+      header_up X-Forwarded-For {remote_host}
+    }
+  }
+}
+
+# Optional self-hosted Bark push endpoint (uncomment alongside bark-server in docker-compose.yml):
+# push.example.org {
+#   reverse_proxy bark-server:8080
+# }

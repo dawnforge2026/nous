@@ -32,14 +32,14 @@ function seedSession(orch: CoreOrchestrator) {
 }
 
 describe("@nous/core-engine SQLite v23: pending_steer_recoveries & steer consumption tracking", () => {
-  it("applies v23 migration cleanly with SCHEMA_VERSION = 23 and zero FK errors", () => {
+  it("applies v23 migration cleanly with SCHEMA_VERSION >= 23 and zero FK errors", () => {
     const coreDb = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(23);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(23);
       const meta = coreDb.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("23");
+      expect(meta.value).toBe(String(SCHEMA_VERSION));
       expect(coreDb.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       coreDb.close();

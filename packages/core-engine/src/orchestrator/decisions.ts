@@ -178,6 +178,7 @@ export class DecisionService {
         now,
       );
 
+      this.ctx.recordSyncChangeInTx("decision", id, "upsert", now);
       return this.getDecisionRequest(id)!;
     });
 
@@ -363,6 +364,7 @@ export class DecisionService {
       }
 
       const decision = this.getDecisionRequest(decisionId)!;
+      this.ctx.recordSyncChangeInTx("decision", decisionId, "upsert", now);
       if (supersededReason) {
         return { decision, shouldResume: false, supersededReason };
       }
@@ -435,6 +437,7 @@ export class DecisionService {
       }
 
       const updated = this.getDecisionRequest(decisionId)!;
+      this.ctx.recordSyncChangeInTx("decision", decisionId, "upsert", now);
       const sess = this.deps.getSession(updated.sessionId);
       if (sess) {
         if (

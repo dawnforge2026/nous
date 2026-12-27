@@ -75,8 +75,8 @@ describe("@nous/cli 3-machine E2E regression guards", () => {
     homeCfg.hub.relay = {
       enabled: true,
       relayUrl: relayInfo.url,
-      roomId: "room-e2e-reg",
       allowLocalInsecureWs: true,
+      allowManagedProfileRelay: false,
       reconnectIntervalMs: 5000,
     };
     writeFileSync(homeInit.configPath, `${JSON.stringify(homeCfg, null, 2)}\n`, "utf-8");

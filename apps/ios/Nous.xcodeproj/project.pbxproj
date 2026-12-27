@@ -1,0 +1,323 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000012C00000100000001 /* NousApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000012C00000100000001 /* NousApp.swift */; };
+		A10000022C00000100000001 /* StatusBadges.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000022C00000100000001 /* StatusBadges.swift */; };
+		A10000032C00000100000001 /* RootCockpitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000032C00000100000001 /* RootCockpitView.swift */; };
+		A10000042C00000100000001 /* NeedsYouView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000042C00000100000001 /* NeedsYouView.swift */; };
+		A10000052C00000100000001 /* SessionsListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000052C00000100000001 /* SessionsListView.swift */; };
+		A10000062C00000100000001 /* ConversationDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000062C00000100000001 /* ConversationDetailView.swift */; };
+		A10000072C00000100000001 /* MarkdownContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000072C00000100000001 /* MarkdownContentView.swift */; };
+		A10000082C00000100000001 /* FleetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000082C00000100000001 /* FleetView.swift */; };
+		A10000092C00000100000001 /* SettingsSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000092C00000100000001 /* SettingsSheetView.swift */; };
+		A100000A2C00000100000001 /* QRScannerSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000A2C00000100000001 /* QRScannerSheetView.swift */; };
+		A100000B2C00000100000001 /* VoiceDispatchOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B2C00000100000001 /* VoiceDispatchOverlay.swift */; };
+		A100000C2C00000100000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A200000C2C00000100000001 /* Assets.xcassets */; };
+		A100000D2C00000100000001 /* NousCore in Frameworks */ = {isa = PBXBuildFile; productRef = A60000012C00000100000001 /* NousCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A20000012C00000100000001 /* NousApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NousApp.swift; sourceTree = "<group>"; };
+		A20000022C00000100000001 /* StatusBadges.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBadges.swift; sourceTree = "<group>"; };
+		A20000032C00000100000001 /* RootCockpitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootCockpitView.swift; sourceTree = "<group>"; };
+		A20000042C00000100000001 /* NeedsYouView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsYouView.swift; sourceTree = "<group>"; };
+		A20000052C00000100000001 /* SessionsListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionsListView.swift; sourceTree = "<group>"; };
+		A20000062C00000100000001 /* ConversationDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationDetailView.swift; sourceTree = "<group>"; };
+		A20000072C00000100000001 /* MarkdownContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownContentView.swift; sourceTree = "<group>"; };
+		A20000082C00000100000001 /* FleetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetView.swift; sourceTree = "<group>"; };
+		A20000092C00000100000001 /* SettingsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsSheetView.swift; sourceTree = "<group>"; };
+		A200000A2C00000100000001 /* QRScannerSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScannerSheetView.swift; sourceTree = "<group>"; };
+		A200000B2C00000100000001 /* VoiceDispatchOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceDispatchOverlay.swift; sourceTree = "<group>"; };
+		A200000C2C00000100000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A200000D2C00000100000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A200000E2C00000100000001 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		A200000F2C00000100000001 /* NousApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NousApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A30000012C00000100000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A100000D2C00000100000001 /* NousCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A40000012C00000100000001 = {
+			isa = PBXGroup;
+			children = (
+				A40000022C00000100000001 /* NousApp */,
+				A40000052C00000100000001 /* Config */,
+				A40000062C00000100000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A40000022C00000100000001 /* NousApp */ = {
+			isa = PBXGroup;
+			children = (
+				A20000012C00000100000001 /* NousApp.swift */,
+				A200000D2C00000100000001 /* Info.plist */,
+				A200000C2C00000100000001 /* Assets.xcassets */,
+				A40000032C00000100000001 /* Components */,
+				A40000042C00000100000001 /* Views */,
+			);
+			path = NousApp;
+			sourceTree = "<group>";
+		};
+		A40000032C00000100000001 /* Components */ = {
+			isa = PBXGroup;
+			children = (
+				A20000022C00000100000001 /* StatusBadges.swift */,
+			);
+			path = Components;
+			sourceTree = "<group>";
+		};
+		A40000042C00000100000001 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				A20000032C00000100000001 /* RootCockpitView.swift */,
+				A20000042C00000100000001 /* NeedsYouView.swift */,
+				A20000052C00000100000001 /* SessionsListView.swift */,
+				A20000062C00000100000001 /* ConversationDetailView.swift */,
+				A20000072C00000100000001 /* MarkdownContentView.swift */,
+				A20000082C00000100000001 /* FleetView.swift */,
+				A20000092C00000100000001 /* SettingsSheetView.swift */,
+				A200000A2C00000100000001 /* QRScannerSheetView.swift */,
+				A200000B2C00000100000001 /* VoiceDispatchOverlay.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		A40000052C00000100000001 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				A200000E2C00000100000001 /* Base.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		A40000062C00000100000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A200000F2C00000100000001 /* NousApp.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A50000012C00000100000001 /* NousApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A80000022C00000100000001 /* Build configuration list for PBXNativeTarget "NousApp" */;
+			buildPhases = (
+				A30000022C00000100000001 /* Sources */,
+				A30000012C00000100000001 /* Frameworks */,
+				A30000032C00000100000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NousApp;
+			packageProductDependencies = (
+				A60000012C00000100000001 /* NousCore */,
+			);
+			productName = NousApp;
+			productReference = A200000F2C00000100000001 /* NousApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A70000012C00000100000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = A80000012C00000100000001 /* Build configuration list for PBXProject "Nous" */;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A40000012C00000100000001;
+			packageReferences = (
+				A60000022C00000100000001 /* XCLocalSwiftPackageReference "Packages/NousCore" */,
+			);
+			productRefGroup = A40000062C00000100000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A50000012C00000100000001 /* NousApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A30000032C00000100000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A100000C2C00000100000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A30000022C00000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000012C00000100000001 /* NousApp.swift in Sources */,
+				A10000022C00000100000001 /* StatusBadges.swift in Sources */,
+				A10000032C00000100000001 /* RootCockpitView.swift in Sources */,
+				A10000042C00000100000001 /* NeedsYouView.swift in Sources */,
+				A10000052C00000100000001 /* SessionsListView.swift in Sources */,
+				A10000062C00000100000001 /* ConversationDetailView.swift in Sources */,
+				A10000072C00000100000001 /* MarkdownContentView.swift in Sources */,
+				A10000082C00000100000001 /* FleetView.swift in Sources */,
+				A10000092C00000100000001 /* SettingsSheetView.swift in Sources */,
+				A100000A2C00000100000001 /* QRScannerSheetView.swift in Sources */,
+				A100000B2C00000100000001 /* VoiceDispatchOverlay.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A90000012C00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A200000E2C00000100000001 /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		A90000022C00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A200000E2C00000100000001 /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A90000032C00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A200000E2C00000100000001 /* Base.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = NousApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A90000042C00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A200000E2C00000100000001 /* Base.xcconfig */;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = NousApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A80000012C00000100000001 /* Build configuration list for PBXProject "Nous" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000012C00000100000001 /* Debug */,
+				A90000022C00000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A80000022C00000100000001 /* Build configuration list for PBXNativeTarget "NousApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A90000032C00000100000001 /* Debug */,
+				A90000042C00000100000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A60000022C00000100000001 /* XCLocalSwiftPackageReference "Packages/NousCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/NousCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A60000012C00000100000001 /* NousCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A60000022C00000100000001 /* XCLocalSwiftPackageReference "Packages/NousCore" */;
+			productName = NousCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A70000012C00000100000001 /* Project object */;
+}
