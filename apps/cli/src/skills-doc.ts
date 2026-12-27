@@ -46,7 +46,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous projects list --json\` / \`nous projects add --name <name> --node <nodeId> --repo <absPath> [--branch main] [--bot <botId>] --json\`
 - \`nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json\` / \`nous projects delete <projectId> --json\`
 - \`nous projects session <projectId> [--mode new_worktree|main_checkout|existing_worktree] [--worktree <absPath>] [--bot <botId>] [--branch <branch>] [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
-- \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session rollover-chain <sessionId> --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
+- \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session rollover-chain <sessionId> --json\` / \`nous session export --session <sessionId> [--format markdown|jsonl|trace_bundle] [--chain|--no-chain] [--out <file>]\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
 - \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] [--workstream <workstreamId|clear> [--include-subtree]] [--stage <tag|clear>] [--context-mode standard|minimal] --json\` / \`nous session delete --session <sessionId> --json\`
 - \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] [--allow-new-root] --request-id <id> --json\`
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
@@ -108,13 +108,14 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 ## Knowledge, FTS5 Search, Traces, Observatory & Cron
 
 - \`nous search "<query>" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json\` — Bilingual Chinese + code FTS5 trigram search with \`<mark>\` snippets & per-session deduplication.
-- \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
+- \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge doctor [--bot <botId>] [--stale-days 90] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
 - \`nous knowledge tree [--bot <botId>] --json\` / \`nous knowledge read [--bot <botId>] --path <relPath> --json\`
 - \`nous knowledge write [--bot <botId>] --path <relPath> --content "<md>"|--file <absPath> [--confirm-global] --json\`
 - \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert <commitOid> --json\`
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve <draftId> [--scope bot|global] [--remove-invariants <ids...>] --json\` / \`nous drafts reject <draftId> --json\` (skill/invariant drafts default to \`--scope bot\`, writing to the source Bot's private knowledge repo)
 - \`nous traces get <rootSessionId> --json\` — Inspect full-tree multi-Bot collaboration topology, 4-quadrant FinOps tokens, delegation edges, and anomalies.
 - \`nous observatory [--range today|24h|7d|30d|all] [--bot <botId>] --json\` / \`nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json\` / \`nous observatory compact [--days 30] --json\`
+- \`nous budget list|status|set|delete --json\` — Manage UTC daily/monthly USD cost budgets for global, bot, or workstream scopes and inspect live spend vs thresholds.
 - \`nous cron list [--mode recurring|once] [--session <sessionId>] [--bot <botId>] [--active] --json\` / \`nous cron add --name <name> [--expr "<5-field>" --timezone <IANA> | --once --in <dur>|--at <ISO> [--session <id>] [--auto-delete]] --kind turn --prompt "<text>" --json\` / \`nous cron update|run|tick|delete --json\`
 - **One-Shot Delayed Wakeups (\`nous_schedule_wakeup\`, \`nous_schedule_list\`, \`nous_schedule_cancel\`)**: Native Hub MCP tools allowing L1+ Bots to schedule exact-once delayed self-wakeups (10s..7d or ISO-8601 \`runAt\`, capped at 20 pending per session) that automatically resume the target session without polling turns.
 `;

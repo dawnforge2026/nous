@@ -575,6 +575,7 @@ export const ObservatoryDailyUsageSchema = z.object({
   grossInput: z.number().int().nonnegative(),
   steps: z.number().int().nonnegative(),
   sessions: z.number().int().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
 });
 export type ObservatoryDailyUsage = z.infer<typeof ObservatoryDailyUsageSchema>;
 
@@ -589,6 +590,7 @@ export const ObservatoryBotUsageSchema = z.object({
   grossInput: z.number().int().nonnegative(),
   cacheHitRatio: z.number().min(0).max(1),
   weightedCostUnits: z.number().int().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
 });
 export type ObservatoryBotUsage = z.infer<typeof ObservatoryBotUsageSchema>;
 
@@ -640,6 +642,7 @@ export const ObservatoryOverviewSchema = z.object({
     cacheHitRatio: z.number().min(0).max(1),
     uncachedInput: z.number().int().nonnegative().optional(),
     weightedCostUnits: z.number().int().nonnegative().optional(),
+    estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   }),
   sessions: z.object({
     total: z.number().int().nonnegative(),

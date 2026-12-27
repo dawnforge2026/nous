@@ -7,6 +7,7 @@ import type {
   BrowserTakeoverOrigin,
   BrowserTakeoverRecord,
   BrowserTakeoverStatus,
+  ChildReportMeta,
   DecisionOptionInput,
   DecisionRequestRecord,
   DecisionStatus,
@@ -253,6 +254,7 @@ export interface PendingChildReport {
   status: string;
   summaryText: string;
   batchId?: string | null;
+  meta?: ChildReportMeta | null;
   createdAt: number;
 }
 
@@ -273,6 +275,10 @@ export type WorkstreamSummaryRecord = WorkstreamRecord & {
   totalSessionCount: number;
   activeWorktreeCount: number;
   docCount: number;
+  totalTokens: number;
+  estimatedCostUsd: number | null;
+  pendingAttentionCount: number;
+  openBatchCount: number;
 };
 
 export interface NodeRecord {
@@ -644,7 +650,11 @@ export class IdempotencyConflictError extends Error {
 }
 
 export class GuardrailError extends Error {
-  constructor(public readonly code: string, message: string) {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "GuardrailError";
   }

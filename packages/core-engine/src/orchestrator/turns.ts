@@ -21,6 +21,7 @@ import {
 } from "@nous/protocol";
 import { buildCoreHandoffPrompt, type HandoffTurnSummary } from "../continuity.js";
 import { CoreEventBus, type DurableEventBroadcast } from "../event-bus.js";
+import type { TurnBudgetEvaluation } from "./cost-budgets.js";
 import type { LiveStepFlushState, OrchestratorContext } from "./context.js";
 import { deriveAutoSessionTitle, narrowPermissionLevel, sha256Json } from "./helpers.js";
 import {
@@ -93,6 +94,12 @@ export interface TurnServiceDeps {
     token: string;
     now?: number;
   }): void;
+  evaluateTurnBudgets?(params: {
+    sessionId: string;
+    botId: string;
+    workstreamId?: string | null;
+    now?: number;
+  }): TurnBudgetEvaluation;
 }
 
 export class TurnService {
@@ -162,8 +169,11 @@ export class TurnService {
     });
 
     const published: DurableEventBroadcast[] = [];
+    const budgetAlertsToEmit: DurableEventBroadcast[] = [];
 
-    const result = this.ctx.coreDb.transaction(() => {
+    let result: SubmitTurnResult;
+    try {
+      result = this.ctx.coreDb.transaction(() => {
       // 1. Check mutation_receipts idempotency
       const existing = this.ctx.coreDb.db
         .prepare("SELECT payload_hash, receipt_json FROM mutation_receipts WHERE caller_id = ? AND request_id = ?")
@@ -212,7 +222,7 @@ export class TurnService {
 
       const bot = this.deps.getBot(initialSess.botId)!;
       const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
-      const effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
+      let effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
 
       const rootTokens = bot.tokenBudgetPerRoot > 0 ? this.deps.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
       const budgetExceeded = bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot;
@@ -224,6 +234,51 @@ export class TurnService {
       }
 
       const now = Date.now();
+      const budgetEval = this.deps.evaluateTurnBudgets?.({
+        sessionId: initialSess.id,
+        botId: initialSess.botId,
+        workstreamId: initialSess.workstreamId,
+        now,
+      });
+      if (budgetEval && budgetEval.triggeredAlerts.length > 0) {
+        for (const alert of budgetEval.triggeredAlerts) {
+          budgetAlertsToEmit.push({
+            seq: 0,
+            eventId: `bdg_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+            sessionId: initialSess.id,
+            turnIndex: initialSess.turnCount,
+            generation: initialSess.generation,
+            kind: "budget_threshold_reached",
+            payload: {
+              budgetId: alert.budget.id,
+              scopeType: alert.budget.scopeType,
+              scopeId: alert.budget.scopeId,
+              scopeLabel: alert.budget.scopeLabel ?? null,
+              window: alert.budget.window,
+              level: alert.level,
+              action: alert.budget.action,
+              currentSpendUsd: alert.budget.currentSpendUsd,
+              softWarnUsd: alert.budget.softWarnUsd,
+              hardLimitUsd: alert.budget.hardLimitUsd,
+              utilizationPct: alert.budget.utilizationPct,
+              botId: initialSess.botId,
+              workstreamId: initialSess.workstreamId ?? null,
+            },
+            createdAt: now,
+          });
+        }
+      }
+      if (budgetEval?.blockedBy) {
+        const b = budgetEval.blockedBy;
+        throw new GuardrailError(
+          "BUDGET_LIMIT_EXCEEDED",
+          `USD cost budget (${b.scopeType}${b.scopeLabel ? `:${b.scopeLabel}` : ""}, ${b.window}) exceeded: $${b.currentSpendUsd.toFixed(4)} / $${(b.hardLimitUsd ?? 0).toFixed(4)}`,
+          { budget: b },
+        );
+      }
+      if (budgetEval?.escalateL2By) {
+        effectiveAcpPermissionPolicy = "strict_ask";
+      }
       let activeSess = initialSess;
       let rolledOverFrom: string | undefined;
       let rolloverReason: string | undefined;
@@ -566,7 +621,16 @@ export class TurnService {
 
       return { deduplicated: false, ...receipt };
     });
+    } catch (err) {
+      for (const evt of budgetAlertsToEmit) {
+        this.ctx.eventBus.emitDurable(evt);
+      }
+      throw err;
+    }
 
+    for (const evt of budgetAlertsToEmit) {
+      this.ctx.eventBus.emitDurable(evt);
+    }
     for (const evt of published) {
       this.ctx.eventBus.emitDurable(evt);
     }

@@ -382,6 +382,10 @@ export function RightInspector({
                 onOpenSessionInMain={onPromoteChildToMain}
                 onRefreshTrace={collab.refreshTrace}
                 traceRefreshing={collab.traceRefreshing}
+                delegationBatches={collab.delegationBatches}
+                busyBatchId={collab.busyBatchId}
+                onFlushDelegationBatch={collab.handleFlushDelegationBatch}
+                onCancelDelegationBatch={collab.handleCancelDelegationBatch}
                 childTurns={collab.childTurns}
                 childLoading={collab.childLoading}
                 onRefreshChildEvents={collab.refreshChildEvents}

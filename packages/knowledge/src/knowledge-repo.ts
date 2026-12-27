@@ -20,11 +20,15 @@ import {
   type InvariantEntry,
   type InvariantsBudget,
   type KnowledgeCommitSummary,
+  type KnowledgeDiagnosticsResponse,
   type KnowledgeFileKind,
   type KnowledgeFileNode,
   type KnowledgeFileReadResult,
   type KnowledgeFileScope,
   type KnowledgeFileWriteResult,
+  type KnowledgeInvalidSkillDiagnostic,
+  type KnowledgeShadowedSkillDiagnostic,
+  type KnowledgeStaleInvariantDiagnostic,
   type KnowledgeTreeResponse,
   type PermissionLevel,
   type SkillDraft,
@@ -39,6 +43,7 @@ import {
 } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
 import {
+  diagnoseSkillsInDir,
   listSkillsInDir,
   loadSkillFromDir,
   loadSkillReferenceFromDir,
@@ -1619,6 +1624,159 @@ export class KnowledgeRegistry {
 
     const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
     return { path: resolved.relPath, commitOid, deleted: true };
+  }
+
+  /**
+   * Diagnoses knowledge health across Bot, Global, and External layers:
+   * - `invalidSkills`: SKILL.md files failing YAML frontmatter, name, or secret validation
+   * - `shadowedSkills`: lower-priority skills overridden by a higher-priority layer (`bot > global > external`)
+   * - `staleInvariants`: invariants whose `verified_at` is older than `staleDays` (default 90 days)
+   */
+  public diagnoseKnowledge(
+    target?: BotKnowledgeTarget,
+    opts?: { staleDays?: number; now?: number },
+  ): KnowledgeDiagnosticsResponse {
+    const now = opts?.now ?? Date.now();
+    const staleDaysThreshold = Math.max(1, Math.trunc(opts?.staleDays ?? 90));
+    const staleThresholdMs = staleDaysThreshold * 24 * 60 * 60 * 1000;
+
+    const invalidSkills: KnowledgeInvalidSkillDiagnostic[] = [];
+    const shadowedSkills: KnowledgeShadowedSkillDiagnostic[] = [];
+    const staleInvariants: KnowledgeStaleInvariantDiagnostic[] = [];
+
+    const activeByName = new Map<string, { source: "bot" | "global" | "external"; path: string }>();
+
+    const scanLayer = (
+      dir: string,
+      source: "bot" | "global" | "external",
+      pathPrefix: string,
+    ) => {
+      const { valid, invalid } = diagnoseSkillsInDir(dir, source, pathPrefix);
+      invalidSkills.push(...invalid);
+      for (const entry of valid) {
+        const existing = activeByName.get(entry.name);
+        if (existing) {
+          shadowedSkills.push({
+            name: entry.name,
+            activeSource: existing.source,
+            activePath: existing.path,
+            shadowedSource: source,
+            shadowedPath: entry.path,
+          });
+        } else {
+          activeByName.set(entry.name, { source, path: entry.path });
+        }
+      }
+    };
+
+    const botSlug = target?.slug?.trim()
+      ? toBotSlug(target.slug)
+      : target?.name?.trim()
+        ? toBotSlug(target.name)
+        : null;
+
+    if (botSlug) {
+      scanLayer(join(this.rootDir, "bots", botSlug, "skills"), "bot", `bots/${botSlug}/skills`);
+    } else {
+      // Scan all bot directories if no specific bot target was requested
+      const botsDir = join(this.rootDir, "bots");
+      if (safeStatDir(botsDir)) {
+        for (const ent of readdirSync(botsDir, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )) {
+          if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
+          const bSlug = ent.name;
+          const bRes = diagnoseSkillsInDir(
+            join(botsDir, bSlug, "skills"),
+            "bot",
+            `bots/${bSlug}/skills`,
+          );
+          invalidSkills.push(...bRes.invalid);
+          // Check bot skills shadowing global/external below by collecting them per-bot or globally
+          for (const entry of bRes.valid) {
+            if (!activeByName.has(entry.name)) {
+              activeByName.set(entry.name, { source: "bot", path: entry.path });
+            }
+          }
+        }
+      }
+    }
+
+    scanLayer(join(this.rootDir, "global", "skills"), "global", "global/skills");
+    scanLayer(join(this.rootDir, "skills"), "global", "skills");
+
+    for (const extDir of this.resolveExternalSkillDirs()) {
+      scanLayer(extDir, "external", "external");
+    }
+
+    const inspectInvariantsFile = (absPath: string, relPath: string, scope: "global" | "bot") => {
+      const st = safeLstat(absPath);
+      if (!st || !st.isFile()) return;
+      try {
+        const raw = readFileSync(absPath, "utf-8");
+        const parsed = parseAndValidateInvariants(raw);
+        for (const entry of parsed.entries) {
+          const verifiedMs = Date.parse(`${entry.verifiedAt}T00:00:00.000Z`);
+          if (!Number.isFinite(verifiedMs)) continue;
+          const ageMs = now - verifiedMs;
+          if (ageMs > staleThresholdMs) {
+            staleInvariants.push({
+              id: entry.id,
+              verifiedAt: entry.verifiedAt,
+              ageDays: Math.floor(ageMs / (24 * 60 * 60 * 1000)),
+              scope,
+              path: relPath,
+              rule: entry.rule,
+            });
+          }
+        }
+      } catch {
+        // Malformed invariants are validated on write; do not crash diagnostics
+      }
+    };
+
+    const globalInvPath = join(this.rootDir, "global", "INVARIANTS.md");
+    if (safeLstat(globalInvPath)?.isFile()) {
+      inspectInvariantsFile(globalInvPath, "global/INVARIANTS.md", "global");
+    } else {
+      inspectInvariantsFile(join(this.rootDir, "INVARIANTS.md"), "INVARIANTS.md", "global");
+    }
+
+    if (botSlug) {
+      inspectInvariantsFile(
+        join(this.rootDir, "bots", botSlug, "INVARIANTS.md"),
+        `bots/${botSlug}/INVARIANTS.md`,
+        "bot",
+      );
+    } else {
+      const botsDir = join(this.rootDir, "bots");
+      if (safeStatDir(botsDir)) {
+        for (const ent of readdirSync(botsDir, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )) {
+          if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
+          inspectInvariantsFile(
+            join(botsDir, ent.name, "INVARIANTS.md"),
+            `bots/${ent.name}/INVARIANTS.md`,
+            "bot",
+          );
+        }
+      }
+    }
+
+    return {
+      checkedAt: now,
+      staleDaysThreshold,
+      ok: invalidSkills.length === 0,
+      summary: {
+        invalidSkillsCount: invalidSkills.length,
+        shadowedSkillsCount: shadowedSkills.length,
+        staleInvariantsCount: staleInvariants.length,
+      },
+      invalidSkills,
+      shadowedSkills,
+      staleInvariants,
+    };
   }
 }
 

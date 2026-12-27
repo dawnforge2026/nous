@@ -24,6 +24,8 @@ describe("@nous/protocol Wave 3B: Hub Lifecycle Hooks & CloudPort Layer 1 Isolat
       "session_closed",
       "approval_requested",
       "approval_decided",
+      "anomaly_detected",
+      "budget_threshold_reached",
     ]);
     expect(GuardHookDecisionSchema.options).toEqual(["allow", "deny", "escalate_l2"]);
 

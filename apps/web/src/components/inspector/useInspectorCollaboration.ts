@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelDelegationBatch,
+  fetchSessionDelegationBatches,
   fetchSessionEvents,
   fetchTaskTrace,
+  flushDelegationBatch,
   hubFetch,
+  type DelegationBatchView,
   type DurableEventRecord,
   type LiveStepUsage,
   type SessionSummary,
@@ -68,6 +72,9 @@ export function useInspectorCollaboration({
   const [childEvents, setChildEvents] = useState<DurableEventRecord[]>([]);
   const [childLoading, setChildLoading] = useState(false);
   const [childRefreshNonce, setChildRefreshNonce] = useState(0);
+  const [delegationBatches, setDelegationBatches] = useState<DelegationBatchView[]>([]);
+  const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
+  const [batchRefreshNonce, setBatchRefreshNonce] = useState(0);
   const loadedChildIdRef = useRef<string | null>(null);
   const lastChildRefreshAtRef = useRef<number>(0);
   const lastChildRefreshNonceRef = useRef<number>(0);
@@ -817,8 +824,55 @@ export function useInspectorCollaboration({
         ? aggregatedChildSessions.length
         : undefined;
 
+  useEffect(() => {
+    if (activeTab !== "child" || !session) {
+      return;
+    }
+    const ac = new AbortController();
+    void fetchSessionDelegationBatches(hubUrl, session.id, {
+      includeTree: true,
+      signal: ac.signal,
+    })
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          setDelegationBatches(res.batches ?? []);
+        }
+      })
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [activeTab, hubUrl, session?.id, eventTick, batchRefreshNonce]);
+
+  const handleFlushDelegationBatch = useCallback(
+    async (batchId: string) => {
+      setBusyBatchId(batchId);
+      try {
+        await flushDelegationBatch(hubUrl, batchId);
+        setBatchRefreshNonce((n) => n + 1);
+        setTraceRefreshNonce((n) => n + 1);
+      } finally {
+        setBusyBatchId(null);
+      }
+    },
+    [hubUrl],
+  );
+
+  const handleCancelDelegationBatch = useCallback(
+    async (batchId: string) => {
+      setBusyBatchId(batchId);
+      try {
+        await cancelDelegationBatch(hubUrl, batchId);
+        setBatchRefreshNonce((n) => n + 1);
+        setTraceRefreshNonce((n) => n + 1);
+      } finally {
+        setBusyBatchId(null);
+      }
+    },
+    [hubUrl],
+  );
+
   const refreshTrace = useCallback(() => {
     setTraceRefreshNonce((n) => n + 1);
+    setBatchRefreshNonce((n) => n + 1);
   }, []);
 
   const refreshChildEvents = useCallback(() => {
@@ -839,6 +893,10 @@ export function useInspectorCollaboration({
     handleSelectTraceSession,
     refreshTrace,
     externalDelegations,
+    delegationBatches,
+    busyBatchId,
+    handleFlushDelegationBatch,
+    handleCancelDelegationBatch,
     childTurns,
     childLoading,
     refreshChildEvents,

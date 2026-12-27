@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useRef } from "react";
+import { toast } from "sonner";
 import { Upload } from "lucide-react";
-import type { RolloverChainGeneration } from "../lib/api.js";
+import { exportSessionToDownload, type RolloverChainGeneration, type SessionExportFormat } from "../lib/api.js";
 import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
 import { isSyntheticSystemTurn } from "../lib/system-turn-envelopes.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
@@ -392,6 +393,14 @@ function ConversationStageInner({
         onOpenWorkstream={onOpenWorkstream}
         onPromoteToWorkstream={onPromoteToWorkstream}
         onOpenInspector={onOpenInspector}
+        onExportSession={async (format: SessionExportFormat) => {
+          try {
+            const res = await exportSessionToDownload(hubUrl, session.id, format, true);
+            toast.success(`已导出 ${res.filename}`);
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : "导出会话失败");
+          }
+        }}
       />
 
       <ConversationStreamList

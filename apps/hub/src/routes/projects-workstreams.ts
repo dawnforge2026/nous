@@ -908,4 +908,22 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       throw err;
     }
   });
+
+  app.get("/api/v1/workstreams/:id/delegation-batches", (c) => {
+    const id = c.req.param("id");
+    const ws = ctx.orchestrator.getWorkstream(id);
+    if (!ws) {
+      return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
+    }
+    const rawStatus = c.req.query("status")?.trim();
+    const status =
+      rawStatus === "open" || rawStatus === "flushed" || rawStatus === "cancelled" || rawStatus === "all"
+        ? rawStatus
+        : undefined;
+    const batches = ctx.services.delegation.listDelegationBatchViews({
+      workstreamId: id,
+      ...(status ? { status } : {}),
+    });
+    return c.json({ batches });
+  });
 }

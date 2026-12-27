@@ -7,6 +7,12 @@ nous observatory --range 7d --bot <botId> --json
 nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json
 nous observatory compact --days 30 --json
 
+# USD Cost Budgets (UTC daily/monthly soft warnings & hard limits for global/bot/workstream)
+nous budget list --json
+nous budget status --json
+nous budget set --scope global --window daily --soft-warn 5 --hard-limit 15 --action block --json
+nous budget delete <budgetId> --json
+
 # Full-tree multi-Bot collaboration & FinOps traces (accepts any session in the task tree)
 nous traces get <rootSessionId> --json
 
@@ -81,6 +87,7 @@ nous bots delete <botId> --json
 nous session list --active --json
 nous session get --session <sessionId> --json
 nous session rollover-chain <sessionId> --json
+nous session export --session <sessionId> [--format markdown|jsonl|trace_bundle] [--chain|--no-chain] [--out <file>]
 nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
@@ -105,6 +112,7 @@ nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-b
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge context --json
+nous knowledge doctor [--bot <botId>] [--stale-days 90] --json
 nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
 nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json

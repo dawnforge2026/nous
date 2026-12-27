@@ -6,6 +6,7 @@ import {
   BookOpen,
   Check,
   Clock,
+  Download,
   ExternalLink,
   FileText,
   GitBranch,
@@ -31,6 +32,7 @@ import {
   type NodeSummary,
   type ProjectSummary,
   type SessionContextMode,
+  type SessionExportFormat,
   type SessionSummary,
   type WorkstreamSummary,
 } from "../../lib/api.js";
@@ -115,6 +117,8 @@ export interface ConversationHeaderProps {
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   /** Optional direct toggle handler for RightInspector (falls back to open / native toggle event). */
   onToggleInspector?: () => void;
+  /** Optional 1-click secret-redacted session export handler (Markdown / JSONL / Trace JSON). */
+  onExportSession?: (format: SessionExportFormat) => void | Promise<void>;
 }
 
 export function ConversationHeader({
@@ -175,6 +179,7 @@ export function ConversationHeader({
   onPromoteToWorkstream,
   onOpenInspector,
   onToggleInspector,
+  onExportSession,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
@@ -852,6 +857,59 @@ export function ConversationHeader({
                     <Info size={13} /> Bot 知识速览
                   </span>
                 </DropdownMenu.Item>
+
+                {onExportSession && (
+                  <>
+                    <DropdownMenu.Separator
+                      style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                    />
+                    <div
+                      data-testid="session-export-menu"
+                      style={{ padding: "2px 0" }}
+                    >
+                      <div
+                        style={{
+                          padding: "3px 10px 2px",
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          color: "var(--text-muted)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                        }}
+                      >
+                        <Download size={11} /> 导出会话（脱敏）
+                      </div>
+                      <DropdownMenu.Item
+                        data-testid="session-export-markdown"
+                        className="radix-menu-item nous-touch-target"
+                        onSelect={() => void onExportSession("markdown")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                          <FileText size={12} /> Markdown (.md)
+                        </span>
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        data-testid="session-export-jsonl"
+                        className="radix-menu-item nous-touch-target"
+                        onSelect={() => void onExportSession("jsonl")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                          <FileText size={12} /> JSONL 审计日志 (.jsonl)
+                        </span>
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        data-testid="session-export-trace-bundle"
+                        className="radix-menu-item nous-touch-target"
+                        onSelect={() => void onExportSession("trace_bundle")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                          <FileText size={12} /> Trace JSON (.json)
+                        </span>
+                      </DropdownMenu.Item>
+                    </div>
+                  </>
+                )}
 
                 {rolloverChainInfo.segments.length > 1 && onOpenSession && (
                   <>

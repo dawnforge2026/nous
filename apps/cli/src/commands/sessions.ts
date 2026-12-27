@@ -1,5 +1,6 @@
+import { writeFileSync } from "node:fs";
 import { Command } from "commander";
-import { parseNonNegativeIntOption, printOut, splitCsv, type CliContext } from "../cli-helpers.js";
+import { parseNonNegativeIntOption, printOut, resolveCliToken, splitCsv, type CliContext } from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profiles.js";
 
 export function registerSessionCommands(ctx: CliContext): void {
@@ -262,6 +263,64 @@ export function registerSessionCommands(ctx: CliContext): void {
         }),
         g.json,
       );
+    });
+  sessCmd
+    .command("export")
+    .description("Export a secret-redacted session transcript (Markdown, JSONL, or Trace JSON bundle)")
+    .requiredOption("--session <sessionId>", "Session ID to export")
+    .option("--format <format>", "Export format: markdown|jsonl|trace_bundle", "markdown")
+    .option("--chain", "Include the full ordered rollover chain (default true)", true)
+    .option("--no-chain", "Export only the single specified session without rollover chain")
+    .option("--out <file>", "Write exported output to a local file instead of stdout")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; token?: string; json: boolean }>();
+      const sessionId = String(opts.session).trim();
+      const format = String(opts.format ?? "markdown").trim();
+      const includeChain = opts.chain !== false;
+      const qs = new URLSearchParams({
+        format,
+        includeRolloverChain: includeChain ? "true" : "false",
+      });
+      const bearer = resolveCliToken(g.token);
+      const url = `${g.hub.replace(/\/$/, "")}/api/v1/sessions/${encodeURIComponent(sessionId)}/export?${qs.toString()}`;
+      const res = await fetch(url, {
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : undefined,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${text}`);
+      }
+      if (opts.out) {
+        const outPath = String(opts.out);
+        writeFileSync(outPath, text, "utf-8");
+        if (g.json) {
+          printOut(
+            {
+              ok: true,
+              sessionId,
+              format,
+              includeRolloverChain: includeChain,
+              out: outPath,
+              bytes: Buffer.byteLength(text, "utf-8"),
+            },
+            true,
+          );
+        } else {
+          console.log(
+            `Exported session ${sessionId} (${format}) to ${outPath} (${Buffer.byteLength(text, "utf-8")} bytes)`,
+          );
+        }
+        return;
+      }
+      if (g.json) {
+        if (format === "trace_bundle") {
+          printOut(JSON.parse(text), true);
+        } else {
+          printOut({ sessionId, format, includeRolloverChain: includeChain, content: text }, true);
+        }
+        return;
+      }
+      process.stdout.write(text);
     });
   const approvalsCmd = program.command("approvals").description("Inspect pending L2 approval requests");
   approvalsCmd

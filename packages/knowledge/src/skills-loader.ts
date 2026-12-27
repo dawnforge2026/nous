@@ -1,7 +1,11 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { SkillIndexEntrySchema, type SkillIndexEntry } from "@nous/protocol";
+import {
+  SkillIndexEntrySchema,
+  type KnowledgeInvalidSkillDiagnostic,
+  type SkillIndexEntry,
+} from "@nous/protocol";
 import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
 
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -276,6 +280,70 @@ export function listSkillsInDir(
     }
   }
   return entries;
+}
+
+/**
+ * Scans a single skills directory and returns both valid entries and invalid skill diagnostics
+ * (missing/malformed YAML frontmatter, invalid name, secret violation, etc.).
+ */
+export function diagnoseSkillsInDir(
+  skillsDir: string,
+  source: SkillLayerSource = "global",
+  pathPrefix = "skills",
+): { valid: SkillIndexEntry[]; invalid: KnowledgeInvalidSkillDiagnostic[] } {
+  if (!safeLstat(skillsDir)) return { valid: [], invalid: [] };
+  const realSkillsDir = safeRealpath(skillsDir);
+  if (!realSkillsDir) return { valid: [], invalid: [] };
+  const st = safeLstat(realSkillsDir);
+  if (!st || !st.isDirectory()) return { valid: [], invalid: [] };
+
+  const valid: SkillIndexEntry[] = [];
+  const invalid: KnowledgeInvalidSkillDiagnostic[] = [];
+  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(dirEnt.name)) continue;
+    const skillDir = join(realSkillsDir, dirEnt.name);
+    let realSkillDir: string | null;
+    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
+      realSkillDir = skillDir;
+    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
+      continue;
+    } else {
+      realSkillDir = resolveContainedRealPath(realSkillsDir, skillDir);
+      if (!realSkillDir || !safeLstat(realSkillDir)?.isDirectory()) continue;
+    }
+
+    const skillFile = join(realSkillDir, "SKILL.md");
+    const realSkillFile = resolveContainedRealPath(realSkillDir, skillFile);
+    if (!realSkillFile) continue;
+    const fileStat = safeLstat(realSkillFile);
+    if (!fileStat?.isFile()) continue;
+
+    const relPath = `${pathPrefix}/${dirEnt.name}/SKILL.md`;
+    try {
+      const parsed = parseAndValidateSkillMarkdown(readFileSync(realSkillFile, "utf-8"));
+      const references = scanSkillReferences(realSkillDir);
+      valid.push(
+        SkillIndexEntrySchema.parse({
+          name: parsed.name,
+          description: parsed.description,
+          path: relPath,
+          source,
+          ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
+        }),
+      );
+    } catch (err) {
+      const errorCode =
+        err instanceof KnowledgeGuardError ? err.code : "INVALID_SKILL";
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      invalid.push({
+        path: relPath,
+        source,
+        errorCode,
+        errorMessage,
+      });
+    }
+  }
+  return { valid, invalid };
 }
 
 /**

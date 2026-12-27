@@ -19,11 +19,11 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
   it("boots fresh DB at SCHEMA_VERSION 24 and upgrades cleanly from v22 and both v23 variants with zero FK violations", () => {
     const fresh = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(24);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(24);
       const meta = fresh.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("24");
+      expect(meta.value).toBe(String(SCHEMA_VERSION));
       expect(fresh.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
       const tables = (
@@ -78,7 +78,7 @@ describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_
           const ver = upgraded.db
             .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
             .get() as { value: string };
-          expect(ver.value).toBe("24");
+          expect(ver.value).toBe(String(SCHEMA_VERSION));
           const upgradedTables = (
             upgraded.db
               .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")

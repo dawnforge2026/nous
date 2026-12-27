@@ -14,7 +14,13 @@ import type {
   BrowserProfileMetaUpsert,
   BrowserTakeoverRecord,
   CanonicalTurnEvent,
+  ChildReportMeta,
   ClientDeviceRecord,
+  CostBudgetCreateInput,
+  CostBudgetRecord,
+  CostBudgetScopeType,
+  CostBudgetStatusResponse,
+  CostBudgetUpdateInput,
   CowStrategy,
   CronJob,
   CronScheduleMode,
@@ -100,6 +106,12 @@ import {
   type SessionCompletionCallbackRecord,
 } from "./orchestrator/completion-callbacks.js";
 import { OrchestratorContext } from "./orchestrator/context.js";
+import {
+  CostBudgetService,
+  getUtcWindowBounds,
+  type TriggeredBudgetAlert,
+  type TurnBudgetEvaluation,
+} from "./orchestrator/cost-budgets.js";
 import { DecisionService } from "./orchestrator/decisions.js";
 import { DelegationService } from "./orchestrator/delegations.js";
 import {
@@ -296,6 +308,11 @@ export {
   type SyncWatermarks,
 } from "./orchestrator/mobile-devices-sync.js";
 export {
+  getUtcWindowBounds,
+  type TriggeredBudgetAlert,
+  type TurnBudgetEvaluation,
+} from "./orchestrator/cost-budgets.js";
+export {
   narrowPermissionLevel,
   cleanSessionPreviewText,
   sanitizeSessionTitle,
@@ -341,6 +358,7 @@ export class CoreOrchestrator {
   private readonly terminalAttention: TerminalAttentionService;
   private readonly hooksAndRelay: HooksAndRelayService;
   private readonly mobileDevicesSync: MobileDevicesSyncService;
+  private readonly costBudgets: CostBudgetService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -446,6 +464,7 @@ export class CoreOrchestrator {
       submitTurn: (params) => this.submitTurn(params),
       upsertApprovalGrantInTx: (params) => this.approvalGrants.upsertGrantInTx(params),
       registerSessionCompletionCallbackInTx: (params) => this.completionCallbacks.registerInTx(params),
+      evaluateTurnBudgets: (params) => this.costBudgets.evaluateTurnBudgets(params),
     });
     this.sessionControl = new SessionControlService(this.ctx, {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
@@ -497,6 +516,11 @@ export class CoreOrchestrator {
     this.terminalAttention = new TerminalAttentionService(this.ctx);
     this.hooksAndRelay = new HooksAndRelayService(this.ctx);
     this.mobileDevicesSync = new MobileDevicesSyncService(this.ctx);
+    this.costBudgets = new CostBudgetService(this.ctx, {
+      getBot: (botId) => this.botsProjects.getBot(botId),
+      getBotByNameOrId: (idOrName) => this.botsProjects.getBotByNameOrId(idOrName),
+      getWorkstream: (id) => this.workstreams.getWorkstream(id),
+    });
     this.backfillAutoSessionTitles();
   }
 
@@ -692,6 +716,10 @@ export class CoreOrchestrator {
       totalSessionCount: number;
       activeWorktreeCount: number;
       docCount: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+      pendingAttentionCount: number;
+      openBatchCount: number;
     }
   > {
     return this.workstreams.listWorkstreams(opts);
@@ -1009,6 +1037,28 @@ export class CoreOrchestrator {
     return this.delegations.getDelegationBatch(batchId);
   }
 
+  public listDelegationBatches(filter?: {
+    parentSessionId?: string;
+    parentSessionIds?: string[];
+    workstreamId?: string;
+    status?: "open" | "flushed" | "cancelled" | "all";
+    limit?: number;
+  }): DelegationBatchRecord[] {
+    return this.delegations.listDelegationBatches(filter);
+  }
+
+  public flushDelegationBatch(batchId: string) {
+    return this.delegations.flushDelegationBatch(batchId);
+  }
+
+  public cancelDelegationBatch(batchId: string) {
+    return this.delegations.cancelDelegationBatch(batchId);
+  }
+
+  public listChildReportsByBatch(batchId: string): PendingChildReport[] {
+    return this.delegations.listChildReportsByBatch(batchId);
+  }
+
   public findOpenBatchForChild(childSessionId: string): DelegationBatchRecord | null {
     return this.delegations.findOpenBatchForChild(childSessionId);
   }
@@ -1043,13 +1093,14 @@ export class CoreOrchestrator {
     status: string;
     summaryText: string;
     batchId?: string | null;
+    meta?: ChildReportMeta | null;
   }): PendingChildReport {
     return this.delegations.enqueuePendingChildReport(params);
   }
 
   public peekPendingChildReports(
     parentSessionId: string,
-    opts?: { readyOnly?: boolean },
+    opts?: { readyOnly?: boolean; forceBatchId?: string },
   ): PendingChildReport[] {
     return this.delegations.peekPendingChildReports(parentSessionId, opts);
   }
@@ -2220,5 +2271,35 @@ export class CoreOrchestrator {
     eventKind: MobilePushEventKind,
   ): DevicePushChannelInternalRecord[] {
     return this.mobileDevicesSync.listEnabledDevicePushChannelsForEvent(eventKind);
+  }
+
+  // ---------- Cost Budgets (v25) ----------
+
+  public createCostBudget(input: CostBudgetCreateInput): CostBudgetRecord {
+    return this.costBudgets.createCostBudget(input);
+  }
+
+  public getCostBudget(id: string): CostBudgetRecord | null {
+    return this.costBudgets.getCostBudget(id);
+  }
+
+  public listCostBudgets(opts?: {
+    scopeType?: CostBudgetScopeType;
+    scopeId?: string;
+    enabledOnly?: boolean;
+  }): CostBudgetRecord[] {
+    return this.costBudgets.listCostBudgets(opts);
+  }
+
+  public updateCostBudget(id: string, patch: CostBudgetUpdateInput): CostBudgetRecord | null {
+    return this.costBudgets.updateCostBudget(id, patch);
+  }
+
+  public deleteCostBudget(id: string): boolean {
+    return this.costBudgets.deleteCostBudget(id);
+  }
+
+  public getCostBudgetsStatus(now = Date.now()): CostBudgetStatusResponse {
+    return this.costBudgets.getCostBudgetsStatus(now);
   }
 }

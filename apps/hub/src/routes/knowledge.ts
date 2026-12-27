@@ -34,6 +34,26 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
     return c.json(ctx.knowledge.compileTurnContext(target));
   });
 
+  app.get("/api/v1/knowledge/diagnostics", (c) => {
+    const botRef = c.req.query("botId")?.trim();
+    const target = botRef
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef))
+      : undefined;
+    const rawStale = c.req.query("staleDays")?.trim();
+    let staleDays: number | undefined;
+    if (rawStale) {
+      const parsed = Number(rawStale);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: "staleDays must be a positive integer" },
+          400,
+        );
+      }
+      staleDays = Math.trunc(parsed);
+    }
+    return c.json(ctx.knowledge.diagnoseKnowledge(target, { staleDays }));
+  });
+
   app.get("/api/v1/knowledge/skills/:name", (c) => {
     const name = c.req.param("name");
     const botRef = c.req.query("botId");

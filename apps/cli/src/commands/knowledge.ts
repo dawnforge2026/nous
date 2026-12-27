@@ -119,6 +119,19 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       );
     });
   knowledgeCmd
+    .command("doctor")
+    .description("Diagnose invalid skills, shadowed skills, and stale invariants (>90d)")
+    .option("--bot <botId>", "Optional Bot ID or name to inspect")
+    .option("--stale-days <days>", "Stale invariant threshold in days (default 90)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.staleDays !== undefined) qs.set("staleDays", String(Number(opts.staleDays)));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/knowledge/diagnostics${suffix}`), g.json);
+    });
+  knowledgeCmd
     .command("distill-trajectory <sessionId>")
     .description("Distill verified error-recovery trajectories from a session into proposed Skill drafts")
     .option("--anomaly-id <id>", "Optional linked AgentOps anomaly ID")
