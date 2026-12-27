@@ -285,4 +285,115 @@ export const KnowledgeFileWriteResultSchema = z.object({
 });
 export type KnowledgeFileWriteResult = z.infer<typeof KnowledgeFileWriteResultSchema>;
 
+export const KNOWLEDGE_COMMIT_SHA_REGEX = /^[0-9a-fA-F]{7,40}$/;
+
+export const KnowledgeHistoryEntrySchema = z.object({
+  sha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  shortSha: z.string().min(7),
+  message: z.string(),
+  authorName: z.string(),
+  authoredAtMs: z.number().int().nonnegative(),
+  filesChanged: z.array(z.string()),
+});
+export type KnowledgeHistoryEntry = z.infer<typeof KnowledgeHistoryEntrySchema>;
+
+export const KnowledgeHistoryResponseSchema = z.object({
+  commits: z.array(KnowledgeHistoryEntrySchema),
+});
+export type KnowledgeHistoryResponse = z.infer<typeof KnowledgeHistoryResponseSchema>;
+
+export const KnowledgeCommitDiffSchema = z.object({
+  sha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  shortSha: z.string().min(7),
+  message: z.string(),
+  authorName: z.string(),
+  authoredAtMs: z.number().int().nonnegative(),
+  diff: z.string(),
+  filesChanged: z.array(z.string()),
+  truncated: z.boolean().optional(),
+});
+export type KnowledgeCommitDiff = z.infer<typeof KnowledgeCommitDiffSchema>;
+
+export const KnowledgeRevertInputSchema = z
+  .object({
+    sha: z.string().min(1).optional(),
+    commitOid: z.string().min(1).optional(),
+    authorName: z.string().trim().min(1).max(120).optional(),
+  })
+  .refine((v) => Boolean((v.sha ?? v.commitOid)?.trim()), {
+    message: "sha (or commitOid) is required",
+  });
+export type KnowledgeRevertInput = z.infer<typeof KnowledgeRevertInputSchema>;
+
+export const KnowledgeRevertResultSchema = z.object({
+  ok: z.literal(true),
+  revertedSha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  newCommitSha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  commitOid: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  message: z.string(),
+});
+export type KnowledgeRevertResult = z.infer<typeof KnowledgeRevertResultSchema>;
+
+export const KnowledgeInvalidSkillDiagnosticSchema = z.object({
+  scope: z.string().min(1),
+  path: z.string().min(1),
+  errorCode: z.string().min(1),
+  message: z.string().min(1),
+});
+export type KnowledgeInvalidSkillDiagnostic = z.infer<
+  typeof KnowledgeInvalidSkillDiagnosticSchema
+>;
+
+export const KnowledgeShadowedSkillDiagnosticSchema = z.object({
+  name: z.string().min(1),
+  winnerScope: z.string().min(1),
+  shadowedScope: z.string().min(1),
+});
+export type KnowledgeShadowedSkillDiagnostic = z.infer<
+  typeof KnowledgeShadowedSkillDiagnosticSchema
+>;
+
+export const KnowledgeStaleInvariantDiagnosticSchema = z.object({
+  scope: z.string().min(1),
+  id: z.string().min(1),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  ageDays: z.number().int().nonnegative(),
+  text: z.string(),
+});
+export type KnowledgeStaleInvariantDiagnostic = z.infer<
+  typeof KnowledgeStaleInvariantDiagnosticSchema
+>;
+
+export const KnowledgeDiagnosticsResultSchema = z.object({
+  invalidSkills: z.array(KnowledgeInvalidSkillDiagnosticSchema),
+  shadowedSkills: z.array(KnowledgeShadowedSkillDiagnosticSchema),
+  staleInvariants: z.array(KnowledgeStaleInvariantDiagnosticSchema),
+  totalSkills: z.number().int().nonnegative(),
+  totalInvariants: z.number().int().nonnegative(),
+  healthy: z.boolean(),
+  staleInvariantDays: z.number().int().positive().optional(),
+});
+export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
+
+export const KnowledgeVerifyInvariantInputSchema = z.object({
+  scope: z.string().trim().min(1),
+  invariantId: z.string().trim().min(1),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD")
+    .optional(),
+});
+export type KnowledgeVerifyInvariantInput = z.infer<typeof KnowledgeVerifyInvariantInputSchema>;
+
+export const KnowledgeVerifyInvariantResultSchema = z.object({
+  ok: z.literal(true),
+  scope: z.string().min(1),
+  invariantId: z.string().min(1),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  path: z.string().min(1),
+  commitOid: z.string().min(7),
+  changed: z.boolean(),
+});
+export type KnowledgeVerifyInvariantResult = z.infer<typeof KnowledgeVerifyInvariantResultSchema>;
+
 

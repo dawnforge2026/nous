@@ -4,6 +4,8 @@ import { assertNoSecrets, KnowledgeGuardError, TrajectoryDistillError } from "@n
 import {
   DraftApprovalScopeSchema,
   KnowledgeFileWriteInputSchema,
+  KnowledgeRevertInputSchema,
+  KnowledgeVerifyInvariantInputSchema,
   SkillDraftSourceKindSchema,
   TrajectoryDistillInputSchema,
   type DraftApprovalScope,
@@ -15,10 +17,17 @@ import { getAnomalyService } from "../services/anomaly-service.js";
 
 function handleKnowledgeError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
-    const status = err.code === "KNOWLEDGE_FILE_NOT_FOUND" ? 404 : 400;
+    const status =
+      err.code === "KNOWLEDGE_FILE_NOT_FOUND" ||
+      err.code === "COMMIT_NOT_FOUND" ||
+      err.code === "INVARIANT_NOT_FOUND"
+        ? 404
+        : err.code === "REVERT_CONFLICT"
+          ? 409
+          : 400;
     return { status, body: { error: err.code, message: err.message } } as const;
   }
-  if (err instanceof Error && err.name === "ZodError") {
+  if (err instanceof SyntaxError || (err instanceof Error && err.name === "ZodError")) {
     return { status: 400, body: { error: "VALIDATION_ERROR", message: err.message } } as const;
   }
   return null;
@@ -159,11 +168,88 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.get("/api/v1/knowledge/history", async (c) => {
+    try {
+      const rawLimit = c.req.query("limit");
+      let limit = 30;
+      if (rawLimit !== undefined && rawLimit !== "") {
+        const parsed = Number(rawLimit);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+            400,
+          );
+        }
+        limit = Math.min(200, Math.floor(parsed));
+      }
+      const targetPath = c.req.query("path") || undefined;
+      const commits = await ctx.knowledge.listHistory({ limit, targetPath });
+      return c.json({ commits });
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/knowledge/commits/:sha", async (c) => {
+    try {
+      const sha = c.req.param("sha");
+      const result = await ctx.knowledge.getCommitDiff(sha);
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
   app.post("/api/v1/knowledge/revert", async (c) => {
     try {
-      const body = (await c.req.json()) as { commitOid?: string };
-      const commitOid = await ctx.knowledge.revertCommit(String(body.commitOid ?? ""));
-      return c.json({ ok: true, commitOid });
+      const body = KnowledgeRevertInputSchema.parse(await c.req.json());
+      const targetSha = (body.sha ?? body.commitOid ?? "").trim();
+      const result = await ctx.knowledge.revertCommit(targetSha, {
+        authorName: body.authorName,
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/knowledge/diagnostics", (c) => {
+    try {
+      const rawStaleDays = c.req.query("staleDays");
+      let staleInvariantDays = 90;
+      if (rawStaleDays !== undefined && rawStaleDays !== "") {
+        const parsed = Number(rawStaleDays);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid staleDays: "${rawStaleDays}"` },
+            400,
+          );
+        }
+        staleInvariantDays = Math.floor(parsed);
+      }
+      return c.json(ctx.knowledge.diagnose({ staleInvariantDays }));
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/knowledge/invariants/verify", async (c) => {
+    try {
+      const body = KnowledgeVerifyInvariantInputSchema.parse(await c.req.json());
+      const result = await ctx.knowledge.refreshInvariantVerifiedAt({
+        scope: body.scope,
+        invariantId: body.invariantId,
+        date: body.date,
+      });
+      return c.json(result);
     } catch (err) {
       const mapped = handleKnowledgeError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

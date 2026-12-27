@@ -108,7 +108,11 @@ nous knowledge context --json
 nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
 nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
-nous knowledge revert <commitOid> --json
+nous knowledge history [--limit 20] [--path <relPath>] --json
+nous knowledge diff <sha> --json
+nous knowledge revert --sha <sha> --json
+nous knowledge doctor [--stale-days 90] --json
+nous knowledge verify-invariant --scope global --id <invariantId> --json
 nous drafts list --status proposed --json
 # Skill/invariant drafts default to `--scope bot` (writes into the source Bot's private knowledge repo); pass `--scope global` to promote globally.
 nous drafts approve <draftId> [--scope bot|global] --json

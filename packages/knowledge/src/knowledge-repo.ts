@@ -15,17 +15,26 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
 import {
+  KNOWLEDGE_COMMIT_SHA_REGEX,
   SKILL_SLUG_REGEX,
   type EffortLevel,
   type InvariantEntry,
   type InvariantsBudget,
+  type KnowledgeCommitDiff,
   type KnowledgeCommitSummary,
+  type KnowledgeDiagnosticsResult,
   type KnowledgeFileKind,
   type KnowledgeFileNode,
   type KnowledgeFileReadResult,
   type KnowledgeFileScope,
   type KnowledgeFileWriteResult,
+  type KnowledgeHistoryEntry,
+  type KnowledgeInvalidSkillDiagnostic,
+  type KnowledgeRevertResult,
+  type KnowledgeShadowedSkillDiagnostic,
+  type KnowledgeStaleInvariantDiagnostic,
   type KnowledgeTreeResponse,
+  type KnowledgeVerifyInvariantResult,
   type PermissionLevel,
   type SkillDraft,
   type SkillIndexEntry,
@@ -37,7 +46,7 @@ import {
   mergeInvariantSnippet,
   parseAndValidateInvariants,
 } from "./invariants.js";
-import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
+import { assertNoSecrets, KnowledgeGuardError, redactSecrets } from "./secret-guard.js";
 import {
   listSkillsInDir,
   loadSkillFromDir,
@@ -57,6 +66,43 @@ const GIT_INTERNAL_ENV: Record<string, string> = {
   GIT_CONFIG_GLOBAL: GIT_NULL_CONFIG,
   GIT_CONFIG_NOSYSTEM: "1",
 };
+
+const MAX_COMMIT_DIFF_BYTES = 1024 * 1024;
+const INVARIANT_VERIFY_LINE_RE =
+  /^(\s*-\s+\[)([a-zA-Z0-9._-]+)(\]\s+\(verified_at:\s*)(\d{4}-\d{2}-\d{2})(\)\s+(.+))$/;
+
+function parseIsoUtcDayMs(dateStr: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return dt.getTime();
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf-8");
+  if (buf.length <= maxBytes) {
+    return { text, truncated: false };
+  }
+  let end = maxBytes;
+  // Back off UTF-8 continuation bytes so we never split a multi-byte character
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return {
+    text: `${buf.subarray(0, end).toString("utf-8")}\n\n... [diff truncated at 1 MiB]\n`,
+    truncated: true,
+  };
+}
 
 function safeLstat(p: string): Stats | null {
   try {
@@ -278,11 +324,11 @@ export class KnowledgeRegistry {
    * Executes internal Knowledge Git commands isolated from host global/system hooks and GPG signing
    * so enterprise hooks can never block or stall Knowledge commits or tests.
    */
-  private runKnowledgeGit(args: string[]) {
+  private runKnowledgeGit(args: string[], extraEnv?: Record<string, string>) {
     return runGit(
       this.rootDir,
-      ["-c", "core.hooksPath=", "-c", "commit.gpgsign=false", ...args],
-      GIT_INTERNAL_ENV,
+      ["-c", "core.hooksPath=", "-c", "commit.gpgsign=false", "-c", "core.quotepath=false", ...args],
+      extraEnv ? { ...GIT_INTERNAL_ENV, ...extraEnv } : GIT_INTERNAL_ENV,
     );
   }
 
@@ -997,13 +1043,563 @@ export class KnowledgeRegistry {
     return { filePath, relativePath, commitOid, ...(botBlueprint ? { botBlueprint } : {}) };
   }
 
-  public async revertCommit(commitOid: string): Promise<string> {
-    const clean = commitOid.trim();
-    if (!/^[0-9a-f]{7,40}$/i.test(clean)) {
-      throw new KnowledgeGuardError("INVALID_KNOWLEDGE_PATH", `Invalid commit SHA: "${commitOid}"`);
+  private assertValidCommitSha(sha: string): string {
+    const clean = typeof sha === "string" ? sha.trim() : "";
+    if (!KNOWLEDGE_COMMIT_SHA_REGEX.test(clean)) {
+      throw new KnowledgeGuardError(
+        "INVALID_COMMIT_SHA",
+        `Invalid commit SHA "${sha}": must match ${KNOWLEDGE_COMMIT_SHA_REGEX.source}`,
+      );
     }
-    await this.runKnowledgeGit(["revert", "--no-edit", clean]);
-    return (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+    return clean;
+  }
+
+  private sanitizeHistoryTargetPath(targetPath?: string): string | undefined {
+    if (!targetPath) return undefined;
+    const clean = targetPath.trim().replaceAll("\\", "/").replace(/^\/+/, "");
+    if (!clean) return undefined;
+    if (
+      clean.includes("\0") ||
+      clean.startsWith("-") ||
+      clean.split("/").some((seg) => seg === "." || seg === ".." || seg.startsWith("."))
+    ) {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Invalid targetPath filter: "${targetPath}"`,
+      );
+    }
+    return clean;
+  }
+
+  /**
+   * Lists Git commit history for the Knowledge repository (newest first), optionally scoped
+   * to a relative path. Handles empty or unborn repositories cleanly by returning `[]`.
+   */
+  public async listHistory(
+    opts: { limit?: number; targetPath?: string } = {},
+  ): Promise<KnowledgeHistoryEntry[]> {
+    if (!this.hasManagedGitDir()) return [];
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 30)));
+    const cleanPath = this.sanitizeHistoryTargetPath(opts.targetPath);
+
+    const RECORD_SEP = "\x1e";
+    const FIELD_SEP = "\x1f";
+    const args = [
+      "log",
+      "-n",
+      String(limit),
+      `--format=${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%an${FIELD_SEP}%at${FIELD_SEP}%s`,
+      "--name-only",
+    ];
+    if (cleanPath) {
+      args.push("--", cleanPath);
+    }
+
+    let stdout: string;
+    try {
+      ({ stdout } = await this.runKnowledgeGit(args));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        /does not have any commits yet|unknown revision|bad default revision|not a git repository/i.test(
+          msg,
+        )
+      ) {
+        return [];
+      }
+      throw err;
+    }
+
+    const entries: KnowledgeHistoryEntry[] = [];
+    for (const chunk of stdout.split(RECORD_SEP)) {
+      if (!chunk.trim()) continue;
+      const lines = chunk.split(/\r?\n/);
+      const header = lines.shift()?.trim() ?? "";
+      if (!header) continue;
+      const [sha = "", shortSha = "", authorName = "", authoredAtSec = "0", ...msgParts] =
+        header.split(FIELD_SEP);
+      if (!KNOWLEDGE_COMMIT_SHA_REGEX.test(sha)) continue;
+      const parsedSec = Number.parseInt(authoredAtSec, 10);
+      const authoredAtMs = Number.isFinite(parsedSec) && parsedSec >= 0 ? parsedSec * 1000 : 0;
+      const filesChanged: string[] = [];
+      const seenFiles = new Set<string>();
+      for (const rawLine of lines) {
+        const file = rawLine.trim();
+        if (!file || seenFiles.has(file)) continue;
+        seenFiles.add(file);
+        filesChanged.push(file);
+      }
+      entries.push({
+        sha,
+        shortSha: shortSha || sha.slice(0, 7),
+        message: redactSecrets(msgParts.join(FIELD_SEP).trim()),
+        authorName: redactSecrets(authorName.trim() || "Nous Knowledge"),
+        authoredAtMs,
+        filesChanged,
+      });
+    }
+    return entries;
+  }
+
+  /**
+   * Returns metadata and redacted unified diff (bounded to 1 MiB) for a specific Knowledge commit.
+   */
+  public async getCommitDiff(sha: string): Promise<KnowledgeCommitDiff> {
+    const cleanSha = this.assertValidCommitSha(sha);
+    if (!this.hasManagedGitDir()) {
+      throw new KnowledgeGuardError("COMMIT_NOT_FOUND", `Knowledge commit not found: ${cleanSha}`);
+    }
+
+    const FIELD_SEP = "\x1f";
+    let metaStdout: string;
+    try {
+      ({ stdout: metaStdout } = await this.runKnowledgeGit([
+        "show",
+        `--format=%H${FIELD_SEP}%h${FIELD_SEP}%an${FIELD_SEP}%at${FIELD_SEP}%s`,
+        "--name-only",
+        cleanSha,
+      ]));
+    } catch {
+      throw new KnowledgeGuardError("COMMIT_NOT_FOUND", `Knowledge commit not found: ${cleanSha}`);
+    }
+
+    const lines = metaStdout.split(/\r?\n/);
+    const header = lines.shift()?.trim() ?? "";
+    const [fullSha = "", shortSha = "", authorName = "", authoredAtSec = "0", ...msgParts] =
+      header.split(FIELD_SEP);
+    if (!KNOWLEDGE_COMMIT_SHA_REGEX.test(fullSha)) {
+      throw new KnowledgeGuardError("COMMIT_NOT_FOUND", `Knowledge commit not found: ${cleanSha}`);
+    }
+
+    const filesChanged: string[] = [];
+    const seenFiles = new Set<string>();
+    for (const rawLine of lines) {
+      const file = rawLine.trim();
+      if (!file || seenFiles.has(file)) continue;
+      seenFiles.add(file);
+      filesChanged.push(file);
+    }
+
+    const { stdout: patchStdout } = await this.runKnowledgeGit([
+      "show",
+      "--format=",
+      "--patch",
+      "--no-color",
+      fullSha,
+    ]);
+    const redactedDiff = redactSecrets(patchStdout);
+    const bounded = truncateUtf8Bytes(redactedDiff, MAX_COMMIT_DIFF_BYTES);
+    const parsedSec = Number.parseInt(authoredAtSec, 10);
+    const authoredAtMs = Number.isFinite(parsedSec) && parsedSec >= 0 ? parsedSec * 1000 : 0;
+
+    return {
+      sha: fullSha,
+      shortSha: shortSha || fullSha.slice(0, 7),
+      message: redactSecrets(msgParts.join(FIELD_SEP).trim()),
+      authorName: redactSecrets(authorName.trim() || "Nous Knowledge"),
+      authoredAtMs,
+      diff: bounded.text,
+      filesChanged,
+      ...(bounded.truncated ? { truncated: true } : {}),
+    };
+  }
+
+  /**
+   * Safely reverts a Knowledge commit via non-destructive `git revert --no-edit <sha>`.
+   * Never uses `reset --hard`. On merge conflict or empty revert, aborts cleanly via
+   * `git revert --abort` and throws `KnowledgeGuardError("REVERT_CONFLICT", ...)`.
+   */
+  public async revertCommit(
+    sha: string,
+    opts: { authorName?: string } = {},
+  ): Promise<KnowledgeRevertResult> {
+    const cleanSha = this.assertValidCommitSha(sha);
+    if (!this.hasManagedGitDir()) {
+      throw new KnowledgeGuardError("COMMIT_NOT_FOUND", `Knowledge commit not found: ${cleanSha}`);
+    }
+
+    let revertedSha: string;
+    try {
+      revertedSha = (
+        await this.runKnowledgeGit(["rev-parse", "--verify", `${cleanSha}^{commit}`])
+      ).stdout.trim();
+    } catch {
+      throw new KnowledgeGuardError("COMMIT_NOT_FOUND", `Knowledge commit not found: ${cleanSha}`);
+    }
+
+    const cleanAuthor = opts.authorName?.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+    const authorEnv = cleanAuthor
+      ? { GIT_AUTHOR_NAME: cleanAuthor, GIT_COMMITTER_NAME: cleanAuthor }
+      : undefined;
+
+    try {
+      await this.runKnowledgeGit(["revert", "--no-edit", revertedSha], authorEnv);
+    } catch (err) {
+      // Always clean up any in-progress revert state so the Knowledge repo stays clean
+      await this.runKnowledgeGit(["revert", "--abort"]).catch(() => undefined);
+      const rawErr = err as { stderr?: string; stdout?: string; message?: string };
+      const detail = (rawErr.stderr || rawErr.stdout || rawErr.message || "Revert conflict")
+        .trim()
+        .slice(0, 400);
+      throw new KnowledgeGuardError(
+        "REVERT_CONFLICT",
+        `Cannot cleanly revert commit ${revertedSha.slice(0, 7)}: ${redactSecrets(detail)}`,
+      );
+    }
+
+    const newCommitSha = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+    const message = redactSecrets(
+      (await this.runKnowledgeGit(["log", "-1", "--format=%s", "HEAD"])).stdout.trim(),
+    );
+    return {
+      ok: true,
+      revertedSha,
+      newCommitSha,
+      commitOid: newCommitSha,
+      message,
+    };
+  }
+
+  /**
+   * Scans global + all bots' SOUL.md, INVARIANTS.md, and skills/SKILL.md to diagnose
+   * malformed skills, shadowed skills across scopes, and stale invariants (> staleInvariantDays).
+   */
+  public diagnose(opts: { staleInvariantDays?: number; now?: Date } = {}): KnowledgeDiagnosticsResult {
+    const staleInvariantDays = Math.max(1, Math.floor(opts.staleInvariantDays ?? 90));
+    const nowDate = opts.now ?? new Date();
+    const nowUtcDayMs = Date.UTC(
+      nowDate.getUTCFullYear(),
+      nowDate.getUTCMonth(),
+      nowDate.getUTCDate(),
+    );
+
+    const invalidSkills: KnowledgeInvalidSkillDiagnostic[] = [];
+    const shadowedSkills: KnowledgeShadowedSkillDiagnostic[] = [];
+    const staleInvariants: KnowledgeStaleInvariantDiagnostic[] = [];
+    let totalSkills = 0;
+    let totalInvariants = 0;
+
+    const scanSoulFile = (absPath: string, relPath: string) => {
+      const st = this.statContainedFile(absPath, relPath);
+      if (!st) return;
+      try {
+        readFileSync(absPath, "utf-8");
+      } catch {
+        // ignore unreadable soul file
+      }
+    };
+
+    const scanInvariantsFile = (absPath: string, relPath: string, scope: string) => {
+      const st = this.statContainedFile(absPath, relPath);
+      if (!st) return;
+      let raw: string;
+      try {
+        raw = readFileSync(absPath, "utf-8");
+      } catch {
+        return;
+      }
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const match = INVARIANT_VERIFY_LINE_RE.exec(rawLine.trim());
+        if (!match) continue;
+        const id = match[2]!;
+        const verifiedAt = match[4]!;
+        const text = match[6]!.trim();
+        const verifiedMs = parseIsoUtcDayMs(verifiedAt);
+        totalInvariants += 1;
+        if (verifiedMs === null) continue;
+        const ageDays = Math.max(0, Math.floor((nowUtcDayMs - verifiedMs) / 86_400_000));
+        if (ageDays > staleInvariantDays) {
+          staleInvariants.push({
+            scope,
+            id,
+            verifiedAt,
+            ageDays,
+            text: redactSecrets(text),
+          });
+        }
+      }
+    };
+
+    const scanSkillsDir = (skillsDir: string, relPrefix: string, scope: string): Set<string> => {
+      const validNames = new Set<string>();
+      try {
+        this.assertRealPathContained(skillsDir, relPrefix);
+      } catch {
+        return validNames;
+      }
+      const dirStat = safeLstat(skillsDir);
+      if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return validNames;
+
+      const entries = readdirSync(skillsDir, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+      for (const ent of entries) {
+        if (ent.name.startsWith(".")) continue;
+        const skillDirAbs = join(skillsDir, ent.name);
+        const skillDirRel = `${relPrefix}/${ent.name}`;
+        let skillDirStat: Stats | null;
+        try {
+          this.assertRealPathContained(skillDirAbs, skillDirRel);
+          skillDirStat = safeLstat(skillDirAbs);
+        } catch {
+          continue;
+        }
+        if (!skillDirStat || skillDirStat.isSymbolicLink() || !skillDirStat.isDirectory()) continue;
+
+        const skillMdAbs = join(skillDirAbs, "SKILL.md");
+        const skillMdRel = `${skillDirRel}/SKILL.md`;
+        const skillMdStat = this.statContainedFile(skillMdAbs, skillMdRel);
+        if (!skillMdStat) continue;
+
+        try {
+          const raw = readFileSync(skillMdAbs, "utf-8");
+          const parsed = parseAndValidateSkillMarkdown(raw);
+          if (!SKILL_SLUG_REGEX.test(ent.name)) {
+            invalidSkills.push({
+              scope,
+              path: skillMdRel,
+              errorCode: "INVALID_SKILL_NAME",
+              message: `Skill directory "${ent.name}" must match ${SKILL_SLUG_REGEX.source}`,
+            });
+            continue;
+          }
+          totalSkills += 1;
+          validNames.add(parsed.name);
+        } catch (err) {
+          const errorCode =
+            err instanceof KnowledgeGuardError ? err.code : "INVALID_SKILL_FRONTMATTER";
+          const message = redactSecrets(err instanceof Error ? err.message : String(err));
+          invalidSkills.push({
+            scope,
+            path: skillMdRel,
+            errorCode,
+            message,
+          });
+        }
+      }
+      return validNames;
+    };
+
+    // 1. Scan Global layer
+    scanSoulFile(join(this.rootDir, "SOUL.md"), "SOUL.md");
+    const globalInvAbs = this.globalInvariantsPath();
+    const globalInvRel = globalInvAbs.endsWith(join("global", "INVARIANTS.md"))
+      ? "global/INVARIANTS.md"
+      : "INVARIANTS.md";
+    scanInvariantsFile(globalInvAbs, globalInvRel, "global");
+
+    // Track explicitly configured external skills for shadowing checks
+    const explicitExternalNames = new Set<string>();
+    for (const extDir of this.externalSkillDirs) {
+      if (!safeStatDir(extDir)) continue;
+      for (const entry of listSkillsInDir(extDir, "external", "external")) {
+        explicitExternalNames.add(entry.name);
+      }
+    }
+
+    const legacyGlobalSkillNames = scanSkillsDir(join(this.rootDir, "skills"), "skills", "global");
+    const layeredGlobalSkillNames = scanSkillsDir(
+      join(this.rootDir, "global", "skills"),
+      "global/skills",
+      "global",
+    );
+    const globalSkillNames = new Set<string>([...legacyGlobalSkillNames, ...layeredGlobalSkillNames]);
+
+    for (const name of layeredGlobalSkillNames) {
+      if (legacyGlobalSkillNames.has(name)) {
+        shadowedSkills.push({
+          name,
+          winnerScope: "global/skills",
+          shadowedScope: "skills",
+        });
+      }
+    }
+    for (const name of globalSkillNames) {
+      if (explicitExternalNames.has(name)) {
+        shadowedSkills.push({
+          name,
+          winnerScope: "global",
+          shadowedScope: "external",
+        });
+      }
+    }
+
+    // 2. Scan all Bot layers under bots/*
+    const botsRoot = join(this.rootDir, "bots");
+    const botsRootStat = safeLstat(botsRoot);
+    if (botsRootStat && !botsRootStat.isSymbolicLink() && botsRootStat.isDirectory()) {
+      const botEntries = readdirSync(botsRoot, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+      for (const ent of botEntries) {
+        if (ent.name.startsWith(".") || !SAFE_BOT_SLUG_RE.test(ent.name)) continue;
+        const botDirAbs = join(botsRoot, ent.name);
+        const botDirRel = `bots/${ent.name}`;
+        let botDirStat: Stats | null;
+        try {
+          this.assertRealPathContained(botDirAbs, botDirRel);
+          botDirStat = safeLstat(botDirAbs);
+        } catch {
+          continue;
+        }
+        if (!botDirStat || botDirStat.isSymbolicLink() || !botDirStat.isDirectory()) continue;
+
+        const botScope = `bot:${ent.name}`;
+        scanSoulFile(join(botDirAbs, "SOUL.md"), `${botDirRel}/SOUL.md`);
+        scanInvariantsFile(join(botDirAbs, "INVARIANTS.md"), `${botDirRel}/INVARIANTS.md`, botScope);
+        const botSkillNames = scanSkillsDir(
+          join(botDirAbs, "skills"),
+          `${botDirRel}/skills`,
+          botScope,
+        );
+        for (const name of botSkillNames) {
+          if (globalSkillNames.has(name)) {
+            shadowedSkills.push({
+              name,
+              winnerScope: botScope,
+              shadowedScope: "global",
+            });
+          } else if (explicitExternalNames.has(name)) {
+            shadowedSkills.push({
+              name,
+              winnerScope: botScope,
+              shadowedScope: "external",
+            });
+          }
+        }
+      }
+    }
+
+    const healthy =
+      invalidSkills.length === 0 && shadowedSkills.length === 0 && staleInvariants.length === 0;
+
+    return {
+      invalidSkills,
+      shadowedSkills,
+      staleInvariants,
+      totalSkills,
+      totalInvariants,
+      healthy,
+      staleInvariantDays,
+    };
+  }
+
+  /**
+   * Refreshes `(verified_at: YYYY-MM-DD)` for a specific invariant to today (or a supplied YYYY-MM-DD)
+   * and commits the update cleanly to the Knowledge Git repository.
+   */
+  public async refreshInvariantVerifiedAt(opts: {
+    scope: string;
+    invariantId: string;
+    date?: string;
+  }): Promise<KnowledgeVerifyInvariantResult> {
+    const rawScope = opts.scope.trim();
+    const invariantId = opts.invariantId.trim();
+    if (!invariantId) {
+      throw new KnowledgeGuardError("INVARIANT_NOT_FOUND", "invariantId must not be empty.");
+    }
+
+    const targetDate = opts.date?.trim() || new Date().toISOString().slice(0, 10);
+    if (parseIsoUtcDayMs(targetDate) === null) {
+      throw new KnowledgeGuardError(
+        "INVARIANT_MISSING_VERIFIED_AT",
+        `Invalid verification date "${targetDate}": must be a valid YYYY-MM-DD date.`,
+      );
+    }
+
+    let canonicalScope: string;
+    let absPath: string;
+    let relPath: string;
+    if (rawScope === "global") {
+      canonicalScope = "global";
+      absPath = this.globalInvariantsPath();
+      relPath = absPath.endsWith(join("global", "INVARIANTS.md"))
+        ? "global/INVARIANTS.md"
+        : "INVARIANTS.md";
+    } else if (rawScope.startsWith("bot:") || rawScope.startsWith("bots/")) {
+      const slug = rawScope.startsWith("bot:")
+        ? rawScope.slice("bot:".length)
+        : rawScope.slice("bots/".length);
+      let safeSlug: string;
+      try {
+        safeSlug = assertSafeBotSlug(slug);
+      } catch (err) {
+        throw new KnowledgeGuardError(
+          "INVALID_KNOWLEDGE_PATH",
+          err instanceof Error ? err.message : `Invalid scope: "${rawScope}"`,
+        );
+      }
+      canonicalScope = `bot:${safeSlug}`;
+      absPath = join(this.resolveSafeBotDir(safeSlug), "INVARIANTS.md");
+      relPath = `bots/${safeSlug}/INVARIANTS.md`;
+    } else {
+      throw new KnowledgeGuardError(
+        "INVALID_KNOWLEDGE_PATH",
+        `Unsupported invariant scope "${rawScope}": expected "global" or "bot:<slug>".`,
+      );
+    }
+
+    this.assertRealPathContained(absPath, relPath);
+    const st = safeLstat(absPath);
+    if (!st || st.isSymbolicLink() || !st.isFile()) {
+      throw new KnowledgeGuardError(
+        "KNOWLEDGE_FILE_NOT_FOUND",
+        `INVARIANTS.md not found for scope "${canonicalScope}" (${relPath}).`,
+      );
+    }
+
+    const original = readFileSync(absPath, "utf-8");
+    let matched = false;
+    const updatedLines = original.split(/\r?\n/).map((line) => {
+      const m = INVARIANT_VERIFY_LINE_RE.exec(line);
+      if (m && m[2] === invariantId) {
+        matched = true;
+        return `${m[1]}${m[2]}${m[3]}${targetDate}${m[5]}`;
+      }
+      return line;
+    });
+
+    if (!matched) {
+      throw new KnowledgeGuardError(
+        "INVARIANT_NOT_FOUND",
+        `Invariant "${invariantId}" not found in ${relPath}.`,
+      );
+    }
+
+    const rawUpdated = updatedLines.join("\n");
+    const updatedContent = rawUpdated.endsWith("\n") ? rawUpdated : `${rawUpdated}\n`;
+    parseAndValidateInvariants(updatedContent);
+
+    writeFileSync(absPath, updatedContent, "utf-8");
+    if (!this.hasManagedGitDir()) {
+      await this.init();
+    }
+
+    await this.runKnowledgeGit(["add", "--", relPath]);
+    const status = (
+      await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])
+    ).stdout.trim();
+    const changed = status.length > 0;
+    if (changed) {
+      await this.runKnowledgeGit([
+        "commit",
+        "-m",
+        `knowledge(${canonicalScope}): verify invariant ${invariantId} (${targetDate})`,
+        "--",
+        relPath,
+      ]);
+    }
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+
+    return {
+      ok: true,
+      scope: canonicalScope,
+      invariantId,
+      verifiedAt: targetDate,
+      path: relPath,
+      commitOid,
+      changed,
+    };
   }
 
   public async logCommits(limit = 10): Promise<Array<{ oid: string; subject: string }>> {
