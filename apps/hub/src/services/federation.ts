@@ -1,0 +1,899 @@
+import { existsSync, readFileSync } from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
+  GuardrailError,
+  type FederationNotifyCallbackOutboxPayload,
+  type OutboxRetryableError,
+} from "@nous/core-engine";
+import { redactSecrets } from "@nous/knowledge";
+import {
+  EXTERNAL_DELEGATION_TITLE_MAX_CHARS,
+  FederationDelegateInputSchema,
+  FederationPeerConfigSchema,
+  isSafeFederationHttpUrl,
+  type FederationDelegateInputRaw,
+  type FederationPeerConfig,
+  type FederationPeerSummary,
+} from "@nous/protocol";
+import type {
+  FederationDelegateResult,
+  FederationServiceFacade,
+  HubContext,
+  HubFederationPeerRuntimeConfig,
+} from "../context.js";
+import {
+  broadcastExternalDelegationUpdated,
+  buildExternalDelegationCallbackUrl,
+} from "../routes/federation.js";
+
+const DEFAULT_FEDERATION_HTTP_TIMEOUT_MS = 15_000;
+
+export interface FederationHttpResponse {
+  ok: boolean;
+  status: number;
+  text(): Promise<string>;
+  json(): Promise<unknown>;
+}
+
+/**
+ * Retryable/fail-fast error raised by the `federation.notify_callback` Outbox handler.
+ * HTTP 401/403/404 fail fast (`outboxRetryable = false`); transient 5xx/network errors
+ * retry with standard Outbox exponential backoff.
+ */
+export class FederationCallbackDeliveryError extends Error implements OutboxRetryableError {
+  public readonly outboxRetryable: boolean;
+  public readonly outboxMaxAttempts?: number;
+  public readonly statusCode?: number;
+
+  constructor(
+    message: string,
+    opts: { retryable: boolean; statusCode?: number; maxAttempts?: number },
+  ) {
+    super(message);
+    this.name = "FederationCallbackDeliveryError";
+    this.outboxRetryable = opts.retryable;
+    this.statusCode = opts.statusCode;
+    this.outboxMaxAttempts = opts.maxAttempts;
+  }
+}
+
+interface BuiltinDlpRule {
+  name: string;
+  regex: RegExp;
+}
+
+const BUILTIN_FEDERATION_DLP_RULES: readonly BuiltinDlpRule[] = [
+  {
+    name: "builtin:pem_private_key",
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  },
+  {
+    name: "builtin:github_token",
+    regex: /\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b/,
+  },
+  {
+    name: "builtin:nous_api_token_env",
+    regex: /\bNOUS_API_TOKEN\s*=\s*(?!\[REDACTED)(?!<)(?!\$\{)(?!\$[A-Z_])\S+/i,
+  },
+  {
+    name: "builtin:nous_api_token",
+    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/i,
+  },
+  {
+    name: "builtin:extcb_token",
+    regex: /\bextcb_[a-f0-9]{16,}\b/i,
+  },
+  {
+    name: "builtin:bearer_token",
+    regex:
+      /\bBearer[ \t]+(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?!<)(?!\$\{)(?!\$[A-Z_])[A-Za-z0-9._~+/-]{12,}=*/i,
+  },
+  {
+    name: "builtin:api_key_sk",
+    regex: /\bsk-(?:ant-[A-Za-z0-9_-]{12,}|[A-Za-z0-9_-]{16,})\b/,
+  },
+  {
+    name: "builtin:aws_access_key",
+    regex: /\bAKIA[0-9A-Z]{16}\b/,
+  },
+  {
+    name: "builtin:slack_token",
+    regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  },
+  {
+    name: "builtin:jwt_token",
+    regex:
+      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/,
+  },
+];
+
+export interface DlpViolationFinding {
+  rule: string;
+  field: string;
+  lines: number[];
+}
+
+interface CompiledPeerEntry {
+  config: FederationPeerConfig;
+  customDlpRules: Array<{ name: string; regex: RegExp }>;
+}
+
+/**
+ * Extracts the first safe `https://.../pull/<n>` pull request URL from text,
+ * rejecting non-HTTPS schemes and URLs containing embedded credentials.
+ */
+export function extractFirstSafePullRequestUrl(text: string): string | undefined {
+  if (!text) return undefined;
+  const matches = text.match(/https:\/\/[^\s<>()[\]"'`]+\/pull\/\d+(?:[/?#][^\s<>()[\]"'`]*)?/gi);
+  if (!matches) return undefined;
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?]+$/, "");
+    if (!isSafeFederationHttpUrl(cleaned)) continue;
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol === "https:" && /\/pull\/\d+(?:\/|$)/.test(parsed.pathname)) {
+        return cleaned;
+      }
+    } catch {
+      // ignore malformed URL candidate
+    }
+  }
+  return undefined;
+}
+
+function isLoopbackOrPrivateLanHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+  if (host.startsWith("127.")) return true;
+  if (host.startsWith("10.")) return true;
+  if (host.startsWith("192.168.")) return true;
+  if (host.startsWith("169.254.")) return true;
+  const m172 = /^172\.(\d{1,3})\./.exec(host);
+  if (m172) {
+    const second = Number.parseInt(m172[1]!, 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) {
+    return true;
+  }
+  return false;
+}
+
+function directNodeHttpRequest(
+  urlStr: string,
+  opts: {
+    method: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs: number;
+  },
+): Promise<FederationHttpResponse> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const parsed = new URL(urlStr);
+    const mod = parsed.protocol === "https:" ? https : http;
+    const reqHeaders: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (opts.body !== undefined) {
+      reqHeaders["content-length"] = String(Buffer.byteLength(opts.body, "utf8"));
+    }
+
+    let settled = false;
+    const req = mod.request(
+      parsed,
+      {
+        method: opts.method,
+        headers: reqHeaders,
+        timeout: opts.timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+        });
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          const rawText = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode ?? 0;
+          resolvePromise({
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => rawText,
+            json: async () => JSON.parse(rawText) as unknown,
+          });
+        });
+        res.on("error", (err) => {
+          if (settled) return;
+          settled = true;
+          rejectPromise(err);
+        });
+      },
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Federation HTTP request timed out after ${opts.timeoutMs}ms`));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(err);
+    });
+
+    if (opts.body !== undefined) {
+      req.write(opts.body);
+    }
+    req.end();
+  });
+}
+
+/**
+ * Performs an outbound federation HTTP request with timeout protection.
+ * - Uses injected `customFetch` when provided (deterministic tests).
+ * - For loopback and private RFC1918/ULA LAN hosts, uses direct `node:http`/`node:https`
+ *   so system HTTP_PROXY/HTTPS_PROXY settings never hijack local/LAN Hub communication.
+ * - For public hosts, uses standard `fetch`.
+ */
+export async function federationHttpRequest(
+  urlStr: string,
+  opts: {
+    method: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  },
+  customFetch?: typeof fetch,
+): Promise<FederationHttpResponse> {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_FEDERATION_HTTP_TIMEOUT_MS;
+  if (customFetch) {
+    const res = await customFetch(urlStr, {
+      method: opts.method,
+      headers: opts.headers,
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return {
+      ok: res.ok,
+      status: res.status,
+      text: () => res.text(),
+      json: () => res.json(),
+    };
+  }
+
+  const parsed = new URL(urlStr);
+  if (isLoopbackOrPrivateLanHost(parsed.hostname)) {
+    return directNodeHttpRequest(urlStr, { ...opts, timeoutMs });
+  }
+
+  const res = await fetch(urlStr, {
+    method: opts.method,
+    headers: opts.headers,
+    ...(opts.body !== undefined ? { body: opts.body } : {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  return {
+    ok: res.ok,
+    status: res.status,
+    text: () => res.text(),
+    json: () => res.json(),
+  };
+}
+
+function parseSimpleDotEnvFile(raw: string): Record<string, string> {
+  const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const out: Record<string, string> = {};
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (key && val) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function resolveTokenFilePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return resolve(trimmed);
+}
+
+function normalizeIdentifier(raw: string | null | undefined): string {
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+
+function matchesBotAllowlist(
+  allowlist: readonly string[],
+  candidates: Array<string | null | undefined>,
+): boolean {
+  if (allowlist.length === 0) return true;
+  const normalizedAllow = new Set(allowlist.map((a) => normalizeIdentifier(a)).filter(Boolean));
+  if (normalizedAllow.size === 0) return true;
+  return candidates.some((c) => {
+    const norm = normalizeIdentifier(c);
+    return norm.length > 0 && normalizedAllow.has(norm);
+  });
+}
+
+function deriveDefaultDelegationTitle(prompt: string): string {
+  const firstLine =
+    prompt
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? prompt.trim();
+  const compact = firstLine.replace(/\s+/g, " ").trim();
+  if (!compact) return "Federated task";
+  if (compact.length <= 120) return compact;
+  return `${compact.slice(0, 119).trimEnd()}…`;
+}
+
+function findMatchingLines(text: string, regex: RegExp): number[] {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const matchedLines: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    regex.lastIndex = 0;
+    if (regex.test(lines[i]!)) {
+      matchedLines.push(i + 1);
+    }
+  }
+  if (matchedLines.length === 0) {
+    // Fallback for multi-line regexes spanning line breaks
+    regex.lastIndex = 0;
+    const match = regex.exec(text.replace(/\r\n/g, "\n"));
+    if (match) {
+      const prefix = text.replace(/\r\n/g, "\n").slice(0, match.index);
+      const startLine = prefix.split("\n").length;
+      matchedLines.push(startLine);
+    }
+  }
+  return matchedLines;
+}
+
+/**
+ * Scans outbound cross-Hub fields against built-in high-confidence secret patterns
+ * and peer-configured `dlp.blockPatterns`. Throws `GuardrailError("DLP_BLOCKED", ...)`
+ * reporting ONLY rule names, field names, and 1-indexed line numbers — NEVER echoing
+ * any matched secret value or raw custom regex pattern.
+ */
+export function scanFederationOutboundDlp(
+  entry: CompiledPeerEntry,
+  fields: {
+    title: string;
+    prompt: string;
+    summary?: string | null;
+    branchName?: string | null;
+  },
+): void {
+  const dlpEnabled = entry.config.dlp?.enabled !== false;
+  if (!dlpEnabled) return;
+
+  const maxPromptChars = entry.config.dlp?.maxPromptChars;
+  if (typeof maxPromptChars === "number" && fields.prompt.length > maxPromptChars) {
+    throw new GuardrailError(
+      "DLP_BLOCKED",
+      `DLP_BLOCKED: Outbound federation delegation to peer "${entry.config.id}" blocked by DLP gate: prompt length ${fields.prompt.length} exceeds maxPromptChars (${maxPromptChars})`,
+    );
+  }
+
+  const scanTargets: Array<{ field: string; text: string }> = [
+    { field: "title", text: fields.title },
+    { field: "prompt", text: fields.prompt },
+  ];
+  if (typeof fields.summary === "string" && fields.summary.length > 0) {
+    scanTargets.push({ field: "summary", text: fields.summary });
+  }
+  if (typeof fields.branchName === "string" && fields.branchName.length > 0) {
+    scanTargets.push({ field: "branchName", text: fields.branchName });
+  }
+
+  const allRules: Array<{ name: string; regex: RegExp }> = [
+    ...BUILTIN_FEDERATION_DLP_RULES,
+    ...entry.customDlpRules,
+  ];
+
+  const findings: DlpViolationFinding[] = [];
+  for (const target of scanTargets) {
+    for (const rule of allRules) {
+      const lines = findMatchingLines(target.text, rule.regex);
+      if (lines.length > 0) {
+        findings.push({
+          rule: rule.name,
+          field: target.field,
+          lines,
+        });
+      }
+    }
+  }
+
+  if (findings.length > 0) {
+    const summaryParts = findings.slice(0, 8).map((f) => {
+      const lineDesc =
+        f.lines.length === 1 ? `line ${f.lines[0]}` : `lines ${f.lines.slice(0, 5).join(",")}`;
+      return `${f.rule} (${f.field}: ${lineDesc})`;
+    });
+    const extra = findings.length > 8 ? ` (+${findings.length - 8} more)` : "";
+    throw new GuardrailError(
+      "DLP_BLOCKED",
+      `DLP_BLOCKED: Outbound federation delegation to peer "${entry.config.id}" blocked by DLP gate: ${summaryParts.join("; ")}${extra}`,
+    );
+  }
+}
+
+export interface FederationServiceOptions {
+  peers?: HubFederationPeerRuntimeConfig[];
+  peerCredentials?: Record<string, string>;
+  fetchImpl?: typeof fetch;
+  progressCallbackIntervalMs?: number;
+}
+
+export class FederationService implements FederationServiceFacade {
+  private readonly peersById = new Map<string, CompiledPeerEntry>();
+  private readonly explicitTokensByPeerId = new Map<string, string>();
+  private readonly peerCredentials: Record<string, string>;
+  private readonly fetchImpl?: typeof fetch;
+  public readonly progressCallbackIntervalMs: number;
+
+  constructor(
+    private readonly ctx: HubContext,
+    opts: FederationServiceOptions = {},
+  ) {
+    this.peerCredentials = { ...(opts.peerCredentials ?? {}) };
+    this.fetchImpl = opts.fetchImpl;
+    this.progressCallbackIntervalMs =
+      typeof opts.progressCallbackIntervalMs === "number" &&
+      Number.isFinite(opts.progressCallbackIntervalMs)
+        ? Math.max(0, Math.trunc(opts.progressCallbackIntervalMs))
+        : DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS;
+
+    for (const rawPeer of opts.peers ?? []) {
+      const { resolvedToken, ...schemaInput } = rawPeer;
+      const parsed = FederationPeerConfigSchema.parse(schemaInput);
+      if (this.peersById.has(parsed.id)) {
+        throw new GuardrailError(
+          "DUPLICATE_FEDERATION_PEER",
+          `Duplicate federation peer id "${parsed.id}"`,
+        );
+      }
+      const customDlpRules = (parsed.dlp?.blockPatterns ?? []).map((pattern, idx) => ({
+        name: `peer_dlp_pattern[${idx}]`,
+        regex: new RegExp(pattern, "i"),
+      }));
+      this.peersById.set(parsed.id, { config: parsed, customDlpRules });
+      if (typeof resolvedToken === "string" && resolvedToken.trim().length > 0) {
+        this.explicitTokensByPeerId.set(parsed.id, resolvedToken.trim());
+      }
+    }
+  }
+
+  /**
+   * Returns strictly sanitized read-only metadata for all configured federation peers.
+   * Never exposes tokens, `tokenEnv`, `tokenFile`, or `dlp.blockPatterns`.
+   */
+  public listSanitizedPeers(): FederationPeerSummary[] {
+    const out: FederationPeerSummary[] = [];
+    for (const { config } of this.peersById.values()) {
+      out.push({
+        id: config.id,
+        label: config.label,
+        targetProfile: config.targetProfile ?? null,
+        hubUrl: config.hubUrl,
+        allowedBots: [...config.allowedBots],
+        allowedCallerBots: [...config.allowedCallerBots],
+        dlpEnabled: config.dlp?.enabled !== false,
+      });
+    }
+    return out;
+  }
+
+  private resolvePeerToken(peer: FederationPeerConfig): string | null {
+    const explicit = this.explicitTokensByPeerId.get(peer.id);
+    if (explicit && explicit.trim().length > 0) {
+      return explicit.trim();
+    }
+
+    if (peer.tokenEnv) {
+      const fromCreds = this.peerCredentials[peer.tokenEnv]?.trim();
+      if (fromCreds) return fromCreds;
+      const fromProcEnv = process.env[peer.tokenEnv]?.trim();
+      if (fromProcEnv) return fromProcEnv;
+    }
+
+    if (peer.tokenFile) {
+      const filePath = resolveTokenFilePath(peer.tokenFile);
+      if (existsSync(filePath)) {
+        try {
+          const parsedEnv = parseSimpleDotEnvFile(readFileSync(filePath, "utf8"));
+          if (peer.tokenEnv && parsedEnv[peer.tokenEnv]?.trim()) {
+            return parsedEnv[peer.tokenEnv]!.trim();
+          }
+          if (parsedEnv.NOUS_API_TOKEN?.trim()) {
+            return parsedEnv.NOUS_API_TOKEN.trim();
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private async peerJsonRequest<T>(
+    peer: FederationPeerConfig,
+    peerToken: string,
+    path: string,
+    opts: {
+      method: "GET" | "POST";
+      body?: Record<string, unknown>;
+      extraHeaders?: Record<string, string>;
+    },
+  ): Promise<T> {
+    const url = `${peer.hubUrl}${path}`;
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${peerToken}`,
+      ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(opts.extraHeaders ?? {}),
+    };
+    const res = await federationHttpRequest(
+      url,
+      {
+        method: opts.method,
+        headers,
+        ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      },
+      this.fetchImpl,
+    );
+    const rawText = await res.text();
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errObj = JSON.parse(rawText) as { error?: unknown; message?: unknown };
+        const errCode = typeof errObj.error === "string" ? errObj.error : "";
+        const errMsg = typeof errObj.message === "string" ? errObj.message : "";
+        if (errCode || errMsg) {
+          detail = `HTTP ${res.status} (${[errCode, errMsg].filter(Boolean).join(": ")})`;
+        }
+      } catch {
+        if (rawText.trim()) {
+          detail = `HTTP ${res.status}: ${rawText.trim().slice(0, 240)}`;
+        }
+      }
+      throw new Error(redactSecrets(detail));
+    }
+    return (rawText ? JSON.parse(rawText) : {}) as T;
+  }
+
+  public async delegateToPeer(params: {
+    callerSessionId: string;
+    input: FederationDelegateInputRaw;
+    requestHeaders?: { host?: string; xForwardedProto?: string };
+  }): Promise<FederationDelegateResult> {
+    const input = FederationDelegateInputSchema.parse(params.input);
+
+    const callerSess = this.ctx.orchestrator.getSession(params.callerSessionId);
+    if (!callerSess) {
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.callerSessionId}`);
+    }
+
+    // Hard L0 ceiling: L0 read-only sessions may NEVER delegate across Hubs
+    const effectivePerm = this.ctx.orchestrator.getSessionEffectivePermission(callerSess.id);
+    if (effectivePerm === "L0") {
+      throw new GuardrailError(
+        "FORBIDDEN_BY_L0_POLICY",
+        "FORBIDDEN_BY_L0_POLICY: Cross-hub federation delegation is blocked in L0 read-only sessions.",
+      );
+    }
+
+    const peerEntry = this.peersById.get(input.peerId);
+    if (!peerEntry) {
+      throw new GuardrailError(
+        "FEDERATION_PEER_NOT_FOUND",
+        `FEDERATION_PEER_NOT_FOUND: Unknown federation peer "${input.peerId}"`,
+      );
+    }
+    const peer = peerEntry.config;
+
+    // Enforce caller bot allowlist
+    const callerBot = this.ctx.orchestrator.getBot(callerSess.botId);
+    if (
+      peer.allowedCallerBots.length > 0 &&
+      !matchesBotAllowlist(peer.allowedCallerBots, [
+        callerBot?.id ?? callerSess.botId,
+        callerBot?.name,
+        callerBot?.slug,
+      ])
+    ) {
+      throw new GuardrailError(
+        "FEDERATION_CALLER_NOT_ALLOWED",
+        `FEDERATION_CALLER_NOT_ALLOWED: Caller bot "${callerBot?.name ?? callerSess.botId}" is not permitted to delegate to peer "${peer.id}"`,
+      );
+    }
+
+    // Pre-check target bot allowlist BEFORE making any network call
+    if (
+      peer.allowedBots.length > 0 &&
+      !matchesBotAllowlist(peer.allowedBots, [input.targetBot])
+    ) {
+      throw new GuardrailError(
+        "FEDERATION_TARGET_BOT_NOT_ALLOWED",
+        `FEDERATION_TARGET_BOT_NOT_ALLOWED: Target bot "${input.targetBot}" is not in allowedBots for peer "${peer.id}"`,
+      );
+    }
+
+    // Prepare title & enforce Outbound DLP Gate BEFORE resolving network / sending any bytes
+    const rawTitle = input.title?.trim() || deriveDefaultDelegationTitle(input.prompt);
+    scanFederationOutboundDlp(peerEntry, {
+      title: rawTitle,
+      prompt: input.prompt,
+      summary: input.summary ?? null,
+      branchName: input.branchName ?? null,
+    });
+
+    // Resolve peer API token strictly in memory
+    const peerToken = this.resolvePeerToken(peer);
+    if (!peerToken) {
+      throw new GuardrailError(
+        "FEDERATION_PEER_TOKEN_MISSING",
+        `FEDERATION_PEER_TOKEN_MISSING: Unable to resolve API token for federation peer "${peer.id}" (configure tokenEnv or tokenFile)`,
+      );
+    }
+
+    // 1. Resolve targetBot on Peer Hub via GET /api/v1/bots (by ID, slug, or name)
+    interface RemoteBotInfo {
+      id: string;
+      name: string;
+      slug?: string;
+      homeDir?: string;
+    }
+    let remoteBots: RemoteBotInfo[];
+    try {
+      const botsResp = await this.peerJsonRequest<{ bots?: RemoteBotInfo[] }>(
+        peer,
+        peerToken,
+        "/api/v1/bots",
+        { method: "GET" },
+      );
+      remoteBots = Array.isArray(botsResp.bots) ? botsResp.bots : [];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GuardrailError(
+        "FEDERATION_DISPATCH_FAILED",
+        `Failed to query bots on federation peer "${peer.id}": ${redactSecrets(msg)}`,
+      );
+    }
+
+    const wanted = normalizeIdentifier(input.targetBot);
+    const remoteBot = remoteBots.find(
+      (b) =>
+        normalizeIdentifier(b.id) === wanted ||
+        normalizeIdentifier(b.slug) === wanted ||
+        normalizeIdentifier(b.name) === wanted,
+    );
+    if (!remoteBot) {
+      throw new GuardrailError(
+        "FEDERATION_REMOTE_BOT_NOT_FOUND",
+        `Target bot "${input.targetBot}" not found on federation peer "${peer.id}"`,
+      );
+    }
+
+    // Double-check resolved remoteBot identity against peer.allowedBots
+    if (
+      peer.allowedBots.length > 0 &&
+      !matchesBotAllowlist(peer.allowedBots, [
+        input.targetBot,
+        remoteBot.id,
+        remoteBot.slug,
+        remoteBot.name,
+      ])
+    ) {
+      throw new GuardrailError(
+        "FEDERATION_TARGET_BOT_NOT_ALLOWED",
+        `Target bot "${remoteBot.name}" is not in allowedBots for peer "${peer.id}"`,
+      );
+    }
+
+    const sanitizedTitle = redactSecrets(rawTitle).slice(0, EXTERNAL_DELEGATION_TITLE_MAX_CHARS);
+
+    // 2. Create remote session on Peer Hub (or reuse explicit remoteSessionId for follow-ups)
+    let remoteSessionId = input.remoteSessionId?.trim() || "";
+    if (!remoteSessionId) {
+      try {
+        const createdSessResp = await this.peerJsonRequest<{ session?: { id?: string } }>(
+          peer,
+          peerToken,
+          "/api/v1/sessions",
+          {
+            method: "POST",
+            body: {
+              botId: remoteBot.id,
+              title: sanitizedTitle,
+              source: "federation",
+              ...(input.branchName ? { branchName: input.branchName } : {}),
+            },
+          },
+        );
+        const createdId = createdSessResp.session?.id?.trim();
+        if (!createdId) {
+          throw new Error("Peer Hub returned empty session id");
+        }
+        remoteSessionId = createdId;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new GuardrailError(
+          "FEDERATION_DISPATCH_FAILED",
+          `Failed to create remote session on peer "${peer.id}": ${redactSecrets(msg)}`,
+        );
+      }
+    }
+
+    // 3. Register local external_delegations ledger row to mint scoped extcb_* callback token
+    const created = this.ctx.orchestrator.createExternalDelegation({
+      parentSessionId: callerSess.id,
+      ...(input.workstreamId !== undefined ? { workstreamId: input.workstreamId } : {}),
+      ...(input.batchKey !== undefined ? { batchKey: input.batchKey } : {}),
+      wakePolicy: input.wakePolicy,
+      targetHubLabel: peer.label,
+      targetProfile: peer.targetProfile ?? null,
+      targetBotName: remoteBot.name,
+      remoteSessionId,
+      remoteHubUrl: peer.hubUrl,
+      title: sanitizedTitle,
+      branchName: input.branchName ?? null,
+      status: "running",
+      stepCount: 0,
+      ...(input.summary !== undefined && input.summary !== null
+        ? { summary: redactSecrets(input.summary) }
+        : {}),
+      wakeParentOnComplete: input.wakeParentOnComplete,
+    });
+
+    const callbackUrl = buildExternalDelegationCallbackUrl(
+      this.ctx,
+      created.record.id,
+      params.requestHeaders,
+    );
+
+    // Broadcast immediately so caller Hub UI renders the cross-Hub node live
+    broadcastExternalDelegationUpdated(this.ctx, created.record, "created");
+
+    // 4. Dispatch remote turn with native completionCallback wiring
+    const effectiveCwd =
+      input.cwd?.trim() || peer.defaultCwd?.trim() || remoteBot.homeDir?.trim() || undefined;
+    try {
+      const turnReceipt = await this.peerJsonRequest<{
+        sessionId?: string;
+        runId?: string;
+        jobId?: string;
+      }>(peer, peerToken, `/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/turns`, {
+        method: "POST",
+        extraHeaders: {
+          "x-caller-id": `federation:${this.ctx.profileName}:${callerSess.id}`,
+          "idempotency-key": `fed_${created.record.id}`,
+        },
+        body: {
+          userPrompt: input.prompt,
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          ...(typeof input.useSandbox === "boolean" ? { useSandbox: input.useSandbox } : {}),
+          completionCallback: {
+            url: callbackUrl,
+            token: created.callbackToken,
+          },
+        },
+      });
+
+      const effectiveRemoteSessionId = turnReceipt.sessionId?.trim() || remoteSessionId;
+      return {
+        toolCategory: "delegate",
+        peerId: peer.id,
+        targetHubLabel: peer.label,
+        targetProfile: peer.targetProfile ?? null,
+        targetBotId: remoteBot.id,
+        targetBotName: remoteBot.name,
+        remoteSessionId: effectiveRemoteSessionId,
+        ...(turnReceipt.runId ? { remoteRunId: turnReceipt.runId } : {}),
+        ...(turnReceipt.jobId ? { remoteJobId: turnReceipt.jobId } : {}),
+        externalDelegationId: created.record.id,
+        callbackUrl,
+        delegation: created.record,
+      };
+    } catch (err) {
+      const rawErrMsg = err instanceof Error ? err.message : String(err);
+      const safeErrMsg = redactSecrets(rawErrMsg);
+      const failedUpdate = this.ctx.orchestrator.updateExternalDelegation(created.record.id, {
+        status: "failed",
+        summary: `Remote turn dispatch failed: ${safeErrMsg}`,
+        evaluateWakeup: false,
+      });
+      if (failedUpdate) {
+        broadcastExternalDelegationUpdated(this.ctx, failedUpdate.record, "updated");
+      }
+      throw new GuardrailError(
+        "FEDERATION_DISPATCH_FAILED",
+        `Failed to dispatch turn to peer "${peer.id}" (remoteSession=${remoteSessionId}): ${safeErrMsg}`,
+      );
+    }
+  }
+
+  /**
+   * Executes a durable `federation.notify_callback` outbox effect on the Target Hub.
+   * Reads the live callback token from `session_completion_callbacks`, POSTs JSON to
+   * `callback_url` with `Authorization: Bearer <callback_token>`, fails fast on 401/403/404,
+   * retries transient 5xx/network errors via Outbox backoff, and atomically wipes
+   * `callback_token = ""` upon successful terminal callback delivery.
+   */
+  public async deliverCompletionCallback(
+    payload: FederationNotifyCallbackOutboxPayload,
+  ): Promise<void> {
+    const cb = this.ctx.orchestrator.getSessionCompletionCallback(payload.callbackId);
+    if (!cb || cb.terminalSentAt !== null || !cb.callbackToken) {
+      // Already delivered, token wiped, or session deleted — idempotent no-op
+      return;
+    }
+
+    if (!isSafeFederationHttpUrl(cb.callbackUrl)) {
+      throw new FederationCallbackDeliveryError(
+        "Stored federation callback URL failed safety validation",
+        { retryable: false },
+      );
+    }
+
+    let res: FederationHttpResponse;
+    try {
+      res = await federationHttpRequest(
+        cb.callbackUrl,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${cb.callbackToken}`,
+          },
+          body: JSON.stringify(payload.body),
+          timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
+        },
+        this.fetchImpl,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new FederationCallbackDeliveryError(
+        `Federation callback network error: ${redactSecrets(msg)}`,
+        {
+          retryable: true,
+          maxAttempts: payload.terminal ? 8 : 2,
+        },
+      );
+    }
+
+    if (!res.ok) {
+      const failFast = res.status === 401 || res.status === 403 || res.status === 404;
+      throw new FederationCallbackDeliveryError(
+        `Federation callback rejected with HTTP ${res.status}`,
+        {
+          retryable: !failFast,
+          statusCode: res.status,
+          maxAttempts: failFast ? 1 : payload.terminal ? 8 : 2,
+        },
+      );
+    }
+
+    if (payload.terminal) {
+      this.ctx.orchestrator.markSessionCompletionCallbackTerminalDelivered(cb.id);
+    }
+  }
+}

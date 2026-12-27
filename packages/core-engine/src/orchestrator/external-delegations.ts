@@ -545,7 +545,7 @@ export class ExternalDelegationService {
     const visited = new Set<string>();
     let cursor = this.deps.getSession(parentSessionId);
 
-    while (cursor && cursor.status === "closed" && !visited.has(cursor.id)) {
+    while (cursor && (cursor.status === "closed" || cursor.rolledOverTo !== null) && !visited.has(cursor.id)) {
       visited.add(cursor.id);
       let nextId = cursor.rolledOverTo?.trim() || null;
 
@@ -598,7 +598,7 @@ export class ExternalDelegationService {
       cursor = nextSess;
     }
 
-    if (!cursor || cursor.status === "closed" || cursor.archived) {
+    if (!cursor || cursor.status === "closed" || cursor.rolledOverTo !== null || cursor.archived) {
       return null;
     }
     return cursor;

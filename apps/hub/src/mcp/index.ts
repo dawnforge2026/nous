@@ -9,13 +9,13 @@ import { registerWorkstreamMcpTools } from "./workstream.js";
 import { registerWorktreeMcpTools } from "./worktree.js";
 
 /**
- * Registers all 43 built-in credential-isolated Hub MCP tools in fixed canonical order.
+ * Registers all 45 built-in credential-isolated Hub MCP tools in fixed canonical order.
  * (`ControlledToolGateway.listToolsForSession` additionally enforces frozen `toolGroups`
  * and deterministic ASCII sorting.)
  */
 export function registerAllBuiltinMcpTools(ctx: HubContext): void {
   registerKnowledgeCoreMcpTools(ctx); // core (5)
-  registerDelegationMcpTools(ctx); // delegation (3)
+  registerDelegationMcpTools(ctx); // delegation (6)
   registerWorkstreamMcpTools(ctx); // workstream (8)
   registerWorktreeMcpTools(ctx); // git (3)
   registerChannelScheduleDecisionMcpTools(ctx); // channel (1) + scheduling (3) + decisions (1) = 5

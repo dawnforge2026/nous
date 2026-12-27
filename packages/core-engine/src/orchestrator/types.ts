@@ -25,6 +25,7 @@ import type {
   PermissionLevel,
   Platform,
   RelayPeerStatus,
+  SessionCompletionCallbackInput,
   SessionContextMode,
   SessionDerivedState,
   SessionEdgeKind,
@@ -143,6 +144,8 @@ export interface SubmitTurnParams {
   useSandbox?: boolean;
   eventKind?: "user_msg" | "child_report";
   eventMeta?: Record<string, unknown>;
+  /** Optional target-Hub completion callback registered atomically with the turn (token never stored in events/receipts). */
+  completionCallback?: SessionCompletionCallbackInput;
 }
 
 export interface SubmitTurnResult {

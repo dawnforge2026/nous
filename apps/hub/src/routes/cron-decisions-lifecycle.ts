@@ -497,13 +497,16 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
       ctx.orchestrator.markCronJobRan(job.id, now.getTime());
     }
     const runInfo = await ctx.services.outboxAndEvents.executeCronJob(job, now, { manual: true });
+    if (runInfo.deferred) {
+      deleted = false;
+    }
     ctx.broadcastUi({
       scope: "durable",
       event: {
         kind: "cron_updated",
         ...(runInfo.sessionId ?? job.sessionId ? { sessionId: runInfo.sessionId ?? job.sessionId } : {}),
         payload: {
-          action: "triggered",
+          action: runInfo.deferred ? "deferred" : "triggered",
           cronJobId: job.id,
           scheduleMode: job.scheduleMode,
           ...(runInfo.sessionId ?? job.sessionId ? { sessionId: runInfo.sessionId ?? job.sessionId } : {}),

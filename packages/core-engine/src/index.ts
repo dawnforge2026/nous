@@ -6,6 +6,7 @@ export * from "./migrations/v18-hooks-and-relay.js";
 export * from "./migrations/v19-approval-grants.js";
 export * from "./migrations/v20-session-worktrees.js";
 export * from "./migrations/v21-external-delegations.js";
+export * from "./migrations/v22-session-completion-callbacks.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

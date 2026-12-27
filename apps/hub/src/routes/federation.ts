@@ -6,6 +6,7 @@ import {
   ExternalDelegationCallbackInputSchema,
   ExternalDelegationCreateInputSchema,
   ExternalDelegationUpdateInputSchema,
+  FederationDelegateInputSchema,
   type ExternalDelegationRecord,
 } from "@nous/protocol";
 import { extractBearerToken } from "../auth.js";
@@ -293,11 +294,53 @@ export function registerFederationCallbackRoute(app: Hono, ctx: HubContext): voi
 
 /**
  * Registers owner/Hub authenticated Cross-Hub Federation Delegation management routes:
+ * - `GET /api/v1/federation/peers`
+ * - `POST /api/v1/sessions/:id/federation/delegate`
  * - `POST /api/v1/sessions/:id/external-delegations`
  * - `GET /api/v1/sessions/:id/external-delegations`
  * - `PATCH /api/v1/external-delegations/:id`
  */
 export function registerFederationRoutes(app: Hono, ctx: HubContext): void {
+  app.get("/api/v1/federation/peers", (c) => {
+    return c.json({ peers: ctx.services.federation.listSanitizedPeers() });
+  });
+
+  app.post("/api/v1/sessions/:id/federation/delegate", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const rawBody = await c.req.json();
+      const input = FederationDelegateInputSchema.parse(rawBody ?? {});
+      const result = await ctx.services.federation.delegateToPeer({
+        callerSessionId: sessionId,
+        input,
+        requestHeaders: {
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        },
+      });
+      return c.json(result, 201);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "FORBIDDEN_BY_L0_POLICY" ||
+              err.code === "FEDERATION_CALLER_NOT_ALLOWED" ||
+              err.code === "FEDERATION_TARGET_BOT_NOT_ALLOWED"
+            ? 403
+            : err.code === "DLP_BLOCKED"
+              ? 422
+              : err.code === "FEDERATION_DISPATCH_FAILED"
+                ? 502
+                : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions/:id/external-delegations", async (c) => {
     try {
       const sessionId = c.req.param("id");

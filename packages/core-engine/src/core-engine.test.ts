@@ -1578,6 +1578,17 @@ describe("@nous/core-engine", () => {
       generation: rTurn.generation,
       event: { type: "done", finalText: "Planned release steps" },
     });
+    orch.ingestTurnEvent({
+      sessionId: rootSess.id,
+      runId: rTurn.runId,
+      generation: rTurn.generation,
+      event: {
+        type: "checkpoint",
+        turnIndex: rTurn.turnIndex,
+        refName: "refs/nous/checkpoints/b-t1",
+        commitOid: "abcdef1234567",
+      },
+    });
     const cTurn = orch.submitTurn({
       callerId: "test",
       requestId: "b-t2",

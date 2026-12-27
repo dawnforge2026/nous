@@ -32,6 +32,7 @@ import {
   type WsHeartbeatWatchdog,
 } from "../lib/ws-self-heal.js";
 import type { HubStateSnapshot } from "./useHubConnection.js";
+import type { WebBundleCheckTrigger } from "../lib/web-bundle-sync.js";
 
 export interface UseHubWebSocketParams {
   hubUrl: string;
@@ -51,7 +52,13 @@ export interface UseHubWebSocketParams {
       opts?: { highlightTurnIndex?: number | null; sidebarSection?: SidebarSection | null },
     ) => Promise<boolean>
   >;
-  refreshAll: () => Promise<unknown>;
+  refreshAll: (
+    targetUrl?: string,
+    opts?: {
+      checkWebBundleOnLegacyHub?: boolean;
+      webBundleTrigger?: WebBundleCheckTrigger;
+    },
+  ) => Promise<unknown>;
   refreshSessions: (
     targetUrl?: string,
     opts?: { reloadOnAnyActiveSessionChange?: boolean },
@@ -340,7 +347,10 @@ export function useHubWebSocket({
           setLiveThinkingBySession({});
           setLiveStepUsageBySession({});
           setReconnectTick((t) => t + 1);
-          void refreshAll();
+          void refreshAll(undefined, {
+            checkWebBundleOnLegacyHub: true,
+            webBundleTrigger: "reconnect",
+          });
         }
       };
       socket.onclose = () => {

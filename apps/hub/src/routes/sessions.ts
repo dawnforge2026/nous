@@ -11,6 +11,7 @@ import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
   RollbackSessionRequestSchema,
+  SessionCompletionCallbackInputSchema,
   SessionUpdateInputSchema,
   WorktreeLiveDiffModeSchema,
   type RollbackRestoreSummary,
@@ -174,7 +175,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: err.code, message: err.message }, 404);
       }
       if (err instanceof GuardrailError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
       }
       throw err;
     }
@@ -193,7 +197,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: err.code, message: err.message }, 404);
       }
       if (err instanceof GuardrailError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
       }
       throw err;
     }
@@ -201,7 +208,14 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/sessions", async (c) => {
     try {
-      const body = (await c.req.json()) as Parameters<CoreOrchestrator["createSession"]>[0];
+      const rawBody = (await c.req.json()) as Parameters<CoreOrchestrator["createSession"]>[0] & {
+        completionCallback?: unknown;
+      };
+      const { completionCallback: rawCompletionCallback, ...body } = rawBody ?? {};
+      const parsedCompletionCallback =
+        rawCompletionCallback !== undefined
+          ? SessionCompletionCallbackInputSchema.parse(rawCompletionCallback)
+          : undefined;
       if (typeof body?.workstreamId === "string" && body.workstreamId.trim()) {
         const ws = ctx.orchestrator.getWorkstream(body.workstreamId.trim());
         if (ws && ws.status === "archived") {
@@ -212,6 +226,13 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         }
       }
       const session = ctx.orchestrator.createSession(body);
+      if (parsedCompletionCallback) {
+        ctx.orchestrator.registerSessionCompletionCallback({
+          sessionId: session.id,
+          url: parsedCompletionCallback.url,
+          token: parsedCompletionCallback.token,
+        });
+      }
       if (session.workstreamId) {
         ctx.broadcastWorkstreamUpdate(session.workstreamId, "session_created", {
           sessionId: session.id,
@@ -220,7 +241,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       return c.json({ session }, 201);
     } catch (err) {
       if (err instanceof GuardrailError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
       }
       if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
         return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
@@ -552,6 +576,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         acpPermissionPolicy: body.acpPermissionPolicy,
         mcpServers: body.mcpServers && body.mcpServers.length > 0 ? body.mcpServers : undefined,
         useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+        ...(body.completionCallback ? { completionCallback: body.completionCallback } : {}),
       });
       const safeReceipt = receipt.continuityBrief
         ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
@@ -562,7 +587,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
       }
       if (err instanceof GuardrailError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
       }
       if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
         return c.json({ error: "INVALID_REQUEST", message: err.message }, 400);
@@ -617,7 +645,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       return c.json({ ok: result.delivered, runId: active.runId, ...result });
     } catch (err) {
       if (err instanceof GuardrailError) {
-        return c.json({ error: err.code, message: err.message }, 400);
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
       }
       throw err;
     }

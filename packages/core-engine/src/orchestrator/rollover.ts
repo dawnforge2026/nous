@@ -200,6 +200,12 @@ export class RolloverService {
     newRootSessionId?: string;
   } {
     const { initialSess, reason, newRoot, now, precomputedBrief } = params;
+    if (initialSess.status === "closed" || initialSess.rolledOverTo !== null) {
+      throw new GuardrailError(
+        "SESSION_ALREADY_ROLLED_OVER",
+        `Session ${initialSess.id} is already closed or rolled over`,
+      );
+    }
 
     // Carry unfinished micro-plan entries into successor session while preserving prior completed step counts
     let carriedPlan: SessionPlanSnapshot | null = null;
@@ -337,6 +343,24 @@ export class RolloverService {
       .prepare("UPDATE channel_bindings SET session_id = ?, updated_at = ? WHERE session_id = ?")
       .run(nextSessionId, now, initialSess.id);
 
+    // Migrate pending unfired one-shot wakeups atomically from old session to successor session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE cron_jobs
+         SET session_id = ?
+         WHERE session_id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+      )
+      .run(nextSessionId, initialSess.id);
+
+    // Migrate active (non-terminal) completion callbacks atomically to successor session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE session_completion_callbacks
+         SET session_id = ?, updated_at = ?
+         WHERE session_id = ? AND terminal_sent_at IS NULL`,
+      )
+      .run(nextSessionId, now, initialSess.id);
+
     // Migrate unconsumed child reports & active delegation batches if this rolled-over session is a parent
     this.ctx.coreDb.db
       .prepare(
@@ -385,12 +409,20 @@ export class RolloverService {
       }
     }
 
-    // Close old session, link rolled_over_to pointer & record rollover audit event
-    this.ctx.coreDb.db
+    // Close old session atomically (refusing double-rollover / overwriting rolled_over_to)
+    const closeInfo = this.ctx.coreDb.db
       .prepare(
-        "UPDATE sessions SET status = 'closed', rolled_over_to = ?, continuity_brief = ?, updated_at = ? WHERE id = ?",
+        `UPDATE sessions
+         SET status = 'closed', rolled_over_to = ?, continuity_brief = ?, updated_at = ?
+         WHERE id = ? AND status != 'closed' AND rolled_over_to IS NULL`,
       )
       .run(nextSessionId, brief, now, initialSess.id);
+    if (Number(closeInfo.changes) !== 1) {
+      throw new GuardrailError(
+        "SESSION_ALREADY_ROLLED_OVER",
+        `Session ${initialSess.id} is already closed or rolled over; refusing duplicate rollover`,
+      );
+    }
     this.ctx.coreDb.db
       .prepare(
         `UPDATE browser_takeovers

@@ -60,7 +60,9 @@ import {
 } from "./browser-takeover-helpers.js";
 import type {
   EnrichedSkillDraft,
+  FederationDelegateResult,
   HubContext,
+  HubFederationPeerRuntimeConfig,
   HubLifecycleLauncher,
   HubLifecycleLaunchRequest,
   HubLifecycleLaunchResult,
@@ -102,6 +104,12 @@ import { BrowserService } from "./services/browser-service.js";
 import { DecisionService } from "./services/decision-service.js";
 import { DelegationService } from "./services/delegation.js";
 import { HubFailoverService } from "./services/failover-service.js";
+import {
+  extractFirstSafePullRequestUrl,
+  FederationCallbackDeliveryError,
+  FederationService,
+  scanFederationOutboundDlp,
+} from "./services/federation.js";
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
 import {
@@ -161,6 +169,9 @@ export {
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
   DesktopCuaHubError,
   extractDesktopCuaErrorCode,
+  extractFirstSafePullRequestUrl,
+  FederationCallbackDeliveryError,
+  FederationService,
   hasGitPathSegment,
   HUB_VERSION,
   HubHookRegistry,
@@ -177,13 +188,16 @@ export {
   normalizeBrowserAllowedDomains,
   normalizeRemotePath,
   parseSafeUpdateEndpointUrl,
+  scanFederationOutboundDlp,
   type DesktopCuaMaterializedScreenshot,
   type EnrichedAgentAnomaly,
   type EnrichedBrowserTakeover,
   type EnrichedSkillDraft,
+  type FederationDelegateResult,
   type GuardEvaluationResult,
   type GuardHookHandlerContext,
   type HubAnomalyScanResponse,
+  type HubFederationPeerRuntimeConfig,
   type HubLifecycleLauncher,
   type HubLifecycleLaunchRequest,
   type HubLifecycleLaunchResult,
@@ -501,9 +515,11 @@ export class HubServer {
       {
         listJobs: () => this.orchestrator.listCronJobs(),
         markJobRan: (id, now) => this.orchestrator.markCronJobRan(id, now),
+        shouldDeferOneShotJob: (job, now) =>
+          this.ctx.services.outboxAndEvents.shouldDeferOneShotWakeup(job, now),
         claimOneShotJob: (id, now) => this.orchestrator.claimOneShotCronJob(id, now),
         onTrigger: async (job, now) => {
-          await this.ctx.services.outboxAndEvents.executeCronJob(job, now);
+          return await this.ctx.services.outboxAndEvents.executeCronJob(job, now);
         },
       },
       opts.cronTickMs ?? 10_000,
@@ -732,6 +748,12 @@ export class HubServer {
     };
     services.failover = new HubFailoverService(this.ctx);
     services.delegation = new DelegationService(this.ctx);
+    services.federation = new FederationService(this.ctx, {
+      peers: opts.federationPeers,
+      peerCredentials: opts.federationPeerCredentials,
+      fetchImpl: opts.federationFetch,
+      progressCallbackIntervalMs: opts.federationProgressCallbackIntervalMs,
+    });
     services.workstream = new WorkstreamService(this.ctx);
     services.browser = new BrowserService(this.ctx);
     services.decisions = new DecisionService(this.ctx);
@@ -740,7 +762,7 @@ export class HubServer {
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
 
-    // Register all 43 built-in MCP tools, outbox handlers, and event bridges
+    // Register all 45 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);
     services.outboxAndEvents.registerOutboxHandlers();
     this.unsubscribeBus = services.outboxAndEvents.wireDurableEventListeners();

@@ -613,6 +613,87 @@ export class ChannelCronDraftService {
     });
   }
 
+  /**
+   * Reschedules a still-pending unfired one-shot wakeup (`enabled = 1 AND fired_at IS NULL`)
+   * without touching already-fired or cancelled jobs.
+   */
+  public reschedulePendingOneShotWakeup(
+    id: string,
+    nextRunAt: number,
+    opts?: { sessionId?: string },
+  ): CronJob | null {
+    return this.ctx.coreDb.transaction(() => {
+      const targetRunAt = Math.trunc(nextRunAt);
+      const info =
+        opts?.sessionId !== undefined
+          ? this.ctx.coreDb.db
+              .prepare(
+                `UPDATE cron_jobs
+                 SET run_at = ?, session_id = ?
+                 WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+              )
+              .run(targetRunAt, opts.sessionId, id)
+          : this.ctx.coreDb.db
+              .prepare(
+                `UPDATE cron_jobs
+                 SET run_at = ?
+                 WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
+              )
+              .run(targetRunAt, id);
+      if (Number(info.changes) === 0) return null;
+      return this.getCronJob(id);
+    });
+  }
+
+  /**
+   * Safely defers a one-shot wakeup (even if already claimed or auto-deleted right before execution
+   * hit a busy session) by setting `enabled = 1, fired_at = NULL, run_at = nextRunAt`.
+   */
+  public deferOneShotCronJob(
+    job: CronJob,
+    nextRunAt: number,
+    opts?: { sessionId?: string },
+  ): CronJob {
+    return this.ctx.coreDb.transaction(() => {
+      const targetRunAt = Math.trunc(nextRunAt);
+      const targetSessionId =
+        opts?.sessionId !== undefined ? opts.sessionId : (job.sessionId ?? null);
+      const info = this.ctx.coreDb.db
+        .prepare(
+          `UPDATE cron_jobs
+           SET enabled = 1, fired_at = NULL, run_at = ?, session_id = ?
+           WHERE id = ? AND schedule_mode = 'once'`,
+        )
+        .run(targetRunAt, targetSessionId, job.id);
+      if (Number(info.changes) === 0) {
+        this.ctx.coreDb.db
+          .prepare(
+            `INSERT INTO cron_jobs (
+               id, name, schedule_mode, cron_expression, timezone, run_at, auto_delete, fired_at,
+               kind, bot_id, session_id, cwd, prompt, enabled, last_run_at, created_at
+             )
+             VALUES (?, ?, 'once', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          )
+          .run(
+            job.id,
+            job.name,
+            job.cronExpr ?? "",
+            job.timezone ?? null,
+            targetRunAt,
+            job.autoDelete ? 1 : 0,
+            job.kind,
+            job.botId ?? null,
+            targetSessionId,
+            job.cwd ?? null,
+            job.prompt ?? null,
+            job.lastRunAt ?? null,
+            job.createdAt,
+          );
+      }
+      return this.getCronJob(job.id)!;
+    });
+  }
+
   public cancelOneShotWakeup(
     id: string,
     scope?: { sessionId?: string; botId?: string },

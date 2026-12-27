@@ -95,6 +95,8 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     profileLogsDir: profileCfg?.paths.logsDir,
     networkBoundary: profileCfg?.networkBoundary,
     relay: profileCfg?.hub.relay,
+    federationPeers: profileCfg?.hub.federationPeers,
+    federationPeerCredentials: credentials,
     keysDir: profileCfg?.paths.keysDir,
     lifecycleLauncher: createHubLifecycleLauncher({
       profilesRoot: opts.profilesRoot,

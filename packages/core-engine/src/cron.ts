@@ -157,9 +157,11 @@ export function matchesCronExpression(expr: string, date: Date, timezone?: strin
 export interface CronSchedulerDeps {
   listJobs: () => CronJob[];
   markJobRan: (jobId: string, now: number) => void;
+  /** Optional check invoked before claiming a due one-shot wakeup; returns true when deferred. */
+  shouldDeferOneShotJob?: (job: CronJob, now: number) => boolean;
   /** Atomic claim callback for `scheduleMode === "once"` jobs; returns true iff this caller won exact-once fire. */
   claimOneShotJob?: (jobId: string, now: number) => boolean;
-  onTrigger: (job: CronJob, now: Date) => Promise<void>;
+  onTrigger: (job: CronJob, now: Date) => Promise<{ deferred?: boolean } | void>;
 }
 
 /**
@@ -209,6 +211,9 @@ export class HubCronScheduler {
           if (typeof job.runAt !== "number" || !Number.isFinite(job.runAt) || job.runAt > nowMs) {
             continue;
           }
+          if (this.deps.shouldDeferOneShotJob?.(job, nowMs)) {
+            continue;
+          }
           if (this.deps.claimOneShotJob) {
             if (!this.deps.claimOneShotJob(job.id, nowMs)) {
               continue;
@@ -218,8 +223,10 @@ export class HubCronScheduler {
             this.fallbackClaimedOnce.add(job.id);
             this.deps.markJobRan(job.id, nowMs);
           }
-          await this.deps.onTrigger(job, now);
-          triggered.push(job.id);
+          const outcome = await this.deps.onTrigger(job, now);
+          if (!outcome || !outcome.deferred) {
+            triggered.push(job.id);
+          }
           continue;
         }
 

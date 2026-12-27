@@ -1189,7 +1189,10 @@ export class FailoverService {
                native_session_ref = CASE WHEN ? THEN NULL ELSE native_session_ref END,
                continuity_brief = ?,
                generation = ?,
-               status = CASE WHEN archived = 1 THEN 'closed' ELSE 'idle' END,
+               status = CASE
+                          WHEN archived = 1 OR status = 'closed' OR rolled_over_to IS NOT NULL THEN 'closed'
+                          ELSE 'idle'
+                        END,
                updated_at = ?
              WHERE id = ?`,
           )

@@ -105,11 +105,11 @@ describe("@nous/core-engine Wave B4: SQLite v21 external_delegations & federatio
 
     const coreDb = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(21);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(21);
       const meta = coreDb.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("21");
+      expect(meta.value).toBe(String(SCHEMA_VERSION));
     } finally {
       coreDb.close();
     }

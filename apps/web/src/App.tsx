@@ -107,6 +107,7 @@ function AppShell() {
     hasInitialRoutedRef: nav.hasInitialRoutedRef,
     setHubSwitcherOpen,
     confirmLeaveUnsavedDrafts: nav.confirmLeaveUnsavedDrafts,
+    hasUnsavedDrafts: nav.hasUnsavedDrafts,
     onPruneLiveForSessionsRef,
     onTriggerSessionReloadRef,
     onClearLiveOnHubSwitchRef,
@@ -412,8 +413,18 @@ function AppShell() {
       }}
       onConsumeLiveRollover={cockpit.handleConsumeLiveRollover}
       onSeamlessSessionRollover={cockpit.handleSeamlessSessionRollover}
-      onKnowledgeDirtyChange={nav.handleKnowledgeDirtyChange}
-      onWorkstreamDirtyChange={nav.handleWorkstreamDirtyChange}
+      onKnowledgeDirtyChange={(dirty) => {
+        nav.handleKnowledgeDirtyChange(dirty);
+        if (!dirty && !nav.hasUnsavedDrafts()) {
+          conn.flushDeferredWebBundleUpdate();
+        }
+      }}
+      onWorkstreamDirtyChange={(dirty) => {
+        nav.handleWorkstreamDirtyChange(dirty);
+        if (!dirty && !nav.hasUnsavedDrafts()) {
+          conn.flushDeferredWebBundleUpdate();
+        }
+      }}
       onRefreshAll={conn.refreshAll}
       onRefreshInbox={conn.refreshInbox}
       onRefreshSessions={conn.refreshSessions}

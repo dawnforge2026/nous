@@ -528,36 +528,68 @@ export class DelegationService implements DelegationServiceFacade {
 
   public resolveActiveParentSession(childSessionId: string): SessionRecord | null {
     const child = this.ctx.orchestrator.getSession(childSessionId);
-    if (!child || !child.parentSessionId) return null;
-    const visited = new Set<string>([childSessionId]);
-    let cursor: SessionRecord | null = this.ctx.orchestrator.getSession(child.parentSessionId);
-    // 1. Walk up past closed rollover predecessors of the child itself (rollover preserves delegationDepth)
+    if (!child) return null;
+
+    // 1. Walk up unconditionally through rollover predecessors in the same logical lane
+    //    (regardless of predecessor status) until reaching the lane's originating session.
+    const visited = new Set<string>([child.id]);
+    let laneOrigin: SessionRecord = child;
+    const childLaneId = child.logicalLaneId || null;
+
+    while (laneOrigin.parentSessionId) {
+      const parent = this.ctx.orchestrator.getSession(laneOrigin.parentSessionId);
+      if (!parent || visited.has(parent.id)) break;
+      const isRolloverPredecessor =
+        laneOrigin.edgeKind === "rollover" ||
+        (childLaneId !== null && (parent.logicalLaneId === childLaneId || parent.id === childLaneId)) ||
+        (parent.status === "closed" &&
+          parent.botId === laneOrigin.botId &&
+          parent.delegationDepth === laneOrigin.delegationDepth &&
+          parent.rolledOverTo === laneOrigin.id);
+      if (!isRolloverPredecessor) {
+        break;
+      }
+      visited.add(parent.id);
+      laneOrigin = parent;
+    }
+
+    // Only genuine delegation lanes report back to a delegating parent.
+    // A root/fork session or its rollover successors MUST NEVER send [CHILD_REPORT] to a rollover predecessor.
+    if (
+      laneOrigin.edgeKind !== "delegation" ||
+      !laneOrigin.parentSessionId ||
+      laneOrigin.delegationDepth <= 0
+    ) {
+      return null;
+    }
+
+    let cursor: SessionRecord | null = this.ctx.orchestrator.getSession(laneOrigin.parentSessionId);
+    if (!cursor || visited.has(cursor.id)) return null;
+
+    // 2. If the delegating parent itself rolled over while children were running, follow its rollover successor
+    //    (handles both same-root rollovers via rolledOverTo/parent_session_id and budget_new_root rollovers via session_rolled_over event)
     while (
       cursor &&
-      !visited.has(cursor.id) &&
-      cursor.status === "closed" &&
-      cursor.botId === child.botId &&
-      cursor.delegationDepth === child.delegationDepth
+      (cursor.status === "closed" || cursor.rolledOverTo !== null) &&
+      !visited.has(cursor.id)
     ) {
       visited.add(cursor.id);
-      cursor = cursor.parentSessionId
-        ? this.ctx.orchestrator.getSession(cursor.parentSessionId)
-        : null;
-    }
-    if (!cursor) return null;
-    // 2. If the delegating parent itself rolled over while children were running, follow its rollover successor
-    //    (handles both same-root rollovers via parent_session_id and budget_new_root rollovers via session_rolled_over event)
-    while (cursor && cursor.status === "closed" && !visited.has(cursor.id)) {
-      visited.add(cursor.id);
       const current: SessionRecord = cursor;
-      let successor: SessionRecord | undefined = this.ctx.orchestrator
-        .listChildSessions(current.id)
-        .find(
-          (s) =>
-            s.id !== childSessionId &&
-            s.botId === current.botId &&
-            s.delegationDepth === current.delegationDepth,
-        );
+      let successor: SessionRecord | undefined =
+        current.rolledOverTo && !visited.has(current.rolledOverTo)
+          ? (this.ctx.orchestrator.getSession(current.rolledOverTo) ?? undefined)
+          : undefined;
+      if (!successor) {
+        successor = this.ctx.orchestrator
+          .listChildSessions(current.id)
+          .find(
+            (s) =>
+              s.id !== childSessionId &&
+              !visited.has(s.id) &&
+              (s.edgeKind === "rollover" ||
+                (s.botId === current.botId && s.delegationDepth === current.delegationDepth)),
+          );
+      }
       if (!successor) {
         const rolloverEvt = [...this.ctx.orchestrator.listSessionEvents(current.id, { tail: 20 })]
           .reverse()
@@ -575,7 +607,14 @@ export class DelegationService implements DelegationServiceFacade {
       if (!successor) break;
       cursor = successor;
     }
-    if (!cursor || cursor.status === "closed" || cursor.id === childSessionId) return null;
+    if (
+      !cursor ||
+      cursor.status === "closed" ||
+      cursor.rolledOverTo !== null ||
+      cursor.id === childSessionId
+    ) {
+      return null;
+    }
     return cursor;
   }
 

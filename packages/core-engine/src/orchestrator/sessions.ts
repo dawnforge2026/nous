@@ -643,6 +643,9 @@ export class SessionService {
     const delTakeovers = this.ctx.coreDb.db.prepare("DELETE FROM browser_takeovers WHERE session_id = ?");
     const delDecisions = this.ctx.coreDb.db.prepare("DELETE FROM decision_requests WHERE session_id = ?");
     const delSessionWorktrees = this.ctx.coreDb.db.prepare("DELETE FROM session_worktrees WHERE session_id = ?");
+    const delCompletionCallbacks = this.ctx.coreDb.db.prepare(
+      "DELETE FROM session_completion_callbacks WHERE session_id = ?",
+    );
     const clearArtifacts = this.ctx.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.ctx.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
     const clearRolledOverTo = this.ctx.coreDb.db.prepare(
@@ -664,6 +667,7 @@ export class SessionService {
       delTakeovers.run(id);
       delDecisions.run(id);
       delSessionWorktrees.run(id);
+      delCompletionCallbacks.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
       clearRolledOverTo.run(id);

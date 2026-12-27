@@ -565,6 +565,26 @@ export async function installDesktopUpdate(
   );
 }
 
+export interface LocalBinaryUpdateStatus {
+  updated: boolean;
+  currentVersion: string;
+  onDiskPath: string | null;
+}
+
+/**
+ * Checks whether the on-disk desktop executable / `.app` bundle has been replaced since launch.
+ * Returns `null` outside Tauri desktop or if the command is unavailable.
+ */
+export async function checkLocalBinaryUpdate(): Promise<LocalBinaryUpdateStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<LocalBinaryUpdateStatus>("check_local_binary_update");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Relaunches the Tauri desktop application after an update is installed.
  */

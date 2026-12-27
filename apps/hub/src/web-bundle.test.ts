@@ -297,4 +297,49 @@ describe("Hub Web Bundle manifest & file distribution endpoints", () => {
     expect(validateWebBundleRelPath("assets/main.js")).toEqual({ ok: true, relPath: "assets/main.js" });
     expect(validateWebBundleRelPath("../escape").ok).toBe(false);
   });
+
+  it("exposes webBundleId in GET /api/v1/bootstrap matching /api/v1/web-bundle/manifest and refreshes live on rebuild", async () => {
+    // 1. Hub without webDistDir exposes webBundleId: null
+    const hubNoDist = await startHub();
+    const bootNoDist = (await (
+      await fetch(`${hubNoDist.info.baseUrl}/api/v1/bootstrap`, {
+        headers: { authorization: `Bearer ${hubNoDist.token}` },
+      })
+    ).json()) as { authenticated: boolean; webBundleId: string | null };
+    expect(bootNoDist.authenticated).toBe(true);
+    expect(bootNoDist.webBundleId).toBeNull();
+
+    // 2. Hub with webDistDir exposes exact bundleId from manifest and updates live after file rebuild
+    const distDir = mkdtempSync(join(tmpdir(), "nous-bootstrap-bundle-dist-"));
+    dirs.push(distDir);
+    writeFileSync(join(distDir, "index.html"), "<!doctype html><html><body>v1</body></html>");
+    writeFileSync(join(distDir, "main.js"), "console.log('v1');\n");
+
+    const { info, token } = await startHub({ webDistDir: distDir });
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    const manifest1 = (await (
+      await fetch(`${info.baseUrl}/api/v1/web-bundle/manifest`, { headers: authHeaders })
+    ).json()) as { available: true; bundleId: string };
+    const boot1 = (await (
+      await fetch(`${info.baseUrl}/api/v1/bootstrap`, { headers: authHeaders })
+    ).json()) as { authenticated: boolean; webBundleId: string | null };
+    expect(boot1.authenticated).toBe(true);
+    expect(boot1.webBundleId).toBe(manifest1.bundleId);
+
+    // Rebuild a file on disk without restarting Hub -> bootstrap webBundleId updates automatically
+    const mainJsPath = join(distDir, "main.js");
+    writeFileSync(mainJsPath, "console.log('v2-hot-rebuilt');\n");
+    const futureTime = new Date(Date.now() + 5_000);
+    utimesSync(mainJsPath, futureTime, futureTime);
+
+    const manifest2 = (await (
+      await fetch(`${info.baseUrl}/api/v1/web-bundle/manifest`, { headers: authHeaders })
+    ).json()) as { available: true; bundleId: string };
+    const boot2 = (await (
+      await fetch(`${info.baseUrl}/api/v1/bootstrap`, { headers: authHeaders })
+    ).json()) as { authenticated: boolean; webBundleId: string | null };
+    expect(manifest2.bundleId).not.toBe(manifest1.bundleId);
+    expect(boot2.webBundleId).toBe(manifest2.bundleId);
+  });
 });
