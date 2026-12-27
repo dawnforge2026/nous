@@ -10,6 +10,8 @@ enum ShowcaseRoute: String {
     case sessions
     case conversation
     case conversationTop
+    case conversationError
+    case offline
     case fleet
     case settings
     case pairing
@@ -276,21 +278,29 @@ enum DemoShowcaseFixtures {
                 title: "Calm Precision iOS Overhaul & E2EE Fixes",
                 projectId: "proj_nous",
                 workstreamId: "ws_ios_v2",
+                worktreePath: "/workspace/nous/.worktrees/feat-ios-calm-precision",
                 branchName: "feat/ios-calm-precision",
                 provider: "codex-acp",
                 model: "gpt-5.4",
                 effort: "high",
-                status: "running",
-                derivedState: .running,
+                contextWindowTokens: 200_000,
+                lastTurnInputTokens: 64_200,
+                lastTurnContextTokens: 64_200,
+                peakContextTokens: 78_500,
+                status: route == .conversationError ? "idle" : "running",
+                derivedState: route == .conversationError ? .error : .running,
                 pendingAttentionCount: 1,
                 turnCount: 4,
                 stepCount: 11,
+                totalInputTokens: 124_000,
+                totalCachedTokens: 98_000,
+                totalOutputTokens: 21_400,
                 latestPlan: showcasePlan,
                 archived: false,
                 pinned: true,
                 firstUserPreview: "Audit RelayTransport ordering and upgrade the iOS Markdown renderer.",
                 lastMessagePreview: "FIFO queue verified across 64 concurrent frames; Markdown table & syntax cards live.",
-                activeTurnStartedAt: nowMs - 48_000,
+                activeTurnStartedAt: route == .conversationError ? nil : nowMs - 48_000,
                 createdAt: nowMs - 3_600_000,
                 updatedAt: nowMs - 12_000
             ),
@@ -776,23 +786,53 @@ enum DemoShowcaseFixtures {
         let targetTab: CockpitTab
         var targetSessionId: String? = nil
         switch route {
-        case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding:
+        case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding, .offline:
             targetTab = .needsYou
         case .sessions:
             targetTab = .sessions
-        case .conversation, .conversationTop:
+        case .conversation, .conversationTop, .conversationError:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
             targetTab = .fleet
         }
 
+        var finalEvents = showcaseEvents
+        if route == .conversationError {
+            finalEvents.append(
+                SessionEvent(
+                    seq: 18,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 2,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("Re-run the Simulator verification matrix after adjusting cache headers.")]),
+                    createdAt: nowMs - 60_000
+                )
+            )
+            finalEvents.append(
+                SessionEvent(
+                    seq: 19,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 2,
+                    generation: 1,
+                    kind: "error",
+                    payload: .object(["message": .string("PROVIDER_TIMEOUT: Upstream stream disconnected before final chunk.")]),
+                    createdAt: nowMs - 30_000
+                )
+            )
+        }
+
+        let initialConnection: ConnectionStatus = (route == .offline)
+            ? ConnectionStatus(badge: .offline)
+            : ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: "http://192.168.1.42:8788")
+
         store.loadShowcaseState(
             hubs: [hubHome, hubWork],
             activeHubId: hubHome.id,
-            connectionStatus: ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: "http://192.168.1.42:8788"),
+            connectionStatus: initialConnection,
             snapshot: snapshot,
-            eventsBySessionId: [showcaseSessionId: showcaseEvents],
+            eventsBySessionId: [showcaseSessionId: finalEvents],
             cronJobs: cronJobs,
             providerCatalog: catalog,
             pairedDevices: pairedDevices,

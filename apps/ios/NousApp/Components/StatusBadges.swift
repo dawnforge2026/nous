@@ -294,3 +294,91 @@ struct HubSwitcherSheet: View {
         .presentationDetents([.medium, .large])
     }
 }
+
+/// Compact, non-intrusive Calm Precision offline reconnect strip rendered below the top bar
+/// whenever a paired Hub's `connectionStatus.badge == .offline`.
+struct OfflineReconnectBanner: View {
+    @Bindable var store: MultiHubStore
+    @State private var isReconnecting = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isReconnecting || store.isSyncing {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.warn)
+            } else {
+                Image(systemName: "wifi.slash")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+            }
+
+            Text(
+                (isReconnecting || store.isSyncing)
+                    ? L10n.t("Reconnecting to \(store.activeHub?.name ?? "Hub")…", "正在重连 \(store.activeHub?.name ?? "Hub")…")
+                    : L10n.t("\(store.activeHub?.name ?? "Hub") is offline", "\(store.activeHub?.name ?? "Hub") 已离线")
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(NousTheme.inkPrimary)
+            .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                guard !isReconnecting else { return }
+                Haptics.medium()
+                isReconnecting = true
+                Task {
+                    await store.reconnectActiveHub()
+                    isReconnecting = false
+                }
+            } label: {
+                Text(L10n.t("Reconnect", "立即重连"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.warn.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isReconnecting || store.isSyncing)
+            .accessibilityIdentifier("offline-reconnect-button")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(NousTheme.warn.opacity(0.32), lineWidth: 1)
+        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("offline-reconnect-banner")
+    }
+}
+
+private struct OfflineReconnectInsetModifier: ViewModifier {
+    @Bindable var store: MultiHubStore
+
+    private var shouldShow: Bool {
+        !store.hubs.isEmpty && store.connectionStatus.badge == .offline
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if shouldShow {
+                    OfflineReconnectBanner(store: store)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: shouldShow)
+    }
+}
+
+extension View {
+    func offlineReconnectInset(store: MultiHubStore) -> some View {
+        modifier(OfflineReconnectInsetModifier(store: store))
+    }
+}

@@ -53,6 +53,7 @@ struct iPadCockpitView: View {
                 .navigationSplitViewColumnWidth(min: 252, ideal: 280, max: 320)
         } content: {
             contentColumn
+                .offlineReconnectInset(store: store)
                 .navigationSplitViewColumnWidth(min: 320, ideal: 368, max: 440)
         } detail: {
             detailColumn
