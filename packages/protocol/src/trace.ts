@@ -1,44 +1,15 @@
 import { z } from "zod";
 import {
+  computeTokenQuadrant,
   SessionEdgeKindSchema,
   SessionStatusSchema,
+  TokenQuadrantSchema,
   ToolCategorySchema,
+  type TokenQuadrant,
 } from "./common.js";
 import { ExternalDelegationRecordSchema } from "./federation.js";
 
-/**
- * Four-quadrant token accounting plus billing-equivalent weighted cost units:
- * `weightedCostUnits = Math.round(uncachedInput * 1.0 + cachedInput * 0.1 + output * 4.0)`.
- */
-export const TokenQuadrantSchema = z.object({
-  grossInput: z.number().int().nonnegative(),
-  cachedInput: z.number().int().nonnegative(),
-  uncachedInput: z.number().int().nonnegative(),
-  output: z.number().int().nonnegative(),
-  weightedCostUnits: z.number().int().nonnegative(),
-});
-export type TokenQuadrant = z.infer<typeof TokenQuadrantSchema>;
-
-export function computeTokenQuadrant(input: {
-  inputTokens: number;
-  cachedTokens: number;
-  outputTokens: number;
-}): TokenQuadrant {
-  const rawIn = Math.max(0, Math.trunc(Number.isFinite(input.inputTokens) ? input.inputTokens : 0));
-  const cachedInput = Math.max(0, Math.trunc(Number.isFinite(input.cachedTokens) ? input.cachedTokens : 0));
-  const output = Math.max(0, Math.trunc(Number.isFinite(input.outputTokens) ? input.outputTokens : 0));
-  // Preserve pre-v0.5.4 compatibility where cached > input meant input stored uncached tokens
-  const grossInput = cachedInput > rawIn ? rawIn + cachedInput : rawIn;
-  const uncachedInput = Math.max(0, grossInput - cachedInput);
-  const weightedCostUnits = Math.round(uncachedInput * 1.0 + cachedInput * 0.1 + output * 4.0);
-  return {
-    grossInput,
-    cachedInput,
-    uncachedInput,
-    output,
-    weightedCostUnits,
-  };
-}
+export { computeTokenQuadrant, TokenQuadrantSchema, type TokenQuadrant };
 
 export const TaskTraceSessionSchema = z.object({
   sessionId: z.string().min(1),
@@ -143,6 +114,7 @@ export const TaskTraceSummarySchema = z.object({
   botCount: z.number().int().nonnegative(),
   sessionCount: z.number().int().nonnegative(),
   delegationCount: z.number().int().nonnegative(),
+  externalDelegationCount: z.number().int().nonnegative().optional(),
   rolloverCount: z.number().int().nonnegative(),
   stepCount: z.number().int().nonnegative(),
   llmMs: z.number().int().nonnegative(),

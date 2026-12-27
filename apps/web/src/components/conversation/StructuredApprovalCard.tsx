@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, ShieldAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, ShieldAlert } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/api.js";
 import type { TurnApprovalItem } from "../../lib/chat-stream.js";
+import { copyTextToClipboard } from "../../lib/platform.js";
 import { highlightApprovalCommandLines } from "./helpers.js";
 
 /**
@@ -83,6 +84,17 @@ export function StructuredApprovalCard({
 
   const isLongCommand = commandLines.length > 10;
   const [cmdExpanded, setCmdExpanded] = useState(!isLongCommand);
+  const [copiedBadgeKey, setCopiedBadgeKey] = useState<string | null>(null);
+
+  const handleCopyBadge = async (key: string, value: string) => {
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
+      setCopiedBadgeKey(key);
+      window.setTimeout(() => {
+        setCopiedBadgeKey((curr) => (curr === key ? null : curr));
+      }, 1400);
+    }
+  };
 
   const visibleRange = useMemo(() => {
     if (cmdExpanded || !isLongCommand) {
@@ -110,19 +122,44 @@ export function StructuredApprovalCard({
         display: "flex",
         flexDirection: "column",
         gap: 8,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13, flexWrap: "wrap" }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          minWidth: 0,
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 7,
+            fontWeight: 600,
+            fontSize: 13,
+            flexWrap: "wrap",
+            minWidth: 0,
+            maxWidth: "100%",
+            flex: "1 1 220px",
+          }}
+        >
           <ShieldAlert
             size={15}
             color={isPending ? (isHardL2 ? "var(--status-danger)" : "var(--status-warn)") : "var(--text-muted)"}
             style={{ flexShrink: 0 }}
           />
-          <span>L2 人工审批 · {approval.toolName}</span>
+          <span style={{ overflowWrap: "anywhere" }}>L2 人工审批 · {approval.toolName}</span>
           <span
             className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}
             data-testid="approval-risk-tier"
+            style={{ flexShrink: 0 }}
             title={
               isHardL2
                 ? "高危必审（Hard L2）：不支持会话/任务树免审缓存，每次执行必须人工确认"
@@ -132,25 +169,89 @@ export function StructuredApprovalCard({
             {isHardL2 ? "高危必审" : "常规审批"}
           </span>
           {approval.matchedRule && (
-            <span className="ui-badge ui-badge-warn mono" title="命中的安全策略规则">
-              {approval.matchedRule}
-            </span>
+            <button
+              type="button"
+              className="ui-badge ui-badge-warn mono"
+              data-testid="approval-matched-rule"
+              title={`命中的安全策略规则（点击复制）：${approval.matchedRule}`}
+              aria-label={`复制安全策略规则 ${approval.matchedRule}`}
+              onClick={() => void handleCopyBadge("rule", approval.matchedRule!)}
+              style={{
+                maxWidth: "100%",
+                minWidth: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                overflow: "hidden",
+                cursor: "pointer",
+                border: "none",
+                verticalAlign: "middle",
+              }}
+            >
+              <span
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {approval.matchedRule}
+              </span>
+              {copiedBadgeKey === "rule" ? (
+                <Check size={10} style={{ flexShrink: 0 }} />
+              ) : (
+                <Copy size={10} style={{ flexShrink: 0, opacity: 0.72 }} />
+              )}
+            </button>
           )}
           {approval.grantScopeHint && (
-            <span
+            <button
+              type="button"
               className="ui-badge mono"
               data-testid="approval-scope-hint"
-              title="授权作用域提示"
-              style={{ fontSize: 10.5 }}
+              title={`授权作用域提示（点击复制）：${approval.grantScopeHint}`}
+              aria-label={`复制授权作用域提示 ${approval.grantScopeHint}`}
+              onClick={() => void handleCopyBadge("scope", approval.grantScopeHint!)}
+              style={{
+                fontSize: 10.5,
+                maxWidth: "100%",
+                minWidth: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                overflow: "hidden",
+                cursor: "pointer",
+                border: "none",
+                verticalAlign: "middle",
+              }}
             >
-              {approval.grantScopeHint}
-            </span>
+              <span
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {approval.grantScopeHint}
+              </span>
+              {copiedBadgeKey === "scope" ? (
+                <Check size={10} style={{ flexShrink: 0 }} />
+              ) : (
+                <Copy size={10} style={{ flexShrink: 0, opacity: 0.72 }} />
+              )}
+            </button>
           )}
         </span>
         {isPending ? (
-          <span className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}>等待确认</span>
+          <span className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`} style={{ flexShrink: 0 }}>
+            等待确认
+          </span>
         ) : (
-          <span className="ui-badge">{decisionLabel}</span>
+          <span className="ui-badge" style={{ flexShrink: 0 }}>
+            {decisionLabel}
+          </span>
         )}
       </div>
 
@@ -308,11 +409,19 @@ export function StructuredApprovalCard({
                 type="button"
                 className="ui-btn ui-btn-sm"
                 data-testid="approval-allow-session-btn"
+                title={
+                  approval.matchedRule
+                    ? `本会话允许同类（${approval.matchedRule}）`
+                    : "本会话允许同类"
+                }
+                style={{ maxWidth: "100%", overflow: "hidden" }}
                 onClick={() => onResolve(approval.approvalId, "allow_session")}
               >
-                {approval.matchedRule
-                  ? `本会话允许同类（${approval.matchedRule}）`
-                  : "本会话允许同类"}
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {approval.matchedRule
+                    ? `本会话允许同类（${approval.matchedRule}）`
+                    : "本会话允许同类"}
+                </span>
               </button>
               <button
                 type="button"

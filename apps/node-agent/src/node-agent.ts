@@ -118,6 +118,7 @@ import { assertPathWithinAllowedRoots } from "./allowed-roots.js";
 import { NodeApprovalGrantStore } from "./approval-grants.js";
 import { validateBrowserUploadFiles } from "./browser-upload-guard.js";
 import { openFileExternally, readFilePreview } from "./file-preview.js";
+import { executeLocalHttpProxy } from "./http-proxy.js";
 import { loadOrCreateNodeIdentity, signNodeChallenge, type NodeIdentity } from "./identity.js";
 import { assertPathNotInReadOnlyRoots } from "./readonly-guard.js";
 import { ThinkingTimer } from "./thinking-timer.js";
@@ -1539,6 +1540,12 @@ export class NodeAgent {
             allowedRoots: this.allowedRoots,
           });
           replyOk(opened);
+          return;
+        }
+
+        case "node.http_proxy": {
+          const proxied = await executeLocalHttpProxy(params);
+          replyOk(proxied);
           return;
         }
 

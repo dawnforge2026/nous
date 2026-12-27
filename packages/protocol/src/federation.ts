@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TokenQuadrantSchema } from "./common.js";
 
 export const EXTERNAL_DELEGATION_TITLE_MAX_CHARS = 240;
 export const EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS = 2000;
@@ -57,6 +58,34 @@ export const FederationHttpUrlSchema = z
     message: "URL must use http:// or https:// scheme and contain no embedded credentials",
   });
 
+export const RemoteSubTraceBotSchema = z.object({
+  botId: z.string().min(1),
+  name: z.string().min(1),
+  nodeName: z.string().min(1).optional(),
+  status: z.string().min(1),
+  stepCount: z.number().int().nonnegative(),
+  tokens: TokenQuadrantSchema,
+  isEntryBot: z.boolean().optional(),
+});
+export type RemoteSubTraceBot = z.infer<typeof RemoteSubTraceBotSchema>;
+
+export const RemoteSubTraceEdgeSchema = z.object({
+  fromBotId: z.string().min(1),
+  toBotId: z.string().min(1),
+  kind: z.enum(["delegation", "fork"]),
+  roundCount: z.number().int().nonnegative(),
+  reportCount: z.number().int().nonnegative().optional(),
+});
+export type RemoteSubTraceEdge = z.infer<typeof RemoteSubTraceEdgeSchema>;
+
+export const RemoteSubTraceSchema = z.object({
+  bots: z.array(RemoteSubTraceBotSchema),
+  edges: z.array(RemoteSubTraceEdgeSchema),
+  tokens: TokenQuadrantSchema.optional(),
+  syncedAt: z.number().int().positive(),
+});
+export type RemoteSubTrace = z.infer<typeof RemoteSubTraceSchema>;
+
 export const ExternalDelegationRecordSchema = z.object({
   id: z.string().min(1),
   parentSessionId: z.string().min(1),
@@ -80,6 +109,8 @@ export const ExternalDelegationRecordSchema = z.object({
   createdAt: z.number().int().positive(),
   updatedAt: z.number().int().positive(),
   completedAt: z.number().int().positive().nullable().optional(),
+  remoteTrace: RemoteSubTraceSchema.optional(),
+  remoteTraceUnavailable: z.boolean().optional(),
 });
 export type ExternalDelegationRecord = z.infer<typeof ExternalDelegationRecordSchema>;
 

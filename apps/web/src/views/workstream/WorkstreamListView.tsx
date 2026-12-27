@@ -261,7 +261,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
 
       {/* Body */}
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
-        <div style={{ maxWidth: 1120, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+        <div className="v2-ws-list-container" data-testid="workstream-list-container">
           {/* Filter Segmented Control + Search Bar */}
           <div
             style={{
@@ -424,13 +424,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
               </div>
             </div>
           ) : (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))",
-                gap: 14,
-              }}
-            >
+            <div className="v2-ws-card-grid" data-testid="workstream-card-grid">
               {filteredWorkstreams.map((ws) => {
                 const isArchived = ws.status === "archived";
                 const phase: WorkstreamPhase = ws.phase ?? "in_progress";

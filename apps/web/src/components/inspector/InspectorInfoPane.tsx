@@ -14,6 +14,7 @@ import {
   type WorkstreamSummary,
 } from "../../lib/api.js";
 import { getSessionDerivedStateMeta } from "../../lib/rollover-chains.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 
 export interface InspectorInfoPaneProps {
@@ -25,10 +26,12 @@ export interface InspectorInfoPaneProps {
   node: NodeSummary | null;
   project: ProjectSummary | null;
   workstreams?: WorkstreamSummary[];
+  linkContext?: ActiveLinkContext;
   onOpenWorkstream?: (workstreamId: string) => void;
   onPromoteToWorkstream?: (session: SessionSummary) => void;
   onRefresh?: () => void;
   onOpenFile: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
   onEditBotKnowledge: (botId: string) => void;
 }
 
@@ -41,10 +44,12 @@ export function InspectorInfoPane({
   node,
   project,
   workstreams = [],
+  linkContext,
   onOpenWorkstream,
   onPromoteToWorkstream,
   onRefresh,
   onOpenFile,
+  onOpenWebPreview,
   onEditBotKnowledge,
 }: InspectorInfoPaneProps) {
   const [soulExpanded, setSoulExpanded] = useState(false);
@@ -295,6 +300,8 @@ export function InspectorInfoPane({
                   eventId={`soul_${bot.id}`}
                   theme={theme}
                   onFileClick={onOpenFile}
+                  onWebPreviewClick={onOpenWebPreview}
+                  linkContext={linkContext}
                 />
               </div>
             )}
@@ -320,6 +327,8 @@ export function InspectorInfoPane({
                   eventId={`inv_${bot.id}`}
                   theme={theme}
                   onFileClick={onOpenFile}
+                  onWebPreviewClick={onOpenWebPreview}
+                  linkContext={linkContext}
                 />
               </div>
             )}

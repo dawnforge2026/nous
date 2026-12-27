@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
 import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
+import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
   buildComposerMentionItems,
@@ -39,8 +40,10 @@ export {
   type SessionPropSyncAction,
 } from "./conversation/helpers.js";
 export {
+  computePrependRestoredScrollTop,
   mergeLiveThinkingSnapshot,
   resolveRunningTurnStartMs,
+  shouldAutoFollowScroll,
 } from "./conversation/useConversationStream.js";
 
 export function ConversationStage({
@@ -125,7 +128,8 @@ export function ConversationStage({
   });
 
   onCleanSessionResetRef.current = () => {
-    actions.clearAllAttachments();
+    // Per-session drafts & objectURLs are preserved in composer-drafts.ts across session switches;
+    // only reset transient rollback-edit overlays when navigating to a different session.
     actions.resetRollbackEditState();
   };
 
@@ -139,6 +143,7 @@ export function ConversationStage({
   );
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const sessionLinkContext = useResolvedLinkContext(hubUrl, node ?? (session.nodeId ? nodeById.get(session.nodeId) ?? null : null), session.nodeId);
   const childSessionById = useMemo(
     () => new Map(stream.delegationChildSessions.map((cs) => [cs.id, cs])),
     [stream.delegationChildSessions],
@@ -258,6 +263,7 @@ export function ConversationStage({
     resolveBotIdForChildReport,
     onOpenInspector,
     onOpenFile: handleOpenFile,
+    linkContext: sessionLinkContext,
     onOpenBrowserTakeover,
     onCopyText: actions.handleCopyText,
     onQuickReply: actions.handleQuickReply,
@@ -389,6 +395,7 @@ export function ConversationStage({
       <ConversationStreamList
         scrollContainerRef={stream.scrollContainerRef}
         onContainerScroll={stream.handleContainerScroll}
+        onUserScrollIntent={stream.handleUserScrollIntent}
         showScrollBottomBtn={stream.showScrollBottomBtn}
         onScrollToBottom={stream.scrollToBottom}
         theme={theme}
@@ -423,6 +430,7 @@ export function ConversationStage({
         liveThinking={stream.effectiveLiveThinking}
         runningElapsedMs={stream.runningElapsedMs}
         onOpenFile={handleOpenFile}
+        linkContext={sessionLinkContext}
         sharedTurnProps={sharedTurnProps}
       />
 
@@ -457,7 +465,9 @@ export function ConversationStage({
         setPromptProgrammatically={actions.setPromptProgrammatically}
         syncTextareaHeight={actions.syncTextareaHeight} textareaRef={actions.textareaRef}
         fileInputRef={actions.fileInputRef} attachments={actions.attachments}
-        onRemoveAttachment={actions.removeAttachmentById} onUploadFiles={actions.handleUploadFiles}
+        onRemoveAttachment={actions.removeAttachmentById}
+        onRetryAttachment={actions.handleRetryAttachment}
+        onUploadFiles={actions.handleUploadFiles}
         onPaste={actions.handlePaste} matchedSlashCommands={actions.matchedSlashCommands}
         showSlashHints={actions.showSlashHints} slashActiveIdx={actions.slashActiveIdx}
         setSlashActiveIdx={actions.setSlashActiveIdx} executeSlashCommand={actions.executeSlashCommand}

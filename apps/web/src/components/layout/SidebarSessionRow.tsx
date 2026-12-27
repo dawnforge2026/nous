@@ -25,6 +25,7 @@ import type {
 } from "../../hooks/useCockpitSessions.js";
 import { getSessionDisplayTitle, type SessionSummary } from "../../lib/api.js";
 import { routeToHash, type MainRoute, type SidebarSection } from "../../lib/app-routing.js";
+import { useHasSessionDraft } from "../../lib/composer-drafts.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
   formatRelativeTime,
@@ -192,6 +193,7 @@ export function SidebarSessionRow({
 }: SidebarSessionRowProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const renameIme = useImeCompositionGuard();
+  const hasDraft = useHasSessionDraft(chain.allIds);
   const sess = chain.latest;
   const title = getSessionDisplayTitle(sess, botName);
   const hasLiveAttention = Boolean(attention && attention.total > 0);
@@ -400,6 +402,25 @@ export function SidebarSessionRow({
                   flexShrink: 0,
                 }}
               >
+                {!active && hasDraft && (
+                  <span
+                    data-testid="sidebar-draft-badge"
+                    className="ui-badge"
+                    style={{
+                      padding: "0 5px",
+                      fontSize: 10,
+                      lineHeight: "16px",
+                      flexShrink: 0,
+                      whiteSpace: "nowrap",
+                      color: "var(--status-warn)",
+                      borderColor: "color-mix(in srgb, var(--status-warn) 38%, var(--border-hairline))",
+                      background: "color-mix(in srgb, var(--status-warn) 10%, transparent)",
+                    }}
+                    title="该会话存在未发送的草稿"
+                  >
+                    草稿
+                  </span>
+                )}
                 {hasLiveAttention && attention ? (
                   <SidebarAttentionBadge
                     attention={attention}

@@ -70,6 +70,7 @@ import {
 } from "../lib/tauri-bridge.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
 import {
@@ -655,8 +656,9 @@ export function SettingsView({
         <span className="ui-badge mono">v{WEB_APP_VERSION}</span>
       </div>
 
-      {/* Modern 2-Column Settings Shell */}
+      {/* Modern 2-Column Settings Shell (unified centered frame across wide monitors) */}
       <div className="v2-settings-shell" data-testid="settings-2col-shell">
+        <div className="v2-settings-frame" data-testid="settings-centered-frame">
         <nav className="v2-settings-nav" aria-label="设置分类导航" data-testid="settings-left-nav">
           {SETTINGS_NAV_SECTIONS.map((sec) => {
             const Icon = sec.icon;
@@ -839,6 +841,9 @@ export function SettingsView({
                   </div>
                 )}
               </section>
+
+              {/* Link Opening Policy & Per-Node VS Code Remote-SSH Host Aliases */}
+              <LinkAndPreviewPrefsCard nodes={nodes} />
             </div>
           </div>
         )}
@@ -1562,6 +1567,7 @@ export function SettingsView({
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

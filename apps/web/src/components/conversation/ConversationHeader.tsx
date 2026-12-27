@@ -20,7 +20,6 @@ import {
   Plus,
   Settings,
   Sparkles,
-  Terminal,
   X,
 } from "lucide-react";
 import { triggerPopoutRouteWindow } from "../../hooks/useCockpitNavigation.js";
@@ -194,13 +193,9 @@ export function ConversationHeader({
       if (evt.defaultPrevented) return;
       const detail = (evt as CustomEvent<InspectorTab | { tab?: InspectorTab }>).detail;
       const tab = typeof detail === "string" ? detail : detail?.tab;
-      if (!tab) return;
+      if (!tab || tab === "terminal") return;
       evt.preventDefault();
-      if (tab === "terminal") {
-        onOpenInspector("terminal", { nodeId: session.nodeId });
-      } else {
-        onOpenInspector(tab);
-      }
+      onOpenInspector(tab);
     };
     window.addEventListener("nous:open-inspector-tab", handler);
     return () => window.removeEventListener("nous:open-inspector-tab", handler);
@@ -829,15 +824,6 @@ export function ConversationHeader({
                     </DropdownMenu.Item>
                   </>
                 )}
-
-                <DropdownMenu.Item
-                  className="radix-menu-item nous-touch-target"
-                  onSelect={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                    <Terminal size={13} /> 打开终端
-                  </span>
-                </DropdownMenu.Item>
 
                 <DropdownMenu.Item
                   className="radix-menu-item nous-touch-target"

@@ -19,6 +19,7 @@ import {
 } from "../../lib/api.js";
 import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import type { LoadedPriorSegment } from "./helpers.js";
 import {
@@ -189,6 +190,7 @@ export interface RolloverDividerMeta {
 export interface ConversationStreamListProps {
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   onContainerScroll: () => void;
+  onUserScrollIntent?: (directionHint?: "up" | "down" | "unknown") => void;
   showScrollBottomBtn: boolean;
   onScrollToBottom: (behavior?: ScrollBehavior) => void;
   theme: "light" | "dark";
@@ -228,6 +230,7 @@ export interface ConversationStreamListProps {
   liveThinking: string;
   runningElapsedMs: number;
   onOpenFile: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
   sharedTurnProps: SharedTurnBlockProps;
   /** Optional initial state for in-conversation Cmd/Ctrl+F find bar (useful for tests). */
   initialFindOpen?: boolean;
@@ -237,6 +240,7 @@ export interface ConversationStreamListProps {
 export function ConversationStreamList({
   scrollContainerRef,
   onContainerScroll,
+  onUserScrollIntent,
   showScrollBottomBtn,
   onScrollToBottom,
   theme,
@@ -271,6 +275,7 @@ export function ConversationStreamList({
   liveThinking,
   runningElapsedMs,
   onOpenFile,
+  linkContext,
   sharedTurnProps,
   initialFindOpen = false,
   initialFindQuery = "",
@@ -532,6 +537,27 @@ export function ConversationStreamList({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        onWheel={(e) => {
+          onUserScrollIntent?.(e.deltaY < 0 ? "up" : e.deltaY > 0 ? "down" : "unknown");
+        }}
+        onTouchMove={() => {
+          onUserScrollIntent?.("unknown");
+        }}
+        onPointerDown={(e) => {
+          // Scrollbar thumb/track drag detection on the container edge
+          const el = e.currentTarget;
+          const rect = el.getBoundingClientRect();
+          if (e.clientX >= rect.right - 20) {
+            onUserScrollIntent?.("unknown");
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {
+            onUserScrollIntent?.("up");
+          } else if (e.key === "PageDown" || e.key === "ArrowDown" || e.key === "End" || e.key === " ") {
+            onUserScrollIntent?.("down");
+          }
+        }}
         className="nous-stage-scroll"
       >
         <div className="nous-stream-column">
@@ -575,6 +601,7 @@ export function ConversationStreamList({
                   {...dividerProps}
                   theme={theme}
                   onOpenFile={onOpenFile}
+                  linkContext={linkContext}
                 />
               );
             })()}
@@ -628,6 +655,7 @@ export function ConversationStreamList({
                   {...dividerProps}
                   theme={theme}
                   onOpenFile={onOpenFile}
+                  linkContext={linkContext}
                 />
               </div>
             );
@@ -848,6 +876,7 @@ export function ConversationStreamList({
                     streaming={true}
                     theme={theme}
                     onFileClick={onOpenFile}
+                    linkContext={linkContext}
                   />
                 </div>
               ) : (
@@ -862,25 +891,12 @@ export function ConversationStreamList({
         </div>
       </div>
 
-      {/* Floating Scroll-to-Bottom Button with soft frosted bottom gradient fade (PR-B-3 #6) */}
+      {/* Floating Scroll-to-Bottom Button with comfortable clearance above SessionPlanBar / bottom dock */}
       {showScrollBottomBtn && (
-        <div
-          style={{
-            position: "absolute",
-            left: 0,
-            right: 0,
-            bottom: 0,
-            padding: "28px 0 12px",
-            display: "flex",
-            justifyContent: "center",
-            background:
-              "linear-gradient(to top, var(--bg-canvas) 48%, color-mix(in srgb, var(--bg-canvas) 75%, transparent) 78%, transparent)",
-            pointerEvents: "none",
-            zIndex: 10,
-          }}
-        >
+        <div className="nous-scroll-bottom-float" data-testid="scroll-to-bottom-wrap">
           <button
             type="button"
+            data-testid="scroll-to-bottom-btn"
             className="ui-btn ui-btn-sm"
             onClick={() => onScrollToBottom("smooth")}
             style={{

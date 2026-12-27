@@ -46,7 +46,7 @@ import { useCockpitSessions } from "./hooks/useCockpitSessions.js";
 import { useCockpitShortcuts } from "./hooks/useCockpitShortcuts.js";
 import { useHubConnection } from "./hooks/useHubConnection.js";
 import { useHubWebSocket } from "./hooks/useHubWebSocket.js";
-import { useThemeAndViewport } from "./hooks/useThemeAndViewport.js";
+import { useMacFullscreen, useThemeAndViewport } from "./hooks/useThemeAndViewport.js";
 
 export type { InspectorOpenContext } from "./components/ConversationStage.js";
 export {
@@ -213,6 +213,7 @@ function AppShell() {
   useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
 
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
+  const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);
   const hasCustomTitlebar = Boolean(conn.desktopInfo?.customTitlebar);
   const hasMacVibrancy = Boolean(conn.desktopInfo?.macVibrancy);
   const toastTopOffset = computeToastTopOffset(hasCustomTitlebar);
@@ -341,6 +342,7 @@ function AppShell() {
       themePref={themePref}
       resolvedTheme={resolvedTheme}
       isMacOverlay={isMacOverlay}
+      isMacFullscreen={isMacFullscreen}
       isMobileViewport={isMobileViewport}
       desktopInfo={conn.desktopInfo}
       localProfiles={conn.localProfiles}
@@ -464,7 +466,9 @@ function AppShell() {
       sessionCheckpointTick={
         cockpit.activeSession ? (ws.sessionCheckpointTickBySession[cockpit.activeSession.id] ?? 0) : 0
       }
-      topBarLeftInset={isMacOverlay && (nav.inspectorMaximized || isMobileViewport) ? 78 : 0}
+      topBarLeftInset={
+        isMacOverlay && !isMacFullscreen && (nav.inspectorMaximized || isMobileViewport) ? 78 : 0
+      }
       isMacOverlay={isMacOverlay}
       childSessions={cockpit.childSessionsForActive}
       activeChildSessionId={nav.inspectorChildSessionId}
@@ -648,7 +652,6 @@ function AppShell() {
         hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
         onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
         onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
-        onOpenTerminal={(t) => { setNeedsYouDrawerOpen(false); nav.openInspector("terminal", { nodeId: t.nodeId, terminalName: t.terminalName, ...(t.cwd ? { worktreePath: t.cwd } : {}) }); }}
         onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
         onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
       />

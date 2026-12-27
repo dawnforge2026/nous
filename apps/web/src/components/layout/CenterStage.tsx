@@ -61,6 +61,7 @@ export interface CenterStageProps {
   themePref: ThemePreference;
   resolvedTheme: ResolvedTheme;
   isMacOverlay: boolean;
+  isMacFullscreen?: boolean;
   isMobileViewport: boolean;
   desktopInfo: DesktopRuntimeInfo | null;
   localProfiles: LocalProfileSummary[];
@@ -165,6 +166,7 @@ export function CenterStage({
   themePref,
   resolvedTheme,
   isMacOverlay,
+  isMacFullscreen = false,
   isMobileViewport,
   desktopInfo,
   localProfiles,
@@ -501,7 +503,7 @@ export function CenterStage({
           {...macDragRegionProps(isMacOverlay)}
           style={{
             background: "var(--bg-sidebar)",
-            paddingLeft: isMacOverlay ? 78 : undefined,
+            paddingLeft: isMacOverlay && !isMacFullscreen ? 78 : undefined,
           }}
         >
           <button
@@ -593,13 +595,6 @@ export function CenterStage({
               void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
             }
             onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
-            onOpenTerminal={(target) =>
-              onOpenInspector("terminal", {
-                nodeId: target.nodeId,
-                terminalName: target.terminalName,
-                ...(target.cwd ? { worktreePath: target.cwd } : {}),
-              })
-            }
             onOpenNodes={() => void onNavigateGuarded({ kind: "nodes" })}
             onOpenObservatory={() => void onNavigateGuarded({ kind: "observatory" })}
             onCreateNewChat={
@@ -975,7 +970,6 @@ export function CenterStage({
             projects={projects}
             isMacOverlay={isMacOverlay}
             topBarLeftInset={centerTopBarLeftInset}
-            onOpenTerminalForNode={(nid) => onOpenInspector("terminal", { nodeId: nid })}
             onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
             onRefreshNodes={onRefreshNodes}
           />

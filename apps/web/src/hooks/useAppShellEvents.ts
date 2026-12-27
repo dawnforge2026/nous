@@ -11,7 +11,6 @@ const VALID_INSPECTOR_TABS: ReadonlySet<InspectorTab> = new Set([
   "child",
   "files",
   "web",
-  "terminal",
   "schedule",
   "info",
 ]);
@@ -24,8 +23,9 @@ export interface ParsedOpenInspectorTabDetail {
 
 /**
  * Normalizes `"nous:open-inspector-tab"` CustomEvent detail payloads.
- * Supports both string shorthand (`"terminal"`) and structured objects
- * (`{ tab: "terminal", toggle?: boolean, ctx?: InspectorOpenContext }`).
+ * Supports both string shorthand (`"files"`) and structured objects
+ * (`{ tab: "files", toggle?: boolean, ctx?: InspectorOpenContext }`).
+ * Legacy `"terminal"` requests are safely ignored (no-op).
  */
 export function parseOpenInspectorTabDetail(detail: unknown): ParsedOpenInspectorTabDetail | null {
   if (typeof detail === "string") {
@@ -46,7 +46,6 @@ export function parseOpenInspectorTabDetail(detail: unknown): ParsedOpenInspecto
       : undefined;
   const inlineCtx: InspectorOpenContext = {};
   if (typeof obj.nodeId === "string" && obj.nodeId) inlineCtx.nodeId = obj.nodeId;
-  if (typeof obj.terminalName === "string" && obj.terminalName) inlineCtx.terminalName = obj.terminalName;
   if (typeof obj.filePath === "string" && obj.filePath) inlineCtx.filePath = obj.filePath;
   if (typeof obj.worktreePath === "string" && obj.worktreePath) inlineCtx.worktreePath = obj.worktreePath;
   if (typeof obj.childSessionId === "string" && obj.childSessionId) inlineCtx.childSessionId = obj.childSessionId;
@@ -96,7 +95,7 @@ export function useAppShellEvents({
   openInspector,
   closeInspectorPanel,
   routeRef,
-  activeSessionNodeId,
+  activeSessionNodeId: _activeSessionNodeId,
   setNeedsYouDrawerOpen,
 }: UseAppShellEventsParams): void {
   useEffect(() => {
@@ -115,11 +114,7 @@ export function useAppShellEvents({
         closeInspectorPanel();
         return;
       }
-      const ctx: InspectorOpenContext | undefined =
-        parsed.tab === "terminal" && !parsed.ctx?.nodeId && activeSessionNodeId
-          ? { ...parsed.ctx, nodeId: activeSessionNodeId }
-          : parsed.ctx;
-      openInspector(parsed.tab, ctx);
+      openInspector(parsed.tab, parsed.ctx);
     };
 
     const onToggleNeedsYouDrawer = (evt: Event) => {
@@ -143,7 +138,6 @@ export function useAppShellEvents({
     openInspector,
     closeInspectorPanel,
     routeRef,
-    activeSessionNodeId,
     setNeedsYouDrawerOpen,
   ]);
 }

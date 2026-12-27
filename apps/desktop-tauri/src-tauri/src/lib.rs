@@ -73,6 +73,12 @@ pub const QUIT_ACK_TIMEOUT_MS: u64 = 1_500;
 pub const FULLSCREEN_EXIT_POLL_INTERVAL_MS: u64 = 40;
 pub const FULLSCREEN_EXIT_TIMEOUT_MS: u64 = 1_500;
 pub const FULLSCREEN_SPACE_SETTLE_DELAY_MS: u64 = 120;
+/// Calibrated macOS traffic-light logical position for our 48px `.nous-topbar`:
+/// `x: 16.0` gives balanced left margin (buttons span ~16..70px, clearing 80px sidebar inset);
+/// `y: 24.0` centers the three dots dead-center vertically inside the 48px topbar midpoint.
+pub const MACOS_TRAFFIC_LIGHT_X: f64 = 16.0;
+pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 24.0;
+pub const FULLSCREEN_CHANGED_EVENT: &str = "nous://fullscreen-changed";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -103,6 +109,7 @@ pub struct DesktopRuntimeInfo {
     pub overlay_titlebar: bool,
     pub custom_titlebar: bool,
     pub mac_vibrancy: bool,
+    pub is_fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,6 +1168,7 @@ pub struct DesktopState {
     is_quitting: AtomicBool,
     hide_seq: AtomicU64,
     mac_vibrancy_active: AtomicBool,
+    fullscreen_by_window: Mutex<HashMap<String, bool>>,
     launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
     test_instance: bool,
@@ -1938,6 +1946,33 @@ pub fn build_drag_hover_dispatch_js(active: bool) -> String {
     )
 }
 
+/// Records a window's fullscreen boolean state and returns `Some(is_fullscreen)` ONLY when the
+/// state changed relative to the previously observed value (defaulting to `false` for new windows),
+/// avoiding noisy duplicate emissions on ordinary `WindowEvent::Resized` ticks.
+pub fn record_window_fullscreen_transition(
+    states: &mut HashMap<String, bool>,
+    label: &str,
+    is_fullscreen: bool,
+) -> Option<bool> {
+    let prev = states.insert(label.to_string(), is_fullscreen).unwrap_or(false);
+    if prev != is_fullscreen {
+        Some(is_fullscreen)
+    } else {
+        None
+    }
+}
+
+/// Builds the browser-side CustomEvent dispatch snippet for `"nous://fullscreen-changed"`.
+pub fn build_fullscreen_changed_dispatch_js(is_fullscreen: bool) -> String {
+    let payload = serde_json::json!({ "isFullscreen": is_fullscreen });
+    let serialized =
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{\"isFullscreen\":false}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
+        FULLSCREEN_CHANGED_EVENT, serialized
+    )
+}
+
 pub fn build_profile_switch_dispatch_js(profile: &str, hub_url: &str) -> String {
     let payload = serde_json::json!({ "profile": profile, "hubUrl": hub_url });
     let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
@@ -2605,7 +2640,7 @@ fn launch_local_file_in_app_blocking(
 }
 
 #[tauri::command]
-fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
+fn get_desktop_info(window: Window, state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
     let profile = state
         .profile
         .lock()
@@ -2626,6 +2661,10 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
     let chrome_flags = desktop_chrome_flags_for_os(std::env::consts::OS);
     let mac_vibrancy = chrome_flags.mac_vibrancy_supported
         && state.mac_vibrancy_active.load(Ordering::SeqCst);
+    let is_fullscreen = window.is_fullscreen().unwrap_or(false);
+    if let Ok(mut map) = state.fullscreen_by_window.lock() {
+        map.insert(window.label().to_string(), is_fullscreen);
+    }
 
     DesktopRuntimeInfo {
         platform: std::env::consts::OS.to_string(),
@@ -2638,7 +2677,13 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         overlay_titlebar: chrome_flags.overlay_titlebar,
         custom_titlebar: chrome_flags.custom_titlebar,
         mac_vibrancy,
+        is_fullscreen,
     }
+}
+
+#[tauri::command]
+fn get_window_fullscreen_state(window: Window) -> bool {
+    window.is_fullscreen().unwrap_or(false)
 }
 
 #[tauri::command]
@@ -2791,7 +2836,10 @@ fn open_route_window(
         builder = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
-            .traffic_light_position(tauri::Position::Logical(LogicalPosition::new(14.0, 18.0)));
+            .traffic_light_position(tauri::Position::Logical(LogicalPosition::new(
+                MACOS_TRAFFIC_LIGHT_X,
+                MACOS_TRAFFIC_LIGHT_Y,
+            )));
         if !test_instance {
             builder = builder.transparent(true);
         }
@@ -4470,6 +4518,7 @@ pub fn run() {
             is_quitting: AtomicBool::new(false),
             hide_seq: AtomicU64::new(0),
             mac_vibrancy_active: AtomicBool::new(false),
+            fullscreen_by_window: Mutex::new(HashMap::new()),
             launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
             test_instance,
@@ -4479,6 +4528,7 @@ pub fn run() {
         .manage(QuitGuardState::new())
         .invoke_handler(tauri::generate_handler![
             get_desktop_info,
+            get_window_fullscreen_state,
             window_minimize,
             window_toggle_maximize,
             window_close,
@@ -4667,6 +4717,31 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            // Detect macOS/cross-OS fullscreen transitions on resize and notify the window webview
+            // so macOS Overlay titlebar clearance smoothly collapses from 80px to 12px in fullscreen.
+            WindowEvent::Resized(_) => {
+                let is_fs = window.is_fullscreen().unwrap_or(false);
+                let app = window.app_handle();
+                let transitioned = app
+                    .try_state::<DesktopState>()
+                    .and_then(|s| s.fullscreen_by_window.lock().ok().map(|mut map| {
+                        record_window_fullscreen_transition(&mut map, window.label(), is_fs)
+                    }))
+                    .flatten();
+                if let Some(next_fs) = transitioned {
+                    let _ = window.emit(FULLSCREEN_CHANGED_EVENT, next_fs);
+                    if let Some(webview) = app.get_webview(window.label()) {
+                        let _ = webview.eval(&build_fullscreen_changed_dispatch_js(next_fs));
+                    }
+                }
+            }
+            WindowEvent::Destroyed => {
+                if let Some(state) = window.app_handle().try_state::<DesktopState>() {
+                    if let Ok(mut map) = state.fullscreen_by_window.lock() {
+                        map.remove(window.label());
+                    }
+                }
+            }
             // Sync keyboard focus directly into WebView2 when the Windows window becomes active
             // so global shortcuts (`Ctrl+K`, `Ctrl+B`, `Ctrl+,`) fire on the first keypress.
             #[cfg(target_os = "windows")]
@@ -6372,5 +6447,55 @@ mod tests {
         let effects = build_macos_sidebar_effects();
         assert_eq!(effects.effects, vec![Effect::Sidebar]);
         assert_eq!(effects.state, Some(EffectState::FollowsWindowActiveState));
+    }
+
+    #[test]
+    fn calibrates_macos_traffic_lights_and_tracks_fullscreen_transitions() {
+        // Calibrated traffic light position for 48px topbar (x=16, y=24) must match tauri.conf.json
+        assert_eq!(MACOS_TRAFFIC_LIGHT_X, 16.0);
+        assert_eq!(MACOS_TRAFFIC_LIGHT_Y, 24.0);
+        let conf_raw = include_str!("../tauri.conf.json");
+        let conf: Value = serde_json::from_str(conf_raw).expect("valid tauri.conf.json");
+        let tlp = &conf["app"]["windows"][0]["trafficLightPosition"];
+        assert_eq!(tlp["x"].as_f64(), Some(MACOS_TRAFFIC_LIGHT_X));
+        assert_eq!(tlp["y"].as_f64(), Some(MACOS_TRAFFIC_LIGHT_Y));
+
+        // DesktopRuntimeInfo serializes camelCase `isFullscreen`
+        let info = DesktopRuntimeInfo {
+            platform: "macos".to_string(),
+            hostname: Some("mac-test".to_string()),
+            profile: "work".to_string(),
+            tauri_version: "0.9.0".to_string(),
+            hub_url: "http://127.0.0.1:8787".to_string(),
+            updater_endpoint: None,
+            available_profiles: vec![],
+            overlay_titlebar: true,
+            custom_titlebar: false,
+            mac_vibrancy: true,
+            is_fullscreen: true,
+        };
+        let serialized = serde_json::to_value(&info).expect("serialize DesktopRuntimeInfo");
+        assert_eq!(serialized["isFullscreen"], serde_json::json!(true));
+
+        // Fullscreen state transition deduplication on WindowEvent::Resized
+        let mut states = HashMap::new();
+        assert_eq!(record_window_fullscreen_transition(&mut states, "main", false), None);
+        assert_eq!(
+            record_window_fullscreen_transition(&mut states, "main", true),
+            Some(true)
+        );
+        assert_eq!(record_window_fullscreen_transition(&mut states, "main", true), None);
+        assert_eq!(
+            record_window_fullscreen_transition(&mut states, "main", false),
+            Some(false)
+        );
+        assert_eq!(record_window_fullscreen_transition(&mut states, "main", false), None);
+
+        // Fullscreen CustomEvent dispatch snippet targets `nous://fullscreen-changed`
+        let js_enter = build_fullscreen_changed_dispatch_js(true);
+        assert!(js_enter.contains(FULLSCREEN_CHANGED_EVENT));
+        assert!(js_enter.contains("\"isFullscreen\":true"));
+        let js_exit = build_fullscreen_changed_dispatch_js(false);
+        assert!(js_exit.contains("\"isFullscreen\":false"));
     }
 }

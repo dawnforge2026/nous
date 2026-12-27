@@ -43,6 +43,7 @@ import {
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import { DecisionCard } from "../DecisionCard.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
   canForkSessionAtTurn,
@@ -75,6 +76,7 @@ export function CollapsibleUserMessageBody({
   renderAsMarkdown,
   defaultCollapsedIfLong,
   onOpenFile,
+  linkContext,
 }: {
   body: string;
   eventId: string;
@@ -82,6 +84,7 @@ export function CollapsibleUserMessageBody({
   renderAsMarkdown: boolean;
   defaultCollapsedIfLong: boolean;
   onOpenFile?: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
 }) {
   const lineCount = useMemo(() => {
     const lines = body.replace(/\r\n/g, "\n").split("\n");
@@ -117,6 +120,7 @@ export function CollapsibleUserMessageBody({
               eventId={`u_md_${eventId}`}
               theme={theme}
               onFileClick={onOpenFile}
+              linkContext={linkContext}
             />
           </div>
         ) : (
@@ -244,6 +248,7 @@ export interface ConversationTurnBlockProps {
   resolveBotIdForChildReport: (rep: GroupedChildReport) => string | undefined;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onOpenFile: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onCopyText: (key: string, text: string) => Promise<void>;
   onQuickReply: (optionText: string) => Promise<void>;
@@ -306,6 +311,7 @@ export function ConversationTurnBlock({
   resolveBotIdForChildReport,
   onOpenInspector,
   onOpenFile,
+  linkContext,
   onOpenBrowserTakeover,
   onCopyText,
   onQuickReply,
@@ -470,6 +476,7 @@ export function ConversationTurnBlock({
               })
             }
             onOpenFile={onOpenFile}
+            linkContext={linkContext}
           />
         );
       })}
@@ -529,6 +536,7 @@ export function ConversationTurnBlock({
             renderAsMarkdown={shouldRenderUserAsMarkdown}
             defaultCollapsedIfLong={shouldCollapseUserBubble}
             onOpenFile={onOpenFile}
+            linkContext={linkContext}
           />
           {parsedChannel.bridgeContext && (
             <ChannelBridgeContextToggle context={parsedChannel.bridgeContext} />
@@ -833,6 +841,7 @@ export function ConversationTurnBlock({
                     eventId={`narr_${block.segment.id}`}
                     theme={theme}
                     onFileClick={onOpenFile}
+                    linkContext={linkContext}
                   />
                 </div>
               </div>
@@ -1013,6 +1022,7 @@ export function ConversationTurnBlock({
                   streaming={true}
                   theme={theme}
                   onFileClick={onOpenFile}
+                  linkContext={linkContext}
                 />
               </div>
             ) : (
@@ -1077,6 +1087,7 @@ export function ConversationTurnBlock({
                   eventId={turn.assistantFinal.eventId}
                   theme={theme}
                   onFileClick={onOpenFile}
+                  linkContext={linkContext}
                 />
               </div>
 

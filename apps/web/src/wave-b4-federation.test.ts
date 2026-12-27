@@ -129,7 +129,7 @@ describe("@nous/web Wave B4: TaskCollaborationGraph Federation Domain Frame & Ex
     expect(getExternalDelegationStatusMeta("failed").label).toBe("失败");
   });
 
-  it("computes deterministic federation domain frame layouts and dashed edges in compact and expanded modes", () => {
+  it("computes deterministic layered federated Bot nodes and dashed federation edges in compact and expanded modes", () => {
     const delegations: ExternalDelegationRecord[] = [
       {
         id: "extdel_1",
@@ -174,26 +174,31 @@ describe("@nous/web Wave B4: TaskCollaborationGraph Federation Domain Frame & Ex
     const trace = makeFederatedTrace(delegations);
 
     const compact = computeCollaborationGraphLayout(trace, "compact", 360);
-    expect(compact.federationDomains).toHaveLength(1);
-    expect(compact.federationDomains[0]!.targetHubLabel).toBe("Maintainer Hub");
-    expect(compact.externalNodes).toHaveLength(2);
-    expect(compact.federationEdges).toHaveLength(1);
-    expect(compact.federationEdges[0]!.delegationCount).toBe(2);
-    expect(compact.federationDomains[0]!.y).toBeGreaterThan(
-      compact.hosts[0]!.y + compact.hosts[0]!.height,
-    );
+    expect(compact.layers.map((l) => l.depth)).toEqual([0, 1]);
+    expect(compact.federatedGroups).toHaveLength(2);
+    const compactFedNodes = compact.nodes.filter((n) => n.kind === "federated");
+    const compactFedEdges = compact.edges.filter((e) => e.edgeKind === "federation");
+    expect(compactFedNodes).toHaveLength(2);
+    expect(compactFedEdges).toHaveLength(2);
+    const compactRoot = compact.nodes.find((n) => n.kind === "local")!;
+    for (const fn of compactFedNodes) {
+      expect(fn.y).toBeGreaterThan(compactRoot.y + compactRoot.height);
+    }
 
     const expanded = computeCollaborationGraphLayout(trace, "expanded", 720);
-    expect(expanded.federationDomains).toHaveLength(1);
-    expect(expanded.externalNodes).toHaveLength(2);
-    // In expanded mode with 2 external nodes, cards sit side-by-side on the same row
-    expect(expanded.externalNodes[0]!.y).toBe(expanded.externalNodes[1]!.y);
-    expect(expanded.externalNodes[1]!.x).toBeGreaterThan(
-      expanded.externalNodes[0]!.x + expanded.externalNodes[0]!.width,
-    );
+    expect(expanded.layers.map((l) => l.depth)).toEqual([0, 1]);
+    const expRoot = expanded.nodes.find((n) => n.kind === "local")!;
+    const expFedNodes = expanded.nodes.filter((n) => n.kind === "federated");
+    expect(expFedNodes).toHaveLength(2);
+    // In expanded mode, federated L1 bots sit in the L1 column right of L0 Root
+    for (const fn of expFedNodes) {
+      expect(fn.x).toBeGreaterThan(expRoot.x + expRoot.width);
+    }
+    expect(expFedNodes[0]!.x).toBe(expFedNodes[1]!.x);
+    expect(expFedNodes[1]!.y).toBeGreaterThan(expFedNodes[0]!.y + expFedNodes[0]!.height);
   });
 
-  it("renders dashed federation domain frame, external session cards with status/steps/branch/PR/safe jump links, and inspector header badge", () => {
+  it("renders aggregated federated Bot cards with hub pills, statuses, step counts, and inspector header badge", () => {
     const delegations: ExternalDelegationRecord[] = [
       {
         id: "extdel_run",
@@ -266,33 +271,27 @@ describe("@nous/web Wave B4: TaskCollaborationGraph Federation Domain Frame & Ex
       }),
     );
 
-    // Dashed federation domain frames & headers
-    expect(graphHtml).toContain("nous-trace-federation-domain");
-    expect(graphHtml).toContain("1.5px dashed #d97706");
-    expect(graphHtml).toContain("联邦外部域 · Maintainer Hub");
-    expect(graphHtml).toContain("联邦外部域 · Sandbox Hub");
+    // Aggregated federated Bot cards & hub pills + federation edges
+    expect(graphHtml).toContain("nous-trace-external-node");
+    expect(graphHtml).toContain('data-node-kind="federated"');
+    expect(graphHtml).toContain("Maintainer Hub");
+    expect(graphHtml).toContain("Sandbox Hub");
     expect(graphHtml).toContain('data-edge-kind="federation"');
 
-    // External card details: bot names, titles, statuses, step counts, branch & PR chips
+    // Federated bot names, statuses, step counts
     expect(graphHtml).toContain("MaintainerBot");
-    expect(graphHtml).toContain("Build federation tracking");
     expect(graphHtml).toContain("运行中");
     expect(graphHtml).toContain("7 步");
-    expect(graphHtml).toContain("feat/cross-hub-federation-delegation");
 
     expect(graphHtml).toContain("ReviewBot");
-    expect(graphHtml).toContain("Audit security invariants");
     expect(graphHtml).toContain("已完成");
     expect(graphHtml).toContain("14 步");
-    expect(graphHtml).toContain("PR #42");
 
     expect(graphHtml).toContain("CanaryBot");
     expect(graphHtml).toContain("失败");
     expect(graphHtml).toContain("3 步");
 
-    // Safe jump link rendered; unsafe javascript: URL never rendered
-    expect(graphHtml).toContain("打开远端会话");
-    expect(graphHtml).toContain("https://maintainer.example.com/#/session/sess_remote_1");
+    // Unsafe javascript: URL never rendered
     expect(graphHtml).not.toContain("javascript:alert");
 
     // InspectorCollaborationPanel shows header federation pill & renders graph cleanly
@@ -319,6 +318,7 @@ describe("@nous/web Wave B4: TaskCollaborationGraph Federation Domain Frame & Ex
       }),
     );
     expect(panelHtml).toContain("联邦 3 · 1 运行中");
-    expect(panelHtml).toContain("联邦外部域 · Maintainer Hub");
+    expect(panelHtml).toContain("Maintainer Hub");
+    expect(panelHtml).toContain("Sandbox Hub");
   });
 });

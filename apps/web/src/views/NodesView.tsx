@@ -40,7 +40,7 @@ export interface NodesViewProps {
   isMacOverlay?: boolean;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
-  onOpenTerminalForNode: (nodeId: string) => void;
+  onOpenTerminalForNode?: (nodeId: string) => void;
   onOpenProject?: (projectId: string) => void;
   onRefreshNodes?: () => void;
 }
@@ -356,15 +356,17 @@ export function NodesView({
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-xs"
-                        disabled={!online}
-                        onClick={() => onOpenTerminalForNode(node.id)}
-                      >
-                        <Terminal size={12} />
-                        <span>终端</span>
-                      </button>
+                      {onOpenTerminalForNode && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          disabled={!online}
+                          onClick={() => onOpenTerminalForNode(node.id)}
+                        >
+                          <Terminal size={12} />
+                          <span>终端</span>
+                        </button>
+                      )}
                       {!online && (
                         <button
                           type="button"

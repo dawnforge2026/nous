@@ -412,7 +412,7 @@ describe("@nous/web UI v2 Wave 2: Dual-Pane Split View, Multi-Window & Visual Po
     expect(html).toContain(">协作<");
     expect(html).toContain(">13<");
     expect(html).toContain(">预览<");
-    expect(html).toContain(">终端<");
+    expect(html).not.toContain(">终端<");
     expect(html).toContain(">定时<");
 
     const css = readFileSync(join(SRC_ROOT, "styles", "split-view-v2.css"), "utf8");

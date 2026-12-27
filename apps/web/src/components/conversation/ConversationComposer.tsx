@@ -16,16 +16,22 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   FileCode2,
   FolderKanban,
   GitBranch,
+  Loader2,
   OctagonX,
+  Paperclip,
   Plus,
   RotateCcw,
   Server,
   Shield,
   X,
   Zap,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import {
   formatNodeDisplay,
@@ -49,7 +55,12 @@ import {
   type RollbackEditSession,
   type RollbackOnlyPlan,
 } from "../../lib/rollback-ux.js";
-import { PERMISSION_RANK, type PendingAttachment } from "./helpers.js";
+import {
+  formatAttachmentBytes,
+  isImageAttachment,
+  PERMISSION_RANK,
+  type PendingAttachment,
+} from "./helpers.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
@@ -250,6 +261,7 @@ export interface ConversationComposerProps {
   fileInputRef: RefObject<HTMLInputElement | null>;
   attachments: PendingAttachment[];
   onRemoveAttachment: (id: string) => void;
+  onRetryAttachment?: (id: string) => void;
   onUploadFiles: (files: FileList | File[]) => Promise<void>;
   onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
   matchedSlashCommands: ReadonlyArray<{ readonly cmd: string; readonly desc: string }>;
@@ -276,6 +288,8 @@ export interface ConversationComposerProps {
   mentionItems?: readonly ComposerMentionItem[];
   /** Optional empty-composer `ArrowUp` quick-edit handler for the latest user turn. */
   onQuickEditLastTurn?: () => void;
+  /** Optional initial image attachment ID to open in Lightbox (useful for deterministic tests). */
+  initialLightboxAttachmentId?: string | null;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
@@ -293,6 +307,7 @@ export function ConversationComposer({
   fileInputRef,
   attachments,
   onRemoveAttachment,
+  onRetryAttachment,
   onUploadFiles,
   onPaste,
   matchedSlashCommands,
@@ -317,6 +332,7 @@ export function ConversationComposer({
   isMac,
   mentionItems = [],
   onQuickEditLastTurn,
+  initialLightboxAttachmentId = null,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -391,6 +407,55 @@ export function ConversationComposer({
     }
   };
 
+  // Image Attachment Lightbox state (zoom + multi-image prev/next + Esc/backdrop close)
+  const [lightboxId, setLightboxId] = useState<string | null>(initialLightboxAttachmentId);
+  const [lightboxZoom, setLightboxZoom] = useState<number>(1);
+  const imageAttachments = useMemo(
+    () => attachments.filter((att) => isImageAttachment(att) && Boolean(att.previewUrl)),
+    [attachments],
+  );
+  const activeLightboxIdx = useMemo(
+    () => (lightboxId ? imageAttachments.findIndex((a) => a.id === lightboxId) : -1),
+    [imageAttachments, lightboxId],
+  );
+  const activeLightboxItem =
+    activeLightboxIdx >= 0 ? (imageAttachments[activeLightboxIdx] ?? null) : null;
+
+  useEffect(() => {
+    if (lightboxId && activeLightboxIdx < 0) {
+      setLightboxId(null);
+      setLightboxZoom(1);
+    }
+  }, [lightboxId, activeLightboxIdx]);
+
+  useEffect(() => {
+    if (!activeLightboxItem || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft" && imageAttachments.length > 1) {
+        e.preventDefault();
+        const prevIdx = (activeLightboxIdx - 1 + imageAttachments.length) % imageAttachments.length;
+        setLightboxId(imageAttachments[prevIdx]!.id);
+        setLightboxZoom(1);
+      } else if (e.key === "ArrowRight" && imageAttachments.length > 1) {
+        e.preventDefault();
+        const nextIdx = (activeLightboxIdx + 1) % imageAttachments.length;
+        setLightboxId(imageAttachments[nextIdx]!.id);
+        setLightboxZoom(1);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        setLightboxZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))));
+      } else if (e.key === "-") {
+        e.preventDefault();
+        setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))));
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setLightboxZoom(1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeLightboxItem, activeLightboxIdx, imageAttachments]);
+
   const shortcutLabels = formatSendShortcutLabels(activeSendShortcut, isMac);
   const hasStashedDraft = Boolean(
     rollbackEdit &&
@@ -412,7 +477,7 @@ export function ConversationComposer({
 
   return (
     <div className="nous-composer-container" style={{ padding: "6px 16px 14px", flexShrink: 0 }}>
-      <div style={{ maxWidth: 780, margin: "0 auto", position: "relative" }}>
+      <div className="nous-composer-inner">
         {/* Slash Command Keyboard-Navigable Menu (P1-08) */}
         {showSlashHints && (
           <div
@@ -574,57 +639,138 @@ export function ConversationComposer({
           data-rollback-edit={isRollbackEdit ? "true" : "false"}
           data-send-shortcut={activeSendShortcut}
         >
-          {/* Attachment Chips */}
+          {/* Attachment Strip: 64x64 Image Thumbnail Cards + Compact File Chips */}
           {attachments.length > 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {attachments.map((att) => (
-                <div
-                  key={att.id}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    padding: "3px 8px",
-                    borderRadius: 7,
-                    border: "1px solid var(--border-hairline)",
-                    background: "var(--bg-subtle)",
-                    fontSize: 12,
-                  }}
-                >
-                  {att.previewUrl && (
-                    <img
-                      src={att.previewUrl}
-                      alt={att.label}
-                      style={{ width: 20, height: 20, objectFit: "cover", borderRadius: 4 }}
-                    />
-                  )}
-                  <span
-                    style={{
-                      maxWidth: 180,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
+            <div className="nous-composer-attachments-strip" data-testid="composer-attachments-strip">
+              {attachments.map((att) => {
+                const status = att.status ?? "ready";
+                const showThumb = isImageAttachment(att) && Boolean(att.previewUrl);
+                if (showThumb) {
+                  return (
+                    <div
+                      key={att.id}
+                      className="nous-composer-thumb-card"
+                      data-testid="composer-image-thumb"
+                      data-attachment-id={att.id}
+                      data-upload-status={status}
+                    >
+                      <button
+                        type="button"
+                        className="nous-composer-thumb-trigger"
+                        data-testid="composer-image-thumb-btn"
+                        title={`点击预览 ${att.label}${att.byteSize ? ` (${formatAttachmentBytes(att.byteSize)})` : ""}`}
+                        aria-label={`预览图片 ${att.label}`}
+                        onClick={() => {
+                          setLightboxId(att.id);
+                          setLightboxZoom(1);
+                        }}
+                      >
+                        <img
+                          src={att.previewUrl}
+                          alt={att.label}
+                          className="nous-composer-thumb-img"
+                        />
+                        {status === "uploading" && (
+                          <span
+                            className="nous-composer-thumb-uploading"
+                            data-testid="composer-thumb-uploading-ring"
+                            aria-label="正在上传图片"
+                          >
+                            <Loader2 size={18} className="animate-spin" />
+                          </span>
+                        )}
+                      </button>
+
+                      {status === "error" && (
+                        <button
+                          type="button"
+                          className="nous-composer-thumb-error-bar"
+                          data-testid="composer-attachment-retry-btn"
+                          title={att.errorMessage || "上传失败，点击重试"}
+                          aria-label={`重试上传 ${att.label}`}
+                          onClick={() => onRetryAttachment?.(att.id)}
+                        >
+                          <RotateCcw size={13} />
+                          <span>重试</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="nous-composer-thumb-remove"
+                        data-testid="composer-attachment-remove-btn"
+                        onClick={() => onRemoveAttachment(att.id)}
+                        aria-label={`移除附件 ${att.label}`}
+                        title="移除附件"
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={att.id}
+                    className="nous-composer-file-chip"
+                    data-testid="composer-file-chip"
+                    data-attachment-id={att.id}
+                    data-upload-status={status}
+                    title={att.errorMessage || att.localPath || att.label}
                   >
-                    {att.label}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveAttachment(att.id)}
-                    aria-label={`移除附件 ${att.label}`}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      padding: 0,
-                      cursor: "pointer",
-                      color: "var(--text-muted)",
-                      display: "inline-flex",
-                    }}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ))}
+                    {status === "uploading" ? (
+                      <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    ) : (
+                      <Paperclip size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    )}
+                    <span
+                      style={{
+                        maxWidth: 168,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {att.label}
+                    </span>
+                    {status === "error" && onRetryAttachment && (
+                      <button
+                        type="button"
+                        data-testid="composer-attachment-retry-btn"
+                        onClick={() => onRetryAttachment(att.id)}
+                        aria-label={`重试上传 ${att.label}`}
+                        title={att.errorMessage || "上传失败，点击重试"}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          cursor: "pointer",
+                          color: "var(--status-danger)",
+                          display: "inline-flex",
+                        }}
+                      >
+                        <RotateCcw size={12} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="composer-attachment-remove-btn"
+                      onClick={() => onRemoveAttachment(att.id)}
+                      aria-label={`移除附件 ${att.label}`}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        cursor: "pointer",
+                        color: "var(--text-muted)",
+                        display: "inline-flex",
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -1039,6 +1185,145 @@ export function ConversationComposer({
           </div>
         </div>
       </div>
+
+      {/* Pending Image Attachment Full-Screen Preview Lightbox */}
+      <Dialog.Root
+        open={Boolean(activeLightboxItem)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setLightboxId(null);
+            setLightboxZoom(1);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay
+            className="nous-lightbox-overlay"
+            data-testid="composer-lightbox-overlay"
+          />
+          <Dialog.Content
+            className="nous-lightbox-content"
+            data-testid="composer-image-lightbox"
+            aria-describedby={undefined}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setLightboxId(null);
+                setLightboxZoom(1);
+              }
+            }}
+          >
+            {activeLightboxItem && (
+              <>
+                <Dialog.Title style={{ position: "absolute", width: 1, height: 1, overflow: "hidden" }}>
+                  图片预览 · {activeLightboxItem.label}
+                </Dialog.Title>
+                <div className="nous-lightbox-stage">
+                  <img
+                    src={activeLightboxItem.previewUrl}
+                    alt={activeLightboxItem.label}
+                    className="nous-lightbox-img"
+                    data-testid="composer-lightbox-image"
+                    style={{ transform: `scale(${lightboxZoom})` }}
+                  />
+                </div>
+                <div className="nous-lightbox-bar" data-testid="composer-lightbox-controls">
+                  {imageAttachments.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        className="nous-lightbox-btn"
+                        data-testid="composer-lightbox-prev"
+                        aria-label="上一张图片"
+                        onClick={() => {
+                          const prevIdx =
+                            (activeLightboxIdx - 1 + imageAttachments.length) % imageAttachments.length;
+                          setLightboxId(imageAttachments[prevIdx]!.id);
+                          setLightboxZoom(1);
+                        }}
+                      >
+                        <ChevronLeft size={14} />
+                      </button>
+                      <span className="mono" style={{ fontSize: 11, opacity: 0.85 }}>
+                        {activeLightboxIdx + 1} / {imageAttachments.length}
+                      </span>
+                      <button
+                        type="button"
+                        className="nous-lightbox-btn"
+                        data-testid="composer-lightbox-next"
+                        aria-label="下一张图片"
+                        onClick={() => {
+                          const nextIdx = (activeLightboxIdx + 1) % imageAttachments.length;
+                          setLightboxId(imageAttachments[nextIdx]!.id);
+                          setLightboxZoom(1);
+                        }}
+                      >
+                        <ChevronRight size={14} />
+                      </button>
+                    </>
+                  )}
+                  <span
+                    data-testid="composer-lightbox-caption"
+                    style={{
+                      maxWidth: 260,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      fontWeight: 500,
+                    }}
+                    title={activeLightboxItem.label}
+                  >
+                    {activeLightboxItem.label}
+                  </span>
+                  {typeof activeLightboxItem.byteSize === "number" && activeLightboxItem.byteSize > 0 && (
+                    <span className="mono" style={{ fontSize: 11, opacity: 0.72 }}>
+                      {formatAttachmentBytes(activeLightboxItem.byteSize)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="nous-lightbox-btn"
+                    data-testid="composer-lightbox-zoom-out"
+                    aria-label="缩小"
+                    disabled={lightboxZoom <= 0.5}
+                    onClick={() => setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                  >
+                    <ZoomOut size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="nous-lightbox-btn mono"
+                    data-testid="composer-lightbox-zoom-reset"
+                    aria-label="重置缩放"
+                    onClick={() => setLightboxZoom(1)}
+                  >
+                    {Math.round(lightboxZoom * 100)}%
+                  </button>
+                  <button
+                    type="button"
+                    className="nous-lightbox-btn"
+                    data-testid="composer-lightbox-zoom-in"
+                    aria-label="放大"
+                    disabled={lightboxZoom >= 3}
+                    onClick={() => setLightboxZoom((z) => Math.min(3, Number((z + 0.25).toFixed(2))))}
+                  >
+                    <ZoomIn size={13} />
+                  </button>
+                  <Dialog.Close asChild>
+                    <button
+                      type="button"
+                      className="nous-lightbox-btn"
+                      data-testid="composer-lightbox-close"
+                      aria-label="关闭预览"
+                    >
+                      <X size={13} />
+                    </button>
+                  </Dialog.Close>
+                </div>
+              </>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

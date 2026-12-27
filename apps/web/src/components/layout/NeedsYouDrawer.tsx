@@ -294,7 +294,7 @@ export function NeedsYouDrawer({
   initialFilter = "all",
   onOpenSession,
   onOpenBrowserTakeover,
-  onOpenTerminal,
+  onOpenTerminal: _onOpenTerminal,
   onOpenNodes,
   onRefresh,
   onResolveApproval,
@@ -1119,24 +1119,6 @@ export function NeedsYouDrawer({
                           {nodeLabel}
                         </span>
                       </div>
-                      {onOpenTerminal && (
-                        <button
-                          type="button"
-                          className="ui-btn ui-btn-ghost ui-btn-xs"
-                          onClick={() => {
-                            onClose();
-                            onOpenTerminal({
-                              nodeId: item.nodeId,
-                              terminalName: terminalLabel,
-                              terminalAddress: item.terminalAddress,
-                              cwd: item.cwd,
-                            });
-                          }}
-                        >
-                          <Terminal size={11} />
-                          <span>跳入终端</span>
-                        </button>
-                      )}
                     </div>
 
                     {item.snippet && (

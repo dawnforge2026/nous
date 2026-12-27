@@ -29,7 +29,6 @@ export type CockpitShortcutIntent =
   | "reload_data"
   | "history_back"
   | "history_forward"
-  | "open_terminal"
   | "toggle_shortcut_cheatsheet"
   | null;
 
@@ -98,7 +97,6 @@ export function classifyCockpitShortcut(
   if (keyLower === "k" && !e.shiftKey) return "toggle_cmdk";
   if (keyLower === "b" && !e.shiftKey) return "toggle_sidebar";
   if (e.key === "," && !e.shiftKey) return "open_settings";
-  if (keyLower === "j" && !e.shiftKey) return "open_terminal";
 
   if ((e.key === "[" || e.code === "BracketLeft") && !e.shiftKey) {
     return ctx.isEditable ? null : "history_back";
@@ -322,15 +320,6 @@ export function useCockpitShortcuts({
         }
       } else if (intent === "toggle_inspector") {
         toggleInspectorSmart();
-      } else if (intent === "open_terminal") {
-        const evt = new CustomEvent("nous:open-inspector-tab", {
-          detail: { tab: "terminal", toggle: true },
-          cancelable: true,
-        });
-        window.dispatchEvent(evt);
-        if (!evt.defaultPrevented) {
-          toggleInspectorSmart();
-        }
       } else if (intent === "history_back") {
         window.history.back();
       } else if (intent === "history_forward") {

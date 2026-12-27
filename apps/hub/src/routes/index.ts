@@ -16,6 +16,10 @@ import {
 import { registerHookRoutes } from "./hooks.js";
 import { registerKnowledgeRoutes } from "./knowledge.js";
 import { registerMiddlewareAndPreAuthRoutes } from "./middleware.js";
+import {
+  registerNodeProxyControlRoutes,
+  registerNodeProxyDataRoutes,
+} from "./node-proxy.js";
 import { registerNodeRoutes } from "./nodes.js";
 import { registerObservatoryRoutes } from "./observatory.js";
 import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js";
@@ -34,9 +38,11 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   const app = new Hono();
 
   registerFederationCallbackRoute(app, ctx);
+  registerNodeProxyDataRoutes(app, ctx);
   registerMiddlewareAndPreAuthRoutes(app, ctx);
   registerHealthBootstrapRoutes(app, ctx);
   registerNodeRoutes(app, ctx);
+  registerNodeProxyControlRoutes(app, ctx);
   registerBotRoutes(app, ctx);
   registerProviderRoutes(app, ctx);
   registerSessionRoutes(app, ctx);

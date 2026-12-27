@@ -6,7 +6,13 @@ import {
   type ResolvedTheme,
   type ThemePreference,
 } from "../lib/api.js";
-import { setWindowTheme, setWindowThemeChrome } from "../lib/tauri-bridge.js";
+import {
+  getWindowFullscreenState,
+  setWindowTheme,
+  setWindowThemeChrome,
+  subscribeWindowFullscreenChanged,
+  syncMacFullscreenAttribute,
+} from "../lib/tauri-bridge.js";
 
 export type UiDensityPreference = "comfortable" | "compact";
 
@@ -149,4 +155,53 @@ export function useThemeAndViewport() {
     isMobileViewport,
     isNarrowDesktop,
   };
+}
+
+/**
+ * Root-level macOS Overlay fullscreen hydration hook.
+ * Keeps `html[data-mac-fullscreen="true"]` and reactive `isMacFullscreen` synchronized across
+ * ALL views (expanded sidebar, collapsed rail, maximized Inspector, mobile viewport, and ConnectHubScreen).
+ */
+export function useMacFullscreen(
+  isMacOverlay: boolean,
+  initialIsFullscreen?: boolean,
+): boolean {
+  const [isMacFullscreen, setIsMacFullscreen] = useState<boolean>(() =>
+    Boolean(isMacOverlay && initialIsFullscreen),
+  );
+
+  useEffect(() => {
+    if (!isMacOverlay) {
+      setIsMacFullscreen(false);
+      syncMacFullscreenAttribute(false);
+      return;
+    }
+
+    let cancelled = false;
+    if (typeof initialIsFullscreen === "boolean") {
+      setIsMacFullscreen(initialIsFullscreen);
+      syncMacFullscreenAttribute(initialIsFullscreen);
+    } else {
+      void getWindowFullscreenState()
+        .then((fs) => {
+          if (cancelled) return;
+          setIsMacFullscreen(fs);
+          syncMacFullscreenAttribute(fs);
+        })
+        .catch(() => undefined);
+    }
+
+    const unsub = subscribeWindowFullscreenChanged((fs) => {
+      if (cancelled) return;
+      setIsMacFullscreen(fs);
+      syncMacFullscreenAttribute(fs);
+    });
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [isMacOverlay, initialIsFullscreen]);
+
+  return isMacFullscreen;
 }

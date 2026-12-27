@@ -48,7 +48,6 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       title: "工作区 Workspace",
       items: [
         { label: "切换右侧工作区 / 检查器", keys: [inspectorKey] },
-        { label: "打开交互终端", keys: [fmt("J")] },
         { label: "关闭右侧检查器或弹窗", keys: ["Esc"] },
         { label: "显示 / 隐藏快捷键一览", keys: ["?"] },
       ],

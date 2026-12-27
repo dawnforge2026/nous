@@ -158,16 +158,16 @@ describe("@nous/web UI v2: Right Inspector 2.0 & Secondary Views", () => {
       }),
     );
 
-    // Exactly 5 fixed primary tabs in the top tablist
+    // Exactly 4 fixed primary tabs in the top tablist (terminal UI retired)
     expect(filesHtml).toContain('data-testid="inspector-tab-diff"');
     expect(filesHtml).toContain('data-testid="inspector-tab-child"');
     expect(filesHtml).toContain('data-testid="inspector-tab-preview"');
-    expect(filesHtml).toContain('data-testid="inspector-tab-terminal"');
+    expect(filesHtml).not.toContain('data-testid="inspector-tab-terminal"');
     expect(filesHtml).toContain('data-testid="inspector-tab-schedule"');
     expect(filesHtml).toContain("变更");
     expect(filesHtml).toContain("协作");
     expect(filesHtml).toContain("预览");
-    expect(filesHtml).toContain("终端");
+    expect(filesHtml).not.toContain(">终端<");
     expect(filesHtml).toContain("定时");
 
     // Unified Preview segmented sub-bar switching 文件 | 网页

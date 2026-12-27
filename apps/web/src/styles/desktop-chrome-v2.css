@@ -146,8 +146,79 @@ html[data-mac-vibrancy="true"] .nous-vibrancy-canvas-host {
   background: var(--bg-canvas);
 }
 
+/* ── macOS Top-Left Traffic-Light Clearance & Dynamic Fullscreen Adaptation ── */
+
+.nous-sidebar-topbar {
+  padding-left: 10px;
+  padding-right: 8px;
+  gap: 4px;
+  transition: padding-left 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-sidebar-topbar[data-mac-overlay="true"] {
+  padding-left: 80px;
+}
+
+html[data-mac-fullscreen="true"] .nous-sidebar-topbar[data-mac-overlay="true"] {
+  padding-left: 12px;
+}
+
+.nous-collapsed-rail {
+  width: 44px;
+  padding-top: 10px;
+  transition: width 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    padding-top 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-collapsed-rail[data-mac-overlay="true"] {
+  width: 78px;
+  padding-top: 0;
+}
+
+html[data-mac-fullscreen="true"] .nous-collapsed-rail[data-mac-overlay="true"] {
+  width: 44px;
+  padding-top: 10px;
+}
+
+html[data-mac-fullscreen="true"] .nous-collapsed-rail-mac-spacer {
+  display: none;
+}
+
+/* Refined native macOS-grade brand + profile pill */
+.nous-brand-switcher-trigger {
+  height: 30px;
+  padding: 0 6px;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+}
+
+.nous-brand-profile-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  line-height: 1;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-subtle) 82%, var(--bg-surface));
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  flex-shrink: 0;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .nous-win-ctrl-btn {
+  .nous-win-ctrl-btn,
+  .nous-sidebar-topbar,
+  .nous-collapsed-rail {
     transition: none;
   }
 }

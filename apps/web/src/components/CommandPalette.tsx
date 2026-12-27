@@ -23,7 +23,6 @@ import {
   Server,
   Settings,
   Sun,
-  Terminal,
 } from "lucide-react";
 import {
   formatRelativeTime,
@@ -942,30 +941,6 @@ export function CommandPalette({
                         <PanelRight size={15} /> 切换右侧工作区 / 检查器
                       </span>
                       <kbd className="nous-kbd">{inspectorShortcutLabel()}</kbd>
-                    </Command.Item>
-                    <Command.Item
-                      value="action open terminal 打开交互终端"
-                      onSelect={() =>
-                        closeAfter(() => {
-                          const evt = new CustomEvent("nous:open-inspector-tab", {
-                            detail: "terminal",
-                            cancelable: true,
-                          });
-                          window.dispatchEvent(evt);
-                          if (!evt.defaultPrevented) {
-                            window.dispatchEvent(
-                              new CustomEvent("nous:native-action", {
-                                detail: { action: "toggle-inspector" },
-                              }),
-                            );
-                          }
-                        })
-                      }
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                        <Terminal size={15} /> 打开交互终端
-                      </span>
-                      <kbd className="nous-kbd">{formatShortcut("J")}</kbd>
                     </Command.Item>
                     <Command.Item
                       value="action goto inbox needs you 待你处理 审批"

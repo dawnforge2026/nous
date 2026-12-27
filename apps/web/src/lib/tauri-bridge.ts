@@ -74,6 +74,8 @@ export interface DesktopRuntimeInfo {
   customTitlebar?: boolean;
   /** True when macOS native `Effect::Sidebar` vibrancy was applied successfully. */
   macVibrancy?: boolean;
+  /** True when the current desktop window is in native OS fullscreen mode. */
+  isFullscreen?: boolean;
 }
 
 export interface LocalFileOpenResult {
@@ -196,6 +198,76 @@ export async function isDesktopWindowMaximized(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Queries whether the current desktop window (or browser document) is currently fullscreen.
+ */
+export async function getWindowFullscreenState(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (internals?.invoke) {
+    try {
+      return Boolean(await internals.invoke<boolean>("get_window_fullscreen_state"));
+    } catch {
+      // Fall back to browser Fullscreen API below
+    }
+  }
+  if (typeof document !== "undefined") {
+    return Boolean(document.fullscreenElement);
+  }
+  return false;
+}
+
+export const FULLSCREEN_CHANGED_EVENT = "nous://fullscreen-changed";
+
+/**
+ * Toggles `data-mac-fullscreen="true"` on the document root so macOS Overlay titlebar
+ * clearance smoothly transitions from 80px to 12px in native fullscreen (eliminating the empty gap).
+ */
+export function syncMacFullscreenAttribute(
+  isFullscreen: boolean,
+  target?: { setAttribute: (k: string, v: string) => void; removeAttribute: (k: string) => void } | null,
+): void {
+  const el = target ?? (typeof document !== "undefined" ? document.documentElement : null);
+  if (!el) return;
+  if (isFullscreen) {
+    el.setAttribute("data-mac-fullscreen", "true");
+  } else {
+    el.removeAttribute("data-mac-fullscreen");
+  }
+}
+
+/**
+ * Subscribes to native Tauri `"nous://fullscreen-changed"` transitions AND standard Web
+ * `fullscreenchange` events, invoking `onChange(isFullscreen)` whenever fullscreen state toggles.
+ */
+export function subscribeWindowFullscreenChanged(
+  onChange: (isFullscreen: boolean) => void,
+): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const onNativeFullscreen = (evt: Event) => {
+    const detail = (evt as CustomEvent<boolean | { isFullscreen?: boolean } | undefined>).detail;
+    if (typeof detail === "boolean") {
+      onChange(detail);
+    } else if (detail && typeof detail.isFullscreen === "boolean") {
+      onChange(detail.isFullscreen);
+    }
+  };
+  const onDomFullscreen = () => {
+    if (typeof document !== "undefined") {
+      onChange(Boolean(document.fullscreenElement));
+    }
+  };
+  window.addEventListener(FULLSCREEN_CHANGED_EVENT, onNativeFullscreen);
+  if (typeof document !== "undefined") {
+    document.addEventListener("fullscreenchange", onDomFullscreen);
+  }
+  return () => {
+    window.removeEventListener(FULLSCREEN_CHANGED_EVENT, onNativeFullscreen);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("fullscreenchange", onDomFullscreen);
+    }
+  };
 }
 
 /**

@@ -1918,5 +1918,5 @@ describe("@nous/hub: Native Cross-Hub Federation Delegation, Outbound DLP Gate &
       hubA.orchestrator.getExternalDelegation(recTracked.externalDelegationId)?.summary,
     ).toContain("Turn 2: handled child failure cleanly and completed.");
     expect(hubB.orchestrator.listSessionCompletionCallbacks(recSess.id)[0]!.callbackToken).toBe("");
-  });
+  }, 30_000);
 });

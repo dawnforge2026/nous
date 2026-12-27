@@ -1028,26 +1028,24 @@ export function NeedsYouView({
                         </span>
                       </div>
 
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-ghost ui-btn-xs"
-                        onClick={() => {
-                          if (onOpenTerminal) {
+                      {onOpenTerminal && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => {
                             onOpenTerminal({
                               nodeId: item.nodeId,
                               terminalName: terminalLabel,
                               terminalAddress: item.terminalAddress,
                               cwd: item.cwd,
                             });
-                          } else {
-                            onOpenNodes();
-                          }
-                        }}
-                      >
-                        <Terminal size={12} />
-                        <span>跳入终端</span>
-                        <ArrowUpRight size={12} />
-                      </button>
+                          }}
+                        >
+                          <Terminal size={12} />
+                          <span>跳入终端</span>
+                          <ArrowUpRight size={12} />
+                        </button>
+                      )}
                     </div>
 
                     {item.cwd && (

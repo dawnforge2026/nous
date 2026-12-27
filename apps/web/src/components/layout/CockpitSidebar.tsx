@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
@@ -56,7 +56,14 @@ import {
   resolveEffectiveDerivedState,
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
-import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
+import {
+  getDesktopRuntimeInfo,
+  getWindowFullscreenState,
+  subscribeWindowFullscreenChanged,
+  syncMacFullscreenAttribute,
+  type LocalProfileSummary,
+} from "../../lib/tauri-bridge.js";
+import "../../styles/desktop-chrome-v2.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
@@ -141,6 +148,41 @@ export function resolveSidebarInboxClick(params: {
   }
   params.onNavigate({ kind: "inbox" });
   return "navigate";
+}
+
+/**
+ * Keeps `html[data-mac-fullscreen="true"]` synchronized across BOTH expanded (`CockpitSidebar`)
+ * and collapsed (`CollapsedSidebarRail`) sidebar states so toggling fullscreen while collapsed
+ * smoothly compacts `.nous-collapsed-rail` from 78px to 44px without losing event subscriptions.
+ */
+function useMacFullscreenSync(isMacOverlay: boolean): void {
+  useEffect(() => {
+    if (!isMacOverlay) {
+      syncMacFullscreenAttribute(false);
+      return;
+    }
+    let cancelled = false;
+    void getDesktopRuntimeInfo()
+      .then((info) => {
+        if (cancelled) return;
+        if (typeof info?.isFullscreen === "boolean") {
+          syncMacFullscreenAttribute(info.isFullscreen);
+          return;
+        }
+        return getWindowFullscreenState().then((fs) => {
+          if (!cancelled) syncMacFullscreenAttribute(fs);
+        });
+      })
+      .catch(() => undefined);
+
+    const unsub = subscribeWindowFullscreenChanged((isFs) => {
+      if (!cancelled) syncMacFullscreenAttribute(isFs);
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [isMacOverlay]);
 }
 
 export interface CockpitSidebarProps {
@@ -278,6 +320,8 @@ export function CockpitSidebar({
   );
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
+
+  useMacFullscreenSync(isMacOverlay);
 
   const handleSelectTab = (tab: SidebarTabId) => {
     setActiveTab(tab);
@@ -670,13 +714,10 @@ export function CockpitSidebar({
     >
       {/* Top 48px Brand + Multi-Hub Switcher Popover + Theme/Collapse controls */}
       <div
-        className="nous-topbar"
+        className="nous-topbar nous-sidebar-topbar"
+        data-testid="sidebar-topbar"
+        data-mac-overlay={isMacOverlay ? "true" : "false"}
         {...macDragRegionProps(isMacOverlay)}
-        style={{
-          paddingLeft: isMacOverlay ? 78 : 8,
-          paddingRight: 8,
-          gap: 4,
-        }}
       >
         <HubSwitcherPopover
           open={hubSwitcherOpen}
@@ -1958,11 +1999,14 @@ export function CollapsedSidebarRail({
   onNavigate,
   onToggleInspector,
 }: CollapsedSidebarRailProps) {
+  useMacFullscreenSync(isMacOverlay);
   return (
     <div
+      className="nous-collapsed-rail"
+      data-testid="collapsed-sidebar-rail"
+      data-mac-overlay={isMacOverlay ? "true" : "false"}
       {...macDragRegionProps(isMacOverlay)}
       style={{
-        width: isMacOverlay ? 78 : 44,
         flexShrink: 0,
         height: "100%",
         background: "var(--bg-sidebar)",
@@ -1971,14 +2015,17 @@ export function CollapsedSidebarRail({
         flexDirection: "column",
         alignItems: "center",
         justifyContent: "space-between",
-        paddingTop: isMacOverlay ? 0 : 10,
         paddingBottom: 10,
         gap: 8,
       }}
     >
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6, width: "100%" }}>
         {isMacOverlay && (
-          <div {...macDragRegionProps(isMacOverlay)} style={{ height: 48, width: "100%", flexShrink: 0 }} />
+          <div
+            className="nous-collapsed-rail-mac-spacer"
+            {...macDragRegionProps(isMacOverlay)}
+            style={{ height: 48, width: "100%", flexShrink: 0 }}
+          />
         )}
         <button
           id="sidebar-expand-btn"

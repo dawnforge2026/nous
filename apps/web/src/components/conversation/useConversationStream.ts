@@ -133,6 +133,50 @@ export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string):
   return `${replayed}${liveFromWs}`;
 }
 
+/**
+ * Pure scroll-follow guard preventing spontaneous scroll jumps on idle sessions
+ * or while the user is actively reading earlier turns.
+ */
+export function shouldAutoFollowScroll(params: {
+  isRunning: boolean;
+  hasLiveText: boolean;
+  hasLiveThinking: boolean;
+  hasOptimisticMsg: boolean;
+  userAtBottom: boolean;
+  userLockedReading: boolean;
+}): boolean {
+  if (!params.isRunning && !params.hasOptimisticMsg) {
+    return false;
+  }
+  if (!params.isRunning && !params.hasLiveText && !params.hasLiveThinking && !params.hasOptimisticMsg) {
+    return false;
+  }
+  if (params.userLockedReading || !params.userAtBottom) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Pure scroll-offset restoration helper when prepending earlier history or prior generations.
+ * Never snaps an idle or upward-reading user back to the bottom.
+ */
+export function computePrependRestoredScrollTop(params: {
+  prevScrollHeight: number;
+  prevScrollTop: number;
+  nextScrollHeight: number;
+  stickToBottom: boolean;
+  isRunning: boolean;
+  userLockedReading: boolean;
+  userAtBottom: boolean;
+}): number {
+  if (params.stickToBottom && params.isRunning && !params.userLockedReading && params.userAtBottom) {
+    return params.nextScrollHeight;
+  }
+  const delta = params.nextScrollHeight - params.prevScrollHeight;
+  return delta > 0 ? params.prevScrollTop + delta : params.prevScrollTop;
+}
+
 export function useConversationStream({
   hubUrl,
   session,
@@ -193,9 +237,10 @@ export function useConversationStream({
   const [replayedLiveThinking, setReplayedLiveThinking] = useState<string>("");
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
 
-  // Smart scroll controller state (fixes StickToBottom hijack on expand — P0-12)
+  // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const userAtBottomRef = useRef(true);
+  const userLockedReadingRef = useRef(false);
   const initialScrollDoneRef = useRef(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const runningStartRef = useRef<number | null>(null);
@@ -204,6 +249,8 @@ export function useConversationStream({
     isSessionTurnActive(session.status) ||
     (activeStreamSessionId !== session.id &&
       Boolean(optimisticMsg || liveText || liveThinking || replayedLiveThinking));
+  const isRunningRef = useRef(isRunning);
+  isRunningRef.current = isRunning;
 
   const effectiveLiveThinking = useMemo(
     () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : ""),
@@ -409,6 +456,7 @@ export function useConversationStream({
       setActiveStreamSessionId(toSessionId);
       setEvents([]);
       userAtBottomRef.current = true;
+      userLockedReadingRef.current = false;
 
       if (params.notifyParent) {
         if (onSeamlessSessionRollover) {
@@ -455,6 +503,7 @@ export function useConversationStream({
 
     initialScrollDoneRef.current = false;
     userAtBottomRef.current = true;
+    userLockedReadingRef.current = false;
     loadedEarlierRef.current = false;
     prependAnchorRef.current = null;
     setLoadingEvents(true);
@@ -671,7 +720,12 @@ export function useConversationStream({
           prependAnchorRef.current = {
             prevScrollHeight: container.scrollHeight,
             prevScrollTop: container.scrollTop,
-            stickToBottom: Boolean(opts?.silentAuto && userAtBottomRef.current),
+            stickToBottom: Boolean(
+              opts?.silentAuto &&
+                isRunningRef.current &&
+                userAtBottomRef.current &&
+                !userLockedReadingRef.current,
+            ),
           };
         }
         setLoadedPriorSegments((prev) => {
@@ -762,14 +816,15 @@ export function useConversationStream({
     const container = scrollContainerRef.current;
     if (!anchor || !container) return;
     prependAnchorRef.current = null;
-    if (anchor.stickToBottom) {
-      container.scrollTop = container.scrollHeight;
-      return;
-    }
-    const delta = container.scrollHeight - anchor.prevScrollHeight;
-    if (delta > 0) {
-      container.scrollTop = anchor.prevScrollTop + delta;
-    }
+    container.scrollTop = computePrependRestoredScrollTop({
+      prevScrollHeight: anchor.prevScrollHeight,
+      prevScrollTop: anchor.prevScrollTop,
+      nextScrollHeight: container.scrollHeight,
+      stickToBottom: Boolean(anchor.stickToBottom),
+      isRunning: isRunningRef.current,
+      userLockedReading: userLockedReadingRef.current,
+      userAtBottom: userAtBottomRef.current,
+    });
   }, [events, loadedPriorSegments]);
 
   // Context window single-step water-level calculation (§4.2 #3, P2 #1)
@@ -923,9 +978,31 @@ export function useConversationStream({
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior });
+    if (behavior === "auto" || behavior === "instant") {
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    }
     userAtBottomRef.current = true;
+    userLockedReadingRef.current = false;
     setShowScrollBottomBtn(false);
+  }, []);
+
+  // Explicit user scroll intent (wheel / touchmove / scrollbar pointerdown / keyboard scroll):
+  // immediately disarms programmatic auto-scroll so reading is never interrupted.
+  const handleUserScrollIntent = useCallback((directionHint?: "up" | "down" | "unknown") => {
+    const el = scrollContainerRef.current;
+    if (directionHint === "up") {
+      userLockedReadingRef.current = true;
+      userAtBottomRef.current = false;
+      return;
+    }
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom >= 40) {
+      userLockedReadingRef.current = true;
+      userAtBottomRef.current = false;
+    }
   }, []);
 
   const handleContainerScroll = useCallback(() => {
@@ -934,6 +1011,11 @@ export function useConversationStream({
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom < 72;
     userAtBottomRef.current = atBottom;
+    if (!atBottom) {
+      userLockedReadingRef.current = true;
+    } else if (distanceFromBottom < 36) {
+      userLockedReadingRef.current = false;
+    }
     const canScroll = el.scrollHeight > el.clientHeight + 80;
     setShowScrollBottomBtn(!atBottom && canScroll);
 
@@ -955,7 +1037,8 @@ export function useConversationStream({
     }
   }, [hasMoreEvents, loadingEarlierEvents, unloadedPriorGenerations.length, handleLoadPriorGeneration]);
 
-  // Initial scroll placement once events load: smoothly anchor completed long sessions to latest conclusion at bottom (PR-B-3 #2)
+  // Initial scroll placement once events load: instant jump to bottom (never 500ms smooth animation
+  // that races with user scroll intent or background prior-generation preload).
   useEffect(() => {
     if (loadingEvents || initialScrollDoneRef.current) return;
     initialScrollDoneRef.current = true;
@@ -969,6 +1052,7 @@ export function useConversationStream({
     if (turns.length === 0 && loadedPriorSegments.length === 0) {
       el.scrollTop = 0;
       userAtBottomRef.current = true;
+      userLockedReadingRef.current = false;
       setShowScrollBottomBtn(false);
       return;
     }
@@ -979,13 +1063,10 @@ export function useConversationStream({
       loadedPriorSegments.length > 0 ||
       turns.some((t) => Boolean(t.assistantFinal || t.error));
 
-    window.requestAnimationFrame(() => {
+    const rafId = window.requestAnimationFrame(() => {
       const container = scrollContainerRef.current;
-      if (!container) return;
-      const overflows = container.scrollHeight > container.clientHeight + 60;
-      if (hasConclusionOrMultiple && overflows) {
-        container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
-      } else if (hasConclusionOrMultiple) {
+      if (!container || userLockedReadingRef.current) return;
+      if (hasConclusionOrMultiple) {
         container.scrollTop = container.scrollHeight;
       } else {
         container.scrollTop = 0;
@@ -993,6 +1074,7 @@ export function useConversationStream({
       userAtBottomRef.current = true;
       setShowScrollBottomBtn(false);
     });
+    return () => window.cancelAnimationFrame(rafId);
   }, [loadingEvents, isRunning, turns, loadedPriorSegments.length, highlightTurnIndex]);
 
   // Jump & highlight target turn when navigated from CommandPalette search (P1-14)
@@ -1013,10 +1095,20 @@ export function useConversationStream({
     return undefined;
   }, [loadingEvents, highlightTurnIndex, turns.length, onClearHighlightTurn]);
 
-  // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER when expanding history (P0-12)
+  // ONLY auto-follow scroll during ACTIVE streaming or new optimistic turn — NEVER on idle sessions or while reading
   useEffect(() => {
-    if (!isRunning && !liveText && !effectiveLiveThinking && !optimisticMsg) return;
-    if (!userAtBottomRef.current) return;
+    if (
+      !shouldAutoFollowScroll({
+        isRunning,
+        hasLiveText: Boolean(liveText),
+        hasLiveThinking: Boolean(effectiveLiveThinking),
+        hasOptimisticMsg: Boolean(optimisticMsg),
+        userAtBottom: userAtBottomRef.current,
+        userLockedReading: userLockedReadingRef.current,
+      })
+    ) {
+      return;
+    }
     const el = scrollContainerRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
@@ -1093,6 +1185,7 @@ export function useConversationStream({
     flashedTurn,
     scrollContainerRef,
     userAtBottomRef,
+    userLockedReadingRef,
     showScrollBottomBtn,
     isRunning,
     rolloverChainInfo,
@@ -1117,6 +1210,7 @@ export function useConversationStream({
     handleLoadEarlierEvents,
     scrollToBottom,
     handleContainerScroll,
+    handleUserScrollIntent,
     resolveRolloverDividerMeta,
   };
 }

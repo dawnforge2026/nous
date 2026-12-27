@@ -35,6 +35,13 @@ import {
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import {
+  clearSessionComposerDraft,
+  getSessionComposerDraft,
+  isPreviewUrlRetainedInDrafts,
+  setSessionComposerDraft,
+  updateSessionDraftAttachment,
+} from "../../lib/composer-drafts.js";
+import {
   loadComposerSendShortcut,
   saveComposerSendShortcut,
   type ComposerSendShortcut,
@@ -133,16 +140,29 @@ export function useConversationActions({
   const [cancellingTakeoverId, setCancellingTakeoverId] = useState<string | null>(null);
   const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
 
-  const [prompt, setPromptState] = useState("");
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const initialDraft = getSessionComposerDraft(activeStreamSessionId, hubUrl);
+  const [prompt, setPromptState] = useState(() => initialDraft?.text ?? "");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>(
+    () => initialDraft?.attachments ?? [],
+  );
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
   const activeBlobUrlsRef = useRef<Set<string>>(new Set());
+  const inFlightUploadsRef = useRef<Map<string, Promise<PendingAttachment | null>>>(new Map());
+  const lastDraftHydratedSessionRef = useRef<string>(activeStreamSessionId);
+  const skipNextDraftSyncRef = useRef<boolean>(false);
 
-  const clearAllAttachments = useCallback(() => {
+  const clearAllAttachments = useCallback((opts?: { revokeUrls?: boolean }) => {
+    const shouldRevoke = opts?.revokeUrls !== false;
     setAttachments((prev) => {
-      for (const att of prev) {
-        if (att.previewUrl) {
-          activeBlobUrlsRef.current.delete(att.previewUrl);
-          revokeAttachmentPreviewUrl(att.previewUrl);
+      if (shouldRevoke) {
+        for (const att of prev) {
+          if (att.previewUrl) {
+            activeBlobUrlsRef.current.delete(att.previewUrl);
+            revokeAttachmentPreviewUrl(att.previewUrl);
+          }
         }
       }
       return [];
@@ -150,6 +170,7 @@ export function useConversationActions({
   }, []);
 
   const removeAttachmentById = useCallback((id: string) => {
+    inFlightUploadsRef.current.delete(id);
     setAttachments((prev) => {
       const target = prev.find((x) => x.id === id);
       if (target?.previewUrl) {
@@ -163,8 +184,12 @@ export function useConversationActions({
   useEffect(() => {
     const urls = activeBlobUrlsRef.current;
     return () => {
+      // Preserve blob URLs still retained in per-session draft store across session switches;
+      // only revoke orphaned blob URLs not referenced by any active draft.
       for (const url of urls) {
-        revokeAttachmentPreviewUrl(url);
+        if (!isPreviewUrlRetainedInDrafts(url)) {
+          revokeAttachmentPreviewUrl(url);
+        }
       }
       urls.clear();
     };
@@ -293,6 +318,44 @@ export function useConversationActions({
       el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
     }
   }, []);
+
+  // Hydrate initial uncontrolled textarea value on mount when restoring a persisted draft
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (el && promptRef.current && el.value !== promptRef.current) {
+      el.value = promptRef.current;
+      el.style.height = "auto";
+      el.style.height = `${Math.min(200, Math.max(44, el.scrollHeight))}px`;
+    }
+  }, []);
+
+  // Switch per-session drafts seamlessly without revoking objectURLs (only revoke on remove/send/evict)
+  useEffect(() => {
+    const prevSessionId = lastDraftHydratedSessionRef.current;
+    if (prevSessionId === activeStreamSessionId) return;
+    if (!rollbackEditRef.current && prevSessionId) {
+      setSessionComposerDraft(prevSessionId, {
+        text: promptRef.current,
+        attachments: attachmentsRef.current,
+      });
+    }
+    lastDraftHydratedSessionRef.current = activeStreamSessionId;
+    skipNextDraftSyncRef.current = true;
+    const saved = getSessionComposerDraft(activeStreamSessionId, hubUrl);
+    setPromptProgrammatically(saved?.text ?? "");
+    setAttachments(saved?.attachments ?? []);
+  }, [activeStreamSessionId, hubUrl, setPromptProgrammatically]);
+
+  // Keep per-session draft store synced whenever prompt or attachments change (skip during rollback-edit or session switch commit)
+  useEffect(() => {
+    if (rollbackEditRef.current) return;
+    if (skipNextDraftSyncRef.current) {
+      skipNextDraftSyncRef.current = false;
+      return;
+    }
+    if (lastDraftHydratedSessionRef.current !== activeStreamSessionId) return;
+    setSessionComposerDraft(activeStreamSessionId, { text: prompt, attachments });
+  }, [activeStreamSessionId, prompt, attachments]);
 
   const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
@@ -559,33 +622,128 @@ export function useConversationActions({
     return { primary, others };
   }, [providerCatalog, session.provider, session.model, bot?.defaultProvider, bot?.defaultModel, bots]);
 
+  const startSingleFileUpload = useCallback(
+    (
+      tempId: string,
+      file: File,
+      targetSessionId: string,
+      baseAttachment: PendingAttachment,
+    ): Promise<PendingAttachment | null> => {
+      const uploadPromise = uploadArtifact(hubUrl, file, {
+        filename: file.name,
+        sessionId: targetSessionId,
+      })
+        .then((uploaded): PendingAttachment => {
+          const readyAttachment: PendingAttachment = {
+            ...baseAttachment,
+            id: tempId,
+            kind: "artifact",
+            label: file.name || `图片 (${uploaded.mime})`,
+            mimeType: file.type || uploaded.mime,
+            byteSize: file.size || uploaded.byteSize,
+            artifact: uploaded,
+            status: "ready",
+            errorMessage: undefined,
+            file: undefined,
+          };
+          if (activeStreamSessionIdRef.current === targetSessionId) {
+            setAttachments((prev) =>
+              prev.map((item) => (item.id === tempId ? { ...item, ...readyAttachment } : item)),
+            );
+          } else {
+            updateSessionDraftAttachment(targetSessionId, tempId, (item) => ({
+              ...item,
+              ...readyAttachment,
+            }));
+          }
+          return readyAttachment;
+        })
+        .catch((err): PendingAttachment => {
+          const message = err instanceof Error ? err.message : "附件上传失败";
+          const failedAttachment: PendingAttachment = {
+            ...baseAttachment,
+            id: tempId,
+            status: "error",
+            errorMessage: message,
+            file,
+          };
+          if (activeStreamSessionIdRef.current === targetSessionId) {
+            setAttachments((prev) =>
+              prev.map((item) => (item.id === tempId ? { ...item, ...failedAttachment } : item)),
+            );
+          } else {
+            updateSessionDraftAttachment(targetSessionId, tempId, (item) => ({
+              ...item,
+              ...failedAttachment,
+            }));
+          }
+          toast.error(message);
+          return failedAttachment;
+        })
+        .finally(() => {
+          inFlightUploadsRef.current.delete(tempId);
+        });
+
+      inFlightUploadsRef.current.set(tempId, uploadPromise);
+      return uploadPromise;
+    },
+    [hubUrl, activeStreamSessionIdRef],
+  );
+
   async function handleUploadFiles(files: FileList | File[]) {
     const list = Array.from(files);
-    for (const file of list) {
-      try {
-        const uploaded = await uploadArtifact(hubUrl, file, {
-          filename: file.name,
-          sessionId: activeStreamSessionIdRef.current,
-        });
-        const previewUrl = file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+    if (list.length === 0) return;
+    const targetSessionId = activeStreamSessionIdRef.current;
+
+    // Optimistic instant feedback (<10ms): create objectURLs & append uploading cards BEFORE network round-trip
+    const created: Array<{ tempId: string; file: File; attachment: PendingAttachment }> = list.map(
+      (file, idx) => {
+        const tempId = `att_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`;
+        const isImg = file.type.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
+        const previewUrl =
+          isImg && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : undefined;
         if (previewUrl) {
           activeBlobUrlsRef.current.add(previewUrl);
         }
-        setAttachments((prev) => [
-          ...prev,
-          {
-            id: uploaded.artifactId,
-            kind: "artifact",
-            label: file.name || `图片 (${uploaded.mime})`,
-            previewUrl,
-            artifact: uploaded,
-          },
-        ]);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "附件上传失败");
-      }
-    }
+        const attachment: PendingAttachment = {
+          id: tempId,
+          kind: "artifact",
+          label: file.name || (isImg ? "粘贴的图片" : "附件"),
+          mimeType: file.type || undefined,
+          byteSize: file.size,
+          previewUrl,
+          status: "uploading",
+          file,
+        };
+        return { tempId, file, attachment };
+      },
+    );
+
+    setAttachments((prev) => [...prev, ...created.map((c) => c.attachment)]);
+
+    // Upload all selected/pasted files concurrently in the background
+    await Promise.allSettled(
+      created.map((c) => startSingleFileUpload(c.tempId, c.file, targetSessionId, c.attachment)),
+    );
   }
+
+  const handleRetryAttachment = useCallback(
+    (id: string) => {
+      const target = attachmentsRef.current.find((a) => a.id === id);
+      if (!target || !target.file) return;
+      const targetSessionId = activeStreamSessionIdRef.current;
+      const retrying: PendingAttachment = {
+        ...target,
+        status: "uploading",
+        errorMessage: undefined,
+      };
+      setAttachments((prev) => prev.map((a) => (a.id === id ? retrying : a)));
+      void startSingleFileUpload(id, target.file, targetSessionId, retrying);
+    },
+    [activeStreamSessionIdRef, startSingleFileUpload],
+  );
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
     const items = e.clipboardData?.items;
@@ -722,11 +880,6 @@ export function useConversationActions({
         onOpenInspector("files");
         return true;
       }
-      if (clean === "/terminal" || clean === "/term") {
-        setPromptProgrammatically("");
-        onOpenInspector("terminal");
-        return true;
-      }
       if (clean === "/info") {
         setPromptProgrammatically("");
         onOpenInspector("info");
@@ -796,16 +949,49 @@ export function useConversationActions({
 
   async function handleSendOrSteer() {
     const rawText = prompt.trim();
-    const localPaths = attachments
+    const targetSessionId = activeStreamSessionIdRef.current;
+    let currentAttachments = attachmentsRef.current;
+
+    if (!rawText && currentAttachments.length === 0) return;
+    if (executeSlashCommand(rawText)) return;
+
+    // Seamlessly await any in-flight optimistic attachment uploads before submitting the turn
+    const uploadingIds = currentAttachments
+      .filter((a) => a.status === "uploading")
+      .map((a) => a.id);
+    if (uploadingIds.length > 0) {
+      setSending(true);
+      try {
+        const settledMap = new Map<string, PendingAttachment>();
+        const pendingPromises = uploadingIds
+          .map((id) => inFlightUploadsRef.current.get(id))
+          .filter((p): p is Promise<PendingAttachment | null> => Boolean(p));
+        const results = await Promise.allSettled(pendingPromises);
+        for (const r of results) {
+          if (r.status === "fulfilled" && r.value) {
+            settledMap.set(r.value.id, r.value);
+          }
+        }
+        currentAttachments = attachmentsRef.current.map((a) => settledMap.get(a.id) ?? a);
+      } finally {
+        setSending(false);
+      }
+    }
+
+    const failedCount = currentAttachments.filter((a) => a.status === "error").length;
+    if (failedCount > 0) {
+      toast.error(`有 ${failedCount} 个附件上传失败，请点击重试或移除后再发送`);
+      return;
+    }
+
+    const localPaths = currentAttachments
       .filter((a) => a.kind === "local_path" && a.localPath)
       .map((a) => a.localPath!);
-    const artifactRefs = attachments
+    const artifactRefs = currentAttachments
       .filter((a) => a.kind === "artifact" && a.artifact)
       .map((a) => a.artifact!);
 
     if (!rawText && localPaths.length === 0 && artifactRefs.length === 0) return;
-
-    if (executeSlashCommand(rawText)) return;
 
     const composedText =
       localPaths.length > 0
@@ -827,7 +1013,7 @@ export function useConversationActions({
       if (isRunning) {
         const res = await hubFetch<{ ok: boolean; mode?: string }>(
           hubUrl,
-          `/api/v1/sessions/${encodeURIComponent(activeStreamSessionIdRef.current)}/steer`,
+          `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/steer`,
           {
             method: "POST",
             body: JSON.stringify({
@@ -838,7 +1024,8 @@ export function useConversationActions({
         );
         if (res.ok) {
           setPromptProgrammatically("");
-          clearAllAttachments();
+          clearAllAttachments({ revokeUrls: true });
+          clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
           toast.success(
             artifactRefs.length > 0
               ? `已发送运行中实时纠偏指令（附带 ${artifactRefs.length} 个附件）`
@@ -850,7 +1037,8 @@ export function useConversationActions({
       }
 
       setPromptProgrammatically("");
-      clearAllAttachments();
+      clearAllAttachments({ revokeUrls: true });
+      clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
       await sendTurnPrompt(composedText, artifactRefs);
     } catch (err) {
       setOptimisticMsg(null);
@@ -1348,6 +1536,7 @@ export function useConversationActions({
     botPermissionBadge,
     pasteShortcutLabel,
     handleUploadFiles,
+    handleRetryAttachment,
     handlePaste,
     handleSaveTitle,
     handleRefreshTitleFromGoal,

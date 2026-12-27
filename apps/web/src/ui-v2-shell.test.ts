@@ -468,7 +468,7 @@ describe("UI v2 Calm Precision Design System & Shell", () => {
 
     expect(classifyCockpitShortcut({ key: "[", metaKey: true }, baseCtx)).toBe("history_back");
     expect(classifyCockpitShortcut({ key: "]", metaKey: true }, baseCtx)).toBe("history_forward");
-    expect(classifyCockpitShortcut({ key: "j", metaKey: true }, baseCtx)).toBe("open_terminal");
+    expect(classifyCockpitShortcut({ key: "j", metaKey: true }, baseCtx)).toBeNull();
     expect(
       classifyCockpitShortcut({ key: "I", metaKey: true, shiftKey: true }, baseCtx),
     ).toBe("toggle_needs_you_drawer");

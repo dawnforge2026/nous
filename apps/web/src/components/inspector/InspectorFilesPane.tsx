@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -16,10 +17,14 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Laptop,
   ListTree,
   Loader2,
   Maximize,
+  Maximize2,
+  Minimize2,
   RefreshCw,
+  Server,
   X,
   ZoomIn,
   ZoomOut,
@@ -37,10 +42,16 @@ import {
   type NodeSummary,
   type RepoFileEntry,
 } from "../../lib/api.js";
+import {
+  buildVscodeRemoteSshUri,
+  inferIsLocalNode,
+  useNodeSshHostAliases,
+} from "../../lib/link-policy.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
 import {
   getDesktopRuntimeInfo,
   isTauriDesktop,
+  openExternalUrl,
   openLocalFileInApp,
   saveAndOpenRemotePreviewFile,
   type DesktopRuntimeInfo,
@@ -195,14 +206,53 @@ export function buildBreadcrumbSegments(rawPath: string): string[] {
   return parts;
 }
 
+export interface FileLocalityDescriptor {
+  isLocal: boolean;
+  badgeLabel: string;
+  nodeName: string;
+}
+
+/**
+ * Resolves the explicit file locality badge (`本机` vs `远端 · <NodeName>`).
+ */
+export function resolveFileLocality(args: {
+  node: Pick<NodeSummary, "id" | "name"> | null | undefined;
+  isLocalNode: boolean;
+}): FileLocalityDescriptor {
+  const nodeName = args.node?.name?.trim() || args.node?.id?.trim() || "远端节点";
+  if (args.isLocalNode) {
+    return {
+      isLocal: true,
+      badgeLabel: "本机",
+      nodeName: args.node?.name?.trim() || "本机",
+    };
+  }
+  return {
+    isLocal: false,
+    badgeLabel: `远端 · ${nodeName}`,
+    nodeName,
+  };
+}
+
+/**
+ * Clicked file links always default to a collapsed directory tree (`true`) so the user
+ * gets 100% of the inspector width for focused reading.
+ */
+export function resolveTreeCollapsedForFileLink(hasRequestedFile: boolean): boolean {
+  return hasRequestedFile;
+}
+
 export interface InspectorFilesPaneProps {
   hubUrl: string;
   theme?: "light" | "dark";
   sessionId?: string | null;
   nodeId: string | null;
   node?: NodeSummary | null;
+  /** Optional explicit locality override (auto-inferred from desktopInfo / hubUrl when omitted). */
+  isLocalNode?: boolean;
   cwd: string | null;
   maximized: boolean;
+  onToggleMaximize?: () => void;
   active: boolean;
   requestedFilePath: string | null;
   onConsumedRequestedFilePath: () => void;
@@ -244,8 +294,10 @@ export function InspectorFilesPane({
   sessionId = null,
   nodeId,
   node = null,
+  isLocalNode: isLocalNodeProp,
   cwd,
   maximized,
+  onToggleMaximize,
   active,
   requestedFilePath,
   onConsumedRequestedFilePath,
@@ -258,7 +310,35 @@ export function InspectorFilesPane({
   const [dirErrors, setDirErrors] = useState<Record<string, string>>({});
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [activeDirPath, setActiveDirPath] = useState<string>("");
-  const [treeCollapsed, setTreeCollapsed] = useState(false);
+  const [treeCollapsed, setTreeCollapsed] = useState<boolean>(() =>
+    resolveTreeCollapsedForFileLink(Boolean(requestedFilePath?.trim())),
+  );
+  const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
+  const sshAliases = useNodeSshHostAliases();
+
+  useEffect(() => {
+    if (typeof isLocalNodeProp === "boolean" || !isTauriDesktop()) return;
+    let cancelled = false;
+    void getDesktopRuntimeInfo().then((info) => {
+      if (!cancelled) setDesktopInfo(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLocalNodeProp]);
+
+  const effectiveIsLocalNode =
+    typeof isLocalNodeProp === "boolean"
+      ? isLocalNodeProp
+      : inferIsLocalNode(node, { desktopInfo, hubUrl });
+  const fileLocality = useMemo(
+    () => resolveFileLocality({ node, isLocalNode: effectiveIsLocalNode }),
+    [node, effectiveIsLocalNode],
+  );
+  const configuredSshHost = useMemo(() => {
+    const targetNodeId = node?.id ?? nodeId ?? "";
+    return targetNodeId ? (sshAliases[targetNodeId] ?? null) : null;
+  }, [node?.id, nodeId, sshAliases]);
 
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [preview, setPreview] = useState<FilePreviewResponse | null>(null);
@@ -608,13 +688,14 @@ export function InspectorFilesPane({
   }, [active, hasRepoTree, loadDirectory]);
 
   // Consume requested file path (from initialFilePath or Markdown click, preserving #Lstart-Lend)
+  // Defaults to collapsed directory tree (`treeCollapsed = true`) for focused full-width reading.
   useEffect(() => {
     if (!active || !requestedFilePath || !hasNodeTarget) return;
     const raw = requestedFilePath.trim();
     onConsumedRequestedFilePath();
     if (!raw) return;
-    setTreeCollapsed(false);
-    void openFilePreview(raw, { expandAncestors: true });
+    setTreeCollapsed(resolveTreeCollapsedForFileLink(true));
+    void openFilePreview(raw, { expandAncestors: false });
   }, [active, requestedFilePath, hasNodeTarget, onConsumedRequestedFilePath, openFilePreview]);
 
   const codeLines = useMemo(() => {
@@ -728,6 +809,85 @@ export function InspectorFilesPane({
       toast.error("复制路径失败");
     }
   }, [displayFullPath, effectiveHighlight]);
+
+  const handleOpenVscodeRemoteSsh = useCallback(async () => {
+    if (!displayFullPath) return;
+    if (!configuredSshHost) {
+      toast.info("请先在「系统设置 → 链接打开与远端预览」中为该节点配置 SSH Host 别名");
+      return;
+    }
+    const line = effectiveHighlight?.startLine;
+    const uri = buildVscodeRemoteSshUri(configuredSshHost, displayFullPath, line);
+    if (!uri) {
+      toast.error("无法构造 VS Code Remote-SSH 链接，请检查 SSH 别名与文件路径");
+      return;
+    }
+    await openExternalUrl(uri);
+    toast.success(`正在通过 VS Code Remote-SSH (${configuredSshHost}) 打开文件`);
+  }, [displayFullPath, configuredSshHost, effectiveHighlight]);
+
+  const handleDownloadReadOnlyTempCopy = useCallback(async () => {
+    if (!displayFullPath || !hasNodeTarget) return;
+    setOpeningApp("default");
+    const line = effectiveHighlight?.startLine;
+    try {
+      if (preview && preview.size > MAX_LOCAL_REMOTE_PREVIEW_BYTES) {
+        toast.error(
+          `文件超过 ${formatByteSize(MAX_LOCAL_REMOTE_PREVIEW_BYTES)} 本地临时副本上限，请复制远端路径查看`,
+        );
+        return;
+      }
+      const { blob } = await fetchFilePreviewRawBlob(
+        hubUrl,
+        { sessionId, nodeId },
+        displayFullPath,
+        { cwd: isAbsoluteFilePath(displayFullPath) ? undefined : cwd },
+      );
+      if (blob.size > MAX_LOCAL_REMOTE_PREVIEW_BYTES) {
+        toast.error(
+          `文件超过 ${formatByteSize(MAX_LOCAL_REMOTE_PREVIEW_BYTES)} 本地临时副本上限，请复制远端路径查看`,
+        );
+        return;
+      }
+      const filename = preview?.name || getPathBasename(displayFullPath);
+      if (isTauriDesktop()) {
+        const contentBase64 = arrayBufferToBase64(await blob.arrayBuffer());
+        const remoteRes = await saveAndOpenRemotePreviewFile({
+          nodeId: nodeId ?? node?.id ?? "remote",
+          remotePath: displayFullPath,
+          filename,
+          contentBase64,
+          app: "default",
+          ...(line !== undefined ? { line } : {}),
+        });
+        if (remoteRes.opened) {
+          toast.success("已下载临时只读副本并在本机打开（注意：修改不会同步回远端节点）");
+          return;
+        }
+        if (!remoteRes.unsupported) {
+          toast.error(remoteRes.message || "打开临时只读副本失败，请尝试复制远端路径");
+          return;
+        }
+      }
+      // Browser fallback: trigger explicit local file download
+      const dlUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = dlUrl;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        toast.success("已下载临时只读副本（修改不会同步回远端节点）");
+      } finally {
+        window.setTimeout(() => revokeBlobUrl(dlUrl), 5_000);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "下载临时只读副本失败");
+    } finally {
+      setOpeningApp(null);
+    }
+  }, [displayFullPath, hasNodeTarget, hubUrl, sessionId, nodeId, node, cwd, effectiveHighlight, preview]);
 
   const handleOpenExternalApp = useCallback(
     async (app: "vscode" | "default") => {
@@ -1095,7 +1255,7 @@ export function InspectorFilesPane({
     );
   };
 
-  const showTreePane = hasRepoTree && (maximized || !selectedFilePath || !treeCollapsed);
+  const showTreePane = hasRepoTree && (!selectedFilePath || !treeCollapsed);
   const showPreviewPane = !hasRepoTree || maximized || Boolean(selectedFilePath);
 
   const fileIcon =
@@ -1315,15 +1475,46 @@ export function InspectorFilesPane({
         </div>
 
         <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {hasRepoTree && !maximized && selectedFilePath && (
+          {hasRepoTree && selectedFilePath && (
             <button
               type="button"
+              data-testid="files-toggle-tree-btn"
               className={`ui-btn ui-btn-xs ${!treeCollapsed ? "ui-btn-primary" : ""}`}
-              onClick={() => setTreeCollapsed((v) => !v)}
-              title={treeCollapsed ? "展开目录树" : "折叠目录树以专注阅读"}
+              onClick={() => {
+                setTreeCollapsed((prev) => {
+                  const nextCollapsed = !prev;
+                  if (!nextCollapsed && relSelectedInRepo) {
+                    const ancestors = getAncestorDirPaths(relSelectedInRepo);
+                    const toExpand: Record<string, boolean> = {};
+                    for (const anc of ancestors) {
+                      if (anc) toExpand[anc] = true;
+                      if (!(anc in dirEntriesRef.current)) {
+                        void loadDirectory(anc);
+                      }
+                    }
+                    if (Object.keys(toExpand).length > 0) {
+                      setExpandedDirs((curr) => ({ ...curr, ...toExpand }));
+                    }
+                  }
+                  return nextCollapsed;
+                });
+              }}
+              title={treeCollapsed ? "展开目录树浏览仓库" : "折叠目录树以专注全宽阅读"}
             >
               <ListTree size={12} />
-              <span>{treeCollapsed ? "目录" : "收起树"}</span>
+              <span>目录树</span>
+            </button>
+          )}
+          {onToggleMaximize && (
+            <button
+              type="button"
+              data-testid="files-toggle-maximize-btn"
+              className={`ui-btn ui-btn-xs ${maximized ? "ui-btn-primary" : ""}`}
+              onClick={onToggleMaximize}
+              title={maximized ? "还原阅读宽度" : "放大阅读"}
+            >
+              {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              <span>{maximized ? "还原" : "放大阅读"}</span>
             </button>
           )}
           <button
@@ -1577,6 +1768,26 @@ export function InspectorFilesPane({
                     >
                       {preview?.name ?? getPathBasename(displayFullPath)}
                     </span>
+                    <span
+                      data-testid="file-locality-badge"
+                      data-locality={fileLocality.isLocal ? "local" : "remote"}
+                      className={`ui-badge ${fileLocality.isLocal ? "ui-badge-ok" : "ui-badge-accent"}`}
+                      style={{
+                        fontSize: 10.5,
+                        flexShrink: 0,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 3,
+                      }}
+                      title={
+                        fileLocality.isLocal
+                          ? "本机文件：可直接在本地编辑器修改"
+                          : `远端节点文件 (${fileLocality.nodeName})：本地临时副本仅只读`
+                      }
+                    >
+                      {fileLocality.isLocal ? <Laptop size={10} /> : <Server size={10} />}
+                      <span>{fileLocality.badgeLabel}</span>
+                    </span>
                     {preview && (
                       <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
                         {formatByteSize(preview.size)}
@@ -1601,7 +1812,17 @@ export function InspectorFilesPane({
                     )}
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexWrap: "wrap", flexShrink: 0 }}>
+                  <div
+                    data-testid="file-preview-header-actions"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 4,
+                      flexWrap: "wrap",
+                      minWidth: 0,
+                      maxWidth: "100%",
+                    }}
+                  >
                     {/* Markdown Rendered / Source Toggle */}
                     {preview?.kind === "markdown" && (
                       <div
@@ -1678,43 +1899,152 @@ export function InspectorFilesPane({
                       </div>
                     )}
 
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      onClick={() => void handleCopyPath()}
-                      title="复制完整路径"
-                    >
-                      {copiedPath ? <Check size={12} /> : <Copy size={12} />}
-                      <span>{copiedPath ? "已复制" : "复制路径"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={openingApp !== null}
-                      onClick={() => void handleOpenExternalApp("vscode")}
-                      title="在 VS Code 中打开"
-                    >
-                      {openingApp === "vscode" ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : (
-                        <Code2 size={11} />
-                      )}
-                      <span>在 VS Code 中打开</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={openingApp !== null}
-                      onClick={() => void handleOpenExternalApp("default")}
-                      title="系统默认打开"
-                    >
-                      {openingApp === "default" ? (
-                        <Loader2 size={11} className="animate-spin" />
-                      ) : (
-                        <ExternalLink size={11} />
-                      )}
-                      <span>系统默认打开</span>
-                    </button>
+                    {fileLocality.isLocal ? (
+                      <>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => void handleCopyPath()}
+                          title="复制完整路径"
+                        >
+                          {copiedPath ? <Check size={12} /> : <Copy size={12} />}
+                          <span>{copiedPath ? "已复制" : "复制路径"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="file-open-local-vscode-btn"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          disabled={openingApp !== null}
+                          onClick={() => void handleOpenExternalApp("vscode")}
+                          title="在 VS Code 中打开本机文件"
+                        >
+                          {openingApp === "vscode" ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <Code2 size={11} />
+                          )}
+                          <span>在 VS Code 中打开</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="file-open-local-default-btn"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          disabled={openingApp !== null}
+                          onClick={() => void handleOpenExternalApp("default")}
+                          title="使用系统默认应用打开本机文件"
+                        >
+                          {openingApp === "default" ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <ExternalLink size={11} />
+                          )}
+                          <span>系统默认打开</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="file-copy-remote-path-btn"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => void handleCopyPath()}
+                          title="复制远端文件完整路径"
+                        >
+                          {copiedPath ? <Check size={12} /> : <Copy size={12} />}
+                          <span>{copiedPath ? "已复制" : "复制远端路径"}</span>
+                        </button>
+                        <DropdownMenu.Root>
+                          <DropdownMenu.Trigger asChild>
+                            <button
+                              type="button"
+                              data-testid="file-remote-open-menu-trigger"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              disabled={openingApp !== null}
+                              title="远端文件外部打开选项"
+                            >
+                              {openingApp !== null ? (
+                                <Loader2 size={11} className="animate-spin" />
+                              ) : (
+                                <ExternalLink size={11} />
+                              )}
+                              <span>打开方式</span>
+                              <ChevronDown size={11} />
+                            </button>
+                          </DropdownMenu.Trigger>
+                          <DropdownMenu.Portal>
+                            <DropdownMenu.Content
+                              align="end"
+                              sideOffset={4}
+                              data-testid="file-remote-open-menu"
+                              style={{
+                                zIndex: 1200,
+                                minWidth: 264,
+                                padding: 4,
+                                borderRadius: "var(--radius-md)",
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-strong)",
+                                boxShadow: "var(--shadow-md)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 2,
+                              }}
+                            >
+                              <DropdownMenu.Item
+                                data-testid="file-open-vscode-remote-ssh"
+                                onSelect={() => void handleOpenVscodeRemoteSsh()}
+                                style={{
+                                  padding: "7px 9px",
+                                  borderRadius: "var(--radius-sm)",
+                                  cursor: "pointer",
+                                  outline: "none",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 2,
+                                }}
+                              >
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                                  <Code2 size={12} color="var(--accent-primary)" />
+                                  <span>在 VS Code Remote-SSH 中打开</span>
+                                </span>
+                                <span style={{ fontSize: 11, color: "var(--text-muted)", paddingLeft: 18 }}>
+                                  {configuredSshHost
+                                    ? `直连远端主机 ${configuredSshHost} 编辑原文件`
+                                    : "需先在设置中为该节点配置 SSH Host 别名"}
+                                </span>
+                              </DropdownMenu.Item>
+                              <DropdownMenu.Separator
+                                style={{
+                                  height: 1,
+                                  background: "var(--border-hairline)",
+                                  margin: "2px 4px",
+                                }}
+                              />
+                              <DropdownMenu.Item
+                                data-testid="file-download-readonly-temp-copy"
+                                onSelect={() => void handleDownloadReadOnlyTempCopy()}
+                                style={{
+                                  padding: "7px 9px",
+                                  borderRadius: "var(--radius-sm)",
+                                  cursor: "pointer",
+                                  outline: "none",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 2,
+                                }}
+                              >
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                                  <Download size={12} />
+                                  <span>下载临时只读副本到本地打开</span>
+                                </span>
+                                <span style={{ fontSize: 11, color: "var(--status-warn)", paddingLeft: 18 }}>
+                                  仅本地只读快照，修改不会同步回远端节点
+                                </span>
+                              </DropdownMenu.Item>
+                            </DropdownMenu.Content>
+                          </DropdownMenu.Portal>
+                        </DropdownMenu.Root>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -1835,10 +2165,16 @@ export function InspectorFilesPane({
                         <button
                           type="button"
                           className="ui-btn ui-btn-xs"
-                          onClick={() => void handleOpenExternalApp("default")}
+                          onClick={() =>
+                            void (fileLocality.isLocal
+                              ? handleOpenExternalApp("default")
+                              : handleDownloadReadOnlyTempCopy())
+                          }
                         >
-                          <ExternalLink size={12} />
-                          <span>系统默认打开</span>
+                          {fileLocality.isLocal ? <ExternalLink size={12} /> : <Download size={12} />}
+                          <span>
+                            {fileLocality.isLocal ? "系统默认打开" : "下载临时只读副本到本地打开"}
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -1846,7 +2182,7 @@ export function InspectorFilesPane({
                           onClick={() => void handleCopyPath()}
                         >
                           <Copy size={12} />
-                          <span>复制路径</span>
+                          <span>{fileLocality.isLocal ? "复制路径" : "复制远端路径"}</span>
                         </button>
                       </div>
                     </div>
@@ -1997,10 +2333,16 @@ export function InspectorFilesPane({
                         <button
                           type="button"
                           className="ui-btn ui-btn-xs"
-                          onClick={() => void handleOpenExternalApp("default")}
+                          onClick={() =>
+                            void (fileLocality.isLocal
+                              ? handleOpenExternalApp("default")
+                              : handleDownloadReadOnlyTempCopy())
+                          }
                         >
-                          <ExternalLink size={12} />
-                          <span>系统默认打开</span>
+                          {fileLocality.isLocal ? <ExternalLink size={12} /> : <Download size={12} />}
+                          <span>
+                            {fileLocality.isLocal ? "系统默认打开" : "下载临时只读副本到本地打开"}
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -2008,7 +2350,7 @@ export function InspectorFilesPane({
                           onClick={() => void handleCopyPath()}
                         >
                           <Copy size={12} />
-                          <span>复制路径</span>
+                          <span>{fileLocality.isLocal ? "复制路径" : "复制远端路径"}</span>
                         </button>
                       </div>
                     </div>
@@ -2023,6 +2365,12 @@ export function InspectorFilesPane({
                         theme={theme}
                         onFileClick={handleNestedFileClick}
                         onWebPreviewClick={onOpenWebPreview}
+                        linkContext={{
+                          hubUrl,
+                          activeNodeId: node?.id ?? nodeId,
+                          activeNodeName: node?.name ?? nodeId,
+                          isLocalNode: effectiveIsLocalNode,
+                        }}
                       />
                     </div>
                   ) : preview ? (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -10,6 +10,15 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import type { NodeSummary } from "../../lib/api.js";
+import {
+  openResolvedLinkInSystemBrowser,
+  parseHubProxyUrlMeta,
+  resolveAgentLinkUrl,
+  resolveWebPreviewLoadUrl,
+  stripProxyTicketFromUrl,
+  type ActiveLinkContext,
+} from "../../lib/link-policy.js";
 import {
   allowWebPreviewUrl,
   isTauriDesktop,
@@ -217,6 +226,14 @@ export interface InspectorWebPreviewPaneProps {
   onConsumedRequestedUrl: () => void;
   /** Optional explicit occlusion signal from parent overlays. */
   overlayOpen?: boolean;
+  /** Hub base URL for remote-node localhost proxying and ticket minting. */
+  hubUrl?: string;
+  /** Active node associated with the current session (for proxy banner & localhost rewriting). */
+  node?: NodeSummary | null;
+  /** Known cluster nodes used to resolve display name in proxy banner. */
+  nodes?: NodeSummary[];
+  /** Whether the active node is the user's local machine. */
+  isLocalNode?: boolean;
 }
 
 export function InspectorWebPreviewPane({
@@ -224,6 +241,10 @@ export function InspectorWebPreviewPane({
   requestedUrl,
   onConsumedRequestedUrl,
   overlayOpen = false,
+  hubUrl = "",
+  node = null,
+  nodes = [],
+  isLocalNode = true,
 }: InspectorWebPreviewPaneProps) {
   const [history, setHistory] = useState<WebPreviewHistoryState>(() => createWebPreviewHistory());
   const [addressInput, setAddressInput] = useState("");
@@ -296,19 +317,29 @@ export function InspectorWebPreviewPane({
     [useNativeWebview, readHostBounds],
   );
 
-  const navigateTo = useCallback((raw: string) => {
-    const res = validateWebPreviewUrl(raw);
-    if (!res.ok) {
-      setValidationError(res.error);
-      return false;
-    }
-    suppressOpenForUrlRef.current = null;
-    setValidationError(null);
-    setAddressInput(res.url);
-    setHistory((prev) => pushWebPreviewHistory(prev, res.url));
-    setReloadNonce((n) => n + 1);
-    return true;
-  }, []);
+  const navigateTo = useCallback(
+    (raw: string) => {
+      const res = validateWebPreviewUrl(raw);
+      if (!res.ok) {
+        setValidationError(res.error);
+        return false;
+      }
+      const resolved = resolveAgentLinkUrl(res.url, {
+        hubUrl,
+        activeNodeId: node?.id ?? null,
+        activeNodeName: node?.name ?? null,
+        isLocalNode,
+      });
+      const cleanDisplayUrl = stripProxyTicketFromUrl(resolved.targetUrl);
+      suppressOpenForUrlRef.current = null;
+      setValidationError(null);
+      setAddressInput(cleanDisplayUrl);
+      setHistory((prev) => pushWebPreviewHistory(prev, cleanDisplayUrl));
+      setReloadNonce((n) => n + 1);
+      return true;
+    },
+    [hubUrl, node?.id, node?.name, isLocalNode],
+  );
 
   // Consume requested URL from Markdown click or Inspector open context
   useEffect(() => {
@@ -339,7 +370,7 @@ export function InspectorWebPreviewPane({
   useEffect(() => {
     if (!useNativeWebview) return;
     return subscribeWebPreviewNav((navUrl) => {
-      const validated = validateWebPreviewUrl(navUrl);
+      const validated = validateWebPreviewUrl(stripProxyTicketFromUrl(navUrl));
       if (!validated.ok) return;
       setLoading(false);
       if (loadTimerRef.current) {
@@ -464,29 +495,34 @@ export function InspectorWebPreviewPane({
       }, 6_000);
 
       const bounds = readHostBounds();
-      void webPreviewOpen(activeUrl, {
-        x: bounds.x,
-        y: bounds.y,
-        width: Math.max(1, bounds.width),
-        height: Math.max(1, bounds.height),
-      }).then((res) => {
-        if (cancelled) return;
-        if (!res.ok) {
-          if (res.unsupported) {
-            // Older Tauri binary without native child webview commands: gracefully fall back to iframe
-            setNativeSupported(false);
-            setNativeAttached(false);
+      void resolveWebPreviewLoadUrl(activeUrl, hubUrl)
+        .then((loadUrl) => {
+          if (cancelled) return null;
+          return webPreviewOpen(loadUrl, {
+            x: bounds.x,
+            y: bounds.y,
+            width: Math.max(1, bounds.width),
+            height: Math.max(1, bounds.height),
+          });
+        })
+        .then((res) => {
+          if (cancelled || !res) return;
+          if (!res.ok) {
+            if (res.unsupported) {
+              // Older Tauri binary without native child webview commands: gracefully fall back to iframe
+              setNativeSupported(false);
+              setNativeAttached(false);
+              return;
+            }
+            setLoading(false);
+            if (res.error) setValidationError(res.error);
             return;
           }
-          setLoading(false);
-          if (res.error) setValidationError(res.error);
-          return;
-        }
-        setNativeAttached(true);
-        nativeAttachedRef.current = true;
-        lastBoundsKeyRef.current = "";
-        syncNativeBounds(true);
-      });
+          setNativeAttached(true);
+          nativeAttachedRef.current = true;
+          lastBoundsKeyRef.current = "";
+          syncNativeBounds(true);
+        });
 
       return () => {
         cancelled = true;
@@ -505,9 +541,11 @@ export function InspectorWebPreviewPane({
       if (!cancelled) setLoading(false);
     }, 8_000);
 
-    void allowWebPreviewUrl(activeUrl).then(() => {
+    void resolveWebPreviewLoadUrl(activeUrl, hubUrl).then(async (loadUrl) => {
       if (cancelled) return;
-      setIframeSrc(activeUrl);
+      await allowWebPreviewUrl(loadUrl);
+      if (cancelled) return;
+      setIframeSrc(loadUrl);
     });
 
     return () => {
@@ -517,7 +555,7 @@ export function InspectorWebPreviewPane({
         loadTimerRef.current = null;
       }
     };
-  }, [activeUrl, reloadNonce, useNativeWebview, readHostBounds, syncNativeBounds]);
+  }, [activeUrl, reloadNonce, useNativeWebview, hubUrl, readHostBounds, syncNativeBounds]);
 
   const handleBack = () => {
     if (useNativeWebview && nativeAttached) {
@@ -559,9 +597,32 @@ export function InspectorWebPreviewPane({
     setReloadNonce((n) => n + 1);
   };
 
+  const remoteProxyMeta = useMemo(
+    () => (activeUrl ? parseHubProxyUrlMeta(activeUrl) : null),
+    [activeUrl],
+  );
+  const remoteProxyNodeLabel = useMemo(() => {
+    if (!remoteProxyMeta) return null;
+    if (node && node.id === remoteProxyMeta.nodeId) {
+      return node.name || node.id;
+    }
+    const matched = nodes.find((n) => n.id === remoteProxyMeta.nodeId);
+    return matched?.name || remoteProxyMeta.nodeId;
+  }, [remoteProxyMeta, node, nodes]);
+
   const handleOpenExternal = () => {
     const target = activeUrl ?? (validateWebPreviewUrl(addressInput).ok ? addressInput : null);
     if (!target) return;
+    if (hubUrl && (parseHubProxyUrlMeta(target) || !isLocalNode)) {
+      const ctx: ActiveLinkContext = {
+        hubUrl,
+        activeNodeId: remoteProxyMeta?.nodeId ?? node?.id ?? null,
+        activeNodeName: remoteProxyNodeLabel ?? node?.name ?? null,
+        isLocalNode,
+      };
+      void openResolvedLinkInSystemBrowser(target, ctx);
+      return;
+    }
     void openExternalUrl(target);
   };
 
@@ -693,6 +754,46 @@ export function InspectorWebPreviewPane({
             aria-label="关闭提示"
           >
             <X size={11} />
+          </button>
+        </div>
+      )}
+
+      {/* Remote-Node Hub Proxy Status Banner */}
+      {remoteProxyMeta && activeUrl && (
+        <div
+          role="status"
+          data-testid="web-preview-remote-proxy-banner"
+          style={{
+            padding: "6px 10px",
+            borderBottom: "1px solid var(--border-hairline)",
+            background: "var(--accent-soft)",
+            color: "var(--text-primary)",
+            fontSize: 11.5,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <span aria-hidden="true">🌐</span>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              已通过 Hub 代理连接远端节点{" "}
+              <strong className="mono">
+                {remoteProxyNodeLabel}:{remoteProxyMeta.port}
+              </strong>
+            </span>
+          </span>
+          <button
+            type="button"
+            data-testid="web-preview-remote-open-browser-btn"
+            className="ui-btn ui-btn-primary ui-btn-xs"
+            onClick={handleOpenExternal}
+            style={{ flexShrink: 0 }}
+          >
+            <ExternalLink size={11} />
+            <span>在系统浏览器打开</span>
           </button>
         </div>
       )}

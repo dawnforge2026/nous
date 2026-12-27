@@ -829,12 +829,13 @@ export function ObservatoryView({
       {/* 3 Sub-Tabs Strip: 用量与运行 | 定时任务 (N) | 知识提案 (N) */}
       <div
         style={{
-          padding: "0 16px",
+          padding: "0 20px",
           borderBottom: "1px solid var(--border-hairline)",
           background: "var(--bg-canvas)",
           flexShrink: 0,
         }}
       >
+        <div className="v2-obs-tabs-inner">
         <Tabs.Root
           value={subTab}
           activationMode="manual"
@@ -910,6 +911,7 @@ export function ObservatoryView({
             </Tabs.List>
           </div>
         </Tabs.Root>
+        </div>
       </div>
 
       {/* Sub-Tab Body */}

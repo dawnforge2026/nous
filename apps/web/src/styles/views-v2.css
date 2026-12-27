@@ -425,22 +425,32 @@
 }
 
 /* ============================================================================
- * 3. Modern 2-Column Settings Layout
+ * 3. Modern 2-Column Settings Layout (Unified Centered Frame across all monitors)
  * ============================================================================ */
 .v2-settings-shell {
   flex: 1;
   min-height: 0;
   display: flex;
+  justify-content: center;
   overflow: hidden;
   background: var(--bg-canvas);
+}
+
+.v2-settings-frame {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
 }
 
 .v2-settings-nav {
   width: 224px;
   flex-shrink: 0;
   border-right: 1px solid var(--border-hairline);
-  background: var(--bg-sidebar);
-  padding: 14px 10px;
+  background: transparent;
+  padding: 18px 12px 18px 16px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -495,8 +505,8 @@
 }
 
 .v2-settings-stack {
-  max-width: 760px;
-  margin: 0 auto;
+  max-width: 780px;
+  margin: 0;
   display: flex;
   flex-direction: column;
   gap: var(--v2-section-gap);
@@ -606,7 +616,8 @@
 }
 
 @media (max-width: 768px) {
-  .v2-settings-shell {
+  .v2-settings-shell,
+  .v2-settings-frame {
     flex-direction: column;
   }
   .v2-settings-nav {
@@ -614,6 +625,7 @@
     flex-direction: row;
     border-right: none;
     border-bottom: 1px solid var(--border-hairline);
+    background: var(--bg-sidebar);
     padding: 8px 12px;
     overflow-x: auto;
     gap: 4px;
@@ -631,8 +643,35 @@
 }
 
 /* ============================================================================
- * 4. Observatory Charts & Clean Semantic Cards
+ * 4. Observatory & Workstream List Responsive Wide-Screen Containers
  * ============================================================================ */
+.v2-ws-list-container {
+  max-width: 1320px;
+  margin: 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.v2-ws-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  gap: 14px;
+}
+
+@media (min-width: 1800px) {
+  .v2-ws-card-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.v2-obs-tabs-inner {
+  max-width: 1320px;
+  margin: 0 auto;
+  width: 100%;
+}
+
 .v2-obs-scroll {
   flex: 1;
   min-height: 0;
@@ -641,8 +680,9 @@
 }
 
 .v2-obs-container {
-  max-width: 1120px;
+  max-width: 1320px;
   margin: 0 auto;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: var(--v2-section-gap);

@@ -1,4 +1,5 @@
-import { isValidElement, useMemo, useRef, useState, type ReactNode } from "react";
+import { isValidElement, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
@@ -10,6 +11,15 @@ import {
   stabilizeStreamingMarkdown,
   type OutboundDraftItem,
 } from "../lib/chat-stream.js";
+import {
+  decideLinkOpenTarget,
+  openResolvedLinkInSystemBrowser,
+  resolveAgentLinkUrl,
+  useActiveLinkContext,
+  useLinkOpenPolicy,
+  type ActiveLinkContext,
+  type LinkOpenPolicy,
+} from "../lib/link-policy.js";
 import { copyTextToClipboard } from "../lib/platform.js";
 import { isTauriDesktop, openExternalUrl } from "../lib/tauri-bridge.js";
 import { InlineVisualCard } from "./InlineVisualCard.js";
@@ -35,6 +45,10 @@ export interface MarkdownRendererProps {
   onFileClick?: (filePath: string) => void;
   /** Optional click handler for opening `http(s)://` URLs directly in the Inspector Web Preview tab. */
   onWebPreviewClick?: (url: string) => void;
+  /** Optional override for cloud-agent link resolution context (defaults to active session context). */
+  linkContext?: ActiveLinkContext;
+  /** Optional override for link open policy (defaults to persisted user preference). */
+  linkOpenPolicy?: LinkOpenPolicy;
 }
 
 export const WEB_PREVIEW_DISPATCH_PREFIX = "nous-web-preview:";
@@ -707,9 +721,6 @@ function extractRowsFromHtmlTable(table: HTMLTableElement): string[][] {
       .filter((el) => el.tagName === "TH" || el.tagName === "TD")
       .map((cell) => {
         const clone = cell.cloneNode(true) as HTMLElement;
-        for (const pill of Array.from(clone.querySelectorAll(".nous-md-link-hover-pill"))) {
-          pill.remove();
-        }
         for (const br of Array.from(clone.querySelectorAll("br"))) {
           br.replaceWith("\n");
         }
@@ -780,6 +791,34 @@ const REHYPE_PLUGINS_STREAMING = [
   rehypeInlineStreamCursor,
 ] as never;
 
+interface LinkContextMenuState {
+  url: string;
+  resolvedUrl: string;
+  isRemoteProxied: boolean;
+  remoteLabel?: string;
+  x: number;
+  y: number;
+}
+
+export function buildMarkdownLinkTooltip(
+  validHttpUrl: string,
+  linkCtx: ActiveLinkContext,
+  policy: LinkOpenPolicy,
+): string {
+  const resolved = resolveAgentLinkUrl(validHttpUrl, linkCtx);
+  if (resolved.isRemoteProxied && resolved.proxyPort) {
+    const label = `${resolved.proxyNodeName || resolved.proxyNodeId || "远端节点"}:${resolved.proxyPort}`;
+    return policy === "builtin_for_dev_preview"
+      ? `通过 Hub 代理在右侧内置预览打开远端服务 (${label})`
+      : `通过 Hub 代理在浏览器打开远端服务 (${label})`;
+  }
+  const openTarget = decideLinkOpenTarget(validHttpUrl, policy);
+  if (openTarget === "builtin_preview") {
+    return `在右侧内置预览打开 (${validHttpUrl})`;
+  }
+  return `在系统浏览器打开 (${validHttpUrl})`;
+}
+
 export function MarkdownRenderer({
   content,
   eventId,
@@ -787,7 +826,40 @@ export function MarkdownRenderer({
   theme,
   onFileClick,
   onWebPreviewClick,
+  linkContext,
+  linkOpenPolicy,
 }: MarkdownRendererProps) {
+  const globalLinkContext = useActiveLinkContext();
+  const globalLinkPolicy = useLinkOpenPolicy();
+  const effectiveLinkContext = linkContext ?? globalLinkContext;
+  const effectiveLinkPolicy = linkOpenPolicy ?? globalLinkPolicy;
+  const [contextMenu, setContextMenu] = useState<LinkContextMenuState | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu || typeof window === "undefined") return;
+    const closeMenu = () => setContextMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      closeMenu();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeMenu();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", closeMenu, true);
+    window.addEventListener("resize", closeMenu);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", closeMenu, true);
+      window.removeEventListener("resize", closeMenu);
+    };
+  }, [contextMenu]);
+
   const { cleanMarkdown, drafts } = useMemo(
     () => extractOutboundDrafts(content),
     [content],
@@ -801,19 +873,25 @@ export function MarkdownRenderer({
   }, [cleanMarkdown, eventId, streaming]);
 
   const canOpenWebPreview = Boolean(onWebPreviewClick || onFileClick);
-  const triggerWebPreview = (url: string) => {
+  const triggerWebPreview = (rawUrl: string) => {
+    const resolved = resolveAgentLinkUrl(rawUrl, effectiveLinkContext);
+    const previewUrl = resolved.targetUrl;
     if (onWebPreviewClick) {
-      onWebPreviewClick(url);
+      onWebPreviewClick(previewUrl);
       return;
     }
     if (onFileClick) {
-      const encoded = encodeWebPreviewDispatch(url);
+      const encoded = encodeWebPreviewDispatch(previewUrl);
       if (encoded) {
         onFileClick(encoded);
         return;
       }
     }
-    void openExternalUrl(url);
+    void openResolvedLinkInSystemBrowser(rawUrl, effectiveLinkContext);
+  };
+
+  const triggerSystemBrowser = (rawUrl: string) => {
+    void openResolvedLinkInSystemBrowser(rawUrl, effectiveLinkContext);
   };
 
   return (
@@ -906,78 +984,57 @@ export function MarkdownRenderer({
 
                 const validHttpUrl = href ? isPreviewableHttpUrl(href) : null;
                 if (validHttpUrl) {
-                  const isLocalDev = isLocalDevPreviewUrl(validHttpUrl);
+                  const resolved = resolveAgentLinkUrl(validHttpUrl, effectiveLinkContext);
+                  const openTarget = decideLinkOpenTarget(validHttpUrl, effectiveLinkPolicy);
+                  const shouldUseBuiltin = openTarget === "builtin_preview" && canOpenWebPreview;
+                  const tooltip = buildMarkdownLinkTooltip(
+                    validHttpUrl,
+                    effectiveLinkContext,
+                    effectiveLinkPolicy,
+                  );
                   return (
-                    <span className="nous-md-link-wrap">
-                      <a
-                        href={validHttpUrl}
-                        target={isLocalDev && canOpenWebPreview ? undefined : "_blank"}
-                        rel={isLocalDev && canOpenWebPreview ? undefined : "noopener noreferrer"}
-                        title={
-                          isLocalDev && canOpenWebPreview
-                            ? `点击在内置网页预览中打开 · Alt+点击外部打开 (${validHttpUrl})`
-                            : canOpenWebPreview
-                              ? `${validHttpUrl}（Alt+点击在内置网页预览中打开）`
-                              : validHttpUrl
+                    <a
+                      href={resolved.targetUrl}
+                      target={shouldUseBuiltin ? undefined : "_blank"}
+                      rel={shouldUseBuiltin ? undefined : "noopener noreferrer"}
+                      data-link-policy={effectiveLinkPolicy}
+                      data-remote-proxy={resolved.isRemoteProxied ? "true" : "false"}
+                      title={tooltip}
+                      onClick={(e) => {
+                        if (shouldUseBuiltin) {
+                          e.preventDefault();
+                          triggerWebPreview(validHttpUrl);
+                          return;
                         }
-                        onClick={(e) => {
-                          if (e.altKey && canOpenWebPreview) {
-                            e.preventDefault();
-                            if (isLocalDev) {
-                              void openExternalUrl(validHttpUrl);
-                            } else {
-                              triggerWebPreview(validHttpUrl);
-                            }
-                            return;
-                          }
-                          if (isLocalDev && canOpenWebPreview) {
-                            e.preventDefault();
-                            triggerWebPreview(validHttpUrl);
-                            return;
-                          }
-                          if (isTauriDesktop()) {
-                            e.preventDefault();
-                            void openExternalUrl(validHttpUrl);
-                          }
-                        }}
-                      >
-                        {children}
-                      </a>
-                      {canOpenWebPreview &&
-                        (isLocalDev ? (
-                          <button
-                            type="button"
-                            data-testid="md-open-external-btn"
-                            className="nous-md-link-hover-pill"
-                            title="在外部浏览器打开"
-                            aria-label={`在外部浏览器打开 ${validHttpUrl}`}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              void openExternalUrl(validHttpUrl);
-                            }}
-                          >
-                            <ExternalLink size={10} />
-                            <span>外部打开</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="md-web-preview-btn"
-                            className="nous-md-link-hover-pill"
-                            title="在右侧「网页预览」标签页中打开（或 Alt+点击链接）"
-                            aria-label={`在应用内预览 ${validHttpUrl}`}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              triggerWebPreview(validHttpUrl);
-                            }}
-                          >
-                            <Globe size={10} />
-                            <span>网页预览</span>
-                          </button>
-                        ))}
-                    </span>
+                        if (resolved.isRemoteProxied || isTauriDesktop()) {
+                          e.preventDefault();
+                          triggerSystemBrowser(validHttpUrl);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+                        const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+                        const menuW = 224;
+                        const menuH = canOpenWebPreview ? 124 : 88;
+                        const x = Math.max(8, Math.min(e.clientX, vw - menuW - 8));
+                        const y = Math.max(8, Math.min(e.clientY, vh - menuH - 8));
+                        setContextMenu({
+                          url: validHttpUrl,
+                          resolvedUrl: resolved.targetUrl,
+                          isRemoteProxied: resolved.isRemoteProxied,
+                          ...(resolved.isRemoteProxied && resolved.proxyPort
+                            ? {
+                                remoteLabel: `${resolved.proxyNodeName || resolved.proxyNodeId || "远端节点"}:${resolved.proxyPort}`,
+                              }
+                            : {}),
+                          x,
+                          y,
+                        });
+                      }}
+                    >
+                      {children}
+                    </a>
                   );
                 }
 
@@ -1009,6 +1066,102 @@ export function MarkdownRenderer({
         drafts.map((draft, i) => (
           <OutboundDraftCard key={`${eventId}_draft_${i}`} draft={draft} />
         ))}
+
+      {contextMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            data-testid="md-link-context-menu"
+            aria-label="链接操作菜单"
+            style={{
+              position: "fixed",
+              left: contextMenu.x,
+              top: contextMenu.y,
+              zIndex: 1200,
+              minWidth: 210,
+              maxWidth: 280,
+              padding: 4,
+              borderRadius: "var(--radius-md)",
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-strong)",
+              boxShadow: "var(--shadow-md)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+            }}
+          >
+            {contextMenu.remoteLabel && (
+              <div
+                className="mono"
+                style={{
+                  padding: "4px 8px",
+                  fontSize: 10.5,
+                  color: "var(--text-muted)",
+                  borderBottom: "1px solid var(--border-hairline)",
+                  marginBottom: 2,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Hub 代理 · {contextMenu.remoteLabel}
+              </div>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="md-link-menu-system-browser"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              style={{ width: "100%", justifyContent: "flex-start", height: 28, padding: "0 8px", fontSize: 12 }}
+              onClick={() => {
+                const targetUrl = contextMenu.url;
+                setContextMenu(null);
+                triggerSystemBrowser(targetUrl);
+              }}
+            >
+              <ExternalLink size={13} />
+              <span>在系统浏览器打开</span>
+            </button>
+            {canOpenWebPreview && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="md-link-menu-builtin-preview"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ width: "100%", justifyContent: "flex-start", height: 28, padding: "0 8px", fontSize: 12 }}
+                onClick={() => {
+                  const targetUrl = contextMenu.url;
+                  setContextMenu(null);
+                  triggerWebPreview(targetUrl);
+                }}
+              >
+                <Globe size={13} />
+                <span>在右侧内置预览打开</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="md-link-menu-copy"
+              className="ui-btn ui-btn-ghost ui-btn-xs"
+              style={{ width: "100%", justifyContent: "flex-start", height: 28, padding: "0 8px", fontSize: 12 }}
+              onClick={() => {
+                const copyUrl = contextMenu.isRemoteProxied ? contextMenu.resolvedUrl : contextMenu.url;
+                setContextMenu(null);
+                void copyTextToClipboard(copyUrl).then((ok) => {
+                  if (ok) toast.success("已复制链接");
+                  else toast.error("复制链接失败");
+                });
+              }}
+            >
+              <Copy size={13} />
+              <span>复制链接</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

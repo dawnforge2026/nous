@@ -39,14 +39,8 @@ export function HubSwitcherPopover({
       <Popover.Trigger asChild>
         <button
           type="button"
-          className="ui-btn ui-btn-ghost"
-          style={{
-            height: 30,
-            padding: "0 6px",
-            gap: 6,
-            minWidth: 0,
-            color: "var(--text-primary)",
-          }}
+          data-testid="hub-switcher-trigger"
+          className="ui-btn ui-btn-ghost nous-brand-switcher-trigger"
           title={`当前 Hub：${hubUrl}（点击切换环境）`}
         >
           <NousBrandMark size={20} title="Nous" />
@@ -54,6 +48,7 @@ export function HubSwitcherPopover({
             style={{
               fontWeight: 650,
               fontSize: 13.5,
+              lineHeight: 1,
               letterSpacing: "-0.02em",
               flexShrink: 0,
             }}
@@ -61,14 +56,8 @@ export function HubSwitcherPopover({
             Nous
           </span>
           <span
-            className="ui-badge mono"
-            style={{
-              fontSize: 10.5,
-              flexShrink: 0,
-              maxWidth: 74,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
+            data-testid="hub-profile-pill"
+            className="nous-brand-profile-pill mono"
           >
             {activeProfile}
           </span>

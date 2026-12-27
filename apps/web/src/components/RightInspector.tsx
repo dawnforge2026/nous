@@ -10,11 +10,11 @@ import {
   Minimize2,
   RefreshCw,
   Sparkles,
-  Terminal,
   X,
 } from "lucide-react";
 import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
+import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
 import {
@@ -32,7 +32,6 @@ import { InspectorDiffPane } from "./inspector/InspectorDiffPane.js";
 import { InspectorFilesPane } from "./inspector/InspectorFilesPane.js";
 import { InspectorInfoPane } from "./inspector/InspectorInfoPane.js";
 import { InspectorSchedulePane } from "./inspector/InspectorSchedulePane.js";
-import { InspectorTerminalPane } from "./inspector/InspectorTerminalPane.js";
 import { InspectorWebPreviewPane } from "./inspector/InspectorWebPreviewPane.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
 
@@ -47,8 +46,12 @@ export {
   type TraceAbortRecoveryResult,
 };
 
-type PrimaryInspectorTab = "diff" | "child" | "preview" | "terminal" | "schedule";
+type PrimaryInspectorTab = "diff" | "child" | "preview" | "schedule";
 type PreviewSubTab = "files" | "web";
+
+function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
+  return tab === "terminal" ? "info" : tab;
+}
 
 export function RightInspector({
   hubUrl,
@@ -84,8 +87,8 @@ export function RightInspector({
   onClearInitialFilePath,
   initialWebUrl = null,
   onClearInitialWebUrl,
-  initialTerminalName = null,
-  onClearInitialTerminalName,
+  initialTerminalName: _initialTerminalName = null,
+  onClearInitialTerminalName: _onClearInitialTerminalName,
   liveStepUsageBySession,
   initialFocusBotId = null,
   onClearInitialFocusBotId,
@@ -95,25 +98,31 @@ export function RightInspector({
   onEditBotKnowledge,
   onRefresh,
 }: RightInspectorProps) {
-  const [tabSync, setTabSync] = useState<{ propTab: InspectorTab; localTab: InspectorTab }>({
-    propTab: tab,
-    localTab: tab,
+  const normalizedPropTab = normalizeInspectorTab(tab);
+  const [tabSync, setTabSync] = useState<{
+    propTab: Exclude<InspectorTab, "terminal">;
+    localTab: Exclude<InspectorTab, "terminal">;
+  }>({
+    propTab: normalizedPropTab,
+    localTab: normalizedPropTab,
   });
-  if (tabSync.propTab !== tab) {
-    setTabSync({ propTab: tab, localTab: tab });
+  if (tabSync.propTab !== normalizedPropTab) {
+    setTabSync({ propTab: normalizedPropTab, localTab: normalizedPropTab });
   }
-  const activeTab: InspectorTab = tabSync.propTab === tab ? tabSync.localTab : tab;
+  const activeTab: Exclude<InspectorTab, "terminal"> =
+    tabSync.propTab === normalizedPropTab ? tabSync.localTab : normalizedPropTab;
   const [lastPreviewSubTab, setLastPreviewSubTab] = useState<PreviewSubTab>(() =>
-    tab === "web" ? "web" : "files",
+    normalizedPropTab === "web" ? "web" : "files",
   );
 
   const handleSelectTab = useCallback(
     (nextTab: InspectorTab) => {
-      if (nextTab === "files" || nextTab === "web") setLastPreviewSubTab(nextTab);
-      setTabSync({ propTab: tab, localTab: nextTab });
-      onChangeTab(nextTab);
+      const safeTab = normalizeInspectorTab(nextTab);
+      if (safeTab === "files" || safeTab === "web") setLastPreviewSubTab(safeTab);
+      setTabSync({ propTab: normalizedPropTab, localTab: safeTab });
+      onChangeTab(safeTab);
     },
-    [tab, onChangeTab],
+    [normalizedPropTab, onChangeTab],
   );
 
   const [pendingOpenFilePath, setPendingOpenFilePath] = useState<string | null>(null);
@@ -194,8 +203,11 @@ export function RightInspector({
         ? (project.nodeId ?? node?.id ?? session?.nodeId ?? null)
         : (node?.id ?? session?.nodeId ?? project?.nodeId ?? null);
   const effectiveBaseRef = project?.defaultBranch || "HEAD";
-  const effectiveTerminalNodeId = node?.id ?? session?.nodeId ?? project?.nodeId ?? bot?.defaultNodeId;
-  const effectiveTerminalCwd = initialWorktreePath ?? session?.worktreePath ?? project?.repoPath ?? bot?.homeDir;
+  const resolvedNodeId = effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id ?? null;
+  const resolvedNode =
+    node ?? (resolvedNodeId ? (nodes.find((n) => n.id === resolvedNodeId) ?? null) : null);
+  const inspectorLinkContext = useResolvedLinkContext(hubUrl, resolvedNode, resolvedNodeId);
+  const resolvedIsLocalNode = inspectorLinkContext.isLocalNode;
   const dragRegionProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const collab = useInspectorCollaboration({
@@ -213,6 +225,10 @@ export function RightInspector({
     onClearInitialFocusBotId,
     lastEventSessionId,
   });
+  const collabNodeId = collab.selectedTraceSession?.nodeId ?? resolvedNodeId;
+  const collabNode =
+    (collabNodeId ? nodes.find((n) => n.id === collabNodeId) : null) ?? resolvedNode;
+  const collabLinkContext = useResolvedLinkContext(hubUrl, collabNode, collabNodeId);
 
   const isPreviewActive = effectiveActiveTab === "files" || effectiveActiveTab === "web";
   const pendingWakeupsCount = session?.pendingWakeupsCount ?? 0;
@@ -234,7 +250,6 @@ export function RightInspector({
     { id: "diff", label: "变更", icon: GitCompare, active: effectiveActiveTab === "diff", onClick: () => handleSelectTab("diff") },
     { id: "child", label: "协作", icon: Sparkles, active: effectiveActiveTab === "child", badgeCount: compactCollabCount > 0 ? compactCollabCount : undefined, onClick: () => handleSelectTab("child") },
     { id: "preview", label: "预览", icon: effectiveActiveTab === "web" ? Globe : FolderOpen, active: isPreviewActive, onClick: () => handleSelectTab(lastPreviewSubTab) },
-    { id: "terminal", label: "终端", icon: Terminal, active: effectiveActiveTab === "terminal", onClick: () => handleSelectTab("terminal") },
     { id: "schedule", label: "定时", icon: Clock, active: effectiveActiveTab === "schedule", badgeCount: pendingWakeupsCount > 0 ? pendingWakeupsCount : undefined, hasDot: pendingWakeupsCount > 0, onClick: () => handleSelectTab("schedule") },
   ];
 
@@ -370,6 +385,8 @@ export function RightInspector({
                 childLoading={collab.childLoading}
                 onRefreshChildEvents={collab.refreshChildEvents}
                 onOpenFile={handleOpenFileFromMarkdown}
+                onOpenWebPreview={handleOpenWebPreview}
+                linkContext={collabLinkContext}
               />
             ) : (
               <div style={{ padding: 20, fontSize: 13, color: "var(--text-muted)", lineHeight: 1.65 }}>
@@ -386,17 +403,6 @@ export function RightInspector({
           eventTick={eventTick}
           onRefresh={onRefresh}
         />
-
-        {activeTab === "terminal" && (
-          <InspectorTerminalPane
-            hubUrl={hubUrl}
-            nodes={nodes}
-            initialNodeId={effectiveTerminalNodeId}
-            initialTerminalName={initialTerminalName}
-            onClearInitialTerminalName={onClearInitialTerminalName}
-            defaultCwd={effectiveTerminalCwd}
-          />
-        )}
 
         {isPreviewActive && (
           <div className="v2-inspector-preview-bar" data-testid="inspector-preview-subbar">
@@ -436,10 +442,12 @@ export function RightInspector({
           hubUrl={hubUrl}
           theme={theme}
           sessionId={session?.id ?? null}
-          nodeId={effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id ?? null}
-          node={node ?? nodes.find((n) => n.id === (effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id)) ?? null}
+          nodeId={resolvedNodeId}
+          node={resolvedNode}
+          isLocalNode={resolvedIsLocalNode}
           cwd={effectiveWorktreePath}
           maximized={maximized}
+          onToggleMaximize={onToggleMaximize}
           active={effectiveActiveTab === "files"}
           requestedFilePath={pendingOpenFilePath}
           onConsumedRequestedFilePath={() => setPendingOpenFilePath(null)}
@@ -451,6 +459,10 @@ export function RightInspector({
           active={effectiveActiveTab === "web"}
           requestedUrl={pendingWebPreviewUrl}
           onConsumedRequestedUrl={() => setPendingWebPreviewUrl(null)}
+          hubUrl={hubUrl}
+          node={resolvedNode}
+          nodes={nodes}
+          isLocalNode={resolvedIsLocalNode}
         />
 
         <InspectorInfoPane
@@ -462,10 +474,12 @@ export function RightInspector({
           node={node}
           project={project}
           workstreams={workstreams}
+          linkContext={inspectorLinkContext}
           onOpenWorkstream={onOpenWorkstream}
           onPromoteToWorkstream={onPromoteToWorkstream}
           onRefresh={onRefresh}
           onOpenFile={handleOpenFileFromMarkdown}
+          onOpenWebPreview={handleOpenWebPreview}
           onEditBotKnowledge={onEditBotKnowledge}
         />
       </div>

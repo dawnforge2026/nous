@@ -22,8 +22,11 @@ import {
   resolveSendShortcutFromWindowEvent,
   SEND_SHORTCUT_CHANGED_EVENT,
 } from "./components/conversation/ConversationComposer.js";
+import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConversationHeader } from "./components/conversation/ConversationHeader.js";
+import { SLASH_COMMANDS } from "./components/conversation/helpers.js";
 import { RightInspector, type InspectorTab } from "./components/RightInspector.js";
+import { SettingsView } from "./views/SettingsView.js";
 import {
   hydrateUiDensityPreference,
   loadUiDensity,
@@ -114,14 +117,18 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
     expect(TOGGLE_NEEDS_YOU_DRAWER_EVENT).toBe("nous:toggle-needs-you-drawer");
 
     // String shorthand (e.g. CommandPalette)
-    expect(parseOpenInspectorTabDetail("terminal")).toEqual({
-      tab: "terminal",
+    expect(parseOpenInspectorTabDetail("files")).toEqual({
+      tab: "files",
       toggle: false,
     });
 
-    // Structured object payload (e.g. Cmd/Ctrl+J shortcut with toggle)
-    expect(parseOpenInspectorTabDetail({ tab: "terminal", toggle: true })).toEqual({
-      tab: "terminal",
+    // Legacy "terminal" event safely ignored (retired UI surface)
+    expect(parseOpenInspectorTabDetail("terminal")).toBeNull();
+    expect(parseOpenInspectorTabDetail({ tab: "terminal", toggle: true })).toBeNull();
+
+    // Structured object payload with toggle
+    expect(parseOpenInspectorTabDetail({ tab: "diff", toggle: true })).toEqual({
+      tab: "diff",
       toggle: true,
     });
 
@@ -144,36 +151,36 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
     expect(parseOpenInspectorTabDetail({ tab: "invalid" })).toBeNull();
 
     // Open vs toggle-close resolution
-    const toggleTerminal = parseOpenInspectorTabDetail({ tab: "terminal", toggle: true })!;
+    const toggleDiff = parseOpenInspectorTabDetail({ tab: "diff", toggle: true })!;
     expect(
       resolveOpenInspectorTabAction({
         inspectorOpen: false,
-        currentTab: "terminal",
-        parsed: toggleTerminal,
+        currentTab: "diff",
+        parsed: toggleDiff,
+      }),
+    ).toBe("open");
+    expect(
+      resolveOpenInspectorTabAction({
+        inspectorOpen: true,
+        currentTab: "info",
+        parsed: toggleDiff,
       }),
     ).toBe("open");
     expect(
       resolveOpenInspectorTabAction({
         inspectorOpen: true,
         currentTab: "diff",
-        parsed: toggleTerminal,
-      }),
-    ).toBe("open");
-    expect(
-      resolveOpenInspectorTabAction({
-        inspectorOpen: true,
-        currentTab: "terminal",
-        parsed: toggleTerminal,
+        parsed: toggleDiff,
       }),
     ).toBe("close");
 
     // Non-toggle explicit open stays open even when already on that tab
-    const openTerminal = parseOpenInspectorTabDetail({ tab: "terminal", toggle: false })!;
+    const openDiff = parseOpenInspectorTabDetail({ tab: "diff", toggle: false })!;
     expect(
       resolveOpenInspectorTabAction({
         inspectorOpen: true,
-        currentTab: "terminal",
-        parsed: openTerminal,
+        currentTab: "diff",
+        parsed: openDiff,
       }),
     ).toBe("open");
   });
@@ -192,7 +199,7 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
     expect(eventsHookSrc).toContain("window.addEventListener(TOGGLE_NEEDS_YOU_DRAWER_EVENT, onToggleNeedsYouDrawer)");
     expect(eventsHookSrc).toContain("evt.preventDefault()");
     expect(eventsHookSrc).toContain("setNeedsYouDrawerOpen((v) => !v)");
-    expect(eventsHookSrc).toContain("openInspector(parsed.tab, ctx)");
+    expect(eventsHookSrc).toContain("openInspector(parsed.tab, parsed.ctx)");
     expect(eventsHookSrc).toContain("closeInspectorPanel()");
 
     // ConversationHeader must respect evt.defaultPrevented so AppShell + ConversationHeader never double-fire
@@ -200,7 +207,6 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
 
     // Shortcuts emit cancelable CustomEvents so AppShell preventDefault suppresses DOM fallback clicks
     expect(shortcutsSrc).toContain('new CustomEvent("nous:toggle-needs-you-drawer", { cancelable: true })');
-    expect(shortcutsSrc).toContain('new CustomEvent("nous:open-inspector-tab"');
   });
 
   it("hydrates persisted nous.ui.density on boot before visiting Settings and fixes CSS cascade order", () => {
@@ -436,7 +442,7 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
     );
     expect(headerSrc).toContain('onOpenInspector("info")');
 
-    // 2. RightInspector renders all 5 primary tabs + info fallback cleanly across every tab state
+    // 2. RightInspector renders all 4 primary tabs + info fallback cleanly across every tab state (including legacy "terminal" fallback)
     const tabsToCheck: InspectorTab[] = ["info", "diff", "child", "files", "web", "terminal", "schedule"];
     for (const tab of tabsToCheck) {
       const inspectorHtml = renderToStaticMarkup(
@@ -467,7 +473,7 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
       expect(inspectorHtml).toContain('data-testid="inspector-tab-diff"');
       expect(inspectorHtml).toContain('data-testid="inspector-tab-child"');
       expect(inspectorHtml).toContain('data-testid="inspector-tab-preview"');
-      expect(inspectorHtml).toContain('data-testid="inspector-tab-terminal"');
+      expect(inspectorHtml).not.toContain('data-testid="inspector-tab-terminal"');
       expect(inspectorHtml).toContain('data-testid="inspector-tab-schedule"');
       expect(inspectorHtml).toContain('data-testid="inspector-info-toggle"');
 
@@ -476,9 +482,100 @@ describe("UI v2 Wave 1 Cross-Track Integration", () => {
         expect(inspectorHtml).toContain('data-testid="inspector-preview-sub-files"');
         expect(inspectorHtml).toContain('data-testid="inspector-preview-sub-web"');
       }
-      if (tab === "info") {
+      if (tab === "info" || tab === "terminal") {
         expect(inspectorHtml).toContain('aria-pressed="true"');
       }
     }
+  });
+
+  it("wires Wave 3 cross-track seams: SettingsView LinkAndPreviewPrefsCard, root macOS fullscreen sync, per-session linkContext, and retired Terminal UI", () => {
+    const remoteNode: NodeSummary = {
+      id: "node_remote_linux",
+      name: "Remote Linux Box",
+      platform: "linux",
+      arch: "x64",
+      status: "online",
+      lastHeartbeat: Date.now(),
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: true,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+    };
+
+    // 1. SettingsView mounts LinkAndPreviewPrefsCard in Appearance & Interaction with connected nodes
+    const settingsHtml = renderToStaticMarkup(
+      createElement(
+        ConfirmProvider,
+        null,
+        createElement(SettingsView, {
+          hubUrl: "http://127.0.0.1:4317",
+          activeProfile: "default",
+          themePreference: "light",
+          resolvedTheme: "light",
+          isDesktop: false,
+          localProfiles: [],
+          savedHubs: [],
+          nodes: [remoteNode],
+          onChangeThemePreference: () => undefined,
+          onConnectLocalProfile: async () => undefined,
+          onConnectSavedHub: async () => undefined,
+          onSaveHubBookmark: () => undefined,
+          onRemoveHubBookmark: () => undefined,
+          onDisconnect: async () => undefined,
+          onCheckUpdates: () => undefined,
+        }),
+      ),
+    );
+    expect(settingsHtml).toContain('data-testid="link-and-preview-prefs-card"');
+    expect(settingsHtml).toContain('data-testid="link-policy-system-browser"');
+    expect(settingsHtml).toContain('data-testid="link-policy-builtin-dev-preview"');
+    expect(settingsHtml).toContain('data-testid="node-ssh-alias-row-node_remote_linux"');
+    expect(settingsHtml).toContain("Remote Linux Box");
+
+    // 2. Root-level macOS fullscreen hydration in App.tsx & CenterStage.tsx
+    const appSrc = readFileSync(join(SRC_ROOT, "App.tsx"), "utf8");
+    const centerStageSrc = readFileSync(join(SRC_ROOT, "components", "layout", "CenterStage.tsx"), "utf8");
+    expect(appSrc).toContain("useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen)");
+    expect(appSrc).toContain("isMacFullscreen={isMacFullscreen}");
+    expect(appSrc).toContain("isMacOverlay && !isMacFullscreen");
+    expect(centerStageSrc).toContain("isMacOverlay && !isMacFullscreen ? 78 : undefined");
+
+    // 3. Per-session cloud-agent linkContext wired through ConversationStage, TurnBlock, RightInspector, Collaboration & Info panes
+    const convStageSrc = readFileSync(join(SRC_ROOT, "components", "ConversationStage.tsx"), "utf8");
+    const rightInspectorSrc = readFileSync(join(SRC_ROOT, "components", "RightInspector.tsx"), "utf8");
+    const collabPanelSrc = readFileSync(
+      join(SRC_ROOT, "components", "inspector", "InspectorCollaborationPanel.tsx"),
+      "utf8",
+    );
+    const filesPaneSrc = readFileSync(
+      join(SRC_ROOT, "components", "inspector", "InspectorFilesPane.tsx"),
+      "utf8",
+    );
+    expect(convStageSrc).toContain("sessionLinkContext");
+    expect(convStageSrc).toContain("linkContext={sessionLinkContext}");
+    expect(rightInspectorSrc).toContain("inspectorLinkContext");
+    expect(rightInspectorSrc).toContain("onOpenWebPreview={handleOpenWebPreview}");
+    expect(collabPanelSrc).toContain("linkContext={linkContext}");
+    expect(filesPaneSrc).toContain("linkContext={{");
+
+    // 4. Residual dead Terminal UI entry points are cleanly retired across App, CenterStage, Header, Slash Commands, Project & Workstream views
+    expect(appSrc).not.toContain('openInspector("terminal"');
+    expect(centerStageSrc).not.toContain('onOpenInspector("terminal"');
+    expect(SLASH_COMMANDS.map((item) => item.cmd as string)).not.toContain("/terminal");
+    const headerSrc = readFileSync(
+      join(SRC_ROOT, "components", "conversation", "ConversationHeader.tsx"),
+      "utf8",
+    );
+    expect(headerSrc).not.toContain("打开终端");
+    const projectSrc = readFileSync(join(SRC_ROOT, "views", "ProjectView.tsx"), "utf8");
+    expect(projectSrc).not.toContain('onOpenInspector("terminal"');
+    const wsWtSrc = readFileSync(
+      join(SRC_ROOT, "views", "workstream", "WorkstreamWorktreesTab.tsx"),
+      "utf8",
+    );
+    expect(wsWtSrc).not.toContain('onOpenInspector("terminal"');
   });
 });
