@@ -1689,6 +1689,65 @@ export function useConversationActions({
   const botPermissionBadge = formatPermissionBadge(bot?.permissionPolicy);
   const pasteShortcutLabel = formatShortcut("V");
 
+  // Ref-backed stable wrappers for turn-level callbacks so React.memo(ConversationTurnBlock)
+  // never re-renders completed turns on 250ms stopwatch ticks or unrelated stage state updates.
+  const latestTurnActionsRef = useRef({
+    handleQuickReply,
+    handleResolveApproval,
+    handleCancelTakeover,
+    handleAnswerDecision,
+    handleDismissDecision,
+    handleInlineRollback,
+    handleRollbackAndResend,
+    handleCopyText,
+  });
+  latestTurnActionsRef.current = {
+    handleQuickReply,
+    handleResolveApproval,
+    handleCancelTakeover,
+    handleAnswerDecision,
+    handleDismissDecision,
+    handleInlineRollback,
+    handleRollbackAndResend,
+    handleCopyText,
+  };
+
+  const stableTurnActions = useMemo(
+    () => ({
+      handleQuickReply: (optionText: string) =>
+        latestTurnActionsRef.current.handleQuickReply(optionText),
+      handleResolveApproval: (
+        approvalId: string,
+        decision: Parameters<typeof handleResolveApproval>[1],
+      ) => latestTurnActionsRef.current.handleResolveApproval(approvalId, decision),
+      handleCancelTakeover: (takeoverId: string) =>
+        latestTurnActionsRef.current.handleCancelTakeover(takeoverId),
+      handleAnswerDecision: (
+        decisionId: string,
+        payload: Parameters<typeof handleAnswerDecision>[1],
+      ) => latestTurnActionsRef.current.handleAnswerDecision(decisionId, payload),
+      handleDismissDecision: (decisionId: string) =>
+        latestTurnActionsRef.current.handleDismissDecision(decisionId),
+      handleInlineRollback: (cp: Parameters<typeof handleInlineRollback>[0]) =>
+        latestTurnActionsRef.current.handleInlineRollback(cp),
+      handleRollbackAndResend: (
+        turnIndex: number,
+        nextPrompt: string,
+        actionLabel: string,
+        artifacts?: Parameters<typeof handleRollbackAndResend>[3],
+      ) =>
+        latestTurnActionsRef.current.handleRollbackAndResend(
+          turnIndex,
+          nextPrompt,
+          actionLabel,
+          artifacts,
+        ),
+      handleCopyText: (key: string, text: string) =>
+        latestTurnActionsRef.current.handleCopyText(key, text),
+    }),
+    [],
+  );
+
   return {
     cancellingTakeoverId,
     busyDecisionId,
@@ -1778,15 +1837,15 @@ export function useConversationActions({
     handleDetachWorkstream,
     handleSwitchModel,
     executeSlashCommand,
-    handleQuickReply,
+    handleQuickReply: stableTurnActions.handleQuickReply,
     handleSendOrSteer,
     handleCancel,
-    handleResolveApproval,
-    handleCancelTakeover,
-    handleAnswerDecision,
-    handleDismissDecision,
-    handleInlineRollback,
-    handleRollbackAndResend,
-    handleCopyText,
+    handleResolveApproval: stableTurnActions.handleResolveApproval,
+    handleCancelTakeover: stableTurnActions.handleCancelTakeover,
+    handleAnswerDecision: stableTurnActions.handleAnswerDecision,
+    handleDismissDecision: stableTurnActions.handleDismissDecision,
+    handleInlineRollback: stableTurnActions.handleInlineRollback,
+    handleRollbackAndResend: stableTurnActions.handleRollbackAndResend,
+    handleCopyText: stableTurnActions.handleCopyText,
   };
 }

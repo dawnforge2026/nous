@@ -618,6 +618,55 @@ async function run() {
       branchName: "feat/e2e-harness-and-test-instance-mode",
       worktreePath: repoFixtureDir,
     });
+    const siblingSession = hub.orchestrator.createSession({
+      botId: bot.id,
+      nodeId,
+      projectId: project.id,
+      title: "Background Sibling Streaming Session",
+    });
+
+    // Seed 3 rich completed turns with fenced code blocks (<pre>) and Markdown <table>s
+    // so .nous-stage-scroll is genuinely scrollable for MutationObserver DOM-churn & scroll-drift verification.
+    for (let t = 1; t <= 3; t += 1) {
+      const submitted = hub.orchestrator.submitTurn({
+        callerId: "owner",
+        requestId: `e2e-seed-turn-${t}`,
+        sessionId: session.id,
+        cwd: repoFixtureDir,
+        userPrompt: `Turn ${t}: render a multi-line code block and table for scroll stability verification.`,
+        permissionLevel: "L1",
+      });
+      const mdBody = [
+        `### Turn ${t} Report`,
+        "",
+        "```ts",
+        `export function verifyScrollStabilityTurn${t}(items: number[]): number {`,
+        "  const total = items.reduce((acc, n) => acc + n, 0);",
+        `  console.log("turn-${t}", total);`,
+        "  return total;",
+        "}",
+        "```",
+        "",
+        "| Metric | Value | Status |",
+        "| --- | --- | --- |",
+        `| Turn | #${t} | PASS |`,
+        `| RemovedPre | 0 | Stable |`,
+        `| RemovedTable | 0 | Stable |`,
+        "",
+        `Summary paragraph for turn ${t} to ensure rich vertical height inside the conversation stage.`,
+      ].join("\n");
+      hub.orchestrator.ingestTurnEvent({
+        sessionId: session.id,
+        runId: submitted.runId,
+        generation: submitted.generation,
+        event: {
+          type: "assistant_final",
+          finalText: mdBody,
+          stopReason: "end_turn",
+          timestamp: Date.now(),
+        },
+      });
+    }
 
     // Upload a real artifact via Hub API for signed /api/v1/artifacts/:id CORS checks
     const artifactUpload = await fetch(`${hubIpOrigin}/api/v1/artifacts`, {
@@ -875,6 +924,158 @@ async function run() {
       await closeBtn.click();
       await page.waitForTimeout(150);
     }
+
+    // 5b. Live MutationObserver Scroll & Idle DOM Stability Check (0 pre/table unmount/remount, 0px scroll drift)
+    log("Running live Chromium MutationObserver scroll & idle DOM stability check...");
+    await page.locator(".nous-codeblock").first().waitFor({ state: "visible", timeout: 10_000 });
+    await page.locator('[data-testid="md-table-wrap"]').first().waitFor({ state: "visible", timeout: 10_000 });
+
+    const scrollSetup = await page.evaluate(() => {
+      const scroller = document.querySelector(".nous-stage-scroll");
+      if (!scroller) throw new Error("Missing .nous-stage-scroll");
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const targetTop = Math.min(220, Math.floor(maxScroll / 2));
+      scroller.scrollTop = targetTop;
+      const beforeTop = scroller.scrollTop;
+      const counts = { removedPre: 0, addedPre: 0, removedTable: 0, addedTable: 0 };
+      const countTag = (node, tag) => {
+        if (!(node instanceof Element)) return 0;
+        let n = node.tagName.toLowerCase() === tag ? 1 : 0;
+        n += node.querySelectorAll(tag).length;
+        return n;
+      };
+      const obs = new MutationObserver((records) => {
+        for (const rec of records) {
+          for (const node of rec.removedNodes) {
+            counts.removedPre += countTag(node, "pre");
+            counts.removedTable += countTag(node, "table");
+          }
+          for (const node of rec.addedNodes) {
+            counts.addedPre += countTag(node, "pre");
+            counts.addedTable += countTag(node, "table");
+          }
+        }
+      });
+      obs.observe(scroller, { childList: true, subtree: true });
+      window.__nousScrollStabilityCheck = { obs, counts, beforeTop, scroller };
+      return {
+        beforeTop,
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        preCount: scroller.querySelectorAll("pre").length,
+        tableCount: scroller.querySelectorAll("table").length,
+      };
+    });
+    assert(scrollSetup.preCount >= 3, `Expected >=3 <pre> blocks, got ${scrollSetup.preCount}`);
+    assert(scrollSetup.tableCount >= 3, `Expected >=3 <table> blocks, got ${scrollSetup.tableCount}`);
+    assert(scrollSetup.beforeTop > 0, `Expected scrollable mid-offset > 0, got ${scrollSetup.beforeTop}`);
+
+    // Pump 20 real background WS streaming deltas for siblingSession + 5 node heartbeats!
+    for (let i = 0; i < 20; i += 1) {
+      hub.eventBus.emitDelta({
+        sessionId: siblingSession.id,
+        runId: "run_bg_sibling",
+        generation: 1,
+        delta:
+          i % 2 === 0
+            ? { kind: "text_delta", text: `sibling chunk ${i} ` }
+            : { kind: "thinking_delta", text: `thinking ${i} ` },
+        timestamp: Date.now(),
+      });
+      if (i % 4 === 0 && mockNode?.ws?.readyState === 1) {
+        mockNode.ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            priority: "normal",
+            method: "node.heartbeat",
+            params: {
+              nodeId,
+              timestamp: Date.now(),
+              cpuLoadPct: 10 + i,
+              memoryUsedMb: 1024 + i * 10,
+            },
+          }),
+        );
+      }
+      await page.waitForTimeout(25);
+    }
+    await page.waitForTimeout(350);
+
+    const stabilityResult = await page.evaluate(() => {
+      const state = window.__nousScrollStabilityCheck;
+      state.obs.disconnect();
+      const afterTop = state.scroller.scrollTop;
+      delete window.__nousScrollStabilityCheck;
+      return {
+        ...state.counts,
+        beforeTop: state.beforeTop,
+        afterTop,
+        scrollDriftPx: Math.abs(afterTop - state.beforeTop),
+      };
+    });
+    assertEqual(stabilityResult.removedPre, 0, `Expected 0 removed <pre>, got ${JSON.stringify(stabilityResult)}`);
+    assertEqual(stabilityResult.addedPre, 0, `Expected 0 added <pre>, got ${JSON.stringify(stabilityResult)}`);
+    assertEqual(stabilityResult.removedTable, 0, `Expected 0 removed <table>, got ${JSON.stringify(stabilityResult)}`);
+    assertEqual(stabilityResult.addedTable, 0, `Expected 0 added <table>, got ${JSON.stringify(stabilityResult)}`);
+    assertEqual(stabilityResult.scrollDriftPx, 0, `Expected 0px scroll drift, got ${JSON.stringify(stabilityResult)}`);
+    log("MutationObserver stability verified: 0 removed/added <pre>/<table>, 0px scroll drift.");
+
+    // 5c. Trackpad Pinch-Zoom Guard Verification (prevented globally, allowed inside [data-allow-pinch-zoom="true"])
+    const pinchResult = await page.evaluate(() => {
+      const stage = document.querySelector(".nous-stage-scroll");
+      if (!stage) throw new Error("Missing .nous-stage-scroll");
+
+      const wheelPinch = new WheelEvent("wheel", {
+        ctrlKey: true,
+        deltaY: -12,
+        bubbles: true,
+        cancelable: true,
+      });
+      stage.dispatchEvent(wheelPinch);
+
+      const wheelNormal = new WheelEvent("wheel", {
+        ctrlKey: false,
+        deltaY: 24,
+        bubbles: true,
+        cancelable: true,
+      });
+      stage.dispatchEvent(wheelNormal);
+
+      const gestureStart = new Event("gesturestart", { bubbles: true, cancelable: true });
+      stage.dispatchEvent(gestureStart);
+
+      const optInBox = document.createElement("div");
+      optInBox.setAttribute("data-allow-pinch-zoom", "true");
+      const optInChild = document.createElement("div");
+      optInBox.appendChild(optInChild);
+      document.body.appendChild(optInBox);
+
+      const optInWheel = new WheelEvent("wheel", {
+        ctrlKey: true,
+        deltaY: -12,
+        bubbles: true,
+        cancelable: true,
+      });
+      optInChild.dispatchEvent(optInWheel);
+
+      const optInGesture = new Event("gesturestart", { bubbles: true, cancelable: true });
+      optInChild.dispatchEvent(optInGesture);
+
+      optInBox.remove();
+      return {
+        stageWheelPinchPrevented: wheelPinch.defaultPrevented,
+        stageWheelNormalPrevented: wheelNormal.defaultPrevented,
+        stageGesturePrevented: gestureStart.defaultPrevented,
+        optInWheelPinchPrevented: optInWheel.defaultPrevented,
+        optInGesturePrevented: optInGesture.defaultPrevented,
+      };
+    });
+    assertEqual(pinchResult.stageWheelPinchPrevented, true, "Pinch wheel (ctrlKey=true) must be prevented on stage");
+    assertEqual(pinchResult.stageWheelNormalPrevented, false, "Normal wheel (ctrlKey=false) must NOT be prevented");
+    assertEqual(pinchResult.stageGesturePrevented, true, "gesturestart must be prevented on stage");
+    assertEqual(pinchResult.optInWheelPinchPrevented, false, "Pinch wheel inside [data-allow-pinch-zoom='true'] must be allowed");
+    assertEqual(pinchResult.optInGesturePrevented, false, "gesturestart inside [data-allow-pinch-zoom='true'] must be allowed");
+    log("Trackpad pinch-zoom guard verified in live Chromium.");
 
     // 6. Assert ZERO pageerror, console.error, or CORS/network errors
     assertEqual(

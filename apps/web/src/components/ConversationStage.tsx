@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
 import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
@@ -47,7 +47,9 @@ export {
   shouldAutoFollowScroll,
 } from "./conversation/useConversationStream.js";
 
-export function ConversationStage({
+const EMPTY_LIST: never[] = [];
+
+function ConversationStageInner({
   hubUrl,
   theme = "light",
   session,
@@ -56,7 +58,7 @@ export function ConversationStage({
   project,
   bots,
   nodes,
-  workstreams = [],
+  workstreams = EMPTY_LIST,
   childSessions,
   liveText,
   liveThinking,
@@ -77,8 +79,8 @@ export function ConversationStage({
   onOpenBot,
   onOpenSession,
   onOpenWorkstream,
-  onPromoteToWorkstream, pendingApprovals = [], pendingTakeovers = [], pendingDecisions = [],
-  pendingDrafts = [], allSessions = [], onOpenBrowserTakeover, onRefresh, onOpenInspector, onCreateNewSessionForBot,
+  onPromoteToWorkstream, pendingApprovals = EMPTY_LIST, pendingTakeovers = EMPTY_LIST, pendingDecisions = EMPTY_LIST,
+  pendingDrafts = EMPTY_LIST, allSessions = EMPTY_LIST, onOpenBrowserTakeover, onRefresh, onOpenInspector, onCreateNewSessionForBot,
 }: ConversationStageProps) {
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
   const onCleanSessionResetRef = useRef<() => void>(() => undefined);
@@ -230,52 +232,38 @@ export function ConversationStage({
     [stream.resolveRolloverDividerMeta, stream.delegationChildSessions, segmentById, priorTimelineBySessionId, botById, onOpenInspector],
   );
 
-  const sharedTurnProps = {
-    hubUrl,
-    theme,
-    session,
-    bot,
-    bots,
-    botById,
-    nodeById,
-    childSessionById,
-    activeStreamSessionId: stream.activeStreamSessionId,
-    flashedTurn: stream.flashedTurn,
-    editingTurn: actions.editingTurn,
-    setEditingTurn: actions.setEditingTurn,
+  const sharedTurnProps = useMemo(() => ({
+    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
+    activeStreamSessionId: stream.activeStreamSessionId, flashedTurn: stream.flashedTurn,
+    editingTurn: actions.editingTurn, setEditingTurn: actions.setEditingTurn,
     rollbackEditTurnIndex: actions.rollbackEdit?.turnIndex ?? null,
-    onStartRollbackEdit: actions.startRollbackEdit,
-    onRollbackOnlyTurn: actions.openRollbackOnlyFromTurn,
-    liveAttachesToLastTurn: stream.liveAttachesToLastTurn,
-    lastTurnIndex: stream.lastTurn?.turnIndex ?? null,
-    latestFinalTurnIndex: stream.latestFinalTurnIndex,
-    isRunning: stream.isRunning,
-    sending: actions.sending,
-    rollingBackTurn: actions.rollingBackTurn,
-    forking: actions.forking,
-    runningElapsedMs: stream.runningElapsedMs,
-    liveText,
-    liveThinking: stream.effectiveLiveThinking,
-    copiedKey: actions.copiedKey,
-    cancellingTakeoverId: actions.cancellingTakeoverId,
-    busyDecisionId: actions.busyDecisionId,
-    liveTakeoverStatusById,
-    liveDecisionById,
-    resolveBotIdForChildReport,
-    onOpenInspector,
-    onOpenFile: handleOpenFile,
-    linkContext: sessionLinkContext,
-    onOpenBrowserTakeover,
-    onCopyText: actions.handleCopyText,
-    onQuickReply: actions.handleQuickReply,
-    onResolveApproval: actions.handleResolveApproval,
-    onCancelTakeover: actions.handleCancelTakeover,
-    onAnswerDecision: actions.handleAnswerDecision,
-    onDismissDecision: actions.handleDismissDecision,
-    onInlineRollback: actions.handleInlineRollback,
-    onForkFromTurn: actions.openForkModal,
-    onRollbackAndResend: actions.handleRollbackAndResend,
-  };
+    onStartRollbackEdit: actions.startRollbackEdit, onRollbackOnlyTurn: actions.openRollbackOnlyFromTurn,
+    liveAttachesToLastTurn: stream.liveAttachesToLastTurn, lastTurnIndex: stream.lastTurn?.turnIndex ?? null,
+    latestFinalTurnIndex: stream.latestFinalTurnIndex, isRunning: stream.isRunning,
+    sending: actions.sending, rollingBackTurn: actions.rollingBackTurn, forking: actions.forking,
+    runningElapsedMs: stream.runningElapsedMs, liveText, liveThinking: stream.effectiveLiveThinking,
+    copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
+    busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
+    resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
+    linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
+    onQuickReply: actions.handleQuickReply, onResolveApproval: actions.handleResolveApproval,
+    onCancelTakeover: actions.handleCancelTakeover, onAnswerDecision: actions.handleAnswerDecision,
+    onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
+    onForkFromTurn: actions.openForkModal, onRollbackAndResend: actions.handleRollbackAndResend,
+  }), [
+    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
+    stream.activeStreamSessionId, stream.flashedTurn, stream.liveAttachesToLastTurn,
+    stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
+    stream.runningElapsedMs, stream.effectiveLiveThinking, liveText, actions.editingTurn,
+    actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
+    actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
+    actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
+    actions.handleCopyText, actions.handleQuickReply, actions.handleResolveApproval,
+    actions.handleCancelTakeover, actions.handleAnswerDecision, actions.handleDismissDecision,
+    actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
+    liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector,
+    handleOpenFile, sessionLinkContext, onOpenBrowserTakeover,
+  ]);
 
   return (
     <div
@@ -496,3 +484,5 @@ export function ConversationStage({
     </div>
   );
 }
+
+export const ConversationStage = memo(ConversationStageInner);

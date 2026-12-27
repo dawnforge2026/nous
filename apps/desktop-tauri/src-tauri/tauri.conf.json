@@ -24,7 +24,7 @@
         "resizable": true,
         "dragDropEnabled": true,
         "preventOverflow": true,
-        "zoomHotkeysEnabled": true,
+        "zoomHotkeysEnabled": false,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": {

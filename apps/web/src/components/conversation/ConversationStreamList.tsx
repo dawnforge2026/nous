@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -30,6 +31,8 @@ import {
 } from "./RolloverChapterDivider.js";
 import { ThinkingBlock } from "./ToolTimelineGroup.js";
 import { ConversationTurnBlock, type ConversationTurnBlockProps } from "./TurnBlock.js";
+
+const EMPTY_TURN_EVENTS: DurableEventRecord[] = [];
 
 export const TURN_WINDOW_THRESHOLD = 24;
 export const TURN_WINDOW_INITIAL_COUNT = 20;
@@ -237,7 +240,7 @@ export interface ConversationStreamListProps {
   initialFindQuery?: string;
 }
 
-export function ConversationStreamList({
+function ConversationStreamListInner({
   scrollContainerRef,
   onContainerScroll,
   onUserScrollIntent,
@@ -654,8 +657,13 @@ export function ConversationStreamList({
                     >
                       <ConversationTurnBlock
                         {...sharedTurnProps}
+                        runningElapsedMs={0}
+                        liveText=""
+                        liveThinking=""
+                        liveAttachesToLastTurn={false}
+                        isRunning={false}
                         turn={t}
-                        turnEvents={item.eventsByTurn.get(t.turnIndex) ?? []}
+                        turnEvents={item.eventsByTurn.get(t.turnIndex) ?? EMPTY_TURN_EVENTS}
                         segmentSessionId={item.seg.sessionId}
                         readOnly={true}
                         isCurrentSegment={false}
@@ -802,8 +810,11 @@ export function ConversationStreamList({
               >
                 <ConversationTurnBlock
                   {...sharedTurnProps}
+                  runningElapsedMs={isStreamingThisTurn ? sharedTurnProps.runningElapsedMs : 0}
+                  liveText={isStreamingThisTurn ? sharedTurnProps.liveText : ""}
+                  liveThinking={isStreamingThisTurn ? sharedTurnProps.liveThinking : ""}
                   turn={turn}
-                  turnEvents={eventsByTurn.get(turn.turnIndex) ?? []}
+                  turnEvents={eventsByTurn.get(turn.turnIndex) ?? EMPTY_TURN_EVENTS}
                   segmentSessionId={activeStreamSessionId}
                   readOnly={isViewingOlderSegment}
                   isCurrentSegment={true}
@@ -926,3 +937,5 @@ export function ConversationStreamList({
     </div>
   );
 }
+
+export const ConversationStreamList = memo(ConversationStreamListInner);

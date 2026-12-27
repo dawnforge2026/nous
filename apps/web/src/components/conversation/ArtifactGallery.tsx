@@ -273,6 +273,7 @@ export function ArtifactGallery({
             aria-modal="true"
             aria-label={`图片预览：${activeImageLabel}`}
             data-testid="artifact-lightbox"
+            data-allow-pinch-zoom="true"
             onClick={(e) => {
               if (e.target === e.currentTarget) {
                 closeLightbox();

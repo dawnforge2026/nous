@@ -681,6 +681,8 @@ function loadCachedDesktopRuntimeInfo(): Promise<DesktopRuntimeInfo | null> {
 /**
  * Shared React hook resolving accurate per-session/per-pane cloud-agent `ActiveLinkContext`
  * (`hubUrl`, `activeNodeId`, `activeNodeName`, `isLocalNode`) with cached Tauri runtime metadata.
+ * Memoized strictly on primitive values so 10s node heartbeat telemetry (`lastHeartbeat`,
+ * `cpuLoadPct`, `memoryUsedMb`) never invalidates the returned object reference.
  */
 export function useResolvedLinkContext(
   hubUrl: string,
@@ -703,19 +705,40 @@ export function useResolvedLinkContext(
     };
   }, []);
 
-  return useMemo<ActiveLinkContext>(() => {
-    const activeNodeId = node?.id ?? fallbackNodeId ?? null;
-    const isLocalNode =
-      !desktopInfo &&
-      globalCtx.hubUrl === hubUrl &&
-      globalCtx.activeNodeId === activeNodeId
-        ? globalCtx.isLocalNode
-        : inferIsLocalNode(node, { desktopInfo, hubUrl });
-    return {
+  const nodeId = node?.id ?? null;
+  const nodeName = node?.name ?? null;
+  const nodePlatform = node?.platform ?? null;
+  const activeNodeId = nodeId ?? fallbackNodeId ?? null;
+  const effectiveNodeName = nodeName ?? activeNodeId;
+  const hasDesktopInfo = desktopInfo !== null;
+  const desktopPlatform = desktopInfo?.platform ?? null;
+  const desktopHostname = desktopInfo?.hostname ?? null;
+  const globalHubUrl = globalCtx.hubUrl;
+  const globalActiveNodeId = globalCtx.activeNodeId;
+  const globalIsLocalNode = globalCtx.isLocalNode;
+
+  const isLocalNode =
+    !hasDesktopInfo && globalHubUrl === hubUrl && globalActiveNodeId === activeNodeId
+      ? globalIsLocalNode
+      : inferIsLocalNode(
+          nodeId !== null
+            ? { id: nodeId, name: nodeName ?? nodeId, platform: nodePlatform ?? "linux" }
+            : null,
+          {
+            desktopInfo: hasDesktopInfo
+              ? { platform: desktopPlatform ?? "", hostname: desktopHostname }
+              : null,
+            hubUrl,
+          },
+        );
+
+  return useMemo<ActiveLinkContext>(
+    () => ({
       hubUrl,
       activeNodeId,
-      activeNodeName: node?.name ?? activeNodeId,
+      activeNodeName: effectiveNodeName,
       isLocalNode,
-    };
-  }, [hubUrl, node, fallbackNodeId, desktopInfo, globalCtx]);
+    }),
+    [hubUrl, activeNodeId, effectiveNodeName, isLocalNode],
+  );
 }

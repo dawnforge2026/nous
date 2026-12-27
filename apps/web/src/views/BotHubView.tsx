@@ -2432,7 +2432,7 @@ export function BotHubView({
                       仅允许为常规审批（Soft L2）规则配置自定义策略。高危必审（Hard L2，如{" "}
                       <code className="mono">sudo</code>、<code className="mono">git push --force</code>、受保护分支推送、
                       <code className="mono">git reset --hard</code>、<code className="mono">curl | sh</code>、
-                      <code className="mono">nous_channel_send</code>、<code className="mono">nous_lifecycle_manage</code>）
+                      <code className="mono">nous_channel_send</code>）
                       永远不可降级。
                     </div>
 

@@ -55,6 +55,11 @@ import type { InspectorTab } from "../RightInspector.js";
 import { UpdateBanner } from "../UpdateBanner.js";
 import { SplitSessionPane } from "./SplitSessionPane.js";
 
+const EMPTY_PENDING_APPROVALS: NonNullable<InboxPayload["pendingApprovals"]> = [];
+const EMPTY_PENDING_TAKEOVERS: NonNullable<InboxPayload["pendingTakeovers"]> = [];
+const EMPTY_PENDING_DECISIONS: NonNullable<InboxPayload["pendingDecisions"]> = [];
+const EMPTY_PENDING_DRAFTS: NonNullable<InboxPayload["pendingDrafts"]> = [];
+
 export interface CenterStageProps {
   hubUrl: string;
   activeProfile: string;
@@ -484,6 +489,96 @@ export function CenterStage({
     [handleOpenSplit],
   );
 
+  // Stable ref-backed callbacks for ConversationStage so unrelated session streaming / WS deltas
+  // never force React.memo(ConversationStage) to re-render an idle conversation.
+  const latestStageHandlersRef = useRef({
+    setHighlightTurnIndex,
+    onNavigateGuarded,
+    setLastBotSubTab,
+    onOpenCreateWorkstream,
+    onNavigateAndCloseDrawer,
+    onRefreshSessions,
+    onRefreshWorkstreams,
+    onRefreshInbox,
+    onCreateSessionForBot,
+    onOpenInspector,
+    onOpenInspectorFile,
+    onConsumeLiveRollover,
+  });
+  latestStageHandlersRef.current = {
+    setHighlightTurnIndex,
+    onNavigateGuarded,
+    setLastBotSubTab,
+    onOpenCreateWorkstream,
+    onNavigateAndCloseDrawer,
+    onRefreshSessions,
+    onRefreshWorkstreams,
+    onRefreshInbox,
+    onCreateSessionForBot,
+    onOpenInspector,
+    onOpenInspectorFile,
+    onConsumeLiveRollover,
+  };
+
+  const handleStageClearHighlightTurn = useCallback(
+    () => latestStageHandlersRef.current.setHighlightTurnIndex(null),
+    [],
+  );
+  const handleStageOpenBot = useCallback((bid: string, subTab?: BotHubSubTab) => {
+    const targetTab = subTab ?? "chats";
+    void latestStageHandlersRef.current
+      .onNavigateGuarded({ kind: "bot", botId: bid, subTab: targetTab })
+      .then((ok) => {
+        if (ok) latestStageHandlersRef.current.setLastBotSubTab(targetTab);
+      });
+  }, []);
+  const handleStageOpenSession = useCallback((sid: string) => {
+    void latestStageHandlersRef.current.onNavigateGuarded(
+      { kind: "session", sessionId: sid },
+      { highlightTurnIndex: null },
+    );
+  }, []);
+  const handleStageOpenWorkstream = useCallback((wid: string) => {
+    void latestStageHandlersRef.current.onNavigateGuarded(
+      { kind: "workstream", workstreamId: wid },
+      { highlightTurnIndex: null },
+    );
+  }, []);
+  const handleStagePromoteToWorkstream = useCallback((sess: SessionSummary) => {
+    latestStageHandlersRef.current.onOpenCreateWorkstream(sess);
+  }, []);
+  const handleStageOpenBrowserTakeover = useCallback(
+    (params: Parameters<NonNullable<Parameters<typeof ConversationStage>[0]["onOpenBrowserTakeover"]>>[0]) =>
+      latestStageHandlersRef.current.onNavigateAndCloseDrawer({ kind: "browser", ...params }),
+    [],
+  );
+  const handleStageRefresh = useCallback(() => {
+    void latestStageHandlersRef.current.onRefreshSessions();
+    void latestStageHandlersRef.current.onRefreshWorkstreams();
+    void latestStageHandlersRef.current.onRefreshInbox();
+  }, []);
+  const handleStageCreateNewSessionForBot = useCallback((bid: string) => {
+    void latestStageHandlersRef.current.onCreateSessionForBot(bid);
+  }, []);
+  const handleStageOpenInspector = useCallback(
+    (tab: InspectorTab, ctx?: InspectorOpenContext) =>
+      latestStageHandlersRef.current.onOpenInspector(tab, ctx),
+    [],
+  );
+  const handleStageOpenFile = useCallback(
+    (filePath: string) => latestStageHandlersRef.current.onOpenInspectorFile(filePath),
+    [],
+  );
+  const handleStageConsumeLiveRollover = useCallback(
+    () => latestStageHandlersRef.current.onConsumeLiveRollover(),
+    [],
+  );
+
+  const stagePendingApprovals = inbox?.pendingApprovals ?? EMPTY_PENDING_APPROVALS;
+  const stagePendingTakeovers = inbox?.pendingTakeovers ?? EMPTY_PENDING_TAKEOVERS;
+  const stagePendingDecisions = inbox?.pendingDecisions ?? EMPTY_PENDING_DECISIONS;
+  const stagePendingDrafts = inbox?.pendingDrafts ?? EMPTY_PENDING_DRAFTS;
+
   return (
     <main
       style={{
@@ -722,7 +817,7 @@ export function CenterStage({
                   liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
                   liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
                   liveRolloverEvent={liveRolloverEvent}
-                  onConsumeLiveRollover={onConsumeLiveRollover}
+                  onConsumeLiveRollover={handleStageConsumeLiveRollover}
                   eventTick={eventTick}
                   lastEventSessionId={lastEventSessionId}
                   reconnectTick={reconnectTick}
@@ -731,35 +826,22 @@ export function CenterStage({
                   isMacOverlay={isMacOverlay}
                   inspectorOpen={inspectorOpen}
                   rolloverSegments={activeRolloverSegments}
-                  pendingApprovals={inbox?.pendingApprovals ?? []}
-                  pendingTakeovers={inbox?.pendingTakeovers ?? []}
-                  pendingDecisions={inbox?.pendingDecisions ?? []}
-                  pendingDrafts={inbox?.pendingDrafts ?? []}
+                  pendingApprovals={stagePendingApprovals}
+                  pendingTakeovers={stagePendingTakeovers}
+                  pendingDecisions={stagePendingDecisions}
+                  pendingDrafts={stagePendingDrafts}
                   allSessions={sessions}
-                  onOpenFile={onOpenInspectorFile}
-                  onClearHighlightTurn={() => setHighlightTurnIndex(null)}
+                  onOpenFile={handleStageOpenFile}
+                  onClearHighlightTurn={handleStageClearHighlightTurn}
                   onSeamlessSessionRollover={onSeamlessSessionRollover}
-                  onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
-                    const targetTab = subTab ?? "chats";
-                    void onNavigateGuarded({ kind: "bot", botId: bid, subTab: targetTab }).then((ok) => {
-                      if (ok) setLastBotSubTab(targetTab);
-                    });
-                  }}
-                  onOpenSession={(sid: string) =>
-                    void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-                  }
-                  onOpenWorkstream={(wid: string) =>
-                    void onNavigateGuarded({ kind: "workstream", workstreamId: wid }, { highlightTurnIndex: null })
-                  }
-                  onPromoteToWorkstream={(sess: SessionSummary) => onOpenCreateWorkstream(sess)}
-                  onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
-                  onRefresh={() => {
-                    void onRefreshSessions();
-                    void onRefreshWorkstreams();
-                    void onRefreshInbox();
-                  }}
-                  onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
-                  onCreateNewSessionForBot={(bid: string) => void onCreateSessionForBot(bid)}
+                  onOpenBot={handleStageOpenBot}
+                  onOpenSession={handleStageOpenSession}
+                  onOpenWorkstream={handleStageOpenWorkstream}
+                  onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                  onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                  onRefresh={handleStageRefresh}
+                  onOpenInspector={handleStageOpenInspector}
+                  onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
                 />
               </div>
             </Panel>

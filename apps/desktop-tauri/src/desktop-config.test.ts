@@ -64,7 +64,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.windows[0]?.create).toBe(false);
     expect(conf.app.windows[0]?.titleBarStyle).toBe("Overlay");
     expect(conf.app.windows[0]?.hiddenTitle).toBe(true);
-    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(true);
+    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(false);
     expect(conf.app.windows[0]?.preventOverflow).toBe(true);
     expect(conf.bundle.active).toBe(true);
     expect(conf.bundle.targets).toBe("all");
@@ -364,6 +364,8 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain("validate_popout_hash_route");
     expect(libRs).toContain("handle_cockpit_new_window");
     expect(libRs).toContain("handle_cockpit_navigation");
+    expect(libRs).toContain(".zoom_hotkeys_enabled(false)");
+    expect(libRs).not.toContain(".zoom_hotkeys_enabled(true)");
 
     const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
       windows: string[];

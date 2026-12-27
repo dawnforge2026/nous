@@ -818,6 +818,7 @@ export class NodeAgent {
         capabilities,
         allowedRoots: this.allowedRoots,
         readOnlyRoots: this.readOnlyRoots,
+        ...(this.approvalRules ? { approvalRules: this.approvalRules } : {}),
         activeRuns: this.listActiveRuns(),
         activeBrowserLeases: this.browser.listLeases(),
         challengeSignature: sig,

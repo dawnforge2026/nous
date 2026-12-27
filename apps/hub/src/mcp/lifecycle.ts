@@ -4,14 +4,15 @@ import type { HubContext } from "../context.js";
 /**
  * Registers the opt-in `lifecycle` MCP tool (`nous_lifecycle_manage`).
  * Hidden unless explicitly opted into via `toolGroups` (hard-blocked for L0;
- * `restart` and `upgrade` always require explicit L2 approval with `denyAllowSession: true`).
+ * `restart` and `upgrade` default to Soft L2 with `denyAllowSession: false`,
+ * supporting `allow_session`/`allow_tree` and Bot/Node `approvalRules.ruleOverrides`).
  */
 export function registerLifecycleMcpTools(ctx: HubContext): void {
   ctx.tools.registerTool(
     {
       name: "nous_lifecycle_manage",
       description:
-        "Manage Nous self-lifecycle operations (status, detached restart, or detached upgrade with anti-brick rollback and post-restart session resume). Gated behind explicit `lifecycle` toolGroup opt-in; hard-blocked for L0; restart and upgrade ALWAYS require explicit owner L2 approval.",
+        "Manage Nous self-lifecycle operations (status, detached restart, or detached upgrade with anti-brick rollback and post-restart session resume). Gated behind explicit `lifecycle` toolGroup opt-in; hard-blocked for L0; restart and upgrade default to Soft L2 approval (configurable via approvalRules.ruleOverrides).",
       level: "L1",
       group: "lifecycle",
       inputSchema: {
@@ -127,7 +128,7 @@ export function registerLifecycleMcpTools(ctx: HubContext): void {
         return {
           level: "L2",
           approvalScopeKey: parsed.data.action,
-          denyAllowSession: true,
+          denyAllowSession: false,
           summary:
             parsed.data.action === "upgrade"
               ? `Self-upgrade Nous (${ref}, target=${parsed.data.target})`

@@ -163,6 +163,7 @@ body,
   height: 100%;
   width: 100%;
   overflow: hidden;
+  touch-action: pan-x pan-y;
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -170,6 +171,10 @@ body,
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+[data-allow-pinch-zoom="true"] {
+  touch-action: pinch-zoom pan-x pan-y;
 }
 
 /* Eliminate Windows mouse-click black focus boxes & soften keyboard focus ring to subtle inset glow (PR-C-7) */

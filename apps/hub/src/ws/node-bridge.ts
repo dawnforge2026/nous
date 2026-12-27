@@ -19,6 +19,7 @@ import {
   RpcFrameSchema,
   SessionEventPushSchema,
   type ApprovalRequest,
+  type ApprovalRulesConfig,
   type BrowserStreamEventRpc,
   type BrowserStreamFrame,
   type BrowserTabLease,
@@ -104,6 +105,7 @@ export interface EphemeralRunResolver {
 export interface NodeTransportBridge {
   isNodeConnected(nodeId: string): boolean;
   listConnectedNodeIds(): string[];
+  getNodeApprovalRules?(nodeId: string): ApprovalRulesConfig | undefined;
   callNodeRpc<T = unknown>(
     nodeId: string,
     method: string,
@@ -203,11 +205,16 @@ export interface NodeWsBridgeOptions {
  */
 export class NodeWsBridge implements NodeTransportBridge {
   private readonly nodes = new Map<string, ConnectedNode>();
+  private readonly nodeApprovalRules = new Map<string, ApprovalRulesConfig>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
   private nodeHealthTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly opts: NodeWsBridgeOptions) {}
+
+  public getNodeApprovalRules(nodeId: string): ApprovalRulesConfig | undefined {
+    return this.nodeApprovalRules.get(nodeId);
+  }
 
   public isNodeConnected(nodeId: string): boolean {
     return this.nodes.has(nodeId);
@@ -554,6 +561,11 @@ export class NodeWsBridge implements NodeTransportBridge {
           prevConn.ws.close(4000, "Superseded by newer node connection");
         }
         const now = Date.now();
+        if (reg.data.approvalRules) {
+          this.nodeApprovalRules.set(authedNodeId, reg.data.approvalRules);
+        } else {
+          this.nodeApprovalRules.delete(authedNodeId);
+        }
         this.nodes.set(authedNodeId, {
           nodeId: authedNodeId,
           ws,

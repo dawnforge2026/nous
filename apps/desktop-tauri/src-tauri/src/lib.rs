@@ -2826,7 +2826,7 @@ fn open_route_window(
         .min_inner_size(POPOUT_MIN_WIDTH, POPOUT_MIN_HEIGHT)
         .resizable(true)
         .prevent_overflow()
-        .zoom_hotkeys_enabled(true);
+        .zoom_hotkeys_enabled(false);
 
     if let Some(ref test_dir) = test_data_dir {
         let webview_data_dir = test_dir.join("webview-data");
@@ -4627,7 +4627,9 @@ pub fn run() {
             let app_for_new_win = app.handle().clone();
             let app_for_nav = app.handle().clone();
 
-            let mut win_builder = WebviewWindowBuilder::from_config(app.handle(), &win_config)?;
+            let mut win_builder =
+                WebviewWindowBuilder::from_config(app.handle(), &win_config)?
+                    .zoom_hotkeys_enabled(false);
             #[cfg(target_os = "windows")]
             {
                 win_builder = win_builder.decorations(false).resizable(true).shadow(true);

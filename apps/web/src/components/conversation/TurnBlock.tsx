@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -44,7 +44,7 @@ import {
 } from "../../lib/chat-stream.js";
 import { DecisionCard } from "../DecisionCard.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
-import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import { areActiveLinkContextsEqual, MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
   canForkSessionAtTurn,
   getTurnRollbackPreviewState,
@@ -272,7 +272,97 @@ export interface ConversationTurnBlockProps {
   ) => Promise<void>;
 }
 
-export function ConversationTurnBlock({
+export function areConversationTurnBlockPropsEqual(
+  prev: ConversationTurnBlockProps,
+  next: ConversationTurnBlockProps,
+): boolean {
+  if (
+    prev.turn !== next.turn ||
+    prev.turnEvents !== next.turnEvents ||
+    prev.segmentSessionId !== next.segmentSessionId ||
+    prev.readOnly !== next.readOnly ||
+    prev.isCurrentSegment !== next.isCurrentSegment ||
+    prev.hubUrl !== next.hubUrl ||
+    prev.theme !== next.theme ||
+    prev.session !== next.session ||
+    prev.bot !== next.bot ||
+    prev.bots !== next.bots ||
+    prev.botById !== next.botById ||
+    prev.childSessionById !== next.childSessionById ||
+    prev.activeStreamSessionId !== next.activeStreamSessionId ||
+    prev.editingTurn !== next.editingTurn ||
+    prev.rollbackEditTurnIndex !== next.rollbackEditTurnIndex ||
+    prev.liveAttachesToLastTurn !== next.liveAttachesToLastTurn ||
+    prev.lastTurnIndex !== next.lastTurnIndex ||
+    prev.latestFinalTurnIndex !== next.latestFinalTurnIndex ||
+    prev.isRunning !== next.isRunning ||
+    prev.sending !== next.sending ||
+    prev.rollingBackTurn !== next.rollingBackTurn ||
+    prev.forking !== next.forking ||
+    prev.runningElapsedMs !== next.runningElapsedMs ||
+    prev.liveText !== next.liveText ||
+    prev.liveThinking !== next.liveThinking ||
+    !areActiveLinkContextsEqual(prev.linkContext, next.linkContext) ||
+    prev.setEditingTurn !== next.setEditingTurn ||
+    prev.onStartRollbackEdit !== next.onStartRollbackEdit ||
+    prev.onRollbackOnlyTurn !== next.onRollbackOnlyTurn ||
+    prev.resolveBotIdForChildReport !== next.resolveBotIdForChildReport ||
+    prev.onOpenInspector !== next.onOpenInspector ||
+    prev.onOpenFile !== next.onOpenFile ||
+    prev.onOpenBrowserTakeover !== next.onOpenBrowserTakeover ||
+    prev.onCopyText !== next.onCopyText ||
+    prev.onQuickReply !== next.onQuickReply ||
+    prev.onResolveApproval !== next.onResolveApproval ||
+    prev.onCancelTakeover !== next.onCancelTakeover ||
+    prev.onAnswerDecision !== next.onAnswerDecision ||
+    prev.onDismissDecision !== next.onDismissDecision ||
+    prev.onInlineRollback !== next.onInlineRollback ||
+    prev.onForkFromTurn !== next.onForkFromTurn ||
+    prev.onRollbackAndResend !== next.onRollbackAndResend
+  ) {
+    return false;
+  }
+
+  const prevFlashed = prev.isCurrentSegment && prev.flashedTurn === prev.turn.turnIndex;
+  const nextFlashed = next.isCurrentSegment && next.flashedTurn === next.turn.turnIndex;
+  if (prevFlashed !== nextFlashed) return false;
+
+  const userCopyKey = `${prev.segmentSessionId}_u_${prev.turn.turnIndex}`;
+  const assistantCopyKey = `${prev.segmentSessionId}_a_${prev.turn.turnIndex}`;
+  const prevCopied =
+    prev.copiedKey === userCopyKey || prev.copiedKey === assistantCopyKey ? prev.copiedKey : null;
+  const nextCopied =
+    next.copiedKey === userCopyKey || next.copiedKey === assistantCopyKey ? next.copiedKey : null;
+  if (prevCopied !== nextCopied) return false;
+
+  const hasNodeRefs =
+    prev.turn.delegations.length > 0 || (prev.turn.takeovers?.length ?? 0) > 0;
+  if (hasNodeRefs && prev.nodeById !== next.nodeById) {
+    return false;
+  }
+
+  if ((prev.turn.takeovers?.length ?? 0) > 0) {
+    if (
+      prev.cancellingTakeoverId !== next.cancellingTakeoverId ||
+      prev.liveTakeoverStatusById !== next.liveTakeoverStatusById
+    ) {
+      return false;
+    }
+  }
+
+  if ((prev.turn.decisions?.length ?? 0) > 0) {
+    if (
+      prev.busyDecisionId !== next.busyDecisionId ||
+      prev.liveDecisionById !== next.liveDecisionById
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function ConversationTurnBlockInner({
   turn,
   turnEvents,
   segmentSessionId,
@@ -1396,3 +1486,8 @@ export function ConversationTurnBlock({
     </div>
   );
 }
+
+export const ConversationTurnBlock = memo(
+  ConversationTurnBlockInner,
+  areConversationTurnBlockPropsEqual,
+);

@@ -96,7 +96,7 @@ export const MCP_TOOL_GROUP_META: Record<McpToolGroup, { label: string; descript
   decisions: { label: "Decisions", description: "结构化人工决策卡片 (nous_ask_decision)" },
   lifecycle: {
     label: "Lifecycle (Opt-In)",
-    description: "特权自升级/自重启 (nous_lifecycle_manage，默认关闭，始终需 L2 审批)",
+    description: "特权自升级/自重启 (nous_lifecycle_manage，默认关闭，默认 Soft L2 审批)",
   },
 };
 
