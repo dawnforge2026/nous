@@ -123,9 +123,10 @@ nous cron run <cronId> --json
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
 ```bash
-# List, create, inspect, trace, update, bind, search, and delete workstreams
+# List built-in workstream blueprints, and create/inspect/manage workstreams
+nous workstreams blueprints --json
 nous workstreams list [--status active|archived|all] --json
-nous workstreams create --title "Auth v2 Migration" --phase planning --coordinator <botId> \
+nous workstreams create --title "Auth v2 Migration" [--blueprint feature-delivery] --phase planning --coordinator <botId> \
   [--brief "# Goals\n..." | --brief-file ./brief.md] --tags auth,backend --json
 nous workstreams get <workstreamId> --json
 nous workstreams trace <workstreamId> --json
@@ -153,5 +154,13 @@ nous workstreams archive-preview <workstreamId> --json
 nous workstreams archive <workstreamId> [--summary "<md>" | --summary-file ./closure.md] \
   [--keep-sessions] [--cancel-running] [--remove-worktrees <wtId1,wtId2>] [--force-worktrees <wtId2>] --json
 nous workstreams reopen <workstreamId> [--restore-sessions] --json
+```
+
+## Cross-Hub Federation Observability
+```bash
+# Inspect sanitized configured federation peers, DLP status, and cross-Hub delegations
+nous federation peers --json
+nous federation delegations [--status active|pending|running|completed|failed|cancelled] [--limit 50] --json
+nous federation overview [--limit 50] --json
 ```
 

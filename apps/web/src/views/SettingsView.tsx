@@ -81,6 +81,7 @@ import {
 } from "../lib/tauri-bridge.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { QrCodeSvg } from "../components/QrCodeSvg.js";
@@ -117,6 +118,7 @@ export interface SettingsViewProps {
   onRemoveHubBookmark: (idOrUrl: string) => void;
   onDisconnect: () => Promise<void>;
   onCheckUpdates: () => void;
+  onOpenSession?: (sessionId: string) => void;
   onKnowledgeDirtyChange?: (dirty: boolean) => void;
   webBundleStatus?: WebBundleStatus | null;
   onWebBundleStatusChange?: (status: WebBundleStatus | null) => void;
@@ -161,6 +163,7 @@ export function SettingsView({
   onRemoveHubBookmark,
   onDisconnect,
   onCheckUpdates,
+  onOpenSession,
   onKnowledgeDirtyChange,
   webBundleStatus: webBundleStatusProp,
   onWebBundleStatusChange,
@@ -1409,6 +1412,13 @@ export function SettingsView({
                   </div>
                 )}
               </section>
+
+              {/* Cross-Hub Federation Observability Dashboard */}
+              <FederationDashboardPanel
+                hubUrl={hubUrl}
+                onOpenSession={onOpenSession}
+                variant="settings"
+              />
             </div>
           </div>
         )}

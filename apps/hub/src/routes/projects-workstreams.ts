@@ -16,6 +16,10 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import {
+  getWorkstreamBlueprint,
+  listWorkstreamBlueprints,
+} from "../services/workstream-blueprints.js";
+import {
   parseWorkstreamStatusFilter,
   WorkstreamBindSessionBodySchema,
 } from "../utils/http-helpers.js";
@@ -239,6 +243,10 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
     return c.json({ workstreams: ctx.orchestrator.listWorkstreams({ status }) });
   });
 
+  app.get("/api/v1/workstreams/blueprints", (c) => {
+    return c.json({ blueprints: listWorkstreamBlueprints() });
+  });
+
   app.post("/api/v1/workstreams", async (c) => {
     try {
       const parsed = WorkstreamCreateInputSchema.parse(await c.req.json());
@@ -247,9 +255,53 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       for (const tag of parsed.tags ?? []) {
         assertNoSecrets(tag);
       }
+
+      if (parsed.blueprintId) {
+        const blueprint = getWorkstreamBlueprint(parsed.blueprintId);
+        if (!blueprint) {
+          return c.json(
+            {
+              error: "WORKSTREAM_BLUEPRINT_NOT_FOUND",
+              message: `Unknown workstream blueprint: ${parsed.blueprintId}`,
+            },
+            400,
+          );
+        }
+
+        const effectiveBriefMd =
+          parsed.briefMd !== undefined && parsed.briefMd.trim().length > 0
+            ? parsed.briefMd
+            : blueprint.briefTemplate;
+        const effectivePhase = parsed.phase ?? blueprint.defaultPhase;
+        const effectiveTags =
+          parsed.tags && parsed.tags.length > 0 ? parsed.tags : blueprint.tags;
+
+        assertNoSecrets(effectiveBriefMd);
+        for (const doc of blueprint.starterDocs) {
+          assertNoSecrets(doc.title);
+          assertNoSecrets(doc.contentMd);
+        }
+
+        const workstream = ctx.orchestrator.createWorkstream(
+          {
+            ...parsed,
+            phase: effectivePhase,
+            briefMd: effectiveBriefMd,
+            tags: effectiveTags,
+          },
+          { starterDocs: blueprint.starterDocs },
+        );
+        const seededDocs = blueprint.starterDocs.map((d) => d.slug);
+        ctx.broadcastWorkstreamUpdate(workstream.id, "created", {
+          blueprintId: blueprint.id,
+          seededDocs,
+        });
+        return c.json({ workstream, seededDocs, blueprintId: blueprint.id }, 201);
+      }
+
       const workstream = ctx.orchestrator.createWorkstream(parsed);
       ctx.broadcastWorkstreamUpdate(workstream.id, "created");
-      return c.json({ workstream }, 201);
+      return c.json({ workstream, seededDocs: [] }, 201);
     } catch (err) {
       const mapped = mapWorkstreamRouteError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

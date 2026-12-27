@@ -53,6 +53,17 @@ export interface ListExternalDelegationsFilter {
   rootSessionId?: string;
   workstreamId?: string;
   batchKey?: string;
+  status?: ExternalDelegationStatus | "active";
+  limit?: number;
+  order?: "asc" | "desc";
+}
+
+export interface ExternalDelegationsSummaryCounts {
+  activeCount: number;
+  completedCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  totalCount: number;
 }
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
@@ -293,7 +304,7 @@ export class ExternalDelegationService {
     filter: ListExternalDelegationsFilter = {},
   ): ExternalDelegationRecord[] {
     const clauses: string[] = [];
-    const args: Array<string> = [];
+    const args: Array<string | number> = [];
     if (filter.parentSessionId) {
       clauses.push("parent_session_id = ?");
       args.push(filter.parentSessionId);
@@ -310,11 +321,57 @@ export class ExternalDelegationService {
       clauses.push("batch_key = ?");
       args.push(filter.batchKey);
     }
+    if (filter.status === "active") {
+      clauses.push("status IN ('pending', 'running')");
+    } else if (filter.status) {
+      clauses.push("status = ?");
+      args.push(filter.status);
+    }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const orderSql =
+      filter.order === "desc"
+        ? "ORDER BY updated_at DESC, created_at DESC, rowid DESC"
+        : "ORDER BY created_at ASC, rowid ASC";
+    let limitSql = "";
+    if (typeof filter.limit === "number" && Number.isFinite(filter.limit) && filter.limit > 0) {
+      limitSql = " LIMIT ?";
+      args.push(Math.min(500, Math.trunc(filter.limit)));
+    }
     const rows = this.ctx.coreDb.db
-      .prepare(`SELECT * FROM external_delegations ${whereSql} ORDER BY created_at ASC, rowid ASC`)
+      .prepare(`SELECT * FROM external_delegations ${whereSql} ${orderSql}${limitSql}`)
       .all(...args) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRow(r));
+  }
+
+  public summarizeExternalDelegations(): ExternalDelegationsSummaryCounts {
+    const rows = this.ctx.coreDb.db
+      .prepare("SELECT status, COUNT(*) AS cnt FROM external_delegations GROUP BY status")
+      .all() as Array<{ status: string; cnt: number }>;
+    let activeCount = 0;
+    let completedCount = 0;
+    let failedCount = 0;
+    let cancelledCount = 0;
+    let totalCount = 0;
+    for (const row of rows) {
+      const count = Math.max(0, Math.trunc(Number(row.cnt ?? 0)));
+      totalCount += count;
+      if (row.status === "pending" || row.status === "running") {
+        activeCount += count;
+      } else if (row.status === "completed") {
+        completedCount += count;
+      } else if (row.status === "failed") {
+        failedCount += count;
+      } else if (row.status === "cancelled") {
+        cancelledCount += count;
+      }
+    }
+    return {
+      activeCount,
+      completedCount,
+      failedCount,
+      cancelledCount,
+      totalCount,
+    };
   }
 
   public listExternalDelegationsForSession(

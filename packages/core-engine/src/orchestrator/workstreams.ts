@@ -113,7 +113,17 @@ export class WorkstreamService {
       .run(doc.id, doc.workstreamId, doc.slug, doc.title, doc.contentMd);
   }
 
-  public createWorkstream(raw: WorkstreamCreateInput): WorkstreamRecord {
+  public createWorkstream(
+    raw: WorkstreamCreateInput,
+    opts?: {
+      starterDocs?: ReadonlyArray<{
+        slug: string;
+        title: string;
+        contentMd: string;
+        authorBotId?: string | null;
+      }>;
+    },
+  ): WorkstreamRecord {
     const parsed = WorkstreamCreateInputSchema.parse(raw);
     const briefMd = parsed.briefMd ?? "";
     if (utf8ByteLength(briefMd) > WORKSTREAM_BRIEF_MAX_BYTES) {
@@ -131,6 +141,27 @@ export class WorkstreamService {
       }
       coordinatorBotId = bot.id;
     }
+
+    const validatedStarterDocs = (opts?.starterDocs ?? []).map((doc) => {
+      const validSlug = WorkstreamDocSlugSchema.parse(doc.slug);
+      const validDoc = WorkstreamDocUpsertInputSchema.parse({
+        title: doc.title,
+        contentMd: doc.contentMd,
+        authorBotId: doc.authorBotId ?? null,
+      });
+      if (utf8ByteLength(validDoc.contentMd) > WORKSTREAM_DOC_MAX_BYTES) {
+        throw new GuardrailError(
+          "WORKSTREAM_DOC_TOO_LARGE",
+          `contentMd must not exceed ${WORKSTREAM_DOC_MAX_BYTES} bytes`,
+        );
+      }
+      return {
+        slug: validSlug,
+        title: validDoc.title,
+        contentMd: validDoc.contentMd,
+        authorBotId: validDoc.authorBotId ?? null,
+      };
+    });
 
     const phase: WorkstreamPhase = parsed.phase ?? "in_progress";
     const tags = [...new Set(parsed.tags ?? [])];
@@ -152,6 +183,28 @@ export class WorkstreamService {
         briefMd,
         closureSummary: null,
       });
+
+      const insertDocStmt = this.ctx.coreDb.db.prepare(
+        `INSERT INTO workstream_docs (id, workstream_id, slug, title, content_md, author_bot_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workstream_id, slug) DO UPDATE SET
+           title = excluded.title,
+           content_md = excluded.content_md,
+           author_bot_id = excluded.author_bot_id,
+           updated_at = excluded.updated_at`,
+      );
+      for (const doc of validatedStarterDocs) {
+        const docId = `wsdoc_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        insertDocStmt.run(docId, id, doc.slug, doc.title, doc.contentMd, doc.authorBotId, now);
+        this.reindexWorkstreamDocFtsInTx({
+          id: docId,
+          workstreamId: id,
+          slug: doc.slug,
+          title: doc.title,
+          contentMd: doc.contentMd,
+        });
+      }
+
       this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 

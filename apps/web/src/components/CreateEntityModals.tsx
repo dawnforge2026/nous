@@ -3,11 +3,11 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import { FolderSearch, Layers, Loader2, X } from "lucide-react";
 import {
+  fetchWorkstreamBlueprints,
   formatByteSize,
   formatNodeDisplay,
   hubFetch,
   MCP_TOOL_GROUP_PRESETS,
-  parseWorkstreamTags,
   utf8ByteLength,
   WORKSTREAM_BRIEF_MAX_BYTES,
   WORKSTREAM_PHASE_LABELS,
@@ -17,9 +17,16 @@ import {
   type PermissionCapability,
   type ProjectSummary,
   type ProviderCatalogEntry,
+  type WorkstreamBlueprint,
+  type WorkstreamCreateResponse,
   type WorkstreamPhase,
   type WorkstreamRecord,
 } from "../lib/api.js";
+import {
+  WorkstreamBlueprintPicker,
+  applyWorkstreamBlueprintSelection,
+  buildCreateWorkstreamRequestBody,
+} from "../views/workstream/WorkstreamBlueprintPicker.js";
 
 const FALLBACK_DEFAULT_MODEL_BY_PROVIDER: Record<string, string> = {
   "claude-acp": "claude-sonnet-4-5",
@@ -677,6 +684,8 @@ interface CreateWorkstreamDialogProps {
   initialCoordinatorBotId?: string | null;
   initialBriefMd?: string;
   initialPhase?: WorkstreamPhase;
+  /** Optional preloaded blueprints (for deterministic tests or instant hydration). */
+  initialBlueprints?: WorkstreamBlueprint[];
   onCreated: (workstream: WorkstreamRecord) => void;
 }
 
@@ -696,6 +705,7 @@ export function CreateWorkstreamDialog({
   initialCoordinatorBotId = "",
   initialBriefMd = "",
   initialPhase = "in_progress",
+  initialBlueprints,
   onCreated,
 }: CreateWorkstreamDialogProps) {
   const [title, setTitle] = useState(initialTitle);
@@ -703,10 +713,23 @@ export function CreateWorkstreamDialog({
   const [phase, setPhase] = useState<WorkstreamPhase>(initialPhase);
   const [briefMd, setBriefMd] = useState(initialBriefMd);
   const [tagsText, setTagsText] = useState("");
+  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string | null>(null);
+  const [autoFilledBriefMd, setAutoFilledBriefMd] = useState<string | null>(null);
+  const [autoFilledTagsText, setAutoFilledTagsText] = useState<string | null>(null);
+  const [blueprints, setBlueprints] = useState<WorkstreamBlueprint[]>(
+    () => initialBlueprints ?? [],
+  );
+  const [loadingBlueprints, setLoadingBlueprints] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const briefBytes = useMemo(() => utf8ByteLength(briefMd), [briefMd]);
   const showCapacityHint = briefBytes > WORKSTREAM_BRIEF_MAX_BYTES * 0.75;
+
+  useEffect(() => {
+    if (initialBlueprints !== undefined) {
+      setBlueprints(initialBlueprints);
+    }
+  }, [initialBlueprints]);
 
   useEffect(() => {
     if (open) {
@@ -715,14 +738,60 @@ export function CreateWorkstreamDialog({
       setPhase(initialPhase);
       setBriefMd(initialBriefMd);
       setTagsText("");
+      setSelectedBlueprintId(null);
+      setAutoFilledBriefMd(null);
+      setAutoFilledTagsText(null);
     } else {
       setTitle("");
       setCoordinatorBotId("");
       setPhase("in_progress");
       setBriefMd("");
       setTagsText("");
+      setSelectedBlueprintId(null);
+      setAutoFilledBriefMd(null);
+      setAutoFilledTagsText(null);
     }
   }, [open, initialTitle, initialCoordinatorBotId, initialBriefMd, initialPhase]);
+
+  useEffect(() => {
+    if (!open || !hubUrl || initialBlueprints !== undefined) return;
+    const ctrl = new AbortController();
+    setLoadingBlueprints(true);
+    void fetchWorkstreamBlueprints(hubUrl, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted && Array.isArray(res.blueprints)) {
+          setBlueprints(res.blueprints);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: blank workstream creation remains available even if blueprint fetch fails
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoadingBlueprints(false);
+      });
+    return () => ctrl.abort();
+  }, [open, hubUrl, initialBlueprints]);
+
+  function handleSelectBlueprint(nextBlueprint: WorkstreamBlueprint | null) {
+    const nextState = applyWorkstreamBlueprintSelection(
+      {
+        selectedBlueprintId,
+        phase,
+        briefMd,
+        tagsText,
+        autoFilledBriefMd,
+        autoFilledTagsText,
+      },
+      nextBlueprint,
+      initialPhase,
+    );
+    setSelectedBlueprintId(nextState.selectedBlueprintId);
+    setPhase(nextState.phase);
+    setBriefMd(nextState.briefMd);
+    setTagsText(nextState.tagsText);
+    setAutoFilledBriefMd(nextState.autoFilledBriefMd);
+    setAutoFilledTagsText(nextState.autoFilledTagsText);
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -737,18 +806,24 @@ export function CreateWorkstreamDialog({
 
     setSubmitting(true);
     try {
-      const tags = parseWorkstreamTags(tagsText);
-      const res = await hubFetch<{ workstream: WorkstreamRecord }>(hubUrl, "/api/v1/workstreams", {
-        method: "POST",
-        body: JSON.stringify({
-          title: title.trim(),
-          phase,
-          coordinatorBotId: coordinatorBotId || null,
-          ...(briefMd.trim() ? { briefMd } : {}),
-          ...(tags.length > 0 ? { tags } : {}),
-        }),
+      const payload = buildCreateWorkstreamRequestBody({
+        title,
+        phase,
+        coordinatorBotId,
+        briefMd,
+        tagsText,
+        blueprintId: selectedBlueprintId,
       });
-      toast.success(`已创建需求 "${res.workstream.title}"`);
+      const res = await hubFetch<WorkstreamCreateResponse>(hubUrl, "/api/v1/workstreams", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      const seededCount = res.seededDocs?.length ?? 0;
+      toast.success(
+        seededCount > 0
+          ? `已创建需求 "${res.workstream.title}"，并预置 ${seededCount} 份模板文档`
+          : `已创建需求 "${res.workstream.title}"`,
+      );
       onCreated(res.workstream);
       onOpenChange(false);
     } catch (err) {
@@ -762,7 +837,10 @@ export function CreateWorkstreamDialog({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="radix-overlay" />
-        <Dialog.Content className="radix-content">
+        <Dialog.Content
+          className="radix-content"
+          style={{ maxWidth: 640, maxHeight: "88vh", overflowY: "auto" }}
+        >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <Dialog.Title
               style={{
@@ -784,6 +862,13 @@ export function CreateWorkstreamDialog({
             </Dialog.Close>
           </div>
           <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <WorkstreamBlueprintPicker
+              blueprints={blueprints}
+              selectedBlueprintId={selectedBlueprintId}
+              loading={loadingBlueprints}
+              onSelect={handleSelectBlueprint}
+            />
+
             <div>
               <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>需求名称</label>
               <input

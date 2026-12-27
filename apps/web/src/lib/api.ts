@@ -416,6 +416,30 @@ export interface WorkstreamDoc extends WorkstreamDocSummary {
   contentMd: string;
 }
 
+export interface WorkstreamBlueprintStarterDoc {
+  slug: string;
+  title: string;
+  contentMd: string;
+}
+
+export interface WorkstreamBlueprint {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  defaultPhase: WorkstreamPhase;
+  briefTemplate: string;
+  starterDocs: WorkstreamBlueprintStarterDoc[];
+  tags: string[];
+}
+
+export interface WorkstreamCreateResponse {
+  workstream: WorkstreamRecord;
+  seededDocs?: string[];
+  blueprintId?: string;
+}
+
 export interface WorktreeRecord {
   id: string;
   nodeId: string;
@@ -1292,6 +1316,58 @@ export interface ExternalDelegationRecord {
   createdAt: number;
   updatedAt: number;
   completedAt?: number | null;
+}
+
+export interface FederationPeerSummary {
+  id: string;
+  label: string;
+  targetProfile?: string | null;
+  hubUrl: string;
+  allowedBots: string[];
+  allowedCallerBots: string[];
+  dlpEnabled: boolean;
+}
+
+export interface SanitizedExternalDelegation {
+  id: string;
+  parentSessionId: string;
+  rootSessionId: string;
+  workstreamId?: string | null;
+  batchKey?: string | null;
+  targetHubLabel: string;
+  targetProfile?: string | null;
+  targetBotName: string;
+  remoteSessionId: string;
+  remoteHubUrl?: string | null;
+  title: string;
+  branchName?: string | null;
+  status: ExternalDelegationStatus;
+  stepCount: number;
+  summary?: string | null;
+  prUrl?: string | null;
+  wakePolicy?: ExternalDelegationWakePolicy;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number | null;
+}
+
+export interface FederationDelegationsSummary {
+  activeCount: number;
+  completedCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  totalCount: number;
+}
+
+export interface FederationDelegationsResponse {
+  delegations: SanitizedExternalDelegation[];
+  summary: FederationDelegationsSummary;
+}
+
+export interface FederationOverviewResponse {
+  peers: FederationPeerSummary[];
+  summary: FederationDelegationsSummary;
+  delegations: SanitizedExternalDelegation[];
 }
 
 export interface ExternalDelegationCreateInput {
@@ -2232,7 +2308,7 @@ export function formatCompactNumber(n: number): string {
 export const WORKSTREAM_BRIEF_MAX_BYTES = 8 * 1024;
 export const WORKSTREAM_DOC_MAX_BYTES = 64 * 1024;
 export const WORKSTREAM_CLOSURE_MAX_BYTES = 8 * 1024;
-export const WORKSTREAM_DOC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const WORKSTREAM_DOC_SLUG_RE = /^(?!.*\.\.)[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?$/;
 
 export const WORKSTREAM_STAGE_PRESETS = ["调研", "方案", "开发", "修Bug", "Review", "测试"] as const;
 
@@ -4079,6 +4155,50 @@ export function buildWorkstreamPrefillFromSession(
     briefMd: sections.join("\n\n").slice(0, WORKSTREAM_BRIEF_MAX_BYTES),
     coordinatorBotId: session.botId,
   };
+}
+
+export async function fetchWorkstreamBlueprints(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<{ blueprints: WorkstreamBlueprint[] }> {
+  return await hubFetch<{ blueprints: WorkstreamBlueprint[] }>(
+    hubUrl,
+    "/api/v1/workstreams/blueprints",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchFederationOverview(
+  hubUrl: string,
+  opts?: { limit?: number; signal?: AbortSignal },
+): Promise<FederationOverviewResponse> {
+  const params = new URLSearchParams();
+  if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return await hubFetch<FederationOverviewResponse>(
+    hubUrl,
+    `/api/v1/federation/overview${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchFederationDelegations(
+  hubUrl: string,
+  opts?: {
+    status?: ExternalDelegationStatus | "active" | "all";
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<FederationDelegationsResponse> {
+  const params = new URLSearchParams();
+  if (opts?.status && opts.status !== "all") params.set("status", opts.status);
+  if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return await hubFetch<FederationDelegationsResponse>(
+    hubUrl,
+    `/api/v1/federation/delegations${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
 }
 
 

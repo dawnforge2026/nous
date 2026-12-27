@@ -28,6 +28,14 @@ import { WorkstreamArchiveTab } from "./workstream/WorkstreamArchiveTab.js";
 
 export type { WorkstreamSubTab } from "./workstream/helpers.js";
 export { WorkstreamListView, type WorkstreamListViewProps } from "./workstream/WorkstreamListView.js";
+export {
+  WorkstreamBlueprintPicker,
+  applyWorkstreamBlueprintSelection,
+  buildCreateWorkstreamRequestBody,
+  type CreateWorkstreamSubmissionInput,
+  type WorkstreamBlueprintPickerProps,
+  type WorkstreamDraftFormState,
+} from "./workstream/WorkstreamBlueprintPicker.js";
 
 export interface WorkstreamViewProps {
   hubUrl: string;

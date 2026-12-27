@@ -1143,6 +1143,9 @@ export function CenterStage({
             onRemoveHubBookmark={(id) => onSetSavedHubs(removeSavedHub(id))}
             onDisconnect={onDisconnect}
             onCheckUpdates={onCheckUpdates}
+            onOpenSession={(sid) =>
+              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+            }
             onKnowledgeDirtyChange={onKnowledgeDirtyChange}
             webBundleStatus={webBundleStatus}
             onWebBundleStatusChange={onWebBundleStatusChange}

@@ -62,10 +62,11 @@ import {
 } from "../lib/rollover-chains.js";
 import "../styles/views-v2.css";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 import { describeCronExpression } from "./BotHubView.js";
 
-type ObservatorySubTab = "usage" | "anomalies" | "cron" | "drafts";
+type ObservatorySubTab = "usage" | "anomalies" | "federation" | "cron" | "drafts";
 export type ObservatoryWindowRange = Extract<ObservatoryRange, "today" | "7d" | "30d">;
 export type DailyChartMode = "net" | "gross";
 export type ObservatoryRecentRunFilter = "all" | "delegation" | "rollover" | "abnormal";
@@ -356,6 +357,8 @@ export interface ObservatoryViewProps {
   onOpenSession?: (sessionId: string) => void;
   /** Optional callback to open a session AND automatically reveal the RightInspector trace tab. */
   onOpenSessionWithTrace?: (sessionId: string) => void;
+  /** Optional initial sub-tab (defaults to "usage"). */
+  initialSubTab?: ObservatorySubTab;
   onRefresh: () => void;
 }
 
@@ -371,12 +374,13 @@ export function ObservatoryView({
   topBarLeftInset = 0,
   onOpenSession,
   onOpenSessionWithTrace,
+  initialSubTab = "usage",
   onRefresh,
 }: ObservatoryViewProps) {
   const confirm = useConfirm();
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
-  const [subTab, setSubTab] = useState<ObservatorySubTab>("usage");
+  const [subTab, setSubTab] = useState<ObservatorySubTab>(initialSubTab);
   const [range, setRange] = useState<ObservatoryWindowRange>("7d");
   const [dailyMode, setDailyMode] = useState<DailyChartMode>("net");
   const [hoveredDay, setHoveredDay] = useState<ObservatoryDailyUsage | null>(null);
@@ -857,6 +861,13 @@ export function ObservatoryView({
                         : "ui-badge-warn",
                   },
                   {
+                    id: "federation",
+                    label: "跨 Hub 联邦",
+                    icon: Globe,
+                    badge: null,
+                    badgeClass: "ui-badge-info",
+                  },
+                  {
                     id: "cron",
                     label: `定时任务 (${recurringCrons.length})`,
                     icon: Clock,
@@ -878,6 +889,7 @@ export function ObservatoryView({
                   <Tabs.Trigger
                     key={item.id}
                     value={item.id}
+                    data-testid={`observatory-tab-${item.id}`}
                     className="nous-touch-target"
                     style={{
                       border: "none",
@@ -2316,6 +2328,14 @@ export function ObservatoryView({
                 })
               )}
             </section>
+          )}
+
+          {subTab === "federation" && (
+            <FederationDashboardPanel
+              hubUrl={hubUrl}
+              onOpenSession={onOpenSession}
+              variant="observatory"
+            />
           )}
 
           {subTab === "drafts" && (
