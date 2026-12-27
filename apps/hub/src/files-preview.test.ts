@@ -372,5 +372,87 @@ describe("@nous/hub Wave B1: authenticated /files/preview, /files/raw, /files/op
     expect(openRes.status).toBe(200);
     expect(await openRes.json()).toMatchObject({ ok: true, opened: true, app: "vscode" });
     expect(calls.some((c) => c.method === "fs.open_external" && c.params.line === 12)).toBe(true);
+
+    // 7. Cross-origin desktop WebView Origins receive CORS headers on /files/preview, /files/raw, /files/open
+    for (const trustedOrigin of ["nous-app://localhost", "http://tauri.localhost"]) {
+      const originHeaders = { ...headers, origin: trustedOrigin };
+
+      const nodePreviewCors = await fetch(
+        `${info.baseUrl}/api/v1/nodes/node_b1/files/preview?path=${encodeURIComponent(mdPath)}`,
+        { headers: originHeaders },
+      );
+      expect(nodePreviewCors.status).toBe(200);
+      expect(nodePreviewCors.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+      expect(nodePreviewCors.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(nodePreviewCors.headers.get("vary")?.toLowerCase()).toContain("origin");
+
+      const nodeRawCors = await fetch(
+        `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(pdfPath)}`,
+        { headers: originHeaders },
+      );
+      expect(nodeRawCors.status).toBe(200);
+      expect(nodeRawCors.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+      expect(nodeRawCors.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(nodeRawCors.headers.get("vary")?.toLowerCase()).toContain("origin");
+
+      const nodeOpenCors = await fetch(`${info.baseUrl}/api/v1/nodes/node_b1/files/open`, {
+        method: "POST",
+        headers: originHeaders,
+        body: JSON.stringify({ path: mdPath, app: "vscode" }),
+      });
+      expect(nodeOpenCors.status).toBe(200);
+      expect(nodeOpenCors.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+      expect(nodeOpenCors.headers.get("access-control-allow-credentials")).toBe("true");
+      expect(nodeOpenCors.headers.get("vary")?.toLowerCase()).toContain("origin");
+
+      const sessPreviewCors = await fetch(
+        `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(createdSess.id)}/files/preview?path=report.md`,
+        { headers: originHeaders },
+      );
+      expect(sessPreviewCors.status).toBe(200);
+      expect(sessPreviewCors.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+      expect(sessPreviewCors.headers.get("access-control-allow-credentials")).toBe("true");
+
+      const sessRawCors = await fetch(
+        `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(createdSess.id)}/files/raw?path=${encodeURIComponent(svgPath)}`,
+        { headers: originHeaders },
+      );
+      expect(sessRawCors.status).toBe(200);
+      expect(sessRawCors.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+      expect(sessRawCors.headers.get("access-control-allow-credentials")).toBe("true");
+
+      const sessOpenCors = await fetch(
+        `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(createdSess.id)}/files/open`,
+        {
+          method: "POST",
+          headers: originHeaders,
+          body: JSON.stringify({ path: mdPath, app: "default" }),
+        },
+      );
+      expect(sessOpenCors.status).toBe(200);
+      expect(sessOpenCors.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+      expect(sessOpenCors.headers.get("access-control-allow-credentials")).toBe("true");
+    }
+
+    // Untrusted origin receives no Access-Control-Allow-Origin on /files/* routes
+    const untrustedHeaders = { ...headers, origin: "https://evil-attacker.example" };
+    const evilPreview = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/preview?path=${encodeURIComponent(mdPath)}`,
+      { headers: untrustedHeaders },
+    );
+    expect(evilPreview.headers.get("access-control-allow-origin")).toBeNull();
+
+    const evilRaw = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node_b1/files/raw?path=${encodeURIComponent(pdfPath)}`,
+      { headers: untrustedHeaders },
+    );
+    expect(evilRaw.headers.get("access-control-allow-origin")).toBeNull();
+
+    const evilOpen = await fetch(`${info.baseUrl}/api/v1/nodes/node_b1/files/open`, {
+      method: "POST",
+      headers: untrustedHeaders,
+      body: JSON.stringify({ path: mdPath, app: "vscode" }),
+    });
+    expect(evilOpen.headers.get("access-control-allow-origin")).toBeNull();
   });
 });

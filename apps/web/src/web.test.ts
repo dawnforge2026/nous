@@ -3553,6 +3553,36 @@ describe("@nous/web cockpit utilities", () => {
     expect(appBundle).toContain("err instanceof HubApiError && err.status === 409");
     expect(appBundle).toContain("handleSeamlessSessionRollover(");
   });
+
+  it("ConversationHeader prevents title squeeze and refresh-title label wrapping overlap in narrow 3-pane layouts", () => {
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const headerSrc = readFileSync(
+      join(srcRoot, "components", "conversation", "ConversationHeader.tsx"),
+      "utf8",
+    );
+    const cssSrc = readFileSync(join(srcRoot, "styles", "index.css"), "utf8");
+
+    // 1. Refresh title button enforces nowrap and uses container-query class (not viewport `hidden lg:inline`)
+    const refreshBtnIdx = headerSrc.indexOf('data-testid="refresh-title-from-goal-btn"');
+    expect(refreshBtnIdx).toBeGreaterThan(-1);
+    const refreshBtnEnd = headerSrc.indexOf("</button>", refreshBtnIdx);
+    expect(refreshBtnEnd).toBeGreaterThan(refreshBtnIdx);
+    const refreshBtnSlice = headerSrc.slice(refreshBtnIdx, refreshBtnEnd);
+    expect(refreshBtnSlice).toContain('whiteSpace: "nowrap"');
+    expect(refreshBtnSlice).toContain('className="nous-chat-topbar-refresh-label"');
+    expect(refreshBtnSlice).not.toContain("hidden lg:inline");
+
+    // 2. Container query hides `.nous-chat-topbar-refresh-label` cleanly under 860px topbar width
+    expect(cssSrc).toMatch(
+      /@container\s+chat-topbar\s*\(max-width:\s*860px\)\s*\{[\s\S]*?\.nous-chat-topbar-refresh-label\s*\{[\s\S]*?display:\s*none/,
+    );
+
+    // 3. Title & subtitle rows enforce bounded height / overflow / minWidth: 0 so they never collide vertically
+    expect(headerSrc).toContain('flexDirection: "column"');
+    expect(headerSrc).toContain("height: 22");
+    expect(headerSrc).toContain('overflow: "hidden"');
+    expect(headerSrc).toContain("minWidth: 0");
+  });
 });
 
 

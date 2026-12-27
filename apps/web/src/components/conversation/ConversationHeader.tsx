@@ -303,12 +303,35 @@ export function ConversationHeader({
             </div>
           )}
 
-          <div {...dragProps} style={{ minWidth: 140, flex: "1 1 140px", overflow: "hidden" }}>
-            <div {...dragProps} style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <div
+            {...dragProps}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "center",
+              gap: 1,
+              minWidth: 0,
+              flex: "1 1 140px",
+              overflow: "hidden",
+              maxHeight: "100%",
+            }}
+          >
+            <div
+              {...dragProps}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                height: 22,
+                lineHeight: 1.2,
+                overflow: "hidden",
+              }}
+            >
               {editingTitle ? (
                 <input
                   className="ui-input"
-                  style={{ height: 24, fontSize: 13, fontWeight: 600, maxWidth: 320, padding: "2px 8px" }}
+                  style={{ height: 22, fontSize: 13, fontWeight: 600, maxWidth: 320, padding: "1px 8px" }}
                   value={titleDraft}
                   onChange={(e) => setTitleDraft(e.target.value)}
                   onBlur={() => void onSaveTitle()}
@@ -341,6 +364,7 @@ export function ConversationHeader({
                     minWidth: 0,
                     maxWidth: "100%",
                     overflow: "hidden",
+                    whiteSpace: "nowrap",
                     color: "var(--text-primary)",
                     fontSize: 13.5,
                     fontWeight: 600,
@@ -362,11 +386,19 @@ export function ConversationHeader({
                   className="ui-btn ui-btn-ghost ui-btn-xs nous-chat-topbar-meta"
                   disabled={refreshingTitle}
                   onClick={() => void onRefreshTitleFromGoal()}
+                  aria-label="按目标更新标题"
                   title="按当前目标更新标题（基于当前计划、续接摘要或需求目标，零模型开销）"
-                  style={{ height: 22, padding: "0 5px", flexShrink: 0, color: "var(--text-muted)" }}
+                  style={{
+                    height: 22,
+                    lineHeight: 1,
+                    padding: "0 5px",
+                    flexShrink: 0,
+                    whiteSpace: "nowrap",
+                    color: "var(--text-muted)",
+                  }}
                 >
-                  <Sparkles size={11} />
-                  <span className="hidden lg:inline">
+                  <Sparkles size={11} style={{ flexShrink: 0 }} />
+                  <span className="nous-chat-topbar-refresh-label">
                     {refreshingTitle ? "更新中..." : "按目标更新标题"}
                   </span>
                 </button>
@@ -380,8 +412,9 @@ export function ConversationHeader({
                     border: "none",
                     cursor: onOpenWorkstream ? "pointer" : "default",
                     maxWidth: 176,
+                    minWidth: 0,
                     overflow: "hidden",
-                    flexShrink: 0,
+                    flexShrink: 1,
                   }}
                   title={`所属需求：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}${session.contextMode === "minimal" ? "（极简独立视角）" : ""}（点击打开需求视图）`}
                   onClick={() => onOpenWorkstream?.(session.workstreamId!)}
@@ -469,10 +502,10 @@ export function ConversationHeader({
                 fontSize: 11,
                 lineHeight: 1.25,
                 color: "var(--text-muted)",
-                marginTop: 1,
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 minWidth: 0,
+                flexShrink: 0,
               }}
             >
               {bot && onOpenBot ? (

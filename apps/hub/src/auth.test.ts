@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import WebSocket from "ws";
@@ -197,5 +197,71 @@ describe("@nous/hub", () => {
     await hub.stop();
     expect(existsSync(artifactDir)).toBe(false);
     expect(existsSync(knowledgeDir)).toBe(false);
+  });
+
+  it("preserves CORS headers on raw Response routes (/api/v1/artifacts/:id and /api/v1/web-bundle/file) for desktop origins and denies untrusted origins", async () => {
+    const workRoot = mkdtempSync(join(tmpdir(), "nous-hub-cors-raw-"));
+    const webDistDir = join(workRoot, "web-dist");
+    mkdirSync(webDistDir, { recursive: true });
+    writeFileSync(join(webDistDir, "index.html"), "<!doctype html><html><body>ok</body></html>", "utf-8");
+
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      artifactDir: join(workRoot, "artifacts"),
+      knowledgeDir: join(workRoot, "knowledge"),
+      webDistDir,
+      apiToken: "nous_cors_raw_test_token_12345",
+    });
+    const info = await hub.start();
+
+    try {
+      const stored = hub.artifacts.put({
+        data: Buffer.from("hello-artifact-bytes", "utf-8"),
+        mimeType: "text/plain",
+      });
+      const artifactToken = hub.artifacts.signToken(stored.id);
+      const artifactUrl = `${info.baseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(artifactToken)}`;
+      const bundleFileUrl = `${info.baseUrl}/api/v1/web-bundle/file?path=index.html`;
+
+      for (const trustedOrigin of ["nous-app://localhost", "http://tauri.localhost"]) {
+        const artifactRes = await fetch(artifactUrl, {
+          headers: { origin: trustedOrigin },
+        });
+        expect(artifactRes.status).toBe(200);
+        expect(artifactRes.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+        expect(artifactRes.headers.get("access-control-allow-credentials")).toBe("true");
+        expect(artifactRes.headers.get("vary")?.toLowerCase()).toContain("origin");
+
+        const bundleRes = await fetch(bundleFileUrl, {
+          headers: {
+            origin: trustedOrigin,
+            authorization: `Bearer ${hub.apiToken}`,
+          },
+        });
+        expect(bundleRes.status).toBe(200);
+        expect(bundleRes.headers.get("access-control-allow-origin")).toBe(trustedOrigin);
+        expect(bundleRes.headers.get("access-control-allow-credentials")).toBe("true");
+        expect(bundleRes.headers.get("vary")?.toLowerCase()).toContain("origin");
+      }
+
+      // Untrusted origin must receive null Access-Control-Allow-Origin on raw Response routes too
+      const evilArtifactRes = await fetch(artifactUrl, {
+        headers: { origin: "https://evil-attacker.example" },
+      });
+      expect(evilArtifactRes.status).toBe(200);
+      expect(evilArtifactRes.headers.get("access-control-allow-origin")).toBeNull();
+
+      const evilBundleRes = await fetch(bundleFileUrl, {
+        headers: {
+          origin: "https://evil-attacker.example",
+          authorization: `Bearer ${hub.apiToken}`,
+        },
+      });
+      expect(evilBundleRes.status).toBe(200);
+      expect(evilBundleRes.headers.get("access-control-allow-origin")).toBeNull();
+    } finally {
+      await hub.stop();
+      rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
 });

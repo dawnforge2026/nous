@@ -1666,6 +1666,14 @@ a:focus-visible,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.nous-chat-topbar-refresh-label {
+  white-space: nowrap;
+}
+@container chat-topbar (max-width: 860px) {
+  .nous-chat-topbar-refresh-label {
+    display: none !important;
+  }
+}
 @container chat-topbar (max-width: 660px) {
   .nous-chat-topbar-secondary {
     display: none !important;

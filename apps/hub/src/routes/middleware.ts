@@ -15,6 +15,18 @@ import {
 } from "../utils/http-helpers.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
+function mergeVaryOrigin(existing: string | null): string {
+  if (!existing || !existing.trim()) return "Origin";
+  const parts = existing
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.some((part) => part.toLowerCase() === "origin")) {
+    return parts.join(", ");
+  }
+  return [...parts, "Origin"].join(", ");
+}
+
 /**
  * Registers global error handling, strict Origin CORS, pre-auth routes
  * (`/health`, `/mcp/v1/sessions/:sessionId`, `POST/DELETE /api/v1/auth/session`,
@@ -57,9 +69,11 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
   // Strict Origin allowlist CORS (never reflect arbitrary untrusted Origins)
   app.use("*", async (c, next) => {
     const origin = c.req.header("origin");
+    const allowedOrigin =
+      origin && ctx.isOriginAllowed(origin, c.req.header("host")) ? origin : null;
     if (origin) {
-      if (ctx.isOriginAllowed(origin, c.req.header("host"))) {
-        c.header("Access-Control-Allow-Origin", origin);
+      if (allowedOrigin) {
+        c.header("Access-Control-Allow-Origin", allowedOrigin);
         c.header("Access-Control-Allow-Credentials", "true");
         c.header("Vary", "Origin");
         c.header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
@@ -77,6 +91,26 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
       return c.body(null, 204);
     }
     await next();
+    // Enforce CORS headers on c.res after downstream handlers run so raw `new Response(...)` /
+    // `Response.json(...)` and error responses never drop `Access-Control-Allow-Origin`.
+    if (allowedOrigin && c.res) {
+      const mergedVary = mergeVaryOrigin(c.res.headers.get("vary"));
+      try {
+        c.res.headers.set("Access-Control-Allow-Origin", allowedOrigin);
+        c.res.headers.set("Access-Control-Allow-Credentials", "true");
+        c.res.headers.set("Vary", mergedVary);
+      } catch {
+        const headers = new Headers(c.res.headers);
+        headers.set("Access-Control-Allow-Origin", allowedOrigin);
+        headers.set("Access-Control-Allow-Credentials", "true");
+        headers.set("Vary", mergedVary);
+        c.res = new Response(c.res.body, {
+          status: c.res.status,
+          statusText: c.res.statusText,
+          headers,
+        });
+      }
+    }
   });
 
   // Minimal liveness probe (zero topology/channel leakage)

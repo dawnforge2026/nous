@@ -34,9 +34,17 @@ import {
   openFileInExternalApp,
   type FilePreviewKind,
   type FilePreviewResponse,
+  type NodeSummary,
   type RepoFileEntry,
 } from "../../lib/api.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
+import {
+  getDesktopRuntimeInfo,
+  isTauriDesktop,
+  openLocalFileInApp,
+  saveAndOpenRemotePreviewFile,
+  type DesktopRuntimeInfo,
+} from "../../lib/tauri-bridge.js";
 import {
   formatClickableFileRef,
   MarkdownRenderer,
@@ -65,7 +73,63 @@ export interface RecentPreviewFileItem {
 export type MarkdownViewMode = "rendered" | "source";
 
 export const FILE_PREVIEW_ZOOM_LEVELS = [25, 50, 75, 100, 125, 150, 200, 300] as const;
+export const MAX_LOCAL_REMOTE_PREVIEW_BYTES = 25 * 1024 * 1024; // 25 MiB
 const MAX_RECENT_FILES = 16;
+
+/**
+ * Normalizes Rust/Node OS platform identifiers (`macos`/`darwin`, `windows`/`win32`, `linux`)
+ * into canonical Node platform values for local-vs-remote node detection.
+ */
+export function normalizeDesktopPlatform(raw?: string | null): "darwin" | "win32" | "linux" | null {
+  const lower = (raw ?? "").trim().toLowerCase();
+  if (lower === "macos" || lower === "darwin") return "darwin";
+  if (lower === "windows" || lower === "win32") return "win32";
+  if (lower === "linux") return "linux";
+  return null;
+}
+
+function normalizeHostnameForMatch(raw?: string | null): string {
+  return (raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.local\.?$/i, "")
+    .replace(/\.$/, "");
+}
+
+/**
+ * Determines whether `targetNode` represents the same local machine as the running Tauri desktop shell.
+ */
+export function isLocalDesktopNode(
+  desktopInfo: Pick<DesktopRuntimeInfo, "platform" | "hostname"> | null,
+  targetNode: Pick<NodeSummary, "id" | "name" | "platform"> | null,
+): boolean {
+  if (!desktopInfo || !targetNode) return false;
+  const localPlatform = normalizeDesktopPlatform(desktopInfo.platform);
+  const nodePlatform = normalizeDesktopPlatform(targetNode.platform);
+  if (!localPlatform || !nodePlatform || localPlatform !== nodePlatform) {
+    return false;
+  }
+  const localHost = normalizeHostnameForMatch(desktopInfo.hostname);
+  if (!localHost) return false;
+  return (
+    normalizeHostnameForMatch(targetNode.name) === localHost ||
+    normalizeHostnameForMatch(targetNode.id) === localHost
+  );
+}
+
+/**
+ * Encodes an `ArrayBuffer` into base64 safely in chunks so large buffers (up to 25 MiB) never
+ * overflow JavaScript's call stack.
+ */
+export function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(""));
+}
 
 /**
  * Normalizes optional 1-indexed `#Lstart-Lend` line numbers into a bounded range.
@@ -136,6 +200,7 @@ export interface InspectorFilesPaneProps {
   theme?: "light" | "dark";
   sessionId?: string | null;
   nodeId: string | null;
+  node?: NodeSummary | null;
   cwd: string | null;
   maximized: boolean;
   active: boolean;
@@ -178,6 +243,7 @@ export function InspectorFilesPane({
   theme = "light",
   sessionId = null,
   nodeId,
+  node = null,
   cwd,
   maximized,
   active,
@@ -667,7 +733,88 @@ export function InspectorFilesPane({
     async (app: "vscode" | "default") => {
       if (!displayFullPath || !hasNodeTarget) return;
       setOpeningApp(app);
+      const line = effectiveHighlight?.startLine;
       try {
+        if (isTauriDesktop()) {
+          const desktopInfo = await getDesktopRuntimeInfo();
+          const localPlatform = normalizeDesktopPlatform(desktopInfo?.platform);
+          const nodePlatform = normalizeDesktopPlatform(node?.platform);
+          const platformMatches = !localPlatform || !nodePlatform || localPlatform === nodePlatform;
+          const isMatchedLocal = isLocalDesktopNode(desktopInfo, node);
+
+          // 1. If target node matches this local desktop (or same OS + absolute file exists locally),
+          //    open the editable original file directly on this machine.
+          let fallbackToHub = false;
+          if ((isMatchedLocal || platformMatches) && isAbsoluteFilePath(displayFullPath)) {
+            const localRes = await openLocalFileInApp({
+              path: displayFullPath,
+              app,
+              ...(line !== undefined ? { line } : {}),
+            });
+            if (localRes.opened) {
+              toast.success(
+                app === "vscode" ? "已在本机 VS Code 中打开" : "已通过本机默认应用打开",
+              );
+              return;
+            }
+            if (localRes.unsupported) {
+              fallbackToHub = true;
+            } else if (localRes.reason !== "FILE_NOT_FOUND") {
+              toast.error(
+                localRes.message ||
+                  (app === "vscode"
+                    ? "本机打开 VS Code 失败，请检查是否已安装 code CLI"
+                    : "本机默认应用打开失败"),
+              );
+              return;
+            }
+            // FILE_NOT_FOUND on same-OS node means the file lives on another machine -> download copy below.
+          }
+
+          // 2. Remote node (or file not present locally): download bytes via Hub and open local read-only copy.
+          if (!fallbackToHub) {
+            if (preview && preview.size > MAX_LOCAL_REMOTE_PREVIEW_BYTES) {
+              toast.error(
+                `文件超过 ${formatByteSize(MAX_LOCAL_REMOTE_PREVIEW_BYTES)} 本地副本打开上限，请复制路径查看`,
+              );
+              return;
+            }
+            const { blob } = await fetchFilePreviewRawBlob(
+              hubUrl,
+              { sessionId, nodeId },
+              displayFullPath,
+              { cwd: isAbsoluteFilePath(displayFullPath) ? undefined : cwd },
+            );
+            if (blob.size > MAX_LOCAL_REMOTE_PREVIEW_BYTES) {
+              toast.error(
+                `文件超过 ${formatByteSize(MAX_LOCAL_REMOTE_PREVIEW_BYTES)} 本地副本打开上限，请复制路径查看`,
+              );
+              return;
+            }
+            const contentBase64 = arrayBufferToBase64(await blob.arrayBuffer());
+            const remoteRes = await saveAndOpenRemotePreviewFile({
+              nodeId: nodeId ?? node?.id ?? "remote",
+              remotePath: displayFullPath,
+              filename: preview?.name || getPathBasename(displayFullPath),
+              contentBase64,
+              app,
+              ...(line !== undefined ? { line } : {}),
+            });
+            if (remoteRes.opened) {
+              toast.success(
+                app === "vscode"
+                  ? "已下载远端副本并在本机 VS Code 中打开"
+                  : "已下载远端副本并在本机默认应用中打开",
+              );
+              return;
+            }
+            if (!remoteRes.unsupported) {
+              toast.error(remoteRes.message || "打开远端文件本地副本失败，可尝试复制路径");
+              return;
+            }
+          }
+        }
+
         const res = await openFileInExternalApp(
           hubUrl,
           { sessionId, nodeId },
@@ -675,7 +822,7 @@ export function InspectorFilesPane({
             path: displayFullPath,
             cwd: isAbsoluteFilePath(displayFullPath) ? undefined : cwd,
             app,
-            ...(effectiveHighlight ? { line: effectiveHighlight.startLine } : {}),
+            ...(line !== undefined ? { line } : {}),
           },
         );
         if (res.opened) {
@@ -689,7 +836,7 @@ export function InspectorFilesPane({
         setOpeningApp(null);
       }
     },
-    [displayFullPath, hasNodeTarget, hubUrl, sessionId, nodeId, cwd, effectiveHighlight],
+    [displayFullPath, hasNodeTarget, hubUrl, sessionId, nodeId, node, cwd, effectiveHighlight, preview],
   );
 
   const handleNestedFileClick = useCallback(

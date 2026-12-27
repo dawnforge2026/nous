@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -16,8 +16,10 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, DragDropEvent, LogicalSize, Manager, PhysicalPosition, State, Theme,
-    UserAttentionType, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
+    AppHandle, DragDropEvent, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition,
+    State, Theme, UserAttentionType, Webview, WebviewUrl, WebviewWindowBuilder, Window,
+    WindowEvent,
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -27,9 +29,9 @@ use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_window_state::StateFlags;
 use url::Url;
 use web_bundle::{
-    format_builtin_app_url, format_nous_app_url, is_nous_app_origin_url, now_iso8601,
-    SyncWebBundleResult, WebBundleStatus, WebBundleStore, NOUS_APP_DEFAULT_CSP, NOUS_APP_SCHEME,
-    WEB_BUNDLE_BOOT_TIMEOUT_MS,
+    compute_sha256_hex, format_builtin_app_url, format_nous_app_url, is_nous_app_origin_url,
+    now_iso8601, SyncWebBundleResult, WebBundleStatus, WebBundleStore, NOUS_APP_DEFAULT_CSP,
+    NOUS_APP_SCHEME, WEB_BUNDLE_BOOT_TIMEOUT_MS,
 };
 
 const TRAY_ID: &str = "nous-tray";
@@ -44,10 +46,14 @@ const MAX_REASONABLE_CHROME_W: f64 = 120.0;
 const MAX_REASONABLE_CHROME_H: f64 = 160.0;
 const WINDOWS_DWM_BORDER_TOLERANCE_LOGICAL: f64 = 10.0;
 pub const MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
+pub const MAX_REMOTE_PREVIEW_FILE_BYTES: usize = 25 * 1024 * 1024; // 25 MiB
 const MAX_TRACKED_DROPPED_PATHS: usize = 256;
 pub const INLINE_VISUAL_MAX_ENTRIES: usize = 128;
 pub const INLINE_VISUAL_MAX_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const WEB_PREVIEW_ALLOWLIST_MAX_ORIGINS: usize = 64;
+pub const WEB_PREVIEW_WEBVIEW_LABEL: &str = "web-preview";
+pub const WEB_PREVIEW_NAV_EVENT: &str = "nous://web-preview-nav";
+pub const WEB_PREVIEW_MAX_COORD: f64 = 16_384.0;
 pub const INLINE_VISUAL_CSP: &str =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -77,12 +83,25 @@ pub struct LocalProfileCredentials {
 #[serde(rename_all = "camelCase")]
 pub struct DesktopRuntimeInfo {
     pub platform: String,
+    pub hostname: Option<String>,
     pub profile: String,
     pub tauri_version: String,
     pub hub_url: String,
     pub updater_endpoint: Option<String>,
     pub available_profiles: Vec<LocalProfileSummary>,
     pub overlay_titlebar: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileOpenResult {
+    pub ok: bool,
+    pub opened: bool,
+    pub path: String,
+    pub app: String,
+    pub command: Option<String>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -505,7 +524,7 @@ extern "system" {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_windows_dwm_theme_chrome(window: &WebviewWindow, dark: bool) -> Result<(), String> {
+fn apply_windows_dwm_theme_chrome(window: &Window, dark: bool) -> Result<(), String> {
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let raw_hwnd = hwnd.0 as *mut std::ffi::c_void;
     let dark_flag: i32 = if dark { 1 } else { 0 };
@@ -559,6 +578,127 @@ pub fn normalize_web_preview_origin(raw: &str) -> Option<String> {
     let host = parsed.host_str()?.to_ascii_lowercase();
     let port = parsed.port_or_known_default()?;
     Some(format!("{}://{}:{}", parsed.scheme(), host, port))
+}
+
+/// Extracts a registrable DNS domain key (e.g. `www.example.com` -> `example.com`,
+/// `docs.foo.co.uk` -> `foo.co.uk`) for multi-label public domain names so same-site redirects
+/// (such as `http://example.com` -> `https://www.example.com`) stay inside the fallback preview
+/// iframe. Returns `None` for IP literals, `localhost`, or single-label hosts (which require exact
+/// host + port matching).
+pub fn extract_registrable_preview_host(host: &str) -> Option<String> {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty()
+        || clean == "localhost"
+        || clean.starts_with('[')
+        || clean.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let labels: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "com.br", "co.kr", "com.tw",
+        "com.hk", "com.sg", "co.in", "co.nz",
+    ];
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
+        if labels.len() < 3 {
+            return None;
+        }
+        Some(format!("{}.{}", labels[labels.len() - 3], last_two))
+    } else {
+        Some(last_two)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WebPreviewBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPreviewNavEventPayload {
+    pub url: String,
+}
+
+/// Validates and clamps logical coordinates/dimensions for the native embedded `"web-preview"`
+/// child webview so NaN/infinite or negative/zero dimensions can never destabilize native bounds.
+pub fn validate_and_clamp_web_preview_bounds(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<WebPreviewBounds, String> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err("Web preview bounds must be finite numbers".to_string());
+    }
+    Ok(WebPreviewBounds {
+        x: x.clamp(0.0, WEB_PREVIEW_MAX_COORD),
+        y: y.clamp(0.0, WEB_PREVIEW_MAX_COORD),
+        width: width.clamp(1.0, WEB_PREVIEW_MAX_COORD),
+        height: height.clamp(1.0, WEB_PREVIEW_MAX_COORD),
+    })
+}
+
+/// Strictly validates a target URL for the native embedded `"web-preview"` child webview.
+/// Permits only `http://` and `https://` URLs targeting non-internal hosts.
+pub fn validate_web_preview_child_url(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if !is_allowed_external_url(trimmed) {
+        return Err(
+            "Refused to preview URL with disallowed scheme or internal origin (only http/https permitted)".to_string(),
+        );
+    }
+    Url::parse(trimmed).map_err(|e| format!("Invalid web preview URL: {}", e))
+}
+
+/// Maps a native web preview navigation action (`back`, `forward`, `reload`) to a fixed JS snippet.
+pub fn web_preview_navigate_js(action: &str) -> Result<&'static str, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "back" => Ok("window.history.back();"),
+        "forward" => Ok("window.history.forward();"),
+        "reload" => Ok("window.location.reload();"),
+        other => Err(format!(
+            "Unsupported web preview navigation action: '{}' (expected back, forward, or reload)",
+            other
+        )),
+    }
+}
+
+pub fn build_web_preview_nav_dispatch_js(url: &str) -> String {
+    let payload = serde_json::json!({ "url": url });
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('nous://web-preview-nav', {{ detail: {} }}));",
+        serialized
+    )
+}
+
+fn emit_web_preview_nav(app: &AppHandle, url: &str) {
+    let payload = WebPreviewNavEventPayload {
+        url: url.to_string(),
+    };
+    let _ = app.emit_to(
+        tauri::EventTarget::webview("main"),
+        WEB_PREVIEW_NAV_EVENT,
+        payload,
+    );
+    if let Some(main_webview) = app.get_webview("main") {
+        let _ = main_webview.eval(&build_web_preview_nav_dispatch_js(url));
+    }
+}
+
+fn hide_web_preview_webview(app: &AppHandle) {
+    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+        let _ = child.hide();
+    }
 }
 
 /// Bounded LRU origin allowlist backing the Inspector "Webpage Preview" sandboxed `<iframe>`
@@ -619,10 +759,33 @@ impl WebPreviewAllowlist {
         let Some(origin) = normalize_web_preview_origin(url.as_str()) else {
             return false;
         };
-        self.inner
-            .lock()
-            .map(|g| g.origins.contains(&origin))
-            .unwrap_or(false)
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        if guard.origins.contains(&origin) {
+            return true;
+        }
+        let Some(candidate_host) = url.host_str().and_then(extract_registrable_preview_host) else {
+            return false;
+        };
+        let candidate_port = url.port_or_known_default();
+        let candidate_is_default_port = matches!(candidate_port, Some(80 | 443));
+        guard.origins.iter().any(|allowed| {
+            let Ok(parsed) = Url::parse(allowed) else {
+                return false;
+            };
+            let Some(allowed_host) = parsed.host_str().and_then(extract_registrable_preview_host)
+            else {
+                return false;
+            };
+            if allowed_host != candidate_host {
+                return false;
+            }
+            let allowed_port = parsed.port_or_known_default();
+            let allowed_is_default_port = matches!(allowed_port, Some(80 | 443));
+            (allowed_is_default_port && candidate_is_default_port)
+                || allowed_port == candidate_port
+        })
     }
 
     pub fn clear(&self) {
@@ -1587,7 +1750,8 @@ fn cancel_pending_main_window_hide(app: &AppHandle) {
     }
 }
 
-fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow) {
+fn hide_main_window_safely(app: &AppHandle, win: &Window) {
+    hide_web_preview_webview(app);
     #[cfg(target_os = "macos")]
     {
         let is_fullscreen = win.is_fullscreen().unwrap_or(false);
@@ -1616,7 +1780,7 @@ fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow) {
                         })
                         .unwrap_or((seq, false));
                     let still_fullscreen = app_handle
-                        .get_webview_window(&label)
+                        .get_window(&label)
                         .map(|w| w.is_fullscreen().unwrap_or(true))
                         .unwrap_or(true);
                     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1647,7 +1811,7 @@ fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow) {
                             )
                         })
                         .unwrap_or((seq, false));
-                    if let Some(target_win) = app_for_main.get_webview_window(&label_for_main) {
+                    if let Some(target_win) = app_for_main.get_window(&label_for_main) {
                         let still_fullscreen = target_win.is_fullscreen().unwrap_or(true);
                         if should_commit_deferred_hide(
                             seq,
@@ -1663,37 +1827,36 @@ fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow) {
             return;
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = app;
 
     let _ = win.hide();
 }
 
-fn focus_window_and_webview(win: &WebviewWindow) {
-    cancel_pending_main_window_hide(win.app_handle());
+fn focus_window_and_webview(app: &AppHandle, win: &Window) {
+    cancel_pending_main_window_hide(app);
     let _ = win.unminimize();
     let _ = win.show();
     let _ = win.set_focus();
-    let webview: &tauri::Webview = win.as_ref();
-    let _ = webview.set_focus();
+    if let Some(webview) = app.get_webview(win.label()) {
+        let _ = webview.set_focus();
+    }
 }
 
 fn focus_main_window(app: &AppHandle) {
     cancel_pending_main_window_hide(app);
-    if let Some(win) = app.get_webview_window("main") {
-        focus_window_and_webview(&win);
+    if let Some(win) = app.get_window("main") {
+        focus_window_and_webview(app, &win);
     }
 }
 
 fn emit_native_action(app: &AppHandle, action: &str) {
     focus_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(webview) = app.get_webview("main") {
         let js = build_native_action_dispatch_js(action);
-        let _ = win.eval(&js);
+        let _ = webview.eval(&js);
     }
 }
 
-fn clamp_window_to_monitor_work_area(win: &WebviewWindow) {
+fn clamp_window_to_monitor_work_area(win: &Window) {
     if win.is_maximized().unwrap_or(false) {
         return;
     }
@@ -1796,6 +1959,426 @@ fn clamp_window_to_monitor_work_area(win: &WebviewWindow) {
     }
 }
 
+/// Sanitizes a host machine name (stripping control chars/whitespace and bounding length).
+pub fn sanitize_hostname(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace() && *c != '/' && *c != '\\')
+        .take(255)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn resolve_local_hostname() -> Option<String> {
+    static CACHED_HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+    CACHED_HOSTNAME
+        .get_or_init(|| {
+            for key in ["HOSTNAME", "COMPUTERNAME"] {
+                if let Ok(val) = std::env::var(key) {
+                    if let Some(clean) = sanitize_hostname(&val) {
+                        return Some(clean);
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(raw) = fs::read_to_string("/etc/hostname") {
+                if let Some(clean) = sanitize_hostname(&raw) {
+                    return Some(clean);
+                }
+            }
+            #[cfg(unix)]
+            let cmd_bin = if Path::new("/bin/hostname").is_file() {
+                "/bin/hostname"
+            } else {
+                "hostname"
+            };
+            #[cfg(windows)]
+            let cmd_bin = "hostname";
+
+            std::process::Command::new(cmd_bin)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .and_then(|raw| sanitize_hostname(&raw))
+        })
+        .clone()
+}
+
+pub fn normalize_open_file_app(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vscode" => Ok("vscode"),
+        "default" => Ok("default"),
+        other => Err(format!(
+            "Unsupported external app: '{}' (expected 'vscode' or 'default')",
+            other
+        )),
+    }
+}
+
+/// Strictly sanitizes a remote node ID into a single safe directory component (no path traversal).
+pub fn sanitize_remote_preview_node_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.trim().chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let collapsed = out.replace("..", "_");
+    let trimmed = collapsed.trim_matches(|c: char| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "remote-node".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Strictly sanitizes a remote filename into a safe basename with zero path separators,
+/// traversal segments, control bytes, or Windows-disallowed characters.
+pub fn sanitize_remote_preview_filename(raw: &str) -> String {
+    let leaf = raw
+        .trim()
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut cleaned = String::with_capacity(leaf.len().min(128));
+    for ch in leaf.chars() {
+        if ch.is_control()
+            || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        {
+            cleaned.push('_');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_') {
+        return "preview-file".to_string();
+    }
+    const MAX_FILENAME_CHARS: usize = 120;
+    if trimmed.chars().count() <= MAX_FILENAME_CHARS {
+        return trimmed.to_string();
+    }
+    // Preserve file extension when truncating long filenames
+    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 16 {
+            let max_stem = MAX_FILENAME_CHARS.saturating_sub(ext.chars().count() + 1);
+            let short_stem: String = stem.chars().take(max_stem.max(1)).collect();
+            return format!("{}.{}", short_stem, ext);
+        }
+    }
+    trimmed.chars().take(MAX_FILENAME_CHARS).collect()
+}
+
+/// Computes the relative path `remote-preview/<safe_node_id>/<sha256_prefix_8>-<safe_filename>`.
+pub fn build_remote_preview_relative_path(
+    node_id: &str,
+    remote_path: &str,
+    filename: &str,
+) -> PathBuf {
+    let safe_node = sanitize_remote_preview_node_id(node_id);
+    let safe_name = sanitize_remote_preview_filename(filename);
+    let digest = compute_sha256_hex(remote_path.trim().as_bytes());
+    let prefix = &digest[..8];
+    PathBuf::from("remote-preview")
+        .join(safe_node)
+        .join(format!("{}-{}", prefix, safe_name))
+}
+
+/// Decodes a base64 remote preview payload enforcing the strict 25 MiB decoded byte cap.
+pub fn decode_remote_preview_base64(content_base64: &str) -> Result<Vec<u8>, String> {
+    let trimmed = content_base64.trim();
+    let max_encoded_len = ((MAX_REMOTE_PREVIEW_FILE_BYTES + 2) / 3) * 4 + 16;
+    if trimmed.len() > max_encoded_len {
+        return Err("Remote preview file exceeds 25 MiB limit".to_string());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("Invalid base64 payload for remote preview file: {}", e))?;
+    if decoded.len() > MAX_REMOTE_PREVIEW_FILE_BYTES {
+        return Err(format!(
+            "Remote preview file exceeds 25 MiB limit ({} bytes)",
+            decoded.len()
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Writes a decoded remote preview copy strictly inside `<cache_root>/remote-preview/<safe_node_id>/`.
+pub fn write_remote_preview_file_in(
+    cache_root: &Path,
+    node_id: &str,
+    remote_path: &str,
+    filename: &str,
+    content_base64: &str,
+) -> Result<PathBuf, String> {
+    let bytes = decode_remote_preview_base64(content_base64)?;
+    let rel = build_remote_preview_relative_path(node_id, remote_path, filename);
+    let preview_root = cache_root.join("remote-preview");
+    fs::create_dir_all(&preview_root)
+        .map_err(|e| format!("Failed to create remote-preview cache directory: {}", e))?;
+    let target = cache_root.join(&rel);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create remote-preview node cache directory: {}", e))?;
+    }
+    fs::write(&target, &bytes)
+        .map_err(|e| format!("Failed to write remote preview copy: {}", e))?;
+
+    let canon_root = fs::canonicalize(&preview_root)
+        .map_err(|e| format!("Failed to canonicalize remote-preview root: {}", e))?;
+    let canon_target = fs::canonicalize(&target)
+        .map_err(|e| format!("Failed to canonicalize remote preview file: {}", e))?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        let _ = fs::remove_file(&target);
+        return Err("Refused to write remote preview file outside cache root".to_string());
+    }
+    Ok(canon_target)
+}
+
+/// Builds argv entries for launching VS Code with optional `--goto path:line(:column)`.
+pub fn build_vscode_goto_args(
+    path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Vec<String> {
+    if let Some(l) = line.filter(|&n| n >= 1) {
+        let target = match column.filter(|&c| c >= 1) {
+            Some(c) => format!("{}:{}:{}", path, l, c),
+            None => format!("{}:{}", path, l),
+        };
+        vec!["--goto".to_string(), target]
+    } else {
+        vec![path.to_string()]
+    }
+}
+
+fn find_local_executable_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_local_vscode_command() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(on_path) = find_local_executable_on_path("code") {
+            return Some(on_path);
+        }
+        let mut candidates = vec![
+            PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+            PathBuf::from("/opt/homebrew/bin/code"),
+            PathBuf::from("/usr/local/bin/code"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                candidates.push(
+                    PathBuf::from(trimmed)
+                        .join("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+                );
+            }
+        }
+        return candidates.into_iter().find(|p| p.is_file());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        for env_key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let trimmed = base.trim();
+                if !trimmed.is_empty() {
+                    if env_key == "LOCALAPPDATA" {
+                        candidates.push(
+                            PathBuf::from(trimmed)
+                                .join("Programs")
+                                .join("Microsoft VS Code")
+                                .join("Code.exe"),
+                        );
+                    } else {
+                        candidates.push(
+                            PathBuf::from(trimmed)
+                                .join("Microsoft VS Code")
+                                .join("Code.exe"),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+        return find_local_executable_on_path("Code.exe")
+            .or_else(|| find_local_executable_on_path("code.cmd"))
+            .or_else(|| find_local_executable_on_path("code"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(on_path) = find_local_executable_on_path("code") {
+            return Some(on_path);
+        }
+        [
+            PathBuf::from("/usr/bin/code"),
+            PathBuf::from("/usr/local/bin/code"),
+            PathBuf::from("/snap/bin/code"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
+}
+
+fn launch_local_file_in_app_blocking(
+    raw_path: &Path,
+    app: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<LocalFileOpenResult, String> {
+    let normalized_app = normalize_open_file_app(app)?;
+    let meta = match fs::metadata(raw_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalFileOpenResult {
+                ok: false,
+                opened: false,
+                path: raw_path.to_string_lossy().into_owned(),
+                app: normalized_app.to_string(),
+                command: None,
+                reason: Some("FILE_NOT_FOUND".to_string()),
+                message: Some(format!("本机未找到文件：{}", raw_path.display())),
+            });
+        }
+        Err(err) => {
+            return Err(format!("无法检查本地文件 {}: {}", raw_path.display(), err));
+        }
+    };
+    if !meta.is_file() {
+        return Err(format!("目标路径不是常规文件：{}", raw_path.display()));
+    }
+
+    let resolved_path = fs::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
+    let path_str = resolved_path.to_string_lossy().into_owned();
+
+    let (cmd_program, cmd_args): (PathBuf, Vec<String>) = if normalized_app == "vscode" {
+        if let Some(code_exe) = resolve_local_vscode_command() {
+            (code_exe, build_vscode_goto_args(&path_str, line, column))
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let open_bin = if Path::new("/usr/bin/open").is_file() {
+                    PathBuf::from("/usr/bin/open")
+                } else {
+                    find_local_executable_on_path("open").unwrap_or_else(|| PathBuf::from("open"))
+                };
+                (
+                    open_bin,
+                    vec![
+                        "-a".to_string(),
+                        "Visual Studio Code".to_string(),
+                        path_str.clone(),
+                    ],
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return Ok(LocalFileOpenResult {
+                    ok: false,
+                    opened: false,
+                    path: path_str,
+                    app: normalized_app.to_string(),
+                    command: None,
+                    reason: Some("APP_NOT_FOUND".to_string()),
+                    message: Some("未在本机找到 VS Code（code CLI），请先安装或使用系统默认应用打开".to_string()),
+                });
+            }
+        }
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            let open_bin = if Path::new("/usr/bin/open").is_file() {
+                PathBuf::from("/usr/bin/open")
+            } else {
+                find_local_executable_on_path("open").unwrap_or_else(|| PathBuf::from("open"))
+            };
+            (open_bin, vec![path_str.clone()])
+        }
+        #[cfg(target_os = "windows")]
+        {
+            (
+                PathBuf::from("rundll32.exe"),
+                vec!["url.dll,FileProtocolHandler".to_string(), path_str.clone()],
+            )
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let Some(xdg_open) = find_local_executable_on_path("xdg-open").or_else(|| {
+                let p = PathBuf::from("/usr/bin/xdg-open");
+                p.is_file().then_some(p)
+            }) else {
+                return Ok(LocalFileOpenResult {
+                    ok: false,
+                    opened: false,
+                    path: path_str,
+                    app: normalized_app.to_string(),
+                    command: None,
+                    reason: Some("APP_NOT_FOUND".to_string()),
+                    message: Some("未在本机找到 xdg-open，请复制路径手动打开".to_string()),
+                });
+            };
+            (xdg_open, vec![path_str.clone()])
+        }
+    };
+
+    let cmd_display = cmd_program.to_string_lossy().into_owned();
+    let mut command = std::process::Command::new(&cmd_program);
+    command
+        .args(&cmd_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    match command.spawn() {
+        Ok(_child) => Ok(LocalFileOpenResult {
+            ok: true,
+            opened: true,
+            path: path_str,
+            app: normalized_app.to_string(),
+            command: Some(cmd_display),
+            reason: None,
+            message: None,
+        }),
+        Err(err) => Ok(LocalFileOpenResult {
+            ok: false,
+            opened: false,
+            path: path_str,
+            app: normalized_app.to_string(),
+            command: Some(cmd_display),
+            reason: Some("SPAWN_FAILED".to_string()),
+            message: Some(format!("启动本地应用失败：{}", err)),
+        }),
+    }
+}
+
 #[tauri::command]
 fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
     let profile = state
@@ -1818,6 +2401,7 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
 
     DesktopRuntimeInfo {
         platform: std::env::consts::OS.to_string(),
+        hostname: resolve_local_hostname(),
         profile,
         tauri_version: env!("CARGO_PKG_VERSION").to_string(),
         hub_url,
@@ -1825,6 +2409,68 @@ fn get_desktop_info(state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
         available_profiles,
         overlay_titlebar: cfg!(target_os = "macos"),
     }
+}
+
+#[tauri::command]
+async fn open_local_file_in_app(
+    caller: Webview,
+    path: String,
+    app: String,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<LocalFileOpenResult, String> {
+    if caller.label() != "main" {
+        return Err(
+            "open_local_file_in_app may only be invoked from the main cockpit webview".to_string(),
+        );
+    }
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid local file path".to_string());
+    }
+    let normalized_app = normalize_open_file_app(&app)?.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        launch_local_file_in_app_blocking(Path::new(&trimmed), &normalized_app, line, column)
+    })
+    .await
+    .map_err(|e| format!("Failed to run local file open task: {}", e))?
+}
+
+#[tauri::command]
+async fn save_and_open_remote_preview_file(
+    app_handle: AppHandle,
+    caller: Webview,
+    node_id: String,
+    remote_path: String,
+    filename: String,
+    content_base64: String,
+    app: String,
+    line: Option<u32>,
+    column: Option<u32>,
+) -> Result<LocalFileOpenResult, String> {
+    if caller.label() != "main" {
+        return Err(
+            "save_and_open_remote_preview_file may only be invoked from the main cockpit webview"
+                .to_string(),
+        );
+    }
+    let normalized_app = normalize_open_file_app(&app)?.to_string();
+    let cache_root = app_handle
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("dev.nous.cockpit"));
+    tauri::async_runtime::spawn_blocking(move || {
+        let local_copy = write_remote_preview_file_in(
+            &cache_root,
+            &node_id,
+            &remote_path,
+            &filename,
+            &content_base64,
+        )?;
+        launch_local_file_in_app_blocking(&local_copy, &normalized_app, line, column)
+    })
+    .await
+    .map_err(|e| format!("Failed to save and open remote preview file: {}", e))?
 }
 
 #[tauri::command]
@@ -1864,7 +2510,7 @@ fn set_tray_status(app: AppHandle, status: String, tooltip: String) -> Result<()
 
 #[tauri::command]
 fn toggle_main_window(app: AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let visible = win.is_visible().unwrap_or(true);
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
@@ -1874,8 +2520,9 @@ fn toggle_main_window(app: AppHandle) -> Result<(), String> {
             let _ = win.unminimize();
             win.show().map_err(|e| e.to_string())?;
             win.set_focus().map_err(|e| e.to_string())?;
-            let webview: &tauri::Webview = win.as_ref();
-            let _ = webview.set_focus();
+            if let Some(webview) = app.get_webview("main") {
+                let _ = webview.set_focus();
+            }
         }
     }
     Ok(())
@@ -1904,6 +2551,139 @@ fn allow_web_preview_url(state: State<'_, DesktopState>, url: String) -> Result<
 #[tauri::command]
 fn clear_web_preview_allowlist(state: State<'_, DesktopState>) -> Result<(), String> {
     state.web_preview_allowlist.clear();
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_preview_open(
+    app: AppHandle,
+    caller: Webview,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err("web_preview_open may only be invoked from the main cockpit webview".to_string());
+    }
+    let parsed_url = validate_web_preview_child_url(&url)?;
+    let bounds = validate_and_clamp_web_preview_bounds(x, y, width, height)?;
+
+    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+        let _ = child.set_position(LogicalPosition::new(bounds.x, bounds.y));
+        let _ = child.set_size(LogicalSize::new(bounds.width, bounds.height));
+        child.navigate(parsed_url).map_err(|e| e.to_string())?;
+        let _ = child.show();
+        return Ok(());
+    }
+
+    let main_window = app
+        .get_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+
+    let app_for_nav = app.clone();
+    let app_for_load = app.clone();
+    let app_for_new_win = app.clone();
+
+    let builder = WebviewBuilder::new(WEB_PREVIEW_WEBVIEW_LABEL, WebviewUrl::External(parsed_url))
+        .on_navigation(move |nav_url| {
+            if is_allowed_external_url(nav_url.as_str()) {
+                emit_web_preview_nav(&app_for_nav, nav_url.as_str());
+                true
+            } else {
+                false
+            }
+        })
+        .on_page_load(move |_wv, payload| {
+            let page_url = payload.url();
+            if is_allowed_external_url(page_url.as_str())
+                && matches!(payload.event(), PageLoadEvent::Started | PageLoadEvent::Finished)
+            {
+                emit_web_preview_nav(&app_for_load, page_url.as_str());
+            }
+        })
+        .on_new_window(move |popup_url, _features| {
+            if is_allowed_external_url(popup_url.as_str()) {
+                let _ = app_for_new_win
+                    .opener()
+                    .open_url(popup_url.as_str(), None::<&str>);
+            }
+            NewWindowResponse::Deny
+        });
+
+    main_window
+        .add_child(
+            builder,
+            LogicalPosition::new(bounds.x, bounds.y),
+            LogicalSize::new(bounds.width, bounds.height),
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_preview_set_bounds(
+    app: AppHandle,
+    caller: Webview,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err(
+            "web_preview_set_bounds may only be invoked from the main cockpit webview".to_string(),
+        );
+    }
+    let bounds = validate_and_clamp_web_preview_bounds(x, y, width, height)?;
+    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+        if visible {
+            child
+                .set_position(LogicalPosition::new(bounds.x, bounds.y))
+                .map_err(|e| e.to_string())?;
+            child
+                .set_size(LogicalSize::new(bounds.width, bounds.height))
+                .map_err(|e| e.to_string())?;
+            child.show().map_err(|e| e.to_string())?;
+        } else {
+            let _ = child.hide();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_preview_navigate(
+    app: AppHandle,
+    caller: Webview,
+    action: String,
+) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err(
+            "web_preview_navigate may only be invoked from the main cockpit webview".to_string(),
+        );
+    }
+    let js = web_preview_navigate_js(&action)?;
+    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+        child.eval(js).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn web_preview_close(app: AppHandle, caller: Webview) -> Result<(), String> {
+    if caller.label() != "main" {
+        return Err(
+            "web_preview_close may only be invoked from the main cockpit webview".to_string(),
+        );
+    }
+    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+        let _ = child.hide();
+        let _ = child.close();
+    }
     Ok(())
 }
 
@@ -1996,7 +2776,7 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
         "dark" => Some(Theme::Dark),
         _ => None,
     };
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let _ = win.set_theme(parsed);
         #[cfg(target_os = "windows")]
         if let Some(resolved) = parsed {
@@ -2007,7 +2787,7 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_window_theme_chrome(window: WebviewWindow, dark: bool) -> Result<(), String> {
+fn set_window_theme_chrome(window: Window, dark: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         apply_windows_dwm_theme_chrome(&window, dark)
@@ -2061,7 +2841,7 @@ fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
     if trimmed.is_empty() {
         return Ok(());
     }
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         win.set_title(trimmed).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -2070,7 +2850,7 @@ fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
 #[tauri::command]
 fn set_badge_count(app: AppHandle, count: Option<i64>) -> Result<(), String> {
     let normalized = count.filter(|&n| n > 0);
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let _ = win.set_badge_count(normalized);
         #[cfg(target_os = "windows")]
         {
@@ -2247,7 +3027,7 @@ async fn install_update_impl(
         .download_and_install(
             move |chunk_length, content_length| {
                 if !started.swap(true, Ordering::SeqCst) {
-                    if let Some(win) = app_for_chunk.get_webview_window("main") {
+                    if let Some(win) = app_for_chunk.get_webview("main") {
                         let js = build_update_progress_dispatch_js(&serde_json::json!({
                             "event": "Started",
                             "contentLength": content_length,
@@ -2261,7 +3041,7 @@ async fn install_update_impl(
                 let progress_pct = content_length
                     .filter(|&cl| cl > 0)
                     .map(|cl| ((total_dl.saturating_mul(100)) / cl).min(100));
-                if let Some(win) = app_for_chunk.get_webview_window("main") {
+                if let Some(win) = app_for_chunk.get_webview("main") {
                     let js = build_update_progress_dispatch_js(&serde_json::json!({
                         "event": "Progress",
                         "contentLength": content_length,
@@ -2273,7 +3053,7 @@ async fn install_update_impl(
                 }
             },
             move || {
-                if let Some(win) = app_for_finish.get_webview_window("main") {
+                if let Some(win) = app_for_finish.get_webview("main") {
                     let js = build_update_progress_dispatch_js(&serde_json::json!({
                         "event": "Finished",
                         "progressPct": 100,
@@ -2698,7 +3478,7 @@ fn build_nous_app_http_response(
 }
 
 fn is_main_window_on_nous_app(app: &AppHandle) -> Option<bool> {
-    app.get_webview_window("main")
+    app.get_webview("main")
         .and_then(|win| win.url().ok())
         .map(|url| is_nous_app_origin_url(&url))
 }
@@ -2707,7 +3487,7 @@ fn navigate_main_window_to_url(app: &AppHandle, target_url: &str, reload_if_same
     let Ok(parsed) = Url::parse(target_url) else {
         return;
     };
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_webview("main") {
         if reload_if_same_origin
             && win
                 .url()
@@ -2903,17 +3683,17 @@ fn switch_profile(app: &AppHandle, profile: &str) {
         }
     }
     focus_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(webview) = app.get_webview("main") {
         let js = build_profile_switch_dispatch_js(profile, &hub_url);
-        let _ = win.eval(&js);
+        let _ = webview.eval(&js);
     }
 }
 
 fn trigger_update_check(app: &AppHandle) {
     focus_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(webview) = app.get_webview("main") {
         let js = build_check_updates_dispatch_js();
-        let _ = win.eval(&js);
+        let _ = webview.eval(&js);
     }
 }
 
@@ -3080,13 +3860,13 @@ fn request_app_quit(app: &AppHandle) {
         app.exit(0);
         return;
     }
-    if let Some(win) = app.get_webview_window("main") {
-        focus_window_and_webview(&win);
+    if let (Some(win), Some(webview)) = (app.get_window("main"), app.get_webview("main")) {
+        focus_window_and_webview(app, &win);
         let request_id = app
             .try_state::<QuitGuardState>()
             .map(|guard| guard.begin_request());
         let js = build_native_action_dispatch_js("quit-requested");
-        if win.eval(&js).is_ok() {
+        if webview.eval(&js).is_ok() {
             if let Some(pending_id) = request_id {
                 let app_handle = app.clone();
                 std::thread::spawn(move || {
@@ -3220,6 +4000,12 @@ pub fn run() {
             open_external_url,
             allow_web_preview_url,
             clear_web_preview_allowlist,
+            web_preview_open,
+            web_preview_set_bounds,
+            web_preview_navigate,
+            web_preview_close,
+            open_local_file_in_app,
+            save_and_open_remote_preview_file,
             save_hub_credential,
             load_hub_credential,
             delete_hub_credential,
@@ -3348,7 +4134,10 @@ pub fn run() {
 
             // Clamp initial/restored window safely inside the active monitor's usable work area
             // (prevents Windows 1279x727 taskbar clipping and off-screen restores).
-            clamp_window_to_monitor_work_area(&main_win);
+            let _ = main_win;
+            if let Some(main_window) = app.get_window("main") {
+                clamp_window_to_monitor_work_area(&main_window);
+            }
 
             // Attach full localized macOS application menu bar (Windows/Linux keep clean frameless
             // topbar without a light-mode native Win32/GTK menu strip).
@@ -3395,8 +4184,7 @@ pub fn run() {
             // so global shortcuts (`Ctrl+K`, `Ctrl+B`, `Ctrl+,`) fire on the first keypress.
             #[cfg(target_os = "windows")]
             WindowEvent::Focused(true) => {
-                if let Some(webview_win) = window.app_handle().get_webview_window(window.label()) {
-                    let webview: &tauri::Webview = webview_win.as_ref();
+                if let Some(webview) = window.app_handle().get_webview(window.label()) {
                     let _ = webview.set_focus();
                 }
             }
@@ -3409,7 +4197,7 @@ pub fn run() {
                     .map(|s| !s.drag_hover_active.swap(true, Ordering::SeqCst))
                     .unwrap_or(true);
                 if should_emit {
-                    if let Some(webview) = app.get_webview_window(window.label()) {
+                    if let Some(webview) = app.get_webview(window.label()) {
                         let _ = webview.eval(&build_drag_hover_dispatch_js(true));
                     }
                 }
@@ -3421,7 +4209,7 @@ pub fn run() {
                     .map(|s| s.drag_hover_active.swap(false, Ordering::SeqCst))
                     .unwrap_or(true);
                 if should_emit {
-                    if let Some(webview) = app.get_webview_window(window.label()) {
+                    if let Some(webview) = app.get_webview(window.label()) {
                         let _ = webview.eval(&build_drag_hover_dispatch_js(false));
                     }
                 }
@@ -3431,7 +4219,7 @@ pub fn run() {
                 let app = window.app_handle();
                 if let Some(state) = app.try_state::<DesktopState>() {
                     if state.drag_hover_active.swap(false, Ordering::SeqCst) {
-                        if let Some(webview) = app.get_webview_window(window.label()) {
+                        if let Some(webview) = app.get_webview(window.label()) {
                             let _ = webview.eval(&build_drag_hover_dispatch_js(false));
                         }
                     }
@@ -3442,7 +4230,7 @@ pub fn run() {
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
                 if !abs_paths.is_empty() {
-                    if let Some(webview) = app.get_webview_window(window.label()) {
+                    if let Some(webview) = app.get_webview(window.label()) {
                         let js = build_file_drop_dispatch_js(&abs_paths);
                         let _ = webview.eval(&js);
                     }
@@ -3451,16 +4239,13 @@ pub fn run() {
             // Hide to tray on close unless confirmed quit or NOUS_QUIT_ON_CLOSE=1
             WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle();
+                hide_web_preview_webview(app);
                 let quitting = app
                     .try_state::<DesktopState>()
                     .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
                 if !quitting && std::env::var("NOUS_QUIT_ON_CLOSE").as_deref() != Ok("1") {
                     api.prevent_close();
-                    if let Some(webview_win) = app.get_webview_window(window.label()) {
-                        hide_main_window_safely(app, &webview_win);
-                    } else {
-                        let _ = window.hide();
-                    }
+                    hide_main_window_safely(app, window);
                 }
             }
             _ => {}
@@ -4736,5 +5521,180 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validates_and_clamps_native_web_preview_bounds_and_child_urls() {
+        // Bounds clamping & NaN/Inf rejection
+        let clamped = validate_and_clamp_web_preview_bounds(-20.0, -5.0, 0.0, -100.0).unwrap();
+        assert_eq!(
+            clamped,
+            WebPreviewBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }
+        );
+
+        let normal = validate_and_clamp_web_preview_bounds(420.5, 48.0, 640.0, 780.0).unwrap();
+        assert_eq!(
+            normal,
+            WebPreviewBounds {
+                x: 420.5,
+                y: 48.0,
+                width: 640.0,
+                height: 780.0,
+            }
+        );
+
+        let huge = validate_and_clamp_web_preview_bounds(99_999.0, 99_999.0, 99_999.0, 99_999.0).unwrap();
+        assert_eq!(huge.x, WEB_PREVIEW_MAX_COORD);
+        assert_eq!(huge.width, WEB_PREVIEW_MAX_COORD);
+
+        assert!(validate_and_clamp_web_preview_bounds(f64::NAN, 0.0, 100.0, 100.0).is_err());
+        assert!(validate_and_clamp_web_preview_bounds(0.0, f64::INFINITY, 100.0, 100.0).is_err());
+
+        // URL gating for child webview
+        assert!(validate_web_preview_child_url("https://github.com/dawnforge2026/nous").is_ok());
+        assert!(validate_web_preview_child_url("http://127.0.0.1:5173/preview").is_ok());
+        for blocked in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "about:blank",
+            "tauri://localhost/",
+            "nous-app://localhost/",
+            "nous-visual://localhost/abc",
+            "http://tauri.localhost/",
+            "http://nous-app.localhost/",
+            "http://nous-visual.localhost/abc",
+        ] {
+            assert!(
+                validate_web_preview_child_url(blocked).is_err(),
+                "expected child web preview URL gating to reject {}",
+                blocked
+            );
+        }
+
+        // Navigation action mapping
+        assert_eq!(web_preview_navigate_js("back").unwrap(), "window.history.back();");
+        assert_eq!(
+            web_preview_navigate_js("forward").unwrap(),
+            "window.history.forward();"
+        );
+        assert_eq!(
+            web_preview_navigate_js("reload").unwrap(),
+            "window.location.reload();"
+        );
+        assert!(web_preview_navigate_js("eval('evil')").is_err());
+
+        // Dispatch JS encodes event name & URL safely
+        let nav_js = build_web_preview_nav_dispatch_js("https://www.example.com/docs?q=1&b='2'");
+        assert!(nav_js.contains("nous://web-preview-nav"));
+        assert!(nav_js.contains("https://www.example.com/docs?q=1&b='2'"));
+    }
+
+    #[test]
+    fn web_preview_allowlist_permits_same_registrable_host_redirects_safely() {
+        let list = WebPreviewAllowlist::new();
+        list.allow_url("http://example.com/start").unwrap();
+
+        // Same registrable domain redirect (www + http -> https) is permitted
+        assert!(list.is_allowed_url(&Url::parse("https://www.example.com/start").unwrap()));
+        assert!(list.is_allowed_url(&Url::parse("https://docs.example.com/guide").unwrap()));
+
+        // Different domains and spoofed suffixes are rejected
+        assert!(!list.is_allowed_url(&Url::parse("https://evil-example.com/").unwrap()));
+        assert!(!list.is_allowed_url(&Url::parse("https://other.org/").unwrap()));
+
+        // Multi-part public suffix (co.uk) prevents sibling domain confusion
+        list.allow_url("https://alpha.co.uk/").unwrap();
+        assert!(list.is_allowed_url(&Url::parse("https://www.alpha.co.uk/docs").unwrap()));
+        assert!(!list.is_allowed_url(&Url::parse("https://beta.co.uk/").unwrap()));
+
+        // Loopback/IP ports stay strictly isolated
+        list.allow_url("http://127.0.0.1:5173/").unwrap();
+        assert!(list.is_allowed_url(&Url::parse("http://127.0.0.1:5173/page").unwrap()));
+        assert!(!list.is_allowed_url(&Url::parse("http://127.0.0.1:8787/").unwrap()));
+    }
+
+    #[test]
+    fn sanitizes_remote_preview_paths_enforces_25mib_cap_and_builds_vscode_goto_args() {
+        // Hostname sanitizer
+        assert_eq!(
+            sanitize_hostname("  MacBook-Pro.local \n").as_deref(),
+            Some("MacBook-Pro.local")
+        );
+        assert_eq!(sanitize_hostname("   \n\t "), None);
+
+        // Node ID & filename traversal / illegal-char sanitization
+        assert_eq!(sanitize_remote_preview_node_id("../../etc/passwd"), "etc_passwd");
+        assert_eq!(sanitize_remote_preview_node_id(".."), "remote-node");
+        assert_eq!(sanitize_remote_preview_node_id("node-linux_01"), "node-linux_01");
+
+        assert_eq!(
+            sanitize_remote_preview_filename("../../secret/../../report.pdf"),
+            "report.pdf"
+        );
+        assert_eq!(
+            sanitize_remote_preview_filename(r"C:\Users\dev\a<b>c:d.md"),
+            "a_b_c_d.md"
+        );
+        assert_eq!(sanitize_remote_preview_filename("..."), "preview-file");
+        assert_eq!(sanitize_remote_preview_filename("设计文档.md"), "设计文档.md");
+
+        // Relative path stays cleanly under remote-preview/<safe_node>/<sha8>-<safe_file>
+        let rel = build_remote_preview_relative_path(
+            "../node-prod",
+            "/srv/app/README.md",
+            "../../README.md",
+        );
+        let rel_str = rel.to_string_lossy();
+        assert!(rel_str.starts_with("remote-preview"));
+        assert!(!rel_str.contains(".."));
+        assert!(rel_str.ends_with("-README.md"));
+
+        // Actual cache write + containment verification
+        let cache_dir = make_temp_dir("remote-preview-cache");
+        let payload = b"# Remote Preview\nhello world\n";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+        let written = write_remote_preview_file_in(
+            &cache_dir,
+            "../linux-node",
+            "/workspace/docs/guide.md",
+            "../../guide.md",
+            &b64,
+        )
+        .expect("valid remote preview write should succeed");
+        assert!(written.is_file());
+        assert_eq!(fs::read(&written).unwrap(), payload);
+        let canon_preview_root = fs::canonicalize(cache_dir.join("remote-preview")).unwrap();
+        assert!(written.starts_with(&canon_preview_root));
+
+        // Invalid base64 rejected
+        assert!(decode_remote_preview_base64("!!!not-valid-base64!!!").is_err());
+
+        // > 25 MiB decoded payload rejected cleanly
+        let oversized_b64 = "A".repeat(((MAX_REMOTE_PREVIEW_FILE_BYTES + 3) / 3) * 4 + 32);
+        let size_err = decode_remote_preview_base64(&oversized_b64)
+            .expect_err("payload > 25 MiB must be rejected");
+        assert!(size_err.contains("25 MiB"));
+
+        // VS Code --goto args
+        assert_eq!(
+            build_vscode_goto_args("/tmp/a.ts", Some(42), None),
+            vec!["--goto", "/tmp/a.ts:42"]
+        );
+        assert_eq!(
+            build_vscode_goto_args("/tmp/a.ts", Some(42), Some(7)),
+            vec!["--goto", "/tmp/a.ts:42:7"]
+        );
+        assert_eq!(
+            build_vscode_goto_args("/tmp/a.ts", None, None),
+            vec!["/tmp/a.ts"]
+        );
+
+        let _ = fs::remove_dir_all(cache_dir);
     }
 }

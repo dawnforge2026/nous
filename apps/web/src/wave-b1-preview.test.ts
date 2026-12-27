@@ -22,8 +22,12 @@ import {
   parseClickableFileRef,
 } from "./components/MarkdownRenderer.js";
 import {
+  arrayBufferToBase64,
   buildBreadcrumbSegments,
   InspectorFilesPane,
+  isLocalDesktopNode,
+  MAX_LOCAL_REMOTE_PREVIEW_BYTES,
+  normalizeDesktopPlatform,
   normalizeLineHighlightRange,
   resolveInitialMarkdownViewMode,
   upsertRecentPreviewFiles,
@@ -35,10 +39,12 @@ import {
   currentWebPreviewUrl,
   goBackWebPreviewHistory,
   goForwardWebPreviewHistory,
+  hasVisibleOverlayInDocument,
   InspectorWebPreviewPane,
   pushWebPreviewHistory,
   validateWebPreviewUrl,
   WEB_PREVIEW_IFRAME_SANDBOX,
+  WEB_PREVIEW_OVERLAY_SELECTOR,
 } from "./components/inspector/InspectorWebPreviewPane.js";
 import { RightInspector } from "./components/RightInspector.js";
 
@@ -340,5 +346,82 @@ describe("@nous/web Wave B1: Universal File Preview & Built-in Webpage Preview T
     );
     expect(inspectorHtml).toContain("网页预览");
     expect(inspectorHtml).toContain("文件");
+  });
+
+  it("supports Tauri native child webview overlay occlusion detection and local-vs-remote desktop file open helpers", () => {
+    // Overlay occlusion selector covers dialogs, menus, poppers, and Needs You drawer backdrop
+    expect(WEB_PREVIEW_OVERLAY_SELECTOR).toContain('[role="dialog"]');
+    expect(WEB_PREVIEW_OVERLAY_SELECTOR).toContain('[role="menu"]');
+    expect(WEB_PREVIEW_OVERLAY_SELECTOR).toContain('[data-testid="needs-you-drawer-backdrop"]');
+    expect(WEB_PREVIEW_OVERLAY_SELECTOR).toContain('[data-state="open"][data-radix-popper-content-wrapper]');
+
+    // Ignores inspector's own ancestor wrapper while detecting sibling dialogs/menus
+    const hostEl = { id: "host" } as unknown as Element;
+    const ancestorInspectorDialog = {
+      contains: (node: Node | null) => node === (hostEl as unknown as Node),
+      getAttribute: () => null,
+      hidden: false,
+      style: {},
+    } as unknown as Element;
+    const modalDialog = {
+      contains: () => false,
+      getAttribute: (name: string) => (name === "data-state" ? "open" : null),
+      hidden: false,
+      style: {},
+    } as unknown as Element;
+    const closedDialog = {
+      contains: () => false,
+      getAttribute: (name: string) => (name === "data-state" ? "closed" : null),
+      hidden: false,
+      style: {},
+    } as unknown as Element;
+
+    expect(
+      hasVisibleOverlayInDocument(
+        { querySelectorAll: () => [ancestorInspectorDialog] } as unknown as Document,
+        hostEl,
+      ),
+    ).toBe(false);
+    expect(
+      hasVisibleOverlayInDocument(
+        { querySelectorAll: () => [ancestorInspectorDialog, closedDialog] } as unknown as Document,
+        hostEl,
+      ),
+    ).toBe(false);
+    expect(
+      hasVisibleOverlayInDocument(
+        { querySelectorAll: () => [ancestorInspectorDialog, modalDialog] } as unknown as Document,
+        hostEl,
+      ),
+    ).toBe(true);
+
+    // Local-vs-remote desktop node matching
+    expect(normalizeDesktopPlatform("macos")).toBe("darwin");
+    expect(normalizeDesktopPlatform("windows")).toBe("win32");
+    expect(normalizeDesktopPlatform("linux")).toBe("linux");
+
+    expect(
+      isLocalDesktopNode(
+        { platform: "macos", hostname: "MacBook-Pro.local" },
+        { id: "node-mac", name: "macbook-pro", platform: "darwin" },
+      ),
+    ).toBe(true);
+    expect(
+      isLocalDesktopNode(
+        { platform: "macos", hostname: "MacBook-Pro.local" },
+        { id: "node-linux", name: "macbook-pro", platform: "linux" },
+      ),
+    ).toBe(false);
+    expect(
+      isLocalDesktopNode(
+        { platform: "macos", hostname: "MacBook-Pro.local" },
+        { id: "node-other", name: "remote-mac", platform: "darwin" },
+      ),
+    ).toBe(false);
+
+    // Chunked base64 helper & 25 MiB cap constant
+    expect(MAX_LOCAL_REMOTE_PREVIEW_BYTES).toBe(25 * 1024 * 1024);
+    const bytes = new TextEncoder().encode("hello-nous-remote-file");
+    expect(arrayBufferToBase64(bytes.buffer)).toBe(Buffer.from(bytes).toString("base64"));
   });
 });
