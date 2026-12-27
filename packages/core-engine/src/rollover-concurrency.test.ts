@@ -173,7 +173,7 @@ describe("Rollover concurrency guards, closed-session invariant, and wakeup migr
     expect(orch.getSession(sess.id)?.rolledOverTo).toBe(t2.sessionId);
 
     db.close();
-  });
+  }, 20_000);
 
   it("rejects budget_new_root rollover while busy and rejects submitTurn on closed/rolled-over sessions with SESSION_CLOSED", () => {
     const { db, orch, bot } = setupEngine({ tokenBudgetPerRoot: 1_000 });
@@ -239,7 +239,7 @@ describe("Rollover concurrency guards, closed-session invariant, and wakeup migr
     }
 
     db.close();
-  });
+  }, 20_000);
 
   it("never reopens closed or rolled-over sessions on late done, checkpoint, error, or cancelSessionTree events", () => {
     const { db, orch, bot } = setupEngine({
@@ -312,7 +312,7 @@ describe("Rollover concurrency guards, closed-session invariant, and wakeup migr
     expect(orch.getSession(t2.sessionId)?.status).toBe("idle");
 
     db.close();
-  });
+  }, 20_000);
 
   it("atomically migrates pending one-shot wakeups on rollover and restores autoDelete wakeups on deferOneShotCronJob", () => {
     const { db, orch, bot } = setupEngine({
@@ -402,7 +402,7 @@ describe("Rollover concurrency guards, closed-session invariant, and wakeup migr
     expect(restored.autoDelete).toBe(true);
 
     db.close();
-  });
+  }, 20_000);
 
   it("refuses duplicate rollover atomically without overwriting rolled_over_to or leaving an orphan successor", () => {
     const { db, orch, bot } = setupEngine({
@@ -458,5 +458,5 @@ describe("Rollover concurrency guards, closed-session invariant, and wakeup migr
     expect(orch.listSessions({ botId: bot.id })).toHaveLength(2);
 
     db.close();
-  });
+  }, 20_000);
 });

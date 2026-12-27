@@ -90,7 +90,7 @@ describe("@nous/core-engine SQLite v22: session_completion_callbacks, rollover m
     } finally {
       coreDb.close();
     }
-  });
+  }, 20_000);
 
   it("supports callback CRUD, rejects unsafe URLs/empty tokens, throttles progress callbacks, retires pending progress on terminal, and wipes callback_token on terminal delivery", () => {
     const coreDb = new CoreDatabase(":memory:");

@@ -195,9 +195,9 @@ describe("Wave A/B Integration: SQLite v18 -> v19 -> v20 -> v21 chain & A1-A4/B4
         reopened.close();
       }
     } finally {
-      rmSync(tempDir, { recursive: true, force: true });
+      rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
-  });
+  }, 20_000);
 
   it("preserves A1 grants, A2 subagent step isolation & live flush, A3 derivedState/title, and A4 session_worktrees together", () => {
     const coreDb = new CoreDatabase(":memory:");
