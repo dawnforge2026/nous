@@ -28,7 +28,7 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                // 1. Appearance Picker (System / Light / Dark)
+                // 1. Appearance Picker (System / Light / Dark — borderless row to avoid double-boxed pill)
                 Section(L10n.t("Appearance", "外观")) {
                     Picker(L10n.t("Theme", "主题"), selection: $store.appearanceMode) {
                         ForEach(AppAppearanceMode.allCases) { mode in
@@ -36,6 +36,8 @@ struct SettingsSheetView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     .accessibilityIdentifier("settings-appearance-picker")
                 }
 
@@ -119,7 +121,9 @@ struct SettingsSheetView: View {
                             confirmClearCacheHub = hub
                         } label: {
                             Label(L10n.t("Clear Local Encrypted Cache", "立即清空本地加密缓存"), systemImage: "trash")
+                                .foregroundStyle(NousTheme.danger)
                         }
+                        .tint(NousTheme.danger)
                     }
 
                     // 4. Push Notifications (Self-Hosted Bark + AES-256-CBC Key Reveal & One-Tap Copy)
@@ -181,7 +185,7 @@ struct SettingsSheetView: View {
                                         .font(.caption.weight(.semibold))
                                     }
                                     .buttonStyle(.borderedProminent)
-                                    .tint(copiedBarkEncKey ? NousTheme.ok : NousTheme.accent)
+                                    .tint(copiedBarkEncKey ? NousTheme.okButtonBg : NousTheme.primaryButtonBg)
                                     .controlSize(.mini)
                                     .accessibilityIdentifier("settings-copy-bark-key-button")
                                 }
@@ -204,7 +208,7 @@ struct SettingsSheetView: View {
                                 Task { await savePush() }
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(NousTheme.accent)
+                            .tint(NousTheme.primaryButtonBg)
                             .disabled(isSavingPush || barkEndpoint.trimmingCharacters(in: .whitespaces).isEmpty)
 
                             Spacer()
@@ -299,7 +303,7 @@ struct SettingsSheetView: View {
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(NousTheme.accent)
+                        .tint(NousTheme.primaryButtonBg)
 
                         Spacer()
 

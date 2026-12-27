@@ -95,19 +95,22 @@ struct QRScannerSheetView: View {
                         HStack(spacing: 8) {
                             if isPairing {
                                 ProgressView()
-                                    .tint(.white)
+                                    .tint(NousTheme.primaryButtonFg)
                             } else {
                                 Image(systemName: "link.badge.plus")
                                 Text(L10n.t("Pair Device", "确认配对设备"))
                                     .fontWeight(.semibold)
                             }
                         }
+                        .foregroundStyle(NousTheme.primaryButtonFg)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
+                        .background(
+                            canSubmit ? NousTheme.primaryButtonBg : NousTheme.primaryButtonBg.opacity(0.45),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(NousTheme.accent)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .buttonStyle(.plain)
                     .disabled(!canSubmit)
                     .padding(.horizontal)
                     .padding(.bottom, 16)

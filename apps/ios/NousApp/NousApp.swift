@@ -8,6 +8,7 @@ struct NousApp: App {
 
     private let forcedThemeOverride: ColorScheme?
     private let initialModalRoute: String?
+    private let startConversationAtTop: Bool
 
     init() {
         let args = ProcessInfo.processInfo.arguments
@@ -17,6 +18,7 @@ struct NousApp: App {
         let showcaseConfig = DebugLaunchConfig.parse(arguments: args)
         self.forcedThemeOverride = showcaseConfig.forcedTheme
         self.initialModalRoute = showcaseConfig.modalRoute
+        self.startConversationAtTop = showcaseConfig.startConversationAtTop
 
         if showcaseConfig.isShowcaseEnabled {
             let ephemeralKeychain = KeychainStore(backing: InMemoryKeychainBacking())
@@ -34,6 +36,7 @@ struct NousApp: App {
         #else
         self.forcedThemeOverride = nil
         self.initialModalRoute = nil
+        self.startConversationAtTop = false
         #endif
 
         _store = State(initialValue: MultiHubStore())
@@ -53,7 +56,11 @@ struct NousApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                RootCockpitView(store: store, initialModalRoute: initialModalRoute)
+                RootCockpitView(
+                    store: store,
+                    initialModalRoute: initialModalRoute,
+                    startConversationAtTop: startConversationAtTop
+                )
                     .task {
                         if !store.isShowcaseMode {
                             await store.connectActiveHub()

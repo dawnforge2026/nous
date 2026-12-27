@@ -58,14 +58,19 @@ struct VoiceDispatchOverlay: View {
                                 selectedBotId = bot.id
                             } label: {
                                 HStack(spacing: 6) {
-                                    BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 20)
+                                    BotMonogramAvatar(
+                                        name: bot.name,
+                                        seed: bot.slug,
+                                        size: 20,
+                                        invertedOnAccent: isSelected
+                                    )
                                     Text(bot.name)
                                         .font(.caption.weight(.semibold))
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(isSelected ? NousTheme.accent : NousTheme.surfaceElevated, in: Capsule())
-                                .foregroundStyle(isSelected ? .white : NousTheme.inkPrimary)
+                                .background(isSelected ? NousTheme.primaryButtonBg : NousTheme.surfaceElevated, in: Capsule())
+                                .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
                             }
                             .buttonStyle(.plain)
                         }
@@ -120,7 +125,7 @@ struct VoiceDispatchOverlay: View {
                         .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(dispatcher.isListening ? NousTheme.danger : NousTheme.accent)
+                    .tint(dispatcher.isListening ? NousTheme.dangerButtonFill : NousTheme.primaryButtonBg)
                     .accessibilityIdentifier("voice-listen-toggle-button")
 
                     Button {
@@ -132,7 +137,7 @@ struct VoiceDispatchOverlay: View {
                             .padding(.vertical, 6)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(NousTheme.ok)
+                    .tint(NousTheme.okButtonBg)
                     .disabled(editablePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || effectiveBot == nil)
                     .accessibilityIdentifier("voice-dispatch-submit-button")
                 }

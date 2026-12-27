@@ -153,10 +153,11 @@ struct FleetView: View {
                         Text(L10n.t("New Chat", "新对话"))
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(NousTheme.accent)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(NousTheme.accent, in: Capsule())
+                    .background(NousTheme.accentSoft, in: Capsule())
+                    .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.28), lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
 

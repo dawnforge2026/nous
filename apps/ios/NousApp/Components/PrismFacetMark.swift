@@ -146,10 +146,12 @@ struct PrismFacetMark: View {
 }
 
 /// Deterministic Calm Precision monogram avatar for Bots.
+/// Supports `invertedOnAccent` for high-contrast rendering inside filled accent capsules.
 struct BotMonogramAvatar: View {
     let name: String
     let seed: String
     var size: CGFloat = 32
+    var invertedOnAccent: Bool = false
 
     private var initials: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -168,14 +170,14 @@ struct BotMonogramAvatar: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                .fill(tint.opacity(0.15))
+                .fill(invertedOnAccent ? Color.white.opacity(0.22) : tint.opacity(0.15))
                 .overlay(
                     RoundedRectangle(cornerRadius: size * 0.30, style: .continuous)
-                        .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+                        .strokeBorder(invertedOnAccent ? Color.white.opacity(0.38) : tint.opacity(0.28), lineWidth: 1)
                 )
             Text(initials)
                 .font(.system(size: size * 0.44, weight: .semibold, design: .rounded))
-                .foregroundStyle(tint)
+                .foregroundStyle(invertedOnAccent ? Color.white : tint)
         }
         .frame(width: size, height: size)
     }

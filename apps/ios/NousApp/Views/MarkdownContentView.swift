@@ -103,11 +103,12 @@ struct MarkdownContentView: View {
     }
 
     private func listItemView(_ item: MarkdownListItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let isCompleted = (item.isChecked == true)
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
             if let checked = item.isChecked {
                 Image(systemName: checked ? "checkmark.square.fill" : "square")
                     .font(.subheadline)
-                    .foregroundStyle(checked ? NousTheme.ok : NousTheme.inkTertiary)
+                    .foregroundStyle(checked ? NousTheme.ok.opacity(0.85) : NousTheme.inkTertiary)
                     .frame(width: 18, alignment: .leading)
             } else {
                 Text(item.marker)
@@ -115,25 +116,46 @@ struct MarkdownContentView: View {
                     .foregroundStyle(NousTheme.accent)
                     .frame(minWidth: item.isOrdered ? 20 : 12, alignment: .leading)
             }
-            inlineMarkdownText(item.text)
+            inlineMarkdownText(item.text, muted: isCompleted)
                 .font(.body)
-                .foregroundStyle(item.isChecked == true ? NousTheme.inkSecondary : NousTheme.inkPrimary)
-                .strikethrough(item.isChecked == true)
+                .foregroundStyle(isCompleted ? NousTheme.inkMuted : NousTheme.inkPrimary)
+                .strikethrough(isCompleted, color: NousTheme.inkMuted.opacity(0.65))
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.leading, CGFloat(item.indentLevel) * 14)
     }
 
-    private func inlineMarkdownText(_ raw: String) -> Text {
+    private func inlineMarkdownText(_ raw: String, muted: Bool = false) -> Text {
+        MarkdownInlineRenderer.render(raw, baseFont: .body, codeFont: .system(.callout, design: .monospaced), muted: muted)
+    }
+}
+
+/// Shared inline Markdown helper rendering bold, italic, links, and styled inline code pills
+/// across paragraphs, list items, blockquotes, and GFM table cells.
+private enum MarkdownInlineRenderer {
+    static func render(
+        _ raw: String,
+        baseFont: Font = .body,
+        codeFont: Font = .system(.callout, design: .monospaced),
+        muted: Bool = false
+    ) -> Text {
         if var attributed = try? AttributedString(
             markdown: raw,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
+            if muted {
+                attributed.foregroundColor = NousTheme.inkMuted
+            }
             for run in attributed.runs {
                 if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                    attributed[run.range].font = .system(.callout, design: .monospaced)
-                    attributed[run.range].backgroundColor = NousTheme.surfaceSubtle
+                    attributed[run.range].font = codeFont
+                    attributed[run.range].backgroundColor = muted
+                        ? NousTheme.surfaceSubtle.opacity(0.6)
+                        : NousTheme.surfaceSubtle
+                    if muted {
+                        attributed[run.range].foregroundColor = NousTheme.inkMuted
+                    }
                 }
             }
             return Text(attributed)
@@ -196,13 +218,17 @@ private struct MarkdownTableCard: View {
                 Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
                         ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, title in
-                            Text(title)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .multilineTextAlignment(textAlignment(for: colIdx))
-                                .frame(minWidth: 84, maxWidth: 220, alignment: frameAlignment(for: colIdx))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
+                            MarkdownInlineRenderer.render(
+                                title,
+                                baseFont: .caption.weight(.semibold),
+                                codeFont: .system(.caption2, design: .monospaced)
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .multilineTextAlignment(textAlignment(for: colIdx))
+                            .frame(minWidth: 84, maxWidth: 220, alignment: frameAlignment(for: colIdx))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
                         }
                     }
                     .background(NousTheme.surfaceElevated)
@@ -211,13 +237,17 @@ private struct MarkdownTableCard: View {
                         Divider().overlay(NousTheme.hairline)
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
-                                Text(cell)
-                                    .font(.caption)
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                    .multilineTextAlignment(textAlignment(for: colIdx))
-                                    .frame(minWidth: 84, maxWidth: 220, alignment: frameAlignment(for: colIdx))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 7)
+                                MarkdownInlineRenderer.render(
+                                    cell,
+                                    baseFont: .caption,
+                                    codeFont: .system(.caption2, design: .monospaced)
+                                )
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .multilineTextAlignment(textAlignment(for: colIdx))
+                                .frame(minWidth: 84, maxWidth: 220, alignment: frameAlignment(for: colIdx))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
                             }
                         }
                         .background(rowIdx % 2 == 1 ? NousTheme.surface.opacity(0.65) : NousTheme.cardBackground)
@@ -328,14 +358,26 @@ private struct SyntaxCodeBlockCard: View {
                 Text(highlightedCode)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(11)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 11)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ScrollView(.horizontal, showsIndicators: true) {
                     Text(highlightedCode)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: true, vertical: true)
-                        .padding(11)
+                        .padding(.leading, 12)
+                        .padding(.trailing, 20)
+                        .padding(.vertical, 11)
+                }
+                .overlay(alignment: .trailing) {
+                    LinearGradient(
+                        colors: [NousTheme.codeBackground.opacity(0), NousTheme.codeBackground.opacity(0.92)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 22)
+                    .allowsHitTesting(false)
                 }
             }
         }

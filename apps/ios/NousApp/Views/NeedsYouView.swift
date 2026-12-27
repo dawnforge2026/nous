@@ -523,10 +523,10 @@ struct ApprovalCardView: View {
                                         .lineLimit(1)
                                 }
                                 .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(NousTheme.primaryButtonFg)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 9)
-                                .background(NousTheme.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                             .buttonStyle(.plain)
                             .disabled(isSubmitting || isExpired)
@@ -862,7 +862,7 @@ struct DecisionCardView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(NousTheme.accent)
+                .tint(NousTheme.primaryButtonBg)
                 .controlSize(.small)
                 .disabled(isSubmitting || (selectedIds.isEmpty && customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
@@ -929,7 +929,7 @@ private struct FailedJobRowView: View {
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(NousTheme.accent)
+                .tint(NousTheme.primaryButtonBg)
                 .controlSize(.small)
             }
         }

@@ -88,10 +88,10 @@ struct OnboardingView: View {
                             Text(L10n.t("Scan Hub QR", "扫码配对 Hub"))
                                 .font(.body.weight(.semibold))
                         }
-                        .foregroundStyle(.white)
+                        .foregroundStyle(NousTheme.primaryButtonFg)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(NousTheme.accent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("onboarding-scan-qr-button")

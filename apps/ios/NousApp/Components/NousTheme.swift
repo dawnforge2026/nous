@@ -26,6 +26,11 @@ enum NousTheme {
 
     static let accent = adaptive(light: 0x2563EB, dark: 0x60A5FA)
     static let accentSoft = adaptive(light: 0x2563EB, dark: 0x60A5FA, lightAlpha: 0.11, darkAlpha: 0.18)
+    /// Dedicated solid primary CTA fill maintaining WCAG AA+ (>5.2:1) contrast with white text in BOTH Light & Dark modes.
+    static let primaryButtonBg = adaptive(light: 0x2563EB, dark: 0x2563EB)
+    static let primaryButtonFg = Color.white
+    /// High-contrast solid Teal fill for prominent confirm/dispatch buttons in BOTH Light & Dark modes.
+    static let okButtonBg = adaptive(light: 0x0F766E, dark: 0x0D9488)
 
     // MARK: - Surfaces & Hairlines
 
@@ -44,6 +49,7 @@ enum NousTheme {
     static let inkPrimary = adaptive(light: 0x111827, dark: 0xF3F4F6)
     static let inkSecondary = adaptive(light: 0x4B5563, dark: 0x9CA3AF)
     static let inkTertiary = adaptive(light: 0x6B7280, dark: 0x6B7280)
+    static let inkMuted = adaptive(light: 0x6B7280, dark: 0x71717A, lightAlpha: 0.78, darkAlpha: 0.85)
 
     // MARK: - Semantic Status Tokens
 

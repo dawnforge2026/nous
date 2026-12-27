@@ -10,6 +10,7 @@ private enum SessionFilter: Hashable {
 
 struct SessionsListView: View {
     @Bindable var store: MultiHubStore
+    var startConversationAtTop: Bool = false
     @State private var selectedFilter: SessionFilter = .all
     @State private var searchText: String = ""
     @State private var searchHits: [SessionSearchHit] = []
@@ -152,7 +153,7 @@ struct SessionsListView: View {
                                         .font(.subheadline.weight(.semibold))
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .tint(NousTheme.accent)
+                                .tint(NousTheme.primaryButtonBg)
                                 .padding(.top, 4)
                             }
                             .frame(maxWidth: .infinity)
@@ -203,7 +204,7 @@ struct SessionsListView: View {
             }
         }
         .navigationDestination(item: $store.selectedSessionId) { sessionId in
-            ConversationDetailView(store: store, sessionId: sessionId)
+            ConversationDetailView(store: store, sessionId: sessionId, startAtTop: startConversationAtTop)
         }
         .refreshable {
             await store.refreshActiveHub()
@@ -310,11 +311,11 @@ struct SessionsListView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isSelected ? .white : NousTheme.inkSecondary)
+                .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(
-                    isSelected ? NousTheme.accent : NousTheme.cardBackground,
+                    isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
                     in: Capsule()
                 )
                 .overlay(

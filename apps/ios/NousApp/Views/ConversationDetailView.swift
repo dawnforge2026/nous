@@ -42,6 +42,7 @@ private struct PendingPhotoAttachment: Identifiable {
 struct ConversationDetailView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String
+    var startAtTop: Bool = false
 
     @State private var composerText: String = ""
     @State private var pendingAttachments: [PendingPhotoAttachment] = []
@@ -238,7 +239,7 @@ struct ConversationDetailView: View {
                                     eventRow(ev)
                                         .id(item.id)
                                 case .toolGroup(_, let calls):
-                                    GroupedToolTimelineCard(calls: calls) { tapped in
+                                    GroupedToolTimelineCard(calls: calls, initiallyExpanded: startAtTop) { tapped in
                                         Haptics.light()
                                         inspectedToolCall = tapped
                                     }
@@ -301,6 +302,7 @@ struct ConversationDetailView: View {
                     }
                 }
                 .onAppear {
+                    guard !startAtTop else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                         proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                     }
@@ -869,7 +871,7 @@ struct ConversationDetailView: View {
                 Task { await store.sendTurnOrSteer(sessionId: sessionId, text: text) }
             }
             .buttonStyle(.borderedProminent)
-            .tint(NousTheme.accent)
+            .tint(NousTheme.primaryButtonBg)
             .controlSize(.small)
             Button {
                 showVoiceConfirmBar = false
@@ -1197,7 +1199,13 @@ private struct GroupedToolTimelineCard: View {
     let calls: [PairedToolCall]
     let onInspect: (PairedToolCall) -> Void
 
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
+
+    init(calls: [PairedToolCall], initiallyExpanded: Bool = false, onInspect: @escaping (PairedToolCall) -> Void) {
+        self.calls = calls
+        self._isExpanded = State(initialValue: initiallyExpanded)
+        self.onInspect = onInspect
+    }
 
     private var totalDurationMs: Int {
         calls.compactMap(\.durationMs).reduce(0, +)

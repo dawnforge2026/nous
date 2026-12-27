@@ -6,8 +6,10 @@ import SwiftUI
 enum ShowcaseRoute: String {
     case onboarding
     case needsYou
+    case needsYouDecision
     case sessions
     case conversation
+    case conversationTop
     case fleet
     case settings
     case pairing
@@ -24,6 +26,10 @@ struct DebugLaunchConfig {
         case .settings, .pairing, .voice: return route.rawValue
         default: return nil
         }
+    }
+
+    var startConversationAtTop: Bool {
+        route == .conversationTop
     }
 
     static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> DebugLaunchConfig {
@@ -481,7 +487,7 @@ enum DemoShowcaseFixtures {
 
         let inbox = InboxPayload(
             generatedAt: nowMs,
-            pendingApprovals: approvals,
+            pendingApprovals: route == .needsYouDecision ? [] : approvals,
             pendingDecisions: decisions,
             pendingDrafts: pendingDrafts,
             pendingTakeovers: [],
@@ -770,11 +776,11 @@ enum DemoShowcaseFixtures {
         let targetTab: CockpitTab
         var targetSessionId: String? = nil
         switch route {
-        case .needsYou, .settings, .pairing, .voice, .onboarding:
+        case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding:
             targetTab = .needsYou
         case .sessions:
             targetTab = .sessions
-        case .conversation:
+        case .conversation, .conversationTop:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:

@@ -4,6 +4,7 @@ import SwiftUI
 struct RootCockpitView: View {
     @Bindable var store: MultiHubStore
     var initialModalRoute: String? = nil
+    var startConversationAtTop: Bool = false
 
     @State private var showHubSwitcher = false
     @State private var showSettings = false
@@ -30,7 +31,7 @@ struct RootCockpitView: View {
                     .accessibilityIdentifier("tab-needs-you")
 
                     NavigationStack {
-                        SessionsListView(store: store)
+                        SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
                             .toolbar { topCockpitToolbar }
                     }
                     .tabItem {
