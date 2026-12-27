@@ -19,8 +19,14 @@ struct SettingsSheetView: View {
     @State private var pushStatusText: String? = nil
     @State private var isSavingPush = false
 
+    @State private var quietHoursEnabled: Bool = false
+    @State private var quietStartTime: Date = SettingsSheetView.makeTimeDate(hour: 23, minute: 0)
+    @State private var quietEndTime: Date = SettingsSheetView.makeTimeDate(hour: 8, minute: 0)
+    @State private var quietBypassHardL2: Bool = true
+
     @State private var confirmClearCacheHub: HubProfile? = nil
     @State private var confirmRemoveHub: HubProfile? = nil
+    @State private var confirmRevokeDevice: ClientDeviceRecord? = nil
     @State private var copiedDiagnostics = false
 
     private let ttlOptions = [1, 3, 7, 14, 30]
@@ -204,6 +210,55 @@ struct SettingsSheetView: View {
                             ))
                         }
 
+                        // Quiet Hours (Do Not Disturb) sub-section
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle(isOn: $quietHoursEnabled) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "moon.zzz.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(quietHoursEnabled ? NousTheme.delegation : NousTheme.inkTertiary)
+                                    Text(L10n.t("Quiet Hours (DND)", "免打扰时段"))
+                                        .font(.subheadline.weight(.medium))
+                                }
+                            }
+                            .accessibilityIdentifier("settings-quiet-hours-toggle")
+
+                            if quietHoursEnabled {
+                                DatePicker(
+                                    L10n.t("Start Time", "开始时间"),
+                                    selection: $quietStartTime,
+                                    displayedComponents: .hourAndMinute
+                                )
+                                .font(.subheadline)
+                                .accessibilityIdentifier("settings-quiet-hours-start")
+
+                                DatePicker(
+                                    L10n.t("End Time", "结束时间"),
+                                    selection: $quietEndTime,
+                                    displayedComponents: .hourAndMinute
+                                )
+                                .font(.subheadline)
+                                .accessibilityIdentifier("settings-quiet-hours-end")
+
+                                Toggle(
+                                    L10n.t("Allow Hard L2 Approvals to Bypass DND", "高危 L2 审批允许穿透免打扰"),
+                                    isOn: $quietBypassHardL2
+                                )
+                                .font(.footnote)
+                                .accessibilityIdentifier("settings-quiet-hours-bypass-l2")
+
+                                Text(L10n.t(
+                                    "Window: \(currentQuietHours().formattedWindow) (\(TimeZone.current.identifier))",
+                                    "生效时段：\(currentQuietHours().formattedWindow)（\(TimeZone.current.identifier)）"
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("settings-quiet-hours-section")
+
                         HStack {
                             Button(L10n.t("Save Push Config", "保存推送配置")) {
                                 Haptics.medium()
@@ -242,13 +297,20 @@ struct SettingsSheetView: View {
                     Section(L10n.t("Paired Devices (\(store.pairedDevices.count))", "此 Hub 已配对设备 (\(store.pairedDevices.count))")) {
                         ForEach(store.pairedDevices) { dev in
                             let isThisDevice = dev.deviceId == store.activeHub?.deviceId
+                            let isRevoked = dev.status.lowercased() == "revoked"
                             HStack(spacing: 10) {
-                                Image(systemName: dev.platform.lowercased() == "ios" ? "iphone" : "laptopcomputer")
-                                    .foregroundStyle(isThisDevice ? NousTheme.accent : NousTheme.inkSecondary)
+                                Image(systemName: devicePlatformIcon(dev.platform))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(isRevoked ? NousTheme.inkTertiary : (isThisDevice ? NousTheme.accent : NousTheme.inkSecondary))
+                                    .frame(width: 24)
+
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(dev.label)
                                             .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(isRevoked ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                                            .lineLimit(1)
+
                                         if isThisDevice {
                                             Text(L10n.t("This Device", "本机"))
                                                 .font(.caption2.weight(.semibold))
@@ -257,18 +319,61 @@ struct SettingsSheetView: View {
                                                 .padding(.vertical, 1)
                                                 .background(NousTheme.accentSoft, in: Capsule())
                                         }
+
+                                        if isRevoked {
+                                            Text(L10n.t("Revoked", "已吊销"))
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(NousTheme.danger)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(NousTheme.danger.opacity(0.13), in: Capsule())
+                                        }
                                     }
-                                    Text("\(dev.fingerprint.prefix(12))… · \(dev.status)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(NousTheme.inkTertiary)
+
+                                    HStack(spacing: 6) {
+                                        Text("\(dev.fingerprint.prefix(12))…")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(NousTheme.inkTertiary)
+                                        if let lastSeen = dev.lastSeenAt, lastSeen > 0 {
+                                            Text("·")
+                                                .foregroundStyle(NousTheme.inkTertiary)
+                                            Text(L10n.relativeTime(fromMs: lastSeen))
+                                                .font(.caption2)
+                                                .foregroundStyle(NousTheme.inkTertiary)
+                                        }
+                                    }
                                 }
-                                Spacer()
-                                if let lastSeen = dev.lastSeenAt {
-                                    Text(L10n.relativeTime(fromMs: lastSeen))
-                                        .font(.caption2)
-                                        .foregroundStyle(NousTheme.inkTertiary)
+
+                                Spacer(minLength: 4)
+
+                                if !isThisDevice && !isRevoked {
+                                    Button(role: .destructive) {
+                                        Haptics.warning()
+                                        confirmRevokeDevice = dev
+                                    } label: {
+                                        Text(L10n.t("Revoke", "吊销"))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(NousTheme.danger)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("settings-revoke-device-\(dev.deviceId)")
                                 }
                             }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if !isThisDevice && !isRevoked {
+                                    Button(role: .destructive) {
+                                        Haptics.warning()
+                                        confirmRevokeDevice = dev
+                                    } label: {
+                                        Label(L10n.t("Revoke", "吊销"), systemImage: "xmark.shield")
+                                    }
+                                }
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("settings-device-row-\(dev.deviceId)")
                         }
                     }
                 }
@@ -379,6 +484,29 @@ struct SettingsSheetView: View {
                     "此操作将永久清除该 Hub 在本机的所有密钥、令牌和加密缓存。"
                 ))
             }
+            .alert(
+                L10n.t("Revoke Paired Device?", "吊销已配对设备？"),
+                isPresented: Binding(
+                    get: { confirmRevokeDevice != nil },
+                    set: { if !$0 { confirmRevokeDevice = nil } }
+                )
+            ) {
+                Button(L10n.t("Cancel", "取消"), role: .cancel) { confirmRevokeDevice = nil }
+                Button(L10n.t("Revoke Device", "确认吊销"), role: .destructive) {
+                    if let dev = confirmRevokeDevice {
+                        Haptics.warning()
+                        Task { await store.revokeDevice(dev) }
+                    }
+                    confirmRevokeDevice = nil
+                }
+            } message: {
+                if let dev = confirmRevokeDevice {
+                    Text(L10n.t(
+                        "\"\(dev.label)\" will immediately lose Hub access, active E2EE tunnels, and push notifications.",
+                        "“\(dev.label)”将立即断开 Hub 连接、端到端中继隧道及消息推送。"
+                    ))
+                }
+            }
             .task {
                 await loadExistingPushConfig()
                 await store.refreshAuxiliaryData()
@@ -406,11 +534,47 @@ struct SettingsSheetView: View {
         return lines.joined(separator: "\n")
     }
 
+    private static func makeTimeDate(hour: Int, minute: Int) -> Date {
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        comps.hour = hour
+        comps.minute = minute
+        return Calendar.current.date(from: comps) ?? Date()
+    }
+
+    private func currentQuietHours() -> MobileQuietHours {
+        let startComps = Calendar.current.dateComponents([.hour, .minute], from: quietStartTime)
+        let endComps = Calendar.current.dateComponents([.hour, .minute], from: quietEndTime)
+        return MobileQuietHours(
+            enabled: quietHoursEnabled,
+            startHour: startComps.hour ?? 23,
+            startMinute: startComps.minute ?? 0,
+            endHour: endComps.hour ?? 8,
+            endMinute: endComps.minute ?? 0,
+            timezone: TimeZone.current.identifier,
+            bypassHardL2: quietBypassHardL2
+        )
+    }
+
+    private func devicePlatformIcon(_ platform: String) -> String {
+        switch platform.lowercased() {
+        case "ios": return "iphone"
+        case "android": return "smartphone"
+        case "web": return "globe"
+        default: return "laptopcomputer"
+        }
+    }
+
     private func loadExistingPushConfig() async {
         guard let res = try? await store.fetchPushChannel(), let ch = res.channel else { return }
         barkEndpoint = ch.endpointUrl ?? ""
         pushEnabled = ch.enabled
         pushEvents = Set(ch.events)
+        if let qh = ch.quietHours {
+            quietHoursEnabled = qh.enabled
+            quietStartTime = Self.makeTimeDate(hour: qh.startHour, minute: qh.startMinute)
+            quietEndTime = Self.makeTimeDate(hour: qh.endHour, minute: qh.endMinute)
+            quietBypassHardL2 = qh.bypassHardL2
+        }
         if ch.hasDeviceKeyOrToken, let hint = ch.deviceKeyHint {
             pushStatusText = L10n.t(
                 "Configured (\(ch.provider.rawValue), key \(hint)\(ch.hasEncryptionKey ? ", AES-256-CBC E2EE" : ""))",
@@ -429,7 +593,8 @@ struct SettingsSheetView: View {
             encryptionKeyB64: barkEncryptionKeyB64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : barkEncryptionKeyB64.trimmingCharacters(in: .whitespacesAndNewlines),
             events: Array(pushEvents),
             deepLinkScheme: "nous",
-            enabled: pushEnabled
+            enabled: pushEnabled,
+            quietHours: currentQuietHours()
         )
         do {
             let summary = try await store.savePushChannel(config)

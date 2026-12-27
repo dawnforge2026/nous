@@ -12,6 +12,7 @@ struct RootCockpitView: View {
     @State private var showSettings = false
     @State private var showQRScanner = false
     @State private var showVoiceSheet = false
+    @State private var showSessionInspectorRoute = false
     @State private var voicePreferredBot: BotSummary? = nil
     @State private var didApplyInitialModal = false
 
@@ -120,6 +121,11 @@ struct RootCockpitView: View {
             )
             .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showSessionInspectorRoute) {
+            if let sid = store.selectedSessionId {
+                SessionInspectorSheetView(store: store, sessionId: sid)
+            }
+        }
         .alert(
             L10n.t("Device Revoked", "设备已被吊销"),
             isPresented: Binding(
@@ -147,6 +153,10 @@ struct RootCockpitView: View {
                 showQRScanner = true
             case "voice":
                 showVoiceSheet = true
+            case "sessionInspector":
+                if store.selectedSessionId != nil {
+                    showSessionInspectorRoute = true
+                }
             default:
                 break
             }

@@ -73,6 +73,11 @@ struct PulsingStatusDot: View {
         }
         .frame(width: size * 1.4, height: size * 1.4)
         .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-nous-disable-animations") {
+                return
+            }
+            #endif
             if isPulsing { pulse = true }
         }
     }

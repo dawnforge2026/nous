@@ -1,5 +1,8 @@
 import NousCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @main
 struct NousApp: App {
@@ -15,6 +18,11 @@ struct NousApp: App {
         L10n.current = AppLocale.resolve(arguments: args)
 
         #if DEBUG
+        #if canImport(UIKit)
+        if args.contains("-nous-disable-animations") {
+            UIView.setAnimationsEnabled(false)
+        }
+        #endif
         let showcaseConfig = DebugLaunchConfig.parse(arguments: args)
         self.forcedThemeOverride = showcaseConfig.forcedTheme
         self.initialModalRoute = showcaseConfig.modalRoute

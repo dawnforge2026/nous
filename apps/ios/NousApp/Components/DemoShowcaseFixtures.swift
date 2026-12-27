@@ -11,8 +11,10 @@ enum ShowcaseRoute: String {
     case conversation
     case conversationTop
     case conversationError
+    case sessionInspector
     case offline
     case fleet
+    case workstreamDetail
     case settings
     case pairing
     case voice
@@ -25,7 +27,7 @@ struct DebugLaunchConfig {
 
     var modalRoute: String? {
         switch route {
-        case .settings, .pairing, .voice: return route.rawValue
+        case .settings, .pairing, .voice, .sessionInspector: return route.rawValue
         default: return nil
         }
     }
@@ -332,6 +334,7 @@ enum DemoShowcaseFixtures {
                 nodeId: "node_linux_ci",
                 title: "Cross-OS E2E Regression Matrix",
                 projectId: "proj_nous",
+                workstreamId: "ws_ios_v2",
                 branchName: "feat/ios-calm-precision",
                 provider: "claude-acp",
                 model: "claude-sonnet-4-5",
@@ -783,18 +786,164 @@ enum DemoShowcaseFixtures {
             savedAtMs: nowMs
         )
 
+        let wsIosPrdMd = """
+        ## Product Requirements — iOS Companion v2
+
+        Deliver a high-trust mobile cockpit for supervising multi-machine agent fleets from iPhone and iPad.
+
+        ### Core Goals
+
+        - [x] Interactive Workstream Brief & Markdown Docs Reader with native ShareLink
+        - [x] Mobile One-Shot Wakeup & Recurring Cron Creator with quick presets
+        - [x] Push Quiet Hours (DND) with Hard L2 Approval bypass toggle
+        - [ ] Live macOS & Windows CUA frame preview on iPad
+
+        ### Success Criteria
+
+        | Area | Metric | Target |
+        | :--- | :--- | :---: |
+        | Cold Cache Hydration | Time to first render | `< 50ms` |
+        | Markdown Rendering | Tables & syntax blocks | Zero layout clip |
+        | Security | Hard L2 approval escape hatches | `0` |
+        """
+
+        let wsIosDesignMd = """
+        ## Architecture & Transport Design
+
+        All Hub REST calls flow through `SyncEngine` -> `SmartRouter` so Direct LAN/VPN and E2EE Relay behave identically.
+
+        ```swift
+        public func fetchWorkstreamDoc(
+            workstreamId: String,
+            slug: String
+        ) async throws -> WorkstreamDoc {
+            let transport = try await resolveWithRevocationGuard()
+            let res = try await transport.getJSON(
+                path: "/api/v1/workstreams/\\(workstreamId)/docs/\\(slug)",
+                as: WorkstreamDocResponse.self
+            )
+            return res.doc
+        }
+        ```
+
+        > Documents are fetched on demand per slug and cached in view state for instant tab switching.
+        """
+
+        let wsIosVerificationMd = """
+        ## Verification & QA Checklist
+
+        | Gate | Scope | Status |
+        | :--- | :--- | :---: |
+        | `swift test` | `NousCoreTests` decoding, encoding & crypto | Passed |
+        | `xcodebuild test` | `NousAppUITests` headless Simulator E2E | Passed |
+        | `generic/platform=iOS` | Device archive build (`CODE_SIGNING_ALLOWED=NO`) | Passed |
+
+        - [x] Zero signing team IDs committed in project files
+        - [x] Zero third-party SPM dependencies
+        """
+
+        let wsRelayDesignMd = """
+        ## Relay Frame Ordering Design
+
+        Outbox frames are strictly serialized via a synchronous FIFO actor queue after `E2eeTunnelCipher.encrypt` increments the monotonic sequence counter.
+        """
+
+        let wsIosDocs: [WorkstreamDoc] = [
+            WorkstreamDoc(
+                id: "doc_ws_ios_prd",
+                workstreamId: "ws_ios_v2",
+                slug: "prd",
+                title: "Product Requirements",
+                authorBotId: "bot_architect",
+                updatedAt: nowMs - 3_200_000,
+                contentMd: wsIosPrdMd
+            ),
+            WorkstreamDoc(
+                id: "doc_ws_ios_design",
+                workstreamId: "ws_ios_v2",
+                slug: "design",
+                title: "Transport & UI Architecture",
+                authorBotId: "bot_architect",
+                updatedAt: nowMs - 1_600_000,
+                contentMd: wsIosDesignMd
+            ),
+            WorkstreamDoc(
+                id: "doc_ws_ios_verification",
+                workstreamId: "ws_ios_v2",
+                slug: "verification",
+                title: "Verification Matrix",
+                authorBotId: "bot_qa",
+                updatedAt: nowMs - 420_000,
+                contentMd: wsIosVerificationMd
+            ),
+        ]
+
+        let wsRelayDocs: [WorkstreamDoc] = [
+            WorkstreamDoc(
+                id: "doc_ws_relay_design",
+                workstreamId: "ws_relay_hardening",
+                slug: "design",
+                title: "FIFO Queue Design",
+                authorBotId: "bot_ops",
+                updatedAt: nowMs - 2_400_000,
+                contentMd: wsRelayDesignMd
+            ),
+        ]
+
+        let workstreamDetailsById: [String: WorkstreamDetail] = [
+            "ws_ios_v2": WorkstreamDetail(
+                workstream: workstreams[0],
+                docs: wsIosDocs.map {
+                    WorkstreamDocSummary(
+                        id: $0.id,
+                        workstreamId: $0.workstreamId,
+                        slug: $0.slug,
+                        title: $0.title,
+                        authorBotId: $0.authorBotId,
+                        byteSize: $0.byteSize,
+                        updatedAt: $0.updatedAt
+                    )
+                },
+                sessions: sessions.filter { $0.workstreamId == "ws_ios_v2" }
+            ),
+            "ws_relay_hardening": WorkstreamDetail(
+                workstream: workstreams[1],
+                docs: wsRelayDocs.map {
+                    WorkstreamDocSummary(
+                        id: $0.id,
+                        workstreamId: $0.workstreamId,
+                        slug: $0.slug,
+                        title: $0.title,
+                        authorBotId: $0.authorBotId,
+                        byteSize: $0.byteSize,
+                        updatedAt: $0.updatedAt
+                    )
+                },
+                sessions: sessions.filter { $0.workstreamId == "ws_relay_hardening" }
+            ),
+        ]
+
+        var workstreamDocsByKey: [String: WorkstreamDoc] = [:]
+        for doc in wsIosDocs + wsRelayDocs {
+            workstreamDocsByKey["\(doc.workstreamId):\(doc.slug)"] = doc
+        }
+
         let targetTab: CockpitTab
         var targetSessionId: String? = nil
+        var targetWorkstreamId: String? = nil
         switch route {
         case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding, .offline:
             targetTab = .needsYou
         case .sessions:
             targetTab = .sessions
-        case .conversation, .conversationTop, .conversationError:
+        case .conversation, .conversationTop, .conversationError, .sessionInspector:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
             targetTab = .fleet
+        case .workstreamDetail:
+            targetTab = .fleet
+            targetWorkstreamId = "ws_ios_v2"
         }
 
         var finalEvents = showcaseEvents
@@ -836,8 +985,11 @@ enum DemoShowcaseFixtures {
             cronJobs: cronJobs,
             providerCatalog: catalog,
             pairedDevices: pairedDevices,
+            workstreamDetailsById: workstreamDetailsById,
+            workstreamDocsByKey: workstreamDocsByKey,
             selectedTab: targetTab,
-            selectedSessionId: targetSessionId
+            selectedSessionId: targetSessionId,
+            selectedWorkstreamId: targetWorkstreamId
         )
     }
 }

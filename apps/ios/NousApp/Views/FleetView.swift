@@ -6,6 +6,11 @@ struct FleetView: View {
     let onOpenSettings: () -> Void
     let onVoiceForBot: (BotSummary) -> Void
     var onSelectSession: ((String) -> Void)? = nil
+    var useInlineWorkstreamNavigation: Bool = true
+    var onSelectWorkstream: ((String) -> Void)? = nil
+
+    @State private var showCronEditor = false
+    @State private var confirmDeleteCronJob: CronJobRecord? = nil
 
     private func latestSession(for bot: BotSummary) -> SessionSummary? {
         store.snapshot.sessions
@@ -45,14 +50,37 @@ struct FleetView: View {
             }
 
             // 3. Scheduled Wakeups & Cron Jobs
-            if !store.cronJobs.isEmpty {
-                Section {
+            Section {
+                if store.cronJobs.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "clock.badge.plus")
+                            .foregroundStyle(NousTheme.inkTertiary)
+                        Text(L10n.t("No scheduled wakeups or cron jobs yet. Tap + to create one.", "暂无定时任务，点击右上角 + 创建单次唤醒或周期任务。"))
+                            .font(.footnote)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                    }
+                    .padding(.vertical, 2)
+                } else {
                     ForEach(store.cronJobs) { job in
                         cronJobRow(job)
                     }
-                } header: {
+                }
+            } header: {
+                HStack(alignment: .center) {
                     Text(L10n.t("Scheduled Wakeups & Cron (\(store.cronJobs.count))", "定时唤醒与计划任务 (\(store.cronJobs.count))"))
                         .font(.caption.weight(.semibold))
+                    Spacer()
+                    Button {
+                        Haptics.light()
+                        showCronEditor = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.t("Add scheduled wakeup or cron job", "新建定时唤醒或计划任务"))
+                    .accessibilityIdentifier("fleet-add-cron-button")
                 }
             }
 
@@ -96,6 +124,38 @@ struct FleetView: View {
         .accessibilityIdentifier("fleet-list")
         .refreshable {
             await store.refreshActiveHub()
+        }
+        .modifier(ConditionalWorkstreamNavigationDestination(
+            enabled: useInlineWorkstreamNavigation,
+            selectedWorkstreamId: $store.selectedWorkstreamId,
+            store: store,
+            onSelectSession: onSelectSession
+        ))
+        .sheet(isPresented: $showCronEditor) {
+            CronEditorSheetView(store: store)
+        }
+        .alert(
+            L10n.t("Delete Scheduled Task?", "删除定时任务？"),
+            isPresented: Binding(
+                get: { confirmDeleteCronJob != nil },
+                set: { if !$0 { confirmDeleteCronJob = nil } }
+            )
+        ) {
+            Button(L10n.t("Cancel", "取消"), role: .cancel) { confirmDeleteCronJob = nil }
+            Button(L10n.t("Delete", "确认删除"), role: .destructive) {
+                if let job = confirmDeleteCronJob {
+                    Haptics.warning()
+                    Task { await store.deleteCronJob(job) }
+                }
+                confirmDeleteCronJob = nil
+            }
+        } message: {
+            if let job = confirmDeleteCronJob {
+                Text(L10n.t(
+                    "\"\(job.name)\" will be permanently removed from this Hub's scheduler.",
+                    "将从 Hub 调度器中永久删除“\(job.name)”。"
+                ))
+            }
         }
     }
 
@@ -211,48 +271,68 @@ struct FleetView: View {
     // MARK: - Workstream Row
 
     private func workstreamRow(_ ws: WorkstreamSummary) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(ws.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
-                Spacer()
-                Text(L10n.workstreamPhase(ws.phase))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(phaseColor(ws.phase))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 2)
-                    .background(phaseColor(ws.phase).opacity(0.13), in: Capsule())
+        Button {
+            Haptics.light()
+            if let onSelectWorkstream {
+                onSelectWorkstream(ws.id)
+            } else {
+                store.selectedWorkstreamId = ws.id
             }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(ws.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(L10n.workstreamPhase(ws.phase))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(phaseColor(ws.phase))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(phaseColor(ws.phase).opacity(0.13), in: Capsule())
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
 
-            if !ws.briefMd.isEmpty {
-                Text(ws.briefMd.replacingOccurrences(of: "#", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
-                    .font(.caption)
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .lineLimit(2)
-            }
+                if !ws.briefMd.isEmpty {
+                    Text(ws.briefMd.replacingOccurrences(of: "#", with: "").trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(2)
+                }
 
-            HStack(spacing: 10) {
-                Label(
-                    L10n.t("\(ws.activeSessionCount)/\(ws.totalSessionCount) sessions", "\(ws.activeSessionCount)/\(ws.totalSessionCount) 会话"),
-                    systemImage: "bubble.left.and.bubble.right"
-                )
-                .font(.caption2)
-                .foregroundStyle(NousTheme.inkTertiary)
+                HStack(spacing: 10) {
+                    Label(
+                        L10n.t("\(ws.activeSessionCount)/\(ws.totalSessionCount) sessions", "\(ws.activeSessionCount)/\(ws.totalSessionCount) 会话"),
+                        systemImage: "bubble.left.and.bubble.right"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkTertiary)
 
-                if ws.docCount > 0 {
-                    Label(L10n.t("\(ws.docCount) docs", "\(ws.docCount) 文档"), systemImage: "doc.text")
+                    if ws.docCount > 0 {
+                        Label(L10n.t("\(ws.docCount) docs", "\(ws.docCount) 文档"), systemImage: "doc.text")
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    Spacer()
+                    Text(L10n.relativeTime(fromMs: ws.updatedAt))
                         .font(.caption2)
                         .foregroundStyle(NousTheme.inkTertiary)
                 }
-                Spacer()
-                Text(L10n.relativeTime(fromMs: ws.updatedAt))
-                    .font(.caption2)
-                    .foregroundStyle(NousTheme.inkTertiary)
             }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 3)
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("fleet-workstream-row-\(ws.id)")
+        .listRowBackground(
+            (!useInlineWorkstreamNavigation && store.selectedWorkstreamId == ws.id)
+                ? NousTheme.accentSoft
+                : NousTheme.cardBackground
+        )
     }
 
     private func phaseColor(_ phase: String) -> Color {
@@ -268,18 +348,33 @@ struct FleetView: View {
     // MARK: - Cron / Scheduled Wakeup Row
 
     private func cronJobRow(_ job: CronJobRecord) -> some View {
-        HStack(alignment: .center, spacing: 10) {
+        let iconTint = job.enabled
+            ? (job.scheduleMode == "once" ? NousTheme.wakeup : NousTheme.accent)
+            : NousTheme.inkTertiary
+
+        return HStack(alignment: .center, spacing: 10) {
             Image(systemName: job.scheduleMode == "once" ? "alarm" : "clock.arrow.2.circlepath")
                 .font(.subheadline)
-                .foregroundStyle(job.scheduleMode == "once" ? NousTheme.wakeup : NousTheme.accent)
+                .foregroundStyle(iconTint)
                 .frame(width: 28, height: 28)
-                .background((job.scheduleMode == "once" ? NousTheme.wakeup : NousTheme.accent).opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                .background(iconTint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(job.name)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(job.name)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(job.enabled ? NousTheme.inkPrimary : NousTheme.inkSecondary)
+                        .lineLimit(1)
+
+                    if !job.enabled {
+                        Text(L10n.t("Paused", "已暂停"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(NousTheme.warn)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(NousTheme.warn.opacity(0.13), in: Capsule())
+                    }
+                }
                 if job.scheduleMode == "once", let runAt = job.runAt {
                     Text(L10n.t("One-shot · ", "单次唤醒 · ") + Date(timeIntervalSince1970: TimeInterval(runAt) / 1000).formatted(date: .abbreviated, time: .shortened))
                         .font(.caption2)
@@ -291,7 +386,21 @@ struct FleetView: View {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.selection()
+                Task { await store.toggleCronJobEnabled(job) }
+            } label: {
+                Image(systemName: job.enabled ? "pause.fill" : "play.circle")
+                    .font(.caption)
+                    .foregroundStyle(job.enabled ? NousTheme.inkSecondary : NousTheme.ok)
+                    .padding(7)
+                    .background(NousTheme.surfaceElevated, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(job.enabled ? L10n.t("Pause schedule", "暂停定时任务") : L10n.t("Resume schedule", "恢复定时任务"))
+            .accessibilityIdentifier("cron-toggle-\(job.id)")
 
             Button {
                 Haptics.medium()
@@ -305,16 +414,54 @@ struct FleetView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("Run now", "立即执行"))
+            .accessibilityIdentifier("cron-run-\(job.id)")
         }
         .padding(.vertical, 2)
-        .swipeActions(edge: .trailing) {
+        .opacity(job.enabled ? 1.0 : 0.78)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 Haptics.warning()
-                Task { await store.deleteCronJob(job) }
+                confirmDeleteCronJob = job
             } label: {
-                Label(L10n.t("Cancel", "删除"), systemImage: "trash")
+                Label(L10n.t("Delete", "删除"), systemImage: "trash")
+            }
+
+            Button {
+                Haptics.selection()
+                Task { await store.toggleCronJobEnabled(job) }
+            } label: {
+                Label(
+                    job.enabled ? L10n.t("Pause", "暂停") : L10n.t("Resume", "恢复"),
+                    systemImage: job.enabled ? "pause.circle" : "play.circle"
+                )
+            }
+            .tint(job.enabled ? NousTheme.warn : NousTheme.ok)
+        }
+        .contextMenu {
+            Button {
+                Haptics.selection()
+                Task { await store.toggleCronJobEnabled(job) }
+            } label: {
+                Label(
+                    job.enabled ? L10n.t("Pause", "暂停") : L10n.t("Resume", "恢复"),
+                    systemImage: job.enabled ? "pause.circle" : "play.circle"
+                )
+            }
+            Button {
+                Haptics.medium()
+                Task { await store.runCronJob(job) }
+            } label: {
+                Label(L10n.t("Run Now", "立即执行"), systemImage: "play.fill")
+            }
+            Divider()
+            Button(role: .destructive) {
+                confirmDeleteCronJob = job
+            } label: {
+                Label(L10n.t("Delete", "删除"), systemImage: "trash")
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fleet-cron-row-\(job.id)")
     }
 
     // MARK: - Execution Node Row
@@ -401,5 +548,30 @@ struct FleetView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.11), in: Capsule())
             .fixedSize()
+    }
+}
+
+private struct ConditionalWorkstreamNavigationDestination: ViewModifier {
+    let enabled: Bool
+    @Binding var selectedWorkstreamId: String?
+    let store: MultiHubStore
+    let onSelectSession: ((String) -> Void)?
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.navigationDestination(item: $selectedWorkstreamId) { wsId in
+                WorkstreamDetailView(
+                    store: store,
+                    workstreamId: wsId,
+                    onSelectSession: onSelectSession ?? { sessionId in
+                        store.selectedWorkstreamId = nil
+                        store.selectedTab = .sessions
+                        store.selectedSessionId = sessionId
+                    }
+                )
+            }
+        } else {
+            content
+        }
     }
 }
