@@ -86,6 +86,8 @@ export const NodeRegisterParamsSchema = z.object({
   activeRuns: z.array(ActiveRunReportSchema).default([]),
   /** Reconnect reconciliation payload: buffered durable `session.event` frames emitted while WS was offline, replayed before reconcile retires missing runs. */
   bufferedEvents: z.array(SessionEventPushSchema).default([]),
+  /** Reconnect reconciliation payload: unresolved L2 approval requests still blocking active runs on this node. */
+  pendingApprovals: z.array(ApprovalRequestSchema).default([]),
   /** Reconnect reconciliation payload: Hub reconciles live browser tab leases on node registration. */
   activeBrowserLeases: z.array(BrowserTabLeaseSchema).default([]),
   challengeSignature: z.string().min(1),

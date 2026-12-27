@@ -281,6 +281,7 @@ export {
   verifyExternalCallbackTokenHash,
   type CreateExternalDelegationParams,
   type CreateExternalDelegationResult,
+  type FederationCancelRemoteOutboxPayload,
   type ListExternalDelegationsFilter,
   type UpdateExternalDelegationParams,
   type UpdateExternalDelegationResult,
@@ -1218,7 +1219,11 @@ export class CoreOrchestrator {
   public cancelSessionTree(
     sessionId: string,
     reason = "user_cancelled",
-  ): { cancelledSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
+  ): {
+    cancelledSessionIds: string[];
+    affectedBatchParents: AffectedBatchParent[];
+    cancelledExternalDelegationIds: string[];
+  } {
     return this.sessionControl.cancelSessionTree(sessionId, reason);
   }
 
@@ -2089,6 +2094,13 @@ export class CoreOrchestrator {
 
   public resolveActiveExternalDelegationParent(parentSessionId: string): SessionRecord | null {
     return this.externalDelegations.resolveActiveParentSession(parentSessionId);
+  }
+
+  public listStaleRunningExternalDelegations(
+    staleThresholdMs: number,
+    now = Date.now(),
+  ): ExternalDelegationRecord[] {
+    return this.externalDelegations.listStaleRunningExternalDelegations(staleThresholdMs, now);
   }
 
   // ---------- Target-Hub Session Completion Callbacks (SQLite v22) ----------

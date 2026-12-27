@@ -41,6 +41,7 @@ import {
   type BrowserBridgeOptions,
   type DesktopCuaPolicyInput,
   type HerdrStatusWatcherOptions,
+  type InteractivePtyManagerOptions,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
@@ -101,12 +102,14 @@ import {
   type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
+  type ApprovalRequest,
   type ApprovalRiskTier,
   type ApprovalRulesConfig,
   type McpServerConfig,
   type NodeCapabilities,
   type PolicyRejectionRecord,
   type SessionEventPush,
+  type TerminalStatusEntry,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -168,6 +171,10 @@ export interface NodeAgentOptions {
   /** Optional profile root directory for isolated per-profile Desktop CUA helper socket/state paths. */
   profileRootDir?: string;
   herdrRuntime?: HerdrPtyRuntime;
+  /** Optional pre-configured built-in InteractivePtyManager (useful for deterministic testing). */
+  interactivePty?: InteractivePtyManager;
+  /** Optional tuning for built-in InteractivePtyManager (e.g. `promptIdleTimeoutMs`). */
+  interactivePtyOptions?: InteractivePtyManagerOptions;
   /** Optional pre-configured HerdrStatusWatcher (for deterministic unit/E2E testing). */
   herdrStatusWatcher?: HerdrStatusWatcher;
   /** Optional HerdrStatusWatcher polling/lifecycle tuning (`enabled: false` disables background polling). */
@@ -257,6 +264,7 @@ interface PendingApprovalEntry {
   targetScope: string;
   denyAllowSession: boolean;
   riskTier?: ApprovalRiskTier;
+  request: ApprovalRequest;
   settle: (decision: ApprovalDecision) => void;
   timer: NodeJS.Timeout;
 }
@@ -403,7 +411,8 @@ export class NodeAgent {
   private pty: HerdrPtyRuntime | null;
   private readonly herdrExplicitlyInjected: boolean;
   private readonly herdrStatusWatcher: HerdrStatusWatcher | null;
-  private readonly interactivePty = new InteractivePtyManager();
+  private readonly interactivePty: InteractivePtyManager;
+  private readonly unsubscribeInteractivePtyStatus: () => void;
   private readonly ptySubscriptions = new Map<string, () => void>();
   private readonly herdrPollTimers = new Map<string, { timer: NodeJS.Timeout; lastSnapshot: string }>();
   private readonly activeBrowserStreamViewers = new Map<
@@ -416,6 +425,7 @@ export class NodeAgent {
   private readonly bufferedRuns = new Map<string, PendingFlushRunState>();
   private nextBufferId = 1;
   private readonly inflightRegisterBufferIds = new Set<number>();
+  private readonly inflightRegisterApprovalIds = new Set<string>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
   private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -496,6 +506,21 @@ export class NodeAgent {
       (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core")
         ? new HerdrPtyRuntime()
         : null);
+    this.interactivePty = opts.interactivePty ?? new InteractivePtyManager(opts.interactivePtyOptions);
+    this.unsubscribeInteractivePtyStatus = this.interactivePty.onStatusChange((evt) => {
+      if (!this.isConnected) return;
+      this.sendJson({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "pty.status_snapshot",
+        params: {
+          nodeId: this.identity.nodeId,
+          timestamp: Date.now(),
+          terminals: [evt.entry],
+          delta: true,
+        },
+      });
+    });
     this.herdrStatusWatcher =
       opts.herdrStatusWatcher ??
       (opts.herdrStatusWatcherOptions?.enabled === false
@@ -504,14 +529,26 @@ export class NodeAgent {
             nodeId: this.identity.nodeId,
             runtime: () => this.pty,
             onSnapshot: (snapshot) => {
-              if (this.isConnected) {
+              if (!this.isConnected) return;
+              if (snapshot.delta) {
                 this.sendJson({
                   jsonrpc: "2.0",
                   priority: "normal",
                   method: "pty.status_snapshot",
                   params: snapshot,
                 });
+                return;
               }
+              this.sendJson({
+                jsonrpc: "2.0",
+                priority: "normal",
+                method: "pty.status_snapshot",
+                params: {
+                  ...snapshot,
+                  terminals: this.mergeTerminalStatusEntries(snapshot.terminals),
+                  delta: false,
+                },
+              });
             },
             ...(opts.herdrStatusWatcherOptions?.activePollMs !== undefined
               ? { activePollMs: opts.herdrStatusWatcherOptions.activePollMs }
@@ -560,11 +597,45 @@ export class NodeAgent {
     }));
   }
 
-  /** Triggers an immediate `herdr-core` status poll & snapshot push (useful for deterministic E2E tests). */
+  private mergeTerminalStatusEntries(herdrEntries?: readonly TerminalStatusEntry[]): TerminalStatusEntry[] {
+    const byAddr = new Map<string, TerminalStatusEntry>();
+    for (const entry of this.interactivePty.getTerminalStatusEntries()) {
+      byAddr.set(entry.address, entry);
+    }
+    const herdr = herdrEntries ?? this.herdrStatusWatcher?.getTrackedTerminals() ?? [];
+    for (const entry of herdr) {
+      byAddr.set(entry.address, entry);
+    }
+    return [...byAddr.values()];
+  }
+
+  private pushMergedTerminalStatusSnapshot(timestamp = Date.now()): boolean {
+    if (!this.isConnected) return false;
+    this.sendJson({
+      jsonrpc: "2.0",
+      priority: "normal",
+      method: "pty.status_snapshot",
+      params: {
+        nodeId: this.identity.nodeId,
+        timestamp,
+        terminals: this.mergeTerminalStatusEntries(),
+        delta: false,
+      },
+    });
+    return true;
+  }
+
+  /** Triggers an immediate merged (`herdr-core` + built-in PTY) status poll & snapshot push (useful for deterministic E2E tests). */
   public async pollTerminalStatusNow(opts?: { forceFull?: boolean }): Promise<boolean> {
-    if (!this.herdrStatusWatcher) return false;
-    const res = await this.herdrStatusWatcher.pollOnce(opts);
-    return res.emitted;
+    let emitted = false;
+    if (this.herdrStatusWatcher) {
+      const res = await this.herdrStatusWatcher.pollOnce(opts);
+      emitted = res.emitted;
+    }
+    if (!emitted && this.isConnected && (opts?.forceFull || this.interactivePty.getTerminalStatusEntries().length > 0)) {
+      return this.pushMergedTerminalStatusSnapshot();
+    }
+    return emitted;
   }
 
   public async start(waitForConnectedMs = 10_000): Promise<void> {
@@ -639,6 +710,7 @@ export class NodeAgent {
     }
     this.stopHeartbeatAndPing();
     this.herdrStatusWatcher?.stop();
+    this.unsubscribeInteractivePtyStatus();
     this.browser.stopIdleReaper();
     this.detachAllPtyStreams();
     this.activeBrowserStreamViewers.clear();
@@ -655,6 +727,7 @@ export class NodeAgent {
     this.fencedGenerations.clear();
     this.bufferedRuns.clear();
     this.inflightRegisterBufferIds.clear();
+    this.inflightRegisterApprovalIds.clear();
     await this.browser.dispose().catch(() => undefined);
     await this.desktopCua.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
@@ -720,6 +793,8 @@ export class NodeAgent {
         // Hub has already processed all buffered events embedded in `node.register` before
         // running `reconcileNodeRuns()`, so remove those acknowledged entries from the buffer.
         this.ackInflightRegisterBufferedEvents();
+        const reportedApprovalIds = new Set(this.inflightRegisterApprovalIds);
+        this.inflightRegisterApprovalIds.clear();
         const reconcile = (
           msg.result as
             | {
@@ -742,12 +817,27 @@ export class NodeAgent {
             }
           }
         }
+        // Flush any approvals created during the register handshake round-trip that were not
+        // yet embedded in `node.register.pendingApprovals`.
+        for (const [approvalId, entry] of this.pendingApprovals.entries()) {
+          if (!reportedApprovalIds.has(approvalId) && this.activeRuns.has(entry.runId)) {
+            this.sendJson({
+              jsonrpc: "2.0",
+              priority: "control",
+              method: "policy.approval_request",
+              params: entry.request,
+            });
+          }
+        }
         // Flush any remaining buffered durable events (e.g. events emitted during the handshake
         // round-trip or overflow beyond inline register cap) in strict chronological order.
         this.flushRemainingBufferedEvents(ws);
         this.startHeartbeat();
         this.startPingMonitor(ws);
         this.herdrStatusWatcher?.start({ forceFull: true });
+        if ((!this.herdrStatusWatcher || !this.pty) && this.interactivePty.getTerminalStatusEntries().length > 0) {
+          this.pushMergedTerminalStatusSnapshot();
+        }
         for (const waiter of this.readyWaiters.splice(0)) {
           waiter.resolve();
         }
@@ -772,6 +862,7 @@ export class NodeAgent {
       this.ws = null;
       this.registered = false;
       this.inflightRegisterBufferIds.clear();
+      this.inflightRegisterApprovalIds.clear();
       this.stopHeartbeatAndPing();
       this.herdrStatusWatcher?.stop();
       this.detachAllPtyStreams();
@@ -856,6 +947,15 @@ export class NodeAgent {
       }
     }
 
+    const pendingApprovals: ApprovalRequest[] = [];
+    this.inflightRegisterApprovalIds.clear();
+    for (const [approvalId, entry] of this.pendingApprovals.entries()) {
+      if (this.activeRuns.has(entry.runId)) {
+        pendingApprovals.push(entry.request);
+        this.inflightRegisterApprovalIds.add(approvalId);
+      }
+    }
+
     this.sendJson({
       jsonrpc: "2.0",
       id: "register-handshake",
@@ -873,6 +973,7 @@ export class NodeAgent {
         ...(this.approvalRules ? { approvalRules: this.approvalRules } : {}),
         activeRuns,
         ...(bufferedEvents.length > 0 ? { bufferedEvents } : {}),
+        ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
         activeBrowserLeases: this.browser.listLeases(),
         challengeSignature: sig,
         agentVersion: this.agentVersion,
@@ -1449,6 +1550,29 @@ export class NodeAgent {
                   }, this.approvalTimeoutMs);
                   timer.unref?.();
 
+                  const sanitizedSummary =
+                    redactPolicySnippet(req.title).trim() || (req.kind?.trim() || "execute");
+                  const approvalRequest: ApprovalRequest = {
+                    approvalId,
+                    sessionId: parsed.sessionId,
+                    runId: parsed.runId,
+                    generation: parsed.generation,
+                    source: "acp_permission_request",
+                    level: "L2",
+                    toolName: req.kind ?? "execute",
+                    summary: sanitizedSummary,
+                    ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
+                    ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
+                    ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
+                    ...(verdict.denyAllowSession !== undefined
+                      ? { denyAllowSession: verdict.denyAllowSession }
+                      : {}),
+                    ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
+                    ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
+                    rawInput: req.rawInput,
+                    createdAt: Date.now(),
+                  };
+
                   this.pendingApprovals.set(approvalId, {
                     runId: parsed.runId,
                     sessionId: parsed.sessionId,
@@ -1458,36 +1582,20 @@ export class NodeAgent {
                     targetScope,
                     denyAllowSession: Boolean(verdict.denyAllowSession),
                     riskTier: verdict.riskTier,
+                    request: approvalRequest,
                     settle,
                     timer,
                   });
                   abort.signal.addEventListener("abort", onAbort, { once: true });
 
-                  this.sendJson({
-                    jsonrpc: "2.0",
-                    priority: "control",
-                    method: "policy.approval_request",
-                    params: {
-                      approvalId,
-                      sessionId: parsed.sessionId,
-                      runId: parsed.runId,
-                      generation: parsed.generation,
-                      source: "acp_permission_request",
-                      level: "L2",
-                      toolName: req.kind ?? "execute",
-                      summary: redactPolicySnippet(req.title),
-                      ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
-                      ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
-                      ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
-                      ...(verdict.denyAllowSession !== undefined
-                        ? { denyAllowSession: verdict.denyAllowSession }
-                        : {}),
-                      ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
-                      ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
-                      rawInput: req.rawInput,
-                      createdAt: Date.now(),
-                    },
-                  });
+                  if (this.isConnected) {
+                    this.sendJson({
+                      jsonrpc: "2.0",
+                      priority: "control",
+                      method: "policy.approval_request",
+                      params: approvalRequest,
+                    });
+                  }
                 });
               },
             })
@@ -1920,6 +2028,9 @@ export class NodeAgent {
             cwd: t.cwd,
             command: t.command,
             pid: t.pid,
+            ...(t.agent ? { agent: t.agent } : {}),
+            ...(t.state ? { state: t.state } : {}),
+            ...(t.turn !== undefined ? { turn: t.turn } : {}),
             status: t.status,
             backend: "builtin" as const,
           }));

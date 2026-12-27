@@ -19,6 +19,7 @@ import {
   type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { broadcastExternalDelegationUpdated } from "./federation.js";
 import { SubmitTurnRequestSchema } from "../utils/http-helpers.js";
 import {
   assertSafeGitRef,
@@ -129,7 +130,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
   app.get("/api/v1/sessions/:id", (c) => {
     const sessionId = c.req.param("id");
-    const session = ctx.orchestrator.getSession(sessionId);
+    const session = ctx.orchestrator.getSessionWithDerivedState(sessionId);
     if (!session) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
@@ -140,11 +141,14 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const liveSnapshot = isActiveTurnStatus(session.status)
       ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
       : null;
+    const pendingAsyncContinuation = ctx.orchestrator.hasPendingAsyncContinuation(sessionId);
     return c.json({
       session: {
         ...merged,
         ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
       },
+      hasPendingAsyncContinuation: pendingAsyncContinuation.waiting,
+      pendingAsyncContinuation,
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });
@@ -683,6 +687,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         sessionIds: res.cancelledSessionIds,
         cancelledTakeoverIds: cancelledTakeovers,
       });
+    }
+    for (const extId of res.cancelledExternalDelegationIds) {
+      const rec = ctx.orchestrator.getExternalDelegation(extId);
+      if (rec) {
+        broadcastExternalDelegationUpdated(ctx, rec, "updated");
+      }
     }
     ctx.services.delegation.wakeAffectedBatchParents(res.affectedBatchParents);
     return c.json(res);

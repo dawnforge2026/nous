@@ -650,6 +650,27 @@ export class NodeWsBridge implements NodeTransportBridge {
           reg.data.activeRuns,
         );
 
+        // Reconcile any unresolved L2 approval requests still blocking active runs on this node.
+        // Strictly skip runs retired/cancelled by reconcile; recordApprovalRequest deduplicates by approvalId.
+        if (reg.data.pendingApprovals.length > 0) {
+          const reattachedSet = new Set(reconcile.reattachedRunIds);
+          const deadRunSet = new Set<string>([
+            ...reconcile.retiredRunIds,
+            ...reconcile.staleRunsToCancel.map((s) => s.runId),
+          ]);
+          for (const pendingApproval of reg.data.pendingApprovals) {
+            if (
+              !reattachedSet.has(pendingApproval.runId) ||
+              deadRunSet.has(pendingApproval.runId)
+            ) {
+              continue;
+            }
+            this.opts.orchestrator.recordApprovalRequest(
+              this.opts.callbacks.sanitizeApprovalRequestForPersistence(pendingApproval),
+            );
+          }
+        }
+
         if (frame.id !== undefined) {
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true, reconcile } }));
         }

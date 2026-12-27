@@ -10,6 +10,7 @@ import {
   GuardrailError,
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
+  type FederationCancelRemoteOutboxPayload,
   type FederationNotifyCallbackOutboxPayload,
 } from "@nous/core-engine";
 import {
@@ -34,6 +35,7 @@ import type {
   OutboxAndEventsServiceFacade,
 } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
 import {
   extractBindingChannelMeta,
@@ -412,6 +414,12 @@ export function createChannelGatewayHost(deps: {
           reason: "session_cancel",
           sessionIds: res.cancelledSessionIds,
         });
+      }
+      for (const extId of res.cancelledExternalDelegationIds) {
+        const rec = ctx.orchestrator.getExternalDelegation(extId);
+        if (rec) {
+          broadcastExternalDelegationUpdated(ctx, rec, "updated");
+        }
       }
       ctx.services.delegation.wakeAffectedBatchParents(res.affectedBatchParents);
     },
@@ -1497,6 +1505,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     this.ctx.outbox.register("federation.notify_callback", async (effect) => {
       const payload = effect.payload as FederationNotifyCallbackOutboxPayload;
       await this.ctx.services.federation.deliverCompletionCallback(payload);
+      return {};
+    });
+
+    this.ctx.outbox.register("federation.cancel_remote", async (effect) => {
+      const payload = effect.payload as FederationCancelRemoteOutboxPayload;
+      await this.ctx.services.federation.cancelRemoteDelegation(payload);
       return {};
     });
   }

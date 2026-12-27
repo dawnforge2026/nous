@@ -456,12 +456,17 @@ export class SessionControlService {
   public cancelSessionTree(
     sessionId: string,
     reason = "user_cancelled",
-  ): { cancelledSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
+  ): {
+    cancelledSessionIds: string[];
+    affectedBatchParents: AffectedBatchParent[];
+    cancelledExternalDelegationIds: string[];
+  } {
     const target = this.deps.getSession(sessionId);
     if (!target) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
 
     const now = Date.now();
     const cancelledSessionIds: string[] = [];
+    const cancelledExternalDelegationIds: string[] = [];
     const rawAffectedParents: AffectedBatchParent[] = [];
     const published: DurableEventBroadcast[] = [];
 
@@ -536,6 +541,60 @@ export class SessionControlService {
              WHERE session_id = ? AND status IN ('pending', 'claiming')`,
           )
           .run(s.id);
+
+        // Cancel any active cross-Hub external delegations owned by this cancelled session
+        // and enqueue best-effort remote cancellation outbox effects on the control lane.
+        const activeExternalDelegations = this.ctx.coreDb.db
+          .prepare(
+            `SELECT id, remote_session_id, remote_hub_url, target_hub_label, target_profile
+             FROM external_delegations
+             WHERE parent_session_id = ? AND status IN ('pending', 'running')
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(s.id) as Array<{
+          id: string;
+          remote_session_id: string;
+          remote_hub_url: string | null;
+          target_hub_label: string;
+          target_profile: string | null;
+        }>;
+        if (activeExternalDelegations.length > 0) {
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE external_delegations
+               SET status = 'cancelled',
+                   summary = COALESCE(summary, ?),
+                   updated_at = ?,
+                   completed_at = COALESCE(completed_at, ?)
+               WHERE parent_session_id = ? AND status IN ('pending', 'running')`,
+            )
+            .run(`Parent session cancelled (${reason})`, now, now, s.id);
+          const insCancelRemote = this.ctx.coreDb.db.prepare(
+            `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+             VALUES (?, 'control', ?, ?, 'federation.cancel_remote', ?, ?, 'pending', ?, ?)`,
+          );
+          for (const ext of activeExternalDelegations) {
+            cancelledExternalDelegationIds.push(ext.id);
+            const cancelRemoteEffId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+            insCancelRemote.run(
+              cancelRemoteEffId,
+              s.id,
+              nextGen,
+              ext.remote_hub_url ?? ext.target_hub_label,
+              JSON.stringify({
+                externalDelegationId: ext.id,
+                parentSessionId: s.id,
+                remoteSessionId: ext.remote_session_id,
+                remoteHubUrl: ext.remote_hub_url,
+                targetHubLabel: ext.target_hub_label,
+                targetProfile: ext.target_profile,
+                reason,
+              }),
+              now,
+              now,
+            );
+          }
+        }
 
         const openTakeovers = this.ctx.coreDb.db
           .prepare(
@@ -661,6 +720,7 @@ export class SessionControlService {
     return {
       cancelledSessionIds,
       affectedBatchParents: this.deps.mergeAffectedBatchParents(rawAffectedParents),
+      cancelledExternalDelegationIds,
     };
   }
 

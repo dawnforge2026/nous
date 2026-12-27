@@ -55,6 +55,20 @@ export interface ListExternalDelegationsFilter {
   batchKey?: string;
 }
 
+/**
+ * Durable Outbox payload for `effect_type = 'federation.cancel_remote'`.
+ * Contains zero credentials; Hub's FederationService resolves peer tokens strictly in memory.
+ */
+export interface FederationCancelRemoteOutboxPayload {
+  externalDelegationId: string;
+  parentSessionId: string;
+  remoteSessionId: string;
+  remoteHubUrl: string | null;
+  targetHubLabel: string;
+  targetProfile: string | null;
+  reason: string;
+}
+
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 
 export function generateExternalCallbackToken(): string {
@@ -314,6 +328,26 @@ export class ExternalDelegationService {
     const rows = this.ctx.coreDb.db
       .prepare(`SELECT * FROM external_delegations ${whereSql} ORDER BY created_at ASC, rowid ASC`)
       .all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRow(r));
+  }
+
+  /**
+   * Lists active (`pending` / `running`) external delegations that have received no update
+   * for at least `staleThresholdMs` (used by Hub's periodic federation liveness reconciler).
+   */
+  public listStaleRunningExternalDelegations(
+    staleThresholdMs: number,
+    now = Date.now(),
+  ): ExternalDelegationRecord[] {
+    const cutoff = now - Math.max(0, Math.trunc(staleThresholdMs));
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT * FROM external_delegations
+         WHERE status IN ('pending', 'running')
+           AND updated_at <= ?
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all(cutoff) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRow(r));
   }
 

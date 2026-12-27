@@ -6,21 +6,25 @@ import { join, resolve } from "node:path";
 import {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   GuardrailError,
+  type FederationCancelRemoteOutboxPayload,
   type FederationNotifyCallbackOutboxPayload,
   type OutboxRetryableError,
 } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
   EXTERNAL_DELEGATION_TITLE_MAX_CHARS,
   FederationDelegateInputSchema,
   FederationPeerConfigSchema,
   isSafeFederationHttpUrl,
+  type ExternalDelegationStatus,
   type FederationDelegateInputRaw,
   type FederationPeerConfig,
   type FederationPeerSummary,
 } from "@nous/protocol";
 import type {
   FederationDelegateResult,
+  FederationLivenessReconcileSummary,
   FederationServiceFacade,
   HubContext,
   HubFederationPeerRuntimeConfig,
@@ -28,9 +32,13 @@ import type {
 import {
   broadcastExternalDelegationUpdated,
   buildExternalDelegationCallbackUrl,
+  dispatchExternalDelegationWakeup,
 } from "../routes/federation.js";
 
 const DEFAULT_FEDERATION_HTTP_TIMEOUT_MS = 15_000;
+export const DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS = 60_000;
+export const DEFAULT_FEDERATION_STALE_THRESHOLD_MS = 10 * 60_000;
+const MAX_REMOTE_ROLLOVER_HOPS = 5;
 
 export interface FederationHttpResponse {
   ok: boolean;
@@ -441,7 +449,39 @@ export interface FederationServiceOptions {
   peerCredentials?: Record<string, string>;
   fetchImpl?: typeof fetch;
   progressCallbackIntervalMs?: number;
+  /** Interval (ms) for periodic stale external delegation liveness sweeps. Default 60_000ms (0 disables). */
+  livenessIntervalMs?: number;
+  /** Inactivity threshold (ms) after which a `running` external delegation is probed on its Peer Hub. Default 10 minutes. */
+  staleThresholdMs?: number;
 }
+
+function normalizeHubUrlForMatch(rawUrl: string | null | undefined): string {
+  return typeof rawUrl === "string" ? rawUrl.trim().replace(/\/+$/, "").toLowerCase() : "";
+}
+
+const ACTIVE_REMOTE_SESSION_STATUSES = new Set([
+  "running",
+  "queued",
+  "awaiting_approval",
+  "checkpointing",
+  "paused",
+]);
+
+const ACTIVE_REMOTE_DERIVED_STATES = new Set([
+  "running",
+  "needs_you",
+  "waiting_delegation",
+  "waiting_wakeup",
+]);
+
+const TERMINAL_REMOTE_SESSION_STATUSES = new Set([
+  "idle",
+  "closed",
+  "error",
+  "failed",
+  "cancelled",
+  "interrupted_unknown",
+]);
 
 export class FederationService implements FederationServiceFacade {
   private readonly peersById = new Map<string, CompiledPeerEntry>();
@@ -449,6 +489,10 @@ export class FederationService implements FederationServiceFacade {
   private readonly peerCredentials: Record<string, string>;
   private readonly fetchImpl?: typeof fetch;
   public readonly progressCallbackIntervalMs: number;
+  public readonly livenessIntervalMs: number;
+  public readonly staleThresholdMs: number;
+  private livenessTimer: NodeJS.Timeout | null = null;
+  private livenessSweepInFlight = false;
 
   constructor(
     private readonly ctx: HubContext,
@@ -461,6 +505,14 @@ export class FederationService implements FederationServiceFacade {
       Number.isFinite(opts.progressCallbackIntervalMs)
         ? Math.max(0, Math.trunc(opts.progressCallbackIntervalMs))
         : DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS;
+    this.livenessIntervalMs =
+      typeof opts.livenessIntervalMs === "number" && Number.isFinite(opts.livenessIntervalMs)
+        ? Math.max(0, Math.trunc(opts.livenessIntervalMs))
+        : DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS;
+    this.staleThresholdMs =
+      typeof opts.staleThresholdMs === "number" && Number.isFinite(opts.staleThresholdMs)
+        ? Math.max(0, Math.trunc(opts.staleThresholdMs))
+        : DEFAULT_FEDERATION_STALE_THRESHOLD_MS;
 
     for (const rawPeer of opts.peers ?? []) {
       const { resolvedToken, ...schemaInput } = rawPeer;
@@ -894,6 +946,451 @@ export class FederationService implements FederationServiceFacade {
 
     if (payload.terminal) {
       this.ctx.orchestrator.markSessionCompletionCallbackTerminalDelivered(cb.id);
+    }
+  }
+
+  private findPeerForExternalDelegation(info: {
+    remoteHubUrl?: string | null;
+    targetHubLabel?: string | null;
+    targetProfile?: string | null;
+  }): CompiledPeerEntry | null {
+    const entries = [...this.peersById.values()];
+    if (entries.length === 0) return null;
+
+    const wantedUrl = normalizeHubUrlForMatch(info.remoteHubUrl);
+    const wantedProfile = normalizeIdentifier(info.targetProfile);
+    const wantedLabel = normalizeIdentifier(info.targetHubLabel);
+
+    if (wantedUrl) {
+      const urlMatches = entries.filter(
+        (e) => normalizeHubUrlForMatch(e.config.hubUrl) === wantedUrl,
+      );
+      if (urlMatches.length === 1) return urlMatches[0]!;
+      if (urlMatches.length > 1) {
+        const exact =
+          urlMatches.find(
+            (e) =>
+              (!wantedProfile || normalizeIdentifier(e.config.targetProfile) === wantedProfile) &&
+              (!wantedLabel || normalizeIdentifier(e.config.label) === wantedLabel),
+          ) ??
+          urlMatches.find(
+            (e) => wantedProfile && normalizeIdentifier(e.config.targetProfile) === wantedProfile,
+          ) ??
+          urlMatches[0]!;
+        return exact;
+      }
+    }
+
+    if (wantedProfile && wantedLabel) {
+      const matched = entries.find(
+        (e) =>
+          normalizeIdentifier(e.config.targetProfile) === wantedProfile &&
+          normalizeIdentifier(e.config.label) === wantedLabel,
+      );
+      if (matched) return matched;
+    }
+
+    if (wantedLabel) {
+      const labelMatches = entries.filter((e) => normalizeIdentifier(e.config.label) === wantedLabel);
+      if (labelMatches.length === 1) return labelMatches[0]!;
+    }
+
+    return null;
+  }
+
+  /**
+   * Executes a best-effort `federation.cancel_remote` control-lane outbox effect by invoking
+   * `POST /api/v1/sessions/:remoteSessionId/cancel` on the Peer Hub using existing outbound
+   * federation credentials and timeout settings.
+   */
+  public async cancelRemoteDelegation(
+    payload: FederationCancelRemoteOutboxPayload,
+  ): Promise<void> {
+    const remoteSessionId = payload.remoteSessionId?.trim();
+    if (!remoteSessionId) return;
+
+    const peerEntry = this.findPeerForExternalDelegation({
+      remoteHubUrl: payload.remoteHubUrl,
+      targetHubLabel: payload.targetHubLabel,
+      targetProfile: payload.targetProfile,
+    });
+    if (!peerEntry) {
+      // Manually tracked external delegation without a configured peer — best-effort no-op
+      return;
+    }
+    const peer = peerEntry.config;
+    const peerToken = this.resolvePeerToken(peer);
+    if (!peerToken) {
+      return;
+    }
+
+    const url = `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/cancel`;
+    let res: FederationHttpResponse;
+    try {
+      res = await federationHttpRequest(
+        url,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${peerToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            reason: `parent_cancelled: ${payload.reason || "user_cancelled"}`,
+          }),
+          timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
+        },
+        this.fetchImpl,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new FederationCallbackDeliveryError(
+        `Federation remote cancel network error: ${redactSecrets(msg)}`,
+        { retryable: true, maxAttempts: 3 },
+      );
+    }
+
+    if (res.ok || res.status === 404) {
+      // Cancelled cleanly or remote session no longer exists
+      return;
+    }
+
+    const failFast = res.status === 400 || res.status === 401 || res.status === 403;
+    throw new FederationCallbackDeliveryError(
+      `Federation remote cancel rejected with HTTP ${res.status}`,
+      {
+        retryable: !failFast,
+        statusCode: res.status,
+        maxAttempts: failFast ? 1 : 3,
+      },
+    );
+  }
+
+  public startLivenessReconciler(): void {
+    if (this.livenessTimer || this.livenessIntervalMs <= 0) return;
+    this.livenessTimer = setInterval(() => {
+      void this.reconcileStaleExternalDelegations().catch(() => undefined);
+    }, this.livenessIntervalMs);
+    this.livenessTimer.unref?.();
+  }
+
+  public stopLivenessReconciler(): void {
+    if (this.livenessTimer) {
+      clearInterval(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+  }
+
+  private async fetchRemoteSessionEventsBestEffort(
+    peer: FederationPeerConfig,
+    peerToken: string,
+    remoteSessionId: string,
+  ): Promise<Array<{ kind?: string; payload?: Record<string, unknown> }> | null> {
+    try {
+      const res = await federationHttpRequest(
+        `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(remoteSessionId)}/events?tail=10`,
+        {
+          method: "GET",
+          headers: { authorization: `Bearer ${peerToken}` },
+          timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
+        },
+        this.fetchImpl,
+      );
+      if (!res.ok) return null;
+      const body = (await res.json()) as { events?: unknown };
+      if (!Array.isArray(body?.events)) return null;
+      return body.events.filter(
+        (ev): ev is { kind?: string; payload?: Record<string, unknown> } =>
+          Boolean(ev && typeof ev === "object" && !Array.isArray(ev)),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Probes stale `running` external delegations (no update for `>= staleThresholdMs`) on their
+   * Peer Hubs via `GET /api/v1/sessions/:remoteSessionId`. When a remote session has reached a
+   * terminal state (`idle`/`closed`/`error`/`cancelled`/`interrupted_unknown`) with no pending
+   * async continuations, synthesizes the missed completion update so `wait_all` batches unblock
+   * and parent sessions wake cleanly.
+   */
+  public async reconcileStaleExternalDelegations(opts?: {
+    staleThresholdMs?: number;
+    now?: number;
+  }): Promise<FederationLivenessReconcileSummary> {
+    const summary: FederationLivenessReconcileSummary = {
+      checked: 0,
+      reconciledIds: [],
+      wokeParentSessionIds: [],
+      skippedActiveIds: [],
+      failedProbeIds: [],
+    };
+    if (this.livenessSweepInFlight) return summary;
+    this.livenessSweepInFlight = true;
+
+    try {
+      const thresholdMs =
+        typeof opts?.staleThresholdMs === "number" && Number.isFinite(opts.staleThresholdMs)
+          ? Math.max(0, Math.trunc(opts.staleThresholdMs))
+          : this.staleThresholdMs;
+      const now = opts?.now ?? Date.now();
+      const stale = this.ctx.orchestrator.listStaleRunningExternalDelegations(thresholdMs, now);
+      if (stale.length === 0) return summary;
+
+      for (const delegation of stale) {
+        const peerEntry = this.findPeerForExternalDelegation(delegation);
+        if (!peerEntry) continue;
+        const peer = peerEntry.config;
+        const peerToken = this.resolvePeerToken(peer);
+        if (!peerToken) continue;
+
+        summary.checked += 1;
+
+        let effectiveRemoteId = delegation.remoteSessionId;
+        let probedBody: Record<string, unknown> | null = null;
+        let notFound = false;
+        let probeError = false;
+
+        const visitedRemoteIds = new Set<string>();
+        for (let hop = 0; hop <= MAX_REMOTE_ROLLOVER_HOPS; hop++) {
+          if (visitedRemoteIds.has(effectiveRemoteId)) break;
+          visitedRemoteIds.add(effectiveRemoteId);
+
+          let res: FederationHttpResponse;
+          try {
+            res = await federationHttpRequest(
+              `${peer.hubUrl}/api/v1/sessions/${encodeURIComponent(effectiveRemoteId)}`,
+              {
+                method: "GET",
+                headers: { authorization: `Bearer ${peerToken}` },
+                timeoutMs: DEFAULT_FEDERATION_HTTP_TIMEOUT_MS,
+              },
+              this.fetchImpl,
+            );
+          } catch {
+            probeError = true;
+            break;
+          }
+
+          if (res.status === 404) {
+            notFound = true;
+            break;
+          }
+          if (!res.ok) {
+            probeError = true;
+            break;
+          }
+
+          let parsed: unknown;
+          try {
+            parsed = await res.json();
+          } catch {
+            probeError = true;
+            break;
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            probeError = true;
+            break;
+          }
+          probedBody = parsed as Record<string, unknown>;
+          const remoteSess =
+            probedBody.session &&
+            typeof probedBody.session === "object" &&
+            !Array.isArray(probedBody.session)
+              ? (probedBody.session as Record<string, unknown>)
+              : null;
+          const rolledOverTo =
+            typeof remoteSess?.rolledOverTo === "string" && remoteSess.rolledOverTo.trim().length > 0
+              ? remoteSess.rolledOverTo.trim()
+              : null;
+          if (rolledOverTo && !visitedRemoteIds.has(rolledOverTo)) {
+            effectiveRemoteId = rolledOverTo;
+            continue;
+          }
+          break;
+        }
+
+        if (probeError) {
+          summary.failedProbeIds.push(delegation.id);
+          continue;
+        }
+
+        let synthesizedStatus: Extract<
+          ExternalDelegationStatus,
+          "completed" | "failed" | "cancelled"
+        > | null = null;
+        let stepCount: number | undefined;
+        let branchName: string | undefined;
+        let synthesizedSummary: string | undefined;
+        let prUrl: string | undefined;
+
+        if (notFound) {
+          synthesizedStatus = "failed";
+          synthesizedSummary =
+            "Remote session not found on Peer Hub (reconciled by federation liveness check)";
+        } else if (probedBody) {
+          const remoteSess =
+            probedBody.session &&
+            typeof probedBody.session === "object" &&
+            !Array.isArray(probedBody.session)
+              ? (probedBody.session as Record<string, unknown>)
+              : probedBody;
+
+          const pendingAsyncObj =
+            probedBody.pendingAsyncContinuation &&
+            typeof probedBody.pendingAsyncContinuation === "object" &&
+            !Array.isArray(probedBody.pendingAsyncContinuation)
+              ? (probedBody.pendingAsyncContinuation as { waiting?: unknown })
+              : null;
+          const hasPendingContinuation =
+            probedBody.hasPendingAsyncContinuation === true ||
+            remoteSess.hasPendingAsyncContinuation === true ||
+            pendingAsyncObj?.waiting === true;
+
+          const rawStatus =
+            typeof remoteSess.status === "string" ? remoteSess.status.trim().toLowerCase() : "";
+          const rawDerived =
+            typeof remoteSess.derivedState === "string"
+              ? remoteSess.derivedState.trim().toLowerCase()
+              : typeof probedBody.derivedState === "string"
+                ? probedBody.derivedState.trim().toLowerCase()
+                : "";
+
+          if (
+            hasPendingContinuation ||
+            ACTIVE_REMOTE_SESSION_STATUSES.has(rawStatus) ||
+            ACTIVE_REMOTE_DERIVED_STATES.has(rawDerived)
+          ) {
+            summary.skippedActiveIds.push(delegation.id);
+            continue;
+          }
+
+          if (!TERMINAL_REMOTE_SESSION_STATUSES.has(rawStatus)) {
+            summary.skippedActiveIds.push(delegation.id);
+            continue;
+          }
+
+          if (typeof remoteSess.stepCount === "number" && Number.isFinite(remoteSess.stepCount)) {
+            stepCount = Math.max(delegation.stepCount, Math.trunc(remoteSess.stepCount));
+          }
+          if (typeof remoteSess.branchName === "string" && remoteSess.branchName.trim().length > 0) {
+            branchName = remoteSess.branchName.trim();
+          }
+
+          if (rawStatus === "cancelled") {
+            synthesizedStatus = "cancelled";
+          } else if (
+            rawStatus === "error" ||
+            rawStatus === "failed" ||
+            rawStatus === "interrupted_unknown" ||
+            rawDerived === "error"
+          ) {
+            synthesizedStatus = "failed";
+          } else {
+            synthesizedStatus = "completed";
+          }
+
+          // Best-effort event inspection to recover final assistant summary, PR URL, or error/cancel reason
+          const events = await this.fetchRemoteSessionEventsBestEffort(
+            peer,
+            peerToken,
+            effectiveRemoteId,
+          );
+          if (events && events.length > 0) {
+            for (let i = events.length - 1; i >= 0; i--) {
+              const ev = events[i]!;
+              const evPayload =
+                ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
+                  ? ev.payload
+                  : {};
+              if (ev.kind === "assistant_final") {
+                const text = typeof evPayload.finalText === "string" ? evPayload.finalText.trim() : "";
+                if (text) {
+                  synthesizedSummary = redactSecrets(text).slice(
+                    0,
+                    EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
+                  );
+                  prUrl = extractFirstSafePullRequestUrl(text);
+                }
+                break;
+              }
+              if (ev.kind === "error") {
+                if (synthesizedStatus === "completed") {
+                  synthesizedStatus = "failed";
+                }
+                const errMsg =
+                  typeof evPayload.message === "string" && evPayload.message.trim()
+                    ? evPayload.message.trim()
+                    : typeof evPayload.code === "string" && evPayload.code.trim()
+                      ? evPayload.code.trim()
+                      : "Remote turn failed";
+                synthesizedSummary = redactSecrets(errMsg).slice(
+                  0,
+                  EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
+                );
+                break;
+              }
+              if (
+                ev.kind === "cancelled" ||
+                (ev.kind === "job_state" && evPayload.state === "cancelled")
+              ) {
+                if (synthesizedStatus === "completed") {
+                  synthesizedStatus = "cancelled";
+                }
+                const cancelReason =
+                  typeof evPayload.reason === "string" && evPayload.reason.trim()
+                    ? evPayload.reason.trim()
+                    : "Remote session cancelled";
+                synthesizedSummary = redactSecrets(cancelReason).slice(
+                  0,
+                  EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
+                );
+                break;
+              }
+            }
+          }
+
+          if (!synthesizedSummary && !delegation.summary) {
+            synthesizedSummary =
+              synthesizedStatus === "completed"
+                ? "Reconciled as completed by federation liveness check (missed completion callback)"
+                : synthesizedStatus === "cancelled"
+                  ? "Reconciled as cancelled by federation liveness check"
+                  : `Reconciled as failed by federation liveness check (remote status: ${rawStatus})`;
+          }
+        }
+
+        if (!synthesizedStatus) continue;
+
+        const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
+          status: synthesizedStatus,
+          ...(stepCount !== undefined ? { stepCount } : {}),
+          ...(synthesizedSummary !== undefined ? { summary: synthesizedSummary } : {}),
+          ...(branchName ? { branchName } : {}),
+          ...(prUrl ? { prUrl } : {}),
+          evaluateWakeup: true,
+        });
+        if (!updated) continue;
+
+        summary.reconciledIds.push(delegation.id);
+        broadcastExternalDelegationUpdated(this.ctx, updated.record, "updated");
+
+        if (updated.shouldWakeParent) {
+          const wake = await dispatchExternalDelegationWakeup(
+            this.ctx,
+            updated.record.parentSessionId,
+            updated.wakeRecords,
+          );
+          if (wake.woke && wake.targetSessionId) {
+            summary.wokeParentSessionIds.push(wake.targetSessionId);
+          }
+        }
+      }
+
+      return summary;
+    } finally {
+      this.livenessSweepInFlight = false;
     }
   }
 }
