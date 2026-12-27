@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo, useRef } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
+import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
 import { isSyntheticSystemTurn } from "../lib/system-turn-envelopes.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
@@ -165,6 +166,7 @@ function ConversationStageInner({
     () => buildComposerMentionItems({ bots, workstreams: selectableWorkstreams, nodes, turns: stream.turns }),
     [bots, selectableWorkstreams, nodes, stream.turns],
   );
+  const handleSaveMessageAsTemplate = useCallback((body: string) => dispatchOpenTemplateManager({ mode: "create", prefillBody: body, botId: bot?.id ?? null }), [bot?.id]);
 
   const renderedInlineDockKeys = useMemo(
     () => collectInlineRenderedDockKeys(stream.turns, stream.priorSegmentTimelines),
@@ -191,13 +193,7 @@ function ConversationStageInner({
   }, [stream.turns, actions.startRollbackEdit]);
 
   const handleOpenFile = useCallback(
-    (filePath: string) => {
-      if (onOpenFile) {
-        onOpenFile(filePath);
-      } else {
-        onOpenInspector("files", { filePath });
-      }
-    },
+    (filePath: string) => (onOpenFile ? onOpenFile(filePath) : onOpenInspector("files", { filePath })),
     [onOpenFile, onOpenInspector],
   );
 
@@ -259,6 +255,7 @@ function ConversationStageInner({
     busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
     resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
     linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
+    onSaveAsTemplate: handleSaveMessageAsTemplate,
     onQuickReply: actions.handleQuickReply, onResolveApproval: actions.handleResolveApproval,
     onCancelTakeover: actions.handleCancelTakeover, onAnswerDecision: actions.handleAnswerDecision,
     onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
@@ -275,7 +272,7 @@ function ConversationStageInner({
     actions.handleCancelTakeover, actions.handleAnswerDecision, actions.handleDismissDecision,
     actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
     liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector,
-    handleOpenFile, sessionLinkContext, onOpenBrowserTakeover,
+    handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate,
   ]);
 
   return (

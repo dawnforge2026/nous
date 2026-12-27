@@ -27,6 +27,9 @@ import {
   type KnowledgeFileWriteResult,
   type KnowledgeTreeResponse,
   type PermissionLevel,
+  type PromptTemplate,
+  type PromptTemplateScope,
+  type PromptTemplateUpsertInput,
   type SkillDraft,
   type SkillIndexEntry,
 } from "@nous/protocol";
@@ -46,6 +49,14 @@ import {
   type LoadedSkill,
   type LoadedSkillReference,
 } from "./skills-loader.js";
+import {
+  assertValidTemplateSlug,
+  BUILTIN_PROMPT_TEMPLATES,
+  getBuiltinPromptTemplate,
+  isBuiltinPromptTemplateSlug,
+  parsePromptTemplateMarkdown,
+  serializePromptTemplateMarkdown,
+} from "./templates.js";
 
 const GIT_NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
 
@@ -1619,6 +1630,263 @@ export class KnowledgeRegistry {
 
     const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
     return { path: resolved.relPath, commitOid, deleted: true };
+  }
+
+  // ---------- Git-Backed Prompt Templates CRUD (Global + Per-Bot + Built-In Fallback) ----------
+
+  private readTemplatesFromDir(
+    dirPath: string,
+    relPrefix: string,
+    source: "global" | "bot",
+  ): PromptTemplate[] {
+    try {
+      this.assertRealPathContained(dirPath, relPrefix);
+    } catch {
+      return [];
+    }
+    const dirStat = safeLstat(dirPath);
+    if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+
+    const out: PromptTemplate[] = [];
+    for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || !entry.name.endsWith(".md")) continue;
+      const slugFromFile = entry.name.slice(0, -3);
+      if (!SAFE_BOT_SLUG_RE.test(slugFromFile)) continue;
+      const absPath = join(dirPath, entry.name);
+      const relPath = `${relPrefix}/${entry.name}`;
+      const st = this.statContainedFile(absPath, relPath);
+      if (!st) continue;
+      try {
+        const raw = readFileSync(absPath, "utf-8");
+        const parsed = parsePromptTemplateMarkdown(raw, {
+          fallbackSlug: slugFromFile,
+          source,
+          path: relPath,
+          overridesBuiltin: isBuiltinPromptTemplateSlug(slugFromFile),
+        });
+        out.push({
+          ...parsed,
+          overridesBuiltin: isBuiltinPromptTemplateSlug(parsed.name) || undefined,
+        });
+      } catch {
+        // Skip malformed template files so one bad markdown file never breaks the picker
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Lists merged prompt templates with strict precedence: `Bot Private > Global Managed > Built-In`.
+   * Pure read-only: never creates files or mutates the Knowledge Git repository.
+   */
+  public listPromptTemplates(target?: BotKnowledgeTarget): PromptTemplate[] {
+    const bySlug = new Map<string, PromptTemplate>();
+
+    for (const builtin of BUILTIN_PROMPT_TEMPLATES) {
+      bySlug.set(builtin.name, {
+        ...builtin,
+        variables: builtin.variables.map((v) => ({ ...v })),
+      });
+    }
+
+    for (const tpl of this.readTemplatesFromDir(
+      join(this.rootDir, "global", "templates"),
+      "global/templates",
+      "global",
+    )) {
+      bySlug.set(tpl.name, tpl);
+    }
+
+    const botSlug = this.resolveTargetSlug(target);
+    if (botSlug) {
+      const botDir = this.resolveSafeBotDir(botSlug);
+      for (const tpl of this.readTemplatesFromDir(
+        join(botDir, "templates"),
+        `bots/${botSlug}/templates`,
+        "bot",
+      )) {
+        bySlug.set(tpl.name, tpl);
+      }
+    }
+
+    return [...bySlug.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Resolves a single prompt template by slug with precedence: `Bot Private > Global Managed > Built-In`.
+   */
+  public getPromptTemplate(slug: string, target?: BotKnowledgeTarget): PromptTemplate | null {
+    const safeSlug = assertValidTemplateSlug(slug);
+    const botSlug = this.resolveTargetSlug(target);
+
+    if (botSlug) {
+      const botDir = this.resolveSafeBotDir(botSlug);
+      const relPath = `bots/${botSlug}/templates/${safeSlug}.md`;
+      const absPath = join(botDir, "templates", `${safeSlug}.md`);
+      if (this.statContainedFile(absPath, relPath)) {
+        return parsePromptTemplateMarkdown(readFileSync(absPath, "utf-8"), {
+          fallbackSlug: safeSlug,
+          source: "bot",
+          path: relPath,
+          overridesBuiltin: isBuiltinPromptTemplateSlug(safeSlug),
+        });
+      }
+    }
+
+    const globalRel = `global/templates/${safeSlug}.md`;
+    const globalAbs = join(this.rootDir, "global", "templates", `${safeSlug}.md`);
+    if (this.statContainedFile(globalAbs, globalRel)) {
+      return parsePromptTemplateMarkdown(readFileSync(globalAbs, "utf-8"), {
+        fallbackSlug: safeSlug,
+        source: "global",
+        path: globalRel,
+        overridesBuiltin: isBuiltinPromptTemplateSlug(safeSlug),
+      });
+    }
+
+    return getBuiltinPromptTemplate(safeSlug);
+  }
+
+  /**
+   * Creates or updates a Git-backed prompt template under `global/templates/<slug>.md`
+   * or `bots/<botSlug>/templates/<slug>.md`, enforcing secret guard and clean Git commits.
+   */
+  public async upsertPromptTemplate(
+    input: PromptTemplateUpsertInput,
+    opts?: { target?: BotKnowledgeTarget },
+  ): Promise<{
+    template: PromptTemplate;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    const safeSlug = assertValidTemplateSlug(input.name);
+    const scope: PromptTemplateScope = input.scope === "bot" ? "bot" : "global";
+
+    let relPath: string;
+    let absPath: string;
+    if (scope === "bot") {
+      const botSlug = this.resolveTargetSlug(opts?.target);
+      if (!botSlug) {
+        throw new KnowledgeGuardError(
+          "INVALID_KNOWLEDGE_PATH",
+          "Bot-scoped prompt template requires a valid target bot.",
+        );
+      }
+      const botDir = this.resolveSafeBotDir(botSlug);
+      relPath = `bots/${botSlug}/templates/${safeSlug}.md`;
+      absPath = join(botDir, "templates", `${safeSlug}.md`);
+    } else {
+      relPath = `global/templates/${safeSlug}.md`;
+      absPath = join(this.rootDir, "global", "templates", `${safeSlug}.md`);
+    }
+
+    this.assertRealPathContained(absPath, relPath);
+    if (input.commitMessage) {
+      assertNoSecrets(input.commitMessage);
+    }
+
+    const markdown = serializePromptTemplateMarkdown({
+      name: safeSlug,
+      title: input.title,
+      description: input.description ?? "",
+      category: input.category ?? "custom",
+      variables: input.variables ?? [],
+      ...(input.defaultBotSlug ? { defaultBotSlug: input.defaultBotSlug } : {}),
+      body: input.body,
+    });
+    assertNoSecrets(markdown);
+
+    mkdirSync(dirname(absPath), { recursive: true });
+    this.assertRealPathContained(absPath, relPath);
+    writeFileSync(absPath, markdown, "utf-8");
+
+    if (!this.hasManagedGitDir()) {
+      await this.init();
+    }
+
+    await this.runKnowledgeGit(["add", "--", relPath]);
+    const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])).stdout.trim();
+    const changed = status.length > 0;
+    if (changed) {
+      const msg =
+        input.commitMessage?.trim() || `knowledge(template): save ${relPath}`;
+      await this.runKnowledgeGit(["commit", "-m", msg, "--", relPath]);
+    }
+
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+    const template = parsePromptTemplateMarkdown(markdown, {
+      fallbackSlug: safeSlug,
+      source: scope,
+      path: relPath,
+      overridesBuiltin: isBuiltinPromptTemplateSlug(safeSlug),
+    });
+
+    return { template, path: relPath, commitOid, changed };
+  }
+
+  /**
+   * Deletes a custom Git-backed prompt template. Refuses deleting pure built-in templates.
+   */
+  public async deletePromptTemplate(
+    slug: string,
+    opts?: { scope?: PromptTemplateScope; target?: BotKnowledgeTarget },
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    const safeSlug = assertValidTemplateSlug(slug);
+    const scope: PromptTemplateScope = opts?.scope === "bot" ? "bot" : "global";
+
+    let relPath: string;
+    let absPath: string;
+    if (scope === "bot") {
+      const botSlug = this.resolveTargetSlug(opts?.target);
+      if (!botSlug) {
+        throw new KnowledgeGuardError(
+          "INVALID_KNOWLEDGE_PATH",
+          "Bot-scoped prompt template deletion requires a valid target bot.",
+        );
+      }
+      const botDir = this.resolveSafeBotDir(botSlug);
+      relPath = `bots/${botSlug}/templates/${safeSlug}.md`;
+      absPath = join(botDir, "templates", `${safeSlug}.md`);
+    } else {
+      relPath = `global/templates/${safeSlug}.md`;
+      absPath = join(this.rootDir, "global", "templates", `${safeSlug}.md`);
+    }
+
+    this.assertRealPathContained(absPath, relPath);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      if (isBuiltinPromptTemplateSlug(safeSlug)) {
+        throw new KnowledgeGuardError(
+          "BUILTIN_TEMPLATE_READ_ONLY",
+          `Built-in prompt template "${safeSlug}" is read-only and cannot be deleted.`,
+        );
+      }
+      throw new KnowledgeGuardError(
+        "TEMPLATE_NOT_FOUND",
+        `Prompt template "${safeSlug}" not found in ${scope} scope.`,
+      );
+    }
+
+    rmSync(absPath, { force: true });
+
+    if (this.hasManagedGitDir()) {
+      await this.runKnowledgeGit(["add", "-A", "--", relPath]);
+      const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])).stdout.trim();
+      if (status) {
+        await this.runKnowledgeGit([
+          "commit",
+          "-m",
+          `knowledge(template): delete ${relPath}`,
+          "--",
+          relPath,
+        ]);
+      }
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      return { slug: safeSlug, path: relPath, commitOid, deleted: true };
+    }
+
+    return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
   }
 }
 

@@ -9,6 +9,7 @@ import {
   ArchiveRestore,
   ArrowDown,
   ArrowUp,
+  Bookmark,
   BookOpen,
   Check,
   ChevronDown,
@@ -80,6 +81,7 @@ import {
 } from "../lib/rollover-chains.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 
 export type BotHubSubTab = "chats" | "knowledge" | "cron" | "settings";
 
@@ -1842,20 +1844,48 @@ export function BotHubView({
         )}
 
         {subTab === "knowledge" && (
-          <div style={{ flex: 1, minHeight: 0, height: "100%" }}>
-            <BotKnowledgeEditor
-              key={bot.id}
-              hubUrl={hubUrl}
-              botId={bot.id}
-              theme={theme}
-              enabledSkills={bot.enabledSkills}
-              skillPacks={bot.skillPacks}
-              onOpenPromptPreview={openPromptPreview}
-              onDirtyChange={(dirty) => {
-                knowledgeDirtyRef.current = dirty;
-                setKnowledgeDirty(dirty);
+          <div style={{ flex: 1, minHeight: 0, height: "100%", display: "flex", flexDirection: "column", gap: 8 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "6px 10px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                flexShrink: 0,
               }}
-            />
+            >
+              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                可在下方编辑 Bot 的 SOUL / INVARIANTS / Skills，或管理可复用的斜杠提示词模板。
+              </span>
+              <button
+                type="button"
+                data-testid="bothub-templates-btn"
+                className="ui-btn ui-btn-xs"
+                onClick={() => dispatchOpenTemplateManager({ botId: bot.id })}
+              >
+                <Bookmark size={12} />
+                <span>提示词模板</span>
+              </button>
+            </div>
+            <div style={{ flex: 1, minHeight: 0 }}>
+              <BotKnowledgeEditor
+                key={bot.id}
+                hubUrl={hubUrl}
+                botId={bot.id}
+                theme={theme}
+                enabledSkills={bot.enabledSkills}
+                skillPacks={bot.skillPacks}
+                onOpenPromptPreview={openPromptPreview}
+                onDirtyChange={(dirty) => {
+                  knowledgeDirtyRef.current = dirty;
+                  setKnowledgeDirty(dirty);
+                }}
+              />
+            </div>
           </div>
         )}
 

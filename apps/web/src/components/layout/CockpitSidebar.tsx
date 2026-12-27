@@ -236,6 +236,7 @@ export interface CockpitSidebarProps {
   onHideSidebar: () => void;
   onCloseMobileDrawer: () => void;
   onOpenCmdk: () => void;
+  onOpenGlobalSearch?: () => void;
   onOpenCreateWorkstream: () => void;
   onOpenCreateBot: () => void;
   onOpenCreateProject: () => void;
@@ -298,6 +299,7 @@ export function CockpitSidebar({
   onHideSidebar,
   onCloseMobileDrawer,
   onOpenCmdk,
+  onOpenGlobalSearch,
   onOpenCreateWorkstream,
   onOpenCreateBot,
   onOpenCreateProject,
@@ -869,33 +871,67 @@ export function CockpitSidebar({
           </DropdownMenu.Root>
         </div>
 
-        {/* Search / Cmd+K bar */}
-        <button
-          id="cmdk-trigger-btn"
-          type="button"
-          onClick={onOpenCmdk}
-          style={{
-            width: "100%",
-            height: 30,
-            padding: "0 9px",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--border-hairline)",
-            background: "var(--bg-subtle)",
-            color: "var(--text-muted)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            fontSize: "var(--font-size-sm)",
-            cursor: "pointer",
-            transition: "border-color var(--duration-fast) ease, background-color var(--duration-fast) ease",
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-            <Search size={13} />
-            <span>搜索或命令...</span>
-          </span>
-          {!isMobileViewport && <kbd className="nous-kbd">{formatShortcut("K")}</kbd>}
-        </button>
+        {/* Search / Cmd+K + Global Search (Cmd+Shift+F) row */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <button
+            id="cmdk-trigger-btn"
+            type="button"
+            onClick={onOpenCmdk}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 30,
+              padding: "0 9px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-subtle)",
+              color: "var(--text-muted)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              fontSize: "var(--font-size-sm)",
+              cursor: "pointer",
+              transition: "border-color var(--duration-fast) ease, background-color var(--duration-fast) ease",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <Search size={13} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                搜索或命令...
+              </span>
+            </span>
+            {!isMobileViewport && <kbd className="nous-kbd">{formatShortcut("K")}</kbd>}
+          </button>
+          {onOpenGlobalSearch && (
+            <button
+              type="button"
+              data-testid="sidebar-global-search-btn"
+              onClick={onOpenGlobalSearch}
+              title={`全局全文搜索 (${formatShortcut("F", { shift: true })})`}
+              aria-label="打开全局全文搜索"
+              style={{
+                height: 30,
+                padding: "0 7px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                color: "var(--text-muted)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 4,
+                fontSize: "var(--font-size-xs)",
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <kbd className="nous-kbd" style={{ border: "none", background: "transparent", padding: 0 }}>
+                {formatShortcut("F", { shift: true })}
+              </kbd>
+            </button>
+          )}
+        </div>
 
         {/* 待你处理 (Needs You Unified Inbox) */}
         <button

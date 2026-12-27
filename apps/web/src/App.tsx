@@ -94,6 +94,7 @@ function AppShell() {
 
   // Modals & Command Palette
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [createWorkstreamOpen, setCreateWorkstreamOpen] = useState(false);
@@ -190,12 +191,14 @@ function AppShell() {
     isMobileViewport,
     inspectorOpen: nav.inspectorOpen,
     cmdkOpen,
+    globalSearchOpen,
     createBotOpen,
     createProjectOpen,
     createWorkstreamOpen,
     activeBot: cockpit.activeBot,
     bots: conn.bots,
     setCmdkOpen,
+    setGlobalSearchOpen,
     setMobileDrawerOpen,
     setSidebarHidden,
     setCreateBotOpen,
@@ -322,6 +325,7 @@ function AppShell() {
       onHideSidebar={() => setSidebarHidden(true)}
       onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
       onOpenCmdk={() => setCmdkOpen(true)}
+      onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
       onOpenCreateWorkstream={() => {
         setPromoteSessionDraft(null);
         setCreateWorkstreamOpen(true);
@@ -670,6 +674,7 @@ function AppShell() {
         nodes={conn.nodes} bots={conn.bots} projects={conn.projects} sessions={conn.sessions} workstreams={conn.workstreams}
         botById={cockpit.botById} inboxBadgeCount={cockpit.inboxBadgeCount} pendingTakeoverCount={cockpit.pendingTakeoverCount}
         cmdkOpen={cmdkOpen} setCmdkOpen={setCmdkOpen}
+        globalSearchOpen={globalSearchOpen} setGlobalSearchOpen={setGlobalSearchOpen}
         createBotOpen={createBotOpen} setCreateBotOpen={setCreateBotOpen}
         createProjectOpen={createProjectOpen} setCreateProjectOpen={setCreateProjectOpen}
         createWorkstreamOpen={createWorkstreamOpen} setCreateWorkstreamOpen={setCreateWorkstreamOpen}

@@ -20,6 +20,8 @@ import {
 } from "../../lib/tauri-bridge.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { CommandPalette } from "../CommandPalette.js";
+import { GlobalSearchModal } from "../GlobalSearchModal.js";
+import { PromptTemplateManagerModal } from "../PromptTemplateManagerModal.js";
 import {
   CreateBotDialog,
   CreateProjectDialog,
@@ -42,6 +44,8 @@ export interface CockpitModalsProps {
   pendingTakeoverCount: number;
   cmdkOpen: boolean;
   setCmdkOpen: Dispatch<SetStateAction<boolean>>;
+  globalSearchOpen?: boolean;
+  setGlobalSearchOpen?: Dispatch<SetStateAction<boolean>>;
   createBotOpen: boolean;
   setCreateBotOpen: Dispatch<SetStateAction<boolean>>;
   createProjectOpen: boolean;
@@ -78,6 +82,8 @@ export function CockpitModals({
   pendingTakeoverCount,
   cmdkOpen,
   setCmdkOpen,
+  globalSearchOpen = false,
+  setGlobalSearchOpen,
   createBotOpen,
   setCreateBotOpen,
   createProjectOpen,
@@ -165,8 +171,48 @@ export function CockpitModals({
           setPromoteSessionDraft(null);
           setCreateWorkstreamOpen(true);
         }}
+        onOpenGlobalSearch={setGlobalSearchOpen ? () => setGlobalSearchOpen(true) : undefined}
         onNavigate={(view) => onNavigateAndCloseDrawer({ kind: view })}
         onToggleTheme={onToggleTheme}
+      />
+
+      {/* Global Full-Text Search Modal (Cmd/Ctrl+Shift+F) */}
+      {setGlobalSearchOpen && (
+        <GlobalSearchModal
+          open={globalSearchOpen}
+          onOpenChange={setGlobalSearchOpen}
+          hubUrl={hubUrl}
+          sessions={sessions}
+          bots={bots}
+          workstreams={workstreams}
+          onSelectSession={(sid, turnIndex) =>
+            void onNavigateGuarded(
+              { kind: "session", sessionId: sid },
+              { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
+            )
+          }
+          onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
+          onSelectBot={(bid) =>
+            onNavigateAndCloseDrawer({
+              kind: "bot",
+              botId: bid,
+              subTab: route.kind === "bot" ? lastBotSubTab : "chats",
+            })
+          }
+        />
+      )}
+
+      {/* Git-Backed Prompt Template Manager Modal (triggered via nous:open-template-manager) */}
+      <PromptTemplateManagerModal
+        hubUrl={hubUrl}
+        bots={bots}
+        activeBotId={
+          route.kind === "bot"
+            ? route.botId
+            : route.kind === "session"
+              ? (sessions.find((s) => s.id === route.sessionId)?.botId ?? null)
+              : null
+        }
       />
 
       {/* Creation Modals */}

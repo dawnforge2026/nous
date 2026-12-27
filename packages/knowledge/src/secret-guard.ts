@@ -11,7 +11,11 @@ export class KnowledgeGuardError extends Error {
       | "GLOBAL_EDIT_CONFIRM_REQUIRED"
       | "PROTECTED_KNOWLEDGE_FILE"
       | "KNOWLEDGE_FILE_NOT_FOUND"
-      | "EXTERNAL_SKILL_READ_ONLY",
+      | "EXTERNAL_SKILL_READ_ONLY"
+      | "INVALID_TEMPLATE_SLUG"
+      | "INVALID_TEMPLATE_FRONTMATTER"
+      | "TEMPLATE_NOT_FOUND"
+      | "BUILTIN_TEMPLATE_READ_ONLY",
     message: string,
   ) {
     super(message);

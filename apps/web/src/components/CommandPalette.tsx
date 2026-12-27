@@ -6,6 +6,7 @@ import {
   Archive,
   ArrowLeft,
   ArrowRight,
+  Bookmark,
   Bot,
   FolderGit2,
   Globe,
@@ -42,6 +43,7 @@ import {
   ShortcutCheatSheetModal,
   TOGGLE_SHORTCUT_CHEATSHEET_EVENT,
 } from "./ui/ShortcutCheatSheetModal.js";
+import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 
 export type CommandPaletteScope = "all" | "commands" | "bots" | "workstreams_projects";
 
@@ -125,6 +127,7 @@ export interface CommandPaletteProps {
   onSelectProject: (projectId: string) => void;
   onSelectWorkstream?: (workstreamId: string) => void;
   onCreateWorkstream?: () => void;
+  onOpenGlobalSearch?: () => void;
   onNavigate: (view: "inbox" | "nodes" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
 }
@@ -289,6 +292,7 @@ export function CommandPalette({
   onSelectProject,
   onSelectWorkstream,
   onCreateWorkstream,
+  onOpenGlobalSearch,
   onNavigate,
   onToggleTheme,
 }: CommandPaletteProps) {
@@ -892,6 +896,25 @@ export function CommandPalette({
                         <Plus size={15} /> 新建对话
                       </span>
                       <kbd className="nous-kbd">{formatShortcut("N")}</kbd>
+                    </Command.Item>
+                    {onOpenGlobalSearch && (
+                      <Command.Item
+                        value="action global search 全局搜索 全文检索 消息 需求 文档"
+                        onSelect={() => closeAfter(onOpenGlobalSearch)}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <Search size={15} /> 全局全文搜索 (会话 · 需求 · 文档)
+                        </span>
+                        <kbd className="nous-kbd">{formatShortcut("F", { shift: true })}</kbd>
+                      </Command.Item>
+                    )}
+                    <Command.Item
+                      value="action prompt templates slash 提示词模板 管理模板 斜杠模板"
+                      onSelect={() => closeAfter(() => dispatchOpenTemplateManager())}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Bookmark size={15} /> 管理提示词模板 (/ 模板库)
+                      </span>
                     </Command.Item>
                     <Command.Item
                       value="action toggle theme 切换主题 深色 浅色 dark light"

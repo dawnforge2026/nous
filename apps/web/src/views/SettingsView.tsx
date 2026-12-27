@@ -81,6 +81,7 @@ import {
 } from "../lib/tauri-bridge.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
+import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { QrCodeSvg } from "../components/QrCodeSvg.js";
@@ -1501,9 +1502,19 @@ export function SettingsView({
                   全局硬约束与共享技能（<code className="mono" style={{ fontSize: 12.5 }}>global/INVARIANTS.md</code>）
                 </strong>
               </div>
-              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                规则将注入全体 Bot 系统提示词，保存需勾选二次确认并通过 Secret Guard 与容量校验。
-              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  规则将注入全体 Bot 系统提示词，保存需勾选二次确认并通过 Secret Guard 与容量校验。
+                </span>
+                <button
+                  type="button"
+                  data-testid="settings-templates-btn"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => dispatchOpenTemplateManager({ botId: null })}
+                >
+                  <span>管理提示词模板</span>
+                </button>
+              </div>
             </div>
             <div style={{ flex: 1, minHeight: 0 }}>
               <BotKnowledgeEditor
