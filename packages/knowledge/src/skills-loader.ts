@@ -222,6 +222,106 @@ export function scanSkillScripts(skillDir: string): string[] {
   return scripts;
 }
 
+export interface InvalidSkillDiagnostic {
+  path: string;
+  dirName: string;
+  source: SkillLayerSource;
+  code: string;
+  reason: string;
+}
+
+/**
+ * Scans a skills directory returning BOTH valid `SkillIndexEntry[]` and any invalid/rejected
+ * skill files (`malformed YAML`, `invalid slug`, `secret contamination`, `escaping symlink`)
+ * that `listSkillsInDir` normally skips.
+ */
+export function scanSkillsWithDiagnostics(
+  skillsDir: string,
+  source: SkillLayerSource = "global",
+  pathPrefix = "skills",
+): { valid: SkillIndexEntry[]; invalid: InvalidSkillDiagnostic[] } {
+  const valid: SkillIndexEntry[] = [];
+  const invalid: InvalidSkillDiagnostic[] = [];
+
+  if (!safeLstat(skillsDir)) return { valid, invalid };
+  const realSkillsDir = safeRealpath(skillsDir);
+  if (!realSkillsDir) return { valid, invalid };
+  const st = safeLstat(realSkillsDir);
+  if (!st || !st.isDirectory()) return { valid, invalid };
+
+  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
+    if (isHiddenEntry(dirEnt.name)) continue;
+    const skillDir = join(realSkillsDir, dirEnt.name);
+    let realSkillDir: string | null;
+    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
+      realSkillDir = skillDir;
+    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
+      continue;
+    } else {
+      realSkillDir = resolveContainedRealPath(realSkillsDir, skillDir);
+      if (!realSkillDir) {
+        invalid.push({
+          path: `${pathPrefix}/${dirEnt.name}`,
+          dirName: dirEnt.name,
+          source,
+          code: "UNSAFE_SYMLINK",
+          reason: `Skill directory "${dirEnt.name}" is a dangling or escaping symlink`,
+        });
+        continue;
+      }
+      if (!safeLstat(realSkillDir)?.isDirectory()) continue;
+    }
+
+    const skillFile = join(realSkillDir, "SKILL.md");
+    const skillFileLstat = safeLstat(skillFile);
+    if (!skillFileLstat) continue;
+    const realSkillFile = resolveContainedRealPath(realSkillDir, skillFile);
+    if (!realSkillFile) {
+      invalid.push({
+        path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
+        dirName: dirEnt.name,
+        source,
+        code: "UNSAFE_SYMLINK",
+        reason: `SKILL.md in "${dirEnt.name}" escapes its skill directory via symlink`,
+      });
+      continue;
+    }
+    const fileStat = safeLstat(realSkillFile);
+    if (!fileStat?.isFile()) continue;
+
+    try {
+      const parsed = parseAndValidateSkillMarkdown(readFileSync(realSkillFile, "utf-8"));
+      const references = scanSkillReferences(realSkillDir);
+      valid.push(
+        SkillIndexEntrySchema.parse({
+          name: parsed.name,
+          description: parsed.description,
+          path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
+          source,
+          ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
+        }),
+      );
+    } catch (err) {
+      const code =
+        err instanceof KnowledgeGuardError
+          ? err.code
+          : err instanceof Error
+            ? err.name
+            : "INVALID_SKILL";
+      const reason = err instanceof Error ? err.message : String(err);
+      invalid.push({
+        path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
+        dirName: dirEnt.name,
+        source,
+        code,
+        reason,
+      });
+    }
+  }
+
+  return { valid, invalid };
+}
+
 /**
  * Scans a single skills directory (`<dir>/<skillName>/SKILL.md`) and returns progressive-disclosure
  * one-line index entries with their available `references/*.md` counts/paths.
@@ -233,49 +333,7 @@ export function listSkillsInDir(
   source: SkillLayerSource = "global",
   pathPrefix = "skills",
 ): SkillIndexEntry[] {
-  if (!safeLstat(skillsDir)) return [];
-  const realSkillsDir = safeRealpath(skillsDir);
-  if (!realSkillsDir) return [];
-  const st = safeLstat(realSkillsDir);
-  if (!st || !st.isDirectory()) return [];
-
-  const entries: SkillIndexEntry[] = [];
-  for (const dirEnt of readdirSync(realSkillsDir, { withFileTypes: true }).sort(compareNames)) {
-    if (isHiddenEntry(dirEnt.name)) continue;
-    const skillDir = join(realSkillsDir, dirEnt.name);
-    let realSkillDir: string | null;
-    if (!dirEnt.isSymbolicLink() && dirEnt.isDirectory()) {
-      realSkillDir = skillDir;
-    } else if (!dirEnt.isSymbolicLink() && dirEnt.isFile()) {
-      continue;
-    } else {
-      realSkillDir = resolveContainedRealPath(realSkillsDir, skillDir);
-      if (!realSkillDir || !safeLstat(realSkillDir)?.isDirectory()) continue;
-    }
-
-    const skillFile = join(realSkillDir, "SKILL.md");
-    const realSkillFile = resolveContainedRealPath(realSkillDir, skillFile);
-    if (!realSkillFile) continue;
-    const fileStat = safeLstat(realSkillFile);
-    if (!fileStat?.isFile()) continue;
-
-    try {
-      const parsed = parseAndValidateSkillMarkdown(readFileSync(realSkillFile, "utf-8"));
-      const references = scanSkillReferences(realSkillDir);
-      entries.push(
-        SkillIndexEntrySchema.parse({
-          name: parsed.name,
-          description: parsed.description,
-          path: `${pathPrefix}/${dirEnt.name}/SKILL.md`,
-          source,
-          ...(references.length > 0 ? { references, referenceCount: references.length } : {}),
-        }),
-      );
-    } catch {
-      // Skip malformed skill files without crashing index compilation
-    }
-  }
-  return entries;
+  return scanSkillsWithDiagnostics(skillsDir, source, pathPrefix).valid;
 }
 
 /**

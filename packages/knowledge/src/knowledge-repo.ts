@@ -39,12 +39,21 @@ import {
 } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError } from "./secret-guard.js";
 import {
+  extractMarkdownHeadings,
+  searchKnowledgeIndex as runBilingualKnowledgeSearch,
+  type KnowledgeSearchDocument,
+  type KnowledgeSearchHit,
+} from "./search.js";
+import {
   listSkillsInDir,
   loadSkillFromDir,
   loadSkillReferenceFromDir,
   parseAndValidateSkillMarkdown,
+  scanSkillsWithDiagnostics,
+  type InvalidSkillDiagnostic,
   type LoadedSkill,
   type LoadedSkillReference,
+  type SkillLayerSource,
 } from "./skills-loader.js";
 
 const GIT_NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -124,6 +133,44 @@ export interface ApplyDraftResult {
 }
 
 export const DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES = 32 * 1024;
+
+export interface ShadowedSkillDiagnostic {
+  name: string;
+  activeSource: SkillLayerSource;
+  activePath: string;
+  shadowedSource: SkillLayerSource;
+  shadowedPath: string;
+}
+
+export interface StaleInvariantDiagnostic {
+  id: string;
+  verifiedAt: string;
+  ageDays: number;
+  rule: string;
+}
+
+export interface ContextBudgetDiagnostic {
+  byteSize: number;
+  maxBytes: number;
+  utilizationRatio: number;
+  truncated: boolean;
+  warnings: string[];
+  skillCount: number;
+  invariantCount: number;
+}
+
+export interface KnowledgeDiagnosticReport {
+  invalidSkills: InvalidSkillDiagnostic[];
+  shadowedSkills: ShadowedSkillDiagnostic[];
+  staleInvariants: StaleInvariantDiagnostic[];
+  contextBudget: ContextBudgetDiagnostic;
+}
+
+export interface KnowledgeDiagnoseOptions {
+  staleInvariantDays?: number;
+  nowMs?: number;
+  maxBytes?: number;
+}
 
 export interface CompiledKnowledgeContext {
   soulMd: string;
@@ -889,6 +936,140 @@ export class KnowledgeRegistry {
       truncated,
       warnings,
     };
+  }
+
+  /**
+   * Diagnostics across all active Knowledge layers:
+   * - `invalidSkills`: malformed YAML, invalid slugs, secret-contaminated skills, or escaping symlinks
+   * - `shadowedSkills`: lower-precedence skills shadowed by higher-precedence layers (`bot > global > external`)
+   * - `staleInvariants`: invariants whose `verified_at` is older than `staleInvariantDays` (default 90)
+   * - `contextBudget`: compiled L1+L2+L3 turn context size, ratio, truncation state, and warnings
+   */
+  public diagnose(
+    target?: BotKnowledgeTarget,
+    opts: KnowledgeDiagnoseOptions = {},
+  ): KnowledgeDiagnosticReport {
+    const staleInvariantDays = Math.max(0, opts.staleInvariantDays ?? 90);
+    const nowMs = opts.nowMs ?? Date.now();
+    const invalidSkills: InvalidSkillDiagnostic[] = [];
+    const shadowedSkills: ShadowedSkillDiagnostic[] = [];
+
+    // Scan layers in LOWEST -> HIGHEST precedence order to capture exact shadowing
+    const layers: Array<{ dir: string; source: SkillLayerSource; prefix: string }> = [];
+    const extDirs = this.resolveExternalSkillDirs();
+    for (let i = extDirs.length - 1; i >= 0; i--) {
+      layers.push({ dir: extDirs[i]!, source: "external", prefix: "external" });
+    }
+    layers.push({ dir: join(this.rootDir, "skills"), source: "global", prefix: "skills" });
+    layers.push({
+      dir: join(this.rootDir, "global", "skills"),
+      source: "global",
+      prefix: "global/skills",
+    });
+
+    const botSlug =
+      target?.slug ??
+      (target?.name ? toBotSlug(target.name) : target?.botId ? toBotSlug(target.botId) : null);
+    const botDirs = this.resolveBotDirs(target);
+    for (let i = botDirs.length - 1; i >= 0; i--) {
+      const prefix = botSlug ? `bots/${botSlug}/skills` : "bot/skills";
+      layers.push({ dir: join(botDirs[i]!, "skills"), source: "bot", prefix });
+    }
+
+    const activeByName = new Map<string, { source: SkillLayerSource; path: string }>();
+    for (const layer of layers) {
+      const scanned = scanSkillsWithDiagnostics(layer.dir, layer.source, layer.prefix);
+      invalidSkills.push(...scanned.invalid);
+      for (const entry of scanned.valid) {
+        const prev = activeByName.get(entry.name);
+        if (prev) {
+          shadowedSkills.push({
+            name: entry.name,
+            activeSource: layer.source,
+            activePath: entry.path,
+            shadowedSource: prev.source,
+            shadowedPath: prev.path,
+          });
+        }
+        activeByName.set(entry.name, { source: layer.source, path: entry.path });
+      }
+    }
+
+    const compiled = this.compileTurnContext(target, { maxBytes: opts.maxBytes });
+    const staleInvariants: StaleInvariantDiagnostic[] = [];
+    const msPerDay = 86_400_000;
+    for (const inv of compiled.invariants) {
+      const parsedMs = Date.parse(`${inv.verifiedAt}T00:00:00Z`);
+      if (!Number.isFinite(parsedMs)) continue;
+      const ageDays = Math.floor((nowMs - parsedMs) / msPerDay);
+      if (ageDays > staleInvariantDays) {
+        staleInvariants.push({
+          id: inv.id,
+          verifiedAt: inv.verifiedAt,
+          ageDays,
+          rule: inv.rule,
+        });
+      }
+    }
+
+    const maxBytes = Math.max(1024, opts.maxBytes ?? this.maxTurnContextBytes);
+    const contextBudget: ContextBudgetDiagnostic = {
+      byteSize: compiled.byteSize,
+      maxBytes,
+      utilizationRatio: Math.round((compiled.byteSize / maxBytes) * 1000) / 1000,
+      truncated: compiled.truncated,
+      warnings: compiled.warnings,
+      skillCount: compiled.skillIndex.length,
+      invariantCount: compiled.invariants.length,
+    };
+
+    return {
+      invalidSkills,
+      shadowedSkills,
+      staleInvariants,
+      contextBudget,
+    };
+  }
+
+  /**
+   * Bilingual token-scored search across visible skills (name, description, headings, references, body)
+   * and invariants (id, rule) for `target`.
+   */
+  public searchKnowledgeIndex(
+    query: string,
+    target?: BotKnowledgeTarget,
+    opts?: { limit?: number },
+  ): KnowledgeSearchHit[] {
+    const docs: KnowledgeSearchDocument[] = [];
+    const skillEntries = this.listSkillIndex(target);
+
+    for (const entry of skillEntries) {
+      const loaded = this.loadSkill(entry.name, target);
+      const body = loaded?.body ?? "";
+      docs.push({
+        kind: "skill",
+        name: entry.name,
+        source: entry.source,
+        path: entry.path,
+        description: entry.description,
+        headings: body ? extractMarkdownHeadings(body) : [],
+        references: loaded?.references ?? entry.references ?? [],
+        body,
+      });
+    }
+
+    const { entries: invariants } = this.readInvariants(target);
+    for (const inv of invariants) {
+      docs.push({
+        kind: "invariant",
+        name: inv.id,
+        source: "global",
+        description: inv.rule,
+        body: inv.rule,
+      });
+    }
+
+    return runBilingualKnowledgeSearch(query, docs, opts);
   }
 
   /**

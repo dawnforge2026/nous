@@ -49,6 +49,7 @@ export interface FeishuTransport {
     messageId: string;
     fileKey: string;
     type: "image" | "file";
+    maxBytes?: number;
   }): Promise<{ data: Buffer; mimeType: string; filename?: string }>;
   sendImageBuffer?(params: {
     chatId: string;
@@ -104,6 +105,7 @@ const MAX_THREAD_REPLY_TARGETS = 5_000;
 const CARD_ACTION_CALLBACK_BUDGET_MS = 1_500;
 export const MAX_POST_EMBEDDED_IMAGES = 10;
 export const MAX_INBOUND_IMAGE_BYTES = 20 * 1024 * 1024;
+export const MAX_INBOUND_FILE_BYTES = 50 * 1024 * 1024;
 
 function detectImageMimeFromBytes(data: Buffer, fallback = "image/png"): string {
   if (data.byteLength >= 8) {
@@ -418,17 +420,32 @@ export function createLarkSdkTransport(opts: {
       assertLarkApiOk("im.message.delete", res);
     },
 
-    async downloadResource({ messageId, fileKey, type }) {
+    async downloadResource({ messageId, fileKey, type, maxBytes }) {
+      const byteCap = Math.max(
+        1,
+        Math.trunc(maxBytes ?? (type === "image" ? MAX_INBOUND_IMAGE_BYTES : MAX_INBOUND_FILE_BYTES)),
+      );
       const res = await client.im.messageResource.get({
         path: { message_id: messageId, file_key: fileKey },
         params: { type },
       });
-      const stream = res.getReadableStream();
+      const stream = res.getReadableStream() as AsyncIterable<Buffer | Uint8Array> & {
+        destroy?: () => void;
+      };
       const chunks: Buffer[] = [];
+      let totalBytes = 0;
       for await (const chunk of stream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        totalBytes += buf.byteLength;
+        if (totalBytes > byteCap) {
+          stream.destroy?.();
+          throw new Error(
+            `Feishu resource "${fileKey}" (${type}) exceeds maximum size cap of ${byteCap} bytes`,
+          );
+        }
+        chunks.push(buf);
       }
-      const data = Buffer.concat(chunks);
+      const data = Buffer.concat(chunks, totalBytes);
       return {
         data,
         mimeType: type === "image" ? detectImageMimeFromBytes(data, "image/png") : "application/octet-stream",
@@ -780,6 +797,37 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     return { replyToMessageId: threadKey, replyInThread: false };
   }
 
+  private async deliverOutboundArtifacts(
+    res: OutboundResponse,
+    replyToMessageId: string | undefined,
+    replyInThread: boolean,
+  ): Promise<void> {
+    if (
+      !res.artifactIds ||
+      res.artifactIds.length === 0 ||
+      !this.artifactBridge ||
+      !this.transport.sendImageBuffer
+    ) {
+      return;
+    }
+    for (const artId of res.artifactIds) {
+      try {
+        const fetched = await this.artifactBridge.download(artId);
+        if (fetched.mimeType.startsWith("image/")) {
+          await this.transport.sendImageBuffer({
+            chatId: res.conversationKey,
+            replyToMessageId,
+            replyInThread,
+            data: fetched.data,
+            mimeType: fetched.mimeType,
+          });
+        }
+      } catch {
+        // Non-fatal per-artifact error isolation: never fail card delivery or sibling artifacts
+      }
+    }
+  }
+
   public async send(res: OutboundResponse): Promise<{ externalMessageId: string }> {
     // Defense-in-depth NO_REPLY sentinel filter
     if (
@@ -795,6 +843,14 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     if (res.editMessageId) {
       const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
       await this.sendThrottledPatch(res.editMessageId, cardJson, isTerminal);
+      if (isTerminal && res.artifactIds && res.artifactIds.length > 0) {
+        const { replyToMessageId, replyInThread } = this.resolveOutboundReplyTarget(
+          res.conversationKey,
+          res.threadKey,
+          res.channelMeta,
+        );
+        await this.deliverOutboundArtifacts(res, replyToMessageId, replyInThread);
+      }
       return { externalMessageId: res.editMessageId };
     }
 
@@ -804,21 +860,8 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       res.channelMeta,
     );
 
-    // Upload outbound image artifacts if bridge & transport support it
-    if (res.artifactIds && res.artifactIds.length > 0 && this.artifactBridge && this.transport.sendImageBuffer) {
-      for (const artId of res.artifactIds) {
-        const fetched = await this.artifactBridge.download(artId);
-        if (fetched.mimeType.startsWith("image/")) {
-          await this.transport.sendImageBuffer({
-            chatId: res.conversationKey,
-            replyToMessageId,
-            replyInThread,
-            data: fetched.data,
-            mimeType: fetched.mimeType,
-          });
-        }
-      }
-    }
+    // Upload outbound image artifacts if bridge & transport support it (graceful per-artifact fallback)
+    await this.deliverOutboundArtifacts(res, replyToMessageId, replyInThread);
 
     const sent = await this.transport.sendInteractiveCard({
       chatId: res.conversationKey,
@@ -921,20 +964,28 @@ export class FeishuChannelAdapter implements ChannelAdapter {
             messageId: evt.messageId,
             fileKey: parsed.file_key,
             type: "file",
+            maxBytes: MAX_INBOUND_FILE_BYTES,
           });
-          const uploaded = await this.artifactBridge.upload({
-            data: resource.data,
-            mimeType: resource.mimeType,
-            filename,
-          });
-          attachments.push({
-            kind: "file",
-            artifactId: uploaded.artifactId,
-            mime: uploaded.mimeType,
-            filename,
-          });
-        } catch {
-          text = `[file: ${filename} (download failed)]`;
+          if (resource.data.byteLength <= MAX_INBOUND_FILE_BYTES) {
+            const uploaded = await this.artifactBridge.upload({
+              data: resource.data,
+              mimeType: resource.mimeType,
+              filename,
+            });
+            attachments.push({
+              kind: "file",
+              artifactId: uploaded.artifactId,
+              mime: uploaded.mimeType,
+              filename,
+            });
+          } else {
+            text = `[file: ${filename} (skipped oversized attachment)]`;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "";
+          text = /exceeds maximum size/i.test(msg)
+            ? `[file: ${filename} (skipped oversized attachment)]`
+            : `[file: ${filename} (download failed)]`;
         }
       }
     } else if (evt.messageType === "post") {
