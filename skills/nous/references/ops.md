@@ -76,6 +76,10 @@ nous updates latest [--force] [--endpoint <http(s)Url>] --json
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
   --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --tool-groups coder --json
 nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --tool-groups core,git,scheduling,decisions --json
+nous bots mcp list --bot dev --json
+nous bots mcp add --bot dev --name docs-mcp --type http --url https://mcp.example.com --header "Authorization=Bearer ..." --probe --json
+nous bots mcp probe --bot dev --name docs-mcp --json
+nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
 nous session list --active --json
@@ -114,6 +118,8 @@ nous drafts list --status proposed --json
 nous drafts approve <draftId> [--scope bot|global] --json
 nous drafts reject <draftId> --json
 nous cron list [--mode recurring|once] [--session <sessionId>] [--active] --json
+nous cron preview --expr "30 9 * * 1-5" --timezone Asia/Shanghai --count 5 --json
+nous cron runs <cronId> [--limit 20] --json
 nous cron add --name morning-brief --expr "30 9 * * 1-5" --timezone Asia/Shanghai --kind turn --bot <botId> --prompt "Summarize overnight status" --json
 nous cron add --name check-ci --once --in 5m --session <sessionId> --prompt "Verify CI build result and continue" --json
 nous cron add --name deploy-followup --once --at "2026-12-27T09:00:00Z" --bot <botId> --prompt "Run post-deploy health check" --json

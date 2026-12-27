@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
-import { CoreOrchestrator, GuardrailError } from "@nous/core-engine";
+import { CoreOrchestrator, GuardrailError, previewCronSchedule } from "@nous/core-engine";
 import {
   DecisionAnswerInputSchema,
   DecisionDismissInputSchema,
@@ -441,6 +441,32 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
   });
 
   // Hub Cron & One-Shot Wakeup API
+  app.get("/api/v1/cron/preview", (c) => {
+    const expr = c.req.query("expr") ?? "";
+    const timezone = c.req.query("timezone")?.trim() || undefined;
+    const rawCount = c.req.query("count");
+    const parsedCount = rawCount !== undefined ? Number(rawCount) : 5;
+    const count = Number.isFinite(parsedCount)
+      ? Math.max(1, Math.min(20, Math.trunc(parsedCount)))
+      : 5;
+    return c.json(previewCronSchedule(expr, timezone, count));
+  });
+
+  app.get("/api/v1/cron/:id/runs", (c) => {
+    const id = c.req.param("id");
+    const cronJob = ctx.orchestrator.getCronJob(id);
+    if (!cronJob) {
+      return c.json({ error: "CRON_NOT_FOUND", message: `Unknown cron job: ${id}` }, 404);
+    }
+    const rawLimit = c.req.query("limit");
+    const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : 20;
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(100, Math.trunc(parsedLimit)))
+      : 20;
+    const runs = ctx.orchestrator.listCronJobRuns(id, limit);
+    return c.json({ cronJobId: id, runs });
+  });
+
   app.get("/api/v1/cron", (c) => {
     const modeParam = c.req.query("scheduleMode")?.trim() || c.req.query("mode")?.trim();
     const scheduleMode: CronScheduleMode | undefined =

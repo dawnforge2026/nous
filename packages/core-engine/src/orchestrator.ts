@@ -17,6 +17,7 @@ import type {
   ClientDeviceRecord,
   CowStrategy,
   CronJob,
+  CronRunHistoryItem,
   CronScheduleMode,
   DecisionRequestRecord,
   DelegationWakePolicy,
@@ -1490,6 +1491,10 @@ export class CoreOrchestrator {
     excludeFiredOnce?: boolean;
   }): CronJob[] {
     return this.channelsCronDrafts.listCronJobs(filter);
+  }
+
+  public listCronJobRuns(cronJobId: string, limit = 20): CronRunHistoryItem[] {
+    return this.sessionControl.listCronJobRuns(cronJobId, limit);
   }
 
   public claimOneShotCronJob(id: string, now = Date.now()): boolean {

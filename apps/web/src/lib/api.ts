@@ -157,6 +157,70 @@ export interface ApprovalGrantRecord {
   expiresAt?: number | null;
 }
 
+export interface McpKeyValueEntry {
+  name: string;
+  value: string;
+}
+
+export type McpServerConfigItem =
+  | {
+      type: "http";
+      name: string;
+      url: string;
+      headers?: McpKeyValueEntry[];
+      maskedHeaderKeys?: string[];
+    }
+  | {
+      type: "sse";
+      name: string;
+      url: string;
+      headers?: McpKeyValueEntry[];
+      maskedHeaderKeys?: string[];
+    }
+  | {
+      type: "stdio";
+      name: string;
+      command: string;
+      args?: string[];
+      env?: McpKeyValueEntry[];
+      maskedEnvKeys?: string[];
+    };
+
+export interface McpServerProbeResult {
+  ok: boolean;
+  type: "http" | "sse" | "stdio";
+  name: string;
+  latencyMs: number;
+  statusCode?: number;
+  resolvedPath?: string;
+  message: string;
+}
+
+export interface CronSchedulePreview {
+  valid: boolean;
+  error?: string;
+  timezone: string;
+  nextRunAtMs: number[];
+  nextRunIso: string[];
+}
+
+export interface CronRunHistoryItem {
+  jobId: string;
+  runId: string;
+  sessionId: string;
+  state: string;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  durationMs: number | null;
+  errorText: string | null;
+}
+
+export interface CronRunsResponse {
+  cronJobId: string;
+  runs: CronRunHistoryItem[];
+}
+
 export interface BotSummary {
   id: string;
   name: string;
@@ -176,7 +240,7 @@ export interface BotSummary {
   enabledSkills?: string[];
   skillPacks?: string[];
   toolGroups?: McpToolGroup[];
-  mcpServers?: Array<{ type: string; name: string; url?: string; command?: string; args?: string[] }>;
+  mcpServers?: McpServerConfigItem[];
   fallbackProviders?: FallbackProviderTarget[];
   failoverPolicy?: FailoverPolicy;
   updatedAt?: number;
@@ -4042,6 +4106,66 @@ export async function deleteCronJob(
     `/api/v1/cron/${encodeURIComponent(cronJobId)}`,
     { method: "DELETE" },
   );
+}
+
+export async function probeBotMcpServer(
+  hubUrl: string,
+  botId: string,
+  payload: { serverName: string } | { server: McpServerConfigItem },
+): Promise<McpServerProbeResult> {
+  return await hubFetch<McpServerProbeResult>(
+    hubUrl,
+    `/api/v1/bots/${encodeURIComponent(botId)}/mcp-servers/probe`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function previewCronScheduleApi(
+  hubUrl: string,
+  params: { expr: string; timezone?: string; count?: number; signal?: AbortSignal },
+): Promise<CronSchedulePreview> {
+  const qs = new URLSearchParams();
+  qs.set("expr", params.expr);
+  if (params.timezone?.trim()) qs.set("timezone", params.timezone.trim());
+  if (params.count !== undefined) qs.set("count", String(params.count));
+  return await hubFetch<CronSchedulePreview>(
+    hubUrl,
+    `/api/v1/cron/preview?${qs.toString()}`,
+    params.signal ? { signal: params.signal } : undefined,
+  );
+}
+
+export async function fetchCronJobRuns(
+  hubUrl: string,
+  cronJobId: string,
+  opts?: { limit?: number; signal?: AbortSignal },
+): Promise<CronRunsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<CronRunsResponse>(
+    hubUrl,
+    `/api/v1/cron/${encodeURIComponent(cronJobId)}/runs${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function retryJobRun(
+  hubUrl: string,
+  jobId: string,
+): Promise<{ ok: boolean; jobId: string; sessionId?: string; runId?: string; retriedVia?: string }> {
+  return await hubFetch<{
+    ok: boolean;
+    jobId: string;
+    sessionId?: string;
+    runId?: string;
+    retriedVia?: string;
+  }>(hubUrl, `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
+  });
 }
 
 /**

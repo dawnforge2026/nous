@@ -1296,7 +1296,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         addAllowedHost(this.ctx.getBaseUrl());
       }
       for (const srv of mergedMcp) {
-        if (srv.type === "http") {
+        if (srv.type === "http" || srv.type === "sse") {
           addAllowedHost(srv.url);
         }
       }

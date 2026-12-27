@@ -79,6 +79,7 @@ import {
   type FoldedSessionChain,
 } from "../lib/rollover-chains.js";
 import { BotKnowledgeEditor } from "../components/BotKnowledgeEditor.js";
+import { BotMcpServersCard } from "../components/BotMcpServersCard.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 
 export type BotHubSubTab = "chats" | "knowledge" | "cron" | "settings";
@@ -3048,6 +3049,9 @@ export function BotHubView({
                 })}
               </div>
             </section>
+
+            {/* Card 5.5: External MCP Server Manager & Safe Probe */}
+            <BotMcpServersCard hubUrl={hubUrl} bot={bot} onRefresh={onRefresh} />
 
             {/* Card 6: Provider Auto-Failover & Live Circuit Health (v0.9.0 Wave 2A) */}
             <section

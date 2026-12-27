@@ -1,16 +1,28 @@
 import type { Hono } from "hono";
 import { CoreOrchestrator, GuardrailError } from "@nous/core-engine";
-import { ApprovalRulesConfigSchema } from "@nous/protocol";
+import {
+  ApprovalRulesConfigSchema,
+  McpServerConfigSchema,
+  McpServerProbeRequestSchema,
+} from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import {
+  hydrateMaskedMcpServer,
+  hydrateMaskedMcpServers,
+  probeMcpServer,
+  sanitizeBotForApiResponse,
+} from "../utils/mcp-servers.js";
 
 export function registerBotRoutes(app: Hono, ctx: HubContext): void {
-  app.get("/api/v1/bots", (c) => c.json({ bots: ctx.orchestrator.listBots() }));
+  app.get("/api/v1/bots", (c) =>
+    c.json({ bots: ctx.orchestrator.listBots().map((bot) => sanitizeBotForApiResponse(bot)) }),
+  );
 
   app.post("/api/v1/bots", async (c) => {
     try {
       const body = (await c.req.json()) as Parameters<CoreOrchestrator["createBot"]>[0];
       const bot = ctx.orchestrator.createBot(body);
-      return c.json({ bot }, 201);
+      return c.json({ bot: sanitizeBotForApiResponse(bot) }, 201);
     } catch (err) {
       if (err instanceof GuardrailError) {
         return c.json({ error: err.code, message: err.message }, 400);
@@ -25,18 +37,75 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
   app.patch("/api/v1/bots/:id", async (c) => {
     try {
       const botRef = c.req.param("id");
-      const body = (await c.req.json()) as Parameters<CoreOrchestrator["updateBot"]>[1];
-      const bot = ctx.orchestrator.updateBot(botRef, body);
+      const rawBody = (await c.req.json()) as Parameters<CoreOrchestrator["updateBot"]>[1];
+      const existing = ctx.orchestrator.getBotByNameOrId(botRef);
+      if (!existing) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      }
+      let nextBody = rawBody;
+      if (Array.isArray(rawBody?.mcpServers)) {
+        const parsedIncoming = rawBody.mcpServers.map((srv) => McpServerConfigSchema.parse(srv));
+        nextBody = {
+          ...rawBody,
+          mcpServers: hydrateMaskedMcpServers(parsedIncoming, existing.mcpServers),
+        };
+      }
+      const bot = ctx.orchestrator.updateBot(existing.id, nextBody);
       if (!bot) {
         return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
       }
-      return c.json({ bot });
+      return c.json({ bot: sanitizeBotForApiResponse(bot) });
     } catch (err) {
       if (err instanceof GuardrailError) {
         return c.json({ error: err.code, message: err.message }, 400);
       }
-      if (err instanceof Error && err.name === "ZodError") {
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
         return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/bots/:id/mcp-servers/probe", async (c) => {
+    try {
+      const botRef = c.req.param("id");
+      const bot = ctx.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      }
+      const raw = (await c.req.json()) as unknown;
+      const parsed = McpServerProbeRequestSchema.parse(raw);
+
+      let targetServer;
+      if ("serverName" in parsed) {
+        const match = bot.mcpServers.find(
+          (s) => s.name.trim().toLowerCase() === parsed.serverName.trim().toLowerCase(),
+        );
+        if (!match) {
+          return c.json(
+            {
+              error: "MCP_SERVER_NOT_FOUND",
+              message: `Unknown MCP server "${parsed.serverName}" on bot "${bot.name}"`,
+            },
+            404,
+          );
+        }
+        targetServer = match;
+      } else {
+        targetServer = hydrateMaskedMcpServer(parsed.server, bot.mcpServers);
+      }
+
+      const result = await probeMcpServer(targetServer, {
+        nodeOnline: ctx.nodeBridge.isNodeConnected(bot.defaultNodeId),
+        targetNodeId: bot.defaultNodeId,
+      });
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ ok: false, error: err.code, message: err.message }, 400);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ ok: false, error: "VALIDATION_ERROR", message: err.message }, 400);
       }
       throw err;
     }
@@ -75,7 +144,7 @@ export function registerBotRoutes(app: Hono, ctx: HubContext): void {
         ok: true,
         botId: bot.id,
         approvalRules: bot.approvalRules ?? ApprovalRulesConfigSchema.parse({}),
-        bot,
+        bot: sanitizeBotForApiResponse(bot),
       });
     } catch (err) {
       if (err instanceof GuardrailError) {

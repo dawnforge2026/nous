@@ -106,6 +106,31 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       );
     });
   cronCmd
+    .command("preview")
+    .description("Validate a 5-field cron expression and preview its next upcoming fire times")
+    .requiredOption("--expr <cronExpr>", "5-field cron expression")
+    .option("--timezone <iana>", "Optional IANA timezone (default UTC)")
+    .option("--count <n>", "Number of upcoming fire times (1..20)", "5")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      qs.set("expr", String(opts.expr));
+      if (opts.timezone) qs.set("timezone", String(opts.timezone));
+      if (opts.count) qs.set("count", String(opts.count));
+      printOut(await hubApi(`/api/v1/cron/preview?${qs.toString()}`), g.json);
+    });
+  cronCmd
+    .command("runs <id>")
+    .description("List recent execution history runs for a Cron job")
+    .option("--limit <n>", "Max history entries to return (1..100)", "20")
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.limit) qs.set("limit", String(opts.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}/runs${suffix}`), g.json);
+    });
+  cronCmd
     .command("run <id>")
     .description("Manually trigger a Cron job immediately")
     .action(async (id: string) => {

@@ -3,6 +3,7 @@ import {
   parseSubagentCallId,
   SessionPlanSnapshotSchema,
   type EffortLevel,
+  type CronRunHistoryItem,
   type PermissionLevel,
   type RollbackSkipReason,
 } from "@nous/protocol";
@@ -707,6 +708,41 @@ export class SessionControlService {
       finishedAt:
         row.finished_at !== null && row.finished_at !== undefined ? Number(row.finished_at) : null,
     };
+  }
+
+  public listCronJobRuns(cronJobId: string, limit = 20): CronRunHistoryItem[] {
+    const clampedLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(100, Math.trunc(limit)))
+      : 20;
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, run_id, session_id, state, created_at, finished_at, error_text
+         FROM jobs
+         WHERE cron_job_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(cronJobId, clampedLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      const createdAt = Number(row.created_at);
+      const finishedAt =
+        row.finished_at !== null && row.finished_at !== undefined ? Number(row.finished_at) : null;
+      const state = String(row.state);
+      const startedAt = state === "queued" ? null : createdAt;
+      const durationMs =
+        finishedAt !== null ? Math.max(0, finishedAt - createdAt) : null;
+      return {
+        jobId: String(row.id),
+        runId: String(row.run_id),
+        sessionId: String(row.session_id),
+        state,
+        createdAt,
+        startedAt,
+        finishedAt,
+        durationMs,
+        errorText: (row.error_text as string | null) ?? null,
+      };
+    });
   }
 
   public dismissJob(jobId: string, now = Date.now()): boolean {
