@@ -431,18 +431,14 @@ function ConversationStageInner({
         sharedTurnProps={sharedTurnProps}
       />
 
-      {/* Sticky Micro-Level SessionPlanBar & Wakeup Banner directly above Composer */}
+      {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}
       <SessionPlanBar
-        plan={session.latestPlan}
-        sessionStatus={session.status}
-        sessionDerivedState={session.derivedState}
-        pendingWakeup={actions.activeSessionWakeup}
-        priorCompletedCount={rolloverPriorPlanProgress.count}
-        priorCompletedSummaries={rolloverPriorPlanProgress.summaries}
-        wakeupActionBusy={actions.wakeupActionBusy}
-        onTriggerWakeupNow={actions.handleTriggerWakeupNow}
-        onCancelWakeup={actions.handleCancelWakeup}
-        onOpenScheduleInspector={() => onOpenInspector("schedule")}
+        plan={session.latestPlan} sessionStatus={session.status} sessionDerivedState={session.derivedState}
+        activeDelegationsCount={session.activeDelegationsCount} activeDelegationTargets={session.activeDelegationTargets}
+        pendingWakeup={actions.activeSessionWakeup} priorCompletedCount={rolloverPriorPlanProgress.count}
+        priorCompletedSummaries={rolloverPriorPlanProgress.summaries} wakeupActionBusy={actions.wakeupActionBusy}
+        onTriggerWakeupNow={actions.handleTriggerWakeupNow} onCancelWakeup={actions.handleCancelWakeup}
+        onOpenScheduleInspector={() => onOpenInspector("schedule")} onOpenCollaborationInspector={() => onOpenInspector("child")}
       />
 
       {/* Sticky In-Session Action Dock directly above Composer (current + rollover chain + delegated children) */}

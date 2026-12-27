@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -9,6 +10,7 @@ import {
   ListChecks,
   Loader2,
   Play,
+  Sparkles,
   X,
 } from "lucide-react";
 import type { PlanEntry, SessionDerivedState, SessionPlanSnapshot } from "../lib/api.js";
@@ -100,7 +102,14 @@ export function summarizeSessionPlan(
 }
 
 export interface SessionPlanHeaderState {
-  mode: "idle_complete" | "completed" | "running" | "waiting_wakeup" | "incomplete";
+  mode:
+    | "idle_complete"
+    | "completed"
+    | "running"
+    | "waiting_delegation"
+    | "waiting_wakeup"
+    | "error"
+    | "paused";
   isRunning: boolean;
   label: string;
   stepPrefix: string | null;
@@ -114,11 +123,31 @@ export interface SessionWakeupPreview {
   count?: number;
 }
 
+function formatDelegationWaitTarget(
+  count: number,
+  targets?: readonly string[] | null,
+): string {
+  const effectiveCount = Math.max(1, Math.trunc(count || 1));
+  const cleanTargets = (targets ?? [])
+    .map((t) => (typeof t === "string" ? t.trim() : ""))
+    .filter(Boolean);
+  if (cleanTargets.length === 1 && effectiveCount === 1) {
+    return `等待 ${cleanTargets[0]} 回报`;
+  }
+  if (cleanTargets.length > 0) {
+    const preview =
+      cleanTargets.length <= 2
+        ? cleanTargets.join("、")
+        : `${cleanTargets.slice(0, 2).join("、")}…`;
+    return `等待 ${effectiveCount} 项委派（${preview}）`;
+  }
+  return `等待 ${effectiveCount} 项委派`;
+}
+
 /**
  * Resolves header state and copy for `<SessionPlanBar />`:
- * - Distinguishes active turns (`进行中 {completed}/{total} · 当前：...`),
- *   waiting scheduled wakeups (`等待定时唤醒 · HH:MM（倒计时）`), and stopped incomplete
- *   plans (`未完成 {completed}/{total} · 停在：...`).
+ * - Priority when not all steps completed:
+ *   `running` -> `waiting_delegation` -> `waiting_wakeup` -> `error` -> calm `paused`.
  * - Across Rollover chains with `priorCompleted > 0`, displays continuous `总进度 {completed}/{total}`.
  */
 export function resolveSessionPlanHeaderState(
@@ -127,6 +156,8 @@ export function resolveSessionPlanHeaderState(
   opts?: {
     derivedState?: SessionDerivedState | null;
     nextWakeupAt?: number | null;
+    activeDelegationsCount?: number | null;
+    activeDelegationTargets?: readonly string[] | null;
     nowMs?: number;
   },
 ): SessionPlanHeaderState {
@@ -137,14 +168,34 @@ export function resolveSessionPlanHeaderState(
       normalizedStatus === "awaiting_approval"
     : summary.inProgress > 0;
 
-  const hasPendingWakeup =
-    opts?.derivedState === "waiting_wakeup" ||
-    ((!normalizedStatus || normalizedStatus === "idle") &&
-      typeof opts?.nextWakeupAt === "number" &&
-      Number.isFinite(opts.nextWakeupAt) &&
-      opts.nextWakeupAt > 0);
+  const delegationCount =
+    typeof opts?.activeDelegationsCount === "number" &&
+    Number.isFinite(opts.activeDelegationsCount) &&
+    opts.activeDelegationsCount > 0
+      ? Math.trunc(opts.activeDelegationsCount)
+      : 0;
 
-  if (summary.isIdleComplete && !hasPendingWakeup) {
+  const isWaitingDelegation =
+    !isRunning &&
+    (opts?.derivedState === "waiting_delegation" ||
+      ((!normalizedStatus || normalizedStatus === "idle") && delegationCount > 0));
+
+  const hasPendingWakeup =
+    !isRunning &&
+    !isWaitingDelegation &&
+    (opts?.derivedState === "waiting_wakeup" ||
+      ((!normalizedStatus || normalizedStatus === "idle") &&
+        typeof opts?.nextWakeupAt === "number" &&
+        Number.isFinite(opts.nextWakeupAt) &&
+        opts.nextWakeupAt > 0));
+
+  const isError =
+    !isRunning &&
+    !isWaitingDelegation &&
+    !hasPendingWakeup &&
+    (opts?.derivedState === "error" || normalizedStatus === "interrupted_unknown");
+
+  if (summary.isIdleComplete && !isWaitingDelegation && !hasPendingWakeup) {
     return {
       mode: "idle_complete",
       isRunning: false,
@@ -154,7 +205,7 @@ export function resolveSessionPlanHeaderState(
     };
   }
 
-  if (summary.allCompleted && !hasPendingWakeup) {
+  if (summary.allCompleted && !isWaitingDelegation && !hasPendingWakeup) {
     return {
       mode: "completed",
       isRunning,
@@ -182,6 +233,24 @@ export function resolveSessionPlanHeaderState(
     };
   }
 
+  if (isWaitingDelegation) {
+    const waitTarget = formatDelegationWaitTarget(
+      delegationCount > 0 ? delegationCount : 1,
+      opts?.activeDelegationTargets,
+    );
+    const stepText =
+      !summary.allCompleted && summary.currentEntry
+        ? summary.currentEntry.activeForm?.trim() || summary.currentEntry.content
+        : "";
+    return {
+      mode: "waiting_delegation",
+      isRunning: false,
+      label: `协作进行中 · ${waitTarget} · ${ratioLabel}`,
+      stepPrefix: stepText ? "· 当前：" : null,
+      stepText,
+    };
+  }
+
   if (hasPendingWakeup) {
     const hm = opts?.nextWakeupAt ? formatLocalTimeHm(opts.nextWakeupAt) : "";
     const countdown = opts?.nextWakeupAt
@@ -202,11 +271,22 @@ export function resolveSessionPlanHeaderState(
   const stepText = summary.currentEntry
     ? summary.currentEntry.content?.trim() || summary.currentEntry.activeForm?.trim() || ""
     : "";
+
+  if (isError) {
+    return {
+      mode: "error",
+      isRunning: false,
+      label: summary.priorCompleted > 0 ? `执行异常 · ${ratioLabel}` : `执行异常 ${ratioLabel}`,
+      stepPrefix: stepText ? "· 停在：" : null,
+      stepText,
+    };
+  }
+
   return {
-    mode: "incomplete",
+    mode: "paused",
     isRunning: false,
-    label: summary.priorCompleted > 0 ? `未完成 · ${ratioLabel}` : `未完成 ${ratioLabel}`,
-    stepPrefix: stepText ? "· 停在：" : null,
+    label: `待继续 · ${ratioLabel}`,
+    stepPrefix: stepText ? "· 下一步：" : null,
     stepText,
   };
 }
@@ -215,6 +295,8 @@ export interface SessionPlanBarProps {
   plan: SessionPlanSnapshot | null | undefined;
   sessionStatus?: string;
   sessionDerivedState?: SessionDerivedState | null;
+  activeDelegationsCount?: number;
+  activeDelegationTargets?: readonly string[];
   pendingWakeup?: SessionWakeupPreview | null;
   priorCompletedCount?: number;
   priorCompletedSummaries?: readonly string[];
@@ -222,17 +304,20 @@ export interface SessionPlanBarProps {
   onTriggerWakeupNow?: () => void | Promise<void>;
   onCancelWakeup?: () => void | Promise<void>;
   onOpenScheduleInspector?: () => void;
+  onOpenCollaborationInspector?: () => void;
   defaultExpanded?: boolean;
   nowMs?: number;
 }
 
 /**
- * Sticky micro-level task progress & waiting-wakeup bar rendered directly above the Conversation Composer.
+ * Sticky micro-level task progress, active collaboration & waiting-wakeup bar rendered directly above the Conversation Composer.
  */
 export function SessionPlanBar({
   plan,
   sessionStatus,
   sessionDerivedState,
+  activeDelegationsCount = 0,
+  activeDelegationTargets,
   pendingWakeup = null,
   priorCompletedCount,
   priorCompletedSummaries,
@@ -240,6 +325,7 @@ export function SessionPlanBar({
   onTriggerWakeupNow,
   onCancelWakeup,
   onOpenScheduleInspector,
+  onOpenCollaborationInspector,
   defaultExpanded = false,
   nowMs,
 }: SessionPlanBarProps) {
@@ -247,13 +333,31 @@ export function SessionPlanBar({
   const [showMarkdown, setShowMarkdown] = useState(false);
   const [tickNow, setTickNow] = useState(() => nowMs ?? Date.now());
 
+  const normalizedStatus = typeof sessionStatus === "string" ? sessionStatus.trim() : "";
+  const isStatusRunning =
+    normalizedStatus === "running" ||
+    normalizedStatus === "checkpointing" ||
+    normalizedStatus === "awaiting_approval";
+  const effectiveDelegationCount =
+    typeof activeDelegationsCount === "number" &&
+    Number.isFinite(activeDelegationsCount) &&
+    activeDelegationsCount > 0
+      ? Math.trunc(activeDelegationsCount)
+      : 0;
+  const isWaitingDelegationContext =
+    !isStatusRunning &&
+    (sessionDerivedState === "waiting_delegation" ||
+      ((!normalizedStatus || normalizedStatus === "idle") && effectiveDelegationCount > 0));
+
   const activeWakeupAt =
     pendingWakeup && typeof pendingWakeup.runAt === "number" && pendingWakeup.runAt > 0
       ? pendingWakeup.runAt
       : null;
   const isWaitingWakeupContext =
-    sessionDerivedState === "waiting_wakeup" ||
-    ((!sessionStatus || sessionStatus === "idle") && activeWakeupAt !== null);
+    !isStatusRunning &&
+    !isWaitingDelegationContext &&
+    (sessionDerivedState === "waiting_wakeup" ||
+      ((!normalizedStatus || normalizedStatus === "idle") && activeWakeupAt !== null));
 
   useEffect(() => {
     if (nowMs !== undefined) {
@@ -274,8 +378,74 @@ export function SessionPlanBar({
     priorCompletedSummaries,
   );
 
-  // Render standalone cyan/blue wakeup bar even when no micro-plan is attached yet
+  // Render standalone indigo waiting_delegation or cyan wakeup bar even when no micro-plan is attached yet
   if (!plan || !summary) {
+    if (isWaitingDelegationContext) {
+      const waitTarget = formatDelegationWaitTarget(
+        effectiveDelegationCount > 0 ? effectiveDelegationCount : 1,
+        activeDelegationTargets,
+      );
+      return (
+        <div className="nous-plan-tray-wrap">
+          <div className="nous-plan-tray-inner">
+            <div
+              className="nous-plan-bar nous-plan-floating"
+              data-testid="session-plan-bar"
+              data-expanded="false"
+              data-complete="false"
+              data-state="waiting_delegation"
+            >
+              <div
+                className="nous-plan-bar-header"
+                style={{ cursor: onOpenCollaborationInspector ? "pointer" : "default" }}
+                onClick={() => onOpenCollaborationInspector?.()}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                  <Loader2
+                    size={13.5}
+                    className="animate-spin nous-plan-delegation-accent"
+                    style={{ flexShrink: 0 }}
+                  />
+                  <span
+                    className="nous-plan-delegation-accent"
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 600,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      minWidth: 0,
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                    title={`协作进行中 · ${waitTarget}`}
+                  >
+                    协作进行中 · {waitTarget}
+                  </span>
+                </div>
+                {onOpenCollaborationInspector && (
+                  <div
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      data-testid="planbar-open-collab-btn"
+                      className="ui-btn ui-btn-xs"
+                      onClick={() => onOpenCollaborationInspector()}
+                      style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                    >
+                      <Sparkles size={10} />
+                      <span>查看协作</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     if (!isWaitingWakeupContext) return null;
     const hm = activeWakeupAt ? formatLocalTimeHm(activeWakeupAt) : "";
     const countdown = activeWakeupAt ? formatWakeupCountdown(activeWakeupAt, effectiveNow) : "";
@@ -372,13 +542,18 @@ export function SessionPlanBar({
   const headerState = resolveSessionPlanHeaderState(summary, sessionStatus, {
     derivedState: sessionDerivedState,
     nextWakeupAt: activeWakeupAt,
+    activeDelegationsCount: effectiveDelegationCount,
+    activeDelegationTargets,
     nowMs: effectiveNow,
   });
   const { isRunning } = headerState;
+  const isWaitingDelegation = headerState.mode === "waiting_delegation";
   const isWaitingWakeup = headerState.mode === "waiting_wakeup";
+  const isError = headerState.mode === "error";
   const hasRawMarkdown = Boolean(plan.markdown && plan.markdown.trim().length > 0);
   const extraCount = (pendingWakeup?.count ?? 1) > 1 ? pendingWakeup!.count! : 0;
-  const isCompactCompletePill = summary.isIdleComplete && !isWaitingWakeup && !expanded;
+  const isCompactCompletePill =
+    summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup && !expanded;
 
   return (
     <div className="nous-plan-tray-wrap">
@@ -387,7 +562,9 @@ export function SessionPlanBar({
           className={`nous-plan-bar ${isCompactCompletePill ? "nous-plan-pill-complete" : "nous-plan-floating"}`}
           data-testid="session-plan-bar"
           data-expanded={expanded ? "true" : "false"}
-          data-complete={summary.isIdleComplete && !isWaitingWakeup ? "true" : "false"}
+          data-complete={
+            summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup ? "true" : "false"
+          }
           data-state={headerState.mode}
           data-compact-pill={isCompactCompletePill ? "true" : "false"}
         >
@@ -415,7 +592,13 @@ export function SessionPlanBar({
                 color: "inherit",
               }}
             >
-              {isWaitingWakeup ? (
+              {isWaitingDelegation ? (
+                <Loader2
+                  size={13.5}
+                  className="animate-spin nous-plan-delegation-accent"
+                  style={{ flexShrink: 0 }}
+                />
+              ) : isWaitingWakeup ? (
                 <Clock size={13.5} style={{ color: "#0284c7", flexShrink: 0 }} />
               ) : summary.allCompleted ? (
                 <CheckCircle2 size={13.5} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
@@ -425,8 +608,10 @@ export function SessionPlanBar({
                   className="animate-spin"
                   style={{ color: "var(--accent-primary)", flexShrink: 0 }}
                 />
+              ) : isError ? (
+                <AlertTriangle size={13.5} style={{ color: "var(--status-danger)", flexShrink: 0 }} />
               ) : (
-                <ListChecks size={13.5} style={{ color: "var(--status-warn)", flexShrink: 0 }} />
+                <ListChecks size={13.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
               )}
 
               {headerState.mode === "idle_complete" ? (
@@ -464,13 +649,18 @@ export function SessionPlanBar({
                   }}
                 >
                   <span
+                    className={isWaitingDelegation ? "nous-plan-delegation-accent" : undefined}
                     style={{
-                      fontWeight: 600,
-                      color: isWaitingWakeup
-                        ? "#0284c7"
-                        : isRunning
-                          ? "var(--text-primary)"
-                          : "var(--status-warn)",
+                      fontWeight: isRunning || isWaitingDelegation || isWaitingWakeup || isError ? 600 : 550,
+                      color: isWaitingDelegation
+                        ? undefined
+                        : isWaitingWakeup
+                          ? "#0284c7"
+                          : isRunning
+                            ? "var(--text-primary)"
+                            : isError
+                              ? "var(--status-danger)"
+                              : "var(--text-secondary)",
                       flexShrink: 0,
                       fontVariantNumeric: "tabular-nums",
                     }}
@@ -480,7 +670,10 @@ export function SessionPlanBar({
                   {headerState.stepText && headerState.stepPrefix && (
                     <span
                       style={{
-                        color: isRunning ? "var(--text-secondary)" : "var(--text-muted)",
+                        color:
+                          isRunning || isWaitingDelegation
+                            ? "var(--text-secondary)"
+                            : "var(--text-muted)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -502,6 +695,18 @@ export function SessionPlanBar({
             </button>
 
             <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {isWaitingDelegation && onOpenCollaborationInspector && (
+                <button
+                  type="button"
+                  data-testid="planbar-open-collab-btn"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => onOpenCollaborationInspector()}
+                  style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                >
+                  <Sparkles size={10} />
+                  <span>查看协作</span>
+                </button>
+              )}
               {isWaitingWakeup && onTriggerWakeupNow && (
                 <button
                   type="button"
@@ -528,19 +733,23 @@ export function SessionPlanBar({
                   <span>取消唤醒</span>
                 </button>
               )}
-              {!(summary.isIdleComplete && !isWaitingWakeup) && (
+              {!(summary.isIdleComplete && !isWaitingDelegation && !isWaitingWakeup) && (
                 <div className="nous-plan-progress-track" aria-hidden="true">
                   <div
                     className="nous-plan-progress-fill"
                     style={{
                       width: `${summary.pct}%`,
-                      background: isWaitingWakeup
-                        ? "#0ea5e9"
-                        : summary.allCompleted
-                          ? "var(--status-ok)"
-                          : isRunning
-                            ? "var(--accent-primary)"
-                            : "var(--status-warn)",
+                      background: isWaitingDelegation
+                        ? "#8b5cf6"
+                        : isWaitingWakeup
+                          ? "#0ea5e9"
+                          : summary.allCompleted
+                            ? "var(--status-ok)"
+                            : isRunning
+                              ? "var(--accent-primary)"
+                              : isError
+                                ? "var(--status-danger)"
+                                : "var(--text-muted)",
                     }}
                   />
                 </div>
@@ -704,8 +913,15 @@ export function SessionPlanBar({
                           className="animate-spin"
                           style={{ color: "var(--accent-primary)" }}
                         />
+                      ) : isActive && isWaitingDelegation ? (
+                        <Loader2
+                          size={13}
+                          className="animate-spin nous-plan-delegation-accent"
+                        />
+                      ) : isActive && isError ? (
+                        <Circle size={13} style={{ color: "var(--status-danger)" }} />
                       ) : isActive ? (
-                        <Circle size={13} style={{ color: "var(--status-warn)" }} />
+                        <Circle size={13} style={{ color: "var(--text-muted)" }} />
                       ) : (
                         <Circle size={13} style={{ color: "var(--text-faint)" }} />
                       )}

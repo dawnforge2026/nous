@@ -316,6 +316,7 @@ export interface SessionSummary {
   pendingWakeupsCount?: number;
   nextWakeupAt?: number | null;
   activeDelegationsCount?: number;
+  activeDelegationTargets?: string[];
   pendingAttentionCount?: number;
   turnCount: number;
   stepCount?: number;

@@ -28,6 +28,10 @@ import { routeToHash, type MainRoute, type SidebarSection } from "../../lib/app-
 import { useHasSessionDraft } from "../../lib/composer-drafts.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
+  clearSessionLaneUnseen,
+  useSessionLaneUnseenStatus,
+} from "../../lib/session-read-state.js";
+import {
   formatRelativeTime,
   formatRolloverBadge,
   getSessionDerivedStateMeta,
@@ -116,10 +120,13 @@ export function SidebarAttentionBadge({
 }
 
 export function PlanMiniBadge({ sess }: { sess: SessionSummary }) {
+  const derivedState = resolveEffectiveDerivedState(sess);
+  const isWaitingDelegation = derivedState === "waiting_delegation";
   if (
     sess.status !== "running" &&
     sess.status !== "checkpointing" &&
-    sess.status !== "awaiting_approval"
+    sess.status !== "awaiting_approval" &&
+    !isWaitingDelegation
   ) {
     return null;
   }
@@ -127,7 +134,8 @@ export function PlanMiniBadge({ sess }: { sess: SessionSummary }) {
   if (!planSummary || planSummary.allCompleted) return null;
   return (
     <span
-      className="ui-badge ui-badge-accent mono"
+      data-testid="sidebar-plan-mini-badge"
+      className={`ui-badge ${isWaitingDelegation ? "ui-badge-delegation" : "ui-badge-accent"} mono`}
       style={{
         padding: "0 4px",
         fontSize: 10,
@@ -194,6 +202,8 @@ export function SidebarSessionRow({
   const [menuOpen, setMenuOpen] = useState(false);
   const renameIme = useImeCompositionGuard();
   const hasDraft = useHasSessionDraft(chain.allIds);
+  const laneAliases = [chain.logicalLaneId, ...chain.allIds];
+  const unseenStatus = useSessionLaneUnseenStatus(laneAliases);
   const sess = chain.latest;
   const title = getSessionDisplayTitle(sess, botName);
   const hasLiveAttention = Boolean(attention && attention.total > 0);
@@ -201,18 +211,37 @@ export function SidebarSessionRow({
   const derivedState =
     hasLiveAttention && baseDerivedState !== "closed" ? "needs_you" : baseDerivedState;
   const derivedMeta = getSessionDerivedStateMeta(derivedState);
-  const showStatusDot = derivedState !== "idle";
+  const showCompletedUnread =
+    derivedState === "idle" && !active && unseenStatus === "completed";
+  const showErrorUnread =
+    !active && unseenStatus === "error" && derivedState !== "closed";
+  const showStatusDot = derivedState !== "idle" || showCompletedUnread || showErrorUnread;
+  const effectiveDotClass = showCompletedUnread
+    ? "online"
+    : showErrorUnread && derivedState === "idle"
+      ? "danger"
+      : derivedMeta.dotClass;
   const showDerivedPill = derivedMeta.showPillInSidebar;
+  const delegationTargetsText =
+    sess.activeDelegationTargets && sess.activeDelegationTargets.length > 0
+      ? `（${sess.activeDelegationTargets.slice(0, 2).join("、")}${sess.activeDelegationTargets.length > 2 ? "…" : ""}）`
+      : "";
   const statusTooltip =
     hasLiveAttention && attention
       ? `${derivedMeta.label} (${attention.breakdownText || attention.total})`
       : derivedState === "waiting_wakeup" && sess.pendingWakeupsCount
         ? `${derivedMeta.label} (${sess.pendingWakeupsCount})`
-        : derivedState === "waiting_delegation" && sess.activeDelegationsCount
-          ? `${derivedMeta.label} (${sess.activeDelegationsCount})`
+        : derivedState === "waiting_delegation"
+          ? sess.activeDelegationsCount
+            ? `协作进行中 · 等待 ${sess.activeDelegationsCount} 项委派回报${delegationTargetsText}`
+            : "协作进行中"
           : derivedState === "needs_you" && sess.pendingAttentionCount
             ? `${derivedMeta.label} (${sess.pendingAttentionCount})`
-            : derivedMeta.label;
+            : showCompletedUnread
+              ? "任务已完成（未查看）"
+              : showErrorUnread
+                ? "任务执行异常（未查看）"
+                : derivedMeta.label;
 
   const rolloverBadge = formatRolloverBadge(chain.rolloverCount);
   const relativeTime = formatRelativeTime(sess.updatedAt);
@@ -290,10 +319,12 @@ export function SidebarSessionRow({
               if (wantsSplit && isSessionRoute && activePrimarySessionId) {
                 e.preventDefault();
                 if (!isSameAsPrimary) {
+                  clearSessionLaneUnseen(laneAliases);
                   dispatchOpenSplitSession(sess.id);
                 }
                 return;
               }
+              clearSessionLaneUnseen(laneAliases);
               onNavigate(
                 { kind: "session", sessionId: sess.id },
                 { sidebarSection: section },
@@ -338,7 +369,7 @@ export function SidebarSessionRow({
                 />
               ) : (
                 <span
-                  className={`status-dot ${showStatusDot ? derivedMeta.dotClass : "offline"}`}
+                  className={`status-dot ${showStatusDot ? effectiveDotClass : "offline"}`}
                   style={{
                     width: 6,
                     height: 6,
@@ -442,6 +473,36 @@ export function SidebarSessionRow({
                     title={statusTooltip}
                   >
                     {derivedMeta.shortLabel}
+                  </span>
+                ) : showCompletedUnread ? (
+                  <span
+                    data-testid="sidebar-completed-unread-badge"
+                    className="ui-badge ui-badge-ok"
+                    style={{
+                      padding: "0 5px",
+                      fontSize: 10,
+                      lineHeight: "16px",
+                      flexShrink: 0,
+                      whiteSpace: "nowrap",
+                    }}
+                    title="后台任务已完成（点击查看结果）"
+                  >
+                    已完成
+                  </span>
+                ) : showErrorUnread ? (
+                  <span
+                    data-testid="sidebar-error-unread-badge"
+                    className="ui-badge ui-badge-danger"
+                    style={{
+                      padding: "0 5px",
+                      fontSize: 10,
+                      lineHeight: "16px",
+                      flexShrink: 0,
+                      whiteSpace: "nowrap",
+                    }}
+                    title="后台任务执行异常（点击查看）"
+                  >
+                    异常
                   </span>
                 ) : null}
                 <PlanMiniBadge sess={sess} />

@@ -403,4 +403,136 @@ describe("Wave A3: Derived Session State, Rollover Plan Continuity & Auto-Evolvi
       }),
     ).toBe("Release v0.9.1 · Verification");
   });
+
+  it("includes active cross-Hub external_delegations in derivedState with rollover inheritance, non-fork isolation, terminal reset & legacy table safety", () => {
+    const { coreDb, orch, bot } = setupOrchestrator();
+
+    const s1 = orch.createSession({ botId: bot.id });
+    expect(orch.getSessionWithDerivedState(s1.id)?.derivedState).toBe("idle");
+
+    // 1. Active running external delegation -> waiting_delegation + activeDelegationTargets
+    const ext1 = orch.createExternalDelegation({
+      parentSessionId: s1.id,
+      targetHubLabel: "Remote Hub",
+      targetBotName: "remote-qa",
+      remoteSessionId: "sess_remote_001",
+      title: "Run cross-hub QA suite",
+      status: "running",
+      wakePolicy: "immediate",
+      stepCount: 0,
+      wakeParentOnComplete: true,
+    });
+
+    const s1Active = orch.getSessionWithDerivedState(s1.id)!;
+    expect(s1Active.derivedState).toBe("waiting_delegation");
+    expect(s1Active.activeDelegationsCount).toBe(1);
+    expect(s1Active.activeDelegationTargets).toEqual(["remote-qa"]);
+
+    // Second pending external delegation increases count & merges targets cleanly
+    const ext2 = orch.createExternalDelegation({
+      parentSessionId: s1.id,
+      targetHubLabel: "Remote Hub",
+      targetBotName: "remote-reviewer",
+      remoteSessionId: "sess_remote_002",
+      title: "Review PR diff",
+      status: "pending",
+      wakePolicy: "immediate",
+      stepCount: 0,
+      wakeParentOnComplete: true,
+    });
+    const s1Both = orch.getSessionWithDerivedState(s1.id)!;
+    expect(s1Both.derivedState).toBe("waiting_delegation");
+    expect(s1Both.activeDelegationsCount).toBe(2);
+    expect(s1Both.activeDelegationTargets).toEqual(
+      expect.arrayContaining(["remote-qa", "remote-reviewer"]),
+    );
+
+    // 2. Rollover S1 -> S2: S2 inherits active external_delegations across rollover chain
+    coreDb.db
+      .prepare("UPDATE sessions SET peak_context_tokens = context_window_tokens WHERE id = ?")
+      .run(s1.id);
+    const rollTurn = orch.submitTurn({
+      callerId: "test",
+      requestId: "ext-rollover-1",
+      sessionId: s1.id,
+      userPrompt: "Continue after rollover",
+    });
+    expect(rollTurn.rolledOverFrom).toBe(s1.id);
+    const s2Id = rollTurn.sessionId;
+
+    // While S2 is running, running takes precedence over waiting_delegation
+    expect(orch.getSessionWithDerivedState(s2Id)?.derivedState).toBe("running");
+
+    // Finish S2 turn -> settles to waiting_delegation (inheriting S1's active external delegations)
+    orch.ingestTurnEvent({
+      sessionId: s2Id,
+      runId: rollTurn.runId,
+      generation: rollTurn.generation,
+      event: { type: "done", finalText: "Waiting for remote QA" },
+    });
+    const s2Waiting = orch.getSessionWithDerivedState(s2Id)!;
+    expect(s2Waiting.derivedState).toBe("waiting_delegation");
+    expect(s2Waiting.activeDelegationsCount).toBe(2);
+    expect(s2Waiting.activeDelegationTargets).toEqual(
+      expect.arrayContaining(["remote-qa", "remote-reviewer"]),
+    );
+
+    // Archive leak guard also accounts for active external delegations
+    const leak = orch.computeArchiveLeakGuardSummary(s2Id);
+    expect(leak.activeDelegationsCount).toBe(2);
+    expect(leak.hasRisks).toBe(true);
+
+    // 3. Non-fork isolation: Forked child of S2 MUST NOT inherit S2's external delegations
+    const forkRes = orch.forkSession({
+      sourceSessionId: s2Id,
+      title: "Experimental Fork",
+    });
+    const sForkId = forkRes.session.id;
+    const sForkState = orch.getSessionWithDerivedState(sForkId)!;
+    expect(sForkState.derivedState).toBe("idle");
+    expect(sForkState.activeDelegationsCount).toBe(0);
+    expect(sForkState.activeDelegationTargets).toBeUndefined();
+
+    // External delegation created on sFork stays isolated to sFork (does NOT leak to S2)
+    const extFork = orch.createExternalDelegation({
+      parentSessionId: sForkId,
+      targetHubLabel: "Fork Peer",
+      targetBotName: "fork-worker",
+      remoteSessionId: "sess_remote_fork",
+      title: "Fork experiment",
+      status: "running",
+      wakePolicy: "immediate",
+      stepCount: 0,
+      wakeParentOnComplete: true,
+    });
+    expect(orch.getSessionWithDerivedState(sForkId)?.derivedState).toBe("waiting_delegation");
+    expect(orch.getSessionWithDerivedState(sForkId)?.activeDelegationsCount).toBe(1);
+    expect(orch.getSessionWithDerivedState(s2Id)?.activeDelegationsCount).toBe(2);
+    expect(orch.getSessionWithDerivedState(s2Id)?.activeDelegationTargets).not.toContain(
+      "fork-worker",
+    );
+
+    // 4. Terminal transitions return parent session to idle cleanly
+    orch.updateExternalDelegation(ext1.record.id, { status: "completed", summary: "PASS" });
+    expect(orch.getSessionWithDerivedState(s2Id)?.derivedState).toBe("waiting_delegation");
+    expect(orch.getSessionWithDerivedState(s2Id)?.activeDelegationsCount).toBe(1);
+    expect(orch.getSessionWithDerivedState(s2Id)?.activeDelegationTargets).toEqual([
+      "remote-reviewer",
+    ]);
+
+    orch.updateExternalDelegation(ext2.record.id, { status: "failed", summary: "Timeout" });
+    const s2Idle = orch.getSessionWithDerivedState(s2Id)!;
+    expect(s2Idle.derivedState).toBe("idle");
+    expect(s2Idle.activeDelegationsCount).toBe(0);
+    expect(s2Idle.activeDelegationTargets).toBeUndefined();
+
+    orch.updateExternalDelegation(extFork.record.id, { status: "cancelled" });
+    expect(orch.getSessionWithDerivedState(sForkId)?.derivedState).toBe("idle");
+
+    // 5. Legacy fixture safety: missing external_delegations table never throws
+    coreDb.db.exec("DROP TABLE external_delegations");
+    const safeAfterDrop = orch.getSessionWithDerivedState(s2Id)!;
+    expect(safeAfterDrop.derivedState).toBe("idle");
+    expect(safeAfterDrop.activeDelegationsCount).toBe(0);
+  });
 });

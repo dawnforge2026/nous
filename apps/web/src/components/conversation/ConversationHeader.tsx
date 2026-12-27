@@ -476,7 +476,10 @@ export function ConversationHeader({
                   className={`ui-badge ${derivedStateMeta.badgeClass}`}
                   style={{
                     border: "none",
-                    cursor: derivedState === "waiting_wakeup" ? "pointer" : "default",
+                    cursor:
+                      derivedState === "waiting_wakeup" || derivedState === "waiting_delegation"
+                        ? "pointer"
+                        : "default",
                     flexShrink: 0,
                     display: "inline-flex",
                     alignItems: "center",
@@ -485,12 +488,18 @@ export function ConversationHeader({
                   onClick={() => {
                     if (derivedState === "waiting_wakeup") {
                       onOpenInspector("schedule");
+                    } else if (derivedState === "waiting_delegation") {
+                      onOpenInspector("child");
                     }
                   }}
                   title={
                     derivedState === "waiting_wakeup"
                       ? "点击查看当前会话的定时 / 唤醒任务"
-                      : derivedStateMeta.label
+                      : derivedState === "waiting_delegation"
+                        ? session.activeDelegationsCount
+                          ? `协作进行中 · 等待 ${session.activeDelegationsCount} 项委派回报（点击查看协作面板）`
+                          : "协作进行中（点击查看协作面板）"
+                        : derivedStateMeta.label
                   }
                 >
                   <span className={`status-dot ${derivedStateMeta.dotClass}`} style={{ width: 6, height: 6 }} />

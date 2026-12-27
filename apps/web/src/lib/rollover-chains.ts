@@ -164,8 +164,8 @@ export const SESSION_DERIVED_STATE_META: Record<SessionDerivedState, SessionDeri
   },
   waiting_delegation: {
     state: "waiting_delegation",
-    label: "等待委派",
-    shortLabel: "等待委派",
+    label: "协作中",
+    shortLabel: "协作中",
     dotClass: "delegation",
     badgeClass: "ui-badge-delegation",
     showPillInSidebar: true,

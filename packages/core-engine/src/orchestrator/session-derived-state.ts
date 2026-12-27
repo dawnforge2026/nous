@@ -22,6 +22,7 @@ export interface SessionDerivedStateResult {
   pendingWakeupsCount: number;
   nextWakeupAt: number | null;
   activeDelegationsCount: number;
+  activeDelegationTargets?: string[];
   pendingAttentionCount: number;
 }
 
@@ -75,6 +76,7 @@ export function computeSessionDerivedState(
 
 interface LightSessionNode {
   id: string;
+  botId: string;
   parentSessionId: string | null;
   rootSessionId: string;
   edgeKind: string;
@@ -110,10 +112,25 @@ export class SessionDerivedStateService {
   private loadGraphData() {
     const rawSessions = this.ctx.coreDb.db
       .prepare(
-        `SELECT id, parent_session_id, root_session_id, edge_kind, logical_lane_id, rolled_over_to, status, archived
+        `SELECT id, bot_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, rolled_over_to, status, archived
          FROM sessions`,
       )
       .all() as Array<Record<string, unknown>>;
+
+    const botNameById = new Map<string, string>();
+    try {
+      const botRows = this.ctx.coreDb.db
+        .prepare(`SELECT id, name FROM bots`)
+        .all() as Array<{ id: string; name: string }>;
+      for (const b of botRows) {
+        const name = typeof b.name === "string" ? b.name.trim() : "";
+        if (b.id && name) {
+          botNameById.set(String(b.id), name);
+        }
+      }
+    } catch {
+      // Ignore in stripped fixtures without bots table
+    }
 
     const byId = new Map<string, LightSessionNode>();
     const childrenByParent = new Map<string, LightSessionNode[]>();
@@ -132,6 +149,7 @@ export class SessionDerivedStateService {
           : id;
       const node: LightSessionNode = {
         id,
+        botId: typeof r.bot_id === "string" ? r.bot_id : "",
         parentSessionId: (r.parent_session_id as string | null) ?? null,
         rootSessionId: String(r.root_session_id),
         edgeKind,
@@ -332,6 +350,39 @@ export class SessionDerivedStateService {
       }
     }
 
+    // Active cross-Hub external delegations (guarded safely if table does not exist in older fixtures)
+    const activeExternalByParent = new Map<
+      string,
+      Array<{ id: string; targetBotName: string }>
+    >();
+    try {
+      const extRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT id, parent_session_id, target_bot_name
+           FROM external_delegations
+           WHERE status IN ('pending', 'queued', 'running')`,
+        )
+        .all() as Array<{
+        id: string;
+        parent_session_id: string;
+        target_bot_name: string | null;
+      }>;
+      for (const row of extRows) {
+        const parentId =
+          typeof row.parent_session_id === "string" ? row.parent_session_id.trim() : "";
+        const extId = typeof row.id === "string" ? row.id.trim() : "";
+        if (!parentId || !extId) continue;
+        const targetBotName =
+          typeof row.target_bot_name === "string" ? row.target_bot_name.trim() : "";
+        const list = activeExternalByParent.get(parentId);
+        const item = { id: extId, targetBotName };
+        if (list) list.push(item);
+        else activeExternalByParent.set(parentId, [item]);
+      }
+    } catch {
+      // Older SQLite fixtures prior to migration v21 may not have external_delegations table
+    }
+
     // Unresolved failed/stalled/interrupted jobs (auto-dismissed on next successful turn or manual dismiss)
     const errorSessions = new Set<string>();
     const errRows = this.ctx.coreDb.db
@@ -348,6 +399,7 @@ export class SessionDerivedStateService {
 
     return {
       byId,
+      botNameById,
       getRolloverChainIds,
       getDelegatedDescendants,
       approvalsBySession,
@@ -355,6 +407,7 @@ export class SessionDerivedStateService {
       takeoversBySession,
       wakeupsBySession,
       openBatchPendingByParent,
+      activeExternalByParent,
       errorSessions,
     };
   }
@@ -374,6 +427,7 @@ export class SessionDerivedStateService {
       // Attention counts include this session + any active (non-closed, non-archived) delegated children
       const attentionScopeIds = new Set<string>([s.id]);
       const activeDelegationIds = new Set<string>();
+      const activeDelegationTargetSet = new Set<string>();
 
       for (const childId of delegatedDescendants) {
         const child = data.byId.get(childId);
@@ -381,17 +435,31 @@ export class SessionDerivedStateService {
         attentionScopeIds.add(childId);
         if (child.rolledOverTo === null && ACTIVE_DELEGATED_CHILD_STATUSES.has(child.status)) {
           activeDelegationIds.add(childId);
+          const childBotName = data.botNameById.get(child.botId);
+          if (childBotName) activeDelegationTargetSet.add(childBotName);
         }
       }
 
       for (const laneSessId of chainIds) {
         const batchPending = data.openBatchPendingByParent.get(laneSessId);
-        if (!batchPending) continue;
-        for (const pendingChildId of batchPending) {
-          activeDelegationIds.add(pendingChildId);
-          const child = data.byId.get(pendingChildId);
-          if (child && !child.archived && child.status !== "closed") {
-            attentionScopeIds.add(pendingChildId);
+        if (batchPending) {
+          for (const pendingChildId of batchPending) {
+            activeDelegationIds.add(pendingChildId);
+            const child = data.byId.get(pendingChildId);
+            if (child && !child.archived && child.status !== "closed") {
+              attentionScopeIds.add(pendingChildId);
+              const childBotName = data.botNameById.get(child.botId);
+              if (childBotName) activeDelegationTargetSet.add(childBotName);
+            }
+          }
+        }
+        const activeExternals = data.activeExternalByParent.get(laneSessId);
+        if (activeExternals) {
+          for (const ext of activeExternals) {
+            activeDelegationIds.add(`ext:${ext.id}`);
+            if (ext.targetBotName) {
+              activeDelegationTargetSet.add(ext.targetBotName);
+            }
           }
         }
       }
@@ -417,19 +485,21 @@ export class SessionDerivedStateService {
         }
       }
 
-      out.set(
-        s.id,
-        computeSessionDerivedState({
-          status: s.status,
-          pendingApprovalsCount,
-          pendingDecisionsCount,
-          pendingTakeoversCount,
-          activeDelegationsCount: activeDelegationIds.size,
-          pendingWakeupsCount,
-          nextWakeupAt,
-          hasUnresolvedError: data.errorSessions.has(s.id),
-        }),
-      );
+      const activeDelegationTargets = [...activeDelegationTargetSet];
+      const computedState = computeSessionDerivedState({
+        status: s.status,
+        pendingApprovalsCount,
+        pendingDecisionsCount,
+        pendingTakeoversCount,
+        activeDelegationsCount: activeDelegationIds.size,
+        pendingWakeupsCount,
+        nextWakeupAt,
+        hasUnresolvedError: data.errorSessions.has(s.id),
+      });
+      out.set(s.id, {
+        ...computedState,
+        ...(activeDelegationTargets.length > 0 ? { activeDelegationTargets } : {}),
+      });
     }
 
     return out;
@@ -447,6 +517,9 @@ export class SessionDerivedStateService {
         pendingWakeupsCount: state.pendingWakeupsCount,
         nextWakeupAt: state.nextWakeupAt,
         activeDelegationsCount: state.activeDelegationsCount,
+        ...(state.activeDelegationTargets && state.activeDelegationTargets.length > 0
+          ? { activeDelegationTargets: state.activeDelegationTargets }
+          : {}),
         pendingAttentionCount: state.pendingAttentionCount,
       };
     });
@@ -519,6 +592,12 @@ export class SessionDerivedStateService {
           if (child && !child.archived && child.status !== "closed") {
             attentionScopeIds.add(pendingChildId);
           }
+        }
+      }
+      const activeExternals = data.activeExternalByParent.get(sid);
+      if (activeExternals) {
+        for (const ext of activeExternals) {
+          activeDelegationIds.add(`ext:${ext.id}`);
         }
       }
     }

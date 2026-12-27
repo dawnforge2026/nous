@@ -134,7 +134,7 @@ describe("Wave A3 Web UX: Derived State Pills, Wakeup Plan Bar, Rollover Progres
     const states = [
       { derivedState: "needs_you" as const, expected: "待你处理" },
       { derivedState: "waiting_wakeup" as const, expected: "等待唤醒" },
-      { derivedState: "waiting_delegation" as const, expected: "等待委派" },
+      { derivedState: "waiting_delegation" as const, expected: "协作中" },
       { derivedState: "running" as const, expected: "运行中" },
     ];
 

@@ -4,10 +4,12 @@ import { toast } from "sonner";
 import {
   createDebouncedScheduler,
   getHubApiToken,
+  getSessionDisplayTitle,
   isCrossOriginHub,
   toWsUrl,
   type LiveStepUsage,
   type NodeSummary,
+  type SessionDerivedState,
   type SessionPlanSnapshot,
   type SessionSummary,
 } from "../lib/api.js";
@@ -22,6 +24,11 @@ import {
 } from "../lib/app-routing.js";
 import { createRafDeltaBatcher } from "../lib/chat-stream.js";
 import { isSessionTurnActive } from "../lib/rollback-ux.js";
+import {
+  clearSessionLaneUnseen,
+  evaluateBackgroundTurnNotification,
+  markSessionLaneUnseen,
+} from "../lib/session-read-state.js";
 import { isTauriDesktop, sendNativeNotification, syncTrayStatus } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -116,6 +123,12 @@ export function useHubWebSocket({
   const lastSessionWsFrameAtRef = useRef<Map<string, number>>(new Map());
   const hiddenSinceRef = useRef<number | null>(null);
   const lastFocusCatchUpAtRef = useRef<number | null>(null);
+  const turnStartedAtBySessionRef = useRef<Map<string, number>>(new Map());
+  const resumedFromAsyncBySessionRef = useRef<Set<string>>(new Set());
+  const lastNotifiedTurnKeyBySessionRef = useRef<Map<string, string>>(new Map());
+  const prevSessionLifecycleRef = useRef<
+    Map<string, { status: string; derivedState?: SessionDerivedState }>
+  >(new Map());
 
   const pruneLiveStateForSessions = useCallback((nextSessions: SessionSummary[]) => {
     setLiveTextBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
@@ -133,7 +146,48 @@ export function useHubWebSocket({
     setLiveThinkingBySession({});
     setLiveStepUsageBySession({});
     lastSessionWsFrameAtRef.current.clear();
+    turnStartedAtBySessionRef.current.clear();
+    resumedFromAsyncBySessionRef.current.clear();
+    lastNotifiedTurnKeyBySessionRef.current.clear();
+    prevSessionLifecycleRef.current.clear();
   }, []);
+
+  // Track session lifecycle transitions for accurate turn durations & async-callback resumption
+  useEffect(() => {
+    const nextMap = new Map<string, { status: string; derivedState?: SessionDerivedState }>();
+    const now = Date.now();
+    for (const s of sessions) {
+      const prev = prevSessionLifecycleRef.current.get(s.id);
+      if (isSessionTurnActive(s.status)) {
+        if (!turnStartedAtBySessionRef.current.has(s.id)) {
+          turnStartedAtBySessionRef.current.set(
+            s.id,
+            typeof s.activeTurnStartedAt === "number" && s.activeTurnStartedAt > 0
+              ? s.activeTurnStartedAt
+              : now,
+          );
+        }
+        if (
+          prev &&
+          (prev.derivedState === "waiting_delegation" || prev.derivedState === "waiting_wakeup")
+        ) {
+          resumedFromAsyncBySessionRef.current.add(s.id);
+        }
+        if (!prev || !isSessionTurnActive(prev.status)) {
+          lastNotifiedTurnKeyBySessionRef.current.delete(s.id);
+        }
+        clearSessionLaneUnseen([s.id, s.logicalLaneId]);
+      } else if (
+        s.derivedState === "waiting_delegation" ||
+        s.derivedState === "waiting_wakeup" ||
+        s.derivedState === "needs_you"
+      ) {
+        clearSessionLaneUnseen([s.id, s.logicalLaneId], { onlyStatus: "completed" });
+      }
+      nextMap.set(s.id, { status: s.status, derivedState: s.derivedState });
+    }
+    prevSessionLifecycleRef.current = nextMap;
+  }, [sessions]);
 
   // Show gentle reconnect banner only when WS remains disconnected > 3000ms (PR-A-P0-8)
   useEffect(() => {
@@ -423,6 +477,11 @@ export function useHubWebSocket({
                 lastTurnContextTokens?: number | null;
                 peakContextTokens?: number;
                 stepCount?: number;
+                text?: string;
+                activeParentSessionId?: string;
+                parentDerivedState?: SessionDerivedState;
+                parentActiveDelegationsCount?: number;
+                parentActiveDelegationTargets?: string[];
               };
               delta?: EphemeralInner;
               event?: EphemeralInner;
@@ -441,8 +500,14 @@ export function useHubWebSocket({
             const sid = parsed.event.sessionId;
             const inner = parsed.event.delta ?? parsed.event.event;
             if (inner?.type === "text_delta" && inner.text) {
+              if (!turnStartedAtBySessionRef.current.has(sid)) {
+                turnStartedAtBySessionRef.current.set(sid, Date.now());
+              }
               deltaBatcher.push({ sessionId: sid, kind: "text", text: inner.text });
             } else if (inner?.type === "thinking_delta" && inner.text) {
+              if (!turnStartedAtBySessionRef.current.has(sid)) {
+                turnStartedAtBySessionRef.current.set(sid, Date.now());
+              }
               deltaBatcher.push({ sessionId: sid, kind: "thinking", text: inner.text });
             } else if (inner?.type === "step_usage") {
               const inputTokens = Number.isFinite(inner.inputTokens) ? Number(inner.inputTokens) : 0;
@@ -577,9 +642,171 @@ export function useHubWebSocket({
               return;
             }
 
+            if (kind === "external_delegation_updated") {
+              const p = parsed.event?.payload;
+              const targetParentId = p?.activeParentSessionId || sid;
+              if (targetParentId && p?.parentDerivedState) {
+                const nextDerived = p.parentDerivedState;
+                const nextCount =
+                  typeof p.parentActiveDelegationsCount === "number"
+                    ? p.parentActiveDelegationsCount
+                    : undefined;
+                const nextTargets = Array.isArray(p.parentActiveDelegationTargets)
+                  ? p.parentActiveDelegationTargets
+                  : undefined;
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== targetParentId) return s;
+                    changed = true;
+                    return {
+                      ...s,
+                      derivedState: nextDerived,
+                      ...(nextCount !== undefined ? { activeDelegationsCount: nextCount } : {}),
+                      ...(nextTargets !== undefined ? { activeDelegationTargets: nextTargets } : {}),
+                    };
+                  });
+                  return changed ? next : prev;
+                });
+                if (
+                  nextDerived === "waiting_delegation" ||
+                  nextDerived === "waiting_wakeup" ||
+                  nextDerived === "needs_you"
+                ) {
+                  const parentSess = stateSnapshotRef.current.sessions.find(
+                    (s) => s.id === targetParentId,
+                  );
+                  clearSessionLaneUnseen([targetParentId, parentSess?.logicalLaneId], {
+                    onlyStatus: "completed",
+                  });
+                }
+              }
+              durableRefresh.schedule();
+              return;
+            }
+
+            if (sid && (kind === "user_msg" || kind === "child_report" || kind === "tool_call")) {
+              if (kind === "user_msg" || kind === "child_report") {
+                turnStartedAtBySessionRef.current.set(
+                  sid,
+                  parsed.event?.createdAt ?? Date.now(),
+                );
+                lastNotifiedTurnKeyBySessionRef.current.delete(sid);
+                const sessMatch = stateSnapshotRef.current.sessions.find((s) => s.id === sid);
+                clearSessionLaneUnseen([sid, sessMatch?.logicalLaneId]);
+                const rawText = parsed.event?.payload?.text;
+                if (
+                  kind === "child_report" ||
+                  (typeof rawText === "string" &&
+                    (rawText.includes("[SCHEDULED_WAKEUP") ||
+                      rawText.includes("[EXTERNAL_DELEGATION_UPDATE]")))
+                ) {
+                  resumedFromAsyncBySessionRef.current.add(sid);
+                }
+              } else if (!turnStartedAtBySessionRef.current.has(sid)) {
+                turnStartedAtBySessionRef.current.set(sid, Date.now());
+              }
+            }
+
             const isTerminalCancel =
               kind === "cancelled" ||
               (kind === "job_state" && parsed.event?.payload?.state === "cancelled");
+            const isTerminalError =
+              kind === "error" ||
+              kind === "turn_error" ||
+              (kind === "job_state" &&
+                (parsed.event?.payload?.state === "failed" ||
+                  parsed.event?.payload?.state === "interrupted_unknown"));
+            const isTerminalCompletion =
+              kind === "turn_done" || kind === "assistant_final";
+
+            if (sid && (isTerminalCompletion || isTerminalError)) {
+              const outcome: "completed" | "error" = isTerminalError ? "error" : "completed";
+              const turnIdx =
+                typeof parsed.event?.turnIndex === "number" ? parsed.event.turnIndex : null;
+              const turnKey = `${outcome}:${turnIdx !== null ? turnIdx : "latest"}`;
+              const prevTurnKey = lastNotifiedTurnKeyBySessionRef.current.get(sid);
+              const alreadyNotified =
+                prevTurnKey === turnKey ||
+                (turnIdx === null && Boolean(prevTurnKey?.startsWith(`${outcome}:`)));
+              if (!alreadyNotified) {
+                const allSessions = stateSnapshotRef.current.sessions;
+                const sess = allSessions.find((s) => s.id === sid);
+                const currentRoute = routeRef.current;
+                const activeRouteSessionId =
+                  currentRoute.kind === "session" ? currentRoute.sessionId : null;
+                const activeRouteSess = activeRouteSessionId
+                  ? allSessions.find((s) => s.id === activeRouteSessionId)
+                  : null;
+                const isActiveRouteSession = Boolean(
+                  activeRouteSessionId &&
+                    (activeRouteSessionId === sid ||
+                      (sess?.logicalLaneId &&
+                        activeRouteSess?.logicalLaneId &&
+                        sess.logicalLaneId === activeRouteSess.logicalLaneId)),
+                );
+                const startedAt =
+                  turnStartedAtBySessionRef.current.get(sid) ??
+                  (typeof sess?.activeTurnStartedAt === "number" && sess.activeTurnStartedAt > 0
+                    ? sess.activeTurnStartedAt
+                    : null);
+                const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : 0;
+                const resumedFromAsync = resumedFromAsyncBySessionRef.current.has(sid);
+
+                const decision = evaluateBackgroundTurnNotification({
+                  outcome,
+                  isActiveRouteSession,
+                  isDocumentHidden: typeof document !== "undefined" ? document.hidden : false,
+                  isTauri: isTauriDesktop(),
+                  durationMs,
+                  resumedFromAsyncCallback: resumedFromAsync,
+                  isDelegatedChild: sess?.edgeKind === "delegation",
+                  derivedState: sess?.derivedState,
+                  activeDelegationsCount: sess?.activeDelegationsCount,
+                  pendingWakeupsCount: sess?.pendingWakeupsCount,
+                  pendingAttentionCount: sess?.pendingAttentionCount,
+                });
+
+                if (decision.markUnseen) {
+                  lastNotifiedTurnKeyBySessionRef.current.set(sid, turnKey);
+                  const laneKey = sess?.logicalLaneId?.trim() || sid;
+                  markSessionLaneUnseen(laneKey, decision.markUnseen, sid);
+                }
+
+                if (decision.shouldToast) {
+                  const sessionTitle = sess ? getSessionDisplayTitle(sess) : sid;
+                  const toastOpts = {
+                    description: sessionTitle.slice(0, 90),
+                    action: {
+                      label: "立即查看",
+                      onClick: () =>
+                        void navigateGuardedRef.current({ kind: "session", sessionId: sid }),
+                    },
+                  };
+                  if (outcome === "error") {
+                    toast.error(decision.toastTitle, toastOpts);
+                  } else {
+                    toast.success(decision.toastTitle, toastOpts);
+                  }
+                }
+
+                if (decision.shouldNativeNotify) {
+                  const sessionTitle = sess ? getSessionDisplayTitle(sess) : sid;
+                  void sendNativeNotification(
+                    `Nous · ${decision.toastTitle}`,
+                    sessionTitle.slice(0, 120),
+                  );
+                }
+              }
+
+              if (kind === "turn_done" || isTerminalError) {
+                turnStartedAtBySessionRef.current.delete(sid);
+                resumedFromAsyncBySessionRef.current.delete(sid);
+              }
+            } else if (sid && isTerminalCancel) {
+              turnStartedAtBySessionRef.current.delete(sid);
+              resumedFromAsyncBySessionRef.current.delete(sid);
+            }
             if (
               sid &&
               (kind === "usage" ||
