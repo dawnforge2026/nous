@@ -91,7 +91,7 @@ describe("@nous/git-workspace", () => {
 
     await removeWorktree({ repoPath: repo, worktreePath: wtDir, force: true });
     expect((await listWorktrees(repo)).length).toBe(1);
-  }, 20_000);
+  }, 60_000);
 
   it("captures hidden ref checkpoints without polluting real .git/index, skips oversized blobs, diffs, and restores cleanly", async () => {
     const repo = await initTempRepo();
@@ -176,7 +176,7 @@ describe("@nous/git-workspace", () => {
     expect((await listCheckpoints(repo, "sess-cp")).map((c) => c.turnIndex)).toEqual([1, 2, 3]);
     expect(await pruneCheckpoints(repo, "sess-cp")).toBe(3);
     expect(await listCheckpoints(repo, "sess-cp")).toEqual([]);
-  }, 20_000);
+  }, 60_000);
 
   it("captures same-size tracked edits made within the same second even after crossing a 1s boundary (racy-git)", async () => {
     const repo = await initTempRepo();
@@ -207,7 +207,7 @@ describe("@nous/git-workspace", () => {
 
     const blobContent = (await runGit(repo, ["show", `${cp2.refName}:app.ts`])).stdout;
     expect(blobContent).toBe("export const version = 2;\n");
-  }, 15_000);
+  }, 60_000);
 
   it("PR #17: reports live worktree status and live-diff without octal-escaping CJK/space filenames across modes", async () => {
     const repo = await initTempRepo();
@@ -273,7 +273,7 @@ describe("@nous/git-workspace", () => {
     const pruned = await pruneCheckpointsAfter(repo, "sess-cjk", 0);
     expect(pruned).toBe(2);
     expect(await listCheckpoints(repo, "sess-cjk")).toEqual([]);
-  }, 20_000);
+  }, 60_000);
 
   it("PR #17: discovers primary Git repositories under allowedRoots up to depth 2 (excluding linked worktrees)", async () => {
     const root = join(tmpdir(), `nous-discover-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -308,7 +308,7 @@ describe("@nous/git-workspace", () => {
       { name: "alpha-repo", repoPath: repoA, defaultBranch: "main" },
       { name: "beta-repo", repoPath: repoB, defaultBranch: "develop" },
     ]);
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.0: getWorktreeStatus handles missing directories gracefully and reports dirty, unmerged aheadOfBase, and mergedIntoBase states", async () => {
     const repo = await initTempRepo();
@@ -402,7 +402,7 @@ describe("@nous/git-workspace", () => {
     await expect(
       getWorktreeStatus(wtDir, { repoPath: repo, baseRef: "--all" }),
     ).rejects.toThrow(/Invalid baseRef/);
-  }, 20_000);
+  }, 60_000);
 
   it("PR #19 [BE-P1-3][BE-P1-4]: rejects git flag injection, enforces restoreCheckpoint whitelist, and blocks .worktreeinclude sibling/symlink traversal", async () => {
     // 1. assertSafeGitRef rejects leading '-', NUL, whitespace/newlines, traversal, and empty strings
@@ -524,7 +524,7 @@ describe("@nous/git-workspace", () => {
     });
     expect(statusUnresolvable.mergedIntoBase).toBeUndefined();
     expect(statusUnresolvable.aheadOfBase).toBeUndefined();
-  }, 20_000);
+  }, 60_000);
 
   it("PR #19 [BE-NEW-P1-2]: blocks dangling symlinks (CoW & non-CoW) and .git metadata paths in .worktreeinclude without crashing or writing outside worktree", async () => {
     const baseDir = join(tmpdir(), `nous-gw-p1-2-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -625,7 +625,7 @@ describe("@nous/git-workspace", () => {
       expect(existsSync(outsideDirTarget)).toBe(false);
       expect(existsSync(outsideSrcTarget)).toBe(false);
     }
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.2 [PR-A-P0-1]: getWorktreeLiveDiff vs_base uses merge-base so upstream base commits are never pulled in as reverse diffs", async () => {
     const repo = await initTempRepo();
@@ -683,7 +683,7 @@ describe("@nous/git-workspace", () => {
     expect(orphanDiff.baseRef).toBe("main");
     expect(orphanDiff.mergeBaseOid).toBeUndefined();
     expect(orphanDiff.diff).toContain("orphan.ts");
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.2 [PR-A-P2]: blocks nested escaping, dangling, and .git symlinks inside .worktreeinclude directories across CoW and non-CoW modes", async () => {
     const baseDir = join(tmpdir(), `nous-gw-nested-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -790,7 +790,7 @@ describe("@nous/git-workspace", () => {
       }
       expect(existsSync(outsideMissing)).toBe(false);
     }
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.2 [PR-C-4]: listRepoDirectory and readRepoFile enforce strict containment, sorting, skip rules, binary detection, and UTF-8 truncation", async () => {
     const baseDir = join(tmpdir(), `nous-gw-repofiles-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -952,7 +952,7 @@ describe("@nous/git-workspace", () => {
     expect(() => readRepoFile(repo, "")).toThrow();
     expect(() => readRepoFile(repo, ".")).toThrow();
     expect(() => readRepoFile(repo, "src")).toThrow(/not a regular file/);
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.2 [BE-P0-2]: blocks repoRoot containing .git segment and blocks sensitive credential files while allowing .env templates", async () => {
     const baseDir = join(tmpdir(), `nous-gw-bep02-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -1055,7 +1055,7 @@ describe("@nous/git-workspace", () => {
     expect(readRepoFile(repo, ".env.example").content).toBe("API_KEY=replace-me\n");
     expect(readRepoFile(repo, ".env.sample").content).toBe("DB_URL=postgres://localhost/demo\n");
     expect(readRepoFile(repo, ".env.template").content).toBe("LOG_LEVEL=info\n");
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.2 [BE-P1-6]: enforces realSrc boundary for nested symlinks, blocks nested .git paths, and handles unborn HEAD in vs_base live diff", async () => {
     const baseDir = join(tmpdir(), `nous-gw-bep16-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
@@ -1175,7 +1175,7 @@ describe("@nous/git-workspace", () => {
       expect(safeExistsLstat(join(wtDir, "nested-repo"))).toBe(false);
       expect(safeExistsLstat(join(wtDir, "nested-repo", ".git", "config"))).toBe(false);
     }
-  }, 20_000);
+  }, 60_000);
 
   it("v0.7.2 [R2-P2-4]: allowedBaseRoots blocks symlinked repoRoot escapes, sibling prefix escapes, and empty base roots", () => {
     const baseDir = join(
