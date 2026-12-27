@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { AlarmClock, Clock, Play, RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -17,59 +17,119 @@ export interface InspectorSchedulePaneProps {
   active: boolean;
   hubUrl: string;
   session: SessionSummary | null;
-  eventTick?: number;
+  cronEventTick?: number;
   onRefresh?: () => void;
+}
+
+export function serializeWakeupJobsSignature(jobs: readonly CronJobRecord[]): string {
+  return JSON.stringify(
+    jobs.map((j) => [
+      j.id,
+      j.name,
+      j.scheduleMode,
+      j.enabled,
+      j.runAt ?? null,
+      j.firedAt ?? null,
+      j.sessionId ?? null,
+      j.prompt ?? "",
+      j.createdAt,
+    ]),
+  );
 }
 
 export function InspectorSchedulePane({
   active,
   hubUrl,
   session,
-  eventTick = 0,
+  cronEventTick = 0,
   onRefresh,
 }: InspectorSchedulePaneProps) {
   const [jobs, setJobs] = useState<CronJobRecord[]>([]);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
   const [expandedPromptIds, setExpandedPromptIds] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const loadedSessionIdRef = useRef<string | null>(null);
+  const jobsSigRef = useRef<string>("");
 
   const loadJobs = useCallback(
-    async (signal?: AbortSignal) => {
+    async (opts?: { signal?: AbortSignal; background?: boolean }) => {
       if (!session) {
+        loadedSessionIdRef.current = null;
+        jobsSigRef.current = "";
         setJobs([]);
+        setHasLoadedOnce(false);
+        setLoading(false);
+        setRefreshing(false);
         return;
       }
-      setLoading(true);
+      const isInitialForSession = loadedSessionIdRef.current !== session.id;
+      const isBackground = opts?.background ?? !isInitialForSession;
+      if (isBackground && !isInitialForSession) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
       setError(null);
       try {
         const res = await fetchSessionWakeups(hubUrl, session.id, {
           includeRolloverChain: true,
-          signal,
+          signal: opts?.signal,
         });
+        if (opts?.signal?.aborted) return;
         const sorted = [...res.jobs].sort((a, b) => {
           const aTime = a.runAt ?? Number.MAX_SAFE_INTEGER;
           const bTime = b.runAt ?? Number.MAX_SAFE_INTEGER;
           return aTime - bTime || b.createdAt - a.createdAt;
         });
-        setJobs(sorted);
+        const nextSig = serializeWakeupJobsSignature(sorted);
+        loadedSessionIdRef.current = session.id;
+        setHasLoadedOnce(true);
+        if (nextSig !== jobsSigRef.current) {
+          jobsSigRef.current = nextSig;
+          setJobs(sorted);
+        }
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return;
         setError(err instanceof Error ? err.message : "加载当前会话定时唤醒失败");
       } finally {
-        setLoading(false);
+        if (!opts?.signal?.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [hubUrl, session?.id],
   );
 
   useEffect(() => {
+    if (!session) {
+      loadedSessionIdRef.current = null;
+      jobsSigRef.current = "";
+      setJobs([]);
+      setHasLoadedOnce(false);
+      setError(null);
+      return;
+    }
+    if (loadedSessionIdRef.current !== null && loadedSessionIdRef.current !== session.id) {
+      loadedSessionIdRef.current = null;
+      jobsSigRef.current = "";
+      setJobs([]);
+      setHasLoadedOnce(false);
+      setError(null);
+    }
+  }, [session?.id]);
+
+  useEffect(() => {
     if (!active || !session) return;
     const ctrl = new AbortController();
-    void loadJobs(ctrl.signal);
+    const isBackground = loadedSessionIdRef.current === session.id;
+    void loadJobs({ signal: ctrl.signal, background: isBackground });
     return () => ctrl.abort();
-  }, [active, session?.id, eventTick, loadJobs]);
+  }, [active, session?.id, cronEventTick, loadJobs]);
 
   useEffect(() => {
     if (!active || jobs.length === 0) return;
@@ -84,7 +144,7 @@ export function InspectorSchedulePane({
     try {
       await triggerCronJobNow(hubUrl, job.id);
       toast.success(`已立即触发唤醒「${job.name}」`);
-      await loadJobs();
+      await loadJobs({ background: true });
       onRefresh?.();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "立即触发失败");
@@ -99,7 +159,7 @@ export function InspectorSchedulePane({
     try {
       await deleteCronJob(hubUrl, job.id);
       toast.success(`已取消定时唤醒「${job.name}」`);
-      await loadJobs();
+      await loadJobs({ background: true });
       onRefresh?.();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "取消唤醒失败");
@@ -146,11 +206,11 @@ export function InspectorSchedulePane({
         <button
           type="button"
           className="ui-btn ui-btn-ghost ui-btn-xs"
-          disabled={loading}
-          onClick={() => void loadJobs()}
+          disabled={loading || refreshing}
+          onClick={() => void loadJobs({ background: hasLoadedOnce })}
           title="刷新当前会话定时唤醒"
         >
-          <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+          <RefreshCw size={12} className={loading || refreshing ? "animate-spin" : ""} />
           <span>刷新</span>
         </button>
       </div>
@@ -169,8 +229,8 @@ export function InspectorSchedulePane({
         </div>
       )}
 
-      {loading && jobs.length === 0 ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      {!hasLoadedOnce && loading && jobs.length === 0 ? (
+        <div data-testid="inspector-schedule-skeleton" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div className="nous-skeleton" style={{ height: 76 }} />
           <div className="nous-skeleton" style={{ height: 76 }} />
         </div>

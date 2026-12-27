@@ -135,6 +135,7 @@ export const SessionSteerParamsSchema = z.object({
   sessionId: z.string().min(1),
   runId: z.string().min(1),
   generation: z.number().int().positive(),
+  steerId: z.string().min(1).optional(),
   text: z.string().min(1),
   artifacts: z.array(ArtifactRefSchema).optional(),
 });

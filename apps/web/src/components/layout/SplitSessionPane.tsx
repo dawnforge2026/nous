@@ -18,6 +18,7 @@ import {
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
 import { foldRolloverChains } from "../../lib/rollover-chains.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
 import "../../styles/split-view-v2.css";
@@ -59,6 +60,7 @@ export interface SplitSessionPaneProps {
   liveTextBySession: Record<string, string>;
   liveThinkingBySession: Record<string, string>;
   liveStepUsageBySession: Record<string, LiveStepUsage>;
+  liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
   liveRolloverEvent: LiveRolloverEvent | null;
   eventTick: number;
   lastEventSessionId: string | null;
@@ -95,6 +97,7 @@ export function SplitSessionPane({
   liveTextBySession,
   liveThinkingBySession,
   liveStepUsageBySession,
+  liveStreamRateBySession,
   liveRolloverEvent,
   eventTick,
   lastEventSessionId,
@@ -258,6 +261,7 @@ export function SplitSessionPane({
           liveText={liveTextBySession[session.id] ?? ""}
           liveThinking={liveThinkingBySession[session.id] ?? ""}
           liveStepUsage={liveStepUsageBySession[session.id] ?? null}
+          liveStreamRate={liveStreamRateBySession?.[session.id] ?? null}
           liveRolloverEvent={scopedLiveRollover}
           onConsumeLiveRollover={onConsumeLiveRollover}
           eventTick={eventTick}

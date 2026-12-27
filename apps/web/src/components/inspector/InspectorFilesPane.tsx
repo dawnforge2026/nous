@@ -1733,6 +1733,7 @@ export function InspectorFilesPane({
               <>
                 {/* File Preview Action Header */}
                 <div
+                  data-testid="file-preview-header"
                   style={{
                     padding: "6px 10px",
                     borderBottom: "1px solid var(--border-hairline)",
@@ -1740,33 +1741,50 @@ export function InspectorFilesPane({
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    gap: 8,
+                    gap: "6px 8px",
                     flexWrap: "wrap",
                     flexShrink: 0,
                   }}
                 >
                   <div
+                    data-testid="file-preview-header-meta"
                     style={{
                       display: "flex",
                       alignItems: "center",
-                      gap: 6,
+                      flexWrap: "wrap",
+                      gap: "4px 6px",
                       minWidth: 0,
-                      flex: "1 1 180px",
+                      maxWidth: "100%",
+                      flex: "1 1 220px",
+                      overflow: "hidden",
                     }}
                   >
-                    {fileIcon}
                     <span
-                      className="mono"
-                      title={displayFullPath}
                       style={{
-                        fontSize: 11.5,
-                        fontWeight: 600,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        minWidth: 0,
+                        maxWidth: "100%",
+                        flex: "0 1 auto",
                         overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
                       }}
                     >
-                      {preview?.name ?? getPathBasename(displayFullPath)}
+                      <span style={{ display: "inline-flex", flexShrink: 0 }}>{fileIcon}</span>
+                      <span
+                        className="mono"
+                        title={displayFullPath}
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          minWidth: 0,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {preview?.name ?? getPathBasename(displayFullPath)}
+                      </span>
                     </span>
                     <span
                       data-testid="file-locality-badge"
@@ -1775,6 +1793,7 @@ export function InspectorFilesPane({
                       style={{
                         fontSize: 10.5,
                         flexShrink: 0,
+                        whiteSpace: "nowrap",
                         display: "inline-flex",
                         alignItems: "center",
                         gap: 3,
@@ -1789,22 +1808,26 @@ export function InspectorFilesPane({
                       <span>{fileLocality.badgeLabel}</span>
                     </span>
                     {preview && (
-                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}>
                         {formatByteSize(preview.size)}
                       </span>
                     )}
                     {preview && (preview.kind === "text" || preview.kind === "markdown") && (
-                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                      <span
+                        data-testid="file-preview-line-count-badge"
+                        className="ui-badge mono"
+                        style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}
+                      >
                         {codeLines.length} 行
                       </span>
                     )}
                     {preview?.kind === "image" && imageDims && (
-                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                      <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}>
                         {imageDims.width} × {imageDims.height}
                       </span>
                     )}
                     {effectiveHighlight && (
-                      <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                      <span className="ui-badge ui-badge-accent mono" style={{ fontSize: 10.5, flexShrink: 0, whiteSpace: "nowrap" }}>
                         {effectiveHighlight.startLine === effectiveHighlight.endLine
                           ? `L${effectiveHighlight.startLine}`
                           : `L${effectiveHighlight.startLine}-L${effectiveHighlight.endLine}`}
@@ -1832,6 +1855,8 @@ export function InspectorFilesPane({
                         style={{
                           display: "inline-flex",
                           alignItems: "center",
+                          flexShrink: 0,
+                          whiteSpace: "nowrap",
                           border: "1px solid var(--border-hairline)",
                           borderRadius: "var(--radius-sm)",
                           overflow: "hidden",
@@ -1840,7 +1865,7 @@ export function InspectorFilesPane({
                         <button
                           type="button"
                           className={`ui-btn ui-btn-xs ${markdownMode === "rendered" ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                          style={{ border: "none", borderRadius: 0, height: 22 }}
+                          style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
                           onClick={() => setMarkdownMode("rendered")}
                         >
                           <Eye size={11} />
@@ -1849,7 +1874,7 @@ export function InspectorFilesPane({
                         <button
                           type="button"
                           className={`ui-btn ui-btn-xs ${markdownMode === "source" ? "ui-btn-primary" : "ui-btn-ghost"}`}
-                          style={{ border: "none", borderRadius: 0, height: 22 }}
+                          style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
                           onClick={() => setMarkdownMode("source")}
                         >
                           <Code2 size={11} />

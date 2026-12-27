@@ -6,6 +6,7 @@ import hljsPowershell from "highlight.js/lib/languages/powershell";
 import hljsPython from "highlight.js/lib/languages/python";
 import hljsSql from "highlight.js/lib/languages/sql";
 import hljsTypescript from "highlight.js/lib/languages/typescript";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import type {
   BotSummary,
   BrowserTakeoverRecord,
@@ -97,6 +98,8 @@ export interface ConversationStageProps {
   rolloverSegments?: SessionSummary[];
   /** Optional live WS `step_usage` for this session driving real-time topbar context water-level bar. */
   liveStepUsage?: LiveStepUsage | null;
+  /** Optional live streaming tok/s + TTFT snapshot for active assistant streaming header. */
+  liveStreamRate?: LiveStreamRateSnapshot | null;
   /** Optional live WS `session_rolled_over` frame triggering seamless in-place rollover handoff. */
   liveRolloverEvent?: LiveRolloverEvent | null;
   /** Optional callback invoked immediately once `liveRolloverEvent` is consumed so it cannot re-fire on back-navigation. */

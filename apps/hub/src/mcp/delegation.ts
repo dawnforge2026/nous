@@ -418,6 +418,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
 
       const active = ctx.orchestrator.getActiveRun(targetSessionId);
       if (active && args.steerIfRunning !== false && ctx.nodeBridge.isNodeConnected(active.nodeId)) {
+        const steerId = `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
         const steered = await ctx.nodeBridge.callNodeRpc<{ delivered: boolean; mode: string }>(
           active.nodeId,
           "session.steer",
@@ -425,6 +426,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             sessionId: targetSessionId,
             runId: active.runId,
             generation: active.generation,
+            steerId,
             text,
           },
           { priority: "control", timeoutMs: 10_000 },
@@ -434,6 +436,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             sessionId: targetSessionId,
             runId: active.runId,
             generation: active.generation,
+            steerId,
             text,
             mode: steered.mode,
           });
@@ -441,6 +444,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             sessionId: targetSessionId,
             mode: "steered",
             steerMode: steered.mode,
+            steerId,
             delivered: steered.delivered,
             runId: active.runId,
           };

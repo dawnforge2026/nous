@@ -78,6 +78,7 @@ export function RightInspector({
   initialWorktreePath = null,
   initialDiffMode,
   eventTick = 0,
+  cronEventTick = 0,
   sessionCheckpointTick = 0,
   topBarLeftInset = 0,
   isMacOverlay = false,
@@ -400,7 +401,7 @@ export function RightInspector({
           active={activeTab === "schedule"}
           hubUrl={hubUrl}
           session={session}
-          eventTick={eventTick}
+          cronEventTick={cronEventTick}
           onRefresh={onRefresh}
         />
 

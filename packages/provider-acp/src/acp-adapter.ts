@@ -30,6 +30,7 @@ import {
   type StepUsageEvent,
   type ToolCategory,
 } from "@nous/protocol";
+import { GenerationPhaseTimer } from "./generation-timer.js";
 import {
   extractAcpExtensionFromSessionUpdate,
   extractAcpExtensionNotification,
@@ -108,6 +109,10 @@ export interface AcpUsageMetrics {
   outputTokens: number;
   /** Peak single-call context occupancy tokens observed during the turn (never cumulative multi-step sum). */
   peakContextTokens?: number;
+  /** Pure LLM generation time in ms (sum of active thinking/text bursts, excluding tool/approval waits). */
+  generationMs?: number;
+  /** Time to first token in ms (prompt dispatch to first thinking_delta or text_delta). */
+  ttftMs?: number;
 }
 
 export interface AcpTurnResult {
@@ -175,7 +180,8 @@ interface ActiveTurnContext {
   mutatingToolCallIds: Set<string>;
   explicitCumulative: boolean;
   priorRoundUsage: AcpUsageMetrics | null;
-  queuedSteers: string[];
+  queuedSteers: Array<{ steerId?: string; text: string }>;
+  genTimer: GenerationPhaseTimer;
 }
 
 interface WarmProcessEntry {
@@ -1847,7 +1853,11 @@ export class AcpProviderAdapter {
    * Uses native ACP `session/steer` notification when advertised, otherwise queues
    * an immediate same-turn follow-up prompt so no steering instruction is lost.
    */
-  public async steer(runId: string, text: string): Promise<AcpSteerResult> {
+  public async steer(
+    runId: string,
+    text: string,
+    opts?: { steerId?: string },
+  ): Promise<AcpSteerResult> {
     const active = this.activeRuns.get(runId);
     if (!active || !active.entry.alive) {
       return { delivered: false, mode: "not_running" };
@@ -1858,9 +1868,18 @@ export class AcpProviderAdapter {
         prompt: [{ type: "text", text }],
         text,
       });
+      active.turn.onEvent({
+        type: "steer_consumed",
+        ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+        mode: "native_steer",
+        consumedAt: Date.now(),
+      });
       return { delivered: true, mode: "native_steer" };
     }
-    active.turn.queuedSteers.push(text);
+    active.turn.queuedSteers.push({
+      ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+      text,
+    });
     return { delivered: true, mode: "prompt_followup" };
   }
 
@@ -2180,6 +2199,7 @@ export class AcpProviderAdapter {
         explicitCumulative: Boolean(this.config.explicitCumulative),
         priorRoundUsage: null,
         queuedSteers: [],
+        genTimer: new GenerationPhaseTimer(Date.now()),
       };
 
       entry.activeTurnsBySession.set(sessionId, turnCtx);
@@ -2247,10 +2267,16 @@ export class AcpProviderAdapter {
           turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
 
           const nextSteer = turnCtx.queuedSteers.shift()!;
+          opts.onEvent({
+            type: "steer_consumed",
+            ...(nextSteer.steerId ? { steerId: nextSteer.steerId } : {}),
+            mode: "prompt_followup",
+            consumedAt: Date.now(),
+          });
           promptRes = await Promise.race([
             entry.conn.agent.request(acp.methods.agent.session.prompt, {
               sessionId,
-              prompt: [{ type: "text", text: nextSteer }],
+              prompt: [{ type: "text", text: nextSteer.text }],
             }),
             cancelGracePromise,
           ]);
@@ -2260,7 +2286,15 @@ export class AcpProviderAdapter {
         if (finalRoundUsage) {
           roundUsages.push(finalRoundUsage);
         }
-        const usage = mergeTurnUsageRounds(roundUsages) ?? undefined;
+        const timing = turnCtx.genTimer.finish(Date.now());
+        const mergedUsage = mergeTurnUsageRounds(roundUsages) ?? undefined;
+        const usage: AcpUsageMetrics | undefined = mergedUsage
+          ? {
+              ...mergedUsage,
+              ...(timing.generationMs !== undefined ? { generationMs: timing.generationMs } : {}),
+              ...(timing.ttftMs !== undefined ? { ttftMs: timing.ttftMs } : {}),
+            }
+          : undefined;
         if (usage) {
           opts.onEvent({
             type: "usage",
@@ -2273,6 +2307,8 @@ export class AcpProviderAdapter {
             ...(usage.peakContextTokens !== undefined
               ? { peakContextTokens: usage.peakContextTokens }
               : {}),
+            ...(usage.generationMs !== undefined ? { generationMs: usage.generationMs } : {}),
+            ...(usage.ttftMs !== undefined ? { ttftMs: usage.ttftMs } : {}),
           });
         }
 
@@ -2653,6 +2689,7 @@ export class AcpProviderAdapter {
       .onRequest(acp.methods.client.session.requestPermission, async (ctx) => {
         const p = ctx.params;
         const turn = entry.activeTurnsBySession.get(p.sessionId);
+        turn?.genTimer.pauseForExternalWait(Date.now());
         const decision: ApprovalDecision = turn?.onApprovalRequest
           ? await turn.onApprovalRequest({
               toolCallId: p.toolCall.toolCallId,
@@ -2700,12 +2737,18 @@ export class AcpProviderAdapter {
         switch (u.sessionUpdate) {
           case "agent_message_chunk":
             if (u.content.type === "text") {
+              if (u.content.text.length > 0) {
+                turn.genTimer.onTokenDelta(Date.now());
+              }
               turn.textChunks.push(u.content.text);
               turn.onEvent({ type: "text_delta", text: u.content.text });
             }
             break;
           case "agent_thought_chunk":
             if (u.content.type === "text") {
+              if (u.content.text.length > 0) {
+                turn.genTimer.onTokenDelta(Date.now());
+              }
               turn.onEvent({ type: "thinking_delta", text: u.content.text });
             }
             break;
@@ -2766,6 +2809,7 @@ export class AcpProviderAdapter {
             break;
           }
           case "tool_call": {
+            turn.genTimer.pauseForExternalWait(Date.now());
             const toolCategory = resolveAcpToolCategory(u.name, u.title);
             const toolKind =
               typeof (u as Record<string, unknown>).kind === "string"

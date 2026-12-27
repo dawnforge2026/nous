@@ -379,6 +379,7 @@ function AppShell() {
       liveTextBySession={ws.liveTextBySession}
       liveThinkingBySession={ws.liveThinkingBySession}
       liveStepUsageBySession={ws.liveStepUsageBySession}
+      liveStreamRateBySession={ws.liveStreamRateBySession}
       liveRolloverEvent={ws.liveRolloverEvent}
       eventTick={ws.eventTick}
       takeoverEventTick={ws.takeoverEventTick}
@@ -463,6 +464,7 @@ function AppShell() {
       bots={conn.bots}
       workstreams={conn.workstreams}
       eventTick={ws.eventTick}
+      cronEventTick={ws.cronEventTick}
       sessionCheckpointTick={
         cockpit.activeSession ? (ws.sessionCheckpointTickBySession[cockpit.activeSession.id] ?? 0) : 0
       }
@@ -662,36 +664,19 @@ function AppShell() {
       />
 
       <CockpitModals
-        hubUrl={conn.hubUrl}
-        resolvedTheme={resolvedTheme}
-        route={nav.route}
-        lastBotSubTab={nav.lastBotSubTab}
-        setLastBotSubTab={nav.setLastBotSubTab}
-        nodes={conn.nodes}
-        bots={conn.bots}
-        projects={conn.projects}
-        sessions={conn.sessions}
-        workstreams={conn.workstreams}
-        botById={cockpit.botById}
-        inboxBadgeCount={cockpit.inboxBadgeCount}
-        pendingTakeoverCount={cockpit.pendingTakeoverCount}
-        cmdkOpen={cmdkOpen}
-        setCmdkOpen={setCmdkOpen}
-        createBotOpen={createBotOpen}
-        setCreateBotOpen={setCreateBotOpen}
-        createProjectOpen={createProjectOpen}
-        setCreateProjectOpen={setCreateProjectOpen}
-        createWorkstreamOpen={createWorkstreamOpen}
-        setCreateWorkstreamOpen={setCreateWorkstreamOpen}
-        promoteSessionDraft={promoteSessionDraft}
-        setPromoteSessionDraft={setPromoteSessionDraft}
-        onNavigateGuarded={nav.navigateGuarded}
-        onNavigateAndCloseDrawer={nav.navigateAndCloseDrawer}
+        hubUrl={conn.hubUrl} resolvedTheme={resolvedTheme} route={nav.route}
+        lastBotSubTab={nav.lastBotSubTab} setLastBotSubTab={nav.setLastBotSubTab}
+        nodes={conn.nodes} bots={conn.bots} projects={conn.projects} sessions={conn.sessions} workstreams={conn.workstreams}
+        botById={cockpit.botById} inboxBadgeCount={cockpit.inboxBadgeCount} pendingTakeoverCount={cockpit.pendingTakeoverCount}
+        cmdkOpen={cmdkOpen} setCmdkOpen={setCmdkOpen}
+        createBotOpen={createBotOpen} setCreateBotOpen={setCreateBotOpen}
+        createProjectOpen={createProjectOpen} setCreateProjectOpen={setCreateProjectOpen}
+        createWorkstreamOpen={createWorkstreamOpen} setCreateWorkstreamOpen={setCreateWorkstreamOpen}
+        promoteSessionDraft={promoteSessionDraft} setPromoteSessionDraft={setPromoteSessionDraft}
+        onNavigateGuarded={nav.navigateGuarded} onNavigateAndCloseDrawer={nav.navigateAndCloseDrawer}
         onToggleTheme={toggleLightDarkTheme}
-        onRefreshBots={conn.refreshBots}
-        onRefreshProjects={conn.refreshProjects}
-        onRefreshSessions={conn.refreshSessions}
-        onRefreshWorkstreams={conn.refreshWorkstreams}
+        onRefreshBots={conn.refreshBots} onRefreshProjects={conn.refreshProjects}
+        onRefreshSessions={conn.refreshSessions} onRefreshWorkstreams={conn.refreshWorkstreams}
       />
     </DesktopChromeFrame>
   );

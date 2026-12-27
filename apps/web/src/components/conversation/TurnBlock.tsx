@@ -30,6 +30,13 @@ import {
   type SessionSummary,
   type UploadedArtifactRef,
 } from "../../lib/api.js";
+import {
+  areStreamRateSnapshotsEqual,
+  computePureGenerationRate,
+  formatGenerationRate,
+  formatTurnSpeedTooltip,
+  type LiveStreamRateSnapshot,
+} from "../../lib/stream-rate.js";
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
 import {
   buildPhasedChronologicalBlocks,
@@ -357,6 +364,7 @@ export interface ConversationTurnBlockProps {
   runningElapsedMs: number;
   liveText: string;
   liveThinking: string;
+  liveStreamRate?: LiveStreamRateSnapshot | null;
   copiedKey: string | null;
   cancellingTakeoverId: string | null;
   busyDecisionId: string | null;
@@ -419,6 +427,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.runningElapsedMs !== next.runningElapsedMs ||
     prev.liveText !== next.liveText ||
     prev.liveThinking !== next.liveThinking ||
+    !areStreamRateSnapshotsEqual(prev.liveStreamRate ?? undefined, next.liveStreamRate ?? undefined) ||
     !areActiveLinkContextsEqual(prev.linkContext, next.linkContext) ||
     prev.setEditingTurn !== next.setEditingTurn ||
     prev.onStartRollbackEdit !== next.onStartRollbackEdit ||
@@ -510,6 +519,7 @@ function ConversationTurnBlockInner({
   runningElapsedMs,
   liveText,
   liveThinking,
+  liveStreamRate = null,
   copiedKey,
   cancellingTakeoverId,
   busyDecisionId,
@@ -871,36 +881,59 @@ function ConversationTurnBlockInner({
       ) : null}
 
       {/* Live Steer Interjections */}
-      {turn.steers.map((st) => (
-        <div
-          key={st.eventId}
-          style={{
-            alignSelf: "flex-end",
-            maxWidth: "80%",
-            padding: "6px 11px",
-            borderRadius: 10,
-            background: "var(--accent-soft)",
-            color: "var(--accent-primary)",
-            fontSize: 12.5,
-            display: "flex",
-            flexDirection: "column",
-            gap: 4,
-          }}
-        >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <Zap size={12} style={{ flexShrink: 0 }} />
-            <span>中途纠偏：{st.text}</span>
+      {turn.steers.map((st) => {
+        const isRecovered = st.status === "recovered";
+        const isQueued = st.status === "queued";
+        const statusLabel = isRecovered
+          ? "中断后已自动补发"
+          : isQueued
+            ? "排队中"
+            : "已送达";
+        return (
+          <div
+            key={st.eventId}
+            data-testid="turn-steer-pill"
+            data-steer-status={st.status}
+            style={{
+              alignSelf: "flex-end",
+              maxWidth: "80%",
+              padding: "6px 11px",
+              borderRadius: 10,
+              background: isRecovered
+                ? "color-mix(in srgb, var(--status-warn) 12%, var(--bg-subtle))"
+                : "var(--accent-soft)",
+              border: isRecovered
+                ? "1px solid color-mix(in srgb, var(--status-warn) 34%, transparent)"
+                : "1px solid transparent",
+              color: isRecovered ? "var(--status-warn)" : "var(--accent-primary)",
+              fontSize: 12.5,
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Zap size={12} style={{ flexShrink: 0 }} />
+              <span>中途纠偏：{st.text}</span>
+              <span
+                data-testid="turn-steer-status-badge"
+                className={`ui-badge ${isRecovered ? "ui-badge-warn" : isQueued ? "ui-badge-info" : ""}`}
+                style={{ fontSize: 10, flexShrink: 0 }}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            {st.artifacts && st.artifacts.length > 0 && (
+              <ArtifactGallery
+                artifacts={st.artifacts}
+                hubUrl={hubUrl}
+                align="start"
+                compact={true}
+              />
+            )}
           </div>
-          {st.artifacts && st.artifacts.length > 0 && (
-            <ArtifactGallery
-              artifacts={st.artifacts}
-              hubUrl={hubUrl}
-              align="start"
-              compact={true}
-            />
-          )}
-        </div>
-      ))}
+        );
+      })}
 
       {/* Unified Assistant Message Shell: Header FIRST, then chronological Thinking -> Tools/Narrations/Approvals -> Delegations -> Text (PR-B-3 #1) */}
       {hasAssistantShell && (
@@ -990,6 +1023,19 @@ function ConversationTurnBlockInner({
                 <span>
                   {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
                 </span>
+                {liveStreamRate?.active &&
+                  typeof liveStreamRate.tokensPerSec === "number" &&
+                  liveStreamRate.tokensPerSec > 0 && (
+                    <span
+                      data-testid="live-stream-rate"
+                      style={{
+                        color: "var(--text-muted)",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      · {formatGenerationRate(liveStreamRate.tokensPerSec, { approximate: true })}
+                    </span>
+                  )}
               </span>
             ) : turnDurationMs > 0 ? (
               <span className="mono" style={{ fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
@@ -1503,13 +1549,34 @@ function ConversationTurnBlockInner({
                     </button>
                   )}
 
-                {turn.usage && (
-                  <span className="mono" data-testid="turn-usage-telemetry">
-                    {formatCompactNumber(turn.usage.inputTokens)} in ·{" "}
-                    {formatCompactNumber(turn.usage.outputTokens)} out
-                    {cacheHitPct > 0 ? ` · 缓存 ${cacheHitPct}%` : ""}
-                  </span>
-                )}
+                {turn.usage && (() => {
+                  const outputRate = computePureGenerationRate(
+                    turn.usage.outputTokens,
+                    turn.usage.generationMs,
+                  );
+                  const speedTooltip = formatTurnSpeedTooltip({
+                    ttftMs: turn.usage.ttftMs,
+                    generationMs: turn.usage.generationMs,
+                    totalDurationMs: turnDurationMs > 0 ? turnDurationMs : undefined,
+                  });
+                  return (
+                    <span
+                      className="mono"
+                      data-testid="turn-usage-telemetry"
+                      title={speedTooltip}
+                      style={{ fontVariantNumeric: "tabular-nums" }}
+                    >
+                      {formatCompactNumber(turn.usage.inputTokens)} in ·{" "}
+                      {formatCompactNumber(turn.usage.outputTokens)} out
+                      {cacheHitPct > 0 ? ` · 缓存 ${cacheHitPct}%` : ""}
+                      {outputRate !== null && (
+                        <span data-testid="turn-output-rate">
+                          {" "}· {formatGenerationRate(outputRate)}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })()}
               </div>
             </>
           ) : null}

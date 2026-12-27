@@ -73,6 +73,7 @@ function ConversationStageInner({
   inspectorOpen = false,
   rolloverSegments,
   liveStepUsage = null,
+  liveStreamRate = null,
   liveRolloverEvent = null,
   onConsumeLiveRollover,
   onSeamlessSessionRollover,
@@ -250,6 +251,7 @@ function ConversationStageInner({
     latestFinalTurnIndex: stream.latestFinalTurnIndex, isRunning: stream.isRunning,
     sending: actions.sending, rollingBackTurn: actions.rollingBackTurn, forking: actions.forking,
     runningElapsedMs: stream.runningElapsedMs, liveText: stream.effectiveLiveText, liveThinking: stream.effectiveLiveThinking,
+    liveStreamRate,
     copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
     busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
     resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
@@ -262,7 +264,7 @@ function ConversationStageInner({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
     stream.activeStreamSessionId, stream.flashedTurn, stream.liveAttachesToLastTurn,
     stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
-    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, actions.editingTurn,
+    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, liveStreamRate, actions.editingTurn,
     actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
     actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
     actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
@@ -425,6 +427,7 @@ function ConversationStageInner({
         liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
         liveText={stream.effectiveLiveText}
         liveThinking={stream.effectiveLiveThinking}
+        liveStreamRate={liveStreamRate}
         runningElapsedMs={stream.runningElapsedMs}
         onOpenFile={handleOpenFile}
         linkContext={sessionLinkContext}

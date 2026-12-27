@@ -620,6 +620,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       if (!active) {
         return c.json({ delivered: false, mode: "not_running" }, 409);
       }
+      const steerId = `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const result = await ctx.nodeBridge.callNodeRpc<{ delivered: boolean; mode: string }>(
         active.nodeId,
         "session.steer",
@@ -627,6 +628,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           sessionId,
           runId: active.runId,
           generation: active.generation,
+          steerId,
           text,
           ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
         },
@@ -637,12 +639,13 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           sessionId,
           runId: active.runId,
           generation: active.generation,
+          steerId,
           text,
           mode: result.mode,
           ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
         });
       }
-      return c.json({ ok: result.delivered, runId: active.runId, ...result });
+      return c.json({ ok: result.delivered, runId: active.runId, steerId, ...result });
     } catch (err) {
       if (err instanceof GuardrailError) {
         return c.json(

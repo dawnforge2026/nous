@@ -21,6 +21,10 @@ import {
 import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
+import {
+  formatGenerationRate,
+  type LiveStreamRateSnapshot,
+} from "../../lib/stream-rate.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import type { LoadedPriorSegment } from "./helpers.js";
 import {
@@ -231,6 +235,7 @@ export interface ConversationStreamListProps {
   liveAttachesToLastTurn: boolean;
   liveText: string;
   liveThinking: string;
+  liveStreamRate?: LiveStreamRateSnapshot | null;
   runningElapsedMs: number;
   onOpenFile: (filePath: string) => void;
   linkContext?: ActiveLinkContext;
@@ -276,6 +281,7 @@ function ConversationStreamListInner({
   liveAttachesToLastTurn,
   liveText,
   liveThinking,
+  liveStreamRate = null,
   runningElapsedMs,
   onOpenFile,
   linkContext,
@@ -660,6 +666,7 @@ function ConversationStreamListInner({
                         runningElapsedMs={0}
                         liveText=""
                         liveThinking=""
+                        liveStreamRate={null}
                         liveAttachesToLastTurn={false}
                         isRunning={false}
                         turn={t}
@@ -813,6 +820,7 @@ function ConversationStreamListInner({
                   runningElapsedMs={isStreamingThisTurn ? sharedTurnProps.runningElapsedMs : 0}
                   liveText={isStreamingThisTurn ? sharedTurnProps.liveText : ""}
                   liveThinking={isStreamingThisTurn ? sharedTurnProps.liveThinking : ""}
+                  liveStreamRate={isStreamingThisTurn ? (sharedTurnProps.liveStreamRate ?? null) : null}
                   turn={turn}
                   turnEvents={eventsByTurn.get(turn.turnIndex) ?? EMPTY_TURN_EVENTS}
                   segmentSessionId={activeStreamSessionId}
@@ -889,6 +897,19 @@ function ConversationStreamListInner({
                   <span>
                     {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
                   </span>
+                  {liveStreamRate?.active &&
+                    typeof liveStreamRate.tokensPerSec === "number" &&
+                    liveStreamRate.tokensPerSec > 0 && (
+                      <span
+                        data-testid="live-stream-rate"
+                        style={{
+                          color: "var(--text-muted)",
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        · {formatGenerationRate(liveStreamRate.tokensPerSec, { approximate: true })}
+                      </span>
+                    )}
                 </span>
               </div>
               {liveThinking && <ThinkingBlock text={liveThinking} live={true} />}

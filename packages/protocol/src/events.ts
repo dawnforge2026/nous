@@ -106,6 +106,14 @@ export const SubagentDoneEventSchema = z.object({
 });
 export type SubagentDoneEvent = z.infer<typeof SubagentDoneEventSchema>;
 
+export const SteerConsumedEventSchema = z.object({
+  type: z.literal("steer_consumed"),
+  steerId: z.string().min(1).optional(),
+  mode: z.enum(["native_steer", "prompt_followup"]).default("prompt_followup"),
+  consumedAt: z.number().int().positive().optional(),
+});
+export type SteerConsumedEvent = z.infer<typeof SteerConsumedEventSchema>;
+
 export const TurnUsageEventSchema = z.object({
   type: z.literal("usage"),
   /** Canonical total input tokens (inclusive of cachedTokens). */
@@ -116,6 +124,10 @@ export const TurnUsageEventSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   /** Optional single-call peak context occupancy tokens within the turn (preferred for rollover ratio). */
   peakContextTokens: z.number().int().nonnegative().optional(),
+  /** Pure LLM generation time in ms (sum of active thinking/text streaming bursts, excluding tool/approval waits). */
+  generationMs: z.number().int().nonnegative().optional(),
+  /** Time to first token in ms (turn prompt dispatch to first thinking_delta or text_delta). */
+  ttftMs: z.number().int().nonnegative().optional(),
 });
 export type TurnUsageEvent = z.infer<typeof TurnUsageEventSchema>;
 
@@ -141,6 +153,7 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   ToolResultEventSchema,
   SubagentSpawnEventSchema,
   SubagentDoneEventSchema,
+  SteerConsumedEventSchema,
   TurnUsageEventSchema,
   PlanUpdateEventSchema,
   AcpExtensionTurnEventSchema,

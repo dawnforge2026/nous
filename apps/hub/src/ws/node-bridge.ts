@@ -8,6 +8,7 @@ import {
   OutboxWorker,
   type AffectedBatchParent,
   type OutboxRetryableError,
+  type RetiredRunSummary,
 } from "@nous/core-engine";
 import {
   ApprovalRequestSchema,
@@ -178,6 +179,7 @@ export interface NodeWsBridgeCallbacks {
   onPtyOutput: (nodeId: string, name: string, data: string) => void;
   onPtyExit: (nodeId: string, name: string, exitCode: number | null) => void;
   wakeAffectedBatchParents: (affected: AffectedBatchParent[] | undefined) => void;
+  onNodeReconciledRuns?: (nodeId: string, retiredRuns: RetiredRunSummary[]) => void;
 }
 
 export interface NodeWsBridgeOptions {
@@ -628,6 +630,9 @@ export class NodeWsBridge implements NodeTransportBridge {
 
         // [BE-P1-1] Wake any parent delegation batches awaiting children retired to interrupted_unknown
         this.opts.callbacks.wakeAffectedBatchParents(reconcile.affectedBatchParents);
+
+        // [Wave 3.5] Recover any unconsumed prompt_followup user_steers after reconcile once node is online
+        this.opts.callbacks.onNodeReconciledRuns?.(authedNodeId, reconcile.retiredRuns);
         return;
       }
 

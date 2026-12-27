@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Menu, Moon, RefreshCw, Search, Sun, WifiOff } from "lucide-react";
@@ -103,6 +104,7 @@ export interface CenterStageProps {
   liveTextBySession: Record<string, string>;
   liveThinkingBySession: Record<string, string>;
   liveStepUsageBySession: Record<string, LiveStepUsage>;
+  liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
   liveRolloverEvent: LiveRolloverEvent | null;
   eventTick: number;
   takeoverEventTick: number;
@@ -208,6 +210,7 @@ export function CenterStage({
   liveTextBySession,
   liveThinkingBySession,
   liveStepUsageBySession,
+  liveStreamRateBySession,
   liveRolloverEvent,
   eventTick,
   takeoverEventTick,
@@ -816,6 +819,7 @@ export function CenterStage({
                   liveText={liveTextBySession[activeSession.id] ?? ""}
                   liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
                   liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
+                  liveStreamRate={activeSession ? (liveStreamRateBySession?.[activeSession.id] ?? null) : null}
                   liveRolloverEvent={liveRolloverEvent}
                   onConsumeLiveRollover={handleStageConsumeLiveRollover}
                   eventTick={eventTick}
@@ -874,6 +878,7 @@ export function CenterStage({
                     liveTextBySession={liveTextBySession}
                     liveThinkingBySession={liveThinkingBySession}
                     liveStepUsageBySession={liveStepUsageBySession}
+                    liveStreamRateBySession={liveStreamRateBySession}
                     liveRolloverEvent={liveRolloverEvent}
                     eventTick={eventTick}
                     lastEventSessionId={lastEventSessionId}

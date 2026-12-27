@@ -621,6 +621,8 @@ export interface TurnUsageSummary {
   cachedTokens: number;
   outputTokens: number;
   peakContextTokens?: number;
+  generationMs?: number;
+  ttftMs?: number;
 }
 
 export interface TurnApprovalItem {
@@ -732,6 +734,22 @@ export interface TurnNarrationSegment {
   phaseLabel?: string;
 }
 
+export type TurnSteerStatus = "queued" | "consumed" | "recovered";
+
+export interface TurnSteerItem {
+  eventId: string;
+  steerId?: string;
+  runId?: string;
+  mode?: string;
+  text: string;
+  artifacts?: UploadedArtifactRef[];
+  status: TurnSteerStatus;
+  consumedAt?: number;
+  recoveredAt?: number;
+  recoveredRunId?: string;
+  createdAt: number;
+}
+
 export interface ConversationTurn {
   turnIndex: number;
   generation?: number;
@@ -743,12 +761,7 @@ export interface ConversationTurn {
     createdAt: number;
   };
   childReports: TurnChildReportItem[];
-  steers: Array<{
-    eventId: string;
-    text: string;
-    artifacts?: UploadedArtifactRef[];
-    createdAt: number;
-  }>;
+  steers: TurnSteerItem[];
   tools: ToolExecutionStep[];
   narrationSegments?: TurnNarrationSegment[];
   subagents?: NativeSubagentLane[];
@@ -1575,16 +1588,73 @@ export function buildConversationTimeline(
         }
         break;
       }
+      case "user_steer":
       case "steer": {
         const rawArtifacts = Array.isArray(p.artifacts)
           ? (p.artifacts as UploadedArtifactRef[])
           : undefined;
+        const mode = typeof p.mode === "string" ? p.mode : undefined;
+        const steerId = typeof p.steerId === "string" && p.steerId.trim() ? p.steerId.trim() : undefined;
+        const runId = typeof p.runId === "string" && p.runId.trim() ? p.runId.trim() : undefined;
+        const status: TurnSteerStatus = mode === "native_steer" ? "consumed" : "queued";
         turn.steers.push({
           eventId: evt.eventId,
+          ...(steerId ? { steerId } : {}),
+          ...(runId ? { runId } : {}),
+          ...(mode ? { mode } : {}),
           text: String(p.text ?? ""),
           ...(rawArtifacts && rawArtifacts.length > 0 ? { artifacts: rawArtifacts } : {}),
+          status,
+          ...(status === "consumed" ? { consumedAt: evt.createdAt } : {}),
           createdAt: evt.createdAt,
         });
+        break;
+      }
+      case "steer_consumed": {
+        const consumedSteerId =
+          typeof p.steerId === "string" && p.steerId.trim() ? p.steerId.trim() : null;
+        const consumedRunId =
+          typeof p.runId === "string" && p.runId.trim() ? p.runId.trim() : null;
+        const consumedAt =
+          typeof p.consumedAt === "number" && Number.isFinite(p.consumedAt)
+            ? p.consumedAt
+            : evt.createdAt;
+        const match = consumedSteerId
+          ? turn.steers.find((s) => s.steerId === consumedSteerId && s.status === "queued")
+          : turn.steers.find(
+              (s) =>
+                s.status === "queued" &&
+                (!consumedRunId || !s.runId || s.runId === consumedRunId),
+            );
+        if (match) {
+          match.status = "consumed";
+          match.consumedAt = consumedAt;
+        }
+        break;
+      }
+      case "steer_recovered": {
+        const eventIds = Array.isArray(p.steerEventIds)
+          ? p.steerEventIds.filter((v): v is string => typeof v === "string")
+          : [];
+        const steerIds = Array.isArray(p.steerIds)
+          ? p.steerIds.filter((v): v is string => typeof v === "string")
+          : [];
+        const recoveredRunId =
+          typeof p.recoveredRunId === "string" && p.recoveredRunId.trim()
+            ? p.recoveredRunId.trim()
+            : undefined;
+        for (const t of turns.values()) {
+          for (const s of t.steers) {
+            if (
+              eventIds.includes(s.eventId) ||
+              (s.steerId && steerIds.includes(s.steerId))
+            ) {
+              s.status = "recovered";
+              s.recoveredAt = evt.createdAt;
+              if (recoveredRunId) s.recoveredRunId = recoveredRunId;
+            }
+          }
+        }
         break;
       }
       case "subagent_spawn": {
@@ -1989,6 +2059,13 @@ export function buildConversationTimeline(
             lane.finishedAt = evt.createdAt;
           }
         }
+        // Any remaining queued steers on a turn that completed with assistant_final were drained
+        for (const st of turn.steers) {
+          if (st.status === "queued") {
+            st.status = "consumed";
+            st.consumedAt = evt.createdAt;
+          }
+        }
         break;
       }
       case "checkpoint": {
@@ -2011,6 +2088,12 @@ export function buildConversationTimeline(
           outputTokens: Number(p.outputTokens ?? 0),
           ...(typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)
             ? { peakContextTokens: p.peakContextTokens }
+            : {}),
+          ...(typeof p.generationMs === "number" && Number.isFinite(p.generationMs) && p.generationMs >= 0
+            ? { generationMs: Math.trunc(p.generationMs) }
+            : {}),
+          ...(typeof p.ttftMs === "number" && Number.isFinite(p.ttftMs) && p.ttftMs >= 0
+            ? { ttftMs: Math.trunc(p.ttftMs) }
             : {}),
         };
         break;

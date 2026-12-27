@@ -2,6 +2,7 @@ import type {
   AcpPermissionPolicy,
   ApprovalRiskTier,
   ApprovalRulesConfig,
+  ArtifactRef,
   BrowserSsoStatus,
   BrowserTakeoverOrigin,
   BrowserTakeoverRecord,
@@ -398,10 +399,47 @@ export interface StaleRunToCancel {
   generation: number;
 }
 
+export interface RetiredRunSummary {
+  sessionId: string;
+  runId: string;
+  generation: number;
+}
+
+export interface UnconsumedSteerRecord {
+  eventId: string;
+  steerId: string;
+  sessionId: string;
+  runId: string;
+  turnIndex: number;
+  generation: number;
+  text: string;
+  artifacts: ArtifactRef[];
+  createdAt: number;
+}
+
+export type PendingSteerRecoveryStatus = "pending" | "claiming" | "dispatched" | "cancelled";
+
+export interface PendingSteerRecoveryRecord {
+  id: string;
+  sessionId: string;
+  steerEventId: string;
+  steerId: string;
+  originRunId: string;
+  originTurn: number;
+  originGen: number;
+  text: string;
+  artifacts: ArtifactRef[];
+  status: PendingSteerRecoveryStatus;
+  dispatchedRunId: string | null;
+  createdAt: number;
+  dispatchedAt: number | null;
+}
+
 export interface ReconcileSummary {
   nodeId: string;
   reattachedRunIds: string[];
   retiredRunIds: string[];
+  retiredRuns: RetiredRunSummary[];
   staleRunsToCancel: StaleRunToCancel[];
   affectedBatchParents: AffectedBatchParent[];
 }

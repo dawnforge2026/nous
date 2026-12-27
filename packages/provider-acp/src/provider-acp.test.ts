@@ -1453,7 +1453,7 @@ rl.on("line", (line) => {
 
       // Verify usage event carries BOTH cumulative billing totals AND single-call peakContextTokens!
       const usageEvent = nativeEvents.find((e) => e.type === "usage");
-      expect(usageEvent).toEqual({
+      expect(usageEvent).toMatchObject({
         type: "usage",
         inputTokens: 1_052_000,
         uncachedInputTokens: 72_000,
@@ -1714,7 +1714,7 @@ rl.on("line", (line) => {
 
       // Verify final durable usage keeps cumulative billing totals + accurate single-call peakContextTokens
       const finalUsage = events.find((e) => e.type === "usage");
-      expect(finalUsage).toEqual({
+      expect(finalUsage).toMatchObject({
         type: "usage",
         inputTokens: 114_000,
         uncachedInputTokens: 20_000,
@@ -2031,7 +2031,7 @@ rl.on("line", (line) => {
       });
       expect(steerRes).toEqual({ delivered: true, mode: "prompt_followup" });
       expect(rSteer.finalText).toBe("round1;round2;");
-      expect(rSteer.usage).toEqual({
+      expect(rSteer.usage).toMatchObject({
         inputTokens: 24_000,
         uncachedInputTokens: 8_000,
         cachedTokens: 16_000,
@@ -2039,7 +2039,7 @@ rl.on("line", (line) => {
         peakContextTokens: 14_700,
       });
       const steerUsageEvent = steerEvents.find((e) => e.type === "usage");
-      expect(steerUsageEvent).toEqual({
+      expect(steerUsageEvent).toMatchObject({
         type: "usage",
         inputTokens: 24_000,
         uncachedInputTokens: 8_000,
@@ -2047,6 +2047,8 @@ rl.on("line", (line) => {
         outputTokens: 1_200,
         peakContextTokens: 14_700,
       });
+      // Verify steer_consumed was emitted when queuedSteers drained
+      expect(steerEvents.some((e) => e.type === "steer_consumed")).toBe(true);
 
       // Single-step high-cache turn (0 tool calls, no explicit `used`) reports full 191_000 peakContextTokens!
       const rSingle = await adapter.runTurn({
@@ -2055,7 +2057,7 @@ rl.on("line", (line) => {
         prompt: "SINGLE_STEP_HIGH_CACHE",
         onEvent: () => undefined,
       });
-      expect(rSingle.usage).toEqual({
+      expect(rSingle.usage).toMatchObject({
         inputTokens: 190_000,
         uncachedInputTokens: 4_000,
         cachedTokens: 186_000,
@@ -2249,7 +2251,7 @@ rl.on("line", (line) => {
         prompt: "COLD_CUMULATIVE_3_STEP",
         onEvent: (e) => autoEvents.push(e),
       });
-      expect(autoRes.usage).toEqual({
+      expect(autoRes.usage).toMatchObject({
         inputTokens: 36_000,
         uncachedInputTokens: 36_000,
         cachedTokens: 0,
@@ -2275,7 +2277,7 @@ rl.on("line", (line) => {
         prompt: "COLD_CUMULATIVE_2_STEP",
         onEvent: (e) => explicitEvents.push(e),
       });
-      expect(explicitRes.usage).toEqual({
+      expect(explicitRes.usage).toMatchObject({
         inputTokens: 22_000,
         uncachedInputTokens: 22_000,
         cachedTokens: 0,

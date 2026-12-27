@@ -29,6 +29,12 @@ import {
   evaluateBackgroundTurnNotification,
   markSessionLaneUnseen,
 } from "../lib/session-read-state.js";
+import {
+  areStreamRateMapsEqual,
+  STREAM_RATE_REFRESH_MS,
+  StreamRateTracker,
+  type LiveStreamRateSnapshot,
+} from "../lib/stream-rate.js";
 import { isTauriDesktop, sendNativeNotification, syncTrayStatus } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -105,8 +111,12 @@ export function useHubWebSocket({
   const [liveTextBySession, setLiveTextBySession] = useState<Record<string, string>>({});
   const [liveThinkingBySession, setLiveThinkingBySession] = useState<Record<string, string>>({});
   const [liveStepUsageBySession, setLiveStepUsageBySession] = useState<Record<string, LiveStepUsage>>({});
+  const [liveStreamRateBySession, setLiveStreamRateBySession] = useState<
+    Record<string, LiveStreamRateSnapshot>
+  >({});
   const [liveRolloverEvent, setLiveRolloverEvent] = useState<LiveRolloverEvent | null>(null);
   const [eventTick, setEventTick] = useState(0);
+  const [cronEventTick, setCronEventTick] = useState(0);
   const [takeoverEventTick, setTakeoverEventTick] = useState(0);
   const [lastEventSessionId, setLastEventSessionId] = useState<string | null>(null);
   const [workstreamEventTick, setWorkstreamEventTick] = useState(0);
@@ -124,6 +134,7 @@ export function useHubWebSocket({
   const hiddenSinceRef = useRef<number | null>(null);
   const lastFocusCatchUpAtRef = useRef<number | null>(null);
   const turnStartedAtBySessionRef = useRef<Map<string, number>>(new Map());
+  const streamRateTrackerRef = useRef<StreamRateTracker>(new StreamRateTracker());
   const resumedFromAsyncBySessionRef = useRef<Set<string>>(new Set());
   const lastNotifiedTurnKeyBySessionRef = useRef<Map<string, string>>(new Map());
   const prevSessionLifecycleRef = useRef<
@@ -134,6 +145,14 @@ export function useHubWebSocket({
     setLiveTextBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
     setLiveThinkingBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
     setLiveStepUsageBySession((prev) => pruneInactiveLiveSessionMap(prev, nextSessions));
+    const activeIds = new Set(
+      nextSessions.filter((s) => isSessionTurnActive(s.status)).map((s) => s.id),
+    );
+    streamRateTrackerRef.current.pruneSessions(activeIds);
+    setLiveStreamRateBySession((prev) => {
+      const next = pruneInactiveLiveSessionMap(prev, nextSessions);
+      return next === prev ? prev : next;
+    });
   }, []);
 
   const triggerSessionReload = useCallback((sessionId: string) => {
@@ -145,6 +164,8 @@ export function useHubWebSocket({
     setLiveTextBySession({});
     setLiveThinkingBySession({});
     setLiveStepUsageBySession({});
+    streamRateTrackerRef.current.clearAll();
+    setLiveStreamRateBySession({});
     lastSessionWsFrameAtRef.current.clear();
     turnStartedAtBySessionRef.current.clear();
     resumedFromAsyncBySessionRef.current.clear();
@@ -224,6 +245,7 @@ export function useHubWebSocket({
     let latestEventWorkstreamIdInBatch: string | null = null;
     let hasWorkstreamEventTickInBatch = false;
     let hasWildcardWorkstreamInBatch = false;
+    let hasCronEventTickInBatch = false;
 
     const durableRefresh = createDebouncedScheduler(() => {
       if (closed) return;
@@ -284,6 +306,11 @@ export function useHubWebSocket({
         pendingEventWorkstreamIds.clear();
         latestEventWorkstreamIdInBatch = null;
         hasWildcardWorkstreamInBatch = false;
+      }
+
+      if (hasCronEventTickInBatch) {
+        hasCronEventTickInBatch = false;
+        setCronEventTick((t) => t + 1);
       }
 
       const scopes = new Set(pendingScopes);
@@ -397,10 +424,13 @@ export function useHubWebSocket({
         if (wasReconnect) {
           deltaBatcher.cancel();
           stepUsageBatcher.cancel();
+          streamRateTrackerRef.current.clearAll();
           setLiveTextBySession({});
           setLiveThinkingBySession({});
           setLiveStepUsageBySession({});
+          setLiveStreamRateBySession({});
           setReconnectTick((t) => t + 1);
+          setCronEventTick((t) => t + 1);
           void refreshAll(undefined, {
             checkWebBundleOnLegacyHub: true,
             webBundleTrigger: "reconnect",
@@ -500,14 +530,20 @@ export function useHubWebSocket({
             const sid = parsed.event.sessionId;
             const inner = parsed.event.delta ?? parsed.event.event;
             if (inner?.type === "text_delta" && inner.text) {
+              const nowTs = Date.now();
               if (!turnStartedAtBySessionRef.current.has(sid)) {
-                turnStartedAtBySessionRef.current.set(sid, Date.now());
+                turnStartedAtBySessionRef.current.set(sid, nowTs);
+                streamRateTrackerRef.current.recordTurnStart(sid, nowTs);
               }
+              streamRateTrackerRef.current.recordDelta(sid, inner.text, nowTs);
               deltaBatcher.push({ sessionId: sid, kind: "text", text: inner.text });
             } else if (inner?.type === "thinking_delta" && inner.text) {
+              const nowTs = Date.now();
               if (!turnStartedAtBySessionRef.current.has(sid)) {
-                turnStartedAtBySessionRef.current.set(sid, Date.now());
+                turnStartedAtBySessionRef.current.set(sid, nowTs);
+                streamRateTrackerRef.current.recordTurnStart(sid, nowTs);
               }
+              streamRateTrackerRef.current.recordDelta(sid, inner.text, nowTs);
               deltaBatcher.push({ sessionId: sid, kind: "thinking", text: inner.text });
             } else if (inner?.type === "step_usage") {
               const inputTokens = Number.isFinite(inner.inputTokens) ? Number(inner.inputTokens) : 0;
@@ -556,6 +592,9 @@ export function useHubWebSocket({
               } else {
                 hasWildcardWorkstreamInBatch = true;
               }
+            }
+            if (classification.incrementCronEventTick) {
+              hasCronEventTickInBatch = true;
             }
 
             if (kind === "session_metrics_updated" && sid) {
@@ -687,10 +726,9 @@ export function useHubWebSocket({
 
             if (sid && (kind === "user_msg" || kind === "child_report" || kind === "tool_call")) {
               if (kind === "user_msg" || kind === "child_report") {
-                turnStartedAtBySessionRef.current.set(
-                  sid,
-                  parsed.event?.createdAt ?? Date.now(),
-                );
+                const startTs = parsed.event?.createdAt ?? Date.now();
+                turnStartedAtBySessionRef.current.set(sid, startTs);
+                streamRateTrackerRef.current.recordTurnStart(sid, startTs);
                 lastNotifiedTurnKeyBySessionRef.current.delete(sid);
                 const sessMatch = stateSnapshotRef.current.sessions.find((s) => s.id === sid);
                 clearSessionLaneUnseen([sid, sessMatch?.logicalLaneId]);
@@ -821,6 +859,13 @@ export function useHubWebSocket({
             }
             if (sid && (kind === "assistant_final" || kind === "error" || isTerminalCancel)) {
               deltaBatcher.flushNow();
+              streamRateTrackerRef.current.clearSession(sid);
+              setLiveStreamRateBySession((prev) => {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              });
               setLiveTextBySession((prev) => {
                 if (!(sid in prev)) return prev;
                 const next = { ...prev };
@@ -1071,6 +1116,32 @@ export function useHubWebSocket({
     () => sessions.some((s) => isSessionTurnActive(s.status)),
     [sessions],
   );
+
+  // 250ms EWMA live streaming output rate ticker (active ONLY while streaming sessions exist)
+  const hasStreamingRateTargets =
+    hasAnyActiveSession ||
+    Object.keys(liveTextBySession).length > 0 ||
+    Object.keys(liveThinkingBySession).length > 0;
+  useEffect(() => {
+    if (!hasStreamingRateTargets) {
+      if (streamRateTrackerRef.current.size > 0) {
+        streamRateTrackerRef.current.clearAll();
+      }
+      setLiveStreamRateBySession((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    const tick = () => {
+      if (streamRateTrackerRef.current.size === 0) {
+        setLiveStreamRateBySession((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+        return;
+      }
+      const next = streamRateTrackerRef.current.snapshotAll(Date.now());
+      setLiveStreamRateBySession((prev) => (areStreamRateMapsEqual(prev, next) ? prev : next));
+    };
+    tick();
+    const timer = window.setInterval(tick, STREAM_RATE_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [hasStreamingRateTargets]);
   useEffect(() => {
     if (connState !== "connected" || !hasAnyActiveSession) return;
     const timer = window.setInterval(() => {
@@ -1105,10 +1176,12 @@ export function useHubWebSocket({
     liveTextBySession,
     liveThinkingBySession,
     liveStepUsageBySession,
+    liveStreamRateBySession,
     setLiveStepUsageBySession,
     liveRolloverEvent,
     setLiveRolloverEvent,
     eventTick,
+    cronEventTick,
     takeoverEventTick,
     lastEventSessionId,
     workstreamEventTick,

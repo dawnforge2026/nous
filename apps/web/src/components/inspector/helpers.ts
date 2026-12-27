@@ -92,6 +92,8 @@ export interface RightInspectorProps {
   initialWorktreePath?: string | null;
   initialDiffMode?: InspectorDiffMode;
   eventTick?: number;
+  /** Dedicated cron/wakeup tick incremented ONLY on `cron_updated` and WS reconnect (never on unrelated tool/plan events). */
+  cronEventTick?: number;
   /** Per-session checkpoint/rollback tick so Diff refreshes ONLY for this session without global eventTick flicker. */
   sessionCheckpointTick?: number;
   /** Optional left clearance (px) for macOS Overlay traffic lights when inspector is maximized. */

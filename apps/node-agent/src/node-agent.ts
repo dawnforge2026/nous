@@ -1251,7 +1251,9 @@ export class NodeAgent {
                   )
                   .join("\n")}`
               : parsed.text;
-          const steered = await adapter.steer(runState.runId, steerText);
+          const steered = await adapter.steer(runState.runId, steerText, {
+            ...(parsed.steerId ? { steerId: parsed.steerId } : {}),
+          });
           replyOk(steered);
           return;
         }
