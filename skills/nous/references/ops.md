@@ -119,6 +119,9 @@ nous cron add --name check-ci --once --in 5m --session <sessionId> --prompt "Ver
 nous cron add --name deploy-followup --once --at "2026-12-27T09:00:00Z" --bot <botId> --prompt "Run post-deploy health check" --json
 nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 nous cron run <cronId> --json
+nous hooks list --json
+nous hooks runs [--event before_tool_call] [--hook <hookId>] [--outcome deny] [--limit 50] --json
+nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tmp/demo" --json
 ```
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)

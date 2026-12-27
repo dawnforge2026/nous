@@ -3661,6 +3661,7 @@ export interface HubHookRecord {
   decision?: GuardHookDecision;
   reason?: string;
   webhookUrl?: string;
+  webhookHeaders?: Record<string, string>;
   toolPattern?: string;
   botId?: string;
   inputPattern?: string;
@@ -3669,6 +3670,81 @@ export interface HubHookRecord {
   enabled: boolean;
   priority: number;
   stats?: HubHookSummaryStats;
+}
+
+export interface HubHookCreateInput {
+  id: string;
+  name?: string;
+  description?: string;
+  kind: HubHookKind;
+  events: HubHookEventName[];
+  handlerType: "declarative" | "webhook";
+  decision?: GuardHookDecision;
+  reason?: string;
+  webhookUrl?: string;
+  webhookHeaders?: Record<string, string>;
+  toolPattern?: string;
+  botId?: string;
+  inputPattern?: string;
+  timeoutMs?: number;
+  failPolicy?: "fail_closed" | "fail_open";
+  enabled?: boolean;
+  priority?: number;
+}
+
+export interface HubHookUpdateInput {
+  name?: string | null;
+  description?: string | null;
+  events?: HubHookEventName[];
+  decision?: GuardHookDecision;
+  reason?: string | null;
+  webhookUrl?: string | null;
+  webhookHeaders?: Record<string, string> | null;
+  toolPattern?: string | null;
+  botId?: string | null;
+  inputPattern?: string | null;
+  timeoutMs?: number;
+  failPolicy?: "fail_closed" | "fail_open";
+  enabled?: boolean;
+  priority?: number;
+}
+
+export type HookDryRunEffectiveDecision = "allow" | "deny" | "require_l2" | "mutate";
+export type HookDryRunMatchAction =
+  | "allow"
+  | "deny"
+  | "require_l2"
+  | "mutate"
+  | "observe"
+  | "webhook_skipped"
+  | "local_skipped";
+
+export interface HubHookDryRunRequest {
+  event: HubHookEventName;
+  toolName?: string;
+  userPrompt?: string;
+  args?: Record<string, unknown>;
+  botId?: string;
+  sessionId?: string;
+  hookId?: string;
+  hook?: HubHookCreateInput;
+}
+
+export interface HubHookDryRunMatchedHook {
+  id: string;
+  name: string;
+  kind: HubHookKind;
+  action: HookDryRunMatchAction;
+  reason?: string;
+  matchedPattern?: string;
+  durationMs: number;
+}
+
+export interface HubHookDryRunResponse {
+  event: HubHookEventName;
+  matchedHooks: HubHookDryRunMatchedHook[];
+  effectiveDecision: HookDryRunEffectiveDecision;
+  dryRun: true;
 }
 
 export interface HubHookListResponse {
@@ -3769,6 +3845,54 @@ export async function fetchHubHookRuns(
     `/api/v1/hooks/runs${suffix}`,
     filter?.signal ? { signal: filter.signal } : undefined,
   );
+}
+
+export async function createHubHook(
+  hubUrl: string,
+  input: HubHookCreateInput,
+): Promise<{ hook: HubHookRecord }> {
+  return await hubFetch<{ hook: HubHookRecord }>(hubUrl, "/api/v1/hooks", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateHubHook(
+  hubUrl: string,
+  id: string,
+  patch: HubHookUpdateInput,
+): Promise<{ hook: HubHookRecord }> {
+  return await hubFetch<{ hook: HubHookRecord }>(
+    hubUrl,
+    `/api/v1/hooks/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteHubHook(
+  hubUrl: string,
+  id: string,
+): Promise<{ ok: boolean; id: string }> {
+  return await hubFetch<{ ok: boolean; id: string }>(
+    hubUrl,
+    `/api/v1/hooks/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function dryRunHubHooks(
+  hubUrl: string,
+  input: HubHookDryRunRequest,
+): Promise<HubHookDryRunResponse> {
+  return await hubFetch<HubHookDryRunResponse>(hubUrl, "/api/v1/hooks/dry-run", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }
 
 export async function fetchRelayStatus(
