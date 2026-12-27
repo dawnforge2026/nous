@@ -368,6 +368,22 @@ pub fn now_iso8601() -> String {
     unix_secs_to_iso8601(secs)
 }
 
+/// Resolves the persistent `web-bundles` store root directory.
+/// When running in isolated test-instance mode (`test_data_dir` is `Some`), all bundle state
+/// and staging files are strictly contained under `<test_data_dir>/web-bundles` so production
+/// user AppData is never touched.
+pub fn resolve_web_bundles_root_dir(
+    app_data_dir: Option<PathBuf>,
+    test_data_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(test_dir) = test_data_dir {
+        return test_dir.join("web-bundles");
+    }
+    app_data_dir
+        .unwrap_or_else(|| std::env::temp_dir().join("dev.nous.cockpit"))
+        .join("web-bundles")
+}
+
 fn percent_decode_uri_path(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1656,5 +1672,24 @@ mod tests {
 
         assert_eq!(conf_csp, NOUS_APP_DEFAULT_CSP);
         assert!(conf_csp.contains("object-src 'self' blob:;"));
+    }
+
+    #[test]
+    fn resolves_web_bundles_root_dir_with_test_instance_override() {
+        let app_dir = PathBuf::from("/prod/app-data");
+        let test_dir = PathBuf::from("/tmp/nous-test-isolated");
+
+        assert_eq!(
+            resolve_web_bundles_root_dir(Some(app_dir.clone()), None),
+            app_dir.join("web-bundles")
+        );
+        assert_eq!(
+            resolve_web_bundles_root_dir(Some(app_dir), Some(&test_dir)),
+            test_dir.join("web-bundles")
+        );
+        assert_eq!(
+            resolve_web_bundles_root_dir(None, Some(&test_dir)),
+            test_dir.join("web-bundles")
+        );
     }
 }
