@@ -984,6 +984,13 @@ describe("@nous/protocol schemas", () => {
     expect(classifyToolCategory("mcp__docs__computer_vision")).toBe("mcp");
     expect(classifyToolCategory("custom_metric_probe")).toBe("other");
     expect(classifyToolCategory("")).toBe("other");
+    // Plan / checklist update tools MUST NOT be misclassified as `shell` or `file_edit`
+    expect(classifyToolCategory("Run update_steps")).not.toBe("shell");
+    expect(classifyToolCategory("Run update_steps")).toBe("other");
+    expect(classifyToolCategory("update_steps")).toBe("other");
+    expect(classifyToolCategory("todo_write")).toBe("other");
+    expect(classifyToolCategory("update_plan")).toBe("other");
+    expect(classifyToolCategory("Run pnpm test")).toBe("shell");
 
     // 3. TokenQuadrant & weighted cost computation (including legacy cached > input normalization)
     const q = computeTokenQuadrant({

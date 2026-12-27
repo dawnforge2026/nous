@@ -76,6 +76,9 @@ interface McpSessionReadinessState {
 }
 
 const PERM_RANK: Record<PermissionLevel, number> = { L0: 0, L1: 1, L2: 2 };
+const DEFAULT_SESSION_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+const SESSION_TOKEN_ROTATE_MARGIN_MS = 6 * 60 * 60 * 1000; // rotate when <6h remains
+const MAX_CACHED_SESSION_TOKENS = 2048;
 
 /**
  * Hub-side Credential-Isolated L2 Tool & MCP-over-ACP Gateway:
@@ -88,6 +91,7 @@ export class ControlledToolGateway {
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly pendingApprovals = new Map<string, PendingHubApproval>();
   private readonly sessionAllowedL2 = new Set<string>();
+  private readonly cachedSessionTokens = new Map<string, { token: string; exp: number }>();
   private readonly mcpSessionReadiness = new Map<string, McpSessionReadinessState>();
   private readonly unsubscribeBus: () => void;
   private hooks: HubHookRegistry | null = null;
@@ -142,6 +146,7 @@ export class ControlledToolGateway {
     }
     this.pendingApprovals.clear();
     this.sessionAllowedL2.clear();
+    this.cachedSessionTokens.clear();
     this.mcpSessionReadiness.clear();
   }
 
@@ -155,6 +160,7 @@ export class ControlledToolGateway {
     opts?: { preserveLaneGrants?: boolean },
   ): void {
     this.mcpSessionReadiness.delete(sessionId);
+    this.cachedSessionTokens.delete(sessionId);
     const prefix = `${sessionId}:`;
     for (const key of [...this.sessionAllowedL2]) {
       if (key.startsWith(prefix)) {
@@ -232,8 +238,28 @@ export class ControlledToolGateway {
     return this.pendingApprovals.has(approvalId);
   }
 
-  public signSessionToken(sessionId: string, ttlMs = 3_600_000): string {
-    const exp = Date.now() + ttlMs;
+  public signSessionToken(sessionId: string, ttlMs?: number): string {
+    const now = Date.now();
+    if (ttlMs === undefined) {
+      const cached = this.cachedSessionTokens.get(sessionId);
+      if (cached && cached.exp - now >= SESSION_TOKEN_ROTATE_MARGIN_MS) {
+        return cached.token;
+      }
+      const exp = now + DEFAULT_SESSION_TOKEN_TTL_MS;
+      const sig = createHmac("sha256", this.hmacSecret)
+        .update(`mcp:${sessionId}:${exp}`)
+        .digest("hex");
+      const token = `${exp}.${sig}`;
+      this.cachedSessionTokens.delete(sessionId);
+      this.cachedSessionTokens.set(sessionId, { token, exp });
+      while (this.cachedSessionTokens.size > MAX_CACHED_SESSION_TOKENS) {
+        const oldest = this.cachedSessionTokens.keys().next().value;
+        if (oldest === undefined) break;
+        this.cachedSessionTokens.delete(oldest);
+      }
+      return token;
+    }
+    const exp = now + ttlMs;
     const sig = createHmac("sha256", this.hmacSecret)
       .update(`mcp:${sessionId}:${exp}`)
       .digest("hex");

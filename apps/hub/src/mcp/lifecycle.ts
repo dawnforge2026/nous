@@ -53,6 +53,11 @@ export function registerLifecycleMcpTools(ctx: HubContext): void {
             description:
               "Disable automatic anti-brick rollback on upgrade health failure (default false).",
           },
+          force: {
+            type: "boolean",
+            description:
+              "Bypass the active sibling session guard and restart/upgrade immediately even if other sessions are running (default false).",
+          },
         },
         required: ["action"],
       },
@@ -82,6 +87,7 @@ export function registerLifecycleMcpTools(ctx: HubContext): void {
         healthTimeoutSec: input.healthTimeoutSec,
         noRollback: input.noRollback,
         detached: true,
+        force: input.force,
         reportSessionId: toolCtx.sessionId,
         reportBotId: toolCtx.botId,
       });

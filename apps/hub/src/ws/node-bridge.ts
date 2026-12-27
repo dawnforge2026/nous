@@ -26,6 +26,7 @@ import {
   type BrowserTabLease,
   type CanonicalTurnEvent,
   type NodeCapabilities,
+  type SessionEventPush,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -210,6 +211,7 @@ export class NodeWsBridge implements NodeTransportBridge {
   private readonly nodeApprovalRules = new Map<string, ApprovalRulesConfig>();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private readonly nodeEnrollTokens = new Map<string, NodeEnrollTokenRecord>();
+  private readonly ingestedDurableEventKeys = new Set<string>();
   private nodeHealthTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly opts: NodeWsBridgeOptions) {}
@@ -422,6 +424,63 @@ export class NodeWsBridge implements NodeTransportBridge {
     this.nodes.clear();
   }
 
+  private dispatchIncomingSessionEvent(push: SessionEventPush, worktreePath?: string): void {
+    const isEphemeral =
+      push.event.type === "text_delta" ||
+      push.event.type === "thinking_delta" ||
+      push.event.type === "step_usage" ||
+      (push.event.type === "acp_extension" && push.event.ephemeral === true);
+    if (!isEphemeral && push.seq > 0) {
+      const dedupKey = `${push.runId}:${push.seq}:${push.event.type}`;
+      if (this.ingestedDurableEventKeys.has(dedupKey)) {
+        return;
+      }
+      this.ingestedDurableEventKeys.add(dedupKey);
+      while (this.ingestedDurableEventKeys.size > 4096) {
+        const oldest = this.ingestedDurableEventKeys.values().next().value;
+        if (oldest === undefined) break;
+        this.ingestedDurableEventKeys.delete(oldest);
+      }
+    }
+
+    const ephem = this.opts.ephemeralRunResolvers.get(push.runId);
+    if (ephem) {
+      if (push.event.type === "done") {
+        clearTimeout(ephem.timer);
+        this.opts.ephemeralRunResolvers.delete(push.runId);
+        ephem.resolve(push.event.finalText);
+      } else if (push.event.type === "error") {
+        clearTimeout(ephem.timer);
+        this.opts.ephemeralRunResolvers.delete(push.runId);
+        ephem.reject(new Error(push.event.message));
+      }
+      return;
+    }
+
+    const effectiveWorktreePath = worktreePath ?? push.worktreePath;
+    if (this.opts.callbacks.handleIncomingTurnEvent) {
+      this.opts.callbacks.handleIncomingTurnEvent({
+        sessionId: push.sessionId,
+        runId: push.runId,
+        generation: push.generation,
+        event: push.event,
+        worktreePath: effectiveWorktreePath,
+      });
+    } else {
+      const enrichedEvent = this.opts.callbacks.enrichIncomingTurnEvent(
+        push.sessionId,
+        push.event,
+      );
+      this.opts.orchestrator.ingestTurnEvent({
+        sessionId: push.sessionId,
+        runId: push.runId,
+        generation: push.generation,
+        event: enrichedEvent,
+        worktreePath: effectiveWorktreePath,
+      });
+    }
+  }
+
   public handleNodeSocket(
     ws: WebSocket,
     upgradeAuthHeader?: string,
@@ -553,11 +612,6 @@ export class NodeWsBridge implements NodeTransportBridge {
           ...(reg.data.agentVersion ? { agentVersion: reg.data.agentVersion } : {}),
         });
 
-        const reconcile = this.opts.orchestrator.reconcileNodeRuns(
-          reg.data.nodeId,
-          reg.data.activeRuns,
-        );
-
         const prevConn = this.nodes.get(authedNodeId);
         if (prevConn && prevConn.ws !== ws) {
           prevConn.ws.close(4000, "Superseded by newer node connection");
@@ -581,6 +635,20 @@ export class NodeWsBridge implements NodeTransportBridge {
           lastSeenAt: now,
           lastPingSentAt: now,
         });
+
+        // Replay any buffered durable session events emitted while WS was offline BEFORE
+        // `reconcileNodeRuns()` runs, so completed turns transition cleanly to `succeeded`/`idle`
+        // instead of being falsely retired to `interrupted_unknown`.
+        if (reg.data.bufferedEvents.length > 0) {
+          for (const buffered of reg.data.bufferedEvents) {
+            this.dispatchIncomingSessionEvent(buffered, buffered.worktreePath);
+          }
+        }
+
+        const reconcile = this.opts.orchestrator.reconcileNodeRuns(
+          reg.data.nodeId,
+          reg.data.activeRuns,
+        );
 
         if (frame.id !== undefined) {
           ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { ok: true, reconcile } }));
@@ -672,41 +740,10 @@ export class NodeWsBridge implements NodeTransportBridge {
         case "session.event": {
           const push = SessionEventPushSchema.safeParse(frame.params);
           if (push.success) {
-            const ephem = this.opts.ephemeralRunResolvers.get(push.data.runId);
-            if (ephem) {
-              if (push.data.event.type === "done") {
-                clearTimeout(ephem.timer);
-                this.opts.ephemeralRunResolvers.delete(push.data.runId);
-                ephem.resolve(push.data.event.finalText);
-              } else if (push.data.event.type === "error") {
-                clearTimeout(ephem.timer);
-                this.opts.ephemeralRunResolvers.delete(push.data.runId);
-                ephem.reject(new Error(push.data.event.message));
-              }
-              break;
-            }
-            const worktreePath = (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
-            if (this.opts.callbacks.handleIncomingTurnEvent) {
-              this.opts.callbacks.handleIncomingTurnEvent({
-                sessionId: push.data.sessionId,
-                runId: push.data.runId,
-                generation: push.data.generation,
-                event: push.data.event,
-                worktreePath,
-              });
-            } else {
-              const enrichedEvent = this.opts.callbacks.enrichIncomingTurnEvent(
-                push.data.sessionId,
-                push.data.event,
-              );
-              this.opts.orchestrator.ingestTurnEvent({
-                sessionId: push.data.sessionId,
-                runId: push.data.runId,
-                generation: push.data.generation,
-                event: enrichedEvent,
-                worktreePath,
-              });
-            }
+            const worktreePath =
+              push.data.worktreePath ??
+              (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
+            this.dispatchIncomingSessionEvent(push.data, worktreePath);
           }
           break;
         }
