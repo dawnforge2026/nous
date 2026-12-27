@@ -12,6 +12,7 @@ import {
   ConversationOutlineQuickJumpBar,
   ConversationOutlineTurnRow,
   filterOutlineTurnEntries,
+  hasBlockingModalForOutline,
   shouldToggleOutlineShortcut,
 } from "./ConversationOutlinePopover.js";
 import { ConversationTurnBlock } from "./TurnBlock.js";
@@ -482,6 +483,49 @@ describe("ConversationOutlinePopover & Per-Turn Starred Bookmarks", () => {
         { paneFocused: true, hasBlockingModal: true },
       ),
     ).toBe(false);
+
+    // Regression (DEF-1): Radix Popover renders Content with role="dialog" data-state="open".
+    // The Outline popover itself MUST NOT count as a blocking modal, so Cmd/Ctrl+Shift+O toggles closed.
+    const outlineDialogEl = {
+      classList: { contains: (cls: string) => cls === "nous-outline-popover" },
+      querySelector: (sel: string) =>
+        sel === '[data-testid="conversation-outline-popover"]' ? {} : null,
+    };
+    const outlineByChildOnlyEl = {
+      classList: { contains: () => false },
+      querySelector: (sel: string) =>
+        sel === '[data-testid="conversation-outline-popover"]' ? {} : null,
+    };
+    const forkModalEl = {
+      classList: { contains: () => false },
+      querySelector: () => null,
+    };
+    expect(
+      hasBlockingModalForOutline({
+        querySelectorAll: () => [outlineDialogEl] as unknown as NodeListOf<Element>,
+      }),
+    ).toBe(false);
+    expect(
+      hasBlockingModalForOutline({
+        querySelectorAll: () => [outlineByChildOnlyEl] as unknown as NodeListOf<Element>,
+      }),
+    ).toBe(false);
+    expect(
+      hasBlockingModalForOutline({
+        querySelectorAll: () => [outlineDialogEl, forkModalEl] as unknown as NodeListOf<Element>,
+      }),
+    ).toBe(true);
+    expect(
+      shouldToggleOutlineShortcut(
+        { key: "o", ctrlKey: true, shiftKey: true },
+        {
+          paneFocused: true,
+          hasBlockingModal: hasBlockingModalForOutline({
+            querySelectorAll: () => [outlineDialogEl] as unknown as NodeListOf<Element>,
+          }),
+        },
+      ),
+    ).toBe(true);
 
     // Documented in ShortcutCheatSheetModal under Conversation group
     const macGroups = buildShortcutGroups(true);

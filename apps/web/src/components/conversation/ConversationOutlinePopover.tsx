@@ -64,6 +64,33 @@ export interface OutlineShortcutContext {
 }
 
 /**
+ * Detects whether a genuine blocking modal dialog (excluding the Outline popover itself) is open.
+ * Radix Popover renders `<Popover.Content role="dialog" data-state="open">`, so we MUST exclude
+ * `.nous-outline-popover` / `[data-testid="conversation-outline-popover"]` or Cmd/Ctrl+Shift+O
+ * can open the outline but never toggle it closed.
+ */
+export function hasBlockingModalForOutline(
+  doc: Pick<Document, "querySelectorAll"> | null | undefined,
+): boolean {
+  if (!doc) return false;
+  const openDialogs = Array.from(
+    doc.querySelectorAll(
+      '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+    ),
+  );
+  return openDialogs.some((el) => {
+    if (el.classList?.contains("nous-outline-popover")) return false;
+    if (
+      typeof el.querySelector === "function" &&
+      el.querySelector('[data-testid="conversation-outline-popover"]')
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
  * Pure guard for `Cmd/Ctrl+Shift+O` Conversation Turn Outline toggle.
  * Scoped strictly to the focused pane in Split View and guarded against IME composition.
  */
@@ -659,13 +686,9 @@ export const ConversationOutlinePopover = memo(function ConversationOutlinePopov
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
-      const hasBlockingModal =
-        typeof document !== "undefined" &&
-        Boolean(
-          document.querySelector(
-            '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
-          ),
-        );
+      const hasBlockingModal = hasBlockingModalForOutline(
+        typeof document !== "undefined" ? document : null,
+      );
       if (!shouldToggleOutlineShortcut(e, { paneFocused, hasBlockingModal })) {
         return;
       }
