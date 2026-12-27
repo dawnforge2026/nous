@@ -489,10 +489,13 @@ describe("UI v2 Wave 3B — Widescreen Rail, Scroll Stability, macOS Chrome & Co
     expect(desktopCss).toContain("padding-left: 12px;");
     expect(desktopCss).toContain('html[data-mac-fullscreen="true"] .nous-collapsed-rail[data-mac-overlay="true"]');
 
-    // Verify both CockpitSidebar and CollapsedSidebarRail invoke useMacFullscreenSync
+    // Verify root App.tsx owns the single useMacFullscreen subscription and CockpitSidebar
+    // does NOT duplicate useMacFullscreenSync / getDesktopRuntimeInfo IPCs on expand/collapse
+    const appSrc = readFileSync(join(SRC_ROOT, "App.tsx"), "utf8");
     const sidebarSrc = readFileSync(join(SRC_ROOT, "components", "layout", "CockpitSidebar.tsx"), "utf8");
-    const syncCallMatches = sidebarSrc.match(/useMacFullscreenSync\(isMacOverlay\)/g) ?? [];
-    expect(syncCallMatches).toHaveLength(2);
+    expect(appSrc).toContain("useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen)");
+    expect(sidebarSrc).not.toContain("useMacFullscreenSync");
+    expect(sidebarSrc).not.toContain("getDesktopRuntimeInfo");
 
     // Verify CollapsedSidebarRail renders macOS overlay rail + spacer cleanly
     const railHtml = renderToStaticMarkup(

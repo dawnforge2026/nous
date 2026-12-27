@@ -38,6 +38,7 @@ import {
 } from "../lib/api.js";
 import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
 import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
+import { isTauriDesktop, toggleWindowAlwaysOnTop } from "../lib/tauri-bridge.js";
 import {
   ShortcutCheatSheetModal,
   TOGGLE_SHORTCUT_CHEATSHEET_EVENT,
@@ -902,6 +903,21 @@ export function CommandPalette({
                         切换到{theme === "light" ? "深色" : "浅色"}主题
                       </span>
                     </Command.Item>
+                    {isTauriDesktop() && (
+                      <Command.Item
+                        data-testid="cmdk-toggle-always-on-top"
+                        value="action always on top pin window 切换窗口置顶 窗口置顶 置顶"
+                        onSelect={() =>
+                          closeAfter(() => {
+                            void toggleWindowAlwaysOnTop();
+                          })
+                        }
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <Pin size={15} /> 切换窗口置顶
+                        </span>
+                      </Command.Item>
+                    )}
                     {onCreateWorkstream && (
                       <Command.Item
                         value="action create new workstream 新建需求 工作流 事项"

@@ -36,7 +36,7 @@ import {
   StreamRateTracker,
   type LiveStreamRateSnapshot,
 } from "../lib/stream-rate.js";
-import { isTauriDesktop, sendNativeNotification, syncTrayStatus } from "../lib/tauri-bridge.js";
+import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
   evaluateForegroundCatchUp,
@@ -53,6 +53,7 @@ export interface UseHubWebSocketParams {
   connState: ConnectionState;
   authEpoch: number;
   activeProfile: string;
+  isSecondaryWindow?: boolean;
   nodes: NodeSummary[];
   sessions: SessionSummary[];
   setSessions: Dispatch<SetStateAction<SessionSummary[]>>;
@@ -171,11 +172,26 @@ export function appendHydratedDurableEvent(
   };
 }
 
+/**
+ * Dispatches an OS native notification only from the primary desktop window (`"main"`),
+ * suppressing duplicates when secondary pop-out windows (`isSecondaryWindow === true`) are open.
+ */
+export function dispatchPrimaryNativeNotification(
+  isSecondaryWindow: boolean | undefined,
+  title: string,
+  body: string,
+): boolean {
+  if (isSecondaryWindow) return false;
+  void sendNativeNotification(title, body);
+  return true;
+}
+
 export function useHubWebSocket({
   hubUrl,
   connState,
   authEpoch,
-  activeProfile,
+  activeProfile: _activeProfile,
+  isSecondaryWindow = false,
   nodes,
   sessions,
   setSessions,
@@ -221,6 +237,8 @@ export function useHubWebSocket({
   const wsHealthActionRef = useRef<{ pingOrReconnect: () => void } | null>(null);
   const wsConnectedRef = useRef(wsConnected);
   wsConnectedRef.current = wsConnected;
+  const isSecondaryWindowRef = useRef(isSecondaryWindow);
+  isSecondaryWindowRef.current = isSecondaryWindow;
   const lastSessionWsFrameAtRef = useRef<Map<string, number>>(new Map());
   const hiddenSinceRef = useRef<number | null>(null);
   const lastFocusCatchUpAtRef = useRef<number | null>(null);
@@ -957,7 +975,8 @@ export function useHubWebSocket({
 
                 if (decision.shouldNativeNotify) {
                   const sessionTitle = sess ? getSessionDisplayTitle(sess) : sid;
-                  void sendNativeNotification(
+                  dispatchPrimaryNativeNotification(
+                    isSecondaryWindowRef.current,
                     `Nous · ${decision.toastTitle}`,
                     sessionTitle.slice(0, 120),
                   );
@@ -1051,7 +1070,11 @@ export function useHubWebSocket({
                 },
               });
               if (isTauriDesktop() || document.hidden) {
-                void sendNativeNotification("Nous · 待你审批 (L2)", String(summary).slice(0, 120));
+                dispatchPrimaryNativeNotification(
+                  isSecondaryWindowRef.current,
+                  "Nous · 待你审批 (L2)",
+                  String(summary).slice(0, 120),
+                );
               }
             } else if (kind === "decision_requested") {
               const payload = parsed.event?.payload;
@@ -1068,7 +1091,11 @@ export function useHubWebSocket({
                 },
               });
               if (isTauriDesktop() || document.hidden) {
-                void sendNativeNotification("Nous · 待你决策", questionText.slice(0, 120));
+                dispatchPrimaryNativeNotification(
+                  isSecondaryWindowRef.current,
+                  "Nous · 待你决策",
+                  questionText.slice(0, 120),
+                );
               }
             } else if (kind === "browser_takeover_req") {
               setTakeoverEventTick((t) => t + 1);
@@ -1104,7 +1131,8 @@ export function useHubWebSocket({
                   },
                 });
                 if (isTauriDesktop() || document.hidden) {
-                  void sendNativeNotification(
+                  dispatchPrimaryNativeNotification(
+                    isSecondaryWindowRef.current,
                     "Nous · 浏览器待你接管",
                     `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(0, 120),
                   );
@@ -1288,13 +1316,7 @@ export function useHubWebSocket({
     return () => window.clearInterval(timer);
   }, [connState, hasAnyActiveSession, routeRef, stateSnapshotRef, refreshSessions]);
 
-  // Sync Tauri tray lamp
   const onlineNodes = nodes.filter((n) => n.status === "online").length;
-  useEffect(() => {
-    const status = !wsConnected ? "offline" : onlineNodes > 0 ? "online" : "degraded";
-    const tooltip = `Nous (${activeProfile}) · ${wsConnected ? "Hub 在线" : "重连中"} · ${onlineNodes}/${nodes.length} 节点在线`;
-    void syncTrayStatus(status, tooltip);
-  }, [wsConnected, onlineNodes, nodes.length, activeProfile]);
 
   return {
     wsConnected,

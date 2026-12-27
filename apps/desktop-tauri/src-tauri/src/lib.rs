@@ -3175,6 +3175,25 @@ fn window_start_dragging(window: Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn set_window_always_on_top(
+    caller: Webview,
+    window: Window,
+    always_on_top: bool,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_window_always_on_top")?;
+    window
+        .set_always_on_top(always_on_top)
+        .map_err(|e| e.to_string())?;
+    Ok(window.is_always_on_top().unwrap_or(always_on_top))
+}
+
+#[tauri::command]
+fn get_window_always_on_top(caller: Webview, window: Window) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_window_always_on_top")?;
+    window.is_always_on_top().map_err(|e| e.to_string())
+}
+
 fn handle_cockpit_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<tauri::Wry> {
     if is_allowed_external_url(url.as_str()) {
         let _ = app.opener().open_url(url.as_str(), None::<&str>);
@@ -4896,6 +4915,14 @@ fn request_app_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// Resolves system tray menu item IDs that navigate the main cockpit webview to a SPA hash route.
+pub fn tray_menu_route_for_id(id: &str) -> Option<&'static str> {
+    match id {
+        "tray:inbox" => Some("#/inbox"),
+        _ => None,
+    }
+}
+
 fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
     if let Some(profile) = id.strip_prefix("tray:profile:") {
         if is_safe_profile_name(profile) {
@@ -4903,11 +4930,12 @@ fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
         }
         return;
     }
+    if let Some(route) = tray_menu_route_for_id(id) {
+        let _ = dispatch_validated_hash_route(app, route);
+        return;
+    }
     match id {
         "tray:show" => focus_main_window(app),
-        "tray:inbox" => {
-            let _ = dispatch_validated_hash_route(app, "#/inbox");
-        }
         "tray:new_session" => emit_native_action(app, "new-session"),
         "tray:settings" => emit_native_action(app, "open-settings"),
         "tray:check_updates" => trigger_update_check(app),
@@ -5020,6 +5048,8 @@ pub fn run() {
             window_close,
             window_is_maximized,
             window_start_dragging,
+            set_window_always_on_top,
+            get_window_always_on_top,
             open_route_window,
             list_local_profiles,
             get_local_profile_credentials,
@@ -7418,5 +7448,37 @@ mod tests {
             (1180, 780),
             t0 + Duration::from_millis(96)
         ));
+    }
+
+    #[test]
+    fn guards_always_on_top_commands_and_resolves_tray_inbox_route_dispatch() {
+        for cmd in ["set_window_always_on_top", "get_window_always_on_top"] {
+            assert!(ensure_trusted_cockpit_caller("main", cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller("nous-popout-deadbeef", cmd).is_ok());
+
+            for untrusted in [
+                WEB_PREVIEW_WEBVIEW_LABEL,
+                &web_preview_child_label_for_host("main"),
+                &web_preview_child_label_for_host("nous-popout-deadbeef"),
+                "",
+                "nous-popout-",
+                "untrusted-webview",
+            ] {
+                let err = ensure_trusted_cockpit_caller(untrusted, cmd)
+                    .expect_err("untrusted caller must be rejected");
+                assert!(err.contains(cmd), "error should mention command name: {}", err);
+            }
+        }
+
+        // `tray:inbox` maps cleanly to `#/inbox` and produces a safe CustomEvent dispatch payload
+        let route = tray_menu_route_for_id("tray:inbox").expect("tray:inbox should resolve route");
+        assert_eq!(route, "#/inbox");
+        let js = build_navigate_route_dispatch_js(route).expect("valid route dispatch js");
+        assert!(js.contains(NAVIGATE_ROUTE_EVENT));
+        assert!(js.contains("\"#/inbox\""));
+
+        for non_route_id in ["tray:show", "tray:new_session", "tray:quit", "tray:unknown", ""] {
+            assert_eq!(tray_menu_route_for_id(non_route_id), None);
+        }
     }
 }

@@ -76,6 +76,8 @@ export interface DesktopRuntimeInfo {
   macVibrancy?: boolean;
   /** True when the current desktop window is in native OS fullscreen mode. */
   isFullscreen?: boolean;
+  /** True when running inside a secondary pop-out desktop window (`nous-popout-*`). */
+  isSecondaryWindow?: boolean;
 }
 
 export interface LocalFileOpenResult {
@@ -270,6 +272,57 @@ export function subscribeWindowFullscreenChanged(
   };
 }
 
+export const WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT = "nous:window-always-on-top-changed";
+
+/**
+ * Queries whether the current Tauri desktop window is pinned Always-on-Top.
+ * Graceful no-op returning `false` on Web or unsupported platforms.
+ */
+export async function getWindowAlwaysOnTop(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    return Boolean(await internals.invoke<boolean>("get_window_always_on_top"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Enables or disables Always-on-Top pinning for the current Tauri desktop window.
+ * Returns the resulting boolean state, or `null` outside Tauri desktop / on IPC error.
+ */
+export async function setWindowAlwaysOnTop(alwaysOnTop: boolean): Promise<boolean | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    const next = Boolean(
+      await internals.invoke<boolean>("set_window_always_on_top", {
+        alwaysOnTop: Boolean(alwaysOnTop),
+      }),
+    );
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent(WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT, {
+          detail: { alwaysOnTop: next },
+        }),
+      );
+    }
+    return next;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Toggles Always-on-Top pinning for the current Tauri desktop window.
+ * Returns the new boolean state, or `null` outside Tauri desktop / on IPC error.
+ */
+export async function toggleWindowAlwaysOnTop(): Promise<boolean | null> {
+  const current = await getWindowAlwaysOnTop();
+  return setWindowAlwaysOnTop(!current);
+}
+
 /**
  * Starts native OS window dragging for the current frameless Tauri desktop window.
  */
@@ -367,15 +420,30 @@ export async function getLocalProfileCredentials(profile: string): Promise<Local
   }
 }
 
-export async function syncTrayStatus(status: TrayLampStatus, tooltip: string): Promise<void> {
+export async function syncTrayStatus(
+  status: TrayLampStatus,
+  tooltip: string,
+  pendingCount?: number,
+): Promise<void> {
   const internals = getTauriInternals();
   if (!internals?.invoke) return;
+  const normalizedPending =
+    typeof pendingCount === "number" && Number.isFinite(pendingCount) && pendingCount >= 0
+      ? Math.floor(pendingCount)
+      : undefined;
   try {
-    await internals.invoke("set_tray_status", { status, tooltip });
+    await internals.invoke("set_tray_status", {
+      status,
+      tooltip,
+      ...(normalizedPending !== undefined ? { pendingCount: normalizedPending } : {}),
+    });
   } catch {
     // Ignore when tray icon is unavailable (e.g. headless Linux)
   }
 }
+
+/** Alias for `syncTrayStatus` matching the Rust `set_tray_status` command name. */
+export const setTrayStatus = syncTrayStatus;
 
 /**
  * Opens an external `http://` or `https://` URL in the OS default browser on Tauri desktop,
@@ -1273,6 +1341,48 @@ const VALID_NATIVE_ACTIONS = new Set<NativeMenuAction>([
   "reload-data",
   "quit-requested",
 ]);
+
+export const DESKTOP_NAVIGATE_ROUTE_EVENT = "nous:navigate-route";
+
+/**
+ * Extracts and validates an internal SPA `#/...` hash route from a `"nous:navigate-route"`
+ * CustomEvent detail (accepting `{ hashRoute: string }` or plain string shorthand).
+ * Returns `null` for malformed, non-hash, or XSS/scheme payloads.
+ */
+export function extractValidDesktopNavigateRoute(detail: unknown): string | null {
+  const raw =
+    typeof detail === "string"
+      ? detail
+      : detail &&
+          typeof detail === "object" &&
+          typeof (detail as { hashRoute?: unknown }).hashRoute === "string"
+        ? (detail as { hashRoute: string }).hashRoute
+        : null;
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return isValidPopoutHashRoute(trimmed) ? trimmed : null;
+}
+
+/**
+ * Subscribes to `"nous:navigate-route"` CustomEvents dispatched by Tauri Rust on
+ * single-instance / cold-start / macOS `RunEvent::Opened` `nous://` deep links and
+ * system tray `"待你处理 (N)"` clicks. Invalid or unsafe payloads are silently ignored.
+ */
+export function subscribeDesktopNavigateRoute(
+  cb: (hashRoute: string) => void,
+): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const handler = (evt: Event) => {
+    const validRoute = extractValidDesktopNavigateRoute(
+      (evt as CustomEvent<unknown>).detail,
+    );
+    if (validRoute) {
+      cb(validRoute);
+    }
+  };
+  window.addEventListener(DESKTOP_NAVIGATE_ROUTE_EVENT, handler);
+  return () => window.removeEventListener(DESKTOP_NAVIGATE_ROUTE_EVENT, handler);
+}
 
 /**
  * Subscribes to native application menu bar actions (`nous:native-action`).
