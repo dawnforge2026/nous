@@ -5,7 +5,9 @@ import { GuardrailError, type SessionRecord } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import {
   INLINE_SAFE_ARTIFACT_MIMES,
+  INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
   normalizeMimeBase,
+  parseSingleByteRange,
   sanitizeDownloadFilename,
   STATIC_MIME,
 } from "../utils/http-helpers.js";
@@ -80,6 +82,27 @@ export function buildInboxPayload(ctx: HubContext) {
       offlineNodes.length +
       failedJobs.length,
   };
+}
+
+function isClientStreamAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; code?: string; message?: string };
+  if (e.name === "AbortError") return true;
+  if (
+    e.code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    e.code === "ECONNRESET" ||
+    e.code === "EPIPE" ||
+    e.code === "ABORT_ERR"
+  ) {
+    return true;
+  }
+  const msg = (e.message ?? "").toLowerCase();
+  return (
+    msg.includes("aborted") ||
+    msg.includes("premature close") ||
+    msg.includes("socket hang up") ||
+    msg.includes("terminated")
+  );
 }
 
 export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void {
@@ -277,9 +300,29 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
           }
           chunks.push(value);
         }
+      } catch (err) {
+        if (c.req.raw.signal.aborted || isClientStreamAbortError(err)) {
+          return c.json(
+            {
+              error: "UPLOAD_ABORTED",
+              message: "Client aborted artifact upload",
+            },
+            408,
+          );
+        }
+        throw err;
       } finally {
         reader.releaseLock();
       }
+    }
+    if (c.req.raw.signal.aborted) {
+      return c.json(
+        {
+          error: "UPLOAD_ABORTED",
+          message: "Client aborted artifact upload",
+        },
+        408,
+      );
     }
     const buf = chunks.length > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
 
@@ -301,34 +344,137 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     );
   });
 
-  app.get("/api/v1/artifacts/:id", (c) => {
+  // Protected single-artifact fresh signed URL endpoint (for cross-origin Tauri <img> self-healing)
+  app.get("/api/v1/artifacts/:id/sign", (c) => {
+    const id = c.req.param("id");
+    const stored = ctx.artifacts.getMeta(id);
+    if (!stored) return c.json({ error: "NOT_FOUND" }, 404);
+    const token = ctx.artifacts.signToken(stored.id);
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
+    return c.json({
+      artifactId: stored.id,
+      mime: stored.mimeType,
+      byteSize: stored.byteSize,
+      sha256: stored.sha256,
+      token,
+      downloadUrl: `${reqBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+    });
+  });
+
+  // Protected batch artifact fresh signed URL endpoint (bounded to 50 IDs)
+  app.post("/api/v1/artifacts/refresh-urls", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { artifactIds?: unknown };
+    const rawIds = Array.isArray(body.artifactIds) ? body.artifactIds : [];
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
+    const urls: Record<
+      string,
+      {
+        artifactId: string;
+        mime: string;
+        byteSize: number;
+        sha256: string;
+        token: string;
+        downloadUrl: string;
+      } | null
+    > = {};
+    for (const raw of rawIds.slice(0, 50)) {
+      if (typeof raw !== "string") continue;
+      const id = raw.trim();
+      if (!id) continue;
+      const stored = ctx.artifacts.getMeta(id);
+      if (!stored) {
+        urls[id] = null;
+        continue;
+      }
+      const token = ctx.artifacts.signToken(stored.id);
+      urls[id] = {
+        artifactId: stored.id,
+        mime: stored.mimeType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        token,
+        downloadUrl: `${reqBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+      };
+    }
+    return c.json({ urls });
+  });
+
+  app.on(["GET", "HEAD"], "/api/v1/artifacts/:id", (c) => {
     const id = c.req.param("id");
     const token = c.req.query("token") ?? "";
-    if (!ctx.artifacts.verifyToken(id, token)) {
+    const hasValidSignedToken = Boolean(token) && ctx.artifacts.verifyToken(id, token);
+    const hasControlAuth =
+      !hasValidSignedToken &&
+      ctx.isControlRequestAuthorized({
+        authorization: c.req.header("authorization"),
+        cookie: c.req.header("cookie"),
+      });
+    if (!hasValidSignedToken && !hasControlAuth) {
       return c.json({ error: "UNAUTHORIZED" }, 401);
     }
     const found = ctx.artifacts.readBytes(id);
     if (!found) return c.json({ error: "NOT_FOUND" }, 404);
 
     // [BE-P0-4] Anti-XSS / Anti-SVG artifact serving:
-    // Always enforce nosniff + zero-script sandbox CSP; allow `inline` ONLY for raster image whitelist.
+    // Always enforce nosniff + zero-script sandbox CSP; allow `inline` ONLY for raster image
+    // and safe video whitelists (never SVG/HTML/JS/PDF). Honor `?download=1` as forced attachment.
     const baseMime = normalizeMimeBase(found.meta.mimeType);
     const isInlineSafeImage = INLINE_SAFE_ARTIFACT_MIMES.has(baseMime);
+    const isInlineSafeVideo = INLINE_SAFE_VIDEO_ARTIFACT_MIMES.has(baseMime);
+    const forceDownload = c.req.query("download") === "1";
+    const isInlineAllowed = !forceDownload && (isInlineSafeImage || isInlineSafeVideo);
     const safeFallbackName = sanitizeDownloadFilename(found.meta.id, "artifact") + ".bin";
     const safeDownloadName = sanitizeDownloadFilename(c.req.query("filename"), safeFallbackName);
+    const totalBytes = found.data.byteLength;
+    const isHead = c.req.method === "HEAD";
 
     const headers: Record<string, string> = {
       "x-content-type-options": "nosniff",
       "content-security-policy": "default-src 'none'; sandbox",
-      "content-type": isInlineSafeImage ? baseMime : "application/octet-stream",
-      "content-disposition": isInlineSafeImage
+      "accept-ranges": "bytes",
+      "content-type": isInlineSafeImage || isInlineSafeVideo ? baseMime : "application/octet-stream",
+      "content-disposition": isInlineAllowed
         ? "inline"
         : `attachment; filename="${safeDownloadName}"`,
     };
 
-    return new Response(new Uint8Array(found.data), {
+    const parsedRange = parseSingleByteRange(c.req.header("range"), totalBytes);
+    if (parsedRange.kind === "unsatisfiable") {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          "x-content-type-options": "nosniff",
+          "content-security-policy": "default-src 'none'; sandbox",
+          "accept-ranges": "bytes",
+          "content-range": `bytes */${totalBytes}`,
+        },
+      });
+    }
+
+    if (parsedRange.kind === "valid") {
+      const slice = found.data.subarray(parsedRange.start, parsedRange.end + 1);
+      return new Response(isHead ? null : new Uint8Array(slice), {
+        status: 206,
+        headers: {
+          ...headers,
+          "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalBytes}`,
+          "content-length": String(slice.byteLength),
+        },
+      });
+    }
+
+    return new Response(isHead ? null : new Uint8Array(found.data), {
       status: 200,
-      headers,
+      headers: {
+        ...headers,
+        "content-length": String(totalBytes),
+      },
     });
   });
 }

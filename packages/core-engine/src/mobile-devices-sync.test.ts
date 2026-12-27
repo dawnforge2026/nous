@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
   applyMigrationV23,
+  applyMigrationV24,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -11,15 +15,15 @@ import {
 
 const SAMPLE_PEM = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n-----END PUBLIC KEY-----";
 
-describe("@nous/core-engine SQLite v23: client_devices, sync_changelog & device_push_channels", () => {
-  it("boots fresh DB at SCHEMA_VERSION 23 and upgrades cleanly from v22 with zero FK violations", () => {
+describe("@nous/core-engine SQLite v24: client_devices, sync_changelog & device_push_channels", () => {
+  it("boots fresh DB at SCHEMA_VERSION 24 and upgrades cleanly from v22 and both v23 variants with zero FK violations", () => {
     const fresh = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(23);
+      expect(SCHEMA_VERSION).toBe(24);
       const meta = fresh.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("23");
+      expect(meta.value).toBe("24");
       expect(fresh.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
       const tables = (
@@ -27,6 +31,7 @@ describe("@nous/core-engine SQLite v23: client_devices, sync_changelog & device_
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
           .all() as Array<{ name: string }>
       ).map((r) => r.name);
+      expect(tables).toContain("pending_steer_recoveries");
       expect(tables).toContain("client_devices");
       expect(tables).toContain("sync_changelog");
       expect(tables).toContain("device_push_channels");
@@ -34,17 +39,62 @@ describe("@nous/core-engine SQLite v23: client_devices, sync_changelog & device_
       fresh.close();
     }
 
-    // Standalone v22 -> v23 idempotency & FK check
+    // Standalone v22 -> v23 -> v24 idempotency & FK check
     const legacy = new DatabaseSync(":memory:");
     try {
       legacy.exec("PRAGMA foreign_keys = ON;");
       legacy.exec("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+      legacy.exec("CREATE TABLE sessions (id TEXT PRIMARY KEY);");
       legacy.exec("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '22');");
       applyMigrationV23(legacy);
       applyMigrationV23(legacy); // 2nd call must be 100% idempotent
+      applyMigrationV24(legacy);
+      applyMigrationV24(legacy); // 2nd call must be 100% idempotent
       expect(legacy.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally {
       legacy.close();
+    }
+
+    // Real file-backed v23 upgrade tests:
+    // (a) existing v23 DB with steer recovery only (from main) -> upgrades cleanly to v24
+    // (b) existing v23 DB with mobile tables only (from feat/ios-native-app) -> upgrades cleanly to v24
+    const dir = mkdtempSync(join(tmpdir(), "nous-v24-upgrade-"));
+    try {
+      for (const variant of ["main-v23", "mobile-v23"] as const) {
+        const dbPath = join(dir, `${variant}.sqlite`);
+        const seed = new CoreDatabase(dbPath);
+        if (variant === "main-v23") {
+          seed.db.exec("DROP TABLE device_push_channels; DROP TABLE sync_changelog; DROP TABLE client_devices;");
+        } else {
+          seed.db.exec("DROP TABLE pending_steer_recoveries;");
+        }
+        seed.db
+          .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '23')")
+          .run();
+        seed.close();
+
+        const upgraded = new CoreDatabase(dbPath);
+        try {
+          const ver = upgraded.db
+            .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+            .get() as { value: string };
+          expect(ver.value).toBe("24");
+          const upgradedTables = (
+            upgraded.db
+              .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+              .all() as Array<{ name: string }>
+          ).map((r) => r.name);
+          expect(upgradedTables).toContain("pending_steer_recoveries");
+          expect(upgradedTables).toContain("client_devices");
+          expect(upgradedTables).toContain("sync_changelog");
+          expect(upgradedTables).toContain("device_push_channels");
+          expect(upgraded.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+        } finally {
+          upgraded.close();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

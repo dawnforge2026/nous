@@ -1241,8 +1241,11 @@ rl.on("line", async (line) => {
       { command: `rm -rf ${safeRoot}/../outside-secret`, expectedRule: "rm_recursive_force" },
       { command: `rm -rf ${safeRoot}/evil-link`, expectedRule: "rm_recursive_force" },
       { command: "Remove-Item -Recurse -Force C:\\Work\\project\\dist", expectedRule: "powershell_remove_item_force" },
+      { command: "Remove-Item -r C:\\Work\\project\\dist", expectedRule: "powershell_remove_item_force" },
       { command: "Remove-Item -Recurse -Force C:\\Windows\\Temp", expectedRule: "powershell_remove_item_force" },
       { command: "Remove-Item -Recurse -Force C:\\Windows\\Temp\\*", expectedRule: "powershell_remove_item_force" },
+      { command: "Remove-Item -Recurse -Force D:\\Temp", expectedRule: "powershell_remove_item_force" },
+      { command: "Remove-Item -Recurse -Force $env:TEMP", expectedRule: "powershell_remove_item_force" },
       { command: "ri -Recurse -Force ./dist", expectedRule: "powershell_remove_item_force" },
       { command: "rmdir /s /q C:\\Work\\project\\dist", expectedRule: "windows_rmdir_s" },
     ];
@@ -1264,6 +1267,33 @@ rl.on("line", async (line) => {
         expect(verdict.riskTier).toBe("soft_l2");
         expect(verdict.denyAllowSession).toBe(false);
       }
+    }
+
+    // Single-file PowerShell Remove-Item without `-Recurse`/`-r` (e.g. `Remove-Item -LiteralPath $exe -Force`)
+    // AND recursive clean inside safe temp roots (`D:\Temp\...`, `$env:TEMP\...`, `/tmp/...`) MUST run at L1!
+    const safePowerShellSingleAndTempCommands = [
+      "Remove-Item -LiteralPath $exe -Force",
+      "Remove-Item -Path C:\\Work\\project\\artifact.exe -Force",
+      "ri -Force ./stale.lock",
+      "Remove-Item -Recurse -Force D:\\Temp\\nous-build-1",
+      "Remove-Item -Recurse -Force C:\\Windows\\Temp\\nous-cache",
+      "Remove-Item -Recurse -Force $env:TEMP\\nous-pkg",
+      'Remove-Item -Recurse -Force "$env:TEMP\\nous-pkg"',
+      "Remove-Item -Recurse -Force /tmp/nous-build",
+    ];
+    for (const command of safePowerShellSingleAndTempCommands) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        pathOpts: mockPathOpts,
+        approvalRules: {
+          safeCleanRoots: [safeRoot],
+          protectedBranchPatterns: ["main", "master"],
+          ruleOverrides: {},
+        },
+        req: { title: "Run PowerShell cleanup", kind: "execute", rawInput: { command } },
+      });
+      expect(verdict.action, `expected L1 allow for PowerShell command: ${command}`).toBe("allow");
     }
   });
 

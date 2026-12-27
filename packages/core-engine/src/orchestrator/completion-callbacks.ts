@@ -452,7 +452,8 @@ export class SessionCompletionCallbackService {
              AND status IN ('pending', 'inflight')`,
         )
         .all(params.sessionId) as Array<{ id: string; status: string; payload_json: string }>;
-      const terminalOrInflightCallbackIds = new Set<string>();
+      const terminalQueuedCallbackIds = new Set<string>();
+      const inflightProgressCallbackIds = new Set<string>();
       const pendingProgressIdsByCallback = new Map<string, string[]>();
       for (const eff of existingEffects) {
         try {
@@ -461,8 +462,10 @@ export class SessionCompletionCallbackService {
             terminal?: unknown;
           };
           if (typeof parsed.callbackId !== "string" || !parsed.callbackId) continue;
-          if (parsed.terminal === true || eff.status === "inflight") {
-            terminalOrInflightCallbackIds.add(parsed.callbackId);
+          if (parsed.terminal === true) {
+            terminalQueuedCallbackIds.add(parsed.callbackId);
+          } else if (eff.status === "inflight") {
+            inflightProgressCallbackIds.add(parsed.callbackId);
           } else if (eff.status === "pending") {
             const list = pendingProgressIdsByCallback.get(parsed.callbackId) ?? [];
             list.push(eff.id);
@@ -493,8 +496,14 @@ export class SessionCompletionCallbackService {
       for (const rawRow of activeRows) {
         const cb = this.mapRow(rawRow);
         if (!force && stepCount <= cb.lastSentStepCount) continue;
-        if (cb.lastSentAt !== null && now - cb.lastSentAt < minIntervalMs) continue;
-        if (terminalOrInflightCallbackIds.has(cb.id)) continue;
+        if (minIntervalMs > 0 && cb.lastSentAt !== null && now - cb.lastSentAt < minIntervalMs) {
+          continue;
+        }
+        if (terminalQueuedCallbackIds.has(cb.id)) continue;
+        // Routine progress heartbeats skip while a prior progress ping is inflight, but forced
+        // deferred-turn progress updates MUST enqueue behind it so their intermediate summary is
+        // never dropped (OutboxService.claimPendingOutbox enforces per-session ordering).
+        if (!force && inflightProgressCallbackIds.has(cb.id)) continue;
         const pendingIds = pendingProgressIdsByCallback.get(cb.id);
         if (pendingIds && pendingIds.length > 0) {
           if (!force) continue;

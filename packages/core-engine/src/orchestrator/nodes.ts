@@ -12,6 +12,7 @@ import {
   type NodeRecord,
   type NodeTelemetryUpdate,
   type ReconcileSummary,
+  type RetiredRunSummary,
   type SessionRecord,
   type StaleRunToCancel,
 } from "./types.js";
@@ -20,6 +21,7 @@ export interface NodeServiceDeps {
   advanceOpenBatchesForDisruptedChildInTx(childSessionId: string, reason: string, opts?: { excludeParentIds?: Set<string>; botNameHint?: string }): AffectedBatchParent[];
   collectDescendantSessionIds(seedIds: string[]): string[];
   deleteSessionIdsInTx(sessionIds: string[]): void;
+  enqueueUnconsumedSteersForRecoveryInTx?(sessionId: string, opts?: { runId?: string; now?: number }): unknown;
   getBot(botId: string): BotRecord | null;
   getSession(sessionId: string): SessionRecord | null;
   mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
@@ -388,6 +390,7 @@ export class NodeService {
     const activeMap = new Map(activeRuns.map((r) => [r.runId, r]));
     const reattachedRunIds: string[] = [];
     const retiredRunIds: string[] = [];
+    const retiredRuns: RetiredRunSummary[] = [];
     const staleRunsToCancel: StaleRunToCancel[] = [];
     const rawAffectedParents: AffectedBatchParent[] = [];
     const published: DurableEventBroadcast[] = [];
@@ -436,6 +439,11 @@ export class NodeService {
           }
         } else {
           retiredRunIds.push(job.run_id);
+          retiredRuns.push({
+            sessionId: job.session_id,
+            runId: job.run_id,
+            generation: job.generation,
+          });
           this.ctx.coreDb.db
             .prepare("UPDATE jobs SET state = 'interrupted_unknown', error_text = ?, finished_at = ? WHERE id = ?")
             .run("Node reconnected without active run; retired without blind replay", now, job.id);
@@ -465,6 +473,10 @@ export class NodeService {
                 now,
               ),
             );
+            this.deps.enqueueUnconsumedSteersForRecoveryInTx?.(job.session_id, {
+              runId: job.run_id,
+              now,
+            });
           }
           rawAffectedParents.push(
             ...this.deps.advanceOpenBatchesForDisruptedChildInTx(
@@ -522,7 +534,7 @@ export class NodeService {
     }
 
     const affectedBatchParents = this.deps.mergeAffectedBatchParents(rawAffectedParents);
-    return { nodeId, reattachedRunIds, retiredRunIds, staleRunsToCancel, affectedBatchParents };
+    return { nodeId, reattachedRunIds, retiredRunIds, retiredRuns, staleRunsToCancel, affectedBatchParents };
   }
 
   /**

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Film,
   ImageOff,
   Maximize2,
   Paperclip,
@@ -11,7 +12,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { UploadedArtifactRef } from "../../lib/api.js";
+import { refreshArtifactDownloadUrl, type UploadedArtifactRef } from "../../lib/api.js";
 
 const RASTER_IMAGE_MIMES = new Set([
   "image/png",
@@ -23,7 +24,14 @@ const RASTER_IMAGE_MIMES = new Set([
   "image/bmp",
 ]);
 
+const INLINE_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+]);
+
 const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp)$/i;
+const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
 const SVG_EXT_RE = /\.svg$/i;
 
 export const LIGHTBOX_MIN_ZOOM = 1;
@@ -117,6 +125,37 @@ export function isImageArtifact(
   return false;
 }
 
+export function isVideoArtifact(
+  art: Pick<UploadedArtifactRef, "mime" | "filename">,
+): boolean {
+  const baseMime = (art.mime || "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (INLINE_VIDEO_MIMES.has(baseMime)) return true;
+  const filename = (art.filename || "").trim();
+  if ((!baseMime || baseMime === "application/octet-stream") && VIDEO_EXT_RE.test(filename)) {
+    return true;
+  }
+  return false;
+}
+
+export function appendDownloadQueryParam(url: string, filename?: string): string {
+  const sep = url.includes("?") ? "&" : "?";
+  let out = /[?&]download=1(?:&|$)/.test(url) ? url : `${url}${sep}download=1`;
+  if (filename?.trim() && !/[?&]filename=/.test(out)) {
+    out = `${out}&filename=${encodeURIComponent(filename.trim())}`;
+  }
+  return out;
+}
+
+/**
+ * Appends `#t=0.001` media fragment when a video URL has no hash fragment so WKWebView and
+ * Chromium paint the actual first video frame instead of a black rectangle before play.
+ */
+export function appendVideoFirstFrameFragment(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.includes("#")) return trimmed;
+  return `${trimmed}#t=0.001`;
+}
+
 export function resolveArtifactDownloadUrl(
   art: Pick<UploadedArtifactRef, "artifactId" | "downloadUrl">,
   hubUrl?: string,
@@ -134,18 +173,22 @@ export function resolveArtifactDownloadUrl(
 
 export function partitionArtifacts(artifacts: readonly UploadedArtifactRef[]): {
   images: UploadedArtifactRef[];
+  videos: UploadedArtifactRef[];
   files: UploadedArtifactRef[];
 } {
   const images: UploadedArtifactRef[] = [];
+  const videos: UploadedArtifactRef[] = [];
   const files: UploadedArtifactRef[] = [];
   for (const art of artifacts) {
     if (isImageArtifact(art)) {
       images.push(art);
+    } else if (isVideoArtifact(art)) {
+      videos.push(art);
     } else {
       files.push(art);
     }
   }
-  return { images, files };
+  return { images, videos, files };
 }
 
 export function formatArtifactByteSize(bytes?: number): string {
@@ -168,9 +211,30 @@ export function ArtifactGallery({
   align = "start",
   compact = false,
 }: ArtifactGalleryProps) {
-  const { images, files } = useMemo(() => partitionArtifacts(artifacts), [artifacts]);
+  const { images, videos, files } = useMemo(() => partitionArtifacts(artifacts), [artifacts]);
   const [failedIds, setFailedIds] = useState<Record<string, boolean>>({});
+  const [failedVideoIds, setFailedVideoIds] = useState<Record<string, boolean>>({});
+  const [refreshedUrls, setRefreshedUrls] = useState<Record<string, string>>({});
+  const refreshAttemptedRef = useRef<Set<string>>(new Set());
   const [lightbox, setLightbox] = useState<LightboxState>(INITIAL_LIGHTBOX_STATE);
+
+  const tryRefreshMediaUrl = useCallback(
+    (artifactId: string, onStillFailed: () => void) => {
+      if (!hubUrl?.trim() || refreshAttemptedRef.current.has(artifactId)) {
+        onStillFailed();
+        return;
+      }
+      refreshAttemptedRef.current.add(artifactId);
+      void refreshArtifactDownloadUrl(hubUrl, artifactId).then((fresh) => {
+        if (fresh) {
+          setRefreshedUrls((prev) => ({ ...prev, [artifactId]: fresh }));
+        } else {
+          onStillFailed();
+        }
+      });
+    },
+    [hubUrl],
+  );
 
   const imageCount = images.length;
   const activeImage =
@@ -227,7 +291,9 @@ export function ArtifactGallery({
   if (artifacts.length === 0) return null;
 
   const justifyContent = align === "end" ? "flex-end" : "flex-start";
-  const activeImageUrl = activeImage ? resolveArtifactDownloadUrl(activeImage, hubUrl) : null;
+  const activeImageUrl = activeImage
+    ? (refreshedUrls[activeImage.artifactId] ?? resolveArtifactDownloadUrl(activeImage, hubUrl))
+    : null;
   const activeImageLabel = activeImage?.filename || activeImage?.artifactId || "image";
   const activeSizeLabel = activeImage ? formatArtifactByteSize(activeImage.byteSize) : "";
 
@@ -239,6 +305,7 @@ export function ArtifactGallery({
             aria-modal="true"
             aria-label={`图片预览：${activeImageLabel}`}
             data-testid="artifact-lightbox"
+            data-allow-pinch-zoom="true"
             onClick={(e) => {
               if (e.target === e.currentTarget) {
                 closeLightbox();
@@ -476,18 +543,40 @@ export function ArtifactGallery({
       {images.length > 0 && (
         <div
           data-testid="artifact-image-grid"
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 8,
-            justifyContent,
-          }}
+          data-layout={
+            compact
+              ? "compact"
+              : images.length === 1
+                ? "single"
+                : images.length <= 3
+                  ? "strip"
+                  : "grid"
+          }
+          style={
+            !compact && images.length >= 4
+              ? {
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fill, minmax(112px, 1fr))",
+                  gap: 8,
+                  width: "100%",
+                  maxWidth: 480,
+                  alignSelf: align === "end" ? "flex-end" : "flex-start",
+                }
+              : {
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  justifyContent,
+                }
+          }
         >
           {images.map((art, idx) => {
-            const url = resolveArtifactDownloadUrl(art, hubUrl);
+            const url = refreshedUrls[art.artifactId] ?? resolveArtifactDownloadUrl(art, hubUrl);
             const label = art.filename || art.mime || "image";
             const failed = Boolean(failedIds[art.artifactId]) || !url;
             const isSingle = images.length === 1 && !compact;
+            const isStrip = images.length >= 2 && images.length <= 3 && !compact;
+            const isGrid = images.length >= 4 && !compact;
 
             if (failed) {
               return (
@@ -526,6 +615,7 @@ export function ArtifactGallery({
               <button
                 key={art.artifactId}
                 type="button"
+                className="nous-gallery-thumb"
                 data-testid="artifact-image-thumb"
                 onClick={() =>
                   setLightbox((prev) =>
@@ -539,13 +629,31 @@ export function ArtifactGallery({
                   border: "1px solid var(--border-hairline)",
                   borderRadius: 10,
                   overflow: "hidden",
-                  background: "var(--bg-surface)",
+                  background: "var(--bg-subtle, var(--bg-surface))",
                   cursor: "zoom-in",
                   display: "block",
-                  width: isSingle ? "auto" : compact ? 76 : 124,
-                  height: isSingle ? "auto" : compact ? 76 : 104,
-                  maxWidth: isSingle ? 280 : undefined,
-                  maxHeight: isSingle ? 210 : undefined,
+                  ...(isSingle
+                    ? {
+                        width: "fit-content",
+                        maxWidth: "min(360px, 100%)",
+                        maxHeight: 260,
+                      }
+                    : isStrip
+                      ? {
+                          width: 168,
+                          height: 136,
+                          maxWidth: "100%",
+                        }
+                      : isGrid
+                        ? {
+                            width: "100%",
+                            height: 112,
+                          }
+                        : {
+                            width: 76,
+                            height: 76,
+                            maxWidth: "100%",
+                          }),
                   boxShadow: "var(--shadow-xs)",
                 }}
               >
@@ -555,23 +663,33 @@ export function ArtifactGallery({
                   loading="lazy"
                   decoding="async"
                   onError={() =>
-                    setFailedIds((prev) =>
-                      prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                    tryRefreshMediaUrl(art.artifactId, () =>
+                      setFailedIds((prev) =>
+                        prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                      ),
                     )
                   }
-                  style={{
-                    display: "block",
-                    width: isSingle ? "auto" : "100%",
-                    height: isSingle ? "auto" : "100%",
-                    maxWidth: isSingle ? 280 : "100%",
-                    maxHeight: isSingle ? 210 : "100%",
-                    minWidth: isSingle ? 64 : undefined,
-                    minHeight: isSingle ? 64 : undefined,
-                    objectFit: isSingle ? "contain" : "cover",
-                  }}
+                  style={
+                    isSingle
+                      ? {
+                          display: "block",
+                          width: "auto",
+                          height: "auto",
+                          maxWidth: "min(360px, 100%)",
+                          maxHeight: 260,
+                          objectFit: "contain",
+                        }
+                      : {
+                          display: "block",
+                          width: "100%",
+                          height: "100%",
+                          objectFit: "cover",
+                        }
+                  }
                 />
                 <span
                   aria-hidden="true"
+                  className="nous-gallery-zoom-badge"
                   style={{
                     position: "absolute",
                     right: 6,
@@ -579,7 +697,7 @@ export function ArtifactGallery({
                     width: 22,
                     height: 22,
                     borderRadius: 6,
-                    background: "rgba(15, 23, 42, 0.62)",
+                    background: "rgba(15, 23, 42, 0.68)",
                     color: "#f8fafc",
                     display: "inline-flex",
                     alignItems: "center",
@@ -590,6 +708,181 @@ export function ArtifactGallery({
                   <Maximize2 size={11} />
                 </span>
               </button>
+            );
+          })}
+        </div>
+      )}
+
+      {videos.length > 0 && (
+        <div
+          data-testid="artifact-video-list"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            justifyContent,
+          }}
+        >
+          {videos.map((art) => {
+            const url = refreshedUrls[art.artifactId] ?? resolveArtifactDownloadUrl(art, hubUrl);
+            const label = art.filename || art.mime || art.artifactId;
+            const sizeText = formatArtifactByteSize(art.byteSize);
+            const downloadHref = url ? appendDownloadQueryParam(url, art.filename) : null;
+            const playbackSrc = url ? appendVideoFirstFrameFragment(url) : null;
+            const failed = Boolean(failedVideoIds[art.artifactId]) || !playbackSrc;
+
+            if (failed) {
+              return (
+                <div
+                  key={art.artifactId}
+                  data-testid="artifact-video-fallback"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "7px 10px",
+                    borderRadius: 10,
+                    border: "1px dashed var(--border-subtle, var(--border-hairline))",
+                    background: "var(--bg-surface)",
+                    color: "var(--text-secondary)",
+                    fontSize: 11.5,
+                    maxWidth: 440,
+                  }}
+                >
+                  <Film size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontWeight: 500,
+                      }}
+                      title={label}
+                    >
+                      {label}
+                    </div>
+                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      当前浏览器不支持直接解码该视频，请下载查看{sizeText ? ` · ${sizeText}` : ""}
+                    </div>
+                  </div>
+                  {downloadHref && (
+                    <a
+                      href={downloadHref}
+                      download={art.filename || art.artifactId}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="artifact-video-download"
+                      className="ui-btn ui-btn-xs"
+                      style={{ textDecoration: "none", flexShrink: 0 }}
+                    >
+                      <Download size={11} />
+                      <span>下载</span>
+                    </a>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={art.artifactId}
+                data-testid="artifact-video-card"
+                style={{
+                  width: "100%",
+                  maxWidth: 440,
+                  borderRadius: 10,
+                  overflow: "hidden",
+                  border: "1px solid var(--border-hairline)",
+                  background: "var(--bg-surface)",
+                  boxShadow: "var(--shadow-xs)",
+                }}
+              >
+                <video
+                  controls
+                  preload="metadata"
+                  playsInline
+                  src={playbackSrc}
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    if (v.currentTime === 0 && Number.isFinite(v.duration) && v.duration > 0) {
+                      try {
+                        v.currentTime = Math.min(0.05, v.duration * 0.05);
+                      } catch {
+                        // Ignore seek errors on unbuffered streams
+                      }
+                    }
+                  }}
+                  onError={() =>
+                    tryRefreshMediaUrl(art.artifactId, () =>
+                      setFailedVideoIds((prev) =>
+                        prev[art.artifactId] ? prev : { ...prev, [art.artifactId]: true },
+                      ),
+                    )
+                  }
+                  style={{
+                    width: "100%",
+                    maxHeight: 260,
+                    display: "block",
+                    background: "#090b10",
+                  }}
+                />
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 10px",
+                    borderTop: "1px solid var(--border-hairline)",
+                    fontSize: 11.5,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                    <Film size={12} style={{ flexShrink: 0, color: "var(--accent-primary)" }} />
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        color: "var(--text-primary)",
+                        fontWeight: 500,
+                      }}
+                      title={label}
+                    >
+                      {label}
+                    </span>
+                    {sizeText && (
+                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>
+                        {sizeText}
+                      </span>
+                    )}
+                  </div>
+                  {downloadHref && (
+                    <a
+                      href={downloadHref}
+                      download={art.filename || art.artifactId}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="artifact-video-download"
+                      title={`下载视频：${label}`}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        textDecoration: "none",
+                        color: "var(--text-muted)",
+                        fontSize: 11,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Download size={11.5} />
+                      <span>下载</span>
+                    </a>
+                  )}
+                </div>
+              </div>
             );
           })}
         </div>

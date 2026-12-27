@@ -703,7 +703,12 @@ describe("@nous/hub Wave B4: Cross-Hub Federation REST API, Scoped Callback Wake
       (msg) => msg.scope === "durable" && msg.event?.kind === "external_delegation_updated",
     );
     expect(extEvents.length).toBeGreaterThanOrEqual(2);
-    expect(extEvents.some((e) => e.event?.payload?.action === "created")).toBe(true);
-    expect(extEvents.some((e) => e.event?.payload?.action === "callback")).toBe(true);
+    const createdEvt = extEvents.find((e) => e.event?.payload?.action === "created");
+    const callbackEvt = extEvents.find((e) => e.event?.payload?.action === "callback");
+    expect(createdEvt).toBeDefined();
+    expect(callbackEvt).toBeDefined();
+    expect(createdEvt?.event?.payload?.parentActiveDelegationsCount).toBe(1);
+    expect(createdEvt?.event?.payload?.parentActiveDelegationTargets).toEqual(["MaintainerBot"]);
+    expect(callbackEvt?.event?.payload?.parentActiveDelegationsCount).toBe(0);
   });
 });

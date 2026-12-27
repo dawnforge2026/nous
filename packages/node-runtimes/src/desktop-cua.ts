@@ -931,6 +931,38 @@ function findMatchingAllowlistRule(
 }
 
 /**
+ * Built-in safe app identifiers for Nous Desktop Cockpit itself so launching/focusing
+ * Nous works smoothly at L1 without unnecessary L2 approval friction (still respects
+ * `policy.enabled === false` and explicit `policy.denylistApps`).
+ */
+export const DEFAULT_SAFE_NOUS_SELF_APP_IDS = Object.freeze([
+  "dev.nous.cockpit",
+  "nous",
+  "nous.app",
+  "nous.exe",
+] as const);
+
+const DEFAULT_SAFE_NOUS_SELF_APP_SET = new Set<string>(DEFAULT_SAFE_NOUS_SELF_APP_IDS);
+
+/**
+ * Returns `true` when the OS-verified application identity refers to Nous Desktop Cockpit itself
+ * (`dev.nous.cockpit`, `Nous`, `Nous.app`, `Nous.exe`).
+ */
+export function isDefaultSafeNousSelfApp(app: DesktopCuaVerifiedAppIdentity): boolean {
+  const tokens = extractVerifiedIdentityTokens(app);
+  for (const id of tokens.fullIds) {
+    if (DEFAULT_SAFE_NOUS_SELF_APP_SET.has(id)) return true;
+  }
+  for (const base of tokens.basenames) {
+    if (DEFAULT_SAFE_NOUS_SELF_APP_SET.has(base)) return true;
+  }
+  for (const stem of tokens.stems) {
+    if (DEFAULT_SAFE_NOUS_SELF_APP_SET.has(stem)) return true;
+  }
+  return false;
+}
+
+/**
  * Local Node-side defense-in-depth policy evaluator.
  * Enforces `enabled`, immutable hard-denylist, user `denylistApps`, verified `allowlistApps`
  * (including `teamId` code-signing verification), and strict L2 gating for non-allowlisted apps.
@@ -958,6 +990,15 @@ export function evaluateDesktopCuaPolicy(
       reason: "APP_DENYLISTED",
       policyDecision: "deny",
       denyAllowSession: true,
+      sensitiveCategory,
+    };
+  }
+
+  if (isDefaultSafeNousSelfApp(app)) {
+    return {
+      allowed: true,
+      policyDecision: "allow_l1",
+      denyAllowSession: false,
       sensitiveCategory,
     };
   }

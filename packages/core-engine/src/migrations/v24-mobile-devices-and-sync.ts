@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /**
- * Standalone, 100% idempotent SQLite migration v23:
+ * Standalone, 100% idempotent SQLite migration v24:
  * - Creates `client_devices` for per-device QR-paired mobile/desktop/web credentials
  *   with SHA-256 `token_hash` storage and Ed25519 identity fingerprints.
  * - Creates `sync_changelog` monotonic change ledger for mobile-optimized delta sync
@@ -9,7 +9,7 @@ import type { DatabaseSync } from "node:sqlite";
  * - Creates `device_push_channels` for pluggable push notification providers
  *   (`bark`, `webhook`, `apns`) cascaded on device deletion.
  */
-export function applyMigrationV23(db: DatabaseSync): void {
+export function applyMigrationV24(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS client_devices (
       device_id      TEXT PRIMARY KEY,

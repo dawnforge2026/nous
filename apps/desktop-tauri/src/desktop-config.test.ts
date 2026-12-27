@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,7 +65,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.windows[0]?.create).toBe(false);
     expect(conf.app.windows[0]?.titleBarStyle).toBe("Overlay");
     expect(conf.app.windows[0]?.hiddenTitle).toBe(true);
-    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(true);
+    expect(conf.app.windows[0]?.zoomHotkeysEnabled).toBe(false);
     expect(conf.app.windows[0]?.preventOverflow).toBe(true);
     expect(conf.bundle.active).toBe(true);
     expect(conf.bundle.targets).toBe("all");
@@ -96,6 +97,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.security.csp).toContain("default-src 'self'");
     expect(conf.app.security.csp).toContain("connect-src 'self' http: https: ws: wss:");
     expect(conf.app.security.csp).toContain("img-src 'self' http: https: data: blob:");
+    expect(conf.app.security.csp).toContain("media-src 'self' http: https: blob: data:;");
     // Parent window MUST keep strict script-src 'self' (never unsafe-inline)
     expect(conf.app.security.csp).toContain("script-src 'self';");
     expect(conf.app.security.csp).toContain(
@@ -269,11 +271,97 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     // Windows unsigned fallback must emit a GitHub Actions ::warning annotation
     expect(releaseYml).toContain('Write-Host "::warning title=Windows Signing Skipped::');
 
-    // CI workflow fast-skips heavy macOS/Windows runners for Draft PRs unless labeled `run-full-ci`
+    // Parse both workflow YAML documents to enforce strict syntax & structural invariants
+    const requireFromKnowledge = createRequire(join(REPO_ROOT, "packages", "knowledge", "package.json"));
+    const yaml = requireFromKnowledge("yaml") as { parse: (src: string) => Record<string, unknown> };
+    const ciDoc = yaml.parse(ciYml) as {
+      on?: {
+        pull_request?: { types?: string[] };
+        workflow_dispatch?: {
+          inputs?: Record<string, { default?: unknown; type?: string }>;
+        };
+      };
+      jobs?: Record<
+        string,
+        {
+          if?: string;
+          steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+        }
+      >;
+    };
+    const releaseDoc = yaml.parse(releaseYml) as {
+      on?: {
+        workflow_dispatch?: {
+          inputs?: {
+            targets?: { default?: string; type?: string; options?: string[] };
+          };
+        };
+      };
+      jobs?: Record<
+        string,
+        {
+          if?: string;
+          steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+        }
+      >;
+    };
+
+    // CI workflow: fast Linux-only default on PR & push to main, opt-in cross-OS via workflow_dispatch or `run-cross-os-ci` label
     expect(ciYml).toContain("types: [opened, synchronize, reopened, ready_for_review, labeled]");
     expect(ciYml).toContain("PR_DRAFT: ${{ github.event.pull_request.draft }}");
     expect(ciYml).toContain("PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}");
-    expect(ciYml).toContain('index("run-full-ci") != null');
+    expect(ciYml).toContain('index("run-cross-os-ci") != null');
+    expect(ciDoc.on?.workflow_dispatch?.inputs?.run_macos?.default).toBe(false);
+    expect(ciDoc.on?.workflow_dispatch?.inputs?.run_windows?.default).toBe(false);
+    expect(ciDoc.on?.workflow_dispatch?.inputs?.run_rust?.default).toBe(false);
+
+    // Bounded test concurrency across CI runners; no redundant pnpm typecheck on macOS/Windows
+    for (const jobId of ["verify-ubuntu", "verify-macos", "verify-windows"]) {
+      const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
+      expect(
+        steps.some((s) =>
+          s.run?.includes("pnpm -r --workspace-concurrency=2 --if-present test --maxWorkers=2"),
+        ),
+      ).toBe(true);
+      const hasTypecheck = steps.some((s) => s.run?.includes("pnpm typecheck"));
+      expect(hasTypecheck).toBe(jobId === "verify-ubuntu");
+    }
+
+    // CI Gate runs always() and allows skipped macOS/Windows when not requested
+    expect(ciDoc.jobs?.["ci-gate"]?.if).toBe("always()");
+    expect(ciYml).toContain('elif [ "${MACOS_RESULT}" != "success" ] && [ "${MACOS_RESULT}" != "skipped" ]');
+    expect(ciYml).toContain('elif [ "${WINDOWS_RESULT}" != "success" ] && [ "${WINDOWS_RESULT}" != "skipped" ]');
+
+    // Release workflow: no retired macos-15-intel, cross-compile arm64+x64 on macos-15, deduplicated web build,
+    // Windows CARGO_INCREMENTAL=0, selective targets dispatch, and slash-safe artifact tags
+    expect(releaseYml).not.toContain("macos-15-intel");
+    expect(releaseYml).toContain("aarch64-apple-darwin x86_64-apple-darwin");
+    expect(releaseYml).toContain('MAC_LABEL="macos-arm64"');
+    expect(releaseYml).toContain('MAC_LABEL="macos-x64"');
+    expect(releaseDoc.on?.workflow_dispatch?.inputs?.targets?.default).toBe("all");
+    expect(releaseDoc.on?.workflow_dispatch?.inputs?.targets?.options).toEqual([
+      "all",
+      "desktop-macos",
+      "desktop-windows",
+      "desktop-linux",
+      "runtime",
+      "cua-helpers",
+    ]);
+    expect(releaseDoc.jobs?.["publish-release"]?.if).toBe("needs.plan.outputs.run_publish == 'true'");
+
+    const desktopSteps = releaseDoc.jobs?.["build-desktop"]?.steps ?? [];
+    const unixDesktopBuild = desktopSteps.find(
+      (s) => s.name === "Build Tauri v2 desktop installers (Unix)",
+    );
+    const winDesktopBuild = desktopSteps.find(
+      (s) => s.name === "Build Tauri v2 desktop installers (Windows)",
+    );
+    expect(unixDesktopBuild?.run).toContain("beforeBuildCommand");
+    expect(unixDesktopBuild?.run).toContain("RUNNER_TEMP");
+    expect(winDesktopBuild?.run).toContain("beforeBuildCommand");
+    expect(winDesktopBuild?.run).toContain("RUNNER_TEMP");
+    expect(winDesktopBuild?.env?.CARGO_INCREMENTAL).toBe("0");
+    expect(releaseYml).toContain("artifact_tag");
   });
 
   it("routes macOS Cmd+Q through custom app:quit and registers QuitGuardState + confirm_quit_ack", () => {
@@ -342,5 +430,36 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(libRs).toContain("check_local_binary_update,");
     expect(libRs).toContain('sleep 0.45 && /usr/bin/open -a \\"$1\\"');
     expect(libRs).toContain("cancel_pending_main_window_hide(&app);");
+  });
+
+  it("registers Windows custom titlebar IPC, macOS sidebar vibrancy, and guarded open_route_window pop-out", () => {
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    for (const cmd of [
+      "window_minimize",
+      "window_toggle_maximize",
+      "window_close",
+      "window_is_maximized",
+      "window_start_dragging",
+      "open_route_window",
+    ]) {
+      expect(libRs).toContain(cmd);
+    }
+    expect(libRs).toContain("pub custom_titlebar: bool");
+    expect(libRs).toContain("pub mac_vibrancy: bool");
+    expect(libRs).toContain("Effect::Sidebar");
+    expect(libRs).toContain("EffectState::FollowsWindowActiveState");
+    expect(libRs).toContain("validate_popout_hash_route");
+    expect(libRs).toContain("handle_cockpit_new_window");
+    expect(libRs).toContain("handle_cockpit_navigation");
+    expect(libRs).toContain(".zoom_hotkeys_enabled(false)");
+    expect(libRs).not.toContain(".zoom_hotkeys_enabled(true)");
+
+    const caps = JSON.parse(readFileSync(join(TAURI_DIR, "capabilities", "default.json"), "utf-8")) as {
+      windows: string[];
+      permissions: Array<string | { identifier: string }>;
+    };
+    expect(caps.windows).toContain("main");
+    expect(caps.windows).toContain("nous-popout-*");
+    expect(caps.permissions).toContain("core:window:allow-toggle-maximize");
   });
 });

@@ -10,6 +10,7 @@ import {
 } from "../../lib/api.js";
 import { computeCacheHitPercent, getSessionStatusMeta, type ConversationTurn } from "../../lib/chat-stream.js";
 import { formatTokenCompact } from "../../lib/rollover-chains.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { formatShortHM, shortSessionTag } from "./helpers.js";
 
@@ -270,6 +271,7 @@ export interface RolloverChapterDividerProps {
   defaultOpen?: boolean;
   theme: "light" | "dark";
   onOpenFile?: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
   onOpenChildSession?: (childSessionId: string, focusBotId?: string) => void;
 }
 
@@ -287,6 +289,7 @@ export function RolloverChapterDivider({
   defaultOpen = false,
   theme,
   onOpenFile,
+  linkContext,
   onOpenChildSession,
 }: RolloverChapterDividerProps) {
   const [open, setOpen] = useState(defaultOpen);
@@ -574,6 +577,7 @@ export function RolloverChapterDivider({
                 eventId={`rollover_brief_${fromSessionId}_${toSessionId}`}
                 theme={theme}
                 onFileClick={onOpenFile}
+                linkContext={linkContext}
               />
             ) : (
               <div style={{ color: "var(--text-muted)", fontSize: 12 }}>

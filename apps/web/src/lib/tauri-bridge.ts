@@ -70,6 +70,12 @@ export interface DesktopRuntimeInfo {
   availableProfiles?: LocalProfileSummary[];
   /** True when the native shell enabled macOS Overlay titlebar (`titleBarStyle: "Overlay"`). */
   overlayTitlebar?: boolean;
+  /** True when the native shell enabled Windows frameless custom titlebar (`decorations: false`). */
+  customTitlebar?: boolean;
+  /** True when macOS native `Effect::Sidebar` vibrancy was applied successfully. */
+  macVibrancy?: boolean;
+  /** True when the current desktop window is in native OS fullscreen mode. */
+  isFullscreen?: boolean;
 }
 
 export interface LocalFileOpenResult {
@@ -136,6 +142,209 @@ export async function getDesktopRuntimeInfo(): Promise<DesktopRuntimeInfo | null
   } catch {
     return null;
   }
+}
+
+/**
+ * Minimizes the current Tauri desktop window. Clean no-op returning `false` on Web.
+ */
+export async function minimizeDesktopWindow(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke("window_minimize");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Toggles maximize/restore state on the current Tauri desktop window and returns the new
+ * maximized boolean state (or `null` on Web / IPC error).
+ */
+export async function toggleMaximizeDesktopWindow(): Promise<boolean | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<boolean>("window_toggle_maximize");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Closes the current Tauri desktop window (respects main window hide-to-tray policy on `"main"`,
+ * and destroys secondary pop-out windows cleanly). Clean no-op returning `false` on Web.
+ */
+export async function closeDesktopWindow(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke("window_close");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Queries whether the current Tauri desktop window is currently maximized.
+ */
+export async function isDesktopWindowMaximized(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    return Boolean(await internals.invoke<boolean>("window_is_maximized"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Queries whether the current desktop window (or browser document) is currently fullscreen.
+ */
+export async function getWindowFullscreenState(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (internals?.invoke) {
+    try {
+      return Boolean(await internals.invoke<boolean>("get_window_fullscreen_state"));
+    } catch {
+      // Fall back to browser Fullscreen API below
+    }
+  }
+  if (typeof document !== "undefined") {
+    return Boolean(document.fullscreenElement);
+  }
+  return false;
+}
+
+export const FULLSCREEN_CHANGED_EVENT = "nous://fullscreen-changed";
+
+/**
+ * Toggles `data-mac-fullscreen="true"` on the document root so macOS Overlay titlebar
+ * clearance smoothly transitions from 80px to 12px in native fullscreen (eliminating the empty gap).
+ */
+export function syncMacFullscreenAttribute(
+  isFullscreen: boolean,
+  target?: { setAttribute: (k: string, v: string) => void; removeAttribute: (k: string) => void } | null,
+): void {
+  const el = target ?? (typeof document !== "undefined" ? document.documentElement : null);
+  if (!el) return;
+  if (isFullscreen) {
+    el.setAttribute("data-mac-fullscreen", "true");
+  } else {
+    el.removeAttribute("data-mac-fullscreen");
+  }
+}
+
+/**
+ * Subscribes to native Tauri `"nous://fullscreen-changed"` transitions AND standard Web
+ * `fullscreenchange` events, invoking `onChange(isFullscreen)` whenever fullscreen state toggles.
+ */
+export function subscribeWindowFullscreenChanged(
+  onChange: (isFullscreen: boolean) => void,
+): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const onNativeFullscreen = (evt: Event) => {
+    const detail = (evt as CustomEvent<boolean | { isFullscreen?: boolean } | undefined>).detail;
+    if (typeof detail === "boolean") {
+      onChange(detail);
+    } else if (detail && typeof detail.isFullscreen === "boolean") {
+      onChange(detail.isFullscreen);
+    }
+  };
+  const onDomFullscreen = () => {
+    if (typeof document !== "undefined") {
+      onChange(Boolean(document.fullscreenElement));
+    }
+  };
+  window.addEventListener(FULLSCREEN_CHANGED_EVENT, onNativeFullscreen);
+  if (typeof document !== "undefined") {
+    document.addEventListener("fullscreenchange", onDomFullscreen);
+  }
+  return () => {
+    window.removeEventListener(FULLSCREEN_CHANGED_EVENT, onNativeFullscreen);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("fullscreenchange", onDomFullscreen);
+    }
+  };
+}
+
+/**
+ * Starts native OS window dragging for the current frameless Tauri desktop window.
+ */
+export async function startDesktopWindowDragging(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke("window_start_dragging");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const POPOUT_FORBIDDEN_SCHEMES = ["javascript:", "vbscript:", "data:", "file:", "blob:", "://"];
+
+/**
+ * Client-side guard mirroring Rust `validate_popout_hash_route`: accepts only internal SPA hash
+ * routes starting with `#/` and rejects control chars, whitespace, backslashes, or URI schemes.
+ */
+export function isValidPopoutHashRoute(hashRoute: string): boolean {
+  if (typeof hashRoute !== "string" || hashRoute.length < 2 || hashRoute.length > 2048) {
+    return false;
+  }
+  if (!hashRoute.startsWith("#/") || hashRoute.startsWith("#//")) {
+    return false;
+  }
+  // Reject ASCII control chars, whitespace, backslashes, and HTML/script metacharacters
+  if (/[\u0000-\u0020\u007f\\<>'"`]/.test(hashRoute)) {
+    return false;
+  }
+  const lower = hashRoute.toLowerCase();
+  return !POPOUT_FORBIDDEN_SCHEMES.some((pattern) => lower.includes(pattern));
+}
+
+/**
+ * Low-level guarded Tauri IPC wrapper for `open_route_window`, shared by both `openRouteWindow`
+ * and `triggerPopoutRouteWindow` so hash-route validation and argument shape stay unified.
+ */
+export async function invokeOpenRouteWindow(
+  hashRoute: string,
+  title?: string,
+): Promise<{ ok: true; label: string | null } | { ok: false }> {
+  if (!isValidPopoutHashRoute(hashRoute)) {
+    return { ok: false };
+  }
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return { ok: false };
+  try {
+    const args: Record<string, unknown> = { hashRoute };
+    const cleanTitle = title?.trim();
+    if (cleanTitle) {
+      args.title = cleanTitle;
+    }
+    const label = await internals.invoke<string | undefined>("open_route_window", args);
+    return {
+      ok: true,
+      label: typeof label === "string" && label.trim().length > 0 ? label : null,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Opens a secondary Tauri desktop cockpit window at the given internal SPA `hashRoute`
+ * (e.g. `#/session/sess_123` or `#/workstreams/ws_1`), returning the new window label
+ * (`nous-popout-<id>`) or `null` outside Tauri desktop / when rejected.
+ */
+export async function openRouteWindow(
+  hashRoute: string,
+  title?: string,
+): Promise<string | null> {
+  const res = await invokeOpenRouteWindow(hashRoute, title);
+  return res.ok ? res.label : null;
 }
 
 export async function listLocalProfiles(): Promise<LocalProfileSummary[]> {

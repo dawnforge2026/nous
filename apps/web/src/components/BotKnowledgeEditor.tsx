@@ -17,6 +17,7 @@ import {
   BookMarked,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Columns2,
   Eye,
@@ -45,6 +46,7 @@ import {
   type KnowledgeTreeResponse,
 } from "../lib/api.js";
 import { formatShortcut } from "../lib/platform.js";
+import "../styles/views-v2.css";
 import { useConfirm } from "./ConfirmDialog.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
@@ -371,8 +373,9 @@ export function BotKnowledgeEditor({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [confirmGlobalChecked, setConfirmGlobalChecked] = useState(false);
 
-  // External read-only skills filter + active Bot skill index + collapsible commit history footer (PR-C-5)
+  // External read-only skills filter + collapsible group (collapsed by default to eliminate 30+ row spam)
   const [extSkillQuery, setExtSkillQuery] = useState("");
+  const [extSkillsExpanded, setExtSkillsExpanded] = useState(false);
   const [compiledSkillNames, setCompiledSkillNames] = useState<Set<string> | null>(null);
   const [commitsExpanded, setCommitsExpanded] = useState(false);
 
@@ -874,6 +877,14 @@ export function BotKnowledgeEditor({
   }, [fileMeta, selectedPath, tree?.invariantsBudget, tree?.globalInvariantsBudget, content, byteCount]);
 
   const externalSkills = tree?.externalSkills ?? [];
+  const enabledExternalCount = useMemo(
+    () => (activeBotId ? externalSkills.filter((f) => isSkillEnabledForBot(f)).length : 0),
+    [activeBotId, externalSkills, isSkillEnabledForBot],
+  );
+  const showExternalSkillsList =
+    extSkillsExpanded ||
+    extSkillQuery.trim().length > 0 ||
+    externalSkills.some((f) => f.path === selectedPath);
   const filteredExternalSkills = useMemo(() => {
     const q = extSkillQuery.trim().toLowerCase();
     if (!q) return externalSkills;
@@ -917,56 +928,42 @@ export function BotKnowledgeEditor({
           background: active ? "var(--bg-active)" : "transparent",
           color: active ? "var(--accent-primary)" : "var(--text-primary)",
           borderRadius: "var(--radius-sm)",
-          padding: "6px 8px",
+          padding: "5px 8px",
           display: "flex",
-          flexDirection: "column",
-          alignItems: "stretch",
-          gap: 3,
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
           cursor: "pointer",
           fontSize: 12.5,
           textAlign: "left",
           fontWeight: active ? 600 : 400,
         }}
       >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
-            width: "100%",
-            minWidth: 0,
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-            {isExt ? (
-              <BookMarked size={12} style={{ flexShrink: 0, color: "var(--accent-teal)" }} />
-            ) : node.scope === "global" ? (
-              <Lock size={12} style={{ flexShrink: 0 }} />
-            ) : (
-              <FileText size={13} style={{ flexShrink: 0 }} />
-            )}
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {node.name}
-            </span>
-          </span>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
           {isExt ? (
-            <span style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>只读</span>
-          ) : !node.exists ? (
-            <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>未建</span>
-          ) : null}
-        </div>
-        {enabledForBot && (
-          <div style={{ paddingLeft: 18 }}>
+            <BookMarked size={12} style={{ flexShrink: 0, color: enabledForBot ? "var(--accent-teal)" : "var(--text-muted)" }} />
+          ) : node.scope === "global" ? (
+            <Lock size={12} style={{ flexShrink: 0 }} />
+          ) : (
+            <FileText size={13} style={{ flexShrink: 0 }} />
+          )}
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {node.name}
+          </span>
+        </span>
+        {isExt ? (
+          enabledForBot ? (
             <span
-              className="ui-badge ui-badge-ok"
-              style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.35 }}
-            >
-              <CheckCircle2 size={10} />
-              <span>当前 Bot 已启用</span>
-            </span>
-          </div>
-        )}
+              className="v2-skill-enabled-dot"
+              title="当前 Bot 已启用"
+              aria-label="当前 Bot 已启用"
+            />
+          ) : (
+            <span style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>只读</span>
+          )
+        ) : !node.exists ? (
+          <span style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>未建</span>
+        ) : null}
       </button>
     );
   };
@@ -1083,7 +1080,7 @@ export function BotKnowledgeEditor({
                       textTransform: "uppercase",
                     }}
                   >
-                    <span>Bot 专属知识</span>
+                    <span>本 Bot 专属知识</span>
                     <button
                       type="button"
                       className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -1132,81 +1129,88 @@ export function BotKnowledgeEditor({
               </div>
 
               {externalSkills.length > 0 && (
-                <div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: "0 4px 6px",
-                      fontSize: 11,
-                      fontWeight: 600,
-                      color: "var(--text-muted)",
-                    }}
+                <div
+                  data-testid="external-skills-group"
+                  style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}
+                >
+                  <button
+                    type="button"
+                    className="v2-knowledge-group-toggle"
+                    data-testid="external-skills-toggle"
+                    aria-expanded={showExternalSkillsList}
+                    onClick={() => setExtSkillsExpanded((v) => !v)}
                   >
-                    <span>外部共享技能 (只读)</span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      {showExternalSkillsList ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span>外部共享技能 (只读)</span>
+                    </span>
                     <span className="mono" style={{ fontSize: 10.5 }}>
-                      {extSkillQuery.trim()
-                        ? `${filteredExternalSkills.length}/${externalSkills.length}`
+                      {enabledExternalCount > 0
+                        ? `${enabledExternalCount}/${externalSkills.length}`
                         : externalSkills.length}
                     </span>
-                  </div>
-                  <div style={{ position: "relative", marginBottom: 6 }}>
-                    <Search
-                      size={12}
-                      style={{
-                        position: "absolute",
-                        left: 8,
-                        top: "50%",
-                        transform: "translateY(-50%)",
-                        color: "var(--text-faint)",
-                        pointerEvents: "none",
-                      }}
-                    />
-                    <input
-                      type="search"
-                      aria-label="搜索外部共享技能文件名"
-                      className="ui-input"
-                      style={{
-                        fontSize: 11.5,
-                        padding: "4px 24px 4px 24px",
-                        height: 27,
-                      }}
-                      placeholder="按文件名搜索技能..."
-                      value={extSkillQuery}
-                      onChange={(e) => setExtSkillQuery(e.target.value)}
-                    />
-                    {extSkillQuery && (
-                      <button
-                        type="button"
-                        aria-label="清空技能搜索"
-                        onClick={() => setExtSkillQuery("")}
-                        style={{
-                          position: "absolute",
-                          right: 4,
-                          top: "50%",
-                          transform: "translateY(-50%)",
-                          border: "none",
-                          background: "transparent",
-                          color: "var(--text-faint)",
-                          cursor: "pointer",
-                          padding: 2,
-                          display: "inline-flex",
-                        }}
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    {filteredExternalSkills.length > 0 ? (
-                      filteredExternalSkills.map(renderTreeItem)
-                    ) : (
-                      <div style={{ fontSize: 11.5, color: "var(--text-faint)", padding: "6px 8px" }}>
-                        未匹配到外部技能
+                  </button>
+
+                  {showExternalSkillsList && (
+                    <div style={{ marginTop: 4 }}>
+                      <div style={{ position: "relative", marginBottom: 6 }}>
+                        <Search
+                          size={12}
+                          style={{
+                            position: "absolute",
+                            left: 8,
+                            top: "50%",
+                            transform: "translateY(-50%)",
+                            color: "var(--text-faint)",
+                            pointerEvents: "none",
+                          }}
+                        />
+                        <input
+                          type="search"
+                          aria-label="搜索外部共享技能文件名"
+                          className="ui-input"
+                          style={{
+                            fontSize: 11.5,
+                            padding: "4px 24px 4px 24px",
+                            height: 27,
+                          }}
+                          placeholder="按文件名搜索技能..."
+                          value={extSkillQuery}
+                          onChange={(e) => setExtSkillQuery(e.target.value)}
+                        />
+                        {extSkillQuery && (
+                          <button
+                            type="button"
+                            aria-label="清空技能搜索"
+                            onClick={() => setExtSkillQuery("")}
+                            style={{
+                              position: "absolute",
+                              right: 4,
+                              top: "50%",
+                              transform: "translateY(-50%)",
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--text-faint)",
+                              cursor: "pointer",
+                              padding: 2,
+                              display: "inline-flex",
+                            }}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
                       </div>
-                    )}
-                  </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        {filteredExternalSkills.length > 0 ? (
+                          filteredExternalSkills.map(renderTreeItem)
+                        ) : (
+                          <div style={{ fontSize: 11.5, color: "var(--text-faint)", padding: "6px 8px" }}>
+                            未匹配到外部技能
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </>

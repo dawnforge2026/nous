@@ -227,6 +227,15 @@ export class SessionControlService {
         )
         .run(now, sess.id, params.targetTurn);
 
+      // Cancel any pending steer recoveries belonging to rolled-back turns
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE pending_steer_recoveries
+           SET status = 'cancelled'
+           WHERE session_id = ? AND status IN ('pending', 'claiming') AND origin_turn > ?`,
+        )
+        .run(sess.id, params.targetTurn);
+
       // Detect whether an active run exists before cancelling jobs so we can emit a control-lane node.cancel
       const activeRunRow = this.ctx.coreDb.db
         .prepare(
@@ -519,6 +528,14 @@ export class SessionControlService {
              WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
           )
           .run(now, s.id);
+
+        this.ctx.coreDb.db
+          .prepare(
+            `UPDATE pending_steer_recoveries
+             SET status = 'cancelled'
+             WHERE session_id = ? AND status IN ('pending', 'claiming')`,
+          )
+          .run(s.id);
 
         const openTakeovers = this.ctx.coreDb.db
           .prepare(

@@ -37,6 +37,7 @@ export function broadcastExternalDelegationUpdated(
     record.parentSessionId,
   );
   const eventSessionId = activeParent?.id ?? record.parentSessionId;
+  const derivedParent = ctx.orchestrator.getSessionWithDerivedState(eventSessionId);
   ctx.broadcastUi({
     scope: "durable",
     event: {
@@ -51,6 +52,13 @@ export function broadcastExternalDelegationUpdated(
         parentSessionId: record.parentSessionId,
         activeParentSessionId: eventSessionId,
         rootSessionId: record.rootSessionId,
+        ...(derivedParent
+          ? {
+              parentDerivedState: derivedParent.derivedState,
+              parentActiveDelegationsCount: derivedParent.activeDelegationsCount ?? 0,
+              parentActiveDelegationTargets: derivedParent.activeDelegationTargets ?? [],
+            }
+          : {}),
         ...(record.workstreamId ? { workstreamId: record.workstreamId } : {}),
       },
       createdAt: Date.now(),

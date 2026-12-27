@@ -404,9 +404,10 @@ export function InspectorDiffPane({
     loadSessionWorkspaces,
   ]);
 
-  // Load registered projects lazily when opening the Bind Workspace panel
+  // Load registered projects when opening Bind panel OR when Diff is active without a bound worktree
+  const needsUnboundProjects = Boolean(active && session && (!targetWorktreePath || !targetNodeId));
   useEffect(() => {
-    if (!bindPanelOpen || !session) return;
+    if ((!bindPanelOpen && !needsUnboundProjects) || !session) return;
     let cancelled = false;
     setProjectsLoading(true);
     void hubFetch<{ projects: ProjectSummary[] }>(hubUrl, "/api/v1/projects")
@@ -426,7 +427,7 @@ export function InspectorDiffPane({
     return () => {
       cancelled = true;
     };
-  }, [bindPanelOpen, hubUrl, session?.id, session?.nodeId]);
+  }, [bindPanelOpen, needsUnboundProjects, hubUrl, session?.id, session?.nodeId]);
 
   // Sync diff mode cleanly when caller updates initialDiffMode / initialDiffRange / worktree target
   useEffect(() => {
@@ -1243,20 +1244,64 @@ export function InspectorDiffPane({
       )}
 
       {!targetWorktreePath || !targetNodeId ? (
-        <div
-          style={{
-            padding: 20,
-            fontSize: 13,
-            color: "var(--text-muted)",
-            lineHeight: 1.7,
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div>
-            当前会话尚未绑定 Git 工作目录。你可以点击上方 <strong>绑定工作区</strong> 按钮选择项目或工作目录，或在对话中由 Agent 调用 <code>nous_worktree_create</code> 自动绑定并开启每轮快照。
+        <div className="v2-diff-empty-card" data-testid="diff-unbound-empty-state">
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <FolderGit2 size={16} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+            <strong style={{ fontSize: 13.5, color: "var(--text-primary)" }}>
+              尚未绑定 Git 工作区
+            </strong>
           </div>
+          <div style={{ fontSize: 12.5, color: "var(--text-muted)", lineHeight: 1.6 }}>
+            一键选择当前节点已登记的代码仓库即可查看实时 Diff 与每轮快照，或在对话中由 Agent 调用 <code>nous_worktree_create</code> 自动绑定。
+          </div>
+
+          {session && (
+            <>
+              {projectsLoading ? (
+                <div style={{ fontSize: 12, color: "var(--text-muted)", display: "flex", alignItems: "center", gap: 6 }}>
+                  <Loader2 size={13} className="animate-spin" />
+                  <span>加载节点已登记项目…</span>
+                </div>
+              ) : projects.length > 0 ? (
+                <div className="v2-diff-quick-projects" data-testid="diff-quick-bind-projects">
+                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                    一键绑定当前节点项目 ({projects.length})
+                  </div>
+                  {projects.slice(0, 6).map((proj) => (
+                    <button
+                      key={proj.id}
+                      type="button"
+                      className="v2-diff-project-row"
+                      disabled={bindingWorkspace}
+                      title={proj.repoPath}
+                      onClick={() => void handleBindWorkspace({ projectId: proj.id })}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                        <FolderGit2 size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                        <span style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {proj.name}
+                        </span>
+                      </span>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                        {proj.defaultBranch || "main"} · 绑定
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-xs"
+                  onClick={() => setBindPanelOpen((v) => !v)}
+                >
+                  <Link2 size={12} />
+                  <span>{bindPanelOpen ? "收起手动绑定" : "输入自定义工作目录路径…"}</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       ) : (
         <>

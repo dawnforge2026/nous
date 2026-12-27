@@ -5,7 +5,11 @@ import {
   formatApprovalGrantScopeHint,
   isHardL2Rule,
   isOptInMcpToolGroup,
+  mergeApprovalRulesConfig,
   type ApprovalDecision,
+  type ApprovalRiskTier,
+  type ApprovalRuleOverride,
+  type ApprovalRulesConfig,
   type ControlledToolSpec,
   type McpToolGroup,
   type PermissionLevel,
@@ -87,6 +91,8 @@ export class ControlledToolGateway {
   private readonly mcpSessionReadiness = new Map<string, McpSessionReadinessState>();
   private readonly unsubscribeBus: () => void;
   private hooks: HubHookRegistry | null = null;
+  private nodeApprovalRulesProvider: ((nodeId: string) => ApprovalRulesConfig | undefined) | null =
+    null;
 
   constructor(
     private readonly orchestrator: CoreOrchestrator,
@@ -94,8 +100,10 @@ export class ControlledToolGateway {
     private readonly hmacSecret: string,
     private readonly approvalTimeoutMs = 300_000,
     hooks?: HubHookRegistry,
+    nodeApprovalRulesProvider?: (nodeId: string) => ApprovalRulesConfig | undefined,
   ) {
     this.hooks = hooks ?? null;
+    this.nodeApprovalRulesProvider = nodeApprovalRulesProvider ?? null;
     this.unsubscribeBus = this.eventBus.onDurable((evt) => {
       if (evt.kind === "approval_res") {
         const p = evt.payload as { approvalId?: string; decision?: ApprovalDecision };
@@ -118,6 +126,12 @@ export class ControlledToolGateway {
 
   public setHookRegistry(hooks: HubHookRegistry | null): void {
     this.hooks = hooks;
+  }
+
+  public setNodeApprovalRulesProvider(
+    provider: ((nodeId: string) => ApprovalRulesConfig | undefined) | null,
+  ): void {
+    this.nodeApprovalRulesProvider = provider;
   }
 
   public dispose(): void {
@@ -396,15 +410,54 @@ export class ControlledToolGateway {
         ...(hookEscalationId ? { matchedRule: `hub_hook:${hookEscalationId}` } : {}),
       };
       const matchedRule = details.matchedRule?.trim() || defaultMatchedRule;
-      const effectiveDenyAllowSession =
-        denyAllowSession || isHardL2Rule(matchedRule) || isHardL2Rule(toolName);
-      const riskTier = effectiveDenyAllowSession ? ("hard_l2" as const) : ("soft_l2" as const);
+      const baseToolRule = `hub_tool:${toolName}`;
+      const isImmutableHardL2 =
+        Boolean(hookEscalationId) ||
+        isHardL2Rule(matchedRule) ||
+        isHardL2Rule(baseToolRule) ||
+        isHardL2Rule(toolName);
+      let effectiveDenyAllowSession = denyAllowSession || isImmutableHardL2;
+      let riskTier: ApprovalRiskTier = effectiveDenyAllowSession ? "hard_l2" : "soft_l2";
       const grantScopeHint = formatApprovalGrantScopeHint(matchedRule, scopeKey);
 
+      // Evaluate merged Node + Bot `approvalRules.ruleOverrides` for Soft L2 Hub-controlled tools
+      // strictly AFTER hard L0 ceiling and monotonic `before_tool_call` guard hooks.
+      let overrideAllowsL1 = false;
+      if (!effectiveDenyAllowSession) {
+        const nodeRules = this.nodeApprovalRulesProvider?.(sess.nodeId);
+        const botRules = this.orchestrator.getBot(sess.botId)?.approvalRules;
+        if (nodeRules || botRules) {
+          const mergedRules = mergeApprovalRulesConfig(nodeRules, botRules);
+          const overrides = mergedRules.ruleOverrides;
+          const candidateRuleKeys = [matchedRule, baseToolRule, toolName];
+          let matchedOverrideKey: string | undefined;
+          let matchedOverride: ApprovalRuleOverride | undefined;
+          for (const key of candidateRuleKeys) {
+            if (key && Object.prototype.hasOwnProperty.call(overrides, key)) {
+              matchedOverrideKey = key;
+              matchedOverride = overrides[key];
+              break;
+            }
+          }
+          if (matchedOverride && matchedOverrideKey && !isHardL2Rule(matchedOverrideKey)) {
+            if (matchedOverride === "allow_l1") {
+              overrideAllowsL1 = true;
+            } else if (matchedOverride === "hard_l2") {
+              effectiveDenyAllowSession = true;
+              riskTier = "hard_l2";
+            } else if (matchedOverride === "ask_once") {
+              effectiveDenyAllowSession = true;
+              riskTier = "soft_l2";
+            }
+          }
+        }
+      }
+
       const hasCachedGrant =
-        !effectiveDenyAllowSession &&
-        (this.sessionAllowedL2.has(sessionKey) ||
-          this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey));
+        overrideAllowsL1 ||
+        (!effectiveDenyAllowSession &&
+          (this.sessionAllowedL2.has(sessionKey) ||
+            this.orchestrator.hasMatchingApprovalGrant(sessionId, matchedRule, scopeKey)));
 
       if (!hasCachedGrant) {
         approvalId = `hub_appr_${randomUUID().replaceAll("-", "").slice(0, 12)}`;

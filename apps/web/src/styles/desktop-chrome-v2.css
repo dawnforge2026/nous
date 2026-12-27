@@ -1,0 +1,224 @@
+/* ============================================================================
+ * Nous Desktop Native Chrome v2 (Windows Frameless Titlebar + macOS Vibrancy)
+ * Imported directly from WindowControls.tsx & App.tsx (zero overlap with index.css)
+ * ============================================================================ */
+
+:root {
+  --custom-titlebar-height: 34px;
+}
+
+/* ── Windows Integrated Frameless Custom Titlebar (34px) ─────────────────── */
+
+.nous-win-titlebar {
+  height: var(--custom-titlebar-height);
+  min-height: var(--custom-titlebar-height);
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  user-select: none;
+  -webkit-user-select: none;
+  position: relative;
+  z-index: 60;
+}
+
+.nous-win-titlebar-drag {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  cursor: default;
+}
+
+.nous-win-titlebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  pointer-events: none;
+  user-select: none;
+}
+
+.nous-win-titlebar-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent-primary);
+  opacity: 0.9;
+  flex-shrink: 0;
+}
+
+.nous-win-titlebar-label {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nous-win-controls {
+  display: flex;
+  align-items: stretch;
+  flex-shrink: 0;
+  height: 100%;
+}
+
+.nous-win-ctrl-btn {
+  width: 46px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin: 0;
+  cursor: default;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.nous-win-ctrl-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.nous-win-ctrl-btn:active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.nous-win-ctrl-btn:focus-visible {
+  box-shadow: inset 0 0 0 1.5px var(--accent-primary);
+}
+
+.nous-win-ctrl-close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+
+.nous-win-ctrl-close:active {
+  background: #c50f1f;
+  color: #ffffff;
+}
+
+.nous-win-ctrl-icon {
+  width: 10px;
+  height: 10px;
+  display: block;
+  pointer-events: none;
+}
+
+/* Keep fixed-position drawers & progress strip cleanly below the 34px Windows custom titlebar */
+html[data-custom-titlebar="true"] .nous-inspector-backdrop,
+html[data-custom-titlebar="true"] .nous-inspector-overlay,
+html[data-custom-titlebar="true"] .nous-mobile-drawer-backdrop,
+html[data-custom-titlebar="true"] [data-testid="needs-you-drawer-backdrop"],
+html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"],
+html[data-custom-titlebar="true"] .nous-hub-switch-bar {
+  top: var(--custom-titlebar-height) !important;
+}
+
+/* ── macOS Native Sidebar Vibrancy (Tauri v2 Effect::Sidebar) ────────────── */
+
+html[data-mac-vibrancy="true"],
+html[data-mac-vibrancy="true"] body,
+html[data-mac-vibrancy="true"] #root {
+  background: transparent;
+}
+
+/* Translucent sidebar over native macOS NSVisualEffectView vibrancy */
+html[data-mac-vibrancy="true"] .nous-vibrancy-sidebar-host,
+html[data-mac-vibrancy="true"] .nous-vibrancy-sidebar-host > div {
+  background: color-mix(in srgb, var(--bg-sidebar) 78%, transparent) !important;
+}
+
+/* Keep main reading canvas & inspector crisp and opaque for maximum text legibility */
+html[data-mac-vibrancy="true"] .nous-vibrancy-canvas-host {
+  background: var(--bg-canvas);
+}
+
+/* ── macOS Top-Left Traffic-Light Clearance & Dynamic Fullscreen Adaptation ── */
+
+.nous-sidebar-topbar {
+  padding-left: 10px;
+  padding-right: 8px;
+  gap: 4px;
+  transition: padding-left 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-sidebar-topbar[data-mac-overlay="true"] {
+  padding-left: 80px;
+}
+
+html[data-mac-fullscreen="true"] .nous-sidebar-topbar[data-mac-overlay="true"] {
+  padding-left: 12px;
+}
+
+.nous-collapsed-rail {
+  width: 44px;
+  padding-top: 10px;
+  transition: width 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    padding-top 180ms var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.nous-collapsed-rail[data-mac-overlay="true"] {
+  width: 78px;
+  padding-top: 0;
+}
+
+html[data-mac-fullscreen="true"] .nous-collapsed-rail[data-mac-overlay="true"] {
+  width: 44px;
+  padding-top: 10px;
+}
+
+html[data-mac-fullscreen="true"] .nous-collapsed-rail-mac-spacer {
+  display: none;
+}
+
+/* Refined native macOS-grade brand + profile pill */
+.nous-brand-switcher-trigger {
+  height: 30px;
+  padding: 0 6px;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-primary);
+  border-radius: var(--radius-sm);
+}
+
+.nous-brand-profile-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  line-height: 1;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-subtle) 82%, var(--bg-surface));
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  flex-shrink: 0;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nous-win-ctrl-btn,
+  .nous-sidebar-topbar,
+  .nous-collapsed-rail {
+    transition: none;
+  }
+}

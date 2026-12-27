@@ -1,10 +1,24 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
+import { Group, Panel, Separator } from "react-resizable-panels";
 import { Menu, Moon, RefreshCw, Search, Sun, WifiOff } from "lucide-react";
+import {
+  CLOSE_SPLIT_SESSION_EVENT,
+  OPEN_SPLIT_SESSION_EVENT,
+  SPLIT_VIEW_MIN_WIDTH_PX,
+  readSavedSplitPanelRatio,
+  reduceSplitSessionState,
+  saveSplitPanelRatio,
+  type SplitFocusPane,
+} from "../../hooks/useCockpitNavigation.js";
+import "../../styles/split-view-v2.css";
 import {
   removeSavedHub,
   saveSavedHub,
   type BotSummary,
   type CronJobRecord,
+  type DurableEventRecord,
   type InboxPayload,
   type LiveStepUsage,
   type NodeSummary,
@@ -41,6 +55,12 @@ import { WorkstreamListView, WorkstreamView } from "../../views/WorkstreamView.j
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { UpdateBanner } from "../UpdateBanner.js";
+import { SplitSessionPane } from "./SplitSessionPane.js";
+
+const EMPTY_PENDING_APPROVALS: NonNullable<InboxPayload["pendingApprovals"]> = [];
+const EMPTY_PENDING_TAKEOVERS: NonNullable<InboxPayload["pendingTakeovers"]> = [];
+const EMPTY_PENDING_DECISIONS: NonNullable<InboxPayload["pendingDecisions"]> = [];
+const EMPTY_PENDING_DRAFTS: NonNullable<InboxPayload["pendingDrafts"]> = [];
 
 export interface CenterStageProps {
   hubUrl: string;
@@ -48,6 +68,7 @@ export interface CenterStageProps {
   themePref: ThemePreference;
   resolvedTheme: ResolvedTheme;
   isMacOverlay: boolean;
+  isMacFullscreen?: boolean;
   isMobileViewport: boolean;
   desktopInfo: DesktopRuntimeInfo | null;
   localProfiles: LocalProfileSummary[];
@@ -84,6 +105,8 @@ export interface CenterStageProps {
   liveTextBySession: Record<string, string>;
   liveThinkingBySession: Record<string, string>;
   liveStepUsageBySession: Record<string, LiveStepUsage>;
+  liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
+  liveDurableEventsBySession?: Record<string, DurableEventRecord[]>;
   liveRolloverEvent: LiveRolloverEvent | null;
   eventTick: number;
   takeoverEventTick: number;
@@ -138,6 +161,12 @@ export interface CenterStageProps {
   onDisconnect: () => Promise<void>;
   onCheckUpdates: () => void;
   onWebBundleStatusChange: Dispatch<SetStateAction<WebBundleStatus | null>>;
+  /** Optional controlled secondary session ID for Dual-Pane Split View. */
+  splitSessionId?: string | null;
+  /** Optional controlled callback when opening a secondary split session. */
+  onOpenSplitSession?: (sessionId: string) => void;
+  /** Optional controlled callback when closing Split View. */
+  onCloseSplitSession?: () => void;
 }
 
 export function CenterStage({
@@ -146,6 +175,7 @@ export function CenterStage({
   themePref,
   resolvedTheme,
   isMacOverlay,
+  isMacFullscreen = false,
   isMobileViewport,
   desktopInfo,
   localProfiles,
@@ -182,6 +212,8 @@ export function CenterStage({
   liveTextBySession,
   liveThinkingBySession,
   liveStepUsageBySession,
+  liveStreamRateBySession,
+  liveDurableEventsBySession,
   liveRolloverEvent,
   eventTick,
   takeoverEventTick,
@@ -222,8 +254,336 @@ export function CenterStage({
   onDisconnect,
   onCheckUpdates,
   onWebBundleStatusChange,
+  splitSessionId: controlledSplitSessionId,
+  onOpenSplitSession,
+  onCloseSplitSession,
 }: CenterStageProps) {
   const centerTopBarLeftInset = 0;
+
+  // Dual-Pane Split Conversation View state (supports both controlled props and self-contained event mode)
+  const isSplitControlled = controlledSplitSessionId !== undefined;
+  const [internalSplitSessionId, setInternalSplitSessionId] = useState<string | null>(null);
+  const [activeSplitPane, setActiveSplitPane] = useState<SplitFocusPane>("primary");
+  const [splitRatioPct, setSplitRatioPct] = useState<number>(() => readSavedSplitPanelRatio());
+  const [viewportAllowsSplit, setViewportAllowsSplit] = useState<boolean>(() => {
+    if (typeof window === "undefined") return !isMobileViewport;
+    return window.innerWidth >= SPLIT_VIEW_MIN_WIDTH_PX;
+  });
+
+  const rawSplitSessionId = isSplitControlled
+    ? (controlledSplitSessionId ?? null)
+    : internalSplitSessionId;
+
+  const primarySessionId = route.kind === "session" ? (activeSession?.id ?? null) : null;
+  const pendingSwapRef = useRef<{ expectedPrimaryId: string; nextSplitId: string } | null>(null);
+  const primarySessionIdRef = useRef<string | null>(primarySessionId);
+  primarySessionIdRef.current = primarySessionId;
+  const splitSessionIdRef = useRef<string | null>(rawSplitSessionId);
+  splitSessionIdRef.current = rawSplitSessionId;
+  const activeSplitPaneRef = useRef<SplitFocusPane>(activeSplitPane);
+  activeSplitPaneRef.current = activeSplitPane;
+
+  const applySplitSessionId = useCallback(
+    (nextId: string | null) => {
+      if (isSplitControlled) {
+        if (nextId) {
+          onOpenSplitSession?.(nextId);
+        } else {
+          onCloseSplitSession?.();
+        }
+      } else {
+        setInternalSplitSessionId(nextId);
+      }
+    },
+    [isSplitControlled, onOpenSplitSession, onCloseSplitSession],
+  );
+
+  // Track viewport width >= 980px so split pane auto-hides gracefully on narrow/mobile viewports
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const syncViewport = () => {
+      setViewportAllowsSplit(window.innerWidth >= SPLIT_VIEW_MIN_WIDTH_PX);
+    };
+    syncViewport();
+    window.addEventListener("resize", syncViewport);
+    return () => window.removeEventListener("resize", syncViewport);
+  }, []);
+
+  // Sync primary session changes & enforce self-split guard (without racing Swap)
+  useEffect(() => {
+    if (
+      pendingSwapRef.current &&
+      primarySessionId &&
+      primarySessionId === pendingSwapRef.current.expectedPrimaryId
+    ) {
+      const { nextSplitId } = pendingSwapRef.current;
+      pendingSwapRef.current = null;
+      applySplitSessionId(nextSplitId);
+      return;
+    }
+    const nextState = reduceSplitSessionState(
+      {
+        primarySessionId: primarySessionIdRef.current,
+        splitSessionId: splitSessionIdRef.current,
+        activePane: activeSplitPaneRef.current,
+      },
+      { type: "sync_primary", primarySessionId },
+    );
+    if (nextState.splitSessionId !== splitSessionIdRef.current) {
+      applySplitSessionId(nextState.splitSessionId);
+    }
+    if (nextState.activePane !== activeSplitPaneRef.current) {
+      setActiveSplitPane(nextState.activePane);
+    }
+  }, [primarySessionId, applySplitSessionId]);
+
+  const handleOpenSplit = useCallback(
+    (targetSessionId: string) => {
+      const nextState = reduceSplitSessionState(
+        {
+          primarySessionId: primarySessionIdRef.current,
+          splitSessionId: splitSessionIdRef.current,
+          activePane: activeSplitPaneRef.current,
+        },
+        { type: "open", sessionId: targetSessionId },
+      );
+      if (nextState.splitSessionId && nextState.splitSessionId !== splitSessionIdRef.current) {
+        applySplitSessionId(nextState.splitSessionId);
+      }
+      setActiveSplitPane(nextState.activePane);
+    },
+    [applySplitSessionId],
+  );
+
+  const handleCloseSplit = useCallback(() => {
+    pendingSwapRef.current = null;
+    const nextState = reduceSplitSessionState(
+      {
+        primarySessionId: primarySessionIdRef.current,
+        splitSessionId: splitSessionIdRef.current,
+        activePane: activeSplitPaneRef.current,
+      },
+      { type: "close" },
+    );
+    if (nextState.splitSessionId !== splitSessionIdRef.current) {
+      applySplitSessionId(null);
+    }
+    setActiveSplitPane(nextState.activePane);
+  }, [applySplitSessionId]);
+
+  // Listen for lightweight window custom events so sidebar / cards work without touching App.tsx
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onOpenEvent = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ sessionId?: string }>).detail;
+      const sid = detail?.sessionId?.trim();
+      if (!sid) return;
+      handleOpenSplit(sid);
+    };
+    const onCloseEvent = () => {
+      handleCloseSplit();
+    };
+    window.addEventListener(OPEN_SPLIT_SESSION_EVENT, onOpenEvent);
+    window.addEventListener(CLOSE_SPLIT_SESSION_EVENT, onCloseEvent);
+    return () => {
+      window.removeEventListener(OPEN_SPLIT_SESSION_EVENT, onOpenEvent);
+      window.removeEventListener(CLOSE_SPLIT_SESSION_EVENT, onCloseEvent);
+    };
+  }, [handleOpenSplit, handleCloseSplit]);
+
+  const splitSession = useMemo(() => {
+    if (!rawSplitSessionId || !primarySessionId || rawSplitSessionId === primarySessionId) {
+      return null;
+    }
+    return sessions.find((s) => s.id === rawSplitSessionId) ?? null;
+  }, [rawSplitSessionId, primarySessionId, sessions]);
+
+  // Clear stale split ID if the secondary session was deleted from the session list
+  useEffect(() => {
+    if (rawSplitSessionId && primarySessionId && rawSplitSessionId !== primarySessionId && !splitSession) {
+      applySplitSessionId(null);
+      setActiveSplitPane("primary");
+    }
+  }, [rawSplitSessionId, primarySessionId, splitSession, applySplitSessionId]);
+
+  const isSplitActive = Boolean(
+    route.kind === "session" &&
+      activeSession &&
+      splitSession &&
+      !isMobileViewport &&
+      viewportAllowsSplit,
+  );
+  const isSplitActiveRef = useRef(isSplitActive);
+  isSplitActiveRef.current = isSplitActive;
+
+  // Shift+Escape closes split view cleanly without clobbering Inspector or Radix Escape handlers
+  useEffect(() => {
+    if (!isSplitActive || typeof window === "undefined") return undefined;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCloseSplit();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isSplitActive, handleCloseSplit]);
+
+  const handleSwapSplitPanes = useCallback(() => {
+    if (!activeSession || !splitSession || activeSession.id === splitSession.id) return;
+    const nextState = reduceSplitSessionState(
+      {
+        primarySessionId: activeSession.id,
+        splitSessionId: splitSession.id,
+        activePane: activeSplitPaneRef.current,
+      },
+      { type: "swap" },
+    );
+    if (!nextState.primarySessionId || !nextState.splitSessionId) return;
+    const targetPrimaryId = nextState.primarySessionId;
+    const targetSplitId = nextState.splitSessionId;
+    pendingSwapRef.current = { expectedPrimaryId: targetPrimaryId, nextSplitId: targetSplitId };
+    setActiveSplitPane(nextState.activePane);
+    void onNavigateGuarded({ kind: "session", sessionId: targetPrimaryId }, { highlightTurnIndex: null }).then(
+      (ok) => {
+        if (ok) {
+          if (pendingSwapRef.current?.expectedPrimaryId === targetPrimaryId) {
+            pendingSwapRef.current = null;
+            applySplitSessionId(targetSplitId);
+          }
+        } else {
+          pendingSwapRef.current = null;
+        }
+      },
+    );
+  }, [activeSession, splitSession, onNavigateGuarded, applySplitSessionId]);
+
+  const handlePromoteSplitToPrimary = useCallback(() => {
+    if (!splitSession) return;
+    const nextState = reduceSplitSessionState(
+      {
+        primarySessionId: primarySessionIdRef.current,
+        splitSessionId: splitSession.id,
+        activePane: activeSplitPaneRef.current,
+      },
+      { type: "promote" },
+    );
+    if (!nextState.primarySessionId) return;
+    const promotedId = nextState.primarySessionId;
+    pendingSwapRef.current = null;
+    void onNavigateGuarded({ kind: "session", sessionId: promotedId }, { highlightTurnIndex: null }).then(
+      (ok) => {
+        if (ok) {
+          applySplitSessionId(null);
+          setActiveSplitPane("primary");
+        }
+      },
+    );
+  }, [splitSession, onNavigateGuarded, applySplitSessionId]);
+
+  const handleChangeSplitSession = useCallback(
+    (targetSessionId: string) => {
+      if (!targetSessionId) return;
+      if (primarySessionIdRef.current && targetSessionId === primarySessionIdRef.current) {
+        setActiveSplitPane("primary");
+        return;
+      }
+      handleOpenSplit(targetSessionId);
+    },
+    [handleOpenSplit],
+  );
+
+  // Stable ref-backed callbacks for ConversationStage so unrelated session streaming / WS deltas
+  // never force React.memo(ConversationStage) to re-render an idle conversation.
+  const latestStageHandlersRef = useRef({
+    setHighlightTurnIndex,
+    onNavigateGuarded,
+    setLastBotSubTab,
+    onOpenCreateWorkstream,
+    onNavigateAndCloseDrawer,
+    onRefreshSessions,
+    onRefreshWorkstreams,
+    onRefreshInbox,
+    onCreateSessionForBot,
+    onOpenInspector,
+    onOpenInspectorFile,
+    onConsumeLiveRollover,
+  });
+  latestStageHandlersRef.current = {
+    setHighlightTurnIndex,
+    onNavigateGuarded,
+    setLastBotSubTab,
+    onOpenCreateWorkstream,
+    onNavigateAndCloseDrawer,
+    onRefreshSessions,
+    onRefreshWorkstreams,
+    onRefreshInbox,
+    onCreateSessionForBot,
+    onOpenInspector,
+    onOpenInspectorFile,
+    onConsumeLiveRollover,
+  };
+
+  const handleStageClearHighlightTurn = useCallback(
+    () => latestStageHandlersRef.current.setHighlightTurnIndex(null),
+    [],
+  );
+  const handleStageOpenBot = useCallback((bid: string, subTab?: BotHubSubTab) => {
+    const targetTab = subTab ?? "chats";
+    void latestStageHandlersRef.current
+      .onNavigateGuarded({ kind: "bot", botId: bid, subTab: targetTab })
+      .then((ok) => {
+        if (ok) latestStageHandlersRef.current.setLastBotSubTab(targetTab);
+      });
+  }, []);
+  const handleStageOpenSession = useCallback((sid: string) => {
+    void latestStageHandlersRef.current.onNavigateGuarded(
+      { kind: "session", sessionId: sid },
+      { highlightTurnIndex: null },
+    );
+  }, []);
+  const handleStageOpenWorkstream = useCallback((wid: string) => {
+    void latestStageHandlersRef.current.onNavigateGuarded(
+      { kind: "workstream", workstreamId: wid },
+      { highlightTurnIndex: null },
+    );
+  }, []);
+  const handleStagePromoteToWorkstream = useCallback((sess: SessionSummary) => {
+    latestStageHandlersRef.current.onOpenCreateWorkstream(sess);
+  }, []);
+  const handleStageOpenBrowserTakeover = useCallback(
+    (params: Parameters<NonNullable<Parameters<typeof ConversationStage>[0]["onOpenBrowserTakeover"]>>[0]) =>
+      latestStageHandlersRef.current.onNavigateAndCloseDrawer({ kind: "browser", ...params }),
+    [],
+  );
+  const handleStageRefresh = useCallback(() => {
+    void latestStageHandlersRef.current.onRefreshSessions();
+    void latestStageHandlersRef.current.onRefreshWorkstreams();
+    void latestStageHandlersRef.current.onRefreshInbox();
+  }, []);
+  const handleStageCreateNewSessionForBot = useCallback((bid: string) => {
+    void latestStageHandlersRef.current.onCreateSessionForBot(bid);
+  }, []);
+  const handleStageOpenInspector = useCallback(
+    (tab: InspectorTab, ctx?: InspectorOpenContext) =>
+      latestStageHandlersRef.current.onOpenInspector(tab, ctx),
+    [],
+  );
+  const handleStageOpenFile = useCallback(
+    (filePath: string) => latestStageHandlersRef.current.onOpenInspectorFile(filePath),
+    [],
+  );
+  const handleStageConsumeLiveRollover = useCallback(
+    () => latestStageHandlersRef.current.onConsumeLiveRollover(),
+    [],
+  );
+
+  const stagePendingApprovals = inbox?.pendingApprovals ?? EMPTY_PENDING_APPROVALS;
+  const stagePendingTakeovers = inbox?.pendingTakeovers ?? EMPTY_PENDING_TAKEOVERS;
+  const stagePendingDecisions = inbox?.pendingDecisions ?? EMPTY_PENDING_DECISIONS;
+  const stagePendingDrafts = inbox?.pendingDrafts ?? EMPTY_PENDING_DRAFTS;
 
   return (
     <main
@@ -244,7 +604,7 @@ export function CenterStage({
           {...macDragRegionProps(isMacOverlay)}
           style={{
             background: "var(--bg-sidebar)",
-            paddingLeft: isMacOverlay ? 78 : undefined,
+            paddingLeft: isMacOverlay && !isMacFullscreen ? 78 : undefined,
           }}
         >
           <button
@@ -336,13 +696,6 @@ export function CenterStage({
               void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
             }
             onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
-            onOpenTerminal={(target) =>
-              onOpenInspector("terminal", {
-                nodeId: target.nodeId,
-                terminalName: target.terminalName,
-                ...(target.cwd ? { worktreePath: target.cwd } : {}),
-              })
-            }
             onOpenNodes={() => void onNavigateGuarded({ kind: "nodes" })}
             onOpenObservatory={() => void onNavigateGuarded({ kind: "observatory" })}
             onCreateNewChat={
@@ -423,61 +776,148 @@ export function CenterStage({
         )}
 
         {route.kind === "session" && activeSession && (
-          <ConversationStage
-            key={activeLogicalLaneKey}
-            hubUrl={hubUrl}
-            theme={resolvedTheme}
-            session={activeSession}
-            bot={activeBot}
-            node={nodeById.get(activeSession.nodeId) ?? null}
-            project={activeProject}
-            bots={bots}
-            nodes={nodes}
-            workstreams={workstreams}
-            childSessions={childSessionsForActive}
-            liveText={liveTextBySession[activeSession.id] ?? ""}
-            liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
-            liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
-            liveRolloverEvent={liveRolloverEvent}
-            onConsumeLiveRollover={onConsumeLiveRollover}
-            eventTick={eventTick}
-            lastEventSessionId={lastEventSessionId}
-            reconnectTick={reconnectTick}
-            highlightTurnIndex={highlightTurnIndex}
-            topBarLeftInset={centerTopBarLeftInset}
-            isMacOverlay={isMacOverlay}
-            inspectorOpen={inspectorOpen}
-            rolloverSegments={activeRolloverSegments}
-            pendingApprovals={inbox?.pendingApprovals ?? []}
-            pendingTakeovers={inbox?.pendingTakeovers ?? []}
-            pendingDecisions={inbox?.pendingDecisions ?? []}
-            pendingDrafts={inbox?.pendingDrafts ?? []}
-            allSessions={sessions}
-            onOpenFile={onOpenInspectorFile}
-            onClearHighlightTurn={() => setHighlightTurnIndex(null)}
-            onSeamlessSessionRollover={onSeamlessSessionRollover}
-            onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
-              const targetTab = subTab ?? "chats";
-              void onNavigateGuarded({ kind: "bot", botId: bid, subTab: targetTab }).then((ok) => {
-                if (ok) setLastBotSubTab(targetTab);
-              });
-            }}
-            onOpenSession={(sid: string) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onOpenWorkstream={(wid: string) =>
-              void onNavigateGuarded({ kind: "workstream", workstreamId: wid }, { highlightTurnIndex: null })
-            }
-            onPromoteToWorkstream={(sess: SessionSummary) => onOpenCreateWorkstream(sess)}
-            onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
-            onRefresh={() => {
-              void onRefreshSessions();
-              void onRefreshWorkstreams();
-              void onRefreshInbox();
-            }}
-            onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
-            onCreateNewSessionForBot={(bid: string) => void onCreateSessionForBot(bid)}
-          />
+          <Group
+            orientation="horizontal"
+            className="nous-split-group"
+            data-testid="center-split-group"
+            data-split-active={isSplitActive ? "true" : "false"}
+          >
+            <Panel
+              id="split-primary"
+              defaultSize={isSplitActive ? `${splitRatioPct}%` : undefined}
+              minSize="30%"
+              maxSize={isSplitActive ? "70%" : undefined}
+              onResize={(size) => {
+                if (isSplitActiveRef.current && size.asPercentage >= 28 && size.asPercentage <= 72) {
+                  setSplitRatioPct(Math.round(size.asPercentage));
+                  saveSplitPanelRatio(size.asPercentage);
+                }
+              }}
+            >
+              <div
+                className="nous-split-pane-shell"
+                data-testid="primary-session-pane"
+                data-pane="primary"
+                data-split-active={isSplitActive ? "true" : "false"}
+                data-pane-focused={isSplitActive && activeSplitPane === "primary" ? "true" : "false"}
+                onMouseDown={() => {
+                  if (isSplitActiveRef.current) setActiveSplitPane("primary");
+                }}
+                onFocusCapture={() => {
+                  if (isSplitActiveRef.current) setActiveSplitPane("primary");
+                }}
+              >
+                <ConversationStage
+                  key={activeLogicalLaneKey}
+                  hubUrl={hubUrl}
+                  theme={resolvedTheme}
+                  session={activeSession}
+                  bot={activeBot}
+                  node={nodeById.get(activeSession.nodeId) ?? null}
+                  project={activeProject}
+                  bots={bots}
+                  nodes={nodes}
+                  workstreams={workstreams}
+                  childSessions={childSessionsForActive}
+                  liveText={liveTextBySession[activeSession.id] ?? ""}
+                  liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
+                  liveDurableEvents={liveDurableEventsBySession?.[activeSession.id]}
+                  liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
+                  liveStreamRate={activeSession ? (liveStreamRateBySession?.[activeSession.id] ?? null) : null}
+                  liveRolloverEvent={liveRolloverEvent}
+                  onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                  eventTick={eventTick}
+                  lastEventSessionId={lastEventSessionId}
+                  reconnectTick={reconnectTick}
+                  highlightTurnIndex={highlightTurnIndex}
+                  topBarLeftInset={centerTopBarLeftInset}
+                  isMacOverlay={isMacOverlay}
+                  inspectorOpen={inspectorOpen}
+                  rolloverSegments={activeRolloverSegments}
+                  pendingApprovals={stagePendingApprovals}
+                  pendingTakeovers={stagePendingTakeovers}
+                  pendingDecisions={stagePendingDecisions}
+                  pendingDrafts={stagePendingDrafts}
+                  allSessions={sessions}
+                  onOpenFile={handleStageOpenFile}
+                  onClearHighlightTurn={handleStageClearHighlightTurn}
+                  onSeamlessSessionRollover={onSeamlessSessionRollover}
+                  onOpenBot={handleStageOpenBot}
+                  onOpenSession={handleStageOpenSession}
+                  onOpenWorkstream={handleStageOpenWorkstream}
+                  onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                  onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                  onRefresh={handleStageRefresh}
+                  onOpenInspector={handleStageOpenInspector}
+                  onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                />
+              </div>
+            </Panel>
+
+            {isSplitActive && splitSession && (
+              <>
+                <Separator
+                  className="nous-split-separator"
+                  data-testid="split-view-separator"
+                />
+                <Panel
+                  id="split-secondary"
+                  defaultSize={`${100 - splitRatioPct}%`}
+                  minSize="30%"
+                  maxSize="70%"
+                >
+                  <SplitSessionPane
+                    hubUrl={hubUrl}
+                    resolvedTheme={resolvedTheme}
+                    session={splitSession}
+                    focused={activeSplitPane === "secondary"}
+                    inspectorOpen={inspectorOpen}
+                    nodes={nodes}
+                    bots={bots}
+                    sessions={sessions}
+                    projects={projects}
+                    workstreams={workstreams}
+                    inbox={inbox}
+                    nodeById={nodeById}
+                    liveTextBySession={liveTextBySession}
+                    liveThinkingBySession={liveThinkingBySession}
+                    liveStepUsageBySession={liveStepUsageBySession}
+                    liveStreamRateBySession={liveStreamRateBySession}
+                    liveDurableEventsBySession={liveDurableEventsBySession}
+                    liveRolloverEvent={liveRolloverEvent}
+                    eventTick={eventTick}
+                    lastEventSessionId={lastEventSessionId}
+                    reconnectTick={reconnectTick}
+                    onFocusPane={() => setActiveSplitPane("secondary")}
+                    onSwapPanes={handleSwapSplitPanes}
+                    onPromoteToPrimary={handlePromoteSplitToPrimary}
+                    onCloseSplit={handleCloseSplit}
+                    onChangeSplitSession={handleChangeSplitSession}
+                    onOpenFile={onOpenInspectorFile}
+                    onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
+                      const targetTab = subTab ?? "chats";
+                      void onNavigateGuarded({ kind: "bot", botId: bid, subTab: targetTab }).then((ok) => {
+                        if (ok) setLastBotSubTab(targetTab);
+                      });
+                    }}
+                    onOpenWorkstream={(wid: string) =>
+                      void onNavigateGuarded({ kind: "workstream", workstreamId: wid }, { highlightTurnIndex: null })
+                    }
+                    onPromoteToWorkstream={(sess: SessionSummary) => onOpenCreateWorkstream(sess)}
+                    onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
+                    onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
+                    onCreateNewSessionForBot={(bid: string) => void onCreateSessionForBot(bid)}
+                    onRefresh={() => {
+                      void onRefreshSessions();
+                      void onRefreshWorkstreams();
+                      void onRefreshInbox();
+                    }}
+                    onConsumeLiveRollover={onConsumeLiveRollover}
+                  />
+                </Panel>
+              </>
+            )}
+          </Group>
         )}
 
         {route.kind === "session" && !activeSession && (
@@ -622,7 +1062,6 @@ export function CenterStage({
             projects={projects}
             isMacOverlay={isMacOverlay}
             topBarLeftInset={centerTopBarLeftInset}
-            onOpenTerminalForNode={(nid) => onOpenInspector("terminal", { nodeId: nid })}
             onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
             onRefreshNodes={onRefreshNodes}
           />

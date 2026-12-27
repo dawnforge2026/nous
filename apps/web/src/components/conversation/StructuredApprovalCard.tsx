@@ -1,12 +1,195 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, ShieldAlert } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, ShieldAlert } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/api.js";
 import type { TurnApprovalItem } from "../../lib/chat-stream.js";
+import { copyTextToClipboard } from "../../lib/platform.js";
 import { highlightApprovalCommandLines } from "./helpers.js";
 
+const GENERIC_SHELL_TITLE_PREFIX_RE =
+  /^(?:run\s+shell|execute|command|bash|sh|zsh|powershell|pwsh|cmd|shell)\s*[:：-]?\s*$/i;
+const LEADING_SHELL_TITLE_PREFIX_RE =
+  /^(?:run\s+shell|execute|command|bash|sh|zsh|powershell|pwsh|cmd|shell)\s*[:：]\s*/i;
+
 /**
- * Structured L2 Approval Card (PR-B-3 #5, P2, Wave A1):
- * - Risk tier badge (`高危必审` vs `常规审批`), `matchedRule` badge, and scoped `grantScopeHint`
+ * Returns true when `grantScopeHint` adds real scope specificity beyond `matchedRule`
+ * (e.g. branch, repo, path, appId, lane). Suppresses redundant badges where
+ * `grantScopeHint` merely repeats `matchedRule` or `rule:<matchedRule>`.
+ */
+export function shouldShowGrantScopeHint(
+  matchedRule: string | undefined | null,
+  grantScopeHint: string | undefined | null,
+): boolean {
+  const hint = grantScopeHint?.trim() ?? "";
+  if (!hint) return false;
+  const rule = matchedRule?.trim() ?? "";
+  if (!rule) return true;
+  const normHint = hint.toLowerCase();
+  const normRule = rule.toLowerCase();
+  if (normHint === normRule || normHint === `rule:${normRule}`) {
+    return false;
+  }
+  return true;
+}
+
+function defaultApprovalSummary(toolName: string): string {
+  return `请求执行敏感操作（${toolName}），请核对下方命令后确认`;
+}
+
+function stripOuterMarkdownFence(text: string): string {
+  const trimmed = text.trim();
+  const m = /^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n```$/.exec(trimmed);
+  return m ? m[1]!.trim() : trimmed;
+}
+
+/**
+ * Unifies `approval.summary` and `approval.commandPreview` / `approval.matchedSnippet` so:
+ * - When `commandPreview` was truncated (e.g. `.slice(0, 400)`) while `summary` carries the
+ *   full multi-line or long command, the fuller command is promoted into the single collapsible
+ *   line-numbered viewer and `summaryText` becomes a clean 1-line description (NEVER splitting
+ *   one script in half across plain text + code viewer!).
+ * - When `summary` is a clean human-readable description separate from the command, both are
+ *   preserved cleanly without duplication.
+ */
+export function resolveApprovalCardDisplay(approval: Pick<
+  TurnApprovalItem,
+  "toolName" | "summary" | "commandPreview" | "matchedSnippet"
+>): { summaryText: string; commandText: string } {
+  const fallbackSummary = defaultApprovalSummary(approval.toolName);
+  const rawCmd = (approval.commandPreview ?? approval.matchedSnippet ?? "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  const rawSummary = (approval.summary ?? "").replace(/\r\n/g, "\n").trim();
+  const cleanSummary = stripOuterMarkdownFence(rawSummary);
+  const snippet = (approval.matchedSnippet ?? "").replace(/\r\n/g, "\n").trim();
+
+  if (!rawCmd) {
+    return { summaryText: cleanSummary, commandText: "" };
+  }
+  if (!cleanSummary) {
+    return { summaryText: "", commandText: rawCmd };
+  }
+
+  // 1. Exact equality: show command once inside the code viewer
+  if (cleanSummary === rawCmd) {
+    return { summaryText: fallbackSummary, commandText: rawCmd };
+  }
+
+  // 2. `cleanSummary` contains `rawCmd` verbatim (covers both truncated 400-char commandPreview
+  //    prefixes and summaries embedding the full command with a leading prefix/preamble)
+  const rawIdx = cleanSummary.indexOf(rawCmd);
+  if (rawIdx >= 0) {
+    const rawBefore = cleanSummary.slice(0, rawIdx);
+    const rawAfter = cleanSummary.slice(rawIdx + rawCmd.length);
+    const trimmedAfter = rawAfter.trim();
+    const cleanedBefore = rawBefore
+      .replace(/[`'"]+$/g, "")
+      .replace(/[:：\-\s]+$/g, "")
+      .trim();
+    const isBeforeGenericOrEmpty =
+      !cleanedBefore || GENERIC_SHELL_TITLE_PREFIX_RE.test(cleanedBefore);
+
+    // If `rawCmd` matched mid-script (multiple lines precede it, e.g. `commandPreview` absent
+    // and `rawCmd` fell back to a mid-script `matchedSnippet`), keep the ENTIRE script!
+    if (cleanedBefore.includes("\n")) {
+      const fullScript = cleanSummary.replace(LEADING_SHELL_TITLE_PREFIX_RE, "").trim();
+      return {
+        summaryText: fallbackSummary,
+        commandText: fullScript || rawCmd,
+      };
+    }
+
+    // If substantial command text continues after `rawCmd` (e.g. 400-char truncated commandPreview),
+    // promote the ENTIRE command starting at `rawIdx` into the single code viewer!
+    if (trimmedAfter.length > 0) {
+      let fullCmd = cleanSummary.slice(rawIdx).trim();
+      if (rawBefore.trimEnd().endsWith("`") && fullCmd.endsWith("`")) {
+        fullCmd = fullCmd.slice(0, -1).trim();
+      }
+      const nextSummary =
+        !isBeforeGenericOrEmpty && !cleanedBefore.includes("\n")
+          ? cleanedBefore
+          : fallbackSummary;
+      return { summaryText: nextSummary, commandText: fullCmd };
+    }
+
+    // Nothing follows `rawCmd`; keep clean non-generic preamble if present
+    const nextSummary =
+      !isBeforeGenericOrEmpty && !cleanedBefore.includes("\n")
+        ? cleanedBefore
+        : fallbackSummary;
+    return { summaryText: nextSummary, commandText: rawCmd };
+  }
+
+  // 3. Partial / multi-line script overlap (e.g., `rawCmd` differs slightly from `cleanSummary`,
+  //    or `commandPreview` was absent and `rawCmd` fell back to mid-script `matchedSnippet`)
+  const summaryLines = cleanSummary.split("\n");
+  const isSummaryMultiline = summaryLines.length > 1;
+  const firstCmdLine = rawCmd.split("\n")[0]?.trim() ?? "";
+  const firstSnippetLine = snippet.split("\n")[0]?.trim() ?? "";
+  const rawCmdPrefix = rawCmd.length >= 48 ? rawCmd.slice(0, 48) : "";
+
+  const firstCmdIdx =
+    firstCmdLine.length >= 12 ? cleanSummary.indexOf(firstCmdLine) : -1;
+  const prefixIdx = rawCmdPrefix ? cleanSummary.indexOf(rawCmdPrefix) : -1;
+  const snippetIdx =
+    firstSnippetLine.length >= 8 ? cleanSummary.indexOf(firstSnippetLine) : -1;
+
+  const overlapsScript =
+    firstCmdIdx >= 0 ||
+    prefixIdx >= 0 ||
+    (isSummaryMultiline && snippetIdx >= 0);
+
+  if (overlapsScript) {
+    // Check if cleanSummary actually contains a fuller script than rawCmd
+    const rawCmdLineCount = rawCmd.split("\n").length;
+    const summaryIsFuller =
+      cleanSummary.length > rawCmd.length || summaryLines.length > rawCmdLineCount;
+
+    if (summaryIsFuller) {
+      // If a single non-code prose header line precedes the start of the script, preserve it
+      const anchorIdx = firstCmdIdx >= 0 ? firstCmdIdx : prefixIdx;
+      if (anchorIdx > 0) {
+        const before = cleanSummary
+          .slice(0, anchorIdx)
+          .replace(/[`'"]+$/g, "")
+          .replace(/[:：\-\s]+$/g, "")
+          .trim();
+        const candidateCmd = cleanSummary.slice(anchorIdx).trim();
+        const isGeneric = !before || GENERIC_SHELL_TITLE_PREFIX_RE.test(before);
+        if (!before.includes("\n")) {
+          return {
+            summaryText: isGeneric ? fallbackSummary : before,
+            commandText: candidateCmd,
+          };
+        }
+      }
+      // Otherwise the whole cleanSummary (minus any leading `Run shell:` label) IS the full script
+      const fullScript = cleanSummary.replace(LEADING_SHELL_TITLE_PREFIX_RE, "").trim();
+      return {
+        summaryText: fallbackSummary,
+        commandText: fullScript || rawCmd,
+      };
+    }
+
+    // `rawCmd` is already fuller than `cleanSummary`; strip overlapping command fragment from summary
+    const cutIdx = firstCmdIdx >= 0 ? firstCmdIdx : prefixIdx >= 0 ? prefixIdx : snippetIdx;
+    const before =
+      cutIdx > 0
+        ? cleanSummary.slice(0, cutIdx).replace(/[:：\-\s]+$/g, "").trim()
+        : "";
+    const isGeneric = !before || GENERIC_SHELL_TITLE_PREFIX_RE.test(before);
+    return {
+      summaryText: !isGeneric && !before.includes("\n") ? before : fallbackSummary,
+      commandText: rawCmd,
+    };
+  }
+
+  return { summaryText: cleanSummary, commandText: rawCmd };
+}
+
+/**
+ * Structured L2 Approval Card (PR-B-3 #5, P2, Wave A1, Wave 3.7):
+ * - Risk tier badge (`高危必审` vs `常规审批`), `matchedRule` badge, and non-redundant scoped `grantScopeHint`
  * - Syntax-highlighted monospace command viewer (collapsible > 10 lines) highlighting `matchedSnippet` line with `▶`
  * - Hard L2 (`denyAllowSession`) shows only `仅本次允许` + `拒绝`; Soft L2 adds `本会话允许同类（<rule>）` + `本任务树允许`
  */
@@ -21,6 +204,7 @@ export function StructuredApprovalCard({
 }) {
   const isPending = !approval.resolvedDecision && !isCancelled;
   const isHardL2 = Boolean(approval.denyAllowSession === true || approval.riskTier === "hard_l2");
+  const showScopeHint = shouldShowGrantScopeHint(approval.matchedRule, approval.grantScopeHint);
   const decisionLabel = isCancelled
     ? "已中止（失效）"
     : approval.resolvedDecision === "allow_once"
@@ -34,28 +218,10 @@ export function StructuredApprovalCard({
             : approval.resolvedDecision;
 
   const { summaryText, commandLines, highlightedLines, matchedLineSet, firstMatchedIdx } = useMemo(() => {
-    const rawCmd = (approval.commandPreview ?? approval.matchedSnippet ?? "").replace(/\r\n/g, "\n").trim();
-    let cleanSummary = (approval.summary ?? "").replace(/\r\n/g, "\n").trim();
+    const { summaryText: resolvedSummary, commandText } = resolveApprovalCardDisplay(approval);
 
-    // Remove duplicate command content embedded in summary so command is shown strictly once
-    if (rawCmd && cleanSummary) {
-      if (cleanSummary === rawCmd) {
-        cleanSummary = `请求执行高危操作（${approval.toolName}），请确认后放行。`;
-      } else if (cleanSummary.includes(rawCmd)) {
-        const stripped = cleanSummary.replace(rawCmd, "").replace(/[:：\-\s]+$/g, "").trim();
-        cleanSummary = stripped || `请求执行高危操作（${approval.toolName}），请确认后放行。`;
-      } else {
-        const firstCmdLine = rawCmd.split("\n")[0]?.trim() ?? "";
-        if (firstCmdLine.length >= 16 && cleanSummary.includes(firstCmdLine)) {
-          const idx = cleanSummary.indexOf(firstCmdLine);
-          const before = cleanSummary.slice(0, idx).replace(/[:：\-\s]+$/g, "").trim();
-          cleanSummary = before || `请求执行高危操作（${approval.toolName}），请确认后放行。`;
-        }
-      }
-    }
-
-    const lines = rawCmd ? rawCmd.split("\n") : [];
-    const highlighted = rawCmd ? highlightApprovalCommandLines(rawCmd, approval.toolName) : [];
+    const lines = commandText ? commandText.split("\n") : [];
+    const highlighted = commandText ? highlightApprovalCommandLines(commandText, approval.toolName) : [];
     const snippet = (approval.matchedSnippet ?? "").trim();
     const matched = new Set<number>();
     if (snippet && lines.length > 0) {
@@ -73,7 +239,7 @@ export function StructuredApprovalCard({
     }
     const firstMatched = matched.size > 0 ? Math.min(...matched) : -1;
     return {
-      summaryText: cleanSummary,
+      summaryText: resolvedSummary,
       commandLines: lines,
       highlightedLines: highlighted,
       matchedLineSet: matched,
@@ -83,23 +249,36 @@ export function StructuredApprovalCard({
 
   const isLongCommand = commandLines.length > 10;
   const [cmdExpanded, setCmdExpanded] = useState(!isLongCommand);
+  const [copiedBadgeKey, setCopiedBadgeKey] = useState<string | null>(null);
+
+  const handleCopyBadge = async (key: string, value: string) => {
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
+      setCopiedBadgeKey(key);
+      window.setTimeout(() => {
+        setCopiedBadgeKey((curr) => (curr === key ? null : curr));
+      }, 1400);
+    }
+  };
 
   const visibleRange = useMemo(() => {
     if (cmdExpanded || !isLongCommand) {
       return { start: 0, end: commandLines.length };
     }
-    // When collapsed, center window around matchedSnippet line so culprit line is immediately visible
+    // When collapsed, center an 8-line window around matchedSnippet line so culprit line is immediately visible
     if (firstMatchedIdx >= 0) {
-      const start = Math.max(0, firstMatchedIdx - 3);
-      const end = Math.min(commandLines.length, start + 8);
+      const tentativeStart = Math.max(0, firstMatchedIdx - 3);
+      const end = Math.min(commandLines.length, tentativeStart + 8);
+      const start = Math.max(0, end - 8);
       return { start, end };
     }
-    return { start: 0, end: 8 };
+    return { start: 0, end: Math.min(commandLines.length, 8) };
   }, [cmdExpanded, isLongCommand, commandLines.length, firstMatchedIdx]);
 
   return (
     <div
       data-testid="approval-card"
+      data-approval-id={approval.approvalId}
       data-cancelled={isCancelled ? "true" : "false"}
       style={{
         border: `1px solid ${isPending ? "var(--status-warn)" : "var(--border-hairline)"}`,
@@ -110,19 +289,44 @@ export function StructuredApprovalCard({
         display: "flex",
         flexDirection: "column",
         gap: 8,
+        minWidth: 0,
+        maxWidth: "100%",
+        overflow: "hidden",
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13, flexWrap: "wrap" }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          minWidth: 0,
+        }}
+      >
+        <span
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 7,
+            fontWeight: 600,
+            fontSize: 13,
+            flexWrap: "wrap",
+            minWidth: 0,
+            maxWidth: "100%",
+            flex: "1 1 220px",
+          }}
+        >
           <ShieldAlert
             size={15}
             color={isPending ? (isHardL2 ? "var(--status-danger)" : "var(--status-warn)") : "var(--text-muted)"}
             style={{ flexShrink: 0 }}
           />
-          <span>L2 人工审批 · {approval.toolName}</span>
+          <span style={{ overflowWrap: "anywhere" }}>L2 人工审批 · {approval.toolName}</span>
           <span
             className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}
             data-testid="approval-risk-tier"
+            style={{ flexShrink: 0 }}
             title={
               isHardL2
                 ? "高危必审（Hard L2）：不支持会话/任务树免审缓存，每次执行必须人工确认"
@@ -132,30 +336,95 @@ export function StructuredApprovalCard({
             {isHardL2 ? "高危必审" : "常规审批"}
           </span>
           {approval.matchedRule && (
-            <span className="ui-badge ui-badge-warn mono" title="命中的安全策略规则">
-              {approval.matchedRule}
-            </span>
+            <button
+              type="button"
+              className="ui-badge ui-badge-warn mono"
+              data-testid="approval-matched-rule"
+              title={`命中的安全策略规则（点击复制）：${approval.matchedRule}`}
+              aria-label={`复制安全策略规则 ${approval.matchedRule}`}
+              onClick={() => void handleCopyBadge("rule", approval.matchedRule!)}
+              style={{
+                maxWidth: "100%",
+                minWidth: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                overflow: "hidden",
+                cursor: "pointer",
+                border: "none",
+                verticalAlign: "middle",
+              }}
+            >
+              <span
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {approval.matchedRule}
+              </span>
+              {copiedBadgeKey === "rule" ? (
+                <Check size={10} style={{ flexShrink: 0 }} />
+              ) : (
+                <Copy size={10} style={{ flexShrink: 0, opacity: 0.72 }} />
+              )}
+            </button>
           )}
-          {approval.grantScopeHint && (
-            <span
+          {showScopeHint && approval.grantScopeHint && (
+            <button
+              type="button"
               className="ui-badge mono"
               data-testid="approval-scope-hint"
-              title="授权作用域提示"
-              style={{ fontSize: 10.5 }}
+              title={`授权作用域提示（点击复制）：${approval.grantScopeHint}`}
+              aria-label={`复制授权作用域提示 ${approval.grantScopeHint}`}
+              onClick={() => void handleCopyBadge("scope", approval.grantScopeHint!)}
+              style={{
+                fontSize: 10.5,
+                maxWidth: "100%",
+                minWidth: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                overflow: "hidden",
+                cursor: "pointer",
+                border: "none",
+                verticalAlign: "middle",
+              }}
             >
-              {approval.grantScopeHint}
-            </span>
+              <span
+                style={{
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {approval.grantScopeHint}
+              </span>
+              {copiedBadgeKey === "scope" ? (
+                <Check size={10} style={{ flexShrink: 0 }} />
+              ) : (
+                <Copy size={10} style={{ flexShrink: 0, opacity: 0.72 }} />
+              )}
+            </button>
           )}
         </span>
         {isPending ? (
-          <span className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`}>等待确认</span>
+          <span className={`ui-badge ${isHardL2 ? "ui-badge-danger" : "ui-badge-warn"}`} style={{ flexShrink: 0 }}>
+            等待确认
+          </span>
         ) : (
-          <span className="ui-badge">{decisionLabel}</span>
+          <span className="ui-badge" style={{ flexShrink: 0 }}>
+            {decisionLabel}
+          </span>
         )}
       </div>
 
       {summaryText && (
         <div
+          data-testid="approval-summary-text"
           style={{
             fontSize: 12.5,
             lineHeight: 1.55,
@@ -170,6 +439,9 @@ export function StructuredApprovalCard({
 
       {commandLines.length > 0 && (
         <div
+          data-testid="approval-command-viewer"
+          data-total-lines={commandLines.length}
+          data-expanded={cmdExpanded ? "true" : "false"}
           style={{
             borderRadius: 8,
             background: "var(--bg-surface)",
@@ -270,6 +542,7 @@ export function StructuredApprovalCard({
           {isLongCommand && (
             <button
               type="button"
+              data-testid="approval-command-toggle"
               onClick={() => setCmdExpanded((v) => !v)}
               style={{
                 width: "100%",
@@ -308,11 +581,19 @@ export function StructuredApprovalCard({
                 type="button"
                 className="ui-btn ui-btn-sm"
                 data-testid="approval-allow-session-btn"
+                title={
+                  approval.matchedRule
+                    ? `本会话允许同类（${approval.matchedRule}）`
+                    : "本会话允许同类"
+                }
+                style={{ maxWidth: "100%", overflow: "hidden" }}
                 onClick={() => onResolve(approval.approvalId, "allow_session")}
               >
-                {approval.matchedRule
-                  ? `本会话允许同类（${approval.matchedRule}）`
-                  : "本会话允许同类"}
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {approval.matchedRule
+                    ? `本会话允许同类（${approval.matchedRule}）`
+                    : "本会话允许同类"}
+                </span>
               </button>
               <button
                 type="button"

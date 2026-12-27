@@ -108,18 +108,200 @@ export function computeCacheHitPercent(inputTokens: number, cachedTokens: number
   return Math.max(0, Math.min(100, Math.round((cachedTokens / denominator) * 100)));
 }
 
+export interface ParsedQuotedChannelMessage {
+  header?: string;
+  title?: string;
+  subtitle?: string;
+  body: string;
+}
+
 export interface ParsedChannelMessage {
   isWrapped: boolean;
   channelLabel?: string;
   senderInfo?: string;
   body: string;
+  quotedMessage?: ParsedQuotedChannelMessage;
   bridgeContext?: string;
+}
+
+function stripRawCardTags(text: string): { title?: string; subtitle?: string; cleanBody: string } {
+  let title: string | undefined;
+  let subtitle: string | undefined;
+  const openTagRe = /<card\b([^>]*)>/gi;
+  const cleaned = text
+    .replace(openTagRe, (_full, attrs: string) => {
+      if (!title) {
+        const tMatch = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+        const val = (tMatch?.[1] ?? tMatch?.[2] ?? "").trim();
+        if (val) title = val;
+      }
+      if (!subtitle) {
+        const sMatch = /\bsubtitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+        const val = (sMatch?.[1] ?? sMatch?.[2] ?? "").trim();
+        if (val) subtitle = val;
+      }
+      return "";
+    })
+    .replace(/<\/card>/gi, "")
+    .replace(/^\s*(?:---+|\*\*\*+|───+)\s*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return {
+    ...(title ? { title } : {}),
+    ...(subtitle ? { subtitle } : {}),
+    cleanBody: cleaned,
+  };
+}
+
+function extractLeadingQuotedBlock(working: string): {
+  quotedMessage?: ParsedQuotedChannelMessage;
+  remainingBody: string;
+} {
+  const normalized = working.replace(/\r\n/g, "\n").trim();
+
+  // Case 1: Chinese channel-bridge quoted header `【...引用...】`
+  const quoteHeaderMatch = /^【([^】]*引用[^】]*)】\s*\n?/.exec(normalized);
+  if (quoteHeaderMatch) {
+    const header = quoteHeaderMatch[1]!.trim();
+    const afterHeader = normalized.slice(quoteHeaderMatch[0].length).trim();
+
+    // 1a. Embedded `<card ...>...</card>` inside quoted preamble
+    const lastCloseCardIdx = afterHeader.toLowerCase().lastIndexOf("</card>");
+    if (lastCloseCardIdx >= 0) {
+      const rawQuoted = afterHeader.slice(0, lastCloseCardIdx + "</card>".length);
+      let trailing = afterHeader
+        .slice(lastCloseCardIdx + "</card>".length)
+        .replace(/^\s*(?:---+|\*\*\*+|───+|===+)\s*(?:\n|$)/, "")
+        .replace(/^\s*(?:【(?:用户回复|当前消息|用户消息|回复内容|新消息)】|(?:用户回复|当前消息|回复内容|回复)[:：])\s*/, "")
+        .trim();
+      if (trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+
+    // 1b. Explicit separator `---` / `───` or `【用户回复】` / `【当前消息】`
+    const explicitReplyMarker =
+      /\n\s*(?:【(?:用户回复|当前消息|用户消息|回复内容|新消息)】|(?:用户回复|当前消息|回复内容)[:：])\s*/.exec(
+        afterHeader,
+      );
+    if (explicitReplyMarker && explicitReplyMarker.index > 0) {
+      const rawQuoted = afterHeader.slice(0, explicitReplyMarker.index).trim();
+      const trailing = afterHeader
+        .slice(explicitReplyMarker.index + explicitReplyMarker[0].length)
+        .trim();
+      if (trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+
+    const sepMatches = [...afterHeader.matchAll(/\n[ \t]*(?:---+|\*\*\*+|───+|===+)[ \t]*\n/g)];
+    if (sepMatches.length > 0) {
+      const lastSep = sepMatches[sepMatches.length - 1]!;
+      const rawQuoted = afterHeader.slice(0, lastSep.index!).trim();
+      const trailing = afterHeader.slice(lastSep.index! + lastSep[0].length).trim();
+      if (rawQuoted && trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+
+    // 1c. Blank-line separation between quoted block and trailing actual user reply
+    const doubleBreakIdx = afterHeader.lastIndexOf("\n\n");
+    if (doubleBreakIdx > 0) {
+      const rawQuoted = afterHeader.slice(0, doubleBreakIdx).trim();
+      const trailing = afterHeader.slice(doubleBreakIdx + 2).trim();
+      if (rawQuoted && trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header,
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+  }
+
+  // Case 2: Leading `<card ...>...</card>` block directly before the user's reply
+  if (/^<card\b/i.test(normalized)) {
+    const closeIdx = normalized.toLowerCase().lastIndexOf("</card>");
+    if (closeIdx > 0) {
+      const rawQuoted = normalized.slice(0, closeIdx + "</card>".length);
+      const trailing = normalized
+        .slice(closeIdx + "</card>".length)
+        .replace(/^\s*(?:---+|\*\*\*+|───+|===+)\s*(?:\n|$)/, "")
+        .trim();
+      if (trailing) {
+        const card = stripRawCardTags(rawQuoted);
+        return {
+          quotedMessage: {
+            header: "引用上一条消息",
+            ...(card.title ? { title: card.title } : {}),
+            ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+            body: card.cleanBody,
+          },
+          remainingBody: trailing,
+        };
+      }
+    }
+  }
+
+  // Case 3: ChannelGateway `> Quoted (sender): ...` prefix followed by user message
+  const gatewayQuoteMatch = /^>\s*Quoted\s*\(([^)]*)\):\s*(.+)\n+([\s\S]+)$/i.exec(normalized);
+  if (gatewayQuoteMatch) {
+    const sender = gatewayQuoteMatch[1]!.trim();
+    const quotedText = gatewayQuoteMatch[2]!.trim();
+    const trailing = gatewayQuoteMatch[3]!.trim();
+    if (trailing) {
+      const card = stripRawCardTags(quotedText);
+      return {
+        quotedMessage: {
+          header: sender ? `引用 ${sender} 的消息` : "引用上一条消息",
+          ...(card.title ? { title: card.title } : {}),
+          ...(card.subtitle ? { subtitle: card.subtitle } : {}),
+          body: card.cleanBody,
+        },
+        remainingBody: trailing,
+      };
+    }
+  }
+
+  return { remainingBody: working };
 }
 
 /**
  * Parses historical or bridged channel user messages such as:
- * `【来自主人飞书私聊 ...】\n<human text>\n（执行说明：...）`
- * into a clean human body, source badge label, and collapsible bridge context (P0-11).
+ * `【来自主人飞书私聊 ...】\n[turn:abc123]\n【引用的上一条消息】...\n<human text>\n（执行说明：...）`
+ * into a clean human body, optional collapsible quoted block, source badge label, and collapsible bridge context.
  */
 export function parseChannelMessage(rawText: string): ParsedChannelMessage {
   const trimmed = rawText.trim();
@@ -131,32 +313,52 @@ export function parseChannelMessage(rawText: string): ParsedChannelMessage {
   let senderInfo: string | undefined;
   let isWrapped = false;
 
-  // Strip optional leading [TIER:...] control prefix
-  const tierMatch = /^\[TIER:[^\]]+\]\s*/i.exec(working);
-  if (tierMatch) {
-    contextParts.push(tierMatch[0].trim());
-    working = working.slice(tierMatch[0].length).trimStart();
-    isWrapped = true;
-  }
-
-  // Match leading Chinese channel bridge header `【来自...】`
-  const headerMatch = /^【(来自[^】]{1,120})】\s*\r?\n?/.exec(working);
-  if (headerMatch) {
-    isWrapped = true;
-    const headerContent = headerMatch[1]!.trim();
-    contextParts.push(`【${headerContent}】`);
-    working = working.slice(headerMatch[0].length).trimStart();
-
-    if (/飞书/.test(headerContent)) {
-      channelLabel = /群/.test(headerContent) ? "飞书群聊" : "飞书私聊";
-    } else if (/telegram/i.test(headerContent)) {
-      channelLabel = "Telegram";
-    } else if (/webhook/i.test(headerContent)) {
-      channelLabel = "Webhook";
-    } else {
-      channelLabel = headerContent.replace(/^来自/, "").slice(0, 18).trim() || "外部通道";
+  // Strip repeated leading machine prefixes: `[TIER:*]`, `[turn:*]`, `[NON-OWNER READ-ONLY L0 CONTEXT ...]`
+  for (let i = 0; i < 6; i++) {
+    const tierMatch = /^\[TIER:[^\]]+\]\s*/i.exec(working);
+    if (tierMatch) {
+      contextParts.push(tierMatch[0].trim());
+      working = working.slice(tierMatch[0].length).trimStart();
+      isWrapped = true;
+      continue;
     }
-    senderInfo = headerContent;
+    const turnMatch = /^\[turn:[^\]]+\]\s*/i.exec(working);
+    if (turnMatch) {
+      contextParts.push(turnMatch[0].trim());
+      working = working.slice(turnMatch[0].length).trimStart();
+      isWrapped = true;
+      continue;
+    }
+    const nonOwnerMatch = /^\[NON-OWNER READ-ONLY L0 CONTEXT from ([^\]]+)\]\s*/i.exec(working);
+    if (nonOwnerMatch) {
+      contextParts.push(nonOwnerMatch[0].trim());
+      working = working.slice(nonOwnerMatch[0].length).trimStart();
+      channelLabel = channelLabel ?? `访客只读 · ${nonOwnerMatch[1]!.trim()}`;
+      senderInfo = senderInfo ?? nonOwnerMatch[1]!.trim();
+      isWrapped = true;
+      continue;
+    }
+    // Match leading Chinese channel bridge header `【来自...】`
+    const headerMatch = /^【(来自[^】]{1,120})】\s*\r?\n?/.exec(working);
+    if (headerMatch) {
+      isWrapped = true;
+      const headerContent = headerMatch[1]!.trim();
+      contextParts.push(`【${headerContent}】`);
+      working = working.slice(headerMatch[0].length).trimStart();
+
+      if (/飞书/.test(headerContent)) {
+        channelLabel = /群/.test(headerContent) ? "飞书群聊" : "飞书私聊";
+      } else if (/telegram/i.test(headerContent)) {
+        channelLabel = "Telegram";
+      } else if (/webhook/i.test(headerContent)) {
+        channelLabel = "Webhook";
+      } else {
+        channelLabel = headerContent.replace(/^来自/, "").slice(0, 18).trim() || "外部通道";
+      }
+      senderInfo = headerContent;
+      continue;
+    }
+    break;
   }
 
   // Extract trailing bridge execution instruction block `（执行说明：...）` or `(执行说明：...)`
@@ -169,20 +371,39 @@ export function parseChannelMessage(rawText: string): ParsedChannelMessage {
     working = working.slice(0, instrMatch.index).trimEnd();
   }
 
-  // Also strip optional "消息内容：" / "用户消息：" prefix immediately following bridge header
+  // Strip optional "消息内容：" / "用户消息：" prefix immediately following bridge header
   if (isWrapped) {
     working = working.replace(/^(?:消息内容|用户消息|正文)[:：]\s*/, "").trim();
+    // Strip any stray `[turn:...]` / `[TIER:...]` right after header/label
+    const nestedPrefix = /^\[(?:turn|TIER):[^\]]+\]\s*/i.exec(working);
+    if (nestedPrefix) {
+      contextParts.push(nestedPrefix[0].trim());
+      working = working.slice(nestedPrefix[0].length).trimStart();
+    }
   }
 
-  if (!isWrapped) {
+  // Extract leading quoted-reply block so the actual user instruction surfaces prominently FIRST
+  const { quotedMessage, remainingBody } = extractLeadingQuotedBlock(working);
+  if (quotedMessage) {
+    working = remainingBody;
+    // Strip any stray `[turn:...]` immediately preceding the actual reply after quote block
+    const postQuotePrefix = /^\[(?:turn|TIER):[^\]]+\]\s*/i.exec(working);
+    if (postQuotePrefix) {
+      contextParts.push(postQuotePrefix[0].trim());
+      working = working.slice(postQuotePrefix[0].length).trimStart();
+    }
+  }
+
+  if (!isWrapped && !quotedMessage) {
     return { isWrapped: false, body: rawText };
   }
 
   return {
-    isWrapped: true,
-    channelLabel: channelLabel ?? "通道桥接",
+    isWrapped,
+    ...(isWrapped ? { channelLabel: channelLabel ?? "通道桥接" } : {}),
     ...(senderInfo ? { senderInfo } : {}),
     body: working || trimmed,
+    ...(quotedMessage ? { quotedMessage } : {}),
     ...(contextParts.length > 0 ? { bridgeContext: contextParts.join("\n\n") } : {}),
   };
 }
@@ -254,10 +475,21 @@ export interface ExtractedOutboundDrafts {
 }
 
 const OUTBOUND_DRAFT_RE = /<!--\s*OUTBOUND_DRAFT\b([\s\S]*?)-->/g;
+const OUTBOUND_DRAFT_CODE_FENCE_OR_INLINE_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
+const PLACEHOLDER_DRAFT_RE =
+  /^(?:\.{2,}|…+|\{\s*(?:\.{2,}|…+)?\s*\}|\[\s*(?:\.{2,}|…+)?\s*\]|<\s*(?:\.{2,}|…+)?\s*>|tbd|todo|placeholder|none|null|n\/a|-+)$/i;
+
+function isPlaceholderDraftValue(val?: string): boolean {
+  if (!val) return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  return PLACEHOLDER_DRAFT_RE.test(trimmed);
+}
 
 /**
  * Extracts `<!-- OUTBOUND_DRAFT {...} -->` markers from assistant Markdown so they can be
  * rendered as clean, compact draft preview cards instead of raw HTML comments / JSON (P0-11).
+ * Ignores code spans/fenced code examples and bare placeholder payloads (e.g. `...` or `{}`).
  */
 export function extractOutboundDrafts(rawText: string): ExtractedOutboundDrafts {
   if (!rawText || !rawText.includes("OUTBOUND_DRAFT")) {
@@ -265,39 +497,70 @@ export function extractOutboundDrafts(rawText: string): ExtractedOutboundDrafts 
   }
 
   const drafts: OutboundDraftItem[] = [];
-  const cleanMarkdown = rawText
-    .replace(OUTBOUND_DRAFT_RE, (_full, innerRaw: string) => {
+  const processTextSegment = (segment: string): string =>
+    segment.replace(OUTBOUND_DRAFT_RE, (full, innerRaw: string) => {
       const inner = innerRaw.trim();
-      let data: Record<string, unknown> = {};
-      if (inner) {
-        try {
-          const parsed = JSON.parse(inner) as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            data = parsed as Record<string, unknown>;
-          } else {
-            data = { value: parsed };
-          }
-        } catch {
-          data = { raw: inner };
-        }
+      if (!inner || isPlaceholderDraftValue(inner)) {
+        return full;
       }
+
+      let data: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(inner) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          data = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON placeholder or prose explanation like `<!-- OUTBOUND_DRAFT ... -->`: ignore safely
+        return full;
+      }
+
+      if (!data) return full;
+
       const pickStr = (...keys: string[]): string | undefined => {
         for (const k of keys) {
-          const v = data[k];
-          if (typeof v === "string" && v.trim()) return v.trim();
+          const v = data![k];
+          if (typeof v === "string" && !isPlaceholderDraftValue(v)) return v.trim();
         }
         return undefined;
       };
+
+      const channel = pickStr("channel", "platform", "via");
+      const target = pickStr(
+        "target",
+        "to",
+        "recipient",
+        "chatName",
+        "chat_name",
+        "chatId",
+        "chat_id",
+        "receive_id",
+      );
+      const title = pickStr("title", "subject", "summary");
+      const content = pickStr("content", "text", "message", "body", "markdown", "raw");
+
+      // Require at least a real non-placeholder content/title, or a real target paired with meaningful data
+      const hasValidBody = Boolean(content || title);
+      if (!hasValidBody) {
+        return full;
+      }
+
       drafts.push({
         raw: inner,
-        channel: pickStr("channel", "platform", "via"),
-        target: pickStr("target", "to", "recipient", "chatName", "chat_name", "chatId", "chat_id", "receive_id"),
-        title: pickStr("title", "subject", "summary"),
-        content: pickStr("content", "text", "message", "body", "markdown", "raw"),
+        channel,
+        target,
+        title,
+        content,
         data,
       });
       return "";
-    })
+    });
+
+  // Preserve fenced code blocks and inline code spans verbatim so docs mentioning draft syntax never emit cards
+  const parts = rawText.split(OUTBOUND_DRAFT_CODE_FENCE_OR_INLINE_RE);
+  const cleanMarkdown = parts
+    .map((part, idx) => (idx % 2 === 1 ? part : processTextSegment(part)))
+    .join("")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
@@ -358,6 +621,8 @@ export interface TurnUsageSummary {
   cachedTokens: number;
   outputTokens: number;
   peakContextTokens?: number;
+  generationMs?: number;
+  ttftMs?: number;
 }
 
 export interface TurnApprovalItem {
@@ -469,6 +734,45 @@ export interface TurnNarrationSegment {
   phaseLabel?: string;
 }
 
+export type TurnSteerStatus = "queued" | "consumed" | "recovered";
+
+export interface TurnSteerItem {
+  eventId: string;
+  steerId?: string;
+  runId?: string;
+  mode?: string;
+  text: string;
+  artifacts?: UploadedArtifactRef[];
+  status: TurnSteerStatus;
+  consumedAt?: number;
+  recoveredAt?: number;
+  recoveredRunId?: string;
+  createdAt: number;
+}
+
+export interface TurnPolicyRejectionItem {
+  reason: string;
+  toolName?: string;
+  summary?: string;
+  matchedPath?: string;
+  timestamp?: number;
+}
+
+/**
+ * Maps machine-readable hard policy rejection reason codes to concise Chinese UI labels.
+ */
+export function formatPolicyRejectionLabel(reason: string): string {
+  switch (reason.trim().toLowerCase()) {
+    case "readonly_root_write_denied":
+      return "只读目录写保护拦截";
+    case "l0_write_denied":
+    case "l0_write_or_exec_denied":
+      return "L0 只读模式写入拦截";
+    default:
+      return "安全策略保护拦截";
+  }
+}
+
 export interface ConversationTurn {
   turnIndex: number;
   generation?: number;
@@ -480,12 +784,7 @@ export interface ConversationTurn {
     createdAt: number;
   };
   childReports: TurnChildReportItem[];
-  steers: Array<{
-    eventId: string;
-    text: string;
-    artifacts?: UploadedArtifactRef[];
-    createdAt: number;
-  }>;
+  steers: TurnSteerItem[];
   tools: ToolExecutionStep[];
   narrationSegments?: TurnNarrationSegment[];
   subagents?: NativeSubagentLane[];
@@ -502,6 +801,8 @@ export interface ConversationTurn {
     seq: number;
     finalText: string;
     artifacts?: UploadedArtifactRef[];
+    policyRejections?: TurnPolicyRejectionItem[];
+    stopReason?: string;
     createdAt: number;
   };
   error?: {
@@ -1312,16 +1613,73 @@ export function buildConversationTimeline(
         }
         break;
       }
+      case "user_steer":
       case "steer": {
         const rawArtifacts = Array.isArray(p.artifacts)
           ? (p.artifacts as UploadedArtifactRef[])
           : undefined;
+        const mode = typeof p.mode === "string" ? p.mode : undefined;
+        const steerId = typeof p.steerId === "string" && p.steerId.trim() ? p.steerId.trim() : undefined;
+        const runId = typeof p.runId === "string" && p.runId.trim() ? p.runId.trim() : undefined;
+        const status: TurnSteerStatus = mode === "native_steer" ? "consumed" : "queued";
         turn.steers.push({
           eventId: evt.eventId,
+          ...(steerId ? { steerId } : {}),
+          ...(runId ? { runId } : {}),
+          ...(mode ? { mode } : {}),
           text: String(p.text ?? ""),
           ...(rawArtifacts && rawArtifacts.length > 0 ? { artifacts: rawArtifacts } : {}),
+          status,
+          ...(status === "consumed" ? { consumedAt: evt.createdAt } : {}),
           createdAt: evt.createdAt,
         });
+        break;
+      }
+      case "steer_consumed": {
+        const consumedSteerId =
+          typeof p.steerId === "string" && p.steerId.trim() ? p.steerId.trim() : null;
+        const consumedRunId =
+          typeof p.runId === "string" && p.runId.trim() ? p.runId.trim() : null;
+        const consumedAt =
+          typeof p.consumedAt === "number" && Number.isFinite(p.consumedAt)
+            ? p.consumedAt
+            : evt.createdAt;
+        const match = consumedSteerId
+          ? turn.steers.find((s) => s.steerId === consumedSteerId && s.status === "queued")
+          : turn.steers.find(
+              (s) =>
+                s.status === "queued" &&
+                (!consumedRunId || !s.runId || s.runId === consumedRunId),
+            );
+        if (match) {
+          match.status = "consumed";
+          match.consumedAt = consumedAt;
+        }
+        break;
+      }
+      case "steer_recovered": {
+        const eventIds = Array.isArray(p.steerEventIds)
+          ? p.steerEventIds.filter((v): v is string => typeof v === "string")
+          : [];
+        const steerIds = Array.isArray(p.steerIds)
+          ? p.steerIds.filter((v): v is string => typeof v === "string")
+          : [];
+        const recoveredRunId =
+          typeof p.recoveredRunId === "string" && p.recoveredRunId.trim()
+            ? p.recoveredRunId.trim()
+            : undefined;
+        for (const t of turns.values()) {
+          for (const s of t.steers) {
+            if (
+              eventIds.includes(s.eventId) ||
+              (s.steerId && steerIds.includes(s.steerId))
+            ) {
+              s.status = "recovered";
+              s.recoveredAt = evt.createdAt;
+              if (recoveredRunId) s.recoveredRunId = recoveredRunId;
+            }
+          }
+        }
         break;
       }
       case "subagent_spawn": {
@@ -1703,11 +2061,52 @@ export function buildConversationTimeline(
             turn.narrationSegments = parsedSegments;
           }
         }
+        const parsedPolicyRejections: TurnPolicyRejectionItem[] = [];
+        if (Array.isArray(p.policyRejections)) {
+          for (const rawItem of p.policyRejections) {
+            if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+            const rec = rawItem as Record<string, unknown>;
+            const reason = typeof rec.reason === "string" ? rec.reason.trim() : "";
+            if (!reason) continue;
+            const toolName =
+              typeof rec.toolName === "string" && rec.toolName.trim()
+                ? rec.toolName.trim()
+                : undefined;
+            const summary =
+              typeof rec.summary === "string" && rec.summary.trim()
+                ? rec.summary.trim()
+                : undefined;
+            const matchedPath =
+              typeof rec.matchedPath === "string" && rec.matchedPath.trim()
+                ? rec.matchedPath.trim()
+                : undefined;
+            const timestamp =
+              typeof rec.timestamp === "number" && Number.isFinite(rec.timestamp)
+                ? rec.timestamp
+                : undefined;
+            parsedPolicyRejections.push({
+              reason,
+              ...(toolName ? { toolName } : {}),
+              ...(summary ? { summary } : {}),
+              ...(matchedPath ? { matchedPath } : {}),
+              ...(timestamp !== undefined ? { timestamp } : {}),
+            });
+            if (parsedPolicyRejections.length >= 10) break;
+          }
+        }
+        const stopReason =
+          typeof p.stopReason === "string" && p.stopReason.trim()
+            ? p.stopReason.trim()
+            : undefined;
         turn.assistantFinal = {
           eventId: evt.eventId,
           seq: evt.seq,
           finalText: String(p.finalText ?? ""),
           ...(rawArtifacts && rawArtifacts.length > 0 ? { artifacts: rawArtifacts } : {}),
+          ...(parsedPolicyRejections.length > 0
+            ? { policyRejections: parsedPolicyRejections }
+            : {}),
+          ...(stopReason ? { stopReason } : {}),
           createdAt: evt.createdAt,
         };
         if (typeof p.thinkingText === "string" && p.thinkingText.trim()) {
@@ -1724,6 +2123,13 @@ export function buildConversationTimeline(
           if (lane.status === "running") {
             lane.status = "done";
             lane.finishedAt = evt.createdAt;
+          }
+        }
+        // Any remaining queued steers on a turn that completed with assistant_final were drained
+        for (const st of turn.steers) {
+          if (st.status === "queued") {
+            st.status = "consumed";
+            st.consumedAt = evt.createdAt;
           }
         }
         break;
@@ -1748,6 +2154,12 @@ export function buildConversationTimeline(
           outputTokens: Number(p.outputTokens ?? 0),
           ...(typeof p.peakContextTokens === "number" && Number.isFinite(p.peakContextTokens)
             ? { peakContextTokens: p.peakContextTokens }
+            : {}),
+          ...(typeof p.generationMs === "number" && Number.isFinite(p.generationMs) && p.generationMs >= 0
+            ? { generationMs: Math.trunc(p.generationMs) }
+            : {}),
+          ...(typeof p.ttftMs === "number" && Number.isFinite(p.ttftMs) && p.ttftMs >= 0
+            ? { ttftMs: Math.trunc(p.ttftMs) }
             : {}),
         };
         break;
@@ -1946,6 +2358,13 @@ export interface PhasedTurnTimeline {
   finalPhaseAnchor: PhaseTimeAnchor | null;
 }
 
+export interface BuildPhasedChronologicalBlocksOptions {
+  /** True when the turn is actively streaming non-empty live assistant text before `assistantFinal` lands. */
+  isStreamingLiveText?: boolean;
+  /** Elapsed turn duration (ms) while streaming, preserving parity with the settled `>= 5_000ms` threshold. */
+  streamingElapsedMs?: number;
+}
+
 /**
  * Interleaves tool execution batches, phased narration segments, L2 approval cards,
  * browser takeover cards, and decision cards in strict chronological `seq` order while
@@ -1954,6 +2373,7 @@ export interface PhasedTurnTimeline {
 export function buildPhasedChronologicalBlocks(
   turn: ConversationTurn,
   turnEvents: readonly DurableEventRecord[],
+  opts?: BuildPhasedChronologicalBlocksOptions,
 ): PhasedTurnTimeline {
   const narrations = turn.narrationSegments ?? [];
   const takeovers = turn.takeovers ?? [];
@@ -2120,19 +2540,47 @@ export function buildPhasedChronologicalBlocks(
   }
   flushTools();
 
-  const turnDurationMs =
+  const settledFinalText = turn.assistantFinal?.finalText.trim() ?? "";
+  const settledHasArtifacts = Boolean(
+    turn.assistantFinal?.artifacts && turn.assistantFinal.artifacts.length > 0,
+  );
+  const hasSettledBody = Boolean(
+    turn.assistantFinal && (settledFinalText.length > 0 || settledHasArtifacts),
+  );
+  const isStreamingBody = Boolean(!turn.assistantFinal && opts?.isStreamingLiveText);
+
+  const settledDurationMs =
     turnStartAt && turn.assistantFinal?.createdAt
       ? Math.max(0, turn.assistantFinal.createdAt - turnStartAt)
       : 0;
+  let lastBlockEndedAt = 0;
+  for (const b of blocks) {
+    if (b.kind === "tools") {
+      const t = b.endedAt ?? b.startedAt ?? 0;
+      if (t > lastBlockEndedAt) lastBlockEndedAt = t;
+    } else if (b.kind === "narration") {
+      if (b.segment.createdAt > lastBlockEndedAt) lastBlockEndedAt = b.segment.createdAt;
+    }
+  }
+  const blockSpanMs =
+    turnStartAt && lastBlockEndedAt > turnStartAt ? lastBlockEndedAt - turnStartAt : 0;
+  const effectiveElapsedMs = hasSettledBody
+    ? settledDurationMs
+    : isStreamingBody
+      ? Math.max(0, opts?.streamingElapsedMs ?? 0, blockSpanMs)
+      : 0;
+
+  const qualifiesForFinalPhaseAnchor =
+    narrationCount > 0 ||
+    toolBurstCount >= 2 ||
+    (blocks.length >= 2 && turn.tools.length > 0) ||
+    (turn.tools.length >= 2 && effectiveElapsedMs >= 5_000);
+
   const shouldShowFinalPhaseAnchor = Boolean(
-    turn.assistantFinal &&
-      (narrationCount > 0 ||
-        toolBurstCount >= 2 ||
-        (blocks.length >= 2 && turn.tools.length > 0) ||
-        (turn.tools.length >= 2 && turnDurationMs >= 5_000)),
+    (hasSettledBody || isStreamingBody) && qualifiesForFinalPhaseAnchor,
   );
   const finalPhaseAnchor =
-    shouldShowFinalPhaseAnchor && turn.assistantFinal
+    shouldShowFinalPhaseAnchor && hasSettledBody && turn.assistantFinal
       ? formatPhaseTimeAnchor(turn.assistantFinal.createdAt, turnStartAt)
       : null;
 

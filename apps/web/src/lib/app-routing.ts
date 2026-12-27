@@ -266,6 +266,7 @@ export interface UiWsDurableEventClassification {
   scopes: UiWsRefreshScope[];
   incrementEventTick: boolean;
   incrementWorkstreamEventTick: boolean;
+  incrementCronEventTick?: boolean;
   workstreamId: string | null;
 }
 
@@ -344,6 +345,17 @@ export function classifyDurableWsEvent(event: {
       scopes: ["sessions", "observatory"],
       incrementEventTick: true,
       incrementWorkstreamEventTick: false,
+      incrementCronEventTick: true,
+      workstreamId: explicitWsId,
+    };
+  }
+  if (kind === "external_delegation_updated") {
+    return {
+      scopes: hasExplicitWsField
+        ? ["sessions", "workstreams", "observatory"]
+        : ["sessions", "observatory"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: hasExplicitWsField,
       workstreamId: explicitWsId,
     };
   }
@@ -431,7 +443,10 @@ export function classifyDurableWsEvent(event: {
     kind === "subagent_done" ||
     kind === "checkpoint" ||
     kind === "user_msg" ||
+    kind === "user_steer" ||
     kind === "steer" ||
+    kind === "steer_consumed" ||
+    kind === "steer_recovered" ||
     kind === "rollback" ||
     kind === "child_report" ||
     kind === "turn_done" ||

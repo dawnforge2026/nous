@@ -75,11 +75,14 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
           readOnlyRoots,
           req,
         });
-        expect(verdict, `expected hard reject (${policy}) for: ${req.title}`).toEqual({
+        expect(verdict, `expected hard reject (${policy}) for: ${req.title}`).toMatchObject({
           action: "reject",
           decision: "reject",
           reason: "readonly_root_write_denied",
         });
+        if (verdict.action === "reject") {
+          expect(verdict.matchedPath).toBeTruthy();
+        }
       }
     }
 
@@ -213,11 +216,14 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
         readOnlyRoots,
         req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
       });
-      expect(verdict, `expected hard reject for mutating command: ${tc.command}`).toEqual({
+      expect(verdict, `expected hard reject for mutating command: ${tc.command}`).toMatchObject({
         action: "reject",
         decision: "reject",
         reason: "readonly_root_write_denied",
       });
+      if (verdict.action === "reject") {
+        expect(verdict.matchedPath).toBeTruthy();
+      }
     }
   });
 

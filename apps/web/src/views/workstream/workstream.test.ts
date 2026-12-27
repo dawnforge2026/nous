@@ -761,8 +761,8 @@ describe("Workstream v2 helpers (PR-A-P0-3 & PR-B-2)", () => {
     expect(traceTabSource).toContain("↗ 在中间打开");
     expect(traceTabSource).not.toMatch(/nous-segmented-item[^"\n`]*\bactive\b/);
 
-    // 2. RightInspector 委派协作 v3 dual-mode topology & FinOps panel
-    expect(inspectorSource).toContain('label: "委派协作"');
+    // 2. RightInspector 协作 v3 dual-mode topology & FinOps panel (converged 5-tab bar)
+    expect(inspectorSource).toContain('label: "协作"');
     expect(inspectorSource).toContain("fetchTaskTrace");
     expect(inspectorSource).toContain("mergeLiveStepUsageIntoTrace");
     expect(inspectorSource).toContain("<TaskCollaborationGraph");

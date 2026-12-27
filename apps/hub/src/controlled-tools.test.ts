@@ -406,4 +406,152 @@ describe("@nous/hub ControlledToolGateway (MCP-over-ACP L2 isolation)", () => {
     gateway.dispose();
     coreDb.close();
   });
+
+  it("evaluates merged Node + Bot approvalRules.ruleOverrides for Soft L2 Hub tools while keeping Hard L2 immutable", async () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(coreDb, bus);
+
+    orch.upsertNode({
+      id: "n-ovr",
+      name: "NodeOvr",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: [], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [],
+    });
+
+    const bot = orch.createBot({
+      name: "OverrideBot",
+      defaultNodeId: "n-ovr",
+      defaultProvider: "mock",
+      defaultModel: "m1",
+      homeDir: "/tmp",
+      permissionPolicy: "L1",
+      approvalRules: {
+        ruleOverrides: {
+          "hub_tool:soft_action_tool:fast": "allow_l1",
+          "hub_tool:soft_action_tool:strict": "hard_l2",
+        },
+      },
+    });
+    const sess = orch.createSession({ botId: bot.id });
+
+    // Node-level ruleOverrides provides base fallback for bare tool name and tries to downgrade Hard L2
+    const gateway = new ControlledToolGateway(orch, bus, "hub-secret-ovr", 5000, undefined, (nodeId) =>
+      nodeId === "n-ovr"
+        ? {
+            safeCleanRoots: [],
+            protectedBranchPatterns: ["main"],
+            ruleOverrides: {
+              bare_soft_tool: "allow_l1",
+              "hub_tool:nous_channel_send": "allow_l1",
+            },
+          }
+        : undefined,
+    );
+
+    const calls: string[] = [];
+    gateway.registerTool(
+      {
+        name: "soft_action_tool",
+        description: "Soft L2 scoped tool",
+        level: "L2",
+        inputSchema: { type: "object", properties: { op: { type: "string" } } },
+      },
+      async (args) => {
+        calls.push(`soft:${String(args.op)}`);
+        return { ok: true, op: args.op };
+      },
+      (args) => ({
+        summary: `Run soft_action_tool(${String(args.op)})`,
+        matchedRule: `hub_tool:soft_action_tool:${String(args.op)}`,
+      }),
+      {
+        resolveLevel: (args) => ({
+          level: "L2",
+          approvalScopeKey: String(args.op),
+          denyAllowSession: false,
+        }),
+      },
+    );
+
+    gateway.registerTool(
+      {
+        name: "bare_soft_tool",
+        description: "Node-overridden Soft L2 tool",
+        level: "L2",
+        inputSchema: { type: "object", properties: {} },
+      },
+      async () => {
+        calls.push("bare");
+        return { ok: true };
+      },
+    );
+
+    gateway.registerTool(
+      {
+        name: "nous_channel_send",
+        description: "Immutable Hard L2 outbound send",
+        level: "L2",
+        inputSchema: { type: "object", properties: {} },
+      },
+      async () => {
+        calls.push("channel");
+        return { ok: true };
+      },
+    );
+
+    // 1. Exact matchedRule override `"allow_l1"` bypasses L2 approval
+    const fastRes = await gateway.invokeTool(sess.id, "soft_action_tool", { op: "fast" });
+    expect(fastRes.ok).toBe(true);
+    expect(fastRes.approvalId).toBeUndefined();
+    expect(orch.listPendingApprovals(10)).toHaveLength(0);
+
+    // 2. Node-level bare toolName override `"allow_l1"` also bypasses L2 approval
+    const bareRes = await gateway.invokeTool(sess.id, "bare_soft_tool", {});
+    expect(bareRes.ok).toBe(true);
+    expect(bareRes.approvalId).toBeUndefined();
+    expect(orch.listPendingApprovals(10)).toHaveLength(0);
+
+    // 3. Override `"hard_l2"` upgrades Soft L2 tool to `denyAllowSession: true` + `riskTier: "hard_l2"`
+    const strictPromise = gateway.invokeTool(sess.id, "soft_action_tool", { op: "strict" });
+    await new Promise((r) => setTimeout(r, 20));
+    const strictPending = orch.listPendingApprovals(10);
+    expect(strictPending).toHaveLength(1);
+    expect(strictPending[0]?.denyAllowSession).toBe(true);
+    expect(strictPending[0]?.riskTier).toBe("hard_l2");
+    orch.resolveApproval({
+      approvalId: strictPending[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "allow_once",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    expect((await strictPromise).ok).toBe(true);
+
+    // 4. Immutable Hard L2 (`nous_channel_send`) CANNOT be downgraded even with Node `ruleOverrides["hub_tool:nous_channel_send"] = "allow_l1"`!
+    const channelPromise = gateway.invokeTool(sess.id, "nous_channel_send", {});
+    await new Promise((r) => setTimeout(r, 20));
+    const channelPending = orch.listPendingApprovals(10);
+    expect(channelPending).toHaveLength(1);
+    expect(channelPending[0]?.toolName).toBe("nous_channel_send");
+    expect(channelPending[0]?.denyAllowSession).toBe(true);
+    expect(channelPending[0]?.riskTier).toBe("hard_l2");
+    orch.resolveApproval({
+      approvalId: channelPending[0]!.approvalId,
+      sessionId: sess.id,
+      decision: "reject",
+      resolvedBy: "owner",
+      dispatchToNode: false,
+    });
+    const channelRes = await channelPromise;
+    expect(channelRes.ok).toBe(false);
+    expect(channelRes.error).toContain("L2_APPROVAL_REJECTED");
+    expect(calls).toEqual(["soft:fast", "bare", "soft:strict"]);
+
+    gateway.dispose();
+    coreDb.close();
+  });
 });

@@ -199,6 +199,11 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
 
     await page.goto(`${crossOriginWebUrl}/#/settings`, { waitUntil: "domcontentloaded" });
 
+    // Switch to "Hub & Connections" section in UI v2 2-column Settings
+    const hubNav = page.getByTestId("settings-nav-hub");
+    await hubNav.waitFor({ state: "visible", timeout: 15_000 });
+    await hubNav.click();
+
     // Wait for Mobile Devices & Pairing panel to appear
     const panel = page.getByTestId("mobile-devices-panel");
     await panel.waitFor({ state: "visible", timeout: 15_000 });

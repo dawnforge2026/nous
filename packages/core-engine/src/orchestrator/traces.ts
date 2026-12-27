@@ -279,6 +279,9 @@ export class TraceService {
           botCount: 0,
           sessionCount: 0,
           delegationCount: 0,
+          ...(traceExternalDelegations.length > 0
+            ? { externalDelegationCount: traceExternalDelegations.length }
+            : {}),
           rolloverCount: 0,
           stepCount: 0,
           llmMs: 0,
@@ -1031,6 +1034,9 @@ export class TraceService {
         botCount: bots.length,
         sessionCount: traceSessions.length,
         delegationCount,
+        ...(traceExternalDelegations.length > 0
+          ? { externalDelegationCount: traceExternalDelegations.length }
+          : {}),
         rolloverCount: totalRollovers,
         stepCount: totalSteps,
         llmMs: totalLlmMs,

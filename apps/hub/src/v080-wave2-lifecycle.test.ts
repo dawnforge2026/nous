@@ -333,7 +333,8 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
     expect(rejectedOutcome.text).toContain("L2_APPROVAL_REJECTED");
     expect(launched).toHaveLength(0);
 
-    // Approving with `allow_session` runs `upgrade`, returns async_handoff, and STILL requires fresh L2 approval on subsequent call (`denyAllowSession: true`)!
+    // Approving with `allow_session` runs `upgrade`, returns async_handoff, and caches Soft L2 grant
+    // for the same action within the session (`denyAllowSession: false`)!
     const upgradePromise = callMcpTool(baseUrl, hub, maintSess.id, "nous_lifecycle_manage", {
       action: "upgrade",
       fromRelease: "v0.8.0",
@@ -345,6 +346,8 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
       pendingAppr2 = hub.orchestrator.listPendingApprovals(10);
     }
     expect(pendingAppr2).toHaveLength(1);
+    expect(pendingAppr2[0]?.denyAllowSession).toBe(false);
+    expect(pendingAppr2[0]?.riskTier).toBe("soft_l2");
     hub.orchestrator.resolveApproval({
       approvalId: pendingAppr2[0]!.approvalId,
       sessionId: maintSess.id,
@@ -367,10 +370,19 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
     expect(launched[0]?.reportSessionId).toBe(maintSess.id);
     expect(launched[0]?.fromRelease).toBe("v0.8.0");
 
-    // Verify a second `upgrade` STILL demands explicit L2 approval despite earlier `allow_session`!
-    const secondUpgrade = callMcpTool(baseUrl, hub, maintSess.id, "nous_lifecycle_manage", {
+    // A second `upgrade` in the same session reuses the cached Soft L2 `allow_session` grant cleanly
+    const secondUpgradeOutcome = await callMcpTool(baseUrl, hub, maintSess.id, "nous_lifecycle_manage", {
       action: "upgrade",
       fromRelease: "v0.8.1",
+    });
+    expect(secondUpgradeOutcome.isError).toBe(false);
+    expect(launched).toHaveLength(2);
+    expect(launched[1]?.fromRelease).toBe("v0.8.1");
+
+    // Different action (`restart`) was NOT granted by `upgrade`'s scoped grant -> still asks Soft L2
+    const restartAgain = callMcpTool(baseUrl, hub, maintSess.id, "nous_lifecycle_manage", {
+      action: "restart",
+      target: "hub",
     });
     let pendingAppr3 = hub.orchestrator.listPendingApprovals(10);
     for (let i = 0; i < 30 && pendingAppr3.length === 0; i += 1) {
@@ -378,13 +390,64 @@ describe("@nous/hub v0.8.0 Wave 2 — Self-Lifecycle API, L2 MCP Guard & Post-Re
       pendingAppr3 = hub.orchestrator.listPendingApprovals(10);
     }
     expect(pendingAppr3).toHaveLength(1);
+    expect(pendingAppr3[0]?.matchedRule).toBe("hub_tool:nous_lifecycle_manage:restart");
+    expect(pendingAppr3[0]?.denyAllowSession).toBe(false);
     hub.orchestrator.resolveApproval({
       approvalId: pendingAppr3[0]!.approvalId,
       sessionId: maintSess.id,
       decision: "reject",
       resolvedBy: "owner",
     });
-    expect((await secondUpgrade).text).toContain("L2_APPROVAL_REJECTED");
+    expect((await restartAgain).text).toContain("L2_APPROVAL_REJECTED");
+
+    // 2e. Opted-in Bot with `ruleOverrides: { "hub_tool:nous_lifecycle_manage": "allow_l1" }` executes directly at L1!
+    const autoUpgradeBot = hub.orchestrator.createBot({
+      name: "MaintAutoUpgradeBot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5",
+      homeDir: dir,
+      permissionPolicy: "L1",
+      toolGroups: ["core", "lifecycle"],
+      approvalRules: {
+        ruleOverrides: {
+          "hub_tool:nous_lifecycle_manage": "allow_l1",
+        },
+      },
+    });
+    const autoUpgradeSess = hub.orchestrator.createSession({ botId: autoUpgradeBot.id });
+    const autoUpgradeOutcome = await callMcpTool(baseUrl, hub, autoUpgradeSess.id, "nous_lifecycle_manage", {
+      action: "upgrade",
+      fromRelease: "v0.9.1",
+      target: "all",
+    });
+    expect(autoUpgradeOutcome.isError).toBe(false);
+    expect(hub.orchestrator.listPendingApprovals(10)).toHaveLength(0);
+    expect(launched).toHaveLength(3);
+    expect(launched[2]?.fromRelease).toBe("v0.9.1");
+
+    // L0 session MUST STILL be hard-blocked even if its Bot has `ruleOverrides["hub_tool:nous_lifecycle_manage"] = "allow_l1"`!
+    const l0AutoBot = hub.orchestrator.createBot({
+      name: "MaintL0AutoBot",
+      defaultNodeId: "node-1",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5",
+      homeDir: dir,
+      permissionPolicy: "L0",
+      toolGroups: ["core", "lifecycle"],
+      approvalRules: {
+        ruleOverrides: {
+          "hub_tool:nous_lifecycle_manage": "allow_l1",
+        },
+      },
+    });
+    const l0AutoSess = hub.orchestrator.createSession({ botId: l0AutoBot.id });
+    const l0AutoRes = await callMcpTool(baseUrl, hub, l0AutoSess.id, "nous_lifecycle_manage", {
+      action: "upgrade",
+      fromRelease: "v0.9.1",
+    });
+    expect(l0AutoRes.isError).toBe(true);
+    expect(l0AutoRes.text).toContain("FORBIDDEN_BY_L0_POLICY");
 
     // 3. REST API endpoints enforce auth & validation
     expect(

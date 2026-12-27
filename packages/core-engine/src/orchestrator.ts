@@ -199,6 +199,7 @@ import {
   type PendingApprovalSummary,
   type PendingBrowserTakeoverFilter,
   type PendingChildReport,
+  type PendingSteerRecoveryRecord,
   type ReconcileSummary,
   type ReconcileTerminalStatusOptions,
   type ReconcileTerminalStatusResult,
@@ -214,6 +215,7 @@ import {
   type SubmitTurnParams,
   type SubmitTurnResult,
   type TerminalAttentionListFilter,
+  type UnconsumedSteerRecord,
 } from "./orchestrator/types.js";
 import { WorkstreamService } from "./orchestrator/workstreams.js";
 
@@ -355,6 +357,7 @@ export class CoreOrchestrator {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
       collectDescendantSessionIds: (seedIds) => this.sessions.collectDescendantSessionIds(seedIds),
       deleteSessionIdsInTx: (sessionIds) => this.sessions.deleteSessionIdsInTx(sessionIds),
+      enqueueUnconsumedSteersForRecoveryInTx: (sessionId, opts) => this.turns.enqueueUnconsumedSteersForRecoveryInTx(sessionId, opts),
       getBot: (botId) => this.botsProjects.getBot(botId),
       getSession: (sessionId) => this.sessions.getSession(sessionId),
       mergeAffectedBatchParents: (entries) => this.delegations.mergeAffectedBatchParents(entries),
@@ -1253,11 +1256,63 @@ export class CoreOrchestrator {
     sessionId: string;
     runId: string;
     generation: number;
+    steerId?: string;
     text: string;
     mode: string;
     artifacts?: unknown[];
   }): DurableEventBroadcast | null {
     return this.turns.recordSteerEvent(params);
+  }
+
+  public findUnconsumedSteersForSession(
+    sessionId: string,
+    opts?: { runId?: string; includeAlreadyQueued?: boolean },
+  ): UnconsumedSteerRecord[] {
+    return this.turns.findUnconsumedSteersForSession(sessionId, opts);
+  }
+
+  public enqueueUnconsumedSteersForRecovery(
+    sessionId: string,
+    opts?: { runId?: string; now?: number },
+  ): PendingSteerRecoveryRecord[] {
+    return this.turns.enqueueUnconsumedSteersForRecovery(sessionId, opts);
+  }
+
+  public listPendingSteerRecoveries(sessionId: string): PendingSteerRecoveryRecord[] {
+    return this.turns.listPendingSteerRecoveries(sessionId);
+  }
+
+  public listSessionsWithPendingSteerRecoveries(): string[] {
+    return this.turns.listSessionsWithPendingSteerRecoveries();
+  }
+
+  public recoverStuckClaimingSteerRecoveries(): number {
+    return this.turns.recoverStuckClaimingSteerRecoveries();
+  }
+
+  public claimPendingSteerRecoveries(sessionId: string): PendingSteerRecoveryRecord[] {
+    return this.turns.claimPendingSteerRecoveries(sessionId);
+  }
+
+  public releaseClaimedSteerRecoveries(ids: readonly string[]): void {
+    this.turns.releaseClaimedSteerRecoveries(ids);
+  }
+
+  public markPendingSteerRecoveriesDispatched(
+    items: readonly PendingSteerRecoveryRecord[],
+    params: {
+      sessionId: string;
+      runId: string;
+      turnIndex?: number;
+      generation?: number;
+      now?: number;
+    },
+  ): DurableEventBroadcast | null {
+    return this.turns.markPendingSteerRecoveriesDispatched(items, params);
+  }
+
+  public transferPendingSteerRecoveries(fromSessionId: string, toSessionId: string): number {
+    return this.turns.transferPendingSteerRecoveries(fromSessionId, toSessionId);
   }
 
   public recordSessionErrorEvent(
@@ -1814,6 +1869,10 @@ export class CoreOrchestrator {
 
   public listUnconsumedLifecycleReports(limit = 50): PendingLifecycleReportRecord[] {
     return this.lifecycle.listUnconsumedLifecycleReports(limit);
+  }
+
+  public hasUnconsumedLifecycleReportForSession(sessionId: string): boolean {
+    return this.lifecycle.hasUnconsumedLifecycleReportForSession(sessionId);
   }
 
   public updatePendingLifecycleReport(

@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster } from "sonner";
 import { RefreshCw } from "lucide-react";
+import "./styles/desktop-chrome-v2.css";
 import {
   loadPanelSizePrefs,
   removeSavedHub,
@@ -35,12 +36,17 @@ import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
 import { CockpitSidebar, CollapsedSidebarRail } from "./components/layout/CockpitSidebar.js";
 import { NeedsYouDrawer } from "./components/layout/NeedsYouDrawer.js";
+import {
+  computeToastTopOffset,
+  DesktopChromeFrame,
+} from "./components/layout/WindowControls.js";
+import { useAppShellEvents } from "./hooks/useAppShellEvents.js";
 import { useCockpitNavigation } from "./hooks/useCockpitNavigation.js";
 import { useCockpitSessions } from "./hooks/useCockpitSessions.js";
 import { useCockpitShortcuts } from "./hooks/useCockpitShortcuts.js";
 import { useHubConnection } from "./hooks/useHubConnection.js";
 import { useHubWebSocket } from "./hooks/useHubWebSocket.js";
-import { useThemeAndViewport } from "./hooks/useThemeAndViewport.js";
+import { useMacFullscreen, useThemeAndViewport } from "./hooks/useThemeAndViewport.js";
 
 export type { InspectorOpenContext } from "./components/ConversationStage.js";
 export {
@@ -204,64 +210,60 @@ function AppShell() {
     workstreamDirtyRef: nav.workstreamDirtyRef,
   });
 
+  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
+
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
+  const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);
+  const hasCustomTitlebar = Boolean(conn.desktopInfo?.customTitlebar);
+  const hasMacVibrancy = Boolean(conn.desktopInfo?.macVibrancy);
+  const toastTopOffset = computeToastTopOffset(hasCustomTitlebar);
 
   // Booting splash
   if (conn.connState === "booting") {
     return (
-      <div
-        {...macDragRegionProps(isMacOverlay)}
-        style={{
-          height: "100%",
-          width: "100%",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 10,
-          background: "var(--bg-canvas)",
-          color: "var(--text-muted)",
-          fontSize: 13.5,
-        }}
-      >
-        <RefreshCw size={16} className="animate-spin" color="var(--accent-primary)" />
-        <span>正在连接 Nous Hub ({conn.hubUrl})...</span>
-      </div>
+      <DesktopChromeFrame customTitlebar={hasCustomTitlebar} macVibrancy={hasMacVibrancy} opaqueBackground>
+        <div
+          {...macDragRegionProps(isMacOverlay)}
+          style={{
+            flex: 1, minHeight: 0, width: "100%", display: "flex", alignItems: "center",
+            justifyContent: "center", gap: 10, background: "var(--bg-canvas)",
+            color: "var(--text-muted)", fontSize: 13.5,
+          }}
+        >
+          <RefreshCw size={16} className="animate-spin" color="var(--accent-primary)" />
+          <span>正在连接 Nous Hub ({conn.hubUrl})...</span>
+        </div>
+      </DesktopChromeFrame>
     );
   }
 
   // Clean Connect / Auth Onboarding Screen
   if (conn.connState === "auth_required" || conn.connState === "connection_error") {
     return (
-      <>
-        <Toaster
-          position="top-right"
-          offset={{ top: 56, right: 16 }}
-          theme={resolvedTheme}
-          richColors
-        />
-        <ConnectHubScreen
-          hubUrl={conn.hubUrl}
-          mode={conn.connState}
-          errorDetail={conn.connError}
-          connecting={conn.connecting}
-          theme={resolvedTheme}
-          isDesktop={isTauriDesktop()}
-          isMacOverlay={isMacOverlay}
-          isFirstTimeSetup={conn.isFirstTimeSetup}
-          localProfiles={conn.localProfiles}
-          savedHubs={conn.savedHubs}
-          onToggleTheme={toggleLightDarkTheme}
-          onChangeHubUrl={(u) => {
-            savePersistedHubUrl(u);
-            conn.setHubUrl(u);
-          }}
-          onSubmitAuth={conn.handleSubmitAuth}
-          onRetryConnection={conn.handleRetryConnection}
-          onConnectLocalProfile={conn.handleConnectLocalProfile}
-          onConnectSavedHub={conn.handleConnectSavedHub}
-          onRemoveSavedHub={(id) => conn.setSavedHubs(removeSavedHub(id))}
-        />
-      </>
+      <DesktopChromeFrame customTitlebar={hasCustomTitlebar} macVibrancy={hasMacVibrancy} opaqueBackground>
+        <Toaster position="top-right" offset={{ top: toastTopOffset, right: 16 }} theme={resolvedTheme} richColors />
+        <div style={{ flex: 1, minHeight: 0, width: "100%", overflow: "auto" }}>
+          <ConnectHubScreen
+            hubUrl={conn.hubUrl}
+            mode={conn.connState}
+            errorDetail={conn.connError}
+            connecting={conn.connecting}
+            theme={resolvedTheme}
+            isDesktop={isTauriDesktop()}
+            isMacOverlay={isMacOverlay}
+            isFirstTimeSetup={conn.isFirstTimeSetup}
+            localProfiles={conn.localProfiles}
+            savedHubs={conn.savedHubs}
+            onToggleTheme={toggleLightDarkTheme}
+            onChangeHubUrl={(u) => { savePersistedHubUrl(u); conn.setHubUrl(u); }}
+            onSubmitAuth={conn.handleSubmitAuth}
+            onRetryConnection={conn.handleRetryConnection}
+            onConnectLocalProfile={conn.handleConnectLocalProfile}
+            onConnectSavedHub={conn.handleConnectSavedHub}
+            onRemoveSavedHub={(id) => conn.setSavedHubs(removeSavedHub(id))}
+          />
+        </div>
+      </DesktopChromeFrame>
     );
   }
 
@@ -340,6 +342,7 @@ function AppShell() {
       themePref={themePref}
       resolvedTheme={resolvedTheme}
       isMacOverlay={isMacOverlay}
+      isMacFullscreen={isMacFullscreen}
       isMobileViewport={isMobileViewport}
       desktopInfo={conn.desktopInfo}
       localProfiles={conn.localProfiles}
@@ -376,6 +379,8 @@ function AppShell() {
       liveTextBySession={ws.liveTextBySession}
       liveThinkingBySession={ws.liveThinkingBySession}
       liveStepUsageBySession={ws.liveStepUsageBySession}
+      liveStreamRateBySession={ws.liveStreamRateBySession}
+      liveDurableEventsBySession={ws.liveDurableEventsBySession}
       liveRolloverEvent={ws.liveRolloverEvent}
       eventTick={ws.eventTick}
       takeoverEventTick={ws.takeoverEventTick}
@@ -460,10 +465,13 @@ function AppShell() {
       bots={conn.bots}
       workstreams={conn.workstreams}
       eventTick={ws.eventTick}
+      cronEventTick={ws.cronEventTick}
       sessionCheckpointTick={
         cockpit.activeSession ? (ws.sessionCheckpointTickBySession[cockpit.activeSession.id] ?? 0) : 0
       }
-      topBarLeftInset={isMacOverlay && (nav.inspectorMaximized || isMobileViewport) ? 78 : 0}
+      topBarLeftInset={
+        isMacOverlay && !isMacFullscreen && (nav.inspectorMaximized || isMobileViewport) ? 78 : 0
+      }
       isMacOverlay={isMacOverlay}
       childSessions={cockpit.childSessionsForActive}
       activeChildSessionId={nav.inspectorChildSessionId}
@@ -514,64 +522,55 @@ function AppShell() {
   );
 
   const collapsedSidebarRail = !isMobileViewport && sidebarHidden && !nav.inspectorMaximized && (
-    <CollapsedSidebarRail
-      isMacOverlay={isMacOverlay}
-      route={nav.route}
-      inboxBadgeCount={cockpit.inboxBadgeCount}
-      totalWorkstreamAttention={cockpit.totalWorkstreamAttention}
-      totalWorkstreamPendingApprovals={cockpit.totalWorkstreamPendingApprovals}
-      pendingTakeoverCount={cockpit.pendingTakeoverCount}
-      wsConnected={ws.wsConnected}
-      onlineNodes={ws.onlineNodes}
-      totalNodes={conn.nodes.length}
-      inspectorOpen={nav.inspectorOpen}
-      needsYouDrawerOpen={needsYouDrawerOpen && nav.route.kind !== "inbox"}
-      onOpenNeedsYouDrawer={() => setNeedsYouDrawerOpen((v) => !v)}
-      onExpandSidebar={() => setSidebarHidden(false)}
-      onOpenCmdk={() => setCmdkOpen(true)}
-      onNavigate={nav.navigateAndCloseDrawer}
-      onToggleInspector={cockpit.toggleInspectorSmart}
-    />
+    <div className="nous-vibrancy-sidebar-host" style={{ height: "100%", flexShrink: 0, display: "flex" }}>
+      <CollapsedSidebarRail
+        isMacOverlay={isMacOverlay}
+        route={nav.route}
+        inboxBadgeCount={cockpit.inboxBadgeCount}
+        totalWorkstreamAttention={cockpit.totalWorkstreamAttention}
+        totalWorkstreamPendingApprovals={cockpit.totalWorkstreamPendingApprovals}
+        pendingTakeoverCount={cockpit.pendingTakeoverCount}
+        wsConnected={ws.wsConnected}
+        onlineNodes={ws.onlineNodes}
+        totalNodes={conn.nodes.length}
+        inspectorOpen={nav.inspectorOpen}
+        needsYouDrawerOpen={needsYouDrawerOpen && nav.route.kind !== "inbox"}
+        onOpenNeedsYouDrawer={() => setNeedsYouDrawerOpen((v) => !v)}
+        onExpandSidebar={() => setSidebarHidden(false)}
+        onOpenCmdk={() => setCmdkOpen(true)}
+        onNavigate={nav.navigateAndCloseDrawer}
+        onToggleInspector={cockpit.toggleInspectorSmart}
+      />
+    </div>
   );
 
   return (
-    <div
-      style={{
-        height: "100%",
-        width: "100%",
-        overflow: "hidden",
-        position: "relative",
-        display: "flex",
-        flexDirection: "column",
-      }}
-    >
+    <DesktopChromeFrame customTitlebar={hasCustomTitlebar} macVibrancy={hasMacVibrancy}>
       {conn.switchingHub && (
         <div className="nous-hub-switch-bar" role="progressbar" aria-label="正在切换 Hub" />
       )}
-      <Toaster
-        position="top-right"
-        offset={{ top: 56, right: 16 }}
-        theme={resolvedTheme}
-        richColors
-      />
+      <Toaster position="top-right" offset={{ top: toastTopOffset, right: 16 }} theme={resolvedTheme} richColors />
 
       {/* Main Workbench Area */}
       <div style={{ flex: 1, minHeight: 0, width: "100%", display: "flex", overflow: "hidden", position: "relative" }}>
         {isMobileViewport ? (
-          <div style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column" }}>
-            {nav.inspectorOpen ? rightInspectorEl : centerStage}
+          <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", position: "relative" }}>
+            <div
+              aria-hidden={nav.inspectorOpen || undefined}
+              style={{ height: "100%", width: "100%", display: "flex", flexDirection: "column", visibility: nav.inspectorOpen ? "hidden" : "visible", pointerEvents: nav.inspectorOpen ? "none" : "auto" }}
+            >
+              {centerStage}
+            </div>
+            {nav.inspectorOpen && (
+              <div style={{ position: "absolute", inset: 0, zIndex: 20, background: "var(--bg-canvas)", display: "flex", flexDirection: "column" }}>
+                {rightInspectorEl}
+              </div>
+            )}
             {mobileDrawerOpen && (
               <div
-                style={{
-                  position: "fixed",
-                  inset: 0,
-                  zIndex: 50,
-                  background: "rgba(15, 23, 42, 0.42)",
-                  display: "flex",
-                }}
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) setMobileDrawerOpen(false);
-                }}
+                className="nous-mobile-drawer-backdrop"
+                style={{ position: "fixed", inset: 0, zIndex: 50, background: "rgba(15, 23, 42, 0.42)", display: "flex" }}
+                onClick={(e) => { if (e.target === e.currentTarget) setMobileDrawerOpen(false); }}
               >
                 <div style={{ width: "min(288px, 84vw)", height: "100%", boxShadow: "var(--shadow-md)" }}>
                   {sidebarContent}
@@ -581,61 +580,70 @@ function AppShell() {
           </div>
         ) : (
           <>
-            {collapsedSidebarRail}
-            <Group orientation="horizontal" style={{ height: "100%", flex: 1, minWidth: 0 }}>
-              {!sidebarHidden && !nav.inspectorMaximized && (
-                <>
-                  <Panel
-                    id="sidebar"
-                    defaultSize={Math.max(isMacOverlay ? 248 : 228, savedPanelSizes.sidebarPx ?? 256)}
-                    minSize={isMacOverlay ? 248 : 228}
-                    maxSize={360}
-                    onResize={(s) => {
-                      if (s.inPixels >= 224) {
-                        savePanelSizePrefs({ sidebarPx: Math.round(s.inPixels) });
-                      }
-                    }}
-                  >
-                    {sidebarContent}
-                  </Panel>
-                  <Separator className="cockpit-separator" />
-                </>
-              )}
+            {/* Keep sidebar + CenterStage permanently mounted beneath maximized Inspector (zero DOM/scroll/blob reset) */}
+            <div
+              aria-hidden={nav.inspectorMaximized || undefined}
+              style={{ display: "flex", flex: 1, minWidth: 0, height: "100%", visibility: nav.inspectorMaximized ? "hidden" : "visible", pointerEvents: nav.inspectorMaximized ? "none" : "auto" }}
+            >
+              {collapsedSidebarRail}
+              <Group orientation="horizontal" style={{ height: "100%", flex: 1, minWidth: 0 }}>
+                {!sidebarHidden && (
+                  <>
+                    <Panel
+                      id="sidebar"
+                      defaultSize={Math.max(isMacOverlay ? 248 : 228, savedPanelSizes.sidebarPx ?? 256)}
+                      minSize={isMacOverlay ? 248 : 228}
+                      maxSize={360}
+                      onResize={(s) => { if (s.inPixels >= 224) savePanelSizePrefs({ sidebarPx: Math.round(s.inPixels) }); }}
+                    >
+                      <div className="nous-vibrancy-sidebar-host" style={{ height: "100%", width: "100%" }}>
+                        {sidebarContent}
+                      </div>
+                    </Panel>
+                    <Separator className="cockpit-separator" />
+                  </>
+                )}
 
-              {!nav.inspectorMaximized && (
                 <Panel id="center" minSize={isNarrowDesktop ? 360 : 480}>
-                  {centerStage}
+                  <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
+                    {centerStage}
+                  </div>
                 </Panel>
-              )}
 
-              {/* Wide desktop (>= 1160px) docked Inspector panel */}
-              {nav.inspectorOpen && (!isNarrowDesktop || nav.inspectorMaximized) && (
-                <>
-                  {!nav.inspectorMaximized && <Separator className="cockpit-separator" />}
-                  <Panel
-                    id="inspector"
-                    defaultSize={nav.inspectorMaximized ? "100%" : (savedPanelSizes.inspectorPx ?? 460)}
-                    minSize={320}
-                    maxSize={nav.inspectorMaximized ? "100%" : "62%"}
-                    onResize={(s) => {
-                      if (!nav.inspectorMaximized && s.inPixels >= 320) {
-                        savePanelSizePrefs({ inspectorPx: Math.round(s.inPixels) });
-                      }
-                    }}
-                  >
-                    {rightInspectorEl}
-                  </Panel>
-                </>
-              )}
-            </Group>
+                {/* Wide desktop (>= 1160px) docked Inspector panel */}
+                {nav.inspectorOpen && !isNarrowDesktop && !nav.inspectorMaximized && (
+                  <>
+                    <Separator className="cockpit-separator" />
+                    <Panel
+                      id="inspector"
+                      defaultSize={savedPanelSizes.inspectorPx ?? 460}
+                      minSize={320}
+                      maxSize="62%"
+                      onResize={(s) => { if (s.inPixels >= 320) savePanelSizePrefs({ inspectorPx: Math.round(s.inPixels) }); }}
+                    >
+                      <div className="nous-vibrancy-canvas-host" style={{ height: "100%", width: "100%" }}>
+                        {rightInspectorEl}
+                      </div>
+                    </Panel>
+                  </>
+                )}
+              </Group>
+            </div>
 
-            {/* Narrow desktop (900px..1159px, e.g. 920×620 macOS min window) overlay Inspector drawer (P0-05) */}
+            {nav.inspectorOpen && nav.inspectorMaximized && (
+              <div
+                data-testid="inspector-maximized-layer"
+                className="nous-vibrancy-canvas-host"
+                style={{ position: "absolute", inset: 0, zIndex: 30, background: "var(--bg-canvas)", display: "flex", flexDirection: "column" }}
+              >
+                {rightInspectorEl}
+              </div>
+            )}
+
+            {/* Narrow desktop (900px..1159px) overlay Inspector drawer */}
             {nav.inspectorOpen && isNarrowDesktop && !nav.inspectorMaximized && (
               <>
-                <div
-                  className="nous-inspector-backdrop"
-                  onClick={nav.closeInspectorPanel}
-                />
+                <div className="nous-inspector-backdrop" onClick={nav.closeInspectorPanel} />
                 <div className="nous-inspector-overlay" role="dialog" aria-label="右侧检查器">
                   {rightInspectorEl}
                 </div>
@@ -652,43 +660,25 @@ function AppShell() {
         hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
         onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
         onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
-        onOpenTerminal={(t) => { setNeedsYouDrawerOpen(false); nav.openInspector("terminal", { nodeId: t.nodeId, terminalName: t.terminalName, ...(t.cwd ? { worktreePath: t.cwd } : {}) }); }}
         onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
         onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
       />
 
       <CockpitModals
-        hubUrl={conn.hubUrl}
-        resolvedTheme={resolvedTheme}
-        route={nav.route}
-        lastBotSubTab={nav.lastBotSubTab}
-        setLastBotSubTab={nav.setLastBotSubTab}
-        nodes={conn.nodes}
-        bots={conn.bots}
-        projects={conn.projects}
-        sessions={conn.sessions}
-        workstreams={conn.workstreams}
-        botById={cockpit.botById}
-        inboxBadgeCount={cockpit.inboxBadgeCount}
-        pendingTakeoverCount={cockpit.pendingTakeoverCount}
-        cmdkOpen={cmdkOpen}
-        setCmdkOpen={setCmdkOpen}
-        createBotOpen={createBotOpen}
-        setCreateBotOpen={setCreateBotOpen}
-        createProjectOpen={createProjectOpen}
-        setCreateProjectOpen={setCreateProjectOpen}
-        createWorkstreamOpen={createWorkstreamOpen}
-        setCreateWorkstreamOpen={setCreateWorkstreamOpen}
-        promoteSessionDraft={promoteSessionDraft}
-        setPromoteSessionDraft={setPromoteSessionDraft}
-        onNavigateGuarded={nav.navigateGuarded}
-        onNavigateAndCloseDrawer={nav.navigateAndCloseDrawer}
+        hubUrl={conn.hubUrl} resolvedTheme={resolvedTheme} route={nav.route}
+        lastBotSubTab={nav.lastBotSubTab} setLastBotSubTab={nav.setLastBotSubTab}
+        nodes={conn.nodes} bots={conn.bots} projects={conn.projects} sessions={conn.sessions} workstreams={conn.workstreams}
+        botById={cockpit.botById} inboxBadgeCount={cockpit.inboxBadgeCount} pendingTakeoverCount={cockpit.pendingTakeoverCount}
+        cmdkOpen={cmdkOpen} setCmdkOpen={setCmdkOpen}
+        createBotOpen={createBotOpen} setCreateBotOpen={setCreateBotOpen}
+        createProjectOpen={createProjectOpen} setCreateProjectOpen={setCreateProjectOpen}
+        createWorkstreamOpen={createWorkstreamOpen} setCreateWorkstreamOpen={setCreateWorkstreamOpen}
+        promoteSessionDraft={promoteSessionDraft} setPromoteSessionDraft={setPromoteSessionDraft}
+        onNavigateGuarded={nav.navigateGuarded} onNavigateAndCloseDrawer={nav.navigateAndCloseDrawer}
         onToggleTheme={toggleLightDarkTheme}
-        onRefreshBots={conn.refreshBots}
-        onRefreshProjects={conn.refreshProjects}
-        onRefreshSessions={conn.refreshSessions}
-        onRefreshWorkstreams={conn.refreshWorkstreams}
+        onRefreshBots={conn.refreshBots} onRefreshProjects={conn.refreshProjects}
+        onRefreshSessions={conn.refreshSessions} onRefreshWorkstreams={conn.refreshWorkstreams}
       />
-    </div>
+    </DesktopChromeFrame>
   );
 }

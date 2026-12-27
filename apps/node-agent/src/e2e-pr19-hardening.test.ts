@@ -757,6 +757,28 @@ describe("PR #19 (v0.7.1) Multi-Component E2E Hardening Suite (Hub + NodeAgent +
     expect(pngRes.headers.get("content-disposition")).toBe("inline");
     expect(pngRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(pngRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+
+    // 4. Safe inline video (video/quicktime) -> inline + Accept-Ranges + 206 Partial Content + 416 + ?download=1
+    const movBytes = new Uint8Array([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20]);
+    const movUp = await upload("video/quicktime", movBytes);
+    const movRangeRes = await fetch(movUp.downloadUrl, { headers: { range: "bytes=0-3" } });
+    expect(movRangeRes.status).toBe(206);
+    expect(movRangeRes.headers.get("content-type")).toBe("video/quicktime");
+    expect(movRangeRes.headers.get("content-disposition")).toBe("inline");
+    expect(movRangeRes.headers.get("accept-ranges")).toBe("bytes");
+    expect(movRangeRes.headers.get("content-range")).toBe("bytes 0-3/12");
+    expect(movRangeRes.headers.get("content-length")).toBe("4");
+    expect(movRangeRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(movRangeRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(new Uint8Array(await movRangeRes.arrayBuffer())).toEqual(movBytes.subarray(0, 4));
+
+    const movOobRes = await fetch(movUp.downloadUrl, { headers: { range: "bytes=100-200" } });
+    expect(movOobRes.status).toBe(416);
+    expect(movOobRes.headers.get("content-range")).toBe("bytes */12");
+
+    const movDlRes = await fetch(`${movUp.downloadUrl}&download=1&filename=recording.mov`);
+    expect(movDlRes.status).toBe(200);
+    expect(movDlRes.headers.get("content-disposition")).toBe('attachment; filename="recording.mov"');
   }, 20_000);
 
   it("[BE-P0-5] enforces strict L0 MCP data isolation end-to-end across NodeAgent + ACP -> Hub MCP-over-ACP", async () => {

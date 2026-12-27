@@ -944,6 +944,14 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
               app: { appId, pid: 0, sensitiveCategory: "none" },
             } satisfies DesktopCuaPreflightResult;
           }
+          if (appId === "com.apple.Terminal") {
+            return {
+              allowed: true,
+              policyDecision: "require_l2",
+              denyAllowSession: true,
+              app: { appId, pid: 0, sensitiveCategory: "terminal" },
+            } satisfies DesktopCuaPreflightResult;
+          }
         }
         if (method === "computer.action") {
           return {
@@ -1067,6 +1075,69 @@ describe("v0.7.4 Part D Hub: Desktop CUA MCP Tools, Async Per-App L2, Transport 
     expect(escalatedRejected.text).toContain("L2_APPROVAL_REJECTED");
     expect(seenApprovals).toHaveLength(2);
     expect(calls.filter((c) => c.method === "computer.action")).toHaveLength(actionCountBeforeReject);
+
+    // 7. Benign unlisted `nous_computer_launch_app` escalates as Soft L2 (`denyAllowSession: false`),
+    // so `allow_session` caches subsequent launches AND Bot `ruleOverrides["hub_tool:nous_computer_launch_app"] = "allow_l1"` works,
+    // while sensitive apps (Terminal) remain strictly Hard L2 (`denyAllowSession: true`)!
+    nextDecision = "allow_session";
+    const allowSessLaunch = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
+      appId: "org.gnome.Calculator.desktop",
+    });
+    expect(allowSessLaunch.isError).toBe(false);
+    expect(seenApprovals).toHaveLength(3);
+    const cachedLaunch = await callMcpTool(baseUrl, hub, sessionId, "nous_computer_launch_app", {
+      appId: "org.gnome.Calculator.desktop",
+    });
+    expect(cachedLaunch.isError).toBe(false);
+    expect(seenApprovals).toHaveLength(3); // Reused Soft L2 allow_session grant
+
+    const autoLaunchBot = hub.orchestrator.createBot({
+      name: "AutoLaunchBot",
+      defaultNodeId: "node-cua-launch",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-model",
+      homeDir: workspaceDir,
+      permissionPolicy: "L1",
+      toolGroups: ["core", "computer"],
+      approvalRules: {
+        ruleOverrides: {
+          "hub_tool:nous_computer_launch_app": "allow_l1",
+        },
+      },
+    });
+    const autoLaunchSess = hub.orchestrator.createSession({ botId: autoLaunchBot.id });
+    const autoLaunchOk = await callMcpTool(baseUrl, hub, autoLaunchSess.id, "nous_computer_launch_app", {
+      appId: "org.gnome.Calculator.desktop",
+    });
+    expect(autoLaunchOk.isError).toBe(false);
+    expect(hub.orchestrator.listPendingApprovals(10)).toHaveLength(0);
+
+    // Sensitive app (Terminal) MUST STILL require Hard L2 even with `ruleOverrides["hub_tool:nous_computer_launch_app"] = "allow_l1"`!
+    const termPendingSeen: Array<{ approvalId: string; denyAllowSession?: boolean; riskTier?: string }> = [];
+    const unsubAuto = hub.eventBus.onDurable((evt) => {
+      if (evt.kind === "approval_req" && evt.sessionId === autoLaunchSess.id) {
+        const p = evt.payload as { approvalId: string; denyAllowSession?: boolean; riskTier?: string };
+        termPendingSeen.push(p);
+        queueMicrotask(() => {
+          hub.orchestrator.resolveApproval({
+            approvalId: p.approvalId,
+            sessionId: autoLaunchSess.id,
+            decision: "reject",
+            resolvedBy: "owner",
+            dispatchToNode: false,
+          });
+        });
+      }
+    });
+    cleanups.push(unsubAuto);
+    const termBlocked = await callMcpTool(baseUrl, hub, autoLaunchSess.id, "nous_computer_launch_app", {
+      appId: "com.apple.Terminal",
+    });
+    expect(termBlocked.isError).toBe(true);
+    expect(termBlocked.text).toContain("L2_APPROVAL_REJECTED");
+    expect(termPendingSeen).toHaveLength(1);
+    expect(termPendingSeen[0]?.denyAllowSession).toBe(true);
+    expect(termPendingSeen[0]?.riskTier).toBe("hard_l2");
   });
 
   it("[type_text Redaction] redacts raw text from L2 approval summaries, approval_req.rawInput, tool_start.input SQLite events, and error messages", async () => {

@@ -6,7 +6,6 @@ import {
   GitCompare,
   MessageSquarePlus,
   RefreshCw,
-  Terminal,
 } from "lucide-react";
 import {
   classifyWorktreeHealth,
@@ -219,18 +218,6 @@ export const WorkstreamWorktreesTab = memo(function WorkstreamWorktreesTab({
                             }
                           >
                             <GitCompare size={12} /> Diff
-                          </button>
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-xs"
-                            onClick={() =>
-                              onOpenInspector("terminal", {
-                                nodeId: wt.nodeId,
-                                worktreePath: wt.worktreePath,
-                              })
-                            }
-                          >
-                            <Terminal size={12} /> 终端
                           </button>
                         </>
                       )}
