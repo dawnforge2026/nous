@@ -20,7 +20,8 @@ Use `nous` whenever you need to dispatch AI sessions, run commands, manage persi
 
 ## Core Commands
 ```bash
-# Discover online nodes and registered bots
+# Live cluster dashboard & discover online nodes / registered bots
+nous status --json
 nous nodes list --json
 nous bots list --json
 
