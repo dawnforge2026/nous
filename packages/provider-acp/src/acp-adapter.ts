@@ -3193,7 +3193,7 @@ export class AcpProviderAdapter {
         terminal: false,
         plan: {},
       },
-      clientInfo: { name: "nous-node-agent", version: "0.8.0" },
+      clientInfo: { name: "nous-node-agent", version: "0.9.0" },
     });
     // Prevent unhandled rejection when spawnErrorPromise, abort, or timeout settles Promise.race first
     initRequest.catch(() => undefined);

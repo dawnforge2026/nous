@@ -174,7 +174,8 @@ import {
 
 describe("@nous/web cockpit utilities", () => {
   it("compares SemVer release tags accurately for updater notifications", () => {
-    expect(WEB_APP_VERSION).toBe("0.8.0");
+    expect(WEB_APP_VERSION).toBe("0.9.0");
+    expect(isNewerSemver("v0.9.0", "0.8.0")).toBe(true);
     expect(isNewerSemver("v0.8.0", "0.7.5")).toBe(true);
     expect(isNewerSemver("v0.7.5", "0.7.4")).toBe(true);
     expect(isNewerSemver("v0.7.4", "0.7.3")).toBe(true);

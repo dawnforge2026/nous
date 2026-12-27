@@ -20,7 +20,7 @@ APP_ICON_ICNS="${SCRIPT_DIR}/AppIcon.icns"
 
 ARCH="${ARCH:-$(uname -m)}"
 OUT_DIR="${OUT_DIR:-}"
-VERSION="${VERSION:-0.8.0}"
+VERSION="${VERSION:-0.9.0}"
 SKIP_SIGN="0"
 
 while [[ $# -gt 0 ]]; do
@@ -84,10 +84,10 @@ case "${ARCH}" in
     ;;
 esac
 
-# Strip optional leading 'v' from tag versions (e.g. v0.8.0 -> 0.8.0)
+# Strip optional leading 'v' from tag versions (e.g. v0.9.0 -> 0.9.0)
 VERSION="${VERSION#v}"
 if [[ -z "${VERSION}" ]]; then
-  VERSION="0.8.0"
+  VERSION="0.9.0"
 fi
 
 if [[ -z "${OUT_DIR}" ]]; then
