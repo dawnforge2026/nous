@@ -1,9 +1,6 @@
 import { memo, useCallback, useMemo, useRef } from "react";
-import { toast } from "sonner";
 import { Upload } from "lucide-react";
-import { exportSessionToDownload, type RolloverChainGeneration, type SessionExportFormat } from "../lib/api.js";
-import { parseChannelMessage, parseChildReport } from "../lib/chat-stream.js";
-import { isSyntheticSystemTurn } from "../lib/system-turn-envelopes.js";
+import type { RolloverChainGeneration } from "../lib/api.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
@@ -175,21 +172,6 @@ function ConversationStageInner({
     (item: SessionDockItem) => scrollToInlineDockCard(stream.scrollContainerRef.current, item, stream.scrollToBottom),
     [stream.scrollContainerRef, stream.scrollToBottom],
   );
-
-  const handleQuickEditLastTurn = useCallback(() => {
-    for (let i = stream.turns.length - 1; i >= 0; i--) {
-      const t = stream.turns[i]!;
-      if (
-        !t.userEvent ||
-        parseChildReport(t.userEvent.text).isChildReport ||
-        isSyntheticSystemTurn(t.userEvent.text)
-      ) {
-        continue;
-      }
-      actions.startRollbackEdit({ turnIndex: t.turnIndex, text: parseChannelMessage(t.userEvent.text).body, artifacts: t.userEvent.artifacts });
-      return;
-    }
-  }, [stream.turns, actions.startRollbackEdit]);
 
   const handleOpenFile = useCallback(
     (filePath: string) => {
@@ -393,14 +375,7 @@ function ConversationStageInner({
         onOpenWorkstream={onOpenWorkstream}
         onPromoteToWorkstream={onPromoteToWorkstream}
         onOpenInspector={onOpenInspector}
-        onExportSession={async (format: SessionExportFormat) => {
-          try {
-            const res = await exportSessionToDownload(hubUrl, session.id, format, true);
-            toast.success(`已导出 ${res.filename}`);
-          } catch (err) {
-            toast.error(err instanceof Error ? err.message : "导出会话失败");
-          }
-        }}
+        onExportSession={actions.handleExportSession}
       />
 
       <ConversationStreamList
@@ -487,7 +462,7 @@ function ConversationStageInner({
         pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}
         onCancelRollbackEdit={actions.cancelRollbackEdit} rollingBackTurn={actions.rollingBackTurn}
         sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
-        mentionItems={composerMentionItems} onQuickEditLastTurn={handleQuickEditLastTurn}
+        mentionItems={composerMentionItems} onQuickEditLastTurn={actions.handleQuickEditLastTurn}
         onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
       />
 

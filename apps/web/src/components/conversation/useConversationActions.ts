@@ -8,6 +8,7 @@ import {
   cancelBrowserTakeover,
   deleteCronJob,
   dismissDecision,
+  exportSessionToDownload,
   fetchSessionWakeups,
   forkSession,
   formatPermissionBadge,
@@ -27,6 +28,7 @@ import {
   type ProviderCatalogEntry,
   type RolloverChainResponse,
   type SessionContextMode,
+  type SessionExportFormat,
   type SessionSummary,
   type UploadArtifactProgress,
   type UploadedArtifactRef,
@@ -34,9 +36,11 @@ import {
 } from "../../lib/api.js";
 import {
   parseChannelMessage,
+  parseChildReport,
   type CheckpointSummary,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
+import { isSyntheticSystemTurn } from "../../lib/system-turn-envelopes.js";
 import {
   clearSessionComposerDraft,
   getSessionComposerDraft,
@@ -1693,6 +1697,37 @@ export function useConversationActions({
     }
   }
 
+  const handleQuickEditLastTurn = useCallback(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i]!;
+      if (
+        !t.userEvent ||
+        parseChildReport(t.userEvent.text).isChildReport ||
+        isSyntheticSystemTurn(t.userEvent.text)
+      ) {
+        continue;
+      }
+      startRollbackEdit({
+        turnIndex: t.turnIndex,
+        text: parseChannelMessage(t.userEvent.text).body,
+        artifacts: t.userEvent.artifacts,
+      });
+      return;
+    }
+  }, [turns, startRollbackEdit]);
+
+  const handleExportSession = useCallback(
+    async (format: SessionExportFormat) => {
+      try {
+        const res = await exportSessionToDownload(hubUrl, session.id, format, true);
+        toast.success(`已导出 ${res.filename}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "导出会话失败");
+      }
+    },
+    [hubUrl, session.id],
+  );
+
   const botCapability = normalizePermissionCapability(bot?.permissionPolicy);
   const botPermissionCeiling = PERMISSION_RANK[botCapability];
   const botPermissionBadge = formatPermissionBadge(bot?.permissionPolicy);
@@ -1840,6 +1875,8 @@ export function useConversationActions({
     handleSaveTitle,
     handleRefreshTitleFromGoal,
     handleQuickUpgradeToWorkstream,
+    handleExportSession,
+    handleQuickEditLastTurn,
     handleTriggerWakeupNow,
     handleCancelWakeup,
     handleSaveWorkstreamLink,
