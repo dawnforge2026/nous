@@ -1448,4 +1448,475 @@ describe("@nous/hub: Native Cross-Hub Federation Delegation, Outbound DLP Gate &
       hubB.orchestrator.listSessionCompletionCallbacks(receipt.sessionId)[0]!.terminalSentAt,
     ).not.toBeNull();
   });
+
+  it("defers Target-Hub terminal 'completed' callback while remote session waits on active child delegation, sends live 'running' progress, and fires final 'completed' only after child report resumes and Turn 2 finishes", async () => {
+    const dirA = makeTempDir("nous-fed-e2e-defer-a");
+    const dirB = makeTempDir("nous-fed-e2e-defer-b");
+    const hubAToken = "nous_defer_a_token_1234567890ab";
+    const hubBToken = "nous_defer_b_token_1234567890cd";
+
+    const hubB = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(dirB, "hub-b.sqlite"),
+      artifactDir: join(dirB, "artifacts"),
+      knowledgeDir: join(dirB, "knowledge"),
+      apiToken: hubBToken,
+      profileName: "oss",
+      outboxPollMs: 20,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+    });
+    const startedB = await hubB.start();
+    cleanups.push(() => hubB.stop());
+
+    let childTurnDeferred: RunTurnInvocation | null = null;
+    let parentTurnCount = 0;
+    let parentRemoteSessionId = "";
+
+    const nodeB = await connectMockAcpNode({
+      wsUrl: startedB.localWsNodeUrl,
+      nodeId: "node-b-defer",
+      allowedRoots: [dirB],
+      onRunTurn: async (turn, pushEvent) => {
+        const sess = hubB.orchestrator.getSession(turn.sessionId);
+        const bot = sess ? hubB.orchestrator.getBot(sess.botId) : null;
+
+        if (bot?.name === "ParentBot") {
+          parentTurnCount += 1;
+          parentRemoteSessionId = turn.sessionId;
+          if (parentTurnCount === 1) {
+            // Turn 1: delegate QA work to ChildBot via real MCP tool `nous_bot_delegate`,
+            // then end Turn 1 with an intermediate waiting message while ChildBot is still running.
+            pushEvent({
+              type: "tool_start",
+              callId: `call_${turn.runId}_delegate`,
+              name: "nous_bot_delegate",
+              input: { targetBot: "ChildBot", prompt: "Run black-box QA verification" },
+            });
+            const delegateRes = await mcpRpc(startedB.baseUrl, hubB, turn.sessionId, "tools/call", {
+              name: "nous_bot_delegate",
+              arguments: {
+                targetBot: "ChildBot",
+                prompt: "Run black-box QA verification",
+              },
+            });
+            expect(delegateRes.result?.isError).toBe(false);
+            pushEvent({
+              type: "tool_end",
+              callId: `call_${turn.runId}_delegate`,
+              output: delegateRes.result?.content?.[0]?.text ?? "delegated",
+              isError: false,
+              durationMs: 15,
+            });
+            pushEvent({
+              type: "done",
+              finalText: "Turn 1 complete: waiting for ChildBot QA verdict.",
+            });
+            return;
+          }
+
+          // Turn 2: woken by [CHILD_REPORT] from ChildBot -> emit final summary & PR URL!
+          expect(turn.userPrompt).toContain("[CHILD_REPORT");
+          expect(turn.userPrompt).toContain("QA PASS: all checks green");
+          pushEvent({
+            type: "tool_start",
+            callId: `call_${turn.runId}_finalize`,
+            name: "summarize_result",
+            input: {},
+          });
+          pushEvent({
+            type: "tool_end",
+            callId: `call_${turn.runId}_finalize`,
+            output: "ready",
+            isError: false,
+            durationMs: 10,
+          });
+          pushEvent({
+            type: "done",
+            finalText:
+              "Turn 2 final delivery complete after QA PASS. Opened https://github.com/example/nous/pull/408.",
+          });
+          return;
+        }
+
+        if (bot?.name === "ChildBot") {
+          // Hold ChildBot running so ParentBot finishes Turn 1 while ChildBot is still active
+          childTurnDeferred = turn;
+        }
+      },
+    });
+
+    hubB.orchestrator.createBot({
+      name: "ParentBot",
+      defaultNodeId: "node-b-defer",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dirB,
+      tokenBudgetPerRoot: 0,
+    });
+    hubB.orchestrator.createBot({
+      name: "ChildBot",
+      defaultNodeId: "node-b-defer",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dirB,
+      tokenBudgetPerRoot: 0,
+    });
+
+    const hubA = new HubServer({
+      host: "127.0.0.1",
+      port: 0,
+      dbPath: join(dirA, "hub-a.sqlite"),
+      artifactDir: join(dirA, "artifacts"),
+      knowledgeDir: join(dirA, "knowledge"),
+      apiToken: hubAToken,
+      profileName: "work",
+      networkBoundary: "intranet_only",
+      federationPeers: [
+        {
+          id: "oss",
+          label: "Maintainer Hub",
+          hubUrl: startedB.baseUrl,
+          targetProfile: "oss",
+          tokenEnv: "OSS_DEFER_TOKEN",
+          allowedBots: ["ParentBot"],
+          allowedCallerBots: ["CoordBot"],
+          defaultCwd: dirB,
+        },
+      ],
+      federationPeerCredentials: { OSS_DEFER_TOKEN: hubBToken },
+      outboxPollMs: 20,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+    });
+    const startedA = await hubA.start();
+    cleanups.push(() => hubA.stop());
+
+    const nodeA = await connectMockAcpNode({
+      wsUrl: startedA.localWsNodeUrl,
+      nodeId: "node-a-defer",
+      allowedRoots: [dirA],
+    });
+    const coordBot = hubA.orchestrator.createBot({
+      name: "CoordBot",
+      defaultNodeId: "node-a-defer",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dirA,
+      tokenBudgetPerRoot: 0,
+    });
+    const callerSess = hubA.orchestrator.createSession({
+      botId: coordBot.id,
+      title: "Hub A Caller",
+    });
+
+    // 1. Hub A delegates to Hub B ParentBot via nous_federation_delegate
+    const delegateCall = await mcpRpc(startedA.baseUrl, hubA, callerSess.id, "tools/call", {
+      name: "nous_federation_delegate",
+      arguments: {
+        peerId: "oss",
+        targetBot: "ParentBot",
+        title: "Implement fix and run QA child",
+        prompt: "Implement fix, delegate QA to ChildBot, then report final result.",
+        branchName: "fix/defer-callback",
+      },
+    });
+    expect(delegateCall.result?.isError).toBe(false);
+    const delegated = JSON.parse(delegateCall.result?.content?.[0]?.text ?? "{}") as {
+      externalDelegationId: string;
+      remoteSessionId: string;
+    };
+
+    // Wait until ParentBot finished Turn 1 (idle), ChildBot is running, and Hub A received the deferred 'running' progress callback
+    await waitForCondition(
+      () =>
+        childTurnDeferred !== null &&
+        parentRemoteSessionId === delegated.remoteSessionId &&
+        hubB.orchestrator.getSession(delegated.remoteSessionId)?.status === "idle" &&
+        (hubA.orchestrator
+          .getExternalDelegation(delegated.externalDelegationId)
+          ?.summary?.includes("Turn 1 complete: waiting for ChildBot QA verdict.") ??
+          false),
+      { label: "ParentBot Turn 1 idle with deferred running progress delivered to hubA" },
+    );
+
+    // Give outbox an extra tick to prove no premature terminal callback fires while ChildBot runs
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Assert Hub A is STILL 'running' and caller has NOT been woken yet
+    const midRec = hubA.orchestrator.getExternalDelegation(delegated.externalDelegationId)!;
+    expect(midRec.status).toBe("running");
+    expect(midRec.completedAt).toBeNull();
+    expect(midRec.wakeDispatchedAt).toBeNull();
+    expect(midRec.summary).toContain("Turn 1 complete: waiting for ChildBot QA verdict.");
+    expect(nodeA.runTurns).toHaveLength(0);
+
+    // Assert Hub B kept callback registration active (terminalSentAt === null, token intact)
+    const midCb = hubB.orchestrator.listSessionCompletionCallbacks(delegated.remoteSessionId)[0]!;
+    expect(midCb.terminalSentAt).toBeNull();
+    expect(midCb.callbackToken.length).toBeGreaterThan(0);
+
+    // 2. Complete ChildBot -> delivers [CHILD_REPORT] -> wakes ParentBot Turn 2 -> Turn 2 completes!
+    nodeB.pushTurnEvent(childTurnDeferred!, {
+      type: "done",
+      finalText: "QA PASS: all checks green",
+    });
+
+    await waitForCondition(
+      () =>
+        hubA.orchestrator.getExternalDelegation(delegated.externalDelegationId)?.status ===
+          "completed" &&
+        hubB.orchestrator.listSessionCompletionCallbacks(delegated.remoteSessionId)[0]
+          ?.terminalSentAt !== null &&
+        nodeA.runTurns.length === 1,
+      { label: "ParentBot Turn 2 completed, hubA transitioned to completed & woke caller once" },
+    );
+
+    const finalRec = hubA.orchestrator.getExternalDelegation(delegated.externalDelegationId)!;
+    expect(finalRec.status).toBe("completed");
+    expect(finalRec.summary).toContain("Turn 2 final delivery complete after QA PASS.");
+    expect(finalRec.prUrl).toBe("https://github.com/example/nous/pull/408");
+    expect(finalRec.wakeDispatchedAt).not.toBeNull();
+
+    // Hub A caller woken exactly once with Turn 2's final summary & PR URL
+    expect(nodeA.runTurns).toHaveLength(1);
+    expect(nodeA.runTurns[0]!.sessionId).toBe(callerSess.id);
+    expect(nodeA.runTurns[0]!.userPrompt).toContain("[EXTERNAL_DELEGATION_UPDATE]");
+    expect(nodeA.runTurns[0]!.userPrompt).toContain("Turn 2 final delivery complete after QA PASS.");
+    expect(nodeA.runTurns[0]!.userPrompt).toContain("https://github.com/example/nous/pull/408");
+
+    // Hub B wiped callback_token and set terminalSentAt
+    const finalCb = hubB.orchestrator.listSessionCompletionCallbacks(delegated.remoteSessionId)[0]!;
+    expect(finalCb.terminalSentAt).not.toBeNull();
+    expect(finalCb.callbackToken).toBe("");
+
+    // 3. Safety net: parent terminal 'failed' is NEVER deferred even when a child delegation is active
+    // First finish hubA caller wakeup turn so hubA is clean
+    nodeA.pushTurnEvent(nodeA.runTurns[0]!, { type: "done", finalText: "Acknowledged." });
+    await waitForCondition(
+      () => hubA.orchestrator.getSession(callerSess.id)?.status === "idle",
+      { label: "hubA caller idle before failure test" },
+    );
+
+    const failParentSess = hubB.orchestrator.createSession({
+      botId: hubB.orchestrator.getBotByNameOrId("ParentBot")!.id,
+      title: "Failing Parent With Active Child",
+    });
+    const failTrackRes = await fetch(
+      `${startedA.baseUrl}/api/v1/sessions/${encodeURIComponent(callerSess.id)}/external-delegations`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${hubAToken}`,
+        },
+        body: JSON.stringify({
+          targetHubLabel: "Maintainer Hub",
+          targetBotName: "ParentBot",
+          remoteSessionId: failParentSess.id,
+          title: "Immediate fail callback test",
+          wakeParentOnComplete: false,
+        }),
+      },
+    );
+    expect(failTrackRes.status).toBe(201);
+    const failTracked = (await failTrackRes.json()) as {
+      externalDelegationId: string;
+      callbackUrl: string;
+      callbackToken: string;
+    };
+
+    hubB.orchestrator.registerSessionCompletionCallback({
+      sessionId: failParentSess.id,
+      url: failTracked.callbackUrl,
+      token: failTracked.callbackToken,
+    });
+    const activeChild = hubB.orchestrator.createSession({
+      botId: hubB.orchestrator.getBotByNameOrId("ChildBot")!.id,
+      parentSessionId: failParentSess.id,
+      title: "Still Running Child",
+    });
+    hubB.coreDb.db
+      .prepare("UPDATE sessions SET status = 'running' WHERE id = ?")
+      .run(activeChild.id);
+    expect(hubB.orchestrator.hasPendingAsyncContinuation(failParentSess.id).waiting).toBe(true);
+
+    // Emit fatal error on failParentSess -> MUST fire terminal 'failed' immediately without deferral
+    const failTurn = hubB.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "req-fail-parent-immediate",
+      sessionId: failParentSess.id,
+      userPrompt: "Crash immediately",
+      cwd: dirB,
+    });
+    hubB.orchestrator.ingestTurnEvent({
+      sessionId: failParentSess.id,
+      runId: failTurn.runId,
+      generation: 1,
+      event: {
+        type: "error",
+        code: "FATAL_PARENT_ERR",
+        message: "Parent crashed fatally",
+        retryable: false,
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        hubA.orchestrator.getExternalDelegation(failTracked.externalDelegationId)?.status ===
+          "failed" &&
+        hubB.orchestrator.listSessionCompletionCallbacks(failParentSess.id)[0]?.terminalSentAt !==
+          null,
+      { label: "failed terminal callback delivered immediately despite active child" },
+    );
+    expect(
+      hubB.orchestrator.listSessionCompletionCallbacks(failParentSess.id)[0]!.callbackToken,
+    ).toBe("");
+
+    // 4. Safety net: if a delegated child FAILS while parent is waiting, child failure still wakes parent
+    //    with [CHILD_REPORT (status=failed)] so parent runs Turn 2 and triggers deferred 'completed' cleanly
+    let failingChildTurn: RunTurnInvocation | null = null;
+    let recoverParentTurns = 0;
+    const recoverParentBot = hubB.orchestrator.createBot({
+      name: "RecoverParentBot",
+      defaultNodeId: "node-b-defer",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dirB,
+      tokenBudgetPerRoot: 0,
+    });
+    const failingChildBot = hubB.orchestrator.createBot({
+      name: "FailingChildBot",
+      defaultNodeId: "node-b-defer",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      permissionPolicy: "L1",
+      homeDir: dirB,
+      tokenBudgetPerRoot: 0,
+    });
+
+    const nodeBRecover = await connectMockAcpNode({
+      wsUrl: startedB.localWsNodeUrl,
+      nodeId: "node-b-recover",
+      allowedRoots: [dirB],
+      onRunTurn: async (turn, pushEvent) => {
+        const sess = hubB.orchestrator.getSession(turn.sessionId);
+        const bot = sess ? hubB.orchestrator.getBot(sess.botId) : null;
+        if (bot?.name === "RecoverParentBot") {
+          recoverParentTurns += 1;
+          if (recoverParentTurns === 1) {
+            const delRes = await mcpRpc(startedB.baseUrl, hubB, turn.sessionId, "tools/call", {
+              name: "nous_bot_delegate",
+              arguments: {
+                targetBot: failingChildBot.name,
+                prompt: "Run risky check",
+              },
+            });
+            expect(delRes.result?.isError).toBe(false);
+            pushEvent({
+              type: "done",
+              finalText: "Turn 1: waiting for FailingChildBot.",
+            });
+            return;
+          }
+          expect(turn.userPrompt).toContain("[CHILD_REPORT");
+          expect(turn.userPrompt).toContain("status=failed");
+          pushEvent({
+            type: "done",
+            finalText: "Turn 2: handled child failure cleanly and completed.",
+          });
+          return;
+        }
+        if (bot?.name === "FailingChildBot") {
+          failingChildTurn = turn;
+        }
+      },
+    });
+    hubB.orchestrator.updateBot(recoverParentBot.id, { defaultNodeId: "node-b-recover" });
+    hubB.orchestrator.updateBot(failingChildBot.id, { defaultNodeId: "node-b-recover" });
+
+    const recSess = hubB.orchestrator.createSession({
+      botId: recoverParentBot.id,
+      title: "Recover Parent Session",
+    });
+    const recTrackRes = await fetch(
+      `${startedA.baseUrl}/api/v1/sessions/${encodeURIComponent(callerSess.id)}/external-delegations`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${hubAToken}`,
+        },
+        body: JSON.stringify({
+          targetHubLabel: "Maintainer Hub",
+          targetBotName: recoverParentBot.name,
+          remoteSessionId: recSess.id,
+          title: "Child failure recovery callback test",
+          wakeParentOnComplete: false,
+        }),
+      },
+    );
+    expect(recTrackRes.status).toBe(201);
+    const recTracked = (await recTrackRes.json()) as {
+      externalDelegationId: string;
+      callbackUrl: string;
+      callbackToken: string;
+    };
+    hubB.orchestrator.submitTurn({
+      callerId: "test",
+      requestId: "req-recover-parent-turn1",
+      sessionId: recSess.id,
+      userPrompt: "Delegate to FailingChildBot and handle outcome",
+      cwd: dirB,
+      completionCallback: {
+        url: recTracked.callbackUrl,
+        token: recTracked.callbackToken,
+      },
+    });
+
+    await waitForCondition(
+      () =>
+        failingChildTurn !== null &&
+        hubB.orchestrator.getSession(recSess.id)?.status === "idle" &&
+        (hubA.orchestrator
+          .getExternalDelegation(recTracked.externalDelegationId)
+          ?.summary?.includes("Turn 1: waiting for FailingChildBot.") ??
+          false),
+      { label: "RecoverParentBot Turn 1 deferred while FailingChildBot running" },
+    );
+    expect(hubA.orchestrator.getExternalDelegation(recTracked.externalDelegationId)?.status).toBe(
+      "running",
+    );
+
+    // Child fails -> wakes parent -> Parent Turn 2 completes -> Hub A receives final 'completed'!
+    nodeBRecover.pushTurnEvent(failingChildTurn!, {
+      type: "error",
+      code: "CHILD_CRASH",
+      message: "Child encountered build error",
+      retryable: false,
+    });
+
+    await waitForCondition(
+      () =>
+        hubA.orchestrator.getExternalDelegation(recTracked.externalDelegationId)?.status ===
+          "completed" &&
+        hubB.orchestrator.listSessionCompletionCallbacks(recSess.id)[0]?.terminalSentAt !== null,
+      { label: "RecoverParentBot Turn 2 completed after child failure" },
+    );
+    expect(
+      hubA.orchestrator.getExternalDelegation(recTracked.externalDelegationId)?.summary,
+    ).toContain("Turn 2: handled child failure cleanly and completed.");
+    expect(hubB.orchestrator.listSessionCompletionCallbacks(recSess.id)[0]!.callbackToken).toBe("");
+  });
 });

@@ -88,6 +88,8 @@ import {
   SessionCompletionCallbackService,
   type FederationCallbackDeliveryBody,
   type FederationNotifyCallbackOutboxPayload,
+  type PendingAsyncContinuationReason,
+  type PendingAsyncContinuationResult,
   type RegisterSessionCompletionCallbackParams,
   type SessionCompletionCallbackRecord,
 } from "./orchestrator/completion-callbacks.js";
@@ -249,6 +251,8 @@ export {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   type FederationCallbackDeliveryBody,
   type FederationNotifyCallbackOutboxPayload,
+  type PendingAsyncContinuationReason,
+  type PendingAsyncContinuationResult,
   type RegisterSessionCompletionCallbackParams,
   type SessionCompletionCallbackRecord,
 } from "./orchestrator/completion-callbacks.js";
@@ -2018,12 +2022,19 @@ export class CoreOrchestrator {
     return this.completionCallbacks.markTerminalDelivered(id, now);
   }
 
+  public hasPendingAsyncContinuation(sessionId: string): PendingAsyncContinuationResult {
+    return this.completionCallbacks.hasPendingAsyncContinuation(sessionId);
+  }
+
   public enqueueFederationProgressCallbacksIfDue(params: {
     sessionId: string;
     generation: number;
     stepCount: number;
+    summary?: string;
     branchName?: string;
+    prUrl?: string;
     minIntervalMs?: number;
+    force?: boolean;
     now?: number;
   }): string[] {
     return this.completionCallbacks.enqueueProgressCallbacksIfDue(params);

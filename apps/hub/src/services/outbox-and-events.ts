@@ -735,6 +735,27 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         ? redactSecrets(rawText).trim().slice(0, EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS)
         : undefined;
       const prUrl = params.extractPrUrl ? extractFirstSafePullRequestUrl(rawText) : undefined;
+
+      // Defer terminal "completed" callbacks when the remote session ended an intermediate turn
+      // to wait on active child delegations, pending wakeups, pending decisions/takeovers, or
+      // chained external delegations. Failed / cancelled callbacks are NEVER deferred.
+      if (params.status === "completed") {
+        const continuation = this.ctx.orchestrator.hasPendingAsyncContinuation(params.sessionId);
+        if (continuation.waiting) {
+          this.ctx.orchestrator.enqueueFederationProgressCallbacksIfDue({
+            sessionId: params.sessionId,
+            generation: params.generation,
+            stepCount,
+            ...(summary ? { summary } : {}),
+            ...(branchName ? { branchName } : {}),
+            ...(prUrl ? { prUrl } : {}),
+            minIntervalMs: 0,
+            force: true,
+          });
+          return;
+        }
+      }
+
       this.ctx.orchestrator.enqueueFederationTerminalCallbacksForSession({
         sessionId: params.sessionId,
         generation: params.generation,
