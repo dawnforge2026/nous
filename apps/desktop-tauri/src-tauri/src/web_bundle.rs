@@ -14,7 +14,7 @@ pub const WEB_BUNDLE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const WEB_BUNDLE_MAX_CACHED_VERSIONS: usize = 3;
 pub const WEB_BUNDLE_BOOT_TIMEOUT_MS: u64 = 10_000;
 pub const WEB_PREFS_MAX_VALUE_BYTES: usize = 64 * 1024; // 64 KiB per key
-pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost;";
+pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost; object-src 'self' blob:;";
 
 /// Strict allowlist of non-secret frontend `localStorage` preference keys bridged across
 /// `tauri://localhost` <-> `nous-app://localhost` origin transitions.
@@ -1641,5 +1641,20 @@ mod tests {
 
         assert_eq!(unix_secs_to_iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(unix_secs_to_iso8601(1_798_286_400), "2026-12-26T12:00:00Z");
+    }
+
+    #[test]
+    fn default_csp_matches_tauri_conf_and_allows_blob_pdf_objects() {
+        let conf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let raw = fs::read_to_string(&conf_path).expect("tauri.conf.json must exist");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("tauri.conf.json must be valid JSON");
+        let conf_csp = parsed
+            .pointer("/app/security/csp")
+            .and_then(|v| v.as_str())
+            .expect("tauri.conf.json must define app.security.csp");
+
+        assert_eq!(conf_csp, NOUS_APP_DEFAULT_CSP);
+        assert!(conf_csp.contains("object-src 'self' blob:;"));
     }
 }

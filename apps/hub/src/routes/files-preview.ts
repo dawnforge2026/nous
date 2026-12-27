@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import type { NodeRecord } from "@nous/core-engine";
 import type { HubContext } from "../context.js";
 import { normalizeMimeBase, sanitizeDownloadFilename } from "../utils/http-helpers.js";
@@ -256,23 +256,25 @@ function resolveSessionPreviewContext(ctx: HubContext, sessionId: string, explic
  */
 export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
   const handlePreview = async (
+    c: Context,
     nodeId: string,
     rawPath: string,
     rawCwd: string | undefined,
     rawUrlPrefix: string,
   ): Promise<Response> => {
+    c.header("X-Content-Type-Options", "nosniff");
     const node = ctx.orchestrator.getNode(nodeId);
     if (!node) {
-      return Response.json(
+      return c.json(
         { error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` },
-        { status: 404, headers: { "x-content-type-options": "nosniff" } },
+        404,
       );
     }
     const authz = validateAndAuthorizePath(ctx, node, rawPath, rawCwd);
     if (!authz.ok) {
-      return Response.json(
+      return c.json(
         { error: authz.error, message: authz.message },
-        { status: authz.status, headers: { "x-content-type-options": "nosniff" } },
+        authz.status,
       );
     }
 
@@ -289,50 +291,44 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
         { priority: "normal", timeoutMs: 15_000 },
       );
       const rawUrl = `${rawUrlPrefix}?path=${encodeURIComponent(res.path)}`;
-      return Response.json(
+      c.header("Cache-Control", "private, no-store");
+      return c.json(
         {
           nodeId,
           ...res,
           rawUrl,
         },
-        {
-          status: 200,
-          headers: {
-            "x-content-type-options": "nosniff",
-            "cache-control": "private, no-store",
-          },
-        },
+        200,
       );
     } catch (err) {
       const mapped = mapFilePreviewRpcError(err);
       if (mapped) {
-        return Response.json(mapped.body, {
-          status: mapped.status,
-          headers: { "x-content-type-options": "nosniff" },
-        });
+        return c.json(mapped.body, mapped.status);
       }
       throw err;
     }
   };
 
   const handleRaw = async (
+    c: Context,
     nodeId: string,
     rawPath: string,
     rawCwd: string | undefined,
     forceDownload: boolean,
   ): Promise<Response> => {
+    c.header("X-Content-Type-Options", "nosniff");
     const node = ctx.orchestrator.getNode(nodeId);
     if (!node) {
-      return Response.json(
+      return c.json(
         { error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` },
-        { status: 404, headers: { "x-content-type-options": "nosniff" } },
+        404,
       );
     }
     const authz = validateAndAuthorizePath(ctx, node, rawPath, rawCwd);
     if (!authz.ok) {
-      return Response.json(
+      return c.json(
         { error: authz.error, message: authz.message },
-        { status: authz.status, headers: { "x-content-type-options": "nosniff" } },
+        authz.status,
       );
     }
 
@@ -358,32 +354,29 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
           : baseMime
         : "application/octet-stream";
 
-      return new Response(new Uint8Array(bytes), {
-        status: 200,
-        headers: {
-          "content-type": contentType,
-          "content-length": String(bytes.byteLength),
-          "content-security-policy": "default-src 'none'; sandbox",
-          "x-content-type-options": "nosniff",
-          "cache-control": "private, no-store",
-          "content-disposition": canInline
-            ? `inline; filename="${safeName}"`
-            : `attachment; filename="${safeName}"`,
-        },
-      });
+      c.header("Content-Type", contentType);
+      c.header("Content-Length", String(bytes.byteLength));
+      c.header("Content-Security-Policy", "default-src 'none'; sandbox");
+      c.header("X-Content-Type-Options", "nosniff");
+      c.header("Cache-Control", "private, no-store");
+      c.header(
+        "Content-Disposition",
+        canInline
+          ? `inline; filename="${safeName}"`
+          : `attachment; filename="${safeName}"`,
+      );
+      return c.body(new Uint8Array(bytes), 200);
     } catch (err) {
       const mapped = mapFilePreviewRpcError(err);
       if (mapped) {
-        return Response.json(mapped.body, {
-          status: mapped.status,
-          headers: { "x-content-type-options": "nosniff" },
-        });
+        return c.json(mapped.body, mapped.status);
       }
       throw err;
     }
   };
 
   const handleOpenExternal = async (
+    c: Context,
     nodeId: string,
     body: {
       path?: unknown;
@@ -394,11 +387,12 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     },
     fallbackCwd?: string,
   ): Promise<Response> => {
+    c.header("X-Content-Type-Options", "nosniff");
     const node = ctx.orchestrator.getNode(nodeId);
     if (!node) {
-      return Response.json(
+      return c.json(
         { error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` },
-        { status: 404, headers: { "x-content-type-options": "nosniff" } },
+        404,
       );
     }
     const rawPath = typeof body.path === "string" ? body.path : "";
@@ -406,9 +400,9 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
       typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : fallbackCwd;
     const authz = validateAndAuthorizePath(ctx, node, rawPath, rawCwd);
     if (!authz.ok) {
-      return Response.json(
+      return c.json(
         { error: authz.error, message: authz.message },
-        { status: authz.status, headers: { "x-content-type-options": "nosniff" } },
+        authz.status,
       );
     }
     const app = body.app === "vscode" ? "vscode" : "default";
@@ -435,17 +429,11 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
         },
         { priority: "control", timeoutMs: 10_000 },
       );
-      return Response.json(res, {
-        status: 200,
-        headers: { "x-content-type-options": "nosniff" },
-      });
+      return c.json(res, 200);
     } catch (err) {
       const mapped = mapFilePreviewRpcError(err);
       if (mapped) {
-        return Response.json(mapped.body, {
-          status: mapped.status,
-          headers: { "x-content-type-options": "nosniff" },
-        });
+        return c.json(mapped.body, mapped.status);
       }
       throw err;
     }
@@ -457,6 +445,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     const rawPath = c.req.query("path") ?? "";
     const rawCwd = c.req.query("cwd") ?? undefined;
     return await handlePreview(
+      c,
       nodeId,
       rawPath,
       rawCwd,
@@ -469,13 +458,13 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     const rawPath = c.req.query("path") ?? "";
     const rawCwd = c.req.query("cwd") ?? undefined;
     const download = c.req.query("download") === "1" || c.req.query("download") === "true";
-    return await handleRaw(nodeId, rawPath, rawCwd, download);
+    return await handleRaw(c, nodeId, rawPath, rawCwd, download);
   });
 
   app.post("/api/v1/nodes/:nodeId/files/open", async (c) => {
     const nodeId = c.req.param("nodeId");
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    return await handleOpenExternal(nodeId, body);
+    return await handleOpenExternal(c, nodeId, body);
   });
 
   // Session-scoped universal file preview routes (works with or without a git worktree!)
@@ -487,6 +476,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     }
     const rawPath = c.req.query("path") ?? "";
     return await handlePreview(
+      c,
       resolved.nodeId,
       rawPath,
       resolved.cwd,
@@ -502,7 +492,7 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     }
     const rawPath = c.req.query("path") ?? "";
     const download = c.req.query("download") === "1" || c.req.query("download") === "true";
-    return await handleRaw(resolved.nodeId, rawPath, resolved.cwd, download);
+    return await handleRaw(c, resolved.nodeId, rawPath, resolved.cwd, download);
   });
 
   app.post("/api/v1/sessions/:id/files/open", async (c) => {
@@ -513,6 +503,6 @@ export function registerFilesPreviewRoutes(app: Hono, ctx: HubContext): void {
     if (!resolved) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
-    return await handleOpenExternal(resolved.nodeId, body, resolved.cwd);
+    return await handleOpenExternal(c, resolved.nodeId, body, resolved.cwd);
   });
 }

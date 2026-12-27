@@ -212,11 +212,12 @@ export function ConversationHeader({
               type="button"
               className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
               onClick={() => onOpenSession(forkSourceSessionId ?? session.parentSessionId!)}
+              aria-label={session.edgeKind === "fork" ? "返回分叉源会话" : "返回发起委派的父会话"}
               title={session.edgeKind === "fork" ? "返回分叉源会话" : "返回发起委派的父会话"}
-              style={{ flexShrink: 0 }}
+              style={{ flexShrink: 0, whiteSpace: "nowrap" }}
             >
               {session.edgeKind === "fork" ? <GitFork size={13} /> : <ArrowLeft size={13} />}
-              <span className="hidden sm:inline">
+              <span className="nous-chat-topbar-btn-label">
                 {session.edgeKind === "fork" ? "源会话" : "返回父会话"}
               </span>
             </button>
@@ -303,12 +304,35 @@ export function ConversationHeader({
             </div>
           )}
 
-          <div {...dragProps} style={{ minWidth: 140, flex: "1 1 140px", overflow: "hidden" }}>
-            <div {...dragProps} style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <div
+            {...dragProps}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "center",
+              gap: 1,
+              minWidth: 140,
+              flex: "1 1 140px",
+              overflow: "hidden",
+              maxHeight: "100%",
+            }}
+          >
+            <div
+              {...dragProps}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
+                height: 22,
+                lineHeight: 1.2,
+                overflow: "hidden",
+              }}
+            >
               {editingTitle ? (
                 <input
                   className="ui-input"
-                  style={{ height: 24, fontSize: 13, fontWeight: 600, maxWidth: 320, padding: "2px 8px" }}
+                  style={{ height: 22, fontSize: 13, fontWeight: 600, maxWidth: 320, padding: "1px 8px" }}
                   value={titleDraft}
                   onChange={(e) => setTitleDraft(e.target.value)}
                   onBlur={() => void onSaveTitle()}
@@ -338,9 +362,10 @@ export function ConversationHeader({
                     alignItems: "center",
                     gap: 5,
                     flex: "0 1 auto",
-                    minWidth: 0,
+                    minWidth: 72,
                     maxWidth: "100%",
                     overflow: "hidden",
+                    whiteSpace: "nowrap",
                     color: "var(--text-primary)",
                     fontSize: 13.5,
                     fontWeight: 600,
@@ -362,13 +387,27 @@ export function ConversationHeader({
                   className="ui-btn ui-btn-ghost ui-btn-xs nous-chat-topbar-meta"
                   disabled={refreshingTitle}
                   onClick={() => void onRefreshTitleFromGoal()}
-                  title="按当前目标更新标题（基于当前计划、续接摘要或需求目标，零模型开销）"
-                  style={{ height: 22, padding: "0 5px", flexShrink: 0, color: "var(--text-muted)" }}
+                  aria-label={refreshingTitle ? "正在按目标更新标题" : "按目标更新标题"}
+                  title={
+                    refreshingTitle
+                      ? "正在按当前目标更新标题..."
+                      : "按当前目标更新标题（基于当前计划、续接摘要或需求目标，零模型开销）"
+                  }
+                  style={{
+                    width: 22,
+                    height: 22,
+                    lineHeight: 1,
+                    padding: 0,
+                    flexShrink: 0,
+                    whiteSpace: "nowrap",
+                    color: "var(--text-muted)",
+                  }}
                 >
-                  <Sparkles size={11} />
-                  <span className="hidden lg:inline">
-                    {refreshingTitle ? "更新中..." : "按目标更新标题"}
-                  </span>
+                  <Sparkles
+                    size={12}
+                    className={refreshingTitle ? "animate-spin" : undefined}
+                    style={{ flexShrink: 0 }}
+                  />
                 </button>
               )}
 
@@ -380,8 +419,9 @@ export function ConversationHeader({
                     border: "none",
                     cursor: onOpenWorkstream ? "pointer" : "default",
                     maxWidth: 176,
+                    minWidth: 0,
                     overflow: "hidden",
-                    flexShrink: 0,
+                    flexShrink: 1,
                   }}
                   title={`所属需求：${linkedWorkstream?.title ?? session.workstreamId}${session.stageTag ? ` · 阶段：${session.stageTag}` : ""}${session.contextMode === "minimal" ? "（极简独立视角）" : ""}（点击打开需求视图）`}
                   onClick={() => onOpenWorkstream?.(session.workstreamId!)}
@@ -439,7 +479,10 @@ export function ConversationHeader({
                   data-testid="fork-lineage-badge"
                   className="ui-badge mono nous-chat-topbar-meta"
                   style={{
-                    flexShrink: 0,
+                    flexShrink: 1,
+                    minWidth: 0,
+                    maxWidth: 180,
+                    overflow: "hidden",
                     border: "1px solid color-mix(in srgb, #8b5cf6 40%, transparent)",
                     background: "color-mix(in srgb, #8b5cf6 12%, transparent)",
                     color: "#7c3aed",
@@ -452,7 +495,7 @@ export function ConversationHeader({
                   onClick={() => onOpenSession?.(forkSourceSessionId)}
                 >
                   <GitFork size={10} style={{ flexShrink: 0 }} />
-                  <span>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     Forked from {forkSourceSessionId.slice(0, 12)} @ Turn {session.forkedAtTurn ?? 0}
                   </span>
                 </button>
@@ -469,10 +512,10 @@ export function ConversationHeader({
                 fontSize: 11,
                 lineHeight: 1.25,
                 color: "var(--text-muted)",
-                marginTop: 1,
                 whiteSpace: "nowrap",
                 overflow: "hidden",
                 minWidth: 0,
+                flexShrink: 0,
               }}
             >
               {bot && onOpenBot ? (
@@ -618,10 +661,11 @@ export function ConversationHeader({
                   type="button"
                   data-testid="rollover-segments-trigger"
                   className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+                  aria-label="历史前序分段"
                   title="切换查看该滚新链上的历史前序段"
                 >
                   <History size={13} />
-                  <span>
+                  <span className="nous-chat-topbar-btn-label">
                     {rolloverChainInfo.isViewingOlderSegment && rolloverChainInfo.currentIdx >= 0
                       ? `第 ${rolloverChainInfo.currentIdx + 1}/${rolloverChainInfo.segments.length} 段`
                       : `历史前序 (${rolloverChainInfo.segments.length - 1} 段)`}
@@ -677,11 +721,12 @@ export function ConversationHeader({
               data-testid="header-fork-session-btn"
               className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
               disabled={forking}
+              aria-label="分叉当前会话"
               title="无损分叉当前会话（不修改原会话与原工作区）"
               onClick={() => onOpenForkModal(session.turnCount)}
             >
               <GitFork size={14} />
-              <span className="hidden sm:inline">分叉</span>
+              <span className="nous-chat-topbar-btn-label">分叉</span>
             </button>
           )}
 
@@ -800,6 +845,7 @@ export function ConversationHeader({
             type="button"
             data-testid="header-workstream-upgrade-btn"
             className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
+            aria-label={session.workstreamId ? "调整所属需求" : "关联 / 升级为需求"}
             title={
               session.workstreamId
                 ? "调整所属需求 / 阶段标签 / 上下文模式"
@@ -808,7 +854,7 @@ export function ConversationHeader({
             onClick={onOpenWorkstreamModal}
           >
             <Layers size={14} color={session.workstreamId ? "var(--accent-primary)" : undefined} />
-            <span className="hidden sm:inline">
+            <span className="nous-chat-topbar-btn-label">
               {session.workstreamId ? "需求" : "关联 / 升级为需求"}
             </span>
           </button>
@@ -1028,29 +1074,32 @@ export function ConversationHeader({
                   type="button"
                   className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
                   onClick={() => onOpenInspector("diff")}
+                  aria-label="查看代码 Diff"
                   title="查看工作区实时 Diff 与时光机"
                 >
                   <GitCompare size={14} />
-                  <span className="hidden sm:inline">Diff</span>
+                  <span className="nous-chat-topbar-btn-label">Diff</span>
                 </button>
               )}
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
                 onClick={() => onOpenInspector("terminal", { nodeId: session.nodeId })}
+                aria-label="打开终端"
                 title="打开当前节点交互终端"
               >
                 <Terminal size={14} />
-                <span className="hidden sm:inline">终端</span>
+                <span className="nous-chat-topbar-btn-label">终端</span>
               </button>
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost ui-btn-sm nous-chat-topbar-secondary"
                 onClick={() => onOpenInspector("info")}
+                aria-label="查看速览"
                 title="查看当前 Bot 知识速览与会话详情"
               >
                 <Info size={14} />
-                <span className="hidden sm:inline">速览</span>
+                <span className="nous-chat-topbar-btn-label">速览</span>
               </button>
             </>
           )}

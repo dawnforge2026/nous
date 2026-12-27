@@ -260,6 +260,59 @@ describe("@nous/node-agent Wave B1: file-preview & open_external security and ki
     expect(headlessRes.reason).toBe("HEADLESS_NODE");
     expect(spawned).toHaveLength(0);
 
+    // Linux with virtual Xvfb display (via NOUS_CUA_XVFB=1) refuses to spawn hidden Electron apps
+    const xvfbEnvRes = await openFileExternally(
+      { path: docPath, app: "vscode", line: 12 },
+      {
+        allowedRoots: [allowed],
+        platform: "linux",
+        env: { DISPLAY: ":99", NOUS_CUA_XVFB: "1" },
+        findExecutable: () => "/usr/bin/code",
+        spawnDetached: mockSpawn,
+      },
+    );
+    expect(xvfbEnvRes.ok).toBe(false);
+    expect(xvfbEnvRes.opened).toBe(false);
+    expect(xvfbEnvRes.reason).toBe("HEADLESS_NODE");
+    expect(spawned).toHaveLength(0);
+
+    // Linux with Xvfb detected via injectable display probe also returns HEADLESS_NODE
+    const xvfbProbeRes = await openFileExternally(
+      { path: docPath, app: "default" },
+      {
+        allowedRoots: [allowed],
+        platform: "linux",
+        env: { DISPLAY: ":99" },
+        isVirtualXvfbDisplay: (disp) => disp === ":99",
+        findExecutable: () => "/usr/bin/xdg-open",
+        spawnDetached: mockSpawn,
+      },
+    );
+    expect(xvfbProbeRes.ok).toBe(false);
+    expect(xvfbProbeRes.opened).toBe(false);
+    expect(xvfbProbeRes.reason).toBe("HEADLESS_NODE");
+    expect(spawned).toHaveLength(0);
+
+    // Real Linux desktop display (not Xvfb) still launches normally
+    const linuxGuiRes = await openFileExternally(
+      { path: docPath, app: "default" },
+      {
+        allowedRoots: [allowed],
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        isVirtualXvfbDisplay: () => false,
+        findExecutable: (name) => (name === "xdg-open" ? "/usr/bin/xdg-open" : null),
+        spawnDetached: mockSpawn,
+      },
+    );
+    expect(linuxGuiRes.opened).toBe(true);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0]).toEqual({
+      command: "/usr/bin/xdg-open",
+      args: [realpathSync(docPath)],
+    });
+    spawned.length = 0;
+
     // macOS VS Code --goto line
     const macVscode = await openFileExternally(
       { path: docPath, app: "vscode", line: 24 },

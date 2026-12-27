@@ -4,10 +4,12 @@ import {
   existsSync,
   lstatSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
   statSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { isSensitiveRepoFile } from "@nous/git-workspace";
 import { findExecutableOnPath } from "@nous/node-runtimes";
@@ -92,6 +94,8 @@ export interface FilePreviewRuntimeOptions {
   exists?: (p: string) => boolean;
   findExecutable?: (name: string) => string | null;
   spawnDetached?: (command: string, args: string[]) => Promise<void>;
+  /** Optional override for Linux virtual Xvfb display detection (keeps unit tests deterministic). */
+  isVirtualXvfbDisplay?: (display: string, env: NodeJS.ProcessEnv) => boolean;
 }
 
 const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown", ".mdx", ".mkd"]);
@@ -662,10 +666,69 @@ function resolveVsCodeExecutable(
   return null;
 }
 
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  if (!value) return false;
+  const norm = value.trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes" || norm === "on";
+}
+
+function parseX11DisplayNumber(display: string): string | null {
+  const match = /:(\d+)(?:\.\d+)?$/.exec(display.trim());
+  return match?.[1] ?? null;
+}
+
+/**
+ * Detects whether a Linux X11 `DISPLAY` is backed by a headless virtual `Xvfb` server
+ * (either via `NOUS_CUA_XVFB` env flag or by inspecting the X server lockfile PID's `/proc/<pid>/cmdline`).
+ */
+export function isLinuxVirtualXvfbDisplay(
+  display: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (isTruthyEnvFlag(env.NOUS_CUA_XVFB)) {
+    return true;
+  }
+  const cleanDisplay = display?.trim();
+  if (!cleanDisplay || process.platform !== "linux") {
+    return false;
+  }
+  const displayNum = parseX11DisplayNumber(cleanDisplay);
+  if (!displayNum) {
+    return false;
+  }
+
+  const lockFileName = `.X${displayNum}-lock`;
+  const lockCandidates = [join(tmpdir(), lockFileName)];
+  const x11StandardLock = join("/", "tmp", lockFileName);
+  if (!lockCandidates.includes(x11StandardLock)) {
+    lockCandidates.push(x11StandardLock);
+  }
+
+  for (const lockPath of lockCandidates) {
+    try {
+      if (!existsSync(lockPath)) continue;
+      const pidText = readFileSync(lockPath, "utf-8").trim();
+      const pid = Number.parseInt(pidText, 10);
+      if (!Number.isInteger(pid) || pid <= 0) continue;
+      const cmdlinePath = join("/", "proc", String(pid), "cmdline");
+      const rawCmdline = readFileSync(cmdlinePath, "utf-8");
+      const argv0 = rawCmdline.split("\0")[0] ?? "";
+      const exeName = basename(argv0).toLowerCase();
+      if (exeName === "xvfb" || exeName === "xvfb-run") {
+        return true;
+      }
+    } catch {
+      // Ignore unreadable lockfile / proc entry and continue safely
+    }
+  }
+
+  return false;
+}
+
 /**
  * Controlled local-open helper for files strictly inside `allowedRoots`.
  * Launches VS Code (`--goto path:line`) or the OS default handler using `shell: false` (zero shell interpolation),
- * and degrades gracefully on headless Linux servers with `reason: "HEADLESS_NODE"`.
+ * and degrades gracefully on headless Linux servers (including virtual Xvfb displays) with `reason: "HEADLESS_NODE"`.
  */
 export async function openFileExternally(
   rawParams: FileOpenExternalParams | unknown,
@@ -685,16 +748,32 @@ export async function openFileExternally(
   const exists = opts.exists ?? existsSync;
   const findExe = opts.findExecutable ?? findExecutableOnPath;
   const spawnDetached = opts.spawnDetached ?? defaultSpawnDetached;
+  const checkVirtualXvfb = opts.isVirtualXvfbDisplay ?? isLinuxVirtualXvfbDisplay;
 
-  if (platform === "linux" && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
-    return {
-      ok: false,
-      opened: false,
-      path: realPath,
-      app,
-      reason: "HEADLESS_NODE",
-      message: "该节点无图形桌面环境（headless Linux），请复制文件路径在本地打开",
-    };
+  if (platform === "linux") {
+    const display = env.DISPLAY?.trim() ?? "";
+    const waylandDisplay = env.WAYLAND_DISPLAY?.trim() ?? "";
+    if (!display && !waylandDisplay) {
+      return {
+        ok: false,
+        opened: false,
+        path: realPath,
+        app,
+        reason: "HEADLESS_NODE",
+        message: "该节点无图形桌面环境（headless Linux），请复制文件路径在本地打开",
+      };
+    }
+    if (!waylandDisplay && display && checkVirtualXvfb(display, env)) {
+      return {
+        ok: false,
+        opened: false,
+        path: realPath,
+        app,
+        reason: "HEADLESS_NODE",
+        message:
+          "该节点仅运行虚拟 Xvfb 显示（headless Linux），无法展示远端桌面应用，请在本机打开副本或复制文件路径",
+      };
+    }
   }
 
   let command: string | null = null;

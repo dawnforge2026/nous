@@ -101,6 +101,7 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(conf.app.security.csp).toContain(
       "frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost;",
     );
+    expect(conf.app.security.csp).toContain("object-src 'self' blob:;");
     expect(conf.plugins?.updater?.pubkey?.length ?? 0).toBeGreaterThan(40);
     expect(conf.plugins?.updater?.endpoints).toContain(
       "https://github.com/dawnforge2026/nous/releases/latest/download/latest.json",
@@ -306,13 +307,31 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
   it("exits macOS native fullscreen safely via hide_seq before hiding in both CloseRequested and toggle_main_window", () => {
     const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
     expect(libRs).toContain("hide_seq: AtomicU64");
-    expect(libRs).toContain("fn hide_main_window_safely(app: &AppHandle, win: &WebviewWindow)");
+    expect(libRs).toContain("fn hide_main_window_safely(app: &AppHandle, win: &Window)");
     expect(libRs).toContain("fn cancel_pending_main_window_hide(app: &AppHandle)");
     expect(libRs).toContain("let _ = win.set_fullscreen(false);");
     expect(libRs).toContain("app_handle.run_on_main_thread");
     const safeHideCalls = libRs.match(/hide_main_window_safely\(/g) ?? [];
     // Declaration + toggle_main_window + WindowEvent::CloseRequested = at least 3 occurrences
     expect(safeHideCalls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("enables Tauri unstable child webview feature and registers native web-preview + local/remote file-open commands", () => {
+    const cargoToml = readFileSync(join(TAURI_DIR, "Cargo.toml"), "utf-8");
+    expect(cargoToml).toMatch(/tauri\s*=\s*\{[^}]*"unstable"/);
+
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    for (const cmd of [
+      "web_preview_open",
+      "web_preview_set_bounds",
+      "web_preview_navigate",
+      "web_preview_close",
+      "open_local_file_in_app",
+      "save_and_open_remote_preview_file",
+    ]) {
+      expect(libRs).toContain(cmd);
+    }
+    expect(libRs).toContain("nous://web-preview-nav");
   });
 
   it("registers check_local_binary_update IPC and hardens relaunch_desktop_app for replaced macOS .app bundles", () => {

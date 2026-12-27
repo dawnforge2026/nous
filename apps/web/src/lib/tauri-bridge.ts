@@ -62,6 +62,7 @@ export interface LocalProfileCredentials {
 
 export interface DesktopRuntimeInfo {
   platform: string;
+  hostname?: string | null;
   profile: string;
   tauriVersion: string;
   hubUrl: string;
@@ -69,6 +70,17 @@ export interface DesktopRuntimeInfo {
   availableProfiles?: LocalProfileSummary[];
   /** True when the native shell enabled macOS Overlay titlebar (`titleBarStyle: "Overlay"`). */
   overlayTitlebar?: boolean;
+}
+
+export interface LocalFileOpenResult {
+  ok: boolean;
+  opened: boolean;
+  path: string;
+  app: "vscode" | "default";
+  command?: string | null;
+  reason?: string | null;
+  message?: string | null;
+  unsupported?: boolean;
 }
 
 export interface DroppedFilePayload {
@@ -211,6 +223,216 @@ export async function clearWebPreviewAllowlist(): Promise<void> {
     await internals.invoke("clear_web_preview_allowlist");
   } catch {
     // Ignore when unavailable
+  }
+}
+
+export interface WebPreviewBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type WebPreviewNavAction = "back" | "forward" | "reload";
+
+export interface WebPreviewOpenResult {
+  ok: boolean;
+  unsupported?: boolean;
+  error?: string;
+}
+
+function isCommandNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /command\s+[a-z0-9_]+\s+not\s+found|unknown command|not implemented/i.test(msg);
+}
+
+/**
+ * Opens or navigates Tauri v2's native embedded `"web-preview"` child webview at the specified
+ * logical bounds inside the `"main"` window. Returns `{ ok: false, unsupported: true }` outside
+ * Tauri desktop or on older Tauri binaries so callers can fall back to sandboxed `<iframe>`.
+ */
+export async function webPreviewOpen(
+  url: string,
+  bounds: WebPreviewBounds,
+): Promise<WebPreviewOpenResult> {
+  const trimmed = url.trim();
+  if (!isAllowedExternalHttpUrl(trimmed)) {
+    return { ok: false, error: "仅允许预览 http:// 或 https:// 网址" };
+  }
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return { ok: false, unsupported: true };
+  }
+  try {
+    await internals.invoke("web_preview_open", {
+      url: trimmed,
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.max(1, bounds.width),
+      height: Math.max(1, bounds.height),
+    });
+    return { ok: true };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err ?? "无法打开原生网页预览");
+    return {
+      ok: false,
+      unsupported: isCommandNotFoundError(err),
+      error,
+    };
+  }
+}
+
+/**
+ * Updates logical bounds and visibility of the native embedded `"web-preview"` child webview.
+ */
+export async function webPreviewSetBounds(
+  bounds: WebPreviewBounds,
+  visible: boolean,
+): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke("web_preview_set_bounds", {
+      x: bounds.x,
+      y: bounds.y,
+      width: Math.max(1, bounds.width),
+      height: Math.max(1, bounds.height),
+      visible: Boolean(visible),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sends a navigation command (`"back"`, `"forward"`, or `"reload"`) to the native `"web-preview"`
+ * child webview.
+ */
+export async function webPreviewNavigate(action: WebPreviewNavAction): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke("web_preview_navigate", { action });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hides and closes the native embedded `"web-preview"` child webview cleanly.
+ */
+export async function webPreviewClose(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke("web_preview_close");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Subscribes to `"nous://web-preview-nav"` navigation updates emitted by the native child webview
+ * whenever redirects or in-page link clicks change the loaded URL.
+ */
+export function subscribeWebPreviewNav(onNavigate: (url: string) => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const handler = (evt: Event) => {
+    const detail = (evt as CustomEvent<{ url?: string } | undefined>).detail;
+    if (typeof detail?.url === "string" && detail.url.trim().length > 0) {
+      onNavigate(detail.url.trim());
+    }
+  };
+  window.addEventListener("nous://web-preview-nav", handler);
+  return () => window.removeEventListener("nous://web-preview-nav", handler);
+}
+
+/**
+ * Opens an existing local file directly in local VS Code or the OS default app via the Tauri shell.
+ * Returns `{ ok: false, opened: false, unsupported: true }` on Web or older Tauri binaries.
+ */
+export async function openLocalFileInApp(opts: {
+  path: string;
+  app: "vscode" | "default";
+  line?: number;
+  column?: number;
+}): Promise<LocalFileOpenResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      ok: false,
+      opened: false,
+      path: opts.path,
+      app: opts.app,
+      unsupported: true,
+    };
+  }
+  try {
+    return await internals.invoke<LocalFileOpenResult>("open_local_file_in_app", {
+      path: opts.path,
+      app: opts.app,
+      ...(opts.line !== undefined ? { line: opts.line } : {}),
+      ...(opts.column !== undefined ? { column: opts.column } : {}),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err ?? "打开本地文件失败");
+    return {
+      ok: false,
+      opened: false,
+      path: opts.path,
+      app: opts.app,
+      unsupported: isCommandNotFoundError(err),
+      message,
+    };
+  }
+}
+
+/**
+ * Saves a remote node's preview file bytes (<= 25 MiB) into Tauri's local preview cache and opens
+ * that local copy in local VS Code or the OS default app.
+ */
+export async function saveAndOpenRemotePreviewFile(opts: {
+  nodeId: string;
+  remotePath: string;
+  filename: string;
+  contentBase64: string;
+  app: "vscode" | "default";
+  line?: number;
+  column?: number;
+}): Promise<LocalFileOpenResult> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) {
+    return {
+      ok: false,
+      opened: false,
+      path: opts.remotePath,
+      app: opts.app,
+      unsupported: true,
+    };
+  }
+  try {
+    return await internals.invoke<LocalFileOpenResult>("save_and_open_remote_preview_file", {
+      nodeId: opts.nodeId,
+      remotePath: opts.remotePath,
+      filename: opts.filename,
+      contentBase64: opts.contentBase64,
+      app: opts.app,
+      ...(opts.line !== undefined ? { line: opts.line } : {}),
+      ...(opts.column !== undefined ? { column: opts.column } : {}),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err ?? "保存并打开远端副本失败");
+    return {
+      ok: false,
+      opened: false,
+      path: opts.remotePath,
+      app: opts.app,
+      unsupported: isCommandNotFoundError(err),
+      message,
+    };
   }
 }
 

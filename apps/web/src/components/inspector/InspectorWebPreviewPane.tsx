@@ -10,14 +10,78 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { allowWebPreviewUrl, openExternalUrl } from "../../lib/tauri-bridge.js";
+import {
+  allowWebPreviewUrl,
+  isTauriDesktop,
+  openExternalUrl,
+  subscribeWebPreviewNav,
+  webPreviewClose,
+  webPreviewNavigate,
+  webPreviewOpen,
+  webPreviewSetBounds,
+  type WebPreviewBounds,
+} from "../../lib/tauri-bridge.js";
 
 /**
- * Sandboxed iframe attribute for human-facing built-in webpage previews.
+ * Sandboxed iframe attribute for human-facing built-in webpage previews (Web & fallback mode).
  * Strictly omits `allow-top-navigation` so embedded sites can never hijack the cockpit shell.
  */
 export const WEB_PREVIEW_IFRAME_SANDBOX =
   "allow-same-origin allow-scripts allow-forms allow-popups";
+
+/**
+ * DOM selector identifying modals, menus, popovers, and drawers that must always sit above
+ * the native child webview (so the native child webview automatically hides while they are open).
+ */
+export const WEB_PREVIEW_OVERLAY_SELECTOR = [
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="menu"]',
+  '[data-testid="needs-you-drawer-backdrop"]',
+  '[data-state="open"][data-radix-popper-content-wrapper]',
+  '[data-radix-popper-content-wrapper] > [data-state="open"]:not([role="tooltip"])',
+  '.radix-overlay[data-state="open"]',
+].join(", ");
+
+/**
+ * Returns `true` when any visible overlay/dialog/menu/drawer is currently mounted in `doc`,
+ * ignoring ancestors of `hostEl` (such as narrow-viewport `.nous-inspector-overlay[role="dialog"]`
+ * that wraps the inspector itself).
+ */
+export function hasVisibleOverlayInDocument(
+  doc: Document | null | undefined,
+  hostEl?: Element | null,
+): boolean {
+  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  const matches = doc.querySelectorAll(WEB_PREVIEW_OVERLAY_SELECTOR);
+  for (let i = 0; i < matches.length; i += 1) {
+    const el = matches[i];
+    if (!el) continue;
+    if (hostEl && typeof el.contains === "function" && el.contains(hostEl)) {
+      continue;
+    }
+    if (el.getAttribute("data-state") === "closed" || el.getAttribute("aria-hidden") === "true") {
+      continue;
+    }
+    const htmlEl = el as HTMLElement;
+    if (htmlEl.hidden) continue;
+    if (htmlEl.style?.display === "none" || htmlEl.style?.visibility === "hidden") {
+      continue;
+    }
+    if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      try {
+        const computed = window.getComputedStyle(el);
+        if (computed.display === "none" || computed.visibility === "hidden" || computed.opacity === "0") {
+          continue;
+        }
+      } catch {
+        // Ignore computed-style errors in detached nodes
+      }
+    }
+    return true;
+  }
+  return false;
+}
 
 const MAX_HISTORY_ENTRIES = 50;
 
@@ -151,12 +215,15 @@ export interface InspectorWebPreviewPaneProps {
   active: boolean;
   requestedUrl: string | null;
   onConsumedRequestedUrl: () => void;
+  /** Optional explicit occlusion signal from parent overlays. */
+  overlayOpen?: boolean;
 }
 
 export function InspectorWebPreviewPane({
   active,
   requestedUrl,
   onConsumedRequestedUrl,
+  overlayOpen = false,
 }: InspectorWebPreviewPaneProps) {
   const [history, setHistory] = useState<WebPreviewHistoryState>(() => createWebPreviewHistory());
   const [addressInput, setAddressInput] = useState("");
@@ -165,9 +232,69 @@ export function InspectorWebPreviewPane({
   const [loading, setLoading] = useState(false);
   const [iframeSrc, setIframeSrc] = useState<string | null>(null);
   const [noticeDismissed, setNoticeDismissed] = useState(false);
+  const [nativeSupported, setNativeSupported] = useState<boolean>(() => isTauriDesktop());
+  const [nativeAttached, setNativeAttached] = useState(false);
+  const [domOverlayOccluded, setDomOverlayOccluded] = useState(false);
+  const [documentHidden, setDocumentHidden] = useState<boolean>(() =>
+    typeof document !== "undefined" ? Boolean(document.hidden) : false,
+  );
 
   const activeUrl = currentWebPreviewUrl(history);
+  const useNativeWebview = nativeSupported;
+  const isOccluded = overlayOpen || domOverlayOccluded || documentHidden;
+
   const loadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewHostRef = useRef<HTMLDivElement | null>(null);
+  const suppressOpenForUrlRef = useRef<string | null>(null);
+  const nativeAttachedRef = useRef(false);
+  nativeAttachedRef.current = nativeAttached;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const activeUrlRef = useRef(activeUrl);
+  activeUrlRef.current = activeUrl;
+  const isOccludedRef = useRef(isOccluded);
+  isOccludedRef.current = isOccluded;
+  const lastBoundsKeyRef = useRef<string>("");
+
+  const readHostBounds = useCallback((): WebPreviewBounds => {
+    const el = previewHostRef.current;
+    if (!el || typeof el.getBoundingClientRect !== "function") {
+      return { x: 0, y: 0, width: 1, height: 1 };
+    }
+    const rect = el.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.round(rect.left)),
+      y: Math.max(0, Math.round(rect.top)),
+      width: Math.max(0, Math.round(rect.width)),
+      height: Math.max(0, Math.round(rect.height)),
+    };
+  }, []);
+
+  const syncNativeBounds = useCallback(
+    (force = false) => {
+      if (!useNativeWebview || !nativeAttachedRef.current) return;
+      const bounds = readHostBounds();
+      const visible =
+        activeRef.current &&
+        Boolean(activeUrlRef.current) &&
+        !isOccludedRef.current &&
+        bounds.width >= 2 &&
+        bounds.height >= 2;
+      const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height},${visible ? 1 : 0}`;
+      if (!force && key === lastBoundsKeyRef.current) return;
+      lastBoundsKeyRef.current = key;
+      void webPreviewSetBounds(
+        {
+          x: bounds.x,
+          y: bounds.y,
+          width: Math.max(1, bounds.width),
+          height: Math.max(1, bounds.height),
+        },
+        visible,
+      );
+    },
+    [useNativeWebview, readHostBounds],
+  );
 
   const navigateTo = useCallback((raw: string) => {
     const res = validateWebPreviewUrl(raw);
@@ -175,6 +302,7 @@ export function InspectorWebPreviewPane({
       setValidationError(res.error);
       return false;
     }
+    suppressOpenForUrlRef.current = null;
     setValidationError(null);
     setAddressInput(res.url);
     setHistory((prev) => pushWebPreviewHistory(prev, res.url));
@@ -198,13 +326,178 @@ export function InspectorWebPreviewPane({
     }
   }, [activeUrl]);
 
-  // Register origin in Tauri desktop allowlist (no-op on Web) before mounting iframe src
+  // Close native child webview cleanly when pane unmounts (e.g. Inspector closed)
+  useEffect(() => {
+    if (!useNativeWebview) return;
+    return () => {
+      lastBoundsKeyRef.current = "";
+      void webPreviewClose();
+    };
+  }, [useNativeWebview]);
+
+  // Listen for child webview redirect / in-page navigation events to keep address bar synced
+  useEffect(() => {
+    if (!useNativeWebview) return;
+    return subscribeWebPreviewNav((navUrl) => {
+      const validated = validateWebPreviewUrl(navUrl);
+      if (!validated.ok) return;
+      setLoading(false);
+      if (loadTimerRef.current) {
+        clearTimeout(loadTimerRef.current);
+        loadTimerRef.current = null;
+      }
+      setAddressInput(validated.url);
+      setValidationError(null);
+      setHistory((prev) => {
+        const cur = currentWebPreviewUrl(prev);
+        if (cur === validated.url) return prev;
+        suppressOpenForUrlRef.current = validated.url;
+        return pushWebPreviewHistory(prev, validated.url);
+      });
+    });
+  }, [useNativeWebview]);
+
+  // Critical Overlay Occlusion Guard: automatically hide native child webview whenever any modal,
+  // dropdown menu, popover, or Needs You drawer is open or document is hidden.
+  useEffect(() => {
+    if (!useNativeWebview || typeof document === "undefined") return;
+
+    const recomputeOcclusion = () => {
+      setDomOverlayOccluded(hasVisibleOverlayInDocument(document, previewHostRef.current));
+      setDocumentHidden(Boolean(document.hidden));
+    };
+
+    recomputeOcclusion();
+
+    let rafId: number | null = null;
+    const scheduleCheck = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        recomputeOcclusion();
+      });
+    };
+
+    const observer =
+      typeof MutationObserver !== "undefined" && document.body
+        ? new MutationObserver(scheduleCheck)
+        : null;
+    observer?.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["role", "data-state", "data-testid", "aria-hidden", "hidden", "style", "class"],
+    });
+
+    document.addEventListener("visibilitychange", recomputeOcclusion);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      observer?.disconnect();
+      document.removeEventListener("visibilitychange", recomputeOcclusion);
+    };
+  }, [useNativeWebview]);
+
+  // Track preview container bounds via ResizeObserver + window resize/scroll
+  useEffect(() => {
+    if (!useNativeWebview || !nativeAttached) return;
+    syncNativeBounds(true);
+
+    let rafId: number | null = null;
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        syncNativeBounds(false);
+      });
+    };
+
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleSync) : null;
+    if (ro && previewHostRef.current) {
+      ro.observe(previewHostRef.current);
+    }
+    if (ro && typeof document !== "undefined" && document.documentElement) {
+      ro.observe(document.documentElement);
+    }
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", scheduleSync);
+      window.addEventListener("scroll", scheduleSync, true);
+    }
+
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("resize", scheduleSync);
+        window.removeEventListener("scroll", scheduleSync, true);
+      }
+    };
+  }, [useNativeWebview, nativeAttached, active, isOccluded, activeUrl, syncNativeBounds]);
+
+  // Open/navigate native child webview OR mount iframe fallback
   useEffect(() => {
     if (!activeUrl) {
       setIframeSrc(null);
       setLoading(false);
+      if (useNativeWebview && nativeAttachedRef.current) {
+        setNativeAttached(false);
+        lastBoundsKeyRef.current = "";
+        void webPreviewClose();
+      }
       return;
     }
+
+    // Native Tauri v2 child webview mode
+    if (useNativeWebview) {
+      if (suppressOpenForUrlRef.current === activeUrl) {
+        suppressOpenForUrlRef.current = null;
+        syncNativeBounds(false);
+        return;
+      }
+
+      let cancelled = false;
+      setLoading(true);
+      if (loadTimerRef.current) clearTimeout(loadTimerRef.current);
+      loadTimerRef.current = setTimeout(() => {
+        if (!cancelled) setLoading(false);
+      }, 6_000);
+
+      const bounds = readHostBounds();
+      void webPreviewOpen(activeUrl, {
+        x: bounds.x,
+        y: bounds.y,
+        width: Math.max(1, bounds.width),
+        height: Math.max(1, bounds.height),
+      }).then((res) => {
+        if (cancelled) return;
+        if (!res.ok) {
+          if (res.unsupported) {
+            // Older Tauri binary without native child webview commands: gracefully fall back to iframe
+            setNativeSupported(false);
+            setNativeAttached(false);
+            return;
+          }
+          setLoading(false);
+          if (res.error) setValidationError(res.error);
+          return;
+        }
+        setNativeAttached(true);
+        nativeAttachedRef.current = true;
+        lastBoundsKeyRef.current = "";
+        syncNativeBounds(true);
+      });
+
+      return () => {
+        cancelled = true;
+        if (loadTimerRef.current) {
+          clearTimeout(loadTimerRef.current);
+          loadTimerRef.current = null;
+        }
+      };
+    }
+
+    // Standard Web / fallback sandboxed iframe mode
     let cancelled = false;
     setLoading(true);
     if (loadTimerRef.current) clearTimeout(loadTimerRef.current);
@@ -224,18 +517,45 @@ export function InspectorWebPreviewPane({
         loadTimerRef.current = null;
       }
     };
-  }, [activeUrl, reloadNonce]);
+  }, [activeUrl, reloadNonce, useNativeWebview, readHostBounds, syncNativeBounds]);
 
   const handleBack = () => {
+    if (useNativeWebview && nativeAttached) {
+      const next = goBackWebPreviewHistory(history);
+      const nextUrl = currentWebPreviewUrl(next);
+      if (nextUrl) {
+        suppressOpenForUrlRef.current = nextUrl;
+      }
+      setHistory(next);
+      void webPreviewNavigate("back");
+      return;
+    }
     setHistory((prev) => goBackWebPreviewHistory(prev));
   };
 
   const handleForward = () => {
+    if (useNativeWebview && nativeAttached) {
+      const next = goForwardWebPreviewHistory(history);
+      const nextUrl = currentWebPreviewUrl(next);
+      if (nextUrl) {
+        suppressOpenForUrlRef.current = nextUrl;
+      }
+      setHistory(next);
+      void webPreviewNavigate("forward");
+      return;
+    }
     setHistory((prev) => goForwardWebPreviewHistory(prev));
   };
 
   const handleRefresh = () => {
     if (!activeUrl) return;
+    if (useNativeWebview && nativeAttached) {
+      setLoading(true);
+      if (loadTimerRef.current) clearTimeout(loadTimerRef.current);
+      loadTimerRef.current = setTimeout(() => setLoading(false), 5_000);
+      void webPreviewNavigate("reload");
+      return;
+    }
     setReloadNonce((n) => n + 1);
   };
 
@@ -377,8 +697,8 @@ export function InspectorWebPreviewPane({
         </div>
       )}
 
-      {/* Friendly non-blocking X-Frame-Options / frame-ancestors notice banner */}
-      {activeUrl && !noticeDismissed && (
+      {/* Friendly non-blocking X-Frame-Options / frame-ancestors notice banner (iframe fallback mode only) */}
+      {!useNativeWebview && activeUrl && !noticeDismissed && (
         <div
           role="status"
           data-testid="web-preview-xfo-notice"
@@ -416,7 +736,12 @@ export function InspectorWebPreviewPane({
       )}
 
       {/* Main Preview Body */}
-      <div style={{ flex: 1, minHeight: 0, position: "relative", display: "flex", flexDirection: "column" }}>
+      <div
+        ref={previewHostRef}
+        data-testid="web-preview-host"
+        data-preview-mode={useNativeWebview ? "native-webview" : "iframe"}
+        style={{ flex: 1, minHeight: 0, position: "relative", display: "flex", flexDirection: "column" }}
+      >
         {!activeUrl ? (
           <div
             style={{
@@ -467,6 +792,28 @@ export function InspectorWebPreviewPane({
                 </button>
               ))}
             </div>
+          </div>
+        ) : useNativeWebview ? (
+          <div
+            data-testid="web-preview-native-surface"
+            style={{
+              flex: 1,
+              minHeight: 0,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              background: "var(--bg-canvas)",
+              color: "var(--text-muted)",
+              fontSize: 12,
+              padding: 16,
+              textAlign: "center",
+            }}
+          >
+            {isOccluded
+              ? "弹层或菜单打开中，原生网页预览已自动避让隐藏"
+              : loading
+                ? "正在加载原生网页预览..."
+                : null}
           </div>
         ) : (
           <>

@@ -449,6 +449,7 @@ export function RightInspector({
           theme={theme}
           sessionId={session?.id ?? null}
           nodeId={effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id ?? null}
+          node={node ?? nodes.find((n) => n.id === (effectiveNodeId ?? bot?.defaultNodeId ?? nodes[0]?.id)) ?? null}
           cwd={effectiveWorktreePath}
           maximized={maximized}
           active={effectiveActiveTab === "files"}
