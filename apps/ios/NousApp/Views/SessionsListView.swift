@@ -658,39 +658,47 @@ struct SessionsListView: View {
             }
         } else {
             if !grouped.sessions.isEmpty {
-                Section(L10n.t("Sessions (\(grouped.sessions.count))", "会话 (\(grouped.sessions.count))")) {
+                Section {
                     ForEach(grouped.sessions) { hit in
                         globalSearchHitRow(hit, icon: "bubble.left.and.bubble.right.fill", tint: NousTheme.accent)
                     }
+                } header: {
+                    Text(L10n.t("Sessions (\(grouped.sessions.count))", "会话 (\(grouped.sessions.count))"))
+                        .accessibilityIdentifier("global-search-section-sessions")
                 }
-                .accessibilityIdentifier("global-search-section-sessions")
             }
 
             if !grouped.messages.isEmpty {
-                Section(L10n.t("Messages (\(grouped.messages.count))", "消息 (\(grouped.messages.count))")) {
+                Section {
                     ForEach(grouped.messages) { hit in
                         globalSearchHitRow(hit, icon: "text.bubble.fill", tint: NousTheme.ok)
                     }
+                } header: {
+                    Text(L10n.t("Messages (\(grouped.messages.count))", "消息 (\(grouped.messages.count))"))
+                        .accessibilityIdentifier("global-search-section-messages")
                 }
-                .accessibilityIdentifier("global-search-section-messages")
             }
 
             if !grouped.workstreams.isEmpty {
-                Section(L10n.t("Workstreams (\(grouped.workstreams.count))", "工作流 (\(grouped.workstreams.count))")) {
+                Section {
                     ForEach(grouped.workstreams) { hit in
                         globalSearchHitRow(hit, icon: "rectangle.3.group.fill", tint: NousTheme.delegation)
                     }
+                } header: {
+                    Text(L10n.t("Workstreams (\(grouped.workstreams.count))", "工作流 (\(grouped.workstreams.count))"))
+                        .accessibilityIdentifier("global-search-section-workstreams")
                 }
-                .accessibilityIdentifier("global-search-section-workstreams")
             }
 
             if !grouped.docs.isEmpty {
-                Section(L10n.t("Docs (\(grouped.docs.count))", "文档 (\(grouped.docs.count))")) {
+                Section {
                     ForEach(grouped.docs) { hit in
                         globalSearchHitRow(hit, icon: "doc.text.fill", tint: NousTheme.wakeup)
                     }
+                } header: {
+                    Text(L10n.t("Docs (\(grouped.docs.count))", "文档 (\(grouped.docs.count))"))
+                        .accessibilityIdentifier("global-search-section-docs")
                 }
-                .accessibilityIdentifier("global-search-section-docs")
             }
         }
     }

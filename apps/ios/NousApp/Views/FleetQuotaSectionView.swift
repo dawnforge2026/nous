@@ -33,6 +33,7 @@ struct FleetQuotaSectionView: View {
                 HStack(alignment: .center) {
                     Text(L10n.t("Provider Plan Quota (\(readings.count))", "服务商额度监控 (\(readings.count))"))
                         .font(.caption.weight(.semibold))
+                        .accessibilityIdentifier("fleet-quota-section")
                     Spacer()
                     Button {
                         guard !isRefreshingQuota else { return }
@@ -55,7 +56,6 @@ struct FleetQuotaSectionView: View {
                     .accessibilityIdentifier("fleet-quota-refresh-button")
                 }
             }
-            .accessibilityIdentifier("fleet-quota-section")
         }
 
         // 2. Cost Budgets Section
@@ -82,8 +82,8 @@ struct FleetQuotaSectionView: View {
             } header: {
                 Text(L10n.t("Cost Budgets", "成本预算"))
                     .font(.caption.weight(.semibold))
+                    .accessibilityIdentifier("fleet-budgets-section")
             }
-            .accessibilityIdentifier("fleet-budgets-section")
         }
 
         // 3. Outdated CLI Versions Glance
@@ -101,8 +101,8 @@ struct FleetQuotaSectionView: View {
                 )
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(NousTheme.warn)
+                .accessibilityIdentifier("fleet-cli-outdated-section")
             }
-            .accessibilityIdentifier("fleet-cli-outdated-section")
         }
     }
 
