@@ -42,6 +42,7 @@ export const AgentAnomalySchema = z.object({
   firstSeenAt: z.number().int().positive(),
   lastSeenAt: z.number().int().positive(),
   resolvedAt: z.number().int().positive().nullable().optional(),
+  alertedAt: z.number().int().positive().nullable().optional(),
 });
 export type AgentAnomaly = z.infer<typeof AgentAnomalySchema>;
 

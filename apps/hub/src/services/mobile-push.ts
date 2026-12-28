@@ -86,6 +86,14 @@ export interface MobilePushServiceOptions {
   /** Optional outbound HTTP/HTTPS proxy URL (e.g. `hub.relay.proxyUrl`) for Bark & Webhook push delivery. */
   proxyUrl?: string;
   timeoutMs?: number;
+  /** Max concurrent in-flight outbound pushes per device channel (default: 4). */
+  maxConcurrentPerChannel?: number;
+  /** Sliding burst window (ms) for coalescing `anomaly_critical` bursts per channel (default: 10000; 0 disables). */
+  anomalyBurstWindowMs?: number;
+  /** Max individual `anomaly_critical` pushes per channel per burst window before coalescing (default: 5). */
+  anomalyBurstMaxPerWindow?: number;
+  /** Coalesce flush delay (ms) for excess `anomaly_critical` bursts (default: 200). */
+  anomalyCoalesceDelayMs?: number;
   /** Optional clock for deterministic Quiet Hours testing. */
   now?: () => number;
 }
@@ -245,13 +253,23 @@ function buildProxyAuthHeader(parsedProxy: URL): string | null {
   return `Basic ${Buffer.from(creds, "utf8").toString("base64")}`;
 }
 
+const noopSocketError = (): void => {
+  // Intentional sink to prevent unhandled 'error' events during socket handoff or teardown.
+};
+
+interface HttpConnectTunnelResult {
+  socket: net.Socket;
+  takeHandoffState: () => { error: Error | null; closed: boolean };
+}
+
 function openHttpConnectTunnel(
   parsedProxy: URL,
   targetHost: string,
   targetPort: number,
   signal?: AbortSignal | null,
-): Promise<net.Socket> {
-  return new Promise<net.Socket>((resolve, reject) => {
+  rejectUnauthorized?: boolean,
+): Promise<HttpConnectTunnelResult> {
+  return new Promise<HttpConnectTunnelResult>((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error("PROXY_REQUEST_ABORTED"));
       return;
@@ -273,6 +291,7 @@ function openHttpConnectTunnel(
             host: proxyHost,
             port: proxyPort,
             servername: net.isIP(proxyHost) ? undefined : proxyHost,
+            ...(rejectUnauthorized !== undefined ? { rejectUnauthorized } : {}),
           })
         : net.connect({ host: proxyHost, port: proxyPort });
 
@@ -281,7 +300,6 @@ function openHttpConnectTunnel(
 
     const cleanup = () => {
       rawSocket.removeListener("data", onData);
-      rawSocket.removeListener("error", onError);
       rawSocket.removeListener("close", onClose);
       signal?.removeEventListener("abort", onAbort);
     };
@@ -289,6 +307,9 @@ function openHttpConnectTunnel(
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      // Attach silent error sink BEFORE removing onError so destroy() can never emit an uncaught error
+      rawSocket.on("error", noopSocketError);
+      rawSocket.removeListener("error", onError);
       cleanup();
       rawSocket.destroy();
       reject(err);
@@ -318,10 +339,33 @@ function openHttpConnectTunnel(
       }
       settled = true;
       cleanup();
+
+      // Guard rawSocket across the Promise resolution microtask gap so an immediate
+      // upstream TCP RST/FIN after HTTP 200 can never emit an unhandled 'error' event.
+      let handoffError: Error | null = null;
+      let handoffClosed = false;
+      const onHandoffError = (err: Error) => {
+        if (!handoffError) handoffError = err;
+      };
+      const onHandoffClose = () => {
+        handoffClosed = true;
+      };
+      rawSocket.on("error", onHandoffError);
+      rawSocket.on("close", onHandoffClose);
+      rawSocket.removeListener("error", onError);
+
       if (remainder.byteLength > 0) {
         rawSocket.unshift(remainder);
       }
-      resolve(rawSocket);
+
+      resolve({
+        socket: rawSocket,
+        takeHandoffState: () => {
+          rawSocket.removeListener("error", onHandoffError);
+          rawSocket.removeListener("close", onHandoffClose);
+          return { error: handoffError, closed: handoffClosed };
+        },
+      });
     };
 
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -344,12 +388,20 @@ function openHttpConnectTunnel(
   });
 }
 
+export interface ProxyAwarePushFetchOptions {
+  /** Whether to verify TLS certificates (defaults to `true`). */
+  rejectUnauthorized?: boolean;
+}
+
 /**
  * Zero-dependency outbound HTTP/HTTPS proxy `fetch` adapter for `MobilePushService`
  * (honoring `hub.relay.proxyUrl`). Supports plain `http://` targets via forward proxy
  * and `https://` targets via HTTP `CONNECT` + TLS tunneling.
  */
-export function createProxyAwarePushFetch(proxyUrl: string): typeof fetch {
+export function createProxyAwarePushFetch(
+  proxyUrl: string,
+  fetchOpts: ProxyAwarePushFetchOptions = {},
+): typeof fetch {
   const parsedProxy = new URL(proxyUrl);
   if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
     throw new Error(`Unsupported proxy protocol "${parsedProxy.protocol}" (expected http: or https:)`);
@@ -391,6 +443,7 @@ export function createProxyAwarePushFetch(proxyUrl: string): typeof fetch {
           reject(new Error("PROXY_REQUEST_ABORTED"));
           return;
         }
+        let settled = false;
         const transport = parsedProxy.protocol === "https:" ? https : http;
         const req = transport.request(
           {
@@ -399,13 +452,19 @@ export function createProxyAwarePushFetch(proxyUrl: string): typeof fetch {
             method,
             path: target.href,
             headers: reqHeaders,
+            ...(parsedProxy.protocol === "https:" && fetchOpts.rejectUnauthorized !== undefined
+              ? { rejectUnauthorized: fetchOpts.rejectUnauthorized }
+              : {}),
           },
           (res) => {
             const chunks: Buffer[] = [];
+            res.on("error", (err) => fail(err));
             res.on("data", (chunk: Buffer | string) => {
               chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
             });
             res.on("end", () => {
+              if (settled) return;
+              settled = true;
               signal?.removeEventListener("abort", onAbort);
               const outHeaders = new Headers();
               for (const [k, v] of Object.entries(res.headers)) {
@@ -425,14 +484,17 @@ export function createProxyAwarePushFetch(proxyUrl: string): typeof fetch {
             });
           },
         );
-        const onAbort = () => {
-          req.destroy(new Error("PROXY_REQUEST_ABORTED"));
-        };
-        signal?.addEventListener("abort", onAbort, { once: true });
-        req.on("error", (err) => {
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
           signal?.removeEventListener("abort", onAbort);
+          req.on("error", noopSocketError);
+          req.destroy();
           reject(err);
-        });
+        };
+        const onAbort = () => fail(new Error("PROXY_REQUEST_ABORTED"));
+        signal?.addEventListener("abort", onAbort, { once: true });
+        req.on("error", fail);
         if (bodyBuf) req.write(bodyBuf);
         req.end();
       });
@@ -440,72 +502,158 @@ export function createProxyAwarePushFetch(proxyUrl: string): typeof fetch {
 
     if (target.protocol === "https:") {
       const targetPort = target.port ? Number.parseInt(target.port, 10) : 443;
-      const tunnelSocket = await openHttpConnectTunnel(parsedProxy, target.hostname, targetPort, signal);
-      const tlsSocket = tls.connect({
-        socket: tunnelSocket,
-        ...(net.isIP(target.hostname) ? {} : { servername: target.hostname }),
-      });
+      const tunnel = await openHttpConnectTunnel(
+        parsedProxy,
+        target.hostname,
+        targetPort,
+        signal,
+        fetchOpts.rejectUnauthorized,
+      );
+      const tunnelSocket = tunnel.socket;
+
       return await new Promise<Response>((resolve, reject) => {
+        let settled = false;
+        let tlsSocket: tls.TLSSocket | null = null;
+        let req: http.ClientRequest | null = null;
+
+        const attachTeardownSinks = () => {
+          tunnelSocket.on("error", noopSocketError);
+          tunnelSocket.removeListener("error", onError);
+          if (tlsSocket) {
+            tlsSocket.on("error", noopSocketError);
+            tlsSocket.removeListener("error", onError);
+            tlsSocket.removeListener("close", onTlsCloseBeforeConnect);
+          }
+          if (req) {
+            req.on("error", noopSocketError);
+            req.removeListener("error", onError);
+          }
+        };
+
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          attachTeardownSinks();
+          req?.destroy();
+          tlsSocket?.destroy();
+          tunnelSocket.destroy();
+          reject(err);
+        };
+
+        const onError = (err: Error) => fail(err);
+        const onAbort = () => fail(new Error("PROXY_REQUEST_ABORTED"));
+        const onTlsCloseBeforeConnect = () =>
+          fail(new Error("PROXY_TLS_CLOSED_BEFORE_HANDSHAKE"));
+
+        // Attach permanent error listener on tunnelSocket BEFORE detaching handoff guard
+        // so listenerCount('error') never drops to 0.
+        tunnelSocket.on("error", onError);
+        const handoff = tunnel.takeHandoffState();
+
         if (signal?.aborted) {
-          tlsSocket.destroy();
-          reject(new Error("PROXY_REQUEST_ABORTED"));
+          fail(new Error("PROXY_REQUEST_ABORTED"));
           return;
         }
-        const req = https.request(
-          {
-            hostname: target.hostname,
-            port: targetPort,
-            method,
-            path: `${target.pathname}${target.search}`,
-            headers: {
-              ...headers,
-              host: target.host,
-            },
-            createConnection: () => tlsSocket,
-            agent: false,
-          },
-          (res) => {
-            const chunks: Buffer[] = [];
-            res.on("data", (chunk: Buffer | string) => {
-              chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
-            });
-            res.on("end", () => {
-              signal?.removeEventListener("abort", onAbort);
-              const outHeaders = new Headers();
-              for (const [k, v] of Object.entries(res.headers)) {
-                if (Array.isArray(v)) {
-                  for (const item of v) outHeaders.append(k, item);
-                } else if (v !== undefined) {
-                  outHeaders.set(k, v);
-                }
-              }
-              resolve(
-                new Response(Buffer.concat(chunks), {
-                  status: res.statusCode ?? 502,
-                  statusText: res.statusMessage ?? "",
-                  headers: outHeaders,
-                }),
-              );
-            });
-          },
-        );
-        const onAbort = () => {
-          req.destroy(new Error("PROXY_REQUEST_ABORTED"));
-          tlsSocket.destroy();
-        };
+        if (handoff.error) {
+          fail(handoff.error);
+          return;
+        }
+        if (handoff.closed || tunnelSocket.destroyed) {
+          fail(new Error("PROXY_CONNECT_CLOSED_EARLY"));
+          return;
+        }
+
         signal?.addEventListener("abort", onAbort, { once: true });
-        req.on("error", (err) => {
-          signal?.removeEventListener("abort", onAbort);
-          tlsSocket.destroy();
-          reject(err);
+
+        tlsSocket = tls.connect({
+          socket: tunnelSocket,
+          ...(net.isIP(target.hostname) ? {} : { servername: target.hostname }),
+          ...(fetchOpts.rejectUnauthorized !== undefined
+            ? { rejectUnauthorized: fetchOpts.rejectUnauthorized }
+            : {}),
         });
-        if (bodyBuf) req.write(bodyBuf);
-        req.end();
+        tlsSocket.on("error", onError);
+        tlsSocket.on("close", onTlsCloseBeforeConnect);
+
+        tlsSocket.once("secureConnect", () => {
+          if (settled) return;
+          if (signal?.aborted) {
+            fail(new Error("PROXY_REQUEST_ABORTED"));
+            return;
+          }
+          tlsSocket!.removeListener("close", onTlsCloseBeforeConnect);
+
+          const activeTlsSocket = tlsSocket!;
+          req = https.request(
+            {
+              hostname: target.hostname,
+              port: targetPort,
+              method,
+              path: `${target.pathname}${target.search}`,
+              headers: {
+                ...headers,
+                host: target.host,
+              },
+              createConnection: () => activeTlsSocket,
+              agent: false,
+            },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("error", onError);
+              res.on("data", (chunk: Buffer | string) => {
+                chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+              });
+              res.on("end", () => {
+                if (settled) return;
+                settled = true;
+                signal?.removeEventListener("abort", onAbort);
+                attachTeardownSinks();
+                const outHeaders = new Headers();
+                for (const [k, v] of Object.entries(res.headers)) {
+                  if (Array.isArray(v)) {
+                    for (const item of v) outHeaders.append(k, item);
+                  } else if (v !== undefined) {
+                    outHeaders.set(k, v);
+                  }
+                }
+                resolve(
+                  new Response(Buffer.concat(chunks), {
+                    status: res.statusCode ?? 502,
+                    statusText: res.statusMessage ?? "",
+                    headers: outHeaders,
+                  }),
+                );
+              });
+            },
+          );
+          req.on("error", onError);
+          if (bodyBuf) req.write(bodyBuf);
+          req.end();
+        });
       });
     }
 
     throw new Error(`Unsupported target URL protocol "${target.protocol}"`);
   }) as typeof fetch;
+}
+
+const DEFAULT_MAX_CONCURRENT_PUSHES_PER_CHANNEL = 4;
+const DEFAULT_ANOMALY_BURST_WINDOW_MS = 10_000;
+const DEFAULT_ANOMALY_BURST_MAX_PER_WINDOW = 5;
+const DEFAULT_ANOMALY_COALESCE_DELAY_MS = 200;
+
+interface ChannelPushQueue {
+  active: number;
+  pending: Array<() => void>;
+}
+
+interface ChannelAnomalyBurstState {
+  recentTimestamps: number[];
+  coalescedCount: number;
+  latestPayload: MobilePushPayload | null;
+  latestChannel: DevicePushChannelInternalRecord | null;
+  timer: NodeJS.Timeout | null;
 }
 
 /**
@@ -521,8 +669,14 @@ export class MobilePushService {
   private readonly fetchImpl: typeof fetch;
   private readonly apnsProvider?: ApnsPushProvider;
   private readonly timeoutMs: number;
+  private readonly maxConcurrentPerChannel: number;
+  private readonly anomalyBurstWindowMs: number;
+  private readonly anomalyBurstMaxPerWindow: number;
+  private readonly anomalyCoalesceDelayMs: number;
   private readonly now: () => number;
   private readonly inflight = new Set<Promise<void>>();
+  private readonly channelQueues = new Map<string, ChannelPushQueue>();
+  private readonly anomalyBurstState = new Map<string, ChannelAnomalyBurstState>();
   private unsubscribeDurable: (() => void) | null = null;
 
   constructor(
@@ -534,6 +688,22 @@ export class MobilePushService {
       opts.fetchImpl ?? (trimmedProxy ? createProxyAwarePushFetch(trimmedProxy) : fetch);
     this.apnsProvider = opts.apnsProvider;
     this.timeoutMs = Math.max(500, opts.timeoutMs ?? 8_000);
+    this.maxConcurrentPerChannel = Math.max(
+      1,
+      Math.trunc(opts.maxConcurrentPerChannel ?? DEFAULT_MAX_CONCURRENT_PUSHES_PER_CHANNEL),
+    );
+    this.anomalyBurstWindowMs = Math.max(
+      0,
+      Math.trunc(opts.anomalyBurstWindowMs ?? DEFAULT_ANOMALY_BURST_WINDOW_MS),
+    );
+    this.anomalyBurstMaxPerWindow = Math.max(
+      1,
+      Math.trunc(opts.anomalyBurstMaxPerWindow ?? DEFAULT_ANOMALY_BURST_MAX_PER_WINDOW),
+    );
+    this.anomalyCoalesceDelayMs = Math.max(
+      0,
+      Math.trunc(opts.anomalyCoalesceDelayMs ?? DEFAULT_ANOMALY_COALESCE_DELAY_MS),
+    );
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -552,12 +722,23 @@ export class MobilePushService {
       this.unsubscribeDurable();
       this.unsubscribeDurable = null;
     }
+    for (const state of this.anomalyBurstState.values()) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+    }
+    this.anomalyBurstState.clear();
     this.apnsProvider?.close?.();
   }
 
   public async flushPending(): Promise<void> {
-    if (this.inflight.size === 0) return;
-    await Promise.allSettled([...this.inflight]);
+    for (const deviceId of [...this.anomalyBurstState.keys()]) {
+      this.flushCoalescedAnomaliesForChannel(deviceId);
+    }
+    while (this.inflight.size > 0) {
+      await Promise.allSettled([...this.inflight]);
+    }
   }
 
   public async sendTestNotification(deviceId: string): Promise<MobilePushDeliveryResult> {
@@ -875,18 +1056,124 @@ export class MobilePushService {
     return [];
   }
 
+  private enqueueChannelDispatch(
+    channel: DevicePushChannelInternalRecord,
+    payload: MobilePushPayload,
+  ): void {
+    const key = channel.deviceId;
+    let queue = this.channelQueues.get(key);
+    if (!queue) {
+      queue = { active: 0, pending: [] };
+      this.channelQueues.set(key, queue);
+    }
+
+    let resolveTask!: () => void;
+    const task = new Promise<void>((resolve) => {
+      resolveTask = resolve;
+    });
+    this.inflight.add(task);
+
+    const run = () => {
+      const q = this.channelQueues.get(key);
+      if (!q) {
+        this.inflight.delete(task);
+        resolveTask();
+        return;
+      }
+      q.active += 1;
+      void this.dispatchToChannel(channel, payload)
+        .then(() => undefined)
+        .catch(() => undefined)
+        .finally(() => {
+          q.active = Math.max(0, q.active - 1);
+          this.inflight.delete(task);
+          resolveTask();
+          const next = q.pending.shift();
+          if (next) {
+            next();
+          } else if (q.active === 0) {
+            this.channelQueues.delete(key);
+          }
+        });
+    };
+
+    if (queue.active < this.maxConcurrentPerChannel) {
+      run();
+    } else {
+      queue.pending.push(run);
+    }
+  }
+
+  private flushCoalescedAnomaliesForChannel(deviceId: string): void {
+    const state = this.anomalyBurstState.get(deviceId);
+    if (!state) return;
+    if (state.timer) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    const count = state.coalescedCount;
+    const latestPayload = state.latestPayload;
+    const latestChannel = state.latestChannel;
+    state.coalescedCount = 0;
+    state.latestPayload = null;
+    state.latestChannel = null;
+    if (count <= 0 || !latestPayload || !latestChannel) return;
+
+    const coalescedPayload: MobilePushPayload =
+      count === 1
+        ? latestPayload
+        : {
+            ...latestPayload,
+            title: sanitizeAndTruncatePushText(
+              `Critical Alert · ${count} additional anomalies`,
+              100,
+            ),
+            body: sanitizeAndTruncatePushText(
+              `Coalesced ${count} critical anomaly alerts. Latest: ${latestPayload.body}`,
+              160,
+            ),
+            timestamp: this.now(),
+          };
+    this.enqueueChannelDispatch(latestChannel, coalescedPayload);
+  }
+
   private dispatchEventNonBlocking(payload: MobilePushPayload): void {
     const channels = this.ctx.orchestrator.listEnabledDevicePushChannelsForEvent(payload.kind);
     if (channels.length === 0) return;
 
+    const nowMs = this.now();
     for (const channel of channels) {
-      const task = this.dispatchToChannel(channel, payload)
-        .then(() => undefined)
-        .catch(() => undefined)
-        .finally(() => {
-          this.inflight.delete(task);
-        });
-      this.inflight.add(task);
+      if (payload.kind === "anomaly_critical" && this.anomalyBurstWindowMs > 0) {
+        let burst = this.anomalyBurstState.get(channel.deviceId);
+        if (!burst) {
+          burst = {
+            recentTimestamps: [],
+            coalescedCount: 0,
+            latestPayload: null,
+            latestChannel: null,
+            timer: null,
+          };
+          this.anomalyBurstState.set(channel.deviceId, burst);
+        }
+        const cutoff = nowMs - this.anomalyBurstWindowMs;
+        burst.recentTimestamps = burst.recentTimestamps.filter((ts) => ts >= cutoff);
+
+        if (burst.recentTimestamps.length >= this.anomalyBurstMaxPerWindow) {
+          burst.coalescedCount += 1;
+          burst.latestPayload = payload;
+          burst.latestChannel = channel;
+          if (!burst.timer) {
+            burst.timer = setTimeout(() => {
+              this.flushCoalescedAnomaliesForChannel(channel.deviceId);
+            }, this.anomalyCoalesceDelayMs);
+            burst.timer.unref?.();
+          }
+          continue;
+        }
+        burst.recentTimestamps.push(nowMs);
+      }
+
+      this.enqueueChannelDispatch(channel, payload);
     }
   }
 

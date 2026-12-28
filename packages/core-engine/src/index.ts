@@ -13,6 +13,7 @@ export * from "./migrations/v25-perf-hooks-sync-triggers.js";
 export * from "./migrations/v26-agentops-budgets-and-batch-meta.js";
 export * from "./migrations/v27-push-preferences.js";
 export * from "./migrations/v28-bounded-memory.js";
+export * from "./migrations/v29-anomaly-alerted-at.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

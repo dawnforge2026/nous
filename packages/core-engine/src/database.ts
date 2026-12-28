@@ -16,8 +16,9 @@ import { applyMigrationV25 } from "./migrations/v25-perf-hooks-sync-triggers.js"
 import { applyMigrationV26 } from "./migrations/v26-agentops-budgets-and-batch-meta.js";
 import { applyMigrationV27 } from "./migrations/v27-push-preferences.js";
 import { applyMigrationV28 } from "./migrations/v28-bounded-memory.js";
+import { applyMigrationV29 } from "./migrations/v29-anomaly-alerted-at.js";
 
-export const SCHEMA_VERSION = 28;
+export const SCHEMA_VERSION = 29;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -884,6 +885,8 @@ export class CoreDatabase {
     applyMigrationV27(this.db);
     // Idempotent v28 migration: memory_card_stats, memory_consolidation_runs & skill_drafts 'memory_promote'
     applyMigrationV28(this.db);
+    // Idempotent v29 migration: agent_anomalies.alerted_at for durable cross-restart alert deduplication
+    applyMigrationV29(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")
