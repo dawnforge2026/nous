@@ -1568,6 +1568,10 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (bot?.approvalRules) {
           payload.approvalRules = bot.approvalRules;
         }
+        const compiledGuards = this.ctx.knowledge.readInvariantGuards(botTarget);
+        if (compiledGuards.length > 0) {
+          payload.invariantGuards = compiledGuards;
+        }
         const activeGrants = this.ctx.orchestrator.listActiveWireApprovalGrantsForSession(sess.id);
         if (activeGrants.length > 0) {
           payload.activeApprovalGrants = activeGrants;

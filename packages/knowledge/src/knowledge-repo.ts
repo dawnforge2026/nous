@@ -19,6 +19,7 @@ import {
   SKILL_SLUG_REGEX,
   type EffortLevel,
   type InvariantEntry,
+  type InvariantGuardRule,
   type InvariantsBudget,
   type KnowledgeCombinedInvariantsWarning,
   type KnowledgeCommitDiff,
@@ -32,6 +33,7 @@ import {
   type KnowledgeFileWriteResult,
   type KnowledgeHistoryEntry,
   type KnowledgeInvalidSkillDiagnostic,
+  type KnowledgeMalformedGuardDiagnostic,
   type KnowledgeMemoryDiagnostics,
   type KnowledgeRevertResult,
   type KnowledgeShadowedSkillDiagnostic,
@@ -50,11 +52,13 @@ import {
   type SkillIndexEntry,
 } from "@nous/protocol";
 import {
+  extractInvariantGuards,
   MAX_INVARIANTS_BYTES,
   MAX_INVARIANTS_COUNT,
   mergeInvariantLayers,
   mergeInvariantSnippet,
   parseAndValidateInvariants,
+  type ExtractedInvariantGuards,
 } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError, redactSecrets } from "./secret-guard.js";
 import {
@@ -249,12 +253,14 @@ export interface KnowledgeDiagnosticReport {
   contextBudget: ContextBudgetDiagnostic;
   combinedInvariantsWarnings: KnowledgeCombinedInvariantsWarning[];
   invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[];
+  malformedInvariantGuards: KnowledgeMalformedGuardDiagnostic[];
 }
 
 export type KnowledgeRepoDiagnosticReport = KnowledgeDiagnosticsResult & {
   warnings: string[];
   combinedInvariantsWarnings: KnowledgeCombinedInvariantsWarning[];
   invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[];
+  malformedInvariantGuards: KnowledgeMalformedGuardDiagnostic[];
 };
 
 export interface KnowledgeDiagnoseOptions {
@@ -905,6 +911,25 @@ export class KnowledgeRegistry {
   }
 
   /**
+   * Compiles merged `global + bot` declarative L2 invariant guard rules (with Bot entries
+   * overriding Global entries by `invariantId`). Malformed guard tags are non-blocking and
+   * silently ignored here (surfaced in `diagnose()` / `readInvariantGuardsWithDiagnostics()`).
+   */
+  public readInvariantGuards(target?: BotKnowledgeTarget): InvariantGuardRule[] {
+    return this.readInvariantGuardsWithDiagnostics(target).guards;
+  }
+
+  public readInvariantGuardsWithDiagnostics(target?: BotKnowledgeTarget): ExtractedInvariantGuards {
+    const botSlug = target
+      ? target.slug ??
+        (target.name ? toBotSlug(target.name) : target.botId ? toBotSlug(target.botId) : null)
+      : null;
+    const scope = botSlug ? `bot:${botSlug}` : "global";
+    const { entries } = this.readInvariants(target);
+    return extractInvariantGuards(entries, { scope });
+  }
+
+  /**
    * Lists available skills with strict layering (`Bot Private > Global Managed > External Read-Only`)
    * and optional per-Bot allowlist filtering (`skillPacks` + `enabledSkills`, supporting `"*"`).
    */
@@ -1246,6 +1271,12 @@ export class KnowledgeRegistry {
     const maxBytes = Math.max(1024, opts.maxBytes ?? this.maxTurnContextBytes);
     const warnings = [...compiled.warnings];
     const scopeLabel = botSlug ? `bot:${botSlug}` : "global";
+    const guardExtract = extractInvariantGuards(compiled.invariants, { scope: scopeLabel });
+    for (const gw of guardExtract.warnings) {
+      warnings.push(
+        `Malformed invariant guard in ${gw.scope} [${gw.invariantId}]: ${gw.reason} (${redactSecrets(gw.rawTag)})`,
+      );
+    }
     const combinedInvWarning = this.buildCombinedInvariantsWarning(
       scopeLabel,
       compiled.invariantsMd,
@@ -1283,6 +1314,7 @@ export class KnowledgeRegistry {
         }),
       ),
       invariantsBudgetWarnings,
+      malformedInvariantGuards: guardExtract.warnings,
     };
   }
 
@@ -1707,6 +1739,7 @@ export class KnowledgeRegistry {
     const shadowedSkills: KnowledgeShadowedSkillDiagnostic[] = [];
     const staleInvariants: KnowledgeStaleInvariantDiagnostic[] = [];
     const invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[] = [];
+    const malformedInvariantGuards: KnowledgeMalformedGuardDiagnostic[] = [];
     const warnings: string[] = [];
     let totalSkills = 0;
     let totalInvariants = 0;
@@ -1751,6 +1784,19 @@ export class KnowledgeRegistry {
             text: redactSecrets(text),
           });
         }
+      }
+      const extractedGuards = extractInvariantGuards(entries, { scope });
+      for (const gw of extractedGuards.warnings) {
+        const redactedWarn: KnowledgeMalformedGuardDiagnostic = {
+          scope: gw.scope,
+          invariantId: gw.invariantId,
+          rawTag: redactSecrets(gw.rawTag),
+          reason: redactSecrets(gw.reason),
+        };
+        malformedInvariantGuards.push(redactedWarn);
+        warnings.push(
+          `Malformed invariant guard in ${redactedWarn.scope} [${redactedWarn.invariantId}]: ${redactedWarn.reason} (${redactedWarn.rawTag})`,
+        );
       }
       return entries;
     };
@@ -1954,6 +2000,7 @@ export class KnowledgeRegistry {
         }),
       ),
       invariantsBudgetWarnings,
+      malformedInvariantGuards,
       memoryDiagnostics,
     };
   }

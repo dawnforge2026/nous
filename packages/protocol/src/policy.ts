@@ -32,6 +32,30 @@ export type ApprovalGrantScopeKind = z.infer<typeof ApprovalGrantScopeKindSchema
 export const ApprovalSourceSchema = z.enum(["acp_permission_request", "hub_controlled_tool"]);
 export type ApprovalSource = z.infer<typeof ApprovalSourceSchema>;
 
+export const InvariantGuardActionSchema = z.enum(["deny", "escalate_l2"]);
+export type InvariantGuardAction = z.infer<typeof InvariantGuardActionSchema>;
+
+export const InvariantGuardMatchKindSchema = z.enum(["cmd", "cmd_regex", "path"]);
+export type InvariantGuardMatchKind = z.infer<typeof InvariantGuardMatchKindSchema>;
+
+export const InvariantGuardRuleSchema = z.object({
+  invariantId: z.string().min(1),
+  rule: z.string().min(1),
+  action: InvariantGuardActionSchema,
+  matchKind: InvariantGuardMatchKindSchema,
+  pattern: z.string().min(1).max(256),
+});
+export type InvariantGuardRule = z.infer<typeof InvariantGuardRuleSchema>;
+
+export const MatchedInvariantGuardSchema = z.object({
+  invariantId: z.string().min(1),
+  rule: z.string().min(1),
+  action: InvariantGuardActionSchema,
+  matchKind: InvariantGuardMatchKindSchema.optional(),
+  pattern: z.string().min(1).max(256).optional(),
+});
+export type MatchedInvariantGuard = z.infer<typeof MatchedInvariantGuardSchema>;
+
 /**
  * Immutable Hard L2 rules (`denyAllowSession: true`, MUST confirm every time).
  * `ruleOverrides` can NEVER downgrade any rule in this set (strictly monotonic).
@@ -91,7 +115,8 @@ export function isHardL2Rule(matchedRule: string | undefined | null): boolean {
   if (HARD_L2_RULE_SET.has(norm)) return true;
   if (
     norm.startsWith("hub_tool:nous_channel_send:") ||
-    norm.startsWith("hub_hook:")
+    norm.startsWith("hub_hook:") ||
+    norm.startsWith("invariant_guard:")
   ) {
     return true;
   }
@@ -272,6 +297,8 @@ export const ApprovalRequestSchema = z.object({
   riskTier: ApprovalRiskTierSchema.optional(),
   /** Canonical scope hint for scoped Soft L2 grants (e.g. `rule:git_push_feature:fix/foo`). */
   grantScopeHint: z.string().min(1).optional(),
+  /** Declarative L2 Invariant guard rule that triggered this approval escalation. */
+  matchedInvariantGuard: MatchedInvariantGuardSchema.optional(),
   rawInput: z.unknown().optional(),
   createdAt: z.number().int().positive(),
 });
@@ -291,6 +318,7 @@ export const ApprovalRecordSchema = z.object({
   denyAllowSession: z.boolean().optional(),
   riskTier: ApprovalRiskTierSchema.optional(),
   grantScopeHint: z.string().min(1).optional(),
+  matchedInvariantGuard: MatchedInvariantGuardSchema.optional(),
   level: z.string().min(1),
   source: z.string().optional(),
   rawInput: z.unknown().optional(),

@@ -36,6 +36,11 @@ import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.j
 import type { ConversationTurn, TurnApprovalItem, TurnTakeoverItem } from "../../lib/chat-stream.js";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import {
+  buildQuickCapturePrefillFromApproval,
+  QuickKnowledgeCaptureModal,
+  type QuickKnowledgeCapturePrefill,
+} from "../QuickKnowledgeCaptureModal.js";
 import { BrowserTakeoverCard } from "./BrowserTakeoverCard.js";
 import { StructuredApprovalCard } from "./StructuredApprovalCard.js";
 
@@ -683,6 +688,7 @@ export function SessionActionDock({
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [activeKey, setActiveKey] = useState<string | null>(initialActiveKey);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
 
   const { items, inlinePendingItems } = useMemo(() => {
     const allCollected = collectSessionDockItems({
@@ -763,64 +769,83 @@ export function SessionActionDock({
         : "color-mix(in srgb, var(--accent-soft) 72%, var(--bg-subtle))";
 
       return (
-        <section
-          data-testid="session-action-dock-jump-bar"
-          data-inline-pending-count={inlinePendingItems.length}
-          aria-label="跳转至会话内待处理卡片"
-          style={{
-            flexShrink: 0,
-            borderTop: `1px solid ${jumpAccent}`,
-            borderBottom: "1px solid var(--border-hairline)",
-            background: jumpTint,
-            padding: "4px 14px",
-            minHeight: 30,
-            display: "flex",
-            alignItems: "center",
-          }}
-        >
-          <div
+        <>
+          <section
+            data-testid="session-action-dock-jump-bar"
+            data-inline-pending-count={inlinePendingItems.length}
+            aria-label="跳转至会话内待处理卡片"
             style={{
-              maxWidth: 780,
-              width: "100%",
-              margin: "0 auto",
+              flexShrink: 0,
+              borderTop: `1px solid ${jumpAccent}`,
+              borderBottom: "1px solid var(--border-hairline)",
+              background: jumpTint,
+              padding: "4px 14px",
+              minHeight: 30,
               display: "flex",
               alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
             }}
           >
-            <span
-              className={`ui-badge ${hasUrgentInline ? "ui-badge-warn" : "ui-badge-accent"}`}
-              data-testid="action-dock-jump-badge"
-              style={{ fontWeight: 650 }}
-            >
-              {hasUrgentInline ? <ShieldAlert size={11} /> : <HelpCircle size={11} />}
-              <span>待你处理 ({inlinePendingItems.length})</span>
-            </span>
-            <button
-              type="button"
-              data-testid="action-dock-jump-btn"
-              className="ui-btn ui-btn-ghost ui-btn-xs"
-              onClick={() => onJumpToInlineCard?.(targetItem)}
+            <div
               style={{
-                height: 22,
-                padding: "0 8px",
-                fontSize: 11.5,
-                fontWeight: 600,
-                color: jumpAccent,
-                display: "inline-flex",
+                maxWidth: 780,
+                width: "100%",
+                margin: "0 auto",
+                display: "flex",
                 alignItems: "center",
-                gap: 4,
+                justifyContent: "space-between",
+                gap: 8,
               }}
             >
-              <span>{jumpLabel}</span>
-              <ArrowDown size={12} />
-            </button>
-          </div>
-        </section>
+              <span
+                className={`ui-badge ${hasUrgentInline ? "ui-badge-warn" : "ui-badge-accent"}`}
+                data-testid="action-dock-jump-badge"
+                style={{ fontWeight: 650 }}
+              >
+                {hasUrgentInline ? <ShieldAlert size={11} /> : <HelpCircle size={11} />}
+                <span>待你处理 ({inlinePendingItems.length})</span>
+              </span>
+              <button
+                type="button"
+                data-testid="action-dock-jump-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                onClick={() => onJumpToInlineCard?.(targetItem)}
+                style={{
+                  height: 22,
+                  padding: "0 8px",
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  color: jumpAccent,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <span>{jumpLabel}</span>
+                <ArrowDown size={12} />
+              </button>
+            </div>
+          </section>
+          <QuickKnowledgeCaptureModal
+            open={Boolean(capturePrefill)}
+            hubUrl={hubUrl}
+            prefill={capturePrefill}
+            bots={bots}
+            onClose={() => setCapturePrefill(null)}
+            onSaved={() => onRefresh?.()}
+          />
+        </>
       );
     }
-    return null;
+    return capturePrefill ? (
+      <QuickKnowledgeCaptureModal
+        open={true}
+        hubUrl={hubUrl}
+        prefill={capturePrefill}
+        bots={bots}
+        onClose={() => setCapturePrefill(null)}
+        onSaved={() => onRefresh?.()}
+      />
+    ) : null;
   }
 
   const activeItem = items.find((item) => item.key === activeKey) ?? items[0]!;
@@ -850,6 +875,7 @@ export function SessionActionDock({
     approvalId: string,
     targetSessionId: string,
     decision: ApprovalDecision,
+    approvalRecord?: PendingApprovalRecord,
   ) {
     setBusyKey(itemKey);
     try {
@@ -861,6 +887,18 @@ export function SessionActionDock({
         onResolveApproval,
         onRefresh,
       });
+      if (decision === "reject" && approvalRecord) {
+        const prefill = buildQuickCapturePrefillFromApproval(approvalRecord, {
+          rejected: true,
+          projectId: session.projectId,
+        });
+        toast.info("可将此次拒绝沉淀为永久记忆或硬红线", {
+          action: {
+            label: "沉淀规则 / 记忆",
+            onClick: () => setCapturePrefill(prefill),
+          },
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -1242,6 +1280,15 @@ export function SessionActionDock({
                     id,
                     activeItem.approval.sessionId,
                     decision,
+                    activeItem.approval,
+                  )
+                }
+                onQuickCapture={(_appr, opts) =>
+                  setCapturePrefill(
+                    buildQuickCapturePrefillFromApproval(activeItem.approval, {
+                      rejected: opts?.rejected,
+                      projectId: session.projectId,
+                    }),
                   )
                 }
               />
@@ -1386,6 +1433,14 @@ export function SessionActionDock({
           </div>
         </div>
       )}
+      <QuickKnowledgeCaptureModal
+        open={Boolean(capturePrefill)}
+        hubUrl={hubUrl}
+        prefill={capturePrefill}
+        bots={bots}
+        onClose={() => setCapturePrefill(null)}
+        onSaved={() => onRefresh?.()}
+      />
     </section>
   );
 }

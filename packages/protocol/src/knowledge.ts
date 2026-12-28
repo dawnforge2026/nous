@@ -768,6 +768,16 @@ export type KnowledgeCombinedInvariantsWarning = z.infer<
   typeof KnowledgeCombinedInvariantsWarningSchema
 >;
 
+export const KnowledgeMalformedGuardDiagnosticSchema = z.object({
+  scope: z.string().min(1),
+  invariantId: z.string().min(1),
+  rawTag: z.string().min(1),
+  reason: z.string().min(1),
+});
+export type KnowledgeMalformedGuardDiagnostic = z.infer<
+  typeof KnowledgeMalformedGuardDiagnosticSchema
+>;
+
 export const KnowledgeDiagnosticsResultSchema = z.object({
   invalidSkills: z.array(KnowledgeInvalidSkillDiagnosticSchema),
   shadowedSkills: z.array(KnowledgeShadowedSkillDiagnosticSchema),
@@ -788,6 +798,7 @@ export const KnowledgeDiagnosticsResultSchema = z.object({
     .optional(),
   memoryDiagnostics: KnowledgeMemoryDiagnosticsSchema.optional(),
   combinedInvariantsWarnings: z.array(KnowledgeCombinedInvariantsWarningSchema).optional(),
+  malformedInvariantGuards: z.array(KnowledgeMalformedGuardDiagnosticSchema).optional(),
 });
 export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
 export const KnowledgeDiagnosticsResponseSchema = KnowledgeDiagnosticsResultSchema;
