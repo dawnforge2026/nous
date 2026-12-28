@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
+import { Check, Pin } from "lucide-react";
 import {
   customTitlebarDragProps,
   isInteractiveTitlebarTarget,
@@ -6,15 +14,70 @@ import {
 } from "../../lib/platform.js";
 import {
   closeDesktopWindow,
+  getWindowAlwaysOnTop,
   isDesktopWindowMaximized,
   minimizeDesktopWindow,
+  setWindowAlwaysOnTop,
   startDesktopWindowDragging,
   toggleMaximizeDesktopWindow,
+  WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT,
 } from "../../lib/tauri-bridge.js";
 import "../../styles/desktop-chrome-v2.css";
 
 export const CUSTOM_TITLEBAR_HEIGHT_PX = 34;
 export const DEFAULT_TOAST_TOP_OFFSET_PX = 56;
+const TITLEBAR_CONTEXT_MENU_WIDTH_PX = 204;
+const TITLEBAR_CONTEXT_MENU_HEIGHT_PX = 168;
+
+/**
+ * Clamps a Windows frameless titlebar context menu coordinate pair inside the visible viewport.
+ */
+export function clampTitlebarContextMenuPosition(
+  clientX: number,
+  clientY: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { x: number; y: number } {
+  const maxX = Math.max(8, viewportWidth - TITLEBAR_CONTEXT_MENU_WIDTH_PX - 8);
+  const maxY = Math.max(8, viewportHeight - TITLEBAR_CONTEXT_MENU_HEIGHT_PX - 8);
+  return {
+    x: Math.min(Math.max(8, Math.round(clientX)), maxX),
+    y: Math.min(Math.max(8, Math.round(clientY)), maxY),
+  };
+}
+
+export type TitlebarContextMenuAction =
+  | "toggle-always-on-top"
+  | "toggle-maximize"
+  | "minimize"
+  | "close";
+
+/**
+ * Executes a Windows frameless titlebar system menu action via Tauri desktop IPC wrappers.
+ */
+export async function runTitlebarContextMenuAction(
+  action: TitlebarContextMenuAction,
+  currentAlwaysOnTop: boolean,
+): Promise<{ maximized?: boolean; alwaysOnTop?: boolean } | null> {
+  switch (action) {
+    case "toggle-always-on-top": {
+      const next = await setWindowAlwaysOnTop(!currentAlwaysOnTop);
+      return typeof next === "boolean" ? { alwaysOnTop: next } : null;
+    }
+    case "toggle-maximize": {
+      const next = await toggleMaximizeDesktopWindow();
+      return typeof next === "boolean" ? { maximized: next } : null;
+    }
+    case "minimize": {
+      await minimizeDesktopWindow();
+      return {};
+    }
+    case "close": {
+      await closeDesktopWindow();
+      return {};
+    }
+  }
+}
 
 /**
  * Computes the vertical `Toaster` top offset so notifications sit cleanly below both the
@@ -31,18 +94,30 @@ export interface WindowControlsProps {
   title?: string;
   /** Optional initial maximized state (useful for deterministic SSR / unit tests). */
   initialMaximized?: boolean;
+  /** Optional initial Always-on-Top state (useful for deterministic SSR / unit tests). */
+  initialAlwaysOnTop?: boolean;
+  /** Optional initial context menu coordinates (useful for deterministic SSR / unit tests). */
+  initialContextMenuPosition?: { x: number; y: number } | null;
 }
 
 /**
  * Windows integrated frameless custom titlebar (`34px` slim strip) with Fluent-style
- * Minimize / Maximize-or-Restore / Close controls and native OS window dragging.
+ * Pin (Always-on-Top) / Minimize / Maximize-or-Restore / Close controls, Calm Precision
+ * right-click system menu, and native OS window dragging.
  * Mounted ONLY when `desktopInfo?.customTitlebar` is true (Windows Desktop).
  */
 export function WindowControls({
   title = "Nous",
   initialMaximized = false,
+  initialAlwaysOnTop = false,
+  initialContextMenuPosition = null,
 }: WindowControlsProps) {
   const [maximized, setMaximized] = useState<boolean>(initialMaximized);
+  const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(initialAlwaysOnTop);
+  const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(
+    initialContextMenuPosition,
+  );
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -53,6 +128,10 @@ export function WindowControls({
     };
 
     syncMaximized();
+    void getWindowAlwaysOnTop().then((pinned) => {
+      if (active) setAlwaysOnTop(pinned);
+    });
+
     if (typeof window === "undefined") {
       return () => {
         active = false;
@@ -67,15 +146,51 @@ export function WindowControls({
         syncMaximized();
       });
     };
+    const onAlwaysOnTopChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ alwaysOnTop?: boolean } | undefined>).detail;
+      if (active && typeof detail?.alwaysOnTop === "boolean") {
+        setAlwaysOnTop(detail.alwaysOnTop);
+      }
+    };
     window.addEventListener("resize", onResize);
+    window.addEventListener(WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT, onAlwaysOnTopChanged);
     return () => {
       active = false;
       window.removeEventListener("resize", onResize);
+      window.removeEventListener(WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT, onAlwaysOnTopChanged);
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!contextMenuPos || typeof window === "undefined") return undefined;
+
+    const onPointerDown = (evt: PointerEvent) => {
+      const target = evt.target as Node | null;
+      if (contextMenuRef.current && target && contextMenuRef.current.contains(target)) {
+        return;
+      }
+      setContextMenuPos(null);
+    };
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === "Escape") {
+        evt.preventDefault();
+        setContextMenuPos(null);
+      }
+    };
+    const onBlur = () => setContextMenuPos(null);
+
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [contextMenuPos]);
 
   const handleToggleMaximize = useCallback(() => {
     void toggleMaximizeDesktopWindow().then((next) => {
@@ -85,18 +200,49 @@ export function WindowControls({
     });
   }, []);
 
+  const handleToggleAlwaysOnTop = useCallback(() => {
+    const desired = !alwaysOnTop;
+    void setWindowAlwaysOnTop(desired).then((next) => {
+      if (typeof next === "boolean") {
+        setAlwaysOnTop(next);
+      }
+    });
+  }, [alwaysOnTop]);
+
   const handleDragMouseDown = useCallback((e: MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || e.detail !== 1) return;
     if (isInteractiveTitlebarTarget(e.target)) return;
+    setContextMenuPos(null);
     void startDesktopWindowDragging();
   }, []);
 
   const handleDragDoubleClick = useCallback(
     (e: MouseEvent<HTMLDivElement>) => {
       if (isInteractiveTitlebarTarget(e.target)) return;
+      setContextMenuPos(null);
       handleToggleMaximize();
     },
     [handleToggleMaximize],
+  );
+
+  const handleDragContextMenu = useCallback((e: MouseEvent<HTMLDivElement>) => {
+    if (isInteractiveTitlebarTarget(e.target)) return;
+    e.preventDefault();
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    setContextMenuPos(clampTitlebarContextMenuPosition(e.clientX, e.clientY, vw, vh));
+  }, []);
+
+  const handleContextMenuAction = useCallback(
+    (action: TitlebarContextMenuAction) => {
+      setContextMenuPos(null);
+      void runTitlebarContextMenuAction(action, alwaysOnTop).then((res) => {
+        if (!res) return;
+        if (typeof res.alwaysOnTop === "boolean") setAlwaysOnTop(res.alwaysOnTop);
+        if (typeof res.maximized === "boolean") setMaximized(res.maximized);
+      });
+    },
+    [alwaysOnTop],
   );
 
   const stopDragPropagation = useCallback((e: MouseEvent<HTMLButtonElement>) => {
@@ -115,6 +261,7 @@ export function WindowControls({
         data-testid="desktop-titlebar-drag"
         onMouseDown={handleDragMouseDown}
         onDoubleClick={handleDragDoubleClick}
+        onContextMenu={handleDragContextMenu}
       >
         <span className="nous-win-titlebar-brand" aria-hidden="true">
           <span className="nous-win-titlebar-dot" />
@@ -123,6 +270,21 @@ export function WindowControls({
       </div>
 
       <div className="nous-win-controls" data-no-drag="true">
+        <button
+          type="button"
+          className="nous-win-ctrl-btn nous-win-ctrl-pin"
+          data-testid="win-btn-always-on-top"
+          data-pinned={alwaysOnTop ? "true" : "false"}
+          data-no-drag="true"
+          title={alwaysOnTop ? "取消置顶窗口" : "置顶窗口"}
+          aria-label={alwaysOnTop ? "取消置顶窗口" : "置顶窗口"}
+          aria-pressed={alwaysOnTop}
+          onMouseDown={stopDragPropagation}
+          onClick={handleToggleAlwaysOnTop}
+        >
+          <Pin size={12} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+
         <button
           type="button"
           className="nous-win-ctrl-btn"
@@ -219,6 +381,68 @@ export function WindowControls({
           </svg>
         </button>
       </div>
+
+      {contextMenuPos && (
+        <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label="窗口系统菜单"
+          className="nous-win-ctx-menu"
+          data-testid="win-titlebar-context-menu"
+          data-no-drag="true"
+          style={{ left: contextMenuPos.x, top: contextMenuPos.y }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={alwaysOnTop}
+            className="nous-win-ctx-item"
+            data-testid="win-ctx-always-on-top"
+            onClick={() => handleContextMenuAction("toggle-always-on-top")}
+          >
+            <span className="nous-win-ctx-item-label">
+              <Pin size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{alwaysOnTop ? "取消置顶窗口" : "置顶窗口"}</span>
+            </span>
+            {alwaysOnTop && <Check size={13} strokeWidth={2} aria-hidden="true" />}
+          </button>
+
+          <div className="nous-win-ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="nous-win-ctx-item"
+            data-testid="win-ctx-maximize"
+            onClick={() => handleContextMenuAction("toggle-maximize")}
+          >
+            <span>{maximized ? "还原" : "最大化"}</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            className="nous-win-ctx-item"
+            data-testid="win-ctx-minimize"
+            onClick={() => handleContextMenuAction("minimize")}
+          >
+            <span>最小化</span>
+          </button>
+
+          <div className="nous-win-ctx-sep" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            className="nous-win-ctx-item nous-win-ctx-item-danger"
+            data-testid="win-ctx-close"
+            onClick={() => handleContextMenuAction("close")}
+          >
+            <span>关闭</span>
+          </button>
+        </div>
+      )}
     </header>
   );
 }

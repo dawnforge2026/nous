@@ -28,7 +28,7 @@ import {
   type UiWsRefreshScope,
 } from "./lib/app-routing.js";
 import { macDragRegionProps } from "./lib/platform.js";
-import { isTauriDesktop } from "./lib/tauri-bridge.js";
+import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri-bridge.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { RightInspector } from "./components/RightInspector.js";
@@ -119,11 +119,14 @@ function AppShell() {
     onClearLiveOnHubSwitchRef,
   });
 
+  const isSecondaryWindow = shouldSuppressPrimaryDesktopEffects(conn.desktopInfo);
+
   const ws = useHubWebSocket({
     hubUrl: conn.hubUrl,
     connState: conn.connState,
     authEpoch: conn.authEpoch,
     activeProfile: conn.activeProfile,
+    isSecondaryWindow,
     nodes: conn.nodes,
     sessions: conn.sessions,
     setSessions: conn.setSessions,
@@ -148,6 +151,10 @@ function AppShell() {
   const cockpit = useCockpitSessions({
     hubUrl: conn.hubUrl,
     connState: conn.connState,
+    activeProfile: conn.activeProfile,
+    wsConnected: ws.wsConnected,
+    onlineNodes: ws.onlineNodes,
+    isSecondaryWindow,
     route: nav.route,
     setRoute: nav.setRoute,
     nodes: conn.nodes,
@@ -210,7 +217,7 @@ function AppShell() {
     workstreamDirtyRef: nav.workstreamDirtyRef,
   });
 
-  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
+  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
 
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
   const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);

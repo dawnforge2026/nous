@@ -5,22 +5,40 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  clampTitlebarContextMenuPosition,
   computeToastTopOffset,
   CUSTOM_TITLEBAR_HEIGHT_PX,
+  runTitlebarContextMenuAction,
   WindowControls,
 } from "./components/layout/WindowControls.js";
+import { CockpitSidebar, CollapsedSidebarRail } from "./components/layout/CockpitSidebar.js";
+import { resolveDesktopNavigateRouteAction } from "./hooks/useAppShellEvents.js";
+import {
+  syncPrimaryWindowBadgeCount,
+  syncPrimaryWindowTrayStatus,
+} from "./hooks/useCockpitSessions.js";
+import { dispatchPrimaryNativeNotification } from "./hooks/useHubWebSocket.js";
 import {
   isInteractiveTitlebarTarget,
   syncDesktopChromeAttributes,
 } from "./lib/platform.js";
 import {
   closeDesktopWindow,
+  DESKTOP_NAVIGATE_ROUTE_EVENT,
+  extractValidDesktopNavigateRoute,
+  getWindowAlwaysOnTop,
   isDesktopWindowMaximized,
   isValidPopoutHashRoute,
   minimizeDesktopWindow,
   openRouteWindow,
+  setTrayStatus,
+  setWindowAlwaysOnTop,
+  shouldSuppressPrimaryDesktopEffects,
   startDesktopWindowDragging,
+  subscribeDesktopNavigateRoute,
   toggleMaximizeDesktopWindow,
+  toggleWindowAlwaysOnTop,
+  WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT,
 } from "./lib/tauri-bridge.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -29,9 +47,27 @@ function mockTauriWindow(
   invokeImpl: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>,
 ) {
   const prevWindow = (globalThis as { window?: unknown }).window;
+  const listeners = new Map<string, Set<(evt: Event) => void>>();
   (globalThis as { window?: unknown }).window = {
     __TAURI_INTERNALS__: {
       invoke: invokeImpl,
+    },
+    addEventListener: (type: string, fn: (evt: Event) => void) => {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener: (type: string, fn: (evt: Event) => void) => {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatchEvent: (evt: Event) => {
+      for (const fn of listeners.get(evt.type) ?? []) {
+        fn(evt);
+      }
+      return true;
     },
   };
   return () => {
@@ -206,5 +242,350 @@ describe("UI v2 Desktop Native Chrome (Windows Custom Titlebar, macOS Vibrancy, 
     expect(computeToastTopOffset(true)).toBe(90);
     // 34px titlebar + 48px ConversationHeader = 82px; toast offset must clear both with breathing room
     expect(computeToastTopOffset(true)).toBeGreaterThanOrEqual(CUSTOM_TITLEBAR_HEIGHT_PX + 48 + 8);
+  });
+
+  it("routes valid nous:navigate-route deep-links (#/session/:id, #/workstream/:id, #/inbox) and ignores invalid/XSS strings", () => {
+    const invoke = vi.fn(async () => undefined);
+    restoreWindow = mockTauriWindow(invoke);
+
+    const received: string[] = [];
+    const unsubscribe = subscribeDesktopNavigateRoute((hashRoute) => {
+      received.push(hashRoute);
+    });
+
+    const dispatch = (detail: unknown) => {
+      window.dispatchEvent(new CustomEvent(DESKTOP_NAVIGATE_ROUTE_EVENT, { detail }));
+    };
+
+    // Valid routes (both object detail and string shorthand)
+    dispatch({ hashRoute: "#/session/sess_abc-123" });
+    dispatch({ hashRoute: "#/workstream/ws_alpha-1" });
+    dispatch({ hashRoute: "#/workstreams/ws_beta-2?kind=brief" });
+    dispatch({ hashRoute: "#/inbox" });
+    dispatch("#/session/sess_plain?kind=approval");
+
+    // Invalid, malformed, or XSS payloads are silently ignored
+    for (const bad of [
+      null,
+      undefined,
+      {},
+      { hashRoute: "" },
+      { hashRoute: "javascript:alert(1)" },
+      { hashRoute: "#/javascript:alert(1)" },
+      { hashRoute: "#//evil.com/phish" },
+      { hashRoute: "#/session/<script>alert(1)</script>" },
+      { hashRoute: "#/session/bad'quote" },
+      { hashRoute: "#/session/bad\"quote" },
+      { hashRoute: "#/session/bad\\slash" },
+      { hashRoute: "#/session/bad\nline" },
+      { hashRoute: "https://example.com/#/inbox" },
+    ]) {
+      dispatch(bad);
+    }
+
+    expect(received).toEqual([
+      "#/session/sess_abc-123",
+      "#/workstream/ws_alpha-1",
+      "#/workstreams/ws_beta-2?kind=brief",
+      "#/inbox",
+      "#/session/sess_plain?kind=approval",
+    ]);
+
+    unsubscribe();
+    dispatch({ hashRoute: "#/inbox" });
+    expect(received).toHaveLength(5);
+
+    // Pure action resolver validates route kinds and rejects traversal/XSS IDs
+    expect(resolveDesktopNavigateRouteAction("#/session/sess_abc-123")).toEqual({
+      type: "navigate",
+      route: { kind: "session", sessionId: "sess_abc-123" },
+    });
+    expect(resolveDesktopNavigateRouteAction("#/workstream/ws_1")).toEqual({
+      type: "navigate",
+      route: { kind: "workstream", workstreamId: "ws_1" },
+    });
+    expect(resolveDesktopNavigateRouteAction("#/workstreams/ws_2?kind=brief")).toEqual({
+      type: "navigate",
+      route: { kind: "workstream", workstreamId: "ws_2" },
+    });
+    expect(resolveDesktopNavigateRouteAction("#/inbox")).toEqual({ type: "open_inbox" });
+    expect(resolveDesktopNavigateRouteAction("#/needs-you")).toEqual({ type: "open_inbox" });
+
+    for (const rejected of [
+      "#/session/..",
+      "#/session/..%2Fetc",
+      "#/session/a..b",
+      "#/session/.hidden",
+      "#/session/%3Cscript%3E",
+      "#/workstream/bad%20id",
+      "#/unknown/path",
+      "javascript:alert(1)",
+    ]) {
+      expect(resolveDesktopNavigateRouteAction(rejected)).toBeNull();
+    }
+    expect(extractValidDesktopNavigateRoute({ hashRoute: "  #/inbox  " })).toBe("#/inbox");
+  });
+
+  it("suppresses native notifications, tray status, and badge count on secondary windows while primary forwards pendingCount", async () => {
+    const invoke = vi.fn(async () => true);
+    restoreWindow = mockTauriWindow(invoke);
+
+    // Secondary window (`isSecondaryWindow: true`) AND unresolved Tauri boot (`desktopInfo === null`)
+    // suppress all global desktop writes so pop-out windows never leak mount-time tray/badge IPCs
+    expect(shouldSuppressPrimaryDesktopEffects(null, true)).toBe(true);
+    expect(shouldSuppressPrimaryDesktopEffects({ isSecondaryWindow: true }, true)).toBe(true);
+    expect(shouldSuppressPrimaryDesktopEffects({ isSecondaryWindow: false }, true)).toBe(false);
+    expect(shouldSuppressPrimaryDesktopEffects({}, true)).toBe(false);
+    expect(shouldSuppressPrimaryDesktopEffects(null, false)).toBe(false);
+
+    expect(dispatchPrimaryNativeNotification(true, "Nous · 待你审批", "L2")).toBe(false);
+    expect(
+      syncPrimaryWindowBadgeCount({
+        isSecondaryWindow: true,
+        connState: "connected",
+        inboxBadgeCount: 4,
+      }),
+    ).toBe(false);
+    expect(
+      syncPrimaryWindowTrayStatus({
+        isSecondaryWindow: true,
+        wsConnected: true,
+        onlineNodes: 2,
+        totalNodes: 2,
+        activeProfile: "work",
+        connState: "connected",
+        inboxBadgeCount: 4,
+      }),
+    ).toBe(false);
+    await Promise.resolve();
+    expect(invoke).not.toHaveBeenCalled();
+
+    // Primary window (`isSecondaryWindow: false`) forwards notification, badge count, and tray pendingCount
+    expect(dispatchPrimaryNativeNotification(false, "Nous · 待你审批", "L2 op")).toBe(true);
+    expect(
+      syncPrimaryWindowBadgeCount({
+        isSecondaryWindow: false,
+        connState: "connected",
+        inboxBadgeCount: 5,
+      }),
+    ).toBe(true);
+    expect(
+      syncPrimaryWindowTrayStatus({
+        isSecondaryWindow: false,
+        wsConnected: true,
+        onlineNodes: 1,
+        totalNodes: 2,
+        activeProfile: "work",
+        connState: "connected",
+        inboxBadgeCount: 5,
+      }),
+    ).toBe(true);
+    await Promise.resolve();
+
+    expect(invoke).toHaveBeenCalledWith("send_native_notification", {
+      title: "Nous · 待你审批",
+      body: "L2 op",
+    });
+    expect(invoke).toHaveBeenCalledWith("set_badge_count", { count: 5 });
+    expect(invoke).toHaveBeenCalledWith("set_tray_status", {
+      status: "online",
+      tooltip: "Nous (work) · Hub 在线 · 1/2 节点在线",
+      pendingCount: 5,
+    });
+
+    // Direct setTrayStatus wrapper forwards normalized pendingCount
+    await setTrayStatus("degraded", "Nous (work)", 0);
+    expect(invoke).toHaveBeenCalledWith("set_tray_status", {
+      status: "degraded",
+      tooltip: "Nous (work)",
+      pendingCount: 0,
+    });
+  });
+
+  it("never re-invokes getDesktopRuntimeInfo() when toggling CockpitSidebar / CollapsedSidebarRail", async () => {
+    const invoke = vi.fn(async (cmd: string) => {
+      throw new Error(`unexpected IPC during sidebar toggle: ${cmd}`);
+    });
+    restoreWindow = mockTauriWindow(invoke);
+
+    const sidebarSrc = readFileSync(
+      join(__dirname, "components", "layout", "CockpitSidebar.tsx"),
+      "utf-8",
+    );
+    expect(sidebarSrc).not.toContain("useMacFullscreenSync");
+    expect(sidebarSrc).not.toContain("getDesktopRuntimeInfo");
+    expect(sidebarSrc).not.toContain("getWindowFullscreenState");
+
+    const expandedHtml = renderToStaticMarkup(
+      createElement(CockpitSidebar, {
+        hubUrl: "http://127.0.0.1:8787",
+        activeProfile: "work",
+        switchingHub: false,
+        hubSwitcherOpen: false,
+        onHubSwitcherOpenChange: () => undefined,
+        localProfiles: [],
+        savedHubs: [],
+        isMacOverlay: true,
+        isMobileViewport: false,
+        resolvedTheme: "light",
+        route: { kind: "inbox" },
+        lastBotSubTab: "chats",
+        activeSession: null,
+        effectiveHighlightedSection: null,
+        activeWorkstreams: [],
+        archivedWorkstreams: [],
+        nonArchivedSessions: [],
+        foldedNonArchivedChains: [],
+        tempSessionChains: [],
+        bots: [],
+        projects: [],
+        nodes: [],
+        nodeById: new Map(),
+        botById: new Map(),
+        inboxBadgeCount: 0,
+        pendingTakeoverCount: 0,
+        pendingApprovalsByWorkstreamId: new Map<string, number>(),
+        pendingApprovalSessionIds: new Set<string>(),
+        totalWorkstreamPendingApprovals: 0,
+        wsConnected: true,
+        onlineNodes: 1,
+        renamingSessionId: null,
+        renameDraft: "",
+        onChangeRenameDraft: () => undefined,
+        onStartRename: () => undefined,
+        onCancelRename: () => undefined,
+        onCommitRename: async () => undefined,
+        onTogglePinSession: async () => undefined,
+        onArchiveSession: async () => undefined,
+        onDeleteSession: async () => undefined,
+        onNavigate: () => undefined,
+        onToggleTheme: () => undefined,
+        onHideSidebar: () => undefined,
+        onCloseMobileDrawer: () => undefined,
+        onOpenCmdk: () => undefined,
+        onOpenCreateWorkstream: () => undefined,
+        onOpenCreateBot: () => undefined,
+        onOpenCreateProject: () => undefined,
+        onCreateSessionForBot: async () => undefined,
+        onConnectLocalProfile: async () => undefined,
+        onConnectSavedHub: async () => undefined,
+        onDisconnect: async () => undefined,
+      }),
+    );
+    const collapsedHtml = renderToStaticMarkup(
+      createElement(CollapsedSidebarRail, {
+        isMacOverlay: true,
+        route: { kind: "inbox" },
+        inboxBadgeCount: 0,
+        totalWorkstreamPendingApprovals: 0,
+        pendingTakeoverCount: 0,
+        wsConnected: true,
+        onlineNodes: 1,
+        totalNodes: 1,
+        inspectorOpen: false,
+        onExpandSidebar: () => undefined,
+        onOpenCmdk: () => undefined,
+        onNavigate: () => undefined,
+        onToggleInspector: () => undefined,
+      }),
+    );
+
+    expect(expandedHtml).toContain('data-testid="sidebar-topbar"');
+    expect(collapsedHtml).toContain('data-testid="collapsed-sidebar-rail"');
+    await Promise.resolve();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("renders Windows titlebar context menu & Always-on-Top controls and invokes corresponding desktop commands", async () => {
+    // Graceful no-ops outside Tauri
+    expect(await getWindowAlwaysOnTop()).toBe(false);
+    expect(await setWindowAlwaysOnTop(true)).toBeNull();
+    expect(await toggleWindowAlwaysOnTop()).toBeNull();
+
+    // Context menu SSR rendering for both normal and pinned+maximized states
+    const htmlWithMenu = renderToStaticMarkup(
+      createElement(WindowControls, {
+        title: "Nous",
+        initialMaximized: false,
+        initialAlwaysOnTop: false,
+        initialContextMenuPosition: { x: 120, y: 20 },
+      }),
+    );
+    expect(htmlWithMenu).toContain('data-testid="win-btn-always-on-top"');
+    expect(htmlWithMenu).toContain('data-testid="win-titlebar-context-menu"');
+    expect(htmlWithMenu).toContain('data-testid="win-ctx-always-on-top"');
+    expect(htmlWithMenu).toContain('data-testid="win-ctx-maximize"');
+    expect(htmlWithMenu).toContain('data-testid="win-ctx-minimize"');
+    expect(htmlWithMenu).toContain('data-testid="win-ctx-close"');
+    expect(htmlWithMenu).toContain("置顶窗口");
+    expect(htmlWithMenu).toContain("最大化");
+    expect(htmlWithMenu).toContain("最小化");
+    expect(htmlWithMenu).toContain("关闭");
+
+    const htmlPinnedMaximized = renderToStaticMarkup(
+      createElement(WindowControls, {
+        title: "Nous",
+        initialMaximized: true,
+        initialAlwaysOnTop: true,
+        initialContextMenuPosition: { x: 64, y: 16 },
+      }),
+    );
+    expect(htmlPinnedMaximized).toContain('data-pinned="true"');
+    expect(htmlPinnedMaximized).toContain("取消置顶窗口");
+    expect(htmlPinnedMaximized).toContain("还原");
+
+    // Position clamping keeps menu inside viewport edges
+    expect(clampTitlebarContextMenuPosition(1250, 780, 1280, 800)).toEqual({ x: 1068, y: 624 });
+    expect(clampTitlebarContextMenuPosition(-10, -5, 1280, 800)).toEqual({ x: 8, y: 8 });
+
+    // Invokes corresponding desktop commands for all context-menu actions & always-on-top wrappers
+    let pinnedState = false;
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "get_window_always_on_top":
+          return pinnedState;
+        case "set_window_always_on_top":
+          pinnedState = Boolean(args?.alwaysOnTop);
+          return pinnedState;
+        case "window_toggle_maximize":
+          return true;
+        case "window_minimize":
+        case "window_close":
+          return undefined;
+        default:
+          throw new Error(`unexpected cmd: ${cmd}`);
+      }
+    });
+    restoreWindow = mockTauriWindow(invoke);
+
+    const aotEvents: boolean[] = [];
+    window.addEventListener(WINDOW_ALWAYS_ON_TOP_CHANGED_EVENT, (evt: Event) => {
+      const detail = (evt as CustomEvent<{ alwaysOnTop?: boolean }>).detail;
+      if (typeof detail?.alwaysOnTop === "boolean") aotEvents.push(detail.alwaysOnTop);
+    });
+
+    expect(await runTitlebarContextMenuAction("toggle-always-on-top", false)).toEqual({
+      alwaysOnTop: true,
+    });
+    expect(await runTitlebarContextMenuAction("toggle-maximize", true)).toEqual({
+      maximized: true,
+    });
+    expect(await runTitlebarContextMenuAction("minimize", true)).toEqual({});
+    expect(await runTitlebarContextMenuAction("close", true)).toEqual({});
+    expect(await toggleWindowAlwaysOnTop()).toBe(false);
+
+    expect(invoke).toHaveBeenCalledWith("set_window_always_on_top", { alwaysOnTop: true });
+    expect(invoke).toHaveBeenCalledWith("window_toggle_maximize");
+    expect(invoke).toHaveBeenCalledWith("window_minimize");
+    expect(invoke).toHaveBeenCalledWith("window_close");
+    expect(invoke).toHaveBeenCalledWith("get_window_always_on_top");
+    expect(invoke).toHaveBeenCalledWith("set_window_always_on_top", { alwaysOnTop: false });
+    expect(aotEvents).toEqual([true, false]);
+
+    // CommandPalette wires desktop "切换窗口置顶" action
+    const cmdkSrc = readFileSync(join(__dirname, "components", "CommandPalette.tsx"), "utf-8");
+    expect(cmdkSrc).toContain('data-testid="cmdk-toggle-always-on-top"');
+    expect(cmdkSrc).toContain("切换窗口置顶");
+    expect(cmdkSrc).toContain("toggleWindowAlwaysOnTop");
   });
 });

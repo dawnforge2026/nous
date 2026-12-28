@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
@@ -56,13 +56,7 @@ import {
   resolveEffectiveDerivedState,
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
-import {
-  getDesktopRuntimeInfo,
-  getWindowFullscreenState,
-  subscribeWindowFullscreenChanged,
-  syncMacFullscreenAttribute,
-  type LocalProfileSummary,
-} from "../../lib/tauri-bridge.js";
+import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import "../../styles/desktop-chrome-v2.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
@@ -148,41 +142,6 @@ export function resolveSidebarInboxClick(params: {
   }
   params.onNavigate({ kind: "inbox" });
   return "navigate";
-}
-
-/**
- * Keeps `html[data-mac-fullscreen="true"]` synchronized across BOTH expanded (`CockpitSidebar`)
- * and collapsed (`CollapsedSidebarRail`) sidebar states so toggling fullscreen while collapsed
- * smoothly compacts `.nous-collapsed-rail` from 78px to 44px without losing event subscriptions.
- */
-function useMacFullscreenSync(isMacOverlay: boolean): void {
-  useEffect(() => {
-    if (!isMacOverlay) {
-      syncMacFullscreenAttribute(false);
-      return;
-    }
-    let cancelled = false;
-    void getDesktopRuntimeInfo()
-      .then((info) => {
-        if (cancelled) return;
-        if (typeof info?.isFullscreen === "boolean") {
-          syncMacFullscreenAttribute(info.isFullscreen);
-          return;
-        }
-        return getWindowFullscreenState().then((fs) => {
-          if (!cancelled) syncMacFullscreenAttribute(fs);
-        });
-      })
-      .catch(() => undefined);
-
-    const unsub = subscribeWindowFullscreenChanged((isFs) => {
-      if (!cancelled) syncMacFullscreenAttribute(isFs);
-    });
-    return () => {
-      cancelled = true;
-      unsub();
-    };
-  }, [isMacOverlay]);
 }
 
 export interface CockpitSidebarProps {
@@ -320,8 +279,6 @@ export function CockpitSidebar({
   );
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
-
-  useMacFullscreenSync(isMacOverlay);
 
   const handleSelectTab = (tab: SidebarTabId) => {
     setActiveTab(tab);
@@ -1999,7 +1956,6 @@ export function CollapsedSidebarRail({
   onNavigate,
   onToggleInspector,
 }: CollapsedSidebarRailProps) {
-  useMacFullscreenSync(isMacOverlay);
   return (
     <div
       className="nous-collapsed-rail"

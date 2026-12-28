@@ -28,7 +28,13 @@ import {
 } from "../lib/app-routing.js";
 import { filterActiveFoldedChains, foldRolloverChains } from "../lib/rollover-chains.js";
 import { clearSessionLaneUnseen } from "../lib/session-read-state.js";
-import { isTauriDesktop, setBadgeCount, setWindowTitle } from "../lib/tauri-bridge.js";
+import {
+  isTauriDesktop,
+  setBadgeCount,
+  setTrayStatus,
+  setWindowTitle,
+  type TrayLampStatus,
+} from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
 
@@ -561,9 +567,56 @@ export function resolveChainAttention(
   };
 }
 
+/**
+ * Synchronizes the OS Dock/Taskbar badge count only from the primary desktop window (`"main"`).
+ * Secondary pop-out windows (`isSecondaryWindow === true`) are suppressed so they never overwrite
+ * global desktop badge state.
+ */
+export function syncPrimaryWindowBadgeCount(params: {
+  isSecondaryWindow?: boolean;
+  connState: ConnectionState;
+  inboxBadgeCount: number;
+}): boolean {
+  if (params.isSecondaryWindow) return false;
+  void setBadgeCount(
+    params.connState === "connected" && params.inboxBadgeCount > 0 ? params.inboxBadgeCount : null,
+  );
+  return true;
+}
+
+/**
+ * Synchronizes the OS system tray lamp, tooltip, and live `"待你处理 (N)"` pending count
+ * only from the primary desktop window (`"main"`).
+ */
+export function syncPrimaryWindowTrayStatus(params: {
+  isSecondaryWindow?: boolean;
+  wsConnected: boolean;
+  onlineNodes: number;
+  totalNodes: number;
+  activeProfile: string;
+  connState: ConnectionState;
+  inboxBadgeCount: number;
+}): boolean {
+  if (params.isSecondaryWindow) return false;
+  const status: TrayLampStatus = !params.wsConnected
+    ? "offline"
+    : params.onlineNodes > 0
+      ? "online"
+      : "degraded";
+  const tooltip = `Nous (${params.activeProfile}) · ${params.wsConnected ? "Hub 在线" : "重连中"} · ${params.onlineNodes}/${params.totalNodes} 节点在线`;
+  const pendingCount =
+    params.connState === "connected" && params.inboxBadgeCount > 0 ? params.inboxBadgeCount : 0;
+  void setTrayStatus(status, tooltip, pendingCount);
+  return true;
+}
+
 export interface UseCockpitSessionsParams {
   hubUrl: string;
   connState: ConnectionState;
+  activeProfile?: string;
+  wsConnected?: boolean;
+  onlineNodes?: number;
+  isSecondaryWindow?: boolean;
   route: MainRoute;
   setRoute: Dispatch<SetStateAction<MainRoute>>;
   nodes: NodeSummary[];
@@ -617,6 +670,10 @@ export interface UseCockpitSessionsParams {
 export function useCockpitSessions({
   hubUrl,
   connState,
+  activeProfile = "work",
+  wsConnected = false,
+  onlineNodes = 0,
+  isSecondaryWindow = false,
   route,
   setRoute,
   nodes,
@@ -984,10 +1041,35 @@ export function useCockpitSessions({
     botById,
   ]);
 
-  // Sync macOS Dock / Windows Taskbar badge count (P1-05)
+  // Sync macOS Dock / Windows Taskbar badge count (P1-05; suppressed on secondary pop-out windows)
   useEffect(() => {
-    void setBadgeCount(connState === "connected" && inboxBadgeCount > 0 ? inboxBadgeCount : null);
-  }, [connState, inboxBadgeCount]);
+    syncPrimaryWindowBadgeCount({
+      isSecondaryWindow,
+      connState,
+      inboxBadgeCount,
+    });
+  }, [isSecondaryWindow, connState, inboxBadgeCount]);
+
+  // Sync Tauri system tray status, tooltip, and live pendingCount (suppressed on secondary windows)
+  useEffect(() => {
+    syncPrimaryWindowTrayStatus({
+      isSecondaryWindow,
+      wsConnected,
+      onlineNodes,
+      totalNodes: nodes.length,
+      activeProfile,
+      connState,
+      inboxBadgeCount,
+    });
+  }, [
+    isSecondaryWindow,
+    wsConnected,
+    onlineNodes,
+    nodes.length,
+    activeProfile,
+    connState,
+    inboxBadgeCount,
+  ]);
 
   const handleCreateSessionForBot = useCallback(
     async (botId: string) => {
