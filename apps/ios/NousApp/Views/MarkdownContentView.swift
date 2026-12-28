@@ -163,6 +163,11 @@ struct MarkdownContentView: View, Equatable {
         return MermaidDiagramHelper.extractUnclosedTrailingMermaidSource(from: text)
     }
 
+    private var streamingIncompleteSvgSource: String? {
+        guard isStreaming else { return nil }
+        return SvgDiagramHelper.extractUnclosedTrailingSvgSource(from: text)
+    }
+
     private var imageArtifacts: [ArtifactRef] {
         artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
     }
@@ -336,9 +341,26 @@ struct MarkdownContentView: View, Equatable {
                     isStreaming: isStreaming,
                     streamingIncomplete: isIncomplete
                 )
+            } else if SvgDiagramHelper.isSvgCodeBlock(language: language, code: code) {
+                let normalized = SvgDiagramHelper.normalizeSource(code)
+                let isIncomplete = isStreaming
+                    && streamingIncompleteSvgSource != nil
+                    && normalized == streamingIncompleteSvgSource
+                SvgDiagramCard(
+                    code: code,
+                    isStreaming: isStreaming,
+                    streamingIncomplete: isIncomplete
+                )
             } else {
                 SyntaxCodeBlockCard(language: language, code: code)
             }
+
+        case .inlineVisual(let title, let html):
+            InlineVisualCardView(
+                title: title,
+                html: html,
+                isStreaming: isStreaming
+            )
 
         case .details(let summary, let innerBlocks):
             MarkdownDetailsDisclosure(summary: summary) {

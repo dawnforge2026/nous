@@ -621,7 +621,21 @@ public enum MermaidDiagramHelper {
               });
             };
 
-            function __nousExportSvgToPng(svg, renderW, renderH, bgHex, pixelScale) {
+            function __nousDrawCheckerboard(ctx, width, height, isDark) {
+              var tile = 16;
+              ctx.fillStyle = isDark ? "#1A1D24" : "#F3F4F6";
+              ctx.fillRect(0, 0, width, height);
+              ctx.fillStyle = isDark ? "rgba(255,255,255,0.08)" : "rgba(15,23,42,0.08)";
+              for (var y = 0; y < height; y += tile) {
+                for (var x = 0; x < width; x += tile) {
+                  if (((x / tile) + (y / tile)) % 2 === 1) {
+                    ctx.fillRect(x, y, tile, tile);
+                  }
+                }
+              }
+            }
+
+            function __nousExportSvgToPng(svg, renderW, renderH, bgHex, pixelScale, isCheckerboard, isDark) {
               return new Promise(function(resolve) {
                 try {
                   if (!svg || svg.querySelector("foreignObject")) {
@@ -662,8 +676,12 @@ public enum MermaidDiagramHelper {
                         resolve(null);
                         return;
                       }
-                      ctx.fillStyle = bgHex;
-                      ctx.fillRect(0, 0, canvas.width, canvas.height);
+                      if (isCheckerboard) {
+                        __nousDrawCheckerboard(ctx, canvas.width, canvas.height, !!isDark);
+                      } else {
+                        ctx.fillStyle = bgHex;
+                        ctx.fillRect(0, 0, canvas.width, canvas.height);
+                      }
                       ctx.drawImage(img, pad * dpr, pad * dpr, renderW * dpr, renderH * dpr);
                       var pngUrl = canvas.toDataURL("image/png");
                       var prefix = "data:image/png;base64,";
@@ -683,6 +701,78 @@ public enum MermaidDiagramHelper {
                 }
               });
             }
+
+            window.__nousRenderSvg = async function(svgMarkup, bgHex, isCheckerboard, isDark, minTargetWidth, pixelScale) {
+              try {
+                document.documentElement.style.background = bgHex;
+                document.body.style.background = bgHex;
+                var stage = document.getElementById("stage");
+                stage.style.background = bgHex;
+                stage.innerHTML = svgMarkup;
+
+                var svg = stage.querySelector("svg");
+                if (!svg) {
+                  return { ok: false, error: "Invalid SVG element" };
+                }
+
+                var naturalW = 0;
+                var naturalH = 0;
+                var vb = svg.getAttribute("viewBox");
+                if (vb) {
+                  var parts = vb.trim().split(/[\\s,]+/).map(Number);
+                  if (parts.length === 4 && Number.isFinite(parts[2]) && Number.isFinite(parts[3]) && parts[2] > 0 && parts[3] > 0) {
+                    naturalW = parts[2];
+                    naturalH = parts[3];
+                  }
+                }
+                if (!(naturalW > 0 && naturalH > 0)) {
+                  var attrW = parseFloat(svg.getAttribute("width") || "0");
+                  var attrH = parseFloat(svg.getAttribute("height") || "0");
+                  if (attrW > 0 && attrH > 0) {
+                    naturalW = attrW;
+                    naturalH = attrH;
+                  } else {
+                    var rect = svg.getBoundingClientRect();
+                    naturalW = Math.max(rect.width || 320, 120);
+                    naturalH = Math.max(rect.height || 180, 80);
+                  }
+                }
+
+                var maxDim = 1800;
+                var renderW = naturalW;
+                var renderH = naturalH;
+                if (minTargetWidth > 0 && renderW < minTargetWidth && renderW > 0) {
+                  var boost = Math.min(2.0, minTargetWidth / renderW);
+                  renderW = renderW * boost;
+                  renderH = renderH * boost;
+                }
+                if (renderW > maxDim || renderH > maxDim) {
+                  var down = Math.min(maxDim / renderW, maxDim / renderH);
+                  renderW = renderW * down;
+                  renderH = renderH * down;
+                }
+
+                renderW = Math.ceil(renderW);
+                renderH = Math.ceil(renderH);
+                svg.style.maxWidth = "none";
+                svg.setAttribute("width", String(renderW));
+                svg.setAttribute("height", String(renderH));
+
+                var totalW = renderW + 32;
+                var totalH = renderH + 32;
+                var canvasExport = await __nousExportSvgToPng(svg, renderW, renderH, bgHex, pixelScale, !!isCheckerboard, !!isDark);
+                return {
+                  ok: true,
+                  width: totalW,
+                  height: totalH,
+                  pngBase64: canvasExport ? canvasExport.pngBase64 : null,
+                  scale: canvasExport ? canvasExport.scale : (Number(pixelScale) || 2)
+                };
+              } catch (err) {
+                var msg = (err && err.message) ? String(err.message) : String(err || "SVG render error");
+                return { ok: false, error: msg.slice(0, 400) };
+              }
+            };
 
             window.__nousRenderMermaid = async function(renderId, source, configJson, bgHex, minTargetWidth, pixelScale) {
               try {

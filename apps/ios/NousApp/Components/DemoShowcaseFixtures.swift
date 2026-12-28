@@ -12,6 +12,7 @@ enum ShowcaseRoute: String {
     case conversationTop
     case conversationError
     case mermaidShowcase
+    case visualsShowcase
     case sessionInspector
     case filePreview
     case filePreviewCode
@@ -36,7 +37,7 @@ struct DebugLaunchConfig {
     }
 
     var startConversationAtTop: Bool {
-        route == .conversationTop || route == .mermaidShowcase
+        route == .conversationTop || route == .mermaidShowcase || route == .visualsShowcase
     }
 
     static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> DebugLaunchConfig {
@@ -941,7 +942,7 @@ enum DemoShowcaseFixtures {
             targetTab = .needsYou
         case .sessions:
             targetTab = .sessions
-        case .conversation, .conversationTop, .conversationError, .mermaidShowcase, .sessionInspector, .filePreview, .filePreviewCode:
+        case .conversation, .conversationTop, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
@@ -997,6 +998,56 @@ enum DemoShowcaseFixtures {
                     generation: 1,
                     kind: "assistant_final",
                     payload: .object(["text": .string(mermaidMd)]),
+                    createdAt: nowMs - 60_000
+                ),
+            ]
+        } else if route == .visualsShowcase {
+            let visualsMd = """
+            ## SVG 与沙箱可视化预览
+
+            查看工作区矢量文件：[diagram.svg](docs/diagram.svg)
+
+            ```svg
+            <svg viewBox="0 0 360 120" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="nousGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#2563EB"/>
+                  <stop offset="100%" stop-color="#0F766E"/>
+                </linearGradient>
+              </defs>
+              <rect x="8" y="8" width="344" height="104" rx="14" fill="url(#nousGrad)"/>
+              <text x="180" y="54" text-anchor="middle" fill="#FFFFFF" font-size="18" font-weight="700">Nous Vector SVG</text>
+              <text x="180" y="82" text-anchor="middle" fill="#E0F2FE" font-size="13">离线安全渲染 · 零网络沙箱</text>
+            </svg>
+            ```
+
+            ```nous-visual 节点实时概览
+            <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid var(--border);border-radius:10px;background:var(--bg-surface);">
+              <div>
+                <div style="font-weight:700;font-size:14px;">多机控制面 · 在线 3/3</div>
+                <div style="color:var(--muted);font-size:12px;">零网络沙箱 · 主题自适应</div>
+              </div>
+              <span style="padding:4px 10px;border-radius:999px;background:var(--accent);color:#fff;font-size:12px;font-weight:600;">Healthy</span>
+            </div>
+            ```
+            """
+            finalEvents = [
+                SessionEvent(
+                    seq: 1,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 1,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("请展示内联 SVG、工作区 .svg 文件预览与沙箱可视化卡片")]),
+                    createdAt: nowMs - 120_000
+                ),
+                SessionEvent(
+                    seq: 2,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 1,
+                    generation: 1,
+                    kind: "assistant_final",
+                    payload: .object(["text": .string(visualsMd)]),
                     createdAt: nowMs - 60_000
                 ),
             ]
@@ -1125,7 +1176,50 @@ enum DemoShowcaseFixtures {
         }
         """
 
+        let showcaseVectorSvg = """
+        <svg viewBox="0 0 400 160" xmlns="http://www.w3.org/2000/svg">
+          <rect x="10" y="10" width="380" height="140" rx="16" fill="#1E293B" stroke="#60A5FA" stroke-width="2"/>
+          <circle cx="64" cy="80" r="24" fill="#2563EB"/>
+          <text x="108" y="72" fill="#F8FAFC" font-size="18" font-weight="700">diagram.svg · 工作区矢量预览</text>
+          <text x="108" y="100" fill="#94A3B8" font-size="13">支持缩放、透明棋盘与 XML 源码切换</text>
+        </svg>
+        """
+
         let showcaseFilePreviews: [String: FilePreviewResponse] = [
+            "docs/diagram.svg": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/docs/diagram.svg",
+                name: "diagram.svg",
+                ext: ".svg",
+                kind: .image,
+                mimeType: "image/svg+xml",
+                language: "xml",
+                size: showcaseVectorSvg.utf8.count,
+                mtimeMs: nowMs - 60_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseVectorSvg.components(separatedBy: "\n").count,
+                content: showcaseVectorSvg,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2Fdocs%2Fdiagram.svg"
+            ),
+            "/workspace/nous/docs/diagram.svg": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/docs/diagram.svg",
+                name: "diagram.svg",
+                ext: ".svg",
+                kind: .image,
+                mimeType: "image/svg+xml",
+                language: "xml",
+                size: showcaseVectorSvg.utf8.count,
+                mtimeMs: nowMs - 60_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseVectorSvg.components(separatedBy: "\n").count,
+                content: showcaseVectorSvg,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2Fdocs%2Fdiagram.svg"
+            ),
             "/workspace/nous/docs/reader_plan.md": FilePreviewResponse(
                 nodeId: "node_mac_studio",
                 path: "/workspace/nous/docs/reader_plan.md",
@@ -1246,6 +1340,11 @@ enum DemoShowcaseFixtures {
             ),
         ]
 
+        let showcaseFileRawData: [String: Data] = [
+            "docs/diagram.svg": Data(showcaseVectorSvg.utf8),
+            "/workspace/nous/docs/diagram.svg": Data(showcaseVectorSvg.utf8),
+        ]
+
         store.loadShowcaseState(
             hubs: [hubHome, hubWork],
             activeHubId: hubHome.id,
@@ -1258,6 +1357,7 @@ enum DemoShowcaseFixtures {
             workstreamDetailsById: workstreamDetailsById,
             workstreamDocsByKey: workstreamDocsByKey,
             filePreviewsByPath: showcaseFilePreviews,
+            fileRawDataByPath: showcaseFileRawData,
             workspaceTreesByKey: showcaseWorkspaceTrees,
             selectedTab: targetTab,
             selectedSessionId: targetSessionId,

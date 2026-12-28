@@ -141,6 +141,154 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
+    /// Synchronous cache lookup for rasterized SVG images.
+    func cachedSvgImage(
+        source: String,
+        backdrop: SvgBackdropMode,
+        theme: MermaidRenderTheme,
+        widthBucket: Int
+    ) -> UIImage? {
+        let key = SvgDiagramHelper.cacheKey(
+            svg: source,
+            backdrop: backdrop,
+            theme: theme,
+            widthBucket: widthBucket
+        ) as NSString
+        return imageCache.object(forKey: key)
+    }
+
+    /// Sanitizes and rasterizes an inline SVG or workspace `.svg` document into a crisp Retina `UIImage`
+    /// using the shared window-attached offscreen `WKWebView`, serialized queue, and non-blank safeguard.
+    func renderSvg(
+        source: String,
+        backdrop: SvgBackdropMode,
+        theme: MermaidRenderTheme,
+        targetWidth: CGFloat
+    ) async throws -> UIImage {
+        let sanitized = SvgDiagramHelper.sanitizeSvgMarkup(source)
+        guard sanitized.ok, let cleanSvg = sanitized.svg else {
+            throw RenderError.syntaxError(sanitized.error ?? "Invalid SVG markup")
+        }
+
+        let bucket = MermaidDiagramHelper.widthBucket(for: Double(targetWidth))
+        let cacheKey = SvgDiagramHelper.cacheKey(
+            svg: cleanSvg,
+            backdrop: backdrop,
+            theme: theme,
+            widthBucket: bucket
+        ) as NSString
+
+        if let cached = imageCache.object(forKey: cacheKey) {
+            return cached
+        }
+
+        return try await enqueueSerialized { [self] in
+            if let cached = self.imageCache.object(forKey: cacheKey) {
+                return cached
+            }
+            let image = try await self.performSvgRender(
+                sanitizedSvg: cleanSvg,
+                backdrop: backdrop,
+                theme: theme,
+                targetWidth: CGFloat(bucket)
+            )
+            let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+            self.imageCache.setObject(image, forKey: cacheKey, cost: max(1, cost))
+            return image
+        }
+    }
+
+    private func performSvgRender(
+        sanitizedSvg: String,
+        backdrop: SvgBackdropMode,
+        theme: MermaidRenderTheme,
+        targetWidth: CGFloat
+    ) async throws -> UIImage {
+        let webView = try await ensureHostLoaded()
+        let pixelScale = max(2.0, min(3.0, Double(webView.window?.screen.scale ?? UIScreen.main.scale)))
+        let bgHex = SvgDiagramHelper.backdropBackgroundHex(backdrop: backdrop, theme: theme)
+        let bgRgb = SvgDiagramHelper.backdropBackgroundRGB(backdrop: backdrop, theme: theme)
+        let isCheckerboard = (backdrop == .checkerboard)
+        let isDark = (theme == .dark)
+
+        let jsBody = """
+        return await window.__nousRenderSvg(svgMarkup, bgHex, isCheckerboard, isDark, minTargetWidth, pixelScale);
+        """
+        let arguments: [String: Any] = [
+            "svgMarkup": sanitizedSvg,
+            "bgHex": bgHex,
+            "isCheckerboard": isCheckerboard,
+            "isDark": isDark,
+            "minTargetWidth": Double(targetWidth),
+            "pixelScale": pixelScale,
+        ]
+
+        let rawResult = try await webView.callAsyncJavaScript(
+            jsBody,
+            arguments: arguments,
+            in: nil,
+            contentWorld: .page
+        )
+
+        guard let dict = rawResult as? [String: Any] else {
+            throw RenderError.syntaxError("Unexpected SVG renderer response")
+        }
+
+        let ok = (dict["ok"] as? Bool) ?? false
+        guard ok else {
+            let errMsg = (dict["error"] as? String) ?? "SVG render error"
+            throw RenderError.syntaxError(errMsg)
+        }
+
+        // Primary path: crisp Retina PNG from offscreen <canvas>
+        if let pngBase64 = dict["pngBase64"] as? String,
+           !pngBase64.isEmpty,
+           let pngData = Data(base64Encoded: pngBase64) {
+            let exportedScale = (dict["scale"] as? NSNumber)?.doubleValue ?? pixelScale
+            if let image = UIImage(data: pngData, scale: CGFloat(max(1.0, exportedScale))),
+               (isCheckerboard ? (image.cgImage != nil && image.size.width > 0) : Self.verifyNonBlankImage(image, background: bgRgb)) {
+                return image
+            }
+        }
+
+        // Fallback path: attached hidden UIWindow WKWebView.takeSnapshot with 2-RAF settle + 1 retry
+        let widthVal = (dict["width"] as? NSNumber)?.doubleValue ?? 360
+        let heightVal = (dict["height"] as? NSNumber)?.doubleValue ?? 220
+        let clampedW = max(120, min(1920, ceil(widthVal)))
+        let clampedH = max(80, min(1920, ceil(heightVal)))
+
+        attachWebViewToActiveWindowIfNeeded(webView)
+        let targetFrame = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
+        hostContainerView?.frame = targetFrame
+        webView.frame = targetFrame
+        hostContainerView?.layoutIfNeeded()
+        webView.setNeedsLayout()
+        webView.layoutIfNeeded()
+
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = targetFrame
+        snapConfig.snapshotWidth = NSNumber(value: clampedW)
+        snapConfig.afterScreenUpdates = true
+
+        for attempt in 0..<2 {
+            _ = try? await webView.callAsyncJavaScript(
+                "return await window.__nousWaitForPaint();",
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            if let snapshot = try? await webView.takeSnapshot(configuration: snapConfig),
+               (isCheckerboard ? (snapshot.cgImage != nil && snapshot.size.width > 0) : Self.verifyNonBlankImage(snapshot, background: bgRgb)) {
+                return snapshot
+            }
+        }
+
+        throw RenderError.blankRender
+    }
+
     private func enqueueSerialized<T: Sendable>(
         _ operation: @escaping @MainActor () async throws -> T
     ) async throws -> T {
@@ -406,6 +554,10 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
     // MARK: - Non-Blank Image Safeguard
 
     private static func verifyNonBlankImage(_ image: UIImage, theme: MermaidRenderTheme) -> Bool {
+        verifyNonBlankImage(image, background: MermaidDiagramHelper.surfaceBackgroundRGB(for: theme))
+    }
+
+    private static func verifyNonBlankImage(_ image: UIImage, background: MermaidRGB) -> Bool {
         guard let cgImage = image.cgImage, cgImage.width > 0, cgImage.height > 0 else {
             return false
         }
@@ -439,7 +591,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
             rgbaBytes: rgba,
             width: sampleW,
             height: sampleH,
-            background: MermaidDiagramHelper.surfaceBackgroundRGB(for: theme)
+            background: background
         )
     }
 

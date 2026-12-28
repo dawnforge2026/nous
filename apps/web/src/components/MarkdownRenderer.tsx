@@ -36,11 +36,17 @@ import { copyTextToClipboard } from "../lib/platform.js";
 import { isTauriDesktop, openExternalUrl } from "../lib/tauri-bridge.js";
 import { InlineVisualCard } from "./InlineVisualCard.js";
 import { MermaidDiagramCard } from "./MermaidDiagramCard.js";
+import { SvgDiagramCard } from "./SvgDiagramCard.js";
 import {
   extractUnclosedTrailingMermaidSource,
   isMermaidLanguage,
   normalizeMermaidSource,
 } from "../lib/mermaid-renderer.js";
+import {
+  extractUnclosedTrailingSvgSource,
+  isSvgCodeBlock,
+  normalizeSvgSource,
+} from "../lib/svg-renderer.js";
 import "../styles/conversation-v2.css";
 
 export interface ClickableFileRef {
@@ -580,7 +586,8 @@ function StandardCodeBlock({
 }
 
 function CodeBlockPre({ children }: { children?: ReactNode }) {
-  const { streaming, theme, streamingIncompleteMermaidSource } = useContext(MarkdownRenderContext);
+  const { streaming, theme, streamingIncompleteMermaidSource, streamingIncompleteSvgSource } =
+    useContext(MarkdownRenderContext);
 
   let language = "text";
   let codeText = "";
@@ -602,6 +609,23 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
     );
     return (
       <MermaidDiagramCard
+        source={codeText}
+        streaming={streaming}
+        streamingIncomplete={streamingIncomplete}
+        theme={theme}
+      />
+    );
+  }
+
+  if (isSvgCodeBlock(language, codeText)) {
+    const normalized = normalizeSvgSource(codeText);
+    const streamingIncomplete = Boolean(
+      streaming &&
+        streamingIncompleteSvgSource !== null &&
+        normalized === streamingIncompleteSvgSource,
+    );
+    return (
+      <SvgDiagramCard
         source={codeText}
         streaming={streaming}
         streamingIncomplete={streamingIncomplete}
@@ -861,6 +885,7 @@ interface MarkdownRenderContextValue {
   streaming: boolean;
   theme?: "light" | "dark";
   streamingIncompleteMermaidSource: string | null;
+  streamingIncompleteSvgSource: string | null;
   triggerWebPreview: (rawUrl: string) => void;
   triggerSystemBrowser: (rawUrl: string) => void;
   openContextMenu: (menu: LinkContextMenuState) => void;
@@ -880,6 +905,7 @@ const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
   streaming: false,
   theme: undefined,
   streamingIncompleteMermaidSource: null,
+  streamingIncompleteSvgSource: null,
   triggerWebPreview: () => {},
   triggerSystemBrowser: () => {},
   openContextMenu: () => {},
@@ -1169,6 +1195,11 @@ function MarkdownRendererInner({
     [cleanMarkdown, streaming],
   );
 
+  const streamingIncompleteSvgSource = useMemo(
+    () => (streaming ? extractUnclosedTrailingSvgSource(cleanMarkdown) : null),
+    [cleanMarkdown, streaming],
+  );
+
   const canOpenWebPreview = Boolean(onWebPreviewClick || onFileClick);
 
   const triggerWebPreview = useCallback((rawUrl: string) => {
@@ -1210,6 +1241,7 @@ function MarkdownRendererInner({
       streaming,
       theme,
       streamingIncompleteMermaidSource,
+      streamingIncompleteSvgSource,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,
@@ -1222,6 +1254,7 @@ function MarkdownRendererInner({
       streaming,
       theme,
       streamingIncompleteMermaidSource,
+      streamingIncompleteSvgSource,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,

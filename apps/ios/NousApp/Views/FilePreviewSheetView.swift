@@ -157,11 +157,18 @@ private struct FilePreviewDocumentScreen: View {
     @State private var imagePixelSize: CGSize? = nil
     #endif
 
+    @Environment(\.colorScheme) private var colorScheme
+
     // Feedback & sharing
     @State private var copiedPath = false
     @State private var copiedContent = false
     @State private var externalOpenMessage: String? = nil
     @State private var shareItem: ShareableFileItem? = nil
+
+    // SVG file preview state (Preview / Source + backdrop switcher)
+    @State private var svgSourceText: String? = nil
+    @State private var svgShowSource = false
+    @State private var svgBackdrop: SvgBackdropMode = .checkerboard
 
     private var readerFontScale: CGFloat {
         CGFloat(max(0.85, min(1.3, storedFontScale)))
@@ -195,8 +202,18 @@ private struct FilePreviewDocumentScreen: View {
         MarkdownBlockParser.extractHeadings(from: parsedMarkdownBlocks)
     }
 
+    private var isSvgPreview: Bool {
+        guard let p = preview else { return false }
+        return SvgDiagramHelper.isSvgFile(mimeType: p.mimeType, fileNameOrPath: p.path)
+    }
+
+    private var svgRenderTheme: MermaidRenderTheme {
+        colorScheme == .dark ? .dark : .light
+    }
+
     private var codeLines: [String] {
-        guard let content = preview?.content else { return [] }
+        let content: String? = isSvgPreview ? (svgSourceText ?? preview?.content) : preview?.content
+        guard let content else { return [] }
         return content
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -204,6 +221,7 @@ private struct FilePreviewDocumentScreen: View {
     }
 
     private var effectiveCodeLanguage: String {
+        if isSvgPreview { return "xml" }
         if let lang = preview?.language?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
             return lang
         }
@@ -1108,51 +1126,114 @@ private struct FilePreviewDocumentScreen: View {
         .background(rowBg)
     }
 
-    // MARK: - 3. Native Zoomable Image Reader (Direct LAN & E2EE Relay Safe)
+    // MARK: - 3. Native Zoomable Image Reader (Direct LAN & E2EE Relay Safe, including `.svg`)
+
+    private var svgCanvasBackground: Color {
+        switch svgBackdrop {
+        case .light: return Color.white
+        case .dark: return Color(red: 0x13 / 255.0, green: 0x15 / 255.0, blue: 0x19 / 255.0)
+        case .auto:
+            return colorScheme == .dark
+                ? Color(red: 0x13 / 255.0, green: 0x15 / 255.0, blue: 0x19 / 255.0)
+                : Color.white
+        case .checkerboard:
+            return colorScheme == .dark
+                ? Color(red: 0x1A / 255.0, green: 0x1D / 255.0, blue: 0x24 / 255.0)
+                : Color(red: 0xF3 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0)
+        }
+    }
 
     private func imageReaderView(preview: FilePreviewResponse) -> some View {
         VStack(spacing: 0) {
-            ZStack {
-                NousTheme.surface.ignoresSafeArea()
-                #if canImport(UIKit)
-                if let uiImage = decodedImage {
-                    ZoomablePreviewImageCanvas(image: uiImage)
-                } else if isLoadingBinary {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text(L10n.t("Loading image…", "正在加载图片…"))
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.inkSecondary)
+            if isSvgPreview {
+                HStack(spacing: 8) {
+                    Picker("", selection: $svgShowSource) {
+                        Text(L10n.t("Preview", "预览")).tag(false)
+                        Text(L10n.t("Source", "源码")).tag(true)
                     }
-                } else {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo.badge.exclamationmark")
-                            .font(.largeTitle)
-                            .foregroundStyle(NousTheme.inkTertiary)
-                        Text(binaryError ?? L10n.t("Unable to load image", "无法加载图片"))
-                            .font(.subheadline)
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .multilineTextAlignment(.center)
-                        Button {
-                            Task { await loadRawBinary(for: preview, bypassCache: true) }
-                        } label: {
-                            Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(NousTheme.primaryButtonFg)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(NousTheme.primaryButtonBg, in: Capsule())
+                    .pickerStyle(.segmented)
+                    .frame(width: 124)
+                    .accessibilityIdentifier("file-svg-view-toggle")
+
+                    Spacer(minLength: 4)
+
+                    if !svgShowSource {
+                        HStack(spacing: 3) {
+                            ForEach(SvgBackdropMode.allCases, id: \.self) { mode in
+                                Button {
+                                    Haptics.selection()
+                                    svgBackdrop = mode
+                                } label: {
+                                    Text(L10n.t(mode.englishLabel, mode.chineseLabel))
+                                        .font(.caption2.weight(svgBackdrop == mode ? .semibold : .regular))
+                                        .foregroundStyle(svgBackdrop == mode ? NousTheme.inkPrimary : NousTheme.inkSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            svgBackdrop == mode ? NousTheme.cardBackground : Color.clear,
+                                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("file-svg-bg-\(mode.rawValue)")
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
-                    .padding(24)
                 }
-                #else
-                Text(L10n.t("Image preview unavailable on this platform.", "当前平台不支持图片预览。"))
-                    .foregroundStyle(NousTheme.inkSecondary)
-                #endif
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(NousTheme.codeHeaderBackground)
+                .overlay(alignment: .bottom) {
+                    Divider().overlay(NousTheme.hairline)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if isSvgPreview && svgShowSource {
+                codeReaderView(preview: preview)
+            } else {
+                ZStack {
+                    (isSvgPreview ? svgCanvasBackground : NousTheme.surface).ignoresSafeArea()
+                    #if canImport(UIKit)
+                    if let uiImage = decodedImage {
+                        ZoomablePreviewImageCanvas(image: uiImage)
+                            .accessibilityIdentifier(isSvgPreview ? "file-preview-svg-image" : "file-preview-raster-image")
+                    } else if isLoadingBinary {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text(isSvgPreview ? L10n.t("Rendering SVG…", "正在渲染 SVG…") : L10n.t("Loading image…", "正在加载图片…"))
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                    } else {
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.largeTitle)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            Text(binaryError ?? L10n.t("Unable to load image", "无法加载图片"))
+                                .font(.subheadline)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                Task { await loadRawBinary(for: preview, bypassCache: true) }
+                            } label: {
+                                Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NousTheme.primaryButtonFg)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(NousTheme.primaryButtonBg, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(24)
+                    }
+                    #else
+                    Text(L10n.t("Image preview unavailable on this platform.", "当前平台不支持图片预览。"))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                    #endif
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
             // Image metadata footer
             HStack(spacing: 10) {
@@ -1176,7 +1257,7 @@ private struct FilePreviewDocumentScreen: View {
                         .foregroundStyle(NousTheme.inkSecondary)
                 }
                 Spacer()
-                if rawBinaryData != nil {
+                if rawBinaryData != nil || svgSourceText != nil {
                     Button {
                         Haptics.light()
                         prepareShare()
@@ -1197,6 +1278,10 @@ private struct FilePreviewDocumentScreen: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("file-preview-image-reader")
+        .task(id: "\(isSvgPreview)|\(svgBackdrop.rawValue)|\(svgRenderTheme.rawValue)") {
+            guard isSvgPreview, let svgText = svgSourceText, !svgText.isEmpty else { return }
+            await rerasterizeSvgPreview(svgText: svgText)
+        }
     }
 
     // MARK: - 4. Native PDFKit Reader
@@ -1459,6 +1544,8 @@ private struct FilePreviewDocumentScreen: View {
         loadError = nil
         rawBinaryData = nil
         binaryError = nil
+        svgSourceText = nil
+        svgShowSource = false
         #if canImport(UIKit)
         decodedImage = nil
         imagePixelSize = nil
@@ -1512,21 +1599,30 @@ private struct FilePreviewDocumentScreen: View {
             self.rawBinaryData = data
             #if canImport(UIKit)
             if preview.kind == .image {
-                let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage?, CGSize?) in
-                    var naturalSize: CGSize? = nil
-                    if let source = CGImageSourceCreateWithData(data as CFData, nil),
-                       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                       let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
-                       let h = props[kCGImagePropertyPixelHeight] as? CGFloat {
-                        naturalSize = CGSize(width: w, height: h)
+                if SvgDiagramHelper.isSvgFile(mimeType: preview.mimeType, fileNameOrPath: preview.path) {
+                    if let text = String(data: data, encoding: .utf8) ?? preview.content {
+                        self.svgSourceText = text
+                        await rerasterizeSvgPreview(svgText: text)
+                    } else {
+                        self.binaryError = L10n.t("Unable to decode UTF-8 SVG text.", "无法解码 UTF-8 SVG 文本。")
                     }
-                    let img = ImageDownsampler.downsample(data: data, maxPixelSize: 2400)
-                    return (img, naturalSize)
-                }.value
-                self.decodedImage = decoded.0
-                self.imagePixelSize = decoded.1
-                if decoded.0 == nil {
-                    self.binaryError = L10n.t("Image format could not be decoded.", "无法解码该图片格式。")
+                } else {
+                    let decoded = await Task.detached(priority: .userInitiated) { () -> (UIImage?, CGSize?) in
+                        var naturalSize: CGSize? = nil
+                        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+                           let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                           let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+                           let h = props[kCGImagePropertyPixelHeight] as? CGFloat {
+                            naturalSize = CGSize(width: w, height: h)
+                        }
+                        let img = ImageDownsampler.downsample(data: data, maxPixelSize: 2400)
+                        return (img, naturalSize)
+                    }.value
+                    self.decodedImage = decoded.0
+                    self.imagePixelSize = decoded.1
+                    if decoded.0 == nil {
+                        self.binaryError = L10n.t("Image format could not be decoded.", "无法解码该图片格式。")
+                    }
                 }
             }
             #endif
@@ -1535,6 +1631,33 @@ private struct FilePreviewDocumentScreen: View {
             self.binaryError = error.localizedDescription
             self.isLoadingBinary = false
         }
+    }
+
+    @MainActor
+    private func rerasterizeSvgPreview(svgText: String) async {
+        #if canImport(UIKit)
+        do {
+            let image = try await MermaidDiagramRenderer.shared.renderSvg(
+                source: svgText,
+                backdrop: svgBackdrop,
+                theme: svgRenderTheme,
+                targetWidth: 960
+            )
+            self.decodedImage = image
+            let sanitized = SvgDiagramHelper.sanitizeSvgMarkup(svgText)
+            if let w = sanitized.width, let h = sanitized.height {
+                self.imagePixelSize = CGSize(width: w, height: h)
+            } else {
+                self.imagePixelSize = CGSize(
+                    width: image.size.width * image.scale,
+                    height: image.size.height * image.scale
+                )
+            }
+            self.binaryError = nil
+        } catch {
+            self.binaryError = error.localizedDescription
+        }
+        #endif
     }
 
     private func openInDesktopVSCode() async {
@@ -1643,6 +1766,8 @@ private struct FilePreviewDocumentScreen: View {
             return (headers + rows.flatMap { $0 }).joined(separator: " ")
         case .codeBlock(_, let code):
             return code
+        case .inlineVisual(let title, let html):
+            return "\(title)\n\(html)"
         case .details(let summary, let inner):
             return summary + "\n" + inner.map(blockPlainText).joined(separator: "\n")
         case .outboundDraft(let draft):

@@ -43,6 +43,8 @@
 		A10000242C00000100000001 /* MermaidDiagramRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000252C00000100000001 /* MermaidDiagramRenderer.swift */; };
 		A10000252C00000100000001 /* MermaidDiagramView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000262C00000100000001 /* MermaidDiagramView.swift */; };
 		A10000262C00000100000001 /* mermaid.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000272C00000100000001 /* mermaid.min.js */; };
+		A10000272C00000100000001 /* SvgDiagramView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000282C00000100000001 /* SvgDiagramView.swift */; };
+		A10000282C00000100000001 /* InlineVisualCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000292C00000100000001 /* InlineVisualCardView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -95,6 +97,8 @@
 		A20000252C00000100000001 /* MermaidDiagramRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidDiagramRenderer.swift; sourceTree = "<group>"; };
 		A20000262C00000100000001 /* MermaidDiagramView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidDiagramView.swift; sourceTree = "<group>"; };
 		A20000272C00000100000001 /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = mermaid.min.js; sourceTree = "<group>"; };
+		A20000282C00000100000001 /* SvgDiagramView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SvgDiagramView.swift; sourceTree = "<group>"; };
+		A20000292C00000100000001 /* InlineVisualCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineVisualCardView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -170,6 +174,8 @@
 				A200001A2C00000100000001 /* SessionInspectorSheetView.swift */,
 				A20000072C00000100000001 /* MarkdownContentView.swift */,
 				A20000262C00000100000001 /* MermaidDiagramView.swift */,
+				A20000282C00000100000001 /* SvgDiagramView.swift */,
+				A20000292C00000100000001 /* InlineVisualCardView.swift */,
 				A20000212C00000100000001 /* FilePreviewSheetView.swift */,
 				A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */,
 				A200001F2C00000100000001 /* SystemEventCardView.swift */,
@@ -340,6 +346,8 @@
 				A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */,
 				A10000072C00000100000001 /* MarkdownContentView.swift in Sources */,
 				A10000252C00000100000001 /* MermaidDiagramView.swift in Sources */,
+				A10000272C00000100000001 /* SvgDiagramView.swift in Sources */,
+				A10000282C00000100000001 /* InlineVisualCardView.swift in Sources */,
 				A10000202C00000100000001 /* FilePreviewSheetView.swift in Sources */,
 				A10000212C00000100000001 /* WorkspaceFilesBrowserView.swift in Sources */,
 				A100001E2C00000100000001 /* SystemEventCardView.swift in Sources */,

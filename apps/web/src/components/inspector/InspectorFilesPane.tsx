@@ -18,6 +18,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Grid2x2,
   Laptop,
   ListTree,
   Loader2,
@@ -25,9 +26,11 @@ import {
   Maximize2,
   MessageSquarePlus,
   Minimize2,
+  Moon,
   RefreshCw,
   Search,
   Server,
+  Sun,
   X,
   ZoomIn,
   ZoomOut,
@@ -52,6 +55,11 @@ import {
   useNodeSshHostAliases,
 } from "../../lib/link-policy.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
+import {
+  isSvgFilePreview,
+  sanitizeSvgMarkup,
+  type SvgBackdropMode,
+} from "../../lib/svg-renderer.js";
 import {
   getDesktopRuntimeInfo,
   isTauriDesktop,
@@ -389,6 +397,9 @@ export function InspectorFilesPane({
   const [rawBlobUrl, setRawBlobUrl] = useState<string | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
   const [rawError, setRawError] = useState<string | null>(null);
+  const [svgSourceText, setSvgSourceText] = useState<string | null>(null);
+  const [svgViewMode, setSvgViewMode] = useState<"preview" | "source">("preview");
+  const [svgBackdrop, setSvgBackdrop] = useState<SvgBackdropMode>("checkerboard");
   const [imageDims, setImageDims] = useState<{ width: number; height: number } | null>(null);
   const [imageZoomPct, setImageZoomPct] = useState<number | "fit">("fit");
 
@@ -443,6 +454,7 @@ export function InspectorFilesPane({
     setRawBlobUrl(null);
     setRawLoading(false);
     setRawError(null);
+    setSvgSourceText(null);
     setImageDims(null);
   }, []);
 
@@ -528,7 +540,13 @@ export function InspectorFilesPane({
   );
 
   const loadRawBinaryPreview = useCallback(
-    async (canonicalPath: string, kind: FilePreviewKind, seq: number, scopeSnapshot: string) => {
+    async (
+      canonicalPath: string,
+      kind: FilePreviewKind,
+      seq: number,
+      scopeSnapshot: string,
+      isSvg = false,
+    ) => {
       if (!hasNodeTarget) return;
       clearRawBlob();
       const ac = new AbortController();
@@ -549,12 +567,31 @@ export function InspectorFilesPane({
         ) {
           return;
         }
-        const typedBlob =
-          kind === "pdf" && !blob.type.includes("pdf")
-            ? new Blob([blob], { type: "application/pdf" })
-            : blob.type
-              ? blob
-              : new Blob([blob], { type: contentType });
+        let typedBlob: Blob;
+        if (isSvg) {
+          const text = await blob.text();
+          if (
+            ac.signal.aborted ||
+            seq !== fileReqSeqRef.current ||
+            targetScopeRef.current !== scopeSnapshot
+          ) {
+            return;
+          }
+          setSvgSourceText(text);
+          const sanitized = sanitizeSvgMarkup(text);
+          if (!sanitized.ok) {
+            setRawError(sanitized.error);
+            return;
+          }
+          typedBlob = new Blob([sanitized.svg], { type: "image/svg+xml;charset=utf-8" });
+        } else {
+          typedBlob =
+            kind === "pdf" && !blob.type.includes("pdf")
+              ? new Blob([blob], { type: "application/pdf" })
+              : blob.type
+                ? blob
+                : new Blob([blob], { type: contentType });
+        }
         const url = URL.createObjectURL(typedBlob);
         rawBlobUrlRef.current = url;
         setRawBlobUrl(url);
@@ -699,6 +736,8 @@ export function InspectorFilesPane({
         setPreview(result);
         setSelectedFilePath(result.path);
         setMarkdownMode(resolveInitialMarkdownViewMode(result.kind, nextHighlight));
+        const svgMatch = isSvgFilePreview(result);
+        setSvgViewMode(svgMatch && nextHighlight ? "source" : "preview");
         setRecentFiles((prev) =>
           upsertRecentPreviewFiles(prev, {
             path: result.path,
@@ -709,7 +748,20 @@ export function InspectorFilesPane({
         );
 
         if ((result.kind === "image" || result.kind === "pdf") && !result.tooLarge) {
-          void loadRawBinaryPreview(result.path, result.kind, seq, scopeSnapshot);
+          if (svgMatch && result.content) {
+            setSvgSourceText(result.content);
+            const sanitized = sanitizeSvgMarkup(result.content);
+            if (sanitized.ok) {
+              const svgBlob = new Blob([sanitized.svg], { type: "image/svg+xml;charset=utf-8" });
+              const url = URL.createObjectURL(svgBlob);
+              rawBlobUrlRef.current = url;
+              setRawBlobUrl(url);
+            } else {
+              setRawError(sanitized.error);
+            }
+          } else {
+            void loadRawBinaryPreview(result.path, result.kind, seq, scopeSnapshot, svgMatch);
+          }
         }
       } catch (err) {
         if (
@@ -750,17 +802,28 @@ export function InspectorFilesPane({
     void openFilePreview(raw, { expandAncestors: false });
   }, [active, requestedFilePath, hasNodeTarget, onConsumedRequestedFilePath, openFilePreview]);
 
+  const isSvgFile = useMemo(
+    () => Boolean(preview && isSvgFilePreview(preview)),
+    [preview],
+  );
+
   const codeLines = useMemo(() => {
-    if (!preview || (preview.kind !== "text" && preview.kind !== "markdown")) return [];
+    if (!preview) return [];
+    if (isSvgFile && preview.kind === "image") {
+      const text = svgSourceText ?? preview.content ?? "";
+      if (text.length === 0) return [];
+      return text.replace(/\r\n/g, "\n").split("\n");
+    }
+    if (preview.kind !== "text" && preview.kind !== "markdown") return [];
     const text = preview.content ?? "";
     if (text.length === 0) return [];
     return text.replace(/\r\n/g, "\n").split("\n");
-  }, [preview]);
+  }, [preview, isSvgFile, svgSourceText]);
 
-  const detectedLanguage = useMemo(
-    () => resolveFileHighlightLanguage(preview?.path ?? selectedFilePath ?? ""),
-    [preview?.path, selectedFilePath],
-  );
+  const detectedLanguage = useMemo(() => {
+    if (isSvgFile) return "xml";
+    return resolveFileHighlightLanguage(preview?.path ?? selectedFilePath ?? "");
+  }, [isSvgFile, preview?.path, selectedFilePath]);
 
   const highlightedLines = useMemo(
     () => highlightSourceLines(codeLines, detectedLanguage),
@@ -2148,8 +2211,87 @@ export function InspectorFilesPane({
                       </div>
                     )}
 
+                    {/* SVG Preview / Source Toggle & Backdrop Switcher */}
+                    {preview?.kind === "image" && isSvgFile && (
+                      <>
+                        <div
+                          role="group"
+                          aria-label="SVG 预览模式"
+                          data-testid="file-svg-view-toggle"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            flexShrink: 0,
+                            whiteSpace: "nowrap",
+                            border: "1px solid var(--border-hairline)",
+                            borderRadius: "var(--radius-sm)",
+                            overflow: "hidden",
+                          }}
+                        >
+                          <button
+                            type="button"
+                            data-testid="file-svg-tab-preview"
+                            className={`ui-btn ui-btn-xs ${svgViewMode === "preview" ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                            style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
+                            onClick={() => setSvgViewMode("preview")}
+                          >
+                            <Eye size={11} />
+                            <span>预览</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="file-svg-tab-source"
+                            className={`ui-btn ui-btn-xs ${svgViewMode === "source" ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                            style={{ border: "none", borderRadius: 0, height: 22, flexShrink: 0, whiteSpace: "nowrap" }}
+                            onClick={() => setSvgViewMode("source")}
+                          >
+                            <Code2 size={11} />
+                            <span>源码</span>
+                          </button>
+                        </div>
+
+                        {svgViewMode === "preview" && (
+                          <div className="nous-svg-backdrop-group" role="group" aria-label="SVG 画布背景">
+                            <button
+                              type="button"
+                              className="nous-svg-bg-btn"
+                              data-active={svgBackdrop === "checkerboard" ? "true" : "false"}
+                              data-testid="file-svg-bg-checkerboard"
+                              title="透明棋盘格"
+                              aria-label="透明棋盘格"
+                              onClick={() => setSvgBackdrop("checkerboard")}
+                            >
+                              <Grid2x2 size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="nous-svg-bg-btn"
+                              data-active={svgBackdrop === "light" ? "true" : "false"}
+                              data-testid="file-svg-bg-light"
+                              title="浅色背景"
+                              aria-label="浅色背景"
+                              onClick={() => setSvgBackdrop("light")}
+                            >
+                              <Sun size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="nous-svg-bg-btn"
+                              data-active={svgBackdrop === "dark" ? "true" : "false"}
+                              data-testid="file-svg-bg-dark"
+                              title="深色背景"
+                              aria-label="深色背景"
+                              onClick={() => setSvgBackdrop("dark")}
+                            >
+                              <Moon size={11} />
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+
                     {/* Image Zoom Controls */}
-                    {preview?.kind === "image" && rawBlobUrl && (
+                    {preview?.kind === "image" && rawBlobUrl && (!isSvgFile || svgViewMode === "preview") && (
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
                         <button
                           type="button"
@@ -2577,9 +2719,22 @@ export function InspectorFilesPane({
                         </button>
                       </div>
                     </div>
+                  ) : preview?.kind === "image" && isSvgFile && svgViewMode === "source" ? (
+                    <div data-testid="file-preview-svg-source" style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+                      {rawLoading && codeLines.length === 0 ? (
+                        <div style={{ padding: 16, display: "inline-flex", alignItems: "center", gap: 6, color: "var(--text-muted)", fontSize: 12 }}>
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>正在加载 SVG 源码...</span>
+                        </div>
+                      ) : (
+                        renderSourceLinesTable()
+                      )}
+                    </div>
                   ) : preview?.kind === "image" ? (
                     <div
                       data-testid="file-preview-image-container"
+                      className={isSvgFile ? "nous-svg-backdrop-surface" : undefined}
+                      data-svg-backdrop={isSvgFile ? svgBackdrop : undefined}
                       style={{
                         flex: 1,
                         minHeight: 0,
