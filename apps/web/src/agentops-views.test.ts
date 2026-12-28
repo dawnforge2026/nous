@@ -5,7 +5,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { NeedsYouView } from "./views/NeedsYouView.js";
-import { AGENT_ANOMALY_KIND_META } from "./views/ObservatoryView.js";
+import {
+  AGENT_ANOMALY_KIND_META,
+  getMemoryNoopRateBadgeMeta,
+} from "./views/ObservatoryView.js";
 
 describe("@nous/web Wave 2C: AgentOps Anomalies & Trajectory Draft Badges", () => {
   it("exposes strictly generic metadata for all 9 AgentOps anomaly kinds in ObservatoryView", () => {
@@ -84,5 +87,37 @@ describe("@nous/web Wave 2C: AgentOps Anomalies & Trajectory Draft Badges", () =
     expect(html).toContain("draft-linked-anomaly-badge");
     expect(html).toContain("异常 anom_abc123");
     expect(html).toContain("批准归入该 Bot 私有库");
+  });
+
+  it("exposes Memory Consolidation telemetry KPIs, NOOP rate health thresholds, GC trigger, and commit revert in ObservatoryView", () => {
+    expect(getMemoryNoopRateBadgeMeta(0, 0)).toEqual({
+      label: "—",
+      badgeClass: "",
+      warningText: null,
+    });
+    expect(getMemoryNoopRateBadgeMeta(0.75, 12)).toEqual({
+      label: "75%",
+      badgeClass: "ui-badge-ok",
+      warningText: null,
+    });
+    expect(getMemoryNoopRateBadgeMeta(0.6, 10)).toEqual({
+      label: "60%",
+      badgeClass: "",
+      warningText: null,
+    });
+    expect(getMemoryNoopRateBadgeMeta(0.33, 9)).toMatchObject({
+      label: "33%",
+      badgeClass: "ui-badge-warn",
+    });
+    expect(getMemoryNoopRateBadgeMeta(0.33, 9).warningText).toContain("日记化漂移");
+
+    const srcRoot = dirname(fileURLToPath(import.meta.url));
+    const obsSrc = readFileSync(join(srcRoot, "views", "ObservatoryView.tsx"), "utf8");
+    expect(obsSrc).toContain("现态记忆整合 (Memory Consolidation)");
+    expect(obsSrc).toContain("执行记忆 GC (Run Memory GC)");
+    expect(obsSrc).toContain("回滚 (Revert)");
+    expect(obsSrc).toContain("fetchMemoryConsolidations");
+    expect(obsSrc).toContain("runMemoryGc");
+    expect(obsSrc).toContain("/api/v1/knowledge/revert");
   });
 });

@@ -42,6 +42,9 @@ import type {
   LifecycleTerminalReportStatus,
   McpServerConfig,
   McpToolGroup,
+  MemoryCardCategory,
+  MemoryCardScope,
+  MemoryConsolidationRun,
   MobilePushEventKind,
   NodeCapabilities,
   ObservatoryOverview,
@@ -238,6 +241,16 @@ import {
   type TerminalAttentionListFilter,
   type UnconsumedSteerRecord,
 } from "./orchestrator/types.js";
+import {
+  buildMemoryCardStatKey,
+  MemoryStatsService,
+  type DeleteMemoryCardStatParams,
+  type ListMemoryCardStatsFilter,
+  type ListMemoryConsolidationRunsFilter,
+  type MemoryCardStatRecord,
+  type RecordMemoryCardHitParams,
+  type RecordMemoryConsolidationRunParams,
+} from "./orchestrator/memory-stats.js";
 import { WorkstreamService } from "./orchestrator/workstreams.js";
 
 export * from "./orchestrator/types.js";
@@ -330,6 +343,15 @@ export {
   type TurnBudgetEvaluation,
 } from "./orchestrator/cost-budgets.js";
 export {
+  buildMemoryCardStatKey,
+  type DeleteMemoryCardStatParams,
+  type ListMemoryCardStatsFilter,
+  type ListMemoryConsolidationRunsFilter,
+  type MemoryCardStatRecord,
+  type RecordMemoryCardHitParams,
+  type RecordMemoryConsolidationRunParams,
+} from "./orchestrator/memory-stats.js";
+export {
   narrowPermissionLevel,
   cleanSessionPreviewText,
   sanitizeSessionTitle,
@@ -376,6 +398,7 @@ export class CoreOrchestrator {
   private readonly hooksAndRelay: HooksAndRelayService;
   private readonly mobileDevicesSync: MobileDevicesSyncService;
   private readonly costBudgets: CostBudgetService;
+  private readonly memoryStats: MemoryStatsService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -538,6 +561,7 @@ export class CoreOrchestrator {
       getBotByNameOrId: (idOrName) => this.botsProjects.getBotByNameOrId(idOrName),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
     });
+    this.memoryStats = new MemoryStatsService(this.ctx);
     this.backfillAutoSessionTitles();
   }
 
@@ -2468,5 +2492,42 @@ export class CoreOrchestrator {
 
   public getCostBudgetsStatus(now = Date.now()): CostBudgetStatusResponse {
     return this.costBudgets.getCostBudgetsStatus(now);
+  }
+
+  // ---------- Bounded State Memory Stats & Consolidation Runs (v28) ----------
+
+  public recordMemoryCardHit(params: RecordMemoryCardHitParams): MemoryCardStatRecord {
+    return this.memoryStats.recordMemoryCardHit(params);
+  }
+
+  public listMemoryCardStats(filter?: ListMemoryCardStatsFilter): MemoryCardStatRecord[] {
+    return this.memoryStats.listMemoryCardStats(filter);
+  }
+
+  public deleteMemoryCardStat(params: DeleteMemoryCardStatParams): boolean {
+    return this.memoryStats.deleteMemoryCardStat(params);
+  }
+
+  public flagMemoryCardStale(params: {
+    scope: MemoryCardScope;
+    scopeId?: string | null;
+    category: MemoryCardCategory;
+    key: string;
+    staleFlaggedAt?: number | null;
+    now?: number;
+  }): MemoryCardStatRecord {
+    return this.memoryStats.flagMemoryCardStale(params);
+  }
+
+  public recordMemoryConsolidationRun(
+    params: RecordMemoryConsolidationRunParams,
+  ): MemoryConsolidationRun {
+    return this.memoryStats.recordMemoryConsolidationRun(params);
+  }
+
+  public listMemoryConsolidationRuns(
+    filter?: ListMemoryConsolidationRunsFilter,
+  ): MemoryConsolidationRun[] {
+    return this.memoryStats.listMemoryConsolidationRuns(filter);
   }
 }

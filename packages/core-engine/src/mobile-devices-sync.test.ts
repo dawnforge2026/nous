@@ -22,11 +22,11 @@ describe("@nous/core-engine SQLite v25: client_devices, sync_changelog & device_
   it("boots fresh DB at SCHEMA_VERSION 25 and upgrades cleanly from v22, v23 variants, and v24 with zero FK violations", () => {
     const fresh = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBe(27);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(27);
       const meta = fresh.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
-      expect(meta.value).toBe("27");
+      expect(meta.value).toBe(String(SCHEMA_VERSION));
       expect(fresh.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 
       const tables = (
@@ -92,7 +92,7 @@ describe("@nous/core-engine SQLite v25: client_devices, sync_changelog & device_
           const ver = upgraded.db
             .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
             .get() as { value: string };
-          expect(ver.value).toBe("27");
+          expect(ver.value).toBe(String(SCHEMA_VERSION));
           const upgradedTables = (
             upgraded.db
               .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -155,7 +155,7 @@ describe("@nous/core-engine SQLite v25: client_devices, sync_changelog & device_
         const ver = upgradedV27.db
           .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
           .get() as { value: string };
-        expect(ver.value).toBe("27");
+        expect(ver.value).toBe(String(SCHEMA_VERSION));
         const orchV27 = new CoreOrchestrator(upgradedV27, new CoreEventBus());
         // v25 hub_hooks & sync_changelog triggers work
         orchV27.upsertHubHook({ id: "hk_v25_check", definitionJson: "{}" });

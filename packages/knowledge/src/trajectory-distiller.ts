@@ -109,6 +109,11 @@ export interface DistillTrajectoryResult {
 
 const MAX_INPUT_PREVIEW_CHARS = 180;
 const MAX_OUTPUT_PREVIEW_CHARS = 240;
+const RAW_COMMAND_TOOL_NAME_RE = /[\r\n\s=/\\]/;
+const CANCEL_SIGNAL_RE = /terminated by signal|canceled|cancelled|SIGTERM|SIGKILL/i;
+const EXIT_CODE_MINUS_ONE_RE = /(?:"?exit_code"?|"?exitCode"?)\s*[:=]\s*-1\b/i;
+const TEMP_PATH_RE =
+  /(?:\/(?:private\/)?tmp|\/var\/(?:tmp|folders)|\/home\/[^/\s]+|\/Users\/[^/\s]+|[A-Za-z]:\\(?:Users|Temp|Windows\\Temp))[^\s"'`)]*/gi;
 
 const GENERIC_SLUG_STOPWORDS = new Set([
   "the",
@@ -133,6 +138,153 @@ const GENERIC_SLUG_STOPWORDS = new Set([
   "turn",
   "session",
 ]);
+
+const CORRELATION_STOPWORDS = new Set([
+  ...GENERIC_SLUG_STOPWORDS,
+  "cmd",
+  "path",
+  "file",
+  "true",
+  "false",
+  "null",
+  "args",
+  "action",
+  "query",
+  "input",
+  "output",
+  "stdout",
+  "stderr",
+  "tmp",
+  "var",
+  "usr",
+  "bin",
+  "etc",
+  "home",
+  "users",
+  "dev",
+  "echo",
+  "cat",
+  "ls",
+  "cd",
+  "pwd",
+  "env",
+  "set",
+  "export",
+  "redacted",
+  "secret",
+  "redacted_secret",
+  "none",
+  "default",
+  "in",
+  "on",
+  "at",
+  "to",
+  "by",
+  "of",
+  "or",
+  "as",
+  "is",
+  "it",
+  "if",
+  "do",
+  "no",
+  "ok",
+  "sh",
+  "cp",
+  "mv",
+  "rm",
+]);
+
+/**
+ * Returns true when a tool error output/payload indicates an intentional cancellation or
+ * signal termination (`exit_code: -1` / `exitCode: -1` paired with signal/cancel text).
+ */
+export function isIntentionalCancellationError(
+  rawOutput: string,
+  payload?: Record<string, unknown>,
+): boolean {
+  const hasExitMinusOne =
+    payload?.exitCode === -1 ||
+    payload?.exit_code === -1 ||
+    EXIT_CODE_MINUS_ONE_RE.test(rawOutput);
+  if (!hasExitMinusOne) return false;
+  return CANCEL_SIGNAL_RE.test(rawOutput);
+}
+
+/**
+ * Returns true when a tool invocation is an explicit task-kill or task-cancel action
+ * (e.g. `manage_task` with `Action: "kill"` / `"cancel"`).
+ */
+export function isTaskKillOrCancelToolCall(rawName: string, rawInput: unknown): boolean {
+  const lowerName = rawName.trim().toLowerCase();
+  if (!lowerName) return false;
+  if (/^(?:kill|cancel|abort)_(?:task|job|process|command)$/i.test(lowerName)) {
+    return true;
+  }
+  const rec = asRecord(rawInput);
+  const rawAction =
+    typeof rec.Action === "string"
+      ? rec.Action
+      : typeof rec.action === "string"
+        ? rec.action
+        : "";
+  const lowerAction = rawAction.trim().toLowerCase();
+  if (
+    (lowerName === "manage_task" || lowerName.endsWith("_manage_task") || lowerName.includes("task")) &&
+    (lowerAction === "kill" || lowerAction === "cancel" || lowerAction === "stop" || lowerAction === "abort")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function classifyTrajectoryToolCategory(rawName: string, explicitCategory?: string): string {
+  if (explicitCategory && explicitCategory.trim()) {
+    return explicitCategory.trim();
+  }
+  const classified = classifyToolCategory(rawName);
+  if (classified === "other" && /^[A-Za-z_][A-Za-z0-9_]*=\S+\s+\S+/.test(rawName.trim())) {
+    return "shell";
+  }
+  return classified;
+}
+
+function sanitizeTempPaths(text: string): string {
+  return text.replace(TEMP_PATH_RE, "<temp-path>");
+}
+
+function normalizeTrajectoryToolName(
+  rawName: string,
+  toolCategory: string,
+): { toolName: string; wasRawCommand: boolean } {
+  const redacted = redactSecrets(rawName).trim();
+  if (!redacted) {
+    return { toolName: toolCategory || "tool", wasRawCommand: false };
+  }
+  if (RAW_COMMAND_TOOL_NAME_RE.test(redacted)) {
+    const safeCat = (toolCategory || "tool").trim().toLowerCase() || "tool";
+    return { toolName: safeCat, wasRawCommand: true };
+  }
+  return { toolName: redacted.slice(0, 80), wasRawCommand: false };
+}
+
+function extractCorrelationTokens(text: string): Set<string> {
+  const cleaned = sanitizeTempPaths(redactSecrets(text)).toLowerCase();
+  const tokens = new Set<string>();
+  for (const m of cleaned.matchAll(/[a-z][a-z0-9]{1,24}/g)) {
+    const tok = m[0]!;
+    if (CORRELATION_STOPWORDS.has(tok)) continue;
+    tokens.add(tok);
+  }
+  return tokens;
+}
+
+function hasSharedMeaningfulToken(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  for (const tok of b) {
+    if (a.has(tok)) return true;
+  }
+  return false;
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -248,11 +400,13 @@ function deriveSuggestedSkillName(arc: TrajectoryRecoveryArc): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 20);
 
-  const keywordSource = `${arc.symptom} ${arc.recoveryStep.inputPreview}`.toLowerCase();
+  const keywordSource = sanitizeTempPaths(
+    `${arc.symptom} ${arc.recoveryStep.inputPreview}`,
+  ).toLowerCase();
   const words: string[] = [];
   for (const m of keywordSource.matchAll(/[a-z][a-z0-9]{2,16}/g)) {
     const w = m[0]!;
-    if (GENERIC_SLUG_STOPWORDS.has(w) || w === toolSlug) continue;
+    if (GENERIC_SLUG_STOPWORDS.has(w) || w === toolSlug || w === "temp") continue;
     if (!words.includes(w)) words.push(w);
     if (words.length >= 3) break;
   }
@@ -273,11 +427,23 @@ export function extractTrajectoryRecoveryArcs(
   const requireTurnCompletion = opts.requireTurnCompletion ?? true;
 
   // 1. Pair tool_call / tool_result events and track turn completion status
+  interface InternalStep extends TrajectoryToolStep {
+    isKillOrCancelCall: boolean;
+    isCancelledError: boolean;
+  }
   const callByKey = new Map<
     string,
-    { toolName: string; toolCategory: string; inputPreview: string; turnIndex: number; seq: number }
+    {
+      toolName: string;
+      toolCategory: string;
+      inputPreview: string;
+      turnIndex: number;
+      seq: number;
+      isKillOrCancelCall: boolean;
+    }
   >();
-  const steps: TrajectoryToolStep[] = [];
+  const steps: InternalStep[] = [];
+  const killCallSeqs: Array<{ seq: number; turnIndex: number }> = [];
   const turnTerminal = new Map<number, { kind: "done" | "error"; seq: number }>();
 
   let syntheticSeq = 0;
@@ -295,18 +461,40 @@ export function extractTrajectoryRecoveryArcs(
         typeof payload.name === "string" && payload.name.trim().length > 0
           ? payload.name.trim()
           : "tool";
-      const toolName = redactSecrets(rawName).replace(/\s+/g, " ").trim().slice(0, 80);
-      const toolCategory =
+      const explicitCategory =
         typeof payload.toolCategory === "string" && payload.toolCategory.trim()
           ? payload.toolCategory.trim()
-          : classifyToolCategory(rawName);
-      const inputPreview = summarizeRedactedInput(toolName, payload.input);
+          : undefined;
+      const toolCategory = classifyTrajectoryToolCategory(rawName, explicitCategory);
+      const normalized = normalizeTrajectoryToolName(rawName, toolCategory);
+      const isKillOrCancelCall = isTaskKillOrCancelToolCall(rawName, payload.input);
+      if (isKillOrCancelCall) {
+        killCallSeqs.push({ seq, turnIndex: ev.turnIndex });
+      }
+      const hasNonEmptyInput =
+        payload.input !== undefined &&
+        payload.input !== null &&
+        !(
+          typeof payload.input === "object" &&
+          !Array.isArray(payload.input) &&
+          Object.keys(payload.input as Record<string, unknown>).length === 0
+        ) &&
+        !(typeof payload.input === "string" && payload.input.trim().length === 0);
+      const inputPreview = hasNonEmptyInput
+        ? summarizeRedactedInput(normalized.toolName, payload.input)
+        : normalized.wasRawCommand
+          ? sanitizeTempPaths(redactSecrets(rawName))
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, MAX_INPUT_PREVIEW_CHARS)
+          : normalized.toolName;
       callByKey.set(callId, {
-        toolName,
+        toolName: normalized.toolName,
         toolCategory,
         inputPreview,
         turnIndex: ev.turnIndex,
         seq,
+        isKillOrCancelCall,
       });
     } else if (ev.kind === "tool_result" || ev.kind === "tool_end") {
       const callId =
@@ -314,22 +502,58 @@ export function extractTrajectoryRecoveryArcs(
           ? payload.callId.trim()
           : `seq_${seq}`;
       const call = callByKey.get(callId);
-      const toolName =
-        call?.toolName ??
-        (typeof payload.name === "string" && payload.name.trim()
-          ? redactSecrets(payload.name.trim()).slice(0, 80)
-          : "tool");
-      const toolCategory =
-        call?.toolCategory ??
-        (typeof payload.toolCategory === "string" && payload.toolCategory.trim()
+      const rawFallbackName =
+        typeof payload.name === "string" && payload.name.trim() ? payload.name.trim() : "tool";
+      const explicitCategory =
+        typeof payload.toolCategory === "string" && payload.toolCategory.trim()
           ? payload.toolCategory.trim()
-          : classifyToolCategory(toolName));
-      const inputPreview = call?.inputPreview ?? toolName;
+          : undefined;
+      const toolCategory =
+        call?.toolCategory ?? classifyTrajectoryToolCategory(rawFallbackName, explicitCategory);
+      const fallbackNorm = call ? null : normalizeTrajectoryToolName(rawFallbackName, toolCategory);
+      const toolName = call?.toolName ?? fallbackNorm!.toolName;
+      const inputPreview =
+        call?.inputPreview ??
+        (fallbackNorm?.wasRawCommand
+          ? sanitizeTempPaths(redactSecrets(rawFallbackName))
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, MAX_INPUT_PREVIEW_CHARS)
+          : toolName);
       const rawOutput = typeof payload.output === "string" ? payload.output : "";
       const isError = Boolean(payload.isError);
       const rawDur =
         ev.durationMs ?? (typeof payload.durationMs === "number" ? payload.durationMs : 0);
       const durationMs = Math.max(0, Math.round(Number.isFinite(rawDur) ? rawDur : 0));
+
+      let isCancelledError = false;
+      if (isError) {
+        if (isIntentionalCancellationError(rawOutput, payload)) {
+          isCancelledError = true;
+        } else {
+          // Check if a task-kill/cancel tool call preceded this result within 2 steps
+          const recentSteps = steps.slice(Math.max(0, steps.length - 2));
+          if (
+            recentSteps.some(
+              (s) => s.isKillOrCancelCall && Math.abs(ev.turnIndex - s.turnIndex) <= 1,
+            )
+          ) {
+            isCancelledError = true;
+          } else {
+            const windowStartSeq = steps.length >= 2 ? steps[steps.length - 2]!.seq : 0;
+            if (
+              killCallSeqs.some(
+                (k) =>
+                  k.seq > windowStartSeq &&
+                  k.seq < seq &&
+                  Math.abs(ev.turnIndex - k.turnIndex) <= 1,
+              )
+            ) {
+              isCancelledError = true;
+            }
+          }
+        }
+      }
 
       steps.push({
         seq,
@@ -344,6 +568,8 @@ export function extractTrajectoryRecoveryArcs(
         isError,
         durationMs,
         createdAt: ev.createdAt,
+        isKillOrCancelCall: call?.isKillOrCancelCall ?? false,
+        isCancelledError,
       });
     } else if (ev.kind === "assistant_final" || ev.kind === "done") {
       turnTerminal.set(ev.turnIndex, { kind: "done", seq });
@@ -351,6 +577,19 @@ export function extractTrajectoryRecoveryArcs(
       turnTerminal.set(ev.turnIndex, { kind: "error", seq });
     }
   }
+
+  const toPublicStep = (s: InternalStep): TrajectoryToolStep => ({
+    seq: s.seq,
+    turnIndex: s.turnIndex,
+    callId: s.callId,
+    toolName: s.toolName,
+    toolCategory: s.toolCategory,
+    inputPreview: s.inputPreview,
+    outputPreview: s.outputPreview,
+    isError: s.isError,
+    durationMs: s.durationMs,
+    createdAt: s.createdAt,
+  });
 
   const hasSuccessfulCompletionAtOrAfter = (turnIndex: number, minSeq: number): boolean => {
     if (!requireTurnCompletion) return true;
@@ -369,18 +608,21 @@ export function extractTrajectoryRecoveryArcs(
 
   while (idx < steps.length) {
     const cur = steps[idx]!;
-    if (!cur.isError) {
+    if (!cur.isError || cur.isCancelledError) {
       idx += 1;
       continue;
     }
 
-    const failedSteps: TrajectoryToolStep[] = [cur];
+    const failedSteps: InternalStep[] = [cur];
     const failedSigs = new Set<string>([normalizeComparisonSignature(cur)]);
     const failedTools = new Set<string>([cur.toolName.toLowerCase()]);
-    const investigationSteps: TrajectoryToolStep[] = [];
-    const remediationSteps: TrajectoryToolStep[] = [];
-    let recoveryStep: TrajectoryToolStep | null = null;
-    let firstDistinctReadSuccess: TrajectoryToolStep | null = null;
+    const failedCategories = new Set<string>([cur.toolCategory.toLowerCase()]);
+    const failedTokens = extractCorrelationTokens(`${cur.inputPreview} ${cur.outputPreview}`);
+    const investigationSteps: InternalStep[] = [];
+    const remediationSteps: InternalStep[] = [];
+    let recoveryStep: InternalStep | null = null;
+    let firstDistinctReadSuccess: InternalStep | null = null;
+    let unrelatedStepsSeen = 0;
 
     let j = idx + 1;
     while (j < steps.length) {
@@ -390,10 +632,19 @@ export function extractTrajectoryRecoveryArcs(
         break;
       }
 
+      if (next.isCancelledError || next.isKillOrCancelCall) {
+        j += 1;
+        continue;
+      }
+
       if (next.isError) {
         failedSteps.push(next);
         failedSigs.add(normalizeComparisonSignature(next));
         failedTools.add(next.toolName.toLowerCase());
+        failedCategories.add(next.toolCategory.toLowerCase());
+        for (const tok of extractCorrelationTokens(`${next.inputPreview} ${next.outputPreview}`)) {
+          failedTokens.add(tok);
+        }
         j += 1;
         continue;
       }
@@ -407,7 +658,8 @@ export function extractTrajectoryRecoveryArcs(
         if (
           !firstDistinctReadSuccess &&
           isDistinctFromFailures &&
-          failedSteps.every((f) => isPureInvestigationCategory(f.toolCategory))
+          failedSteps.every((f) => isPureInvestigationCategory(f.toolCategory)) &&
+          hasSharedMeaningfulToken(failedTokens, extractCorrelationTokens(next.inputPreview))
         ) {
           firstDistinctReadSuccess = next;
         }
@@ -415,15 +667,32 @@ export function extractTrajectoryRecoveryArcs(
         continue;
       }
 
-      // Non-read succeeding step:
-      // Case A: Remediation (e.g. file_edit) followed by re-running the previously failing tool cleanly
-      const sameToolAsFailure = failedTools.has(next.toolName.toLowerCase());
-      if (!sameToolAsFailure && j + 1 < steps.length) {
+      const nextToolLower = next.toolName.toLowerCase();
+      const nextCatLower = next.toolCategory.toLowerCase();
+      const sharesSemanticCategory =
+        failedTools.has(nextToolLower) || failedCategories.has(nextCatLower);
+      const nextTokens = extractCorrelationTokens(next.inputPreview);
+      const hasTokenOverlap = hasSharedMeaningfulToken(failedTokens, nextTokens);
+
+      // Case A: Explicit remediation step (`file_edit`, or a `shell` config fix) followed by re-running the same tool category cleanly
+      if (nextCatLower === "file_edit" && !sharesSemanticCategory) {
+        if (remediationSteps.length < 5) {
+          remediationSteps.push(next);
+        }
+        j += 1;
+        continue;
+      }
+
+      if (nextCatLower === "shell" && !hasTokenOverlap && j + 1 < steps.length) {
         const lookahead = steps[j + 1]!;
         if (
           !lookahead.isError &&
+          !lookahead.isCancelledError &&
+          !lookahead.isKillOrCancelCall &&
           lookahead.turnIndex - next.turnIndex <= 1 &&
-          failedTools.has(lookahead.toolName.toLowerCase())
+          (failedTools.has(lookahead.toolName.toLowerCase()) ||
+            failedCategories.has(lookahead.toolCategory.toLowerCase())) &&
+          hasSharedMeaningfulToken(failedTokens, extractCorrelationTokens(lookahead.inputPreview))
         ) {
           remediationSteps.push(next);
           recoveryStep = lookahead;
@@ -432,16 +701,34 @@ export function extractTrajectoryRecoveryArcs(
         }
       }
 
-      // Case B: Identical command re-run ONLY counts as verified recovery if investigation/remediation happened in between
-      if (!isDistinctFromFailures && investigationSteps.length === 0 && remediationSteps.length === 0) {
-        // Pure identical retry without any change -> skip as transient flake, stop this error segment
+      // Case B: Direct recovery requires sharing the same semantic tool/category AND either
+      // meaningful token correlation with the failure OR a prior file_edit remediation step.
+      const hadFileEditRemediation = remediationSteps.some(
+        (s) => s.toolCategory.toLowerCase() === "file_edit",
+      );
+      if (sharesSemanticCategory && (hasTokenOverlap || hadFileEditRemediation)) {
+        // Identical command re-run ONLY counts as verified recovery if investigation/remediation happened in between
+        if (
+          !isDistinctFromFailures &&
+          investigationSteps.length === 0 &&
+          remediationSteps.length === 0
+        ) {
+          // Pure identical retry without any change -> skip as transient flake, stop this error segment
+          j += 1;
+          break;
+        }
+        recoveryStep = next;
         j += 1;
         break;
       }
 
-      recoveryStep = next;
+      // Unrelated step: do NOT falsely classify as recovery. Allow a short lookahead window
+      // in case a real correlated retry follows shortly after.
+      unrelatedStepsSeen += 1;
       j += 1;
-      break;
+      if (unrelatedStepsSeen >= 4) {
+        break;
+      }
     }
 
     if (!recoveryStep && firstDistinctReadSuccess) {
@@ -500,10 +787,10 @@ export function extractTrajectoryRecoveryArcs(
       arcs.push({
         turnIndex: repFail.turnIndex,
         recoveryTurnIndex: recoveryStep.turnIndex,
-        failedSteps,
-        investigationSteps: investigationSteps.slice(0, 5),
-        remediationSteps: remediationSteps.slice(0, 5),
-        recoveryStep,
+        failedSteps: failedSteps.map(toPublicStep),
+        investigationSteps: investigationSteps.slice(0, 5).map(toPublicStep),
+        remediationSteps: remediationSteps.slice(0, 5).map(toPublicStep),
+        recoveryStep: toPublicStep(recoveryStep),
         symptom,
         rootCause,
         recoverySteps,
@@ -619,11 +906,12 @@ export function distillTrajectoryFriction(opts: DistillTrajectoryOptions): Disti
     );
 
     if (match?.kind === "pending_draft") {
+      const statusLabel = match.draftStatus ?? "pending";
       skipped.push({
         reason: "duplicate_pending_draft",
         matchedName: match.name,
         similarity: Number(match.similarity.toFixed(3)),
-        detail: `Skipped duplicate trajectory draft matching pending draft "${match.name}" (Jaccard ${match.similarity.toFixed(2)} >= ${dedupThreshold}).`,
+        detail: `Skipped duplicate trajectory draft matching ${statusLabel} draft "${match.name}" (Jaccard ${match.similarity.toFixed(2)} >= ${dedupThreshold}).`,
       });
       continue;
     }

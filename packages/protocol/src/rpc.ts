@@ -44,6 +44,7 @@ import {
   ApprovalRequestSchema,
   ApprovalResolutionSchema,
   ApprovalRulesConfigSchema,
+  InvariantGuardRuleSchema,
   PermissionLevelSchema,
 } from "./policy.js";
 import {
@@ -147,6 +148,8 @@ export const RunTurnParamsSchema = z.object({
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
   /** Optional Bot-level fine-grained approval rules merged with Node-level approval rules. */
   approvalRules: ApprovalRulesConfigSchema.optional(),
+  /** Optional declarative L2 Invariant hard guardrails compiled from global + bot INVARIANTS.md. */
+  invariantGuards: z.array(InvariantGuardRuleSchema).optional(),
   /** Active persisted Soft L2 approval grants synced from Hub SQLite for this session's lane/tree/bot. */
   activeApprovalGrants: z.array(ActiveApprovalGrantSchema).default([]),
   useSandbox: z.boolean().default(false),

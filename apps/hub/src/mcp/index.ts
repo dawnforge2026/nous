@@ -5,16 +5,18 @@ import { registerDelegationMcpTools } from "./delegation.js";
 import { registerDesktopCuaMcpTools } from "./desktop-cua.js";
 import { registerKnowledgeCoreMcpTools } from "./knowledge-core.js";
 import { registerLifecycleMcpTools } from "./lifecycle.js";
+import { registerMemoryMcpTools } from "./memory.js";
 import { registerWorkstreamMcpTools } from "./workstream.js";
 import { registerWorktreeMcpTools } from "./worktree.js";
 
 /**
- * Registers all 45 built-in credential-isolated Hub MCP tools in fixed canonical order.
+ * Registers all 49 built-in credential-isolated Hub MCP tools in fixed canonical order.
  * (`ControlledToolGateway.listToolsForSession` additionally enforces frozen `toolGroups`
  * and deterministic ASCII sorting.)
  */
 export function registerAllBuiltinMcpTools(ctx: HubContext): void {
   registerKnowledgeCoreMcpTools(ctx); // core (5)
+  registerMemoryMcpTools(ctx); // core (4)
   registerDelegationMcpTools(ctx); // delegation (6)
   registerWorkstreamMcpTools(ctx); // workstream (8)
   registerWorktreeMcpTools(ctx); // git (3)

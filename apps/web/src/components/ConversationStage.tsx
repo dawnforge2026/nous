@@ -1,8 +1,12 @@
-import { memo, useCallback, useMemo, useRef } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import type { RolloverChainGeneration } from "../lib/api.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
+import {
+  QuickKnowledgeCaptureModal,
+  type QuickKnowledgeCapturePrefill,
+} from "./QuickKnowledgeCaptureModal.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
   buildComposerMentionItems,
@@ -80,6 +84,10 @@ function ConversationStageInner({
 }: ConversationStageProps) {
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
   const onCleanSessionResetRef = useRef<() => void>(() => undefined);
+  const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
+  const handleQuickCapture = useCallback((prefill: QuickKnowledgeCapturePrefill) => {
+    setCapturePrefill(prefill);
+  }, []);
 
   const stream = useConversationStream({
     hubUrl, session, childSessions, liveText, liveThinking, liveDurableEvents,
@@ -215,6 +223,7 @@ function ConversationStageInner({
     resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
     linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
     onSaveAsTemplate: handleSaveMessageAsTemplate,
+    onQuickCapture: handleQuickCapture,
     onQuickReply: actions.handleQuickReply, onResolveApproval: actions.handleResolveApproval,
     onCancelTakeover: actions.handleCancelTakeover, onAnswerDecision: actions.handleAnswerDecision,
     onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
@@ -232,6 +241,7 @@ function ConversationStageInner({
     actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
     liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector,
     handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate,
+    handleQuickCapture,
   ]);
 
   return (
@@ -404,6 +414,15 @@ function ConversationStageInner({
         rollingBack={actions.rollingBackTurn !== null}
         onClose={() => actions.setRollbackOnlyPlan(null)}
         onConfirm={actions.handleConfirmRollbackOnly}
+      />
+
+      <QuickKnowledgeCaptureModal
+        open={Boolean(capturePrefill)}
+        hubUrl={hubUrl}
+        prefill={capturePrefill}
+        bots={bots}
+        onClose={() => setCapturePrefill(null)}
+        onSaved={onRefresh}
       />
     </div>
   );

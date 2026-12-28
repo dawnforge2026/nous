@@ -62,6 +62,11 @@ import {
 import "../../styles/views-v2.css";
 import { DecisionCard } from "../DecisionCard.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import {
+  buildQuickCapturePrefillFromApproval,
+  QuickKnowledgeCaptureModal,
+  type QuickKnowledgeCapturePrefill,
+} from "../QuickKnowledgeCaptureModal.js";
 import { BrowserTakeoverCard } from "../conversation/BrowserTakeoverCard.js";
 import { StructuredApprovalCard } from "../conversation/StructuredApprovalCard.js";
 
@@ -409,6 +414,7 @@ function NeedsYouDrawerInner({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [replyDraftById, setReplyDraftById] = useState<Record<string, string>>({});
   const [focusedCardIdx, setFocusedCardIdx] = useState<number>(-1);
+  const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
   const terminalIme = useImeCompositionGuard();
 
   const dialogRef = useRef<HTMLElement | null>(null);
@@ -590,7 +596,18 @@ function NeedsYouDrawerInner({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, onClose, onOpenSession]);
 
-  if (!open) return null;
+  if (!open) {
+    return capturePrefill ? (
+      <QuickKnowledgeCaptureModal
+        open={true}
+        hubUrl={hubUrl}
+        prefill={capturePrefill}
+        bots={bots}
+        onClose={() => setCapturePrefill(null)}
+        onSaved={onRefresh}
+      />
+    ) : null;
+  }
 
   const focusedCardKey = focusedCardIdx >= 0 ? (triageCards[focusedCardIdx]?.key ?? null) : null;
   const cardFocusStyle = (key: string): React.CSSProperties | undefined =>
@@ -616,6 +633,7 @@ function NeedsYouDrawerInner({
     approvalId: string,
     sessionId: string,
     decision: ApprovalDecision,
+    approvalRecord?: PendingApprovalRecord,
   ) {
     setBusyId(`approval:${approvalId}`);
     try {
@@ -627,6 +645,15 @@ function NeedsYouDrawerInner({
         onResolveApproval,
         onRefresh,
       });
+      if (decision === "reject" && approvalRecord) {
+        const prefill = buildQuickCapturePrefillFromApproval(approvalRecord, { rejected: true });
+        toast.info("可将此次拒绝沉淀为永久记忆或硬红线", {
+          action: {
+            label: "沉淀规则 / 记忆",
+            onClick: () => setCapturePrefill(prefill),
+          },
+        });
+      }
     } finally {
       setBusyId(null);
     }
@@ -1113,7 +1140,12 @@ function NeedsYouDrawerInner({
                       approval={toApprovalCardItem(item)}
                       isCancelled={false}
                       onResolve={(id, decision) =>
-                        void handleResolveApproval(id, item.sessionId, decision)
+                        void handleResolveApproval(id, item.sessionId, decision, item)
+                      }
+                      onQuickCapture={(_appr, opts) =>
+                        setCapturePrefill(
+                          buildQuickCapturePrefillFromApproval(item, { rejected: opts?.rejected }),
+                        )
                       }
                     />
                   </div>
@@ -1625,6 +1657,14 @@ function NeedsYouDrawerInner({
           </div>
         )}
       </aside>
+      <QuickKnowledgeCaptureModal
+        open={Boolean(capturePrefill)}
+        hubUrl={hubUrl}
+        prefill={capturePrefill}
+        bots={bots}
+        onClose={() => setCapturePrefill(null)}
+        onSaved={onRefresh}
+      />
     </>
   );
 }

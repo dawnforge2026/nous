@@ -288,6 +288,7 @@ export class AnomalyService {
       maxDrafts?: number;
       dedupThreshold?: number;
       skipOnL0?: boolean;
+      turnIndex?: number;
     } = {},
   ): HubTrajectoryDistillResult {
     const sess = this.ctx.orchestrator.getSession(sessionId);
@@ -323,7 +324,11 @@ export class AnomalyService {
     }
 
     const rawEvents = this.ctx.orchestrator.listSessionEvents(sessionId, { tail: 2000 });
-    const trajectoryEvents: TrajectoryEventInput[] = rawEvents.map((ev) => ({
+    const scopedEvents =
+      opts.turnIndex !== undefined
+        ? rawEvents.filter((ev) => ev.turnIndex === opts.turnIndex)
+        : rawEvents;
+    const trajectoryEvents: TrajectoryEventInput[] = scopedEvents.map((ev) => ({
       seq: ev.seq,
       turnIndex: ev.turnIndex,
       kind: ev.kind,
@@ -333,7 +338,9 @@ export class AnomalyService {
 
     const target = this.ctx.services.knowledge.resolveSessionBotTarget(sessionId);
     const existingSkills = this.ctx.knowledge.listSkillIndex(target);
-    const pendingDrafts = this.ctx.orchestrator.listSkillDrafts("proposed");
+    // Pass ALL drafts (proposed, rejected, applied) so owner-rejected drafts never resurrect
+    // and already-applied drafts from the same session are not re-distilled.
+    const existingDrafts = this.ctx.orchestrator.listSkillDrafts();
 
     const distilled = distillTrajectoryFriction({
       sessionId,
@@ -342,7 +349,7 @@ export class AnomalyService {
       isReadOnlyOrNonOwner,
       throwOnL0: !opts.skipOnL0,
       existingSkills,
-      pendingDrafts,
+      pendingDrafts: existingDrafts,
       dedupThreshold: opts.dedupThreshold ?? 0.45,
       anomalyId,
       anomalySummary: linkedAnomaly?.summary ?? null,
