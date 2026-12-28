@@ -102,6 +102,8 @@ export interface ConversationStageProps {
   isMacOverlay?: boolean;
   /** Optional RightInspector open flag; hides duplicate Diff/终端/速览 buttons in middle topbar when true. */
   inspectorOpen?: boolean;
+  /** Whether this ConversationStage pane is currently focused (scopes Split View shortcuts like Cmd/Ctrl+Shift+O). */
+  paneFocused?: boolean;
   /** Optional ordered rollover chain segments `[S1 ... Sk]` for predecessor dropdown & read-only banner. */
   rolloverSegments?: SessionSummary[];
   /** Optional live WS `step_usage` for this session driving real-time topbar context water-level bar. */

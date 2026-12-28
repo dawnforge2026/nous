@@ -41,6 +41,7 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       items: [
         { label: "新建对话", keys: [fmt("N")] },
         { label: "在当前对话 / 文件预览中查找", keys: [fmt("F")] },
+        { label: "打开 / 关闭对话轮次大纲", keys: [fmt("O", { shift: true })] },
         { label: "侧边栏分屏对比打开会话", keys: [isMac ? "⌘+点击" : "Ctrl+点击"] },
         { label: "命令面板 · 筛选系统命令", keys: [">"] },
         { label: "命令面板 · 筛选 Bot 军团", keys: ["@"] },

@@ -357,6 +357,7 @@ function SplitSessionPaneInner({
           topBarLeftInset={0}
           isMacOverlay={false}
           inspectorOpen={inspectorOpen}
+          paneFocused={focused}
           rolloverSegments={splitRolloverSegments}
           pendingApprovals={pendingApprovals}
           pendingTakeovers={pendingTakeovers}

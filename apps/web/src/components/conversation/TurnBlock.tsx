@@ -19,6 +19,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Star,
   Zap,
 } from "lucide-react";
 import {
@@ -350,6 +351,9 @@ export interface ConversationTurnBlockProps {
   childSessionById: Map<string, SessionSummary>;
   activeStreamSessionId: string;
   flashedTurn: number | null;
+  outlineFlashedTurn?: number | null;
+  isBookmarked?: boolean;
+  onToggleBookmark?: (turnIndex: number) => void;
   editingTurn?: { turnIndex: number; text: string } | null;
   setEditingTurn?: (next: { turnIndex: number; text: string } | null) => void;
   rollbackEditTurnIndex?: number | null;
@@ -451,7 +455,9 @@ export function areConversationTurnBlockPropsEqual(
     prev.onDismissDecision !== next.onDismissDecision ||
     prev.onInlineRollback !== next.onInlineRollback ||
     prev.onForkFromTurn !== next.onForkFromTurn ||
-    prev.onRollbackAndResend !== next.onRollbackAndResend
+    prev.onRollbackAndResend !== next.onRollbackAndResend ||
+    Boolean(prev.isBookmarked) !== Boolean(next.isBookmarked) ||
+    prev.onToggleBookmark !== next.onToggleBookmark
   ) {
     return false;
   }
@@ -459,6 +465,12 @@ export function areConversationTurnBlockPropsEqual(
   const prevFlashed = prev.isCurrentSegment && prev.flashedTurn === prev.turn.turnIndex;
   const nextFlashed = next.isCurrentSegment && next.flashedTurn === next.turn.turnIndex;
   if (prevFlashed !== nextFlashed) return false;
+
+  const prevOutlineFlashed =
+    prev.isCurrentSegment && prev.outlineFlashedTurn === prev.turn.turnIndex;
+  const nextOutlineFlashed =
+    next.isCurrentSegment && next.outlineFlashedTurn === next.turn.turnIndex;
+  if (prevOutlineFlashed !== nextOutlineFlashed) return false;
 
   const userCopyKey = `${prev.segmentSessionId}_u_${prev.turn.turnIndex}`;
   const assistantCopyKey = `${prev.segmentSessionId}_a_${prev.turn.turnIndex}`;
@@ -511,6 +523,9 @@ function ConversationTurnBlockInner({
   childSessionById,
   activeStreamSessionId,
   flashedTurn,
+  outlineFlashedTurn = null,
+  isBookmarked = false,
+  onToggleBookmark,
   editingTurn = null,
   setEditingTurn,
   rollbackEditTurnIndex = null,
@@ -585,6 +600,10 @@ function ConversationTurnBlockInner({
     ? computeCacheHitPercent(turn.usage.inputTokens, turn.usage.cachedTokens)
     : 0;
   const isHighlighted = isCurrentSegment && flashedTurn === turn.turnIndex;
+  const isOutlineFlashed = isCurrentSegment && outlineFlashedTurn === turn.turnIndex;
+  const hasUserBubble = Boolean(
+    turn.userEvent && parsedChannel && !legacyChildReport?.isChildReport && !systemEnvelope,
+  );
   const effectiveRollbackEditTurnIndex = rollbackEditTurnIndex ?? editingTurn?.turnIndex ?? null;
   const rollbackPreviewState = getTurnRollbackPreviewState(
     turn.turnIndex,
@@ -680,6 +699,8 @@ function ConversationTurnBlockInner({
     <div
       data-turn-index={isCurrentSegment ? turn.turnIndex : undefined}
       data-rollback-preview={rollbackPreviewState}
+      data-outline-flash={isOutlineFlashed ? "true" : undefined}
+      className={isOutlineFlashed ? "nous-turn-outline-flash" : undefined}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -866,6 +887,26 @@ function ConversationTurnBlockInner({
               >
                 <BookmarkPlus size={11} />
                 <span>存为模板</span>
+              </button>
+            )}
+            {isCurrentSegment && onToggleBookmark && (
+              <button
+                type="button"
+                data-testid={`turn-bookmark-btn-${turn.turnIndex}`}
+                data-bookmarked={isBookmarked ? "true" : "false"}
+                aria-pressed={isBookmarked}
+                aria-label={
+                  isBookmarked ? `取消第 ${turn.turnIndex} 轮星标` : `星标第 ${turn.turnIndex} 轮`
+                }
+                className="ui-btn ui-btn-ghost ui-btn-xs nous-turn-bookmark-btn"
+                onClick={() => onToggleBookmark(turn.turnIndex)}
+                title={isBookmarked ? "取消星标此轮" : "星标收藏此轮"}
+              >
+                <Star
+                  size={11.5}
+                  fill={isBookmarked ? "currentColor" : "none"}
+                  strokeWidth={isBookmarked ? 2 : 1.75}
+                />
               </button>
             )}
             {!readOnly && !isRunning && !isEditingThisTurn && (
@@ -1088,6 +1129,26 @@ function ConversationTurnBlockInner({
                 · 耗时 {formatDurationHuman(turnDurationMs)}
               </span>
             ) : null}
+            {!hasUserBubble && isCurrentSegment && onToggleBookmark && (
+              <button
+                type="button"
+                data-testid={`turn-bookmark-btn-${turn.turnIndex}`}
+                data-bookmarked={isBookmarked ? "true" : "false"}
+                aria-pressed={isBookmarked}
+                aria-label={
+                  isBookmarked ? `取消第 ${turn.turnIndex} 轮星标` : `星标第 ${turn.turnIndex} 轮`
+                }
+                className="ui-btn ui-btn-ghost ui-btn-xs nous-turn-bookmark-btn"
+                onClick={() => onToggleBookmark(turn.turnIndex)}
+                title={isBookmarked ? "取消星标此轮" : "星标收藏此轮"}
+              >
+                <Star
+                  size={11.5}
+                  fill={isBookmarked ? "currentColor" : "none"}
+                  strokeWidth={isBookmarked ? 2 : 1.75}
+                />
+              </button>
+            )}
           </div>
 
           {/* 1. Thinking Block (single stable element preserving expanded state across live -> done) */}

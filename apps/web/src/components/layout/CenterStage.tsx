@@ -903,6 +903,7 @@ export function CenterStage({
                   topBarLeftInset={centerTopBarLeftInset}
                   isMacOverlay={isMacOverlay}
                   inspectorOpen={inspectorOpen}
+                  paneFocused={!isSplitActive || activeSplitPane === "primary"}
                   rolloverSegments={activeRolloverSegments}
                   pendingApprovals={stagePendingApprovals}
                   pendingTakeovers={stagePendingTakeovers}
