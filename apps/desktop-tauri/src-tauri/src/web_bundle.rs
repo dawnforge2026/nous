@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ pub const WEB_BUNDLE_MAX_FILES: usize = 512;
 pub const WEB_BUNDLE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 pub const WEB_BUNDLE_MAX_CACHED_VERSIONS: usize = 3;
 pub const WEB_BUNDLE_BOOT_TIMEOUT_MS: u64 = 10_000;
+pub const WEB_BUNDLE_DOWNLOAD_CONCURRENCY: usize = 6;
 pub const WEB_PREFS_MAX_VALUE_BYTES: usize = 64 * 1024; // 64 KiB per key
 pub const NOUS_APP_DEFAULT_CSP: &str = "default-src 'self'; connect-src 'self' http: https: ws: wss:; img-src 'self' http: https: data: blob:; media-src 'self' http: https: blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-src 'self' data: about: blob: http: https: nous-visual: http://nous-visual.localhost https://nous-visual.localhost; object-src 'self' blob:;";
 
@@ -587,6 +589,32 @@ impl WebPrefsBridge {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedAssetSource {
+    Downloaded(Vec<u8>),
+    CachedFile(PathBuf),
+}
+
+fn collect_regular_files_within(dir: &Path, canon_root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_regular_files_within(&path, canon_root, out);
+        } else if meta.is_file() && is_path_within_dir(&path, canon_root) {
+            out.push(path);
+        }
+    }
+}
+
 pub struct WebBundleStore {
     root_dir: PathBuf,
     builtin_version: String,
@@ -813,12 +841,59 @@ impl WebBundleStore {
         compute_canonical_bundle_id(&verified_entries) == manifest.bundle_id
     }
 
-    /// Stages, verifies every file's byte size & SHA-256 + canonical `bundleId`, and atomically
-    /// promotes the bundle into `<root>/bundles/<bundleId>/`. Cleans up staging on any failure.
-    pub fn install_bundle_from_bytes(
+    /// Scans existing cached bundles under `<root>/bundles/*/` and returns a map of
+    /// `(sha256, size) -> local_file_path` for assets matching `needed`.
+    /// Files whose byte size does not match any needed entry are skipped without hashing.
+    pub fn index_cached_assets_by_sha256_and_size(
+        &self,
+        needed: &HashSet<(String, u64)>,
+    ) -> HashMap<(String, u64), PathBuf> {
+        let mut found = HashMap::new();
+        if needed.is_empty() {
+            return found;
+        }
+        let bundles_root = self.root_dir.join("bundles");
+        let Ok(canon_bundles_root) = fs::canonicalize(&bundles_root) else {
+            return found;
+        };
+        let needed_sizes: HashSet<u64> = needed.iter().map(|(_, size)| *size).collect();
+        let mut candidates = Vec::new();
+        collect_regular_files_within(&bundles_root, &canon_bundles_root, &mut candidates);
+
+        for path in candidates {
+            if found.len() == needed.len() {
+                break;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let size = meta.len();
+            if !needed_sizes.contains(&size) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes.len() as u64 != size {
+                continue;
+            }
+            let sha = compute_sha256_hex(&bytes);
+            let key = (sha, size);
+            if needed.contains(&key) {
+                found.entry(key).or_insert(path);
+            }
+        }
+        found
+    }
+
+    /// Stages assets from either newly downloaded payloads or verified local cached files
+    /// (preferring `fs::hard_link` with automatic `fs::copy` fallback), verifies every staged
+    /// file's byte size & SHA-256 + canonical `bundleId`, and atomically promotes the bundle
+    /// into `<root>/bundles/<bundleId>/`. Cleans up staging on any failure.
+    pub fn install_bundle_from_sources(
         &self,
         manifest: &ValidatedWebBundleManifest,
-        files_bytes: &HashMap<String, Vec<u8>>,
+        sources: &HashMap<String, StagedAssetSource>,
     ) -> Result<PathBuf, String> {
         let staging_root = self.root_dir.join("staging");
         let bundles_root = self.root_dir.join("bundles");
@@ -841,17 +916,70 @@ impl WebBundleStore {
 
             for entry in &manifest.files {
                 let rel_path = validate_bundle_rel_path(&entry.path)?;
-                let bytes = files_bytes
+                let source = sources
                     .get(&rel_path)
-                    .ok_or_else(|| format!("Missing downloaded payload for '{}'", rel_path))?;
+                    .ok_or_else(|| format!("Missing payload for '{}'", rel_path))?;
 
-                let actual_size = bytes.len() as u64;
-                if actual_size != entry.size {
-                    return Err(format!(
-                        "Size mismatch for '{}': expected {} bytes, got {}",
-                        rel_path, entry.size, actual_size
-                    ));
+                let dest = staging_dir.join(&rel_path);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed to create parent directory for '{}': {}", rel_path, e)
+                    })?;
                 }
+
+                let (actual_size, actual_sha) = match source {
+                    StagedAssetSource::Downloaded(bytes) => {
+                        let actual_size = bytes.len() as u64;
+                        if actual_size != entry.size {
+                            return Err(format!(
+                                "Size mismatch for '{}': expected {} bytes, got {}",
+                                rel_path, entry.size, actual_size
+                            ));
+                        }
+                        let actual_sha = compute_sha256_hex(bytes);
+                        if actual_sha != entry.sha256 {
+                            return Err(format!(
+                                "SHA-256 mismatch for '{}': expected {}, got {}",
+                                rel_path, entry.sha256, actual_sha
+                            ));
+                        }
+                        fs::write(&dest, bytes).map_err(|e| {
+                            format!("Failed to write staged file '{}': {}", rel_path, e)
+                        })?;
+                        (actual_size, actual_sha)
+                    }
+                    StagedAssetSource::CachedFile(src_path) => {
+                        if fs::hard_link(src_path, &dest).is_err() {
+                            fs::copy(src_path, &dest).map_err(|e| {
+                                format!(
+                                    "Failed to stage cached asset '{}' from {}: {}",
+                                    rel_path,
+                                    src_path.display(),
+                                    e
+                                )
+                            })?;
+                        }
+                        let staged_bytes = fs::read(&dest).map_err(|e| {
+                            format!("Failed to verify staged cached file '{}': {}", rel_path, e)
+                        })?;
+                        let actual_size = staged_bytes.len() as u64;
+                        if actual_size != entry.size {
+                            return Err(format!(
+                                "Size mismatch for cached '{}': expected {} bytes, got {}",
+                                rel_path, entry.size, actual_size
+                            ));
+                        }
+                        let actual_sha = compute_sha256_hex(&staged_bytes);
+                        if actual_sha != entry.sha256 {
+                            return Err(format!(
+                                "SHA-256 mismatch for cached '{}': expected {}, got {}",
+                                rel_path, entry.sha256, actual_sha
+                            ));
+                        }
+                        (actual_size, actual_sha)
+                    }
+                };
+
                 total_written = total_written
                     .checked_add(actual_size)
                     .ok_or_else(|| "Bundle size overflow".to_string())?;
@@ -861,23 +989,6 @@ impl WebBundleStore {
                         total_written
                     ));
                 }
-
-                let actual_sha = compute_sha256_hex(bytes);
-                if actual_sha != entry.sha256 {
-                    return Err(format!(
-                        "SHA-256 mismatch for '{}': expected {}, got {}",
-                        rel_path, entry.sha256, actual_sha
-                    ));
-                }
-
-                let dest = staging_dir.join(&rel_path);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        format!("Failed to create parent directory for '{}': {}", rel_path, e)
-                    })?;
-                }
-                fs::write(&dest, bytes)
-                    .map_err(|e| format!("Failed to write staged file '{}': {}", rel_path, e))?;
 
                 verified_entries.push(WebBundleFileEntry {
                     path: rel_path,
@@ -906,6 +1017,20 @@ impl WebBundleStore {
             let _ = fs::remove_dir_all(&staging_dir);
         }
         result
+    }
+
+    /// Stages, verifies every file's byte size & SHA-256 + canonical `bundleId`, and atomically
+    /// promotes the bundle into `<root>/bundles/<bundleId>/`. Cleans up staging on any failure.
+    pub fn install_bundle_from_bytes(
+        &self,
+        manifest: &ValidatedWebBundleManifest,
+        files_bytes: &HashMap<String, Vec<u8>>,
+    ) -> Result<PathBuf, String> {
+        let mut sources = HashMap::with_capacity(files_bytes.len());
+        for (path, bytes) in files_bytes {
+            sources.insert(path.clone(), StagedAssetSource::Downloaded(bytes.clone()));
+        }
+        self.install_bundle_from_sources(manifest, &sources)
     }
 
     pub fn activate_verified_bundle(
@@ -1146,7 +1271,75 @@ pub fn build_web_bundle_http_client_for_url(url: &Url) -> Result<reqwest::Client
         .map_err(|e| format!("Failed to initialize HTTP client: {}", e))
 }
 
-/// Fetches the manifest from a Hub and downloads + SHA-256 verifies all bundle files into `store`.
+async fn download_and_verify_bundle_file(
+    client: &reqwest::Client,
+    clean_base: &str,
+    bearer_token: Option<&str>,
+    entry: &WebBundleFileEntry,
+) -> Result<Vec<u8>, String> {
+    let mut file_url = Url::parse(&format!("{}/api/v1/web-bundle/file", clean_base))
+        .map_err(|e| format!("Failed to construct bundle file URL: {}", e))?;
+    file_url.query_pairs_mut().append_pair("path", &entry.path);
+
+    let mut req = client.get(file_url);
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("下载前端资源 '{}' 失败：{}", entry.path, e))?;
+    let code = resp.status();
+    if code.as_u16() == 401 {
+        return Err("下载前端资源时 Hub 认证失败（HTTP 401）".to_string());
+    }
+    if !code.is_success() {
+        return Err(format!(
+            "下载前端资源 '{}' 失败（HTTP {}）",
+            entry.path,
+            code.as_u16()
+        ));
+    }
+
+    if let Some(hdr_sha) = resp
+        .headers()
+        .get("x-nous-file-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if hdr_sha != entry.sha256 {
+            return Err(format!(
+                "资源 '{}' 响应头 SHA-256 校验失败",
+                entry.path
+            ));
+        }
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取前端资源 '{}' 内容失败：{}", entry.path, e))?
+        .to_vec();
+    let actual_size = bytes.len() as u64;
+    if actual_size != entry.size {
+        return Err(format!(
+            "资源 '{}' 大小不匹配（预期 {} 字节，实际 {} 字节）",
+            entry.path, entry.size, actual_size
+        ));
+    }
+    let actual_sha = compute_sha256_hex(&bytes);
+    if actual_sha != entry.sha256 {
+        return Err(format!(
+            "资源 '{}' SHA-256 完整性校验失败，已中止切换",
+            entry.path
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Fetches the manifest from a Hub, reuses identical SHA-256 cached assets locally, and downloads
+/// only changed/missing files with bounded concurrency before installing into `store`.
 /// Never logs `bearer_token`.
 pub async fn fetch_and_install_hub_bundle(
     store: &WebBundleStore,
@@ -1218,81 +1411,118 @@ pub async fn fetch_and_install_hub_bundle(
 
     // Reuse intact cached bundle if already downloaded & integrity-verified on disk
     if !store.verify_cached_bundle_integrity(&validated) {
-        let mut downloaded_files: HashMap<String, Vec<u8>> =
+        let needed_keys: HashSet<(String, u64)> = validated
+            .files
+            .iter()
+            .map(|e| (e.sha256.clone(), e.size))
+            .collect();
+        let cached_index = store.index_cached_assets_by_sha256_and_size(&needed_keys);
+
+        let mut sources: HashMap<String, StagedAssetSource> =
             HashMap::with_capacity(validated.files.len());
+        let mut missing_entries: Vec<WebBundleFileEntry> = Vec::new();
         let mut total_bytes: u64 = 0;
 
         for entry in &validated.files {
-            let mut file_url = Url::parse(&format!("{}/api/v1/web-bundle/file", clean_base))
-                .map_err(|e| format!("Failed to construct bundle file URL: {}", e))?;
-            file_url
-                .query_pairs_mut()
-                .append_pair("path", &entry.path);
-
-            let mut req = client.get(file_url);
-            if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
-                req = req.bearer_auth(tok);
-            }
-
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("下载前端资源 '{}' 失败：{}", entry.path, e))?;
-            let code = resp.status();
-            if code.as_u16() == 401 {
-                return Err("下载前端资源时 Hub 认证失败（HTTP 401）".to_string());
-            }
-            if !code.is_success() {
-                return Err(format!(
-                    "下载前端资源 '{}' 失败（HTTP {}）",
-                    entry.path,
-                    code.as_u16()
-                ));
-            }
-
-            if let Some(hdr_sha) = resp
-                .headers()
-                .get("x-nous-file-sha256")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-            {
-                if hdr_sha != entry.sha256 {
-                    return Err(format!(
-                        "资源 '{}' 响应头 SHA-256 校验失败",
-                        entry.path
-                    ));
+            if let Some(cached_path) = cached_index.get(&(entry.sha256.clone(), entry.size)) {
+                total_bytes = total_bytes
+                    .checked_add(entry.size)
+                    .ok_or_else(|| "前端资源总大小溢出".to_string())?;
+                if total_bytes > WEB_BUNDLE_MAX_TOTAL_BYTES {
+                    return Err("前端资源总大小超过 64 MiB 安全上限".to_string());
                 }
+                sources.insert(
+                    entry.path.clone(),
+                    StagedAssetSource::CachedFile(cached_path.clone()),
+                );
+            } else {
+                missing_entries.push(entry.clone());
             }
-
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取前端资源 '{}' 内容失败：{}", entry.path, e))?
-                .to_vec();
-            let actual_size = bytes.len() as u64;
-            if actual_size != entry.size {
-                return Err(format!(
-                    "资源 '{}' 大小不匹配（预期 {} 字节，实际 {} 字节）",
-                    entry.path, entry.size, actual_size
-                ));
-            }
-            total_bytes = total_bytes
-                .checked_add(actual_size)
-                .ok_or_else(|| "前端资源总大小溢出".to_string())?;
-            if total_bytes > WEB_BUNDLE_MAX_TOTAL_BYTES {
-                return Err("前端资源总大小超过 64 MiB 安全上限".to_string());
-            }
-            let actual_sha = compute_sha256_hex(&bytes);
-            if actual_sha != entry.sha256 {
-                return Err(format!(
-                    "资源 '{}' SHA-256 完整性校验失败，已中止切换",
-                    entry.path
-                ));
-            }
-            downloaded_files.insert(entry.path.clone(), bytes);
         }
 
-        store.install_bundle_from_bytes(&validated, &downloaded_files)?;
+        if !missing_entries.is_empty() {
+            let worker_count = WEB_BUNDLE_DOWNLOAD_CONCURRENCY.min(missing_entries.len());
+            let queue = Arc::new(Mutex::new(VecDeque::from(missing_entries)));
+            let abort_flag = Arc::new(AtomicBool::new(false));
+            let bearer_owned = bearer_token
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let queue = Arc::clone(&queue);
+                let abort_flag = Arc::clone(&abort_flag);
+                let client = client.clone();
+                let base = clean_base.to_string();
+                let bearer = bearer_owned.clone();
+                handles.push(tauri::async_runtime::spawn(async move {
+                    let mut downloaded: Vec<(String, Vec<u8>)> = Vec::new();
+                    loop {
+                        if abort_flag.load(Ordering::Relaxed) {
+                            return Ok(downloaded);
+                        }
+                        let next_entry = {
+                            let mut guard = queue
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.pop_front()
+                        };
+                        let Some(entry) = next_entry else {
+                            break;
+                        };
+                        match download_and_verify_bundle_file(
+                            &client,
+                            &base,
+                            bearer.as_deref(),
+                            &entry,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => downloaded.push((entry.path, bytes)),
+                            Err(err) => {
+                                abort_flag.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(downloaded)
+                }));
+            }
+
+            let mut first_error: Option<String> = None;
+            for handle in handles {
+                match handle.await {
+                    Ok(Ok(batch)) => {
+                        for (path, bytes) in batch {
+                            total_bytes = total_bytes
+                                .checked_add(bytes.len() as u64)
+                                .ok_or_else(|| "前端资源总大小溢出".to_string())?;
+                            if total_bytes > WEB_BUNDLE_MAX_TOTAL_BYTES {
+                                return Err("前端资源总大小超过 64 MiB 安全上限".to_string());
+                            }
+                            sources.insert(path, StagedAssetSource::Downloaded(bytes));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                    Err(join_err) => {
+                        if first_error.is_none() {
+                            first_error =
+                                Some(format!("并发下载前端资源任务异常终止：{}", join_err));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+
+        store.install_bundle_from_sources(&validated, &sources)?;
     }
 
     let status = store.activate_verified_bundle(&validated, clean_base, now_iso8601())?;
@@ -1692,5 +1922,260 @@ mod tests {
             resolve_web_bundles_root_dir(None, Some(&test_dir)),
             test_dir.join("web-bundles")
         );
+    }
+
+    fn make_multi_file_bundle(
+        files: &[(&str, &[u8])],
+    ) -> (HubWebBundleManifest, HashMap<String, Vec<u8>>) {
+        let mut files_map = HashMap::new();
+        let mut entries = Vec::with_capacity(files.len());
+        for (path, content) in files {
+            files_map.insert((*path).to_string(), content.to_vec());
+            entries.push(WebBundleFileEntry {
+                path: (*path).to_string(),
+                sha256: compute_sha256_hex(content),
+                size: content.len() as u64,
+            });
+        }
+        entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+        let bundle_id = compute_canonical_bundle_id(&entries);
+        let total_bytes = entries.iter().map(|e| e.size).sum();
+
+        let manifest = HubWebBundleManifest {
+            available: true,
+            bundle_id: Some(bundle_id.clone()),
+            short_id: Some(bundle_id[..12].to_string()),
+            hub_version: Some("0.9.0".to_string()),
+            file_count: Some(entries.len()),
+            total_bytes: Some(total_bytes),
+            built_at: Some("2026-12-28T05:00:00Z".to_string()),
+            files: Some(entries),
+        };
+        (manifest, files_map)
+    }
+
+    fn spawn_mock_web_bundle_server(
+        manifest_state: Arc<Mutex<(HubWebBundleManifest, HashMap<String, Vec<u8>>)>>,
+        requested_files: Arc<Mutex<Vec<String>>>,
+        tamper_path: Arc<Mutex<Option<String>>>,
+    ) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let manifest_state = Arc::clone(&manifest_state);
+                        let requested_files = Arc::clone(&requested_files);
+                        let tamper_path = Arc::clone(&tamper_path);
+                        std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let mut buf = [0u8; 8192];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let req_str = String::from_utf8_lossy(&buf[..n]);
+                            let target = req_str
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+
+                            if target == "/api/v1/web-bundle/manifest" {
+                                let body = {
+                                    let guard = manifest_state.lock().unwrap();
+                                    serde_json::to_vec(&guard.0).unwrap()
+                                };
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(&body);
+                            } else if target.starts_with("/api/v1/web-bundle/file?") {
+                                let full_url =
+                                    Url::parse(&format!("http://127.0.0.1{}", target)).unwrap();
+                                let rel_path = full_url
+                                    .query_pairs()
+                                    .find(|(k, _)| k == "path")
+                                    .map(|(_, v)| v.into_owned())
+                                    .unwrap_or_default();
+                                requested_files.lock().unwrap().push(rel_path.clone());
+
+                                let maybe_bytes = {
+                                    let guard = manifest_state.lock().unwrap();
+                                    guard.1.get(&rel_path).cloned()
+                                };
+                                if let Some(mut body) = maybe_bytes {
+                                    let sha = compute_sha256_hex(&body);
+                                    if tamper_path.lock().unwrap().as_deref()
+                                        == Some(rel_path.as_str())
+                                    {
+                                        if let Some(first) = body.first_mut() {
+                                            *first ^= 0xFF;
+                                        }
+                                    }
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Nous-File-Sha256: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        sha,
+                                        body.len()
+                                    );
+                                    let _ = stream.write_all(header.as_bytes());
+                                    let _ = stream.write_all(&body);
+                                } else {
+                                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                                    let _ = stream.write_all(resp.as_bytes());
+                                }
+                            } else {
+                                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        (format!("http://{}", addr), stop, handle)
+    }
+
+    #[test]
+    fn reuses_identical_sha256_cached_chunks_and_downloads_only_changed_files_concurrently() {
+        let root = make_temp_bundle_root("dedup-concurrent");
+        let store = WebBundleStore::new(root.clone(), "0.9.0".to_string());
+
+        let (v1_manifest, v1_files) = make_multi_file_bundle(&[
+            ("index.html", b"<html><body>v1</body></html>"),
+            ("assets/vendor.js", b"export const vendor = 'stable-vendor-chunk-v1';"),
+            ("assets/shared.css", b"body { color: #111; background: #fff; }"),
+            ("assets/chunk-a.js", b"export const a = 101;"),
+            ("assets/chunk-b.js", b"export const b = 202;"),
+            ("assets/chunk-c.js", b"export const c = 303;"),
+            ("assets/chunk-d.js", b"export const d = 404;"),
+            ("assets/chunk-e.js", b"export const e = 'v1-only';"),
+        ]);
+        let v1_validated = verify_hub_manifest(&v1_manifest).unwrap();
+
+        let manifest_state = Arc::new(Mutex::new((v1_manifest.clone(), v1_files.clone())));
+        let requested_files = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tamper_path = Arc::new(Mutex::new(None::<String>));
+
+        let (base_url, stop, server_handle) = spawn_mock_web_bundle_server(
+            Arc::clone(&manifest_state),
+            Arc::clone(&requested_files),
+            Arc::clone(&tamper_path),
+        );
+
+        // 1. Initial sync downloads all 8 files concurrently (exercising >6 concurrency bound)
+        let (status1, reloaded1, _msg1, bundle_st1) = tauri::async_runtime::block_on(
+            fetch_and_install_hub_bundle(&store, &base_url, None, false, false),
+        )
+        .expect("v1 sync must succeed");
+        assert_eq!(status1, "updated");
+        assert!(reloaded1);
+        assert_eq!(
+            bundle_st1.active_bundle_id.as_deref(),
+            Some(v1_validated.bundle_id.as_str())
+        );
+        {
+            let mut reqs = requested_files.lock().unwrap();
+            assert_eq!(reqs.len(), 8);
+            reqs.clear();
+        }
+
+        // 2. Publish v2 where ONLY `index.html` and `assets/chunk-e.js` changed;
+        //    the other 6 assets have identical content & SHA-256 and MUST be reused locally.
+        let (v2_manifest, v2_files) = make_multi_file_bundle(&[
+            ("index.html", b"<html><body>v2-updated</body></html>"),
+            ("assets/vendor.js", b"export const vendor = 'stable-vendor-chunk-v1';"),
+            ("assets/shared.css", b"body { color: #111; background: #fff; }"),
+            ("assets/chunk-a.js", b"export const a = 101;"),
+            ("assets/chunk-b.js", b"export const b = 202;"),
+            ("assets/chunk-c.js", b"export const c = 303;"),
+            ("assets/chunk-d.js", b"export const d = 404;"),
+            ("assets/chunk-e.js", b"export const e = 'v2-changed';"),
+        ]);
+        let v2_validated = verify_hub_manifest(&v2_manifest).unwrap();
+        *manifest_state.lock().unwrap() = (v2_manifest.clone(), v2_files.clone());
+
+        let (status2, reloaded2, _msg2, bundle_st2) = tauri::async_runtime::block_on(
+            fetch_and_install_hub_bundle(&store, &base_url, None, false, true),
+        )
+        .expect("v2 deduped sync must succeed");
+        assert_eq!(status2, "updated");
+        assert!(reloaded2);
+        assert_eq!(
+            bundle_st2.active_bundle_id.as_deref(),
+            Some(v2_validated.bundle_id.as_str())
+        );
+        assert!(store.verify_cached_bundle_integrity(&v2_validated));
+
+        // Verify mock HTTP server ONLY served the 2 modified files; zero unchanged chunks re-fetched!
+        {
+            let mut downloaded: Vec<String> = requested_files.lock().unwrap().clone();
+            downloaded.sort();
+            assert_eq!(
+                downloaded,
+                vec!["assets/chunk-e.js".to_string(), "index.html".to_string()]
+            );
+            requested_files.lock().unwrap().clear();
+        }
+
+        // Verify reused & updated assets are served accurately from v2
+        let served_vendor = store.serve_protocol_request(
+            "GET",
+            "/assets/vendor.js",
+            NOUS_APP_DEFAULT_CSP,
+            |_| None,
+        );
+        assert_eq!(served_vendor.status, 200);
+        assert_eq!(
+            served_vendor.body,
+            b"export const vendor = 'stable-vendor-chunk-v1';"
+        );
+        let served_changed = store.serve_protocol_request(
+            "GET",
+            "/assets/chunk-e.js",
+            NOUS_APP_DEFAULT_CSP,
+            |_| None,
+        );
+        assert_eq!(served_changed.status, 200);
+        assert_eq!(served_changed.body, b"export const e = 'v2-changed';");
+
+        // 3. Publish v3 with a tampered modified file -> SHA-256 verification MUST reject it
+        //    and leave active bundle untouched on v2 with zero staging leaks.
+        let (v3_manifest, v3_files) = make_multi_file_bundle(&[
+            ("index.html", b"<html><body>v3-tampered</body></html>"),
+            ("assets/vendor.js", b"export const vendor = 'stable-vendor-chunk-v1';"),
+        ]);
+        *manifest_state.lock().unwrap() = (v3_manifest, v3_files);
+        *tamper_path.lock().unwrap() = Some("index.html".to_string());
+
+        let err = tauri::async_runtime::block_on(fetch_and_install_hub_bundle(
+            &store, &base_url, None, false, true,
+        ))
+        .expect_err("tampered download must fail SHA-256 verification");
+        assert!(err.contains("SHA-256"));
+        assert_eq!(
+            store.active_bundle_id().as_deref(),
+            Some(v2_validated.bundle_id.as_str())
+        );
+        assert_eq!(fs::read_dir(root.join("staging")).unwrap().count(), 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+        let _ = fs::remove_dir_all(root);
     }
 }

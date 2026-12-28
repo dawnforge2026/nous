@@ -462,4 +462,25 @@ describe("@nous/desktop-tauri Tauri v2 configuration & packaging invariants", ()
     expect(caps.windows).toContain("nous-popout-*");
     expect(caps.permissions).toContain("core:window:allow-toggle-maximize");
   });
+
+  it("registers nous:// URL scheme in Info.plist & NSIS hooks and wires multi-window IPC isolation", () => {
+    const infoPlist = readFileSync(join(TAURI_DIR, "Info.plist"), "utf-8");
+    expect(infoPlist).toContain("<key>CFBundleURLTypes</key>");
+    expect(infoPlist).toContain("<string>dev.nous.cockpit</string>");
+    expect(infoPlist).toContain("<string>nous</string>");
+
+    const hooksNsh = readFileSync(join(TAURI_DIR, "nsis", "hooks.nsh"), "utf-8");
+    expect(hooksNsh).toContain("!macro NSIS_HOOK_POSTINSTALL");
+    expect(hooksNsh).toContain('Software\\Classes\\nous');
+    expect(hooksNsh).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
+
+    const libRs = readFileSync(join(TAURI_DIR, "src", "lib.rs"), "utf-8");
+    expect(libRs).toContain("pub is_secondary_window: bool");
+    expect(libRs).toContain("pub fn web_preview_child_label_for_host(");
+    expect(libRs).toContain("pub struct PerWindowDragHoverState");
+    expect(libRs).toContain("pub fn parse_nous_deep_link_to_hash_route(");
+    expect(libRs).toContain("nous:navigate-route");
+    expect(libRs).toContain("pub struct UpdateProgressThrottle");
+    expect(libRs).toContain("pub struct FullscreenResizeProbeState");
+  });
 });
