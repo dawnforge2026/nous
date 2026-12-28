@@ -3,6 +3,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import { ConversationOutlinePopover } from "./ConversationOutlinePopover.js";
+import { ConversationHeaderGitPill } from "./ConversationHeaderGitPill.js";
 import {
   ArrowLeft,
   BookOpen,
@@ -67,6 +68,7 @@ export interface RolloverChainInfo {
 }
 
 export interface ConversationHeaderProps {
+  hubUrl?: string;
   session: SessionSummary;
   bot: BotSummary | null;
   node: NodeSummary | null;
@@ -147,6 +149,7 @@ export interface ConversationHeaderProps {
 }
 
 export function ConversationHeader({
+  hubUrl,
   session,
   bot,
   node,
@@ -708,26 +711,19 @@ export function ConversationHeader({
                 </span>
               </span>
 
-              {!blindHidden && session.branchName && (
+              {!blindHidden && (session.worktreePath || project?.repoPath || session.branchName) && (
                 <>
                   <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
-                  <span
-                    className="mono"
-                    title={session.branchName}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 3,
-                      minWidth: 0,
-                      overflow: "hidden",
-                      flexShrink: 2,
-                    }}
-                  >
-                    <GitBranch size={10} style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {session.branchName}
-                    </span>
-                  </span>
+                  <ConversationHeaderGitPill
+                    hubUrl={hubUrl}
+                    nodeId={session.nodeId}
+                    nodeOnline={node ? node.status === "online" : undefined}
+                    worktreePath={session.worktreePath ?? project?.repoPath ?? null}
+                    fallbackBranchName={session.branchName}
+                    sessionId={session.id}
+                    turnCount={session.turnCount}
+                    onOpenDiff={() => onOpenInspector("diff")}
+                  />
                 </>
               )}
 

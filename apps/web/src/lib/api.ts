@@ -459,6 +459,8 @@ export interface WorktreeStatus {
   untrackedCount: number;
   clean: boolean;
   files: WorktreeStatusFile[];
+  availableBaseRefs?: string[];
+  repoPath?: string;
 }
 
 export type WorkstreamStatus = "active" | "archived";
@@ -4497,6 +4499,153 @@ export async function cloneWorktreeCow(
       method: "POST",
       body: JSON.stringify(payload),
     },
+  );
+}
+
+// ============================================================================
+// Git Ship Studio & Live Header Git/PR Status API Wrappers
+// ============================================================================
+
+export interface WorktreeCommitResult {
+  commitSha: string;
+  shortSha: string;
+  branch: string;
+  summary: string;
+}
+
+export interface WorktreeDiscardResult {
+  discardedPaths: string[];
+  safetyCheckpointRef: string;
+  safetyCommitSha: string;
+}
+
+export interface WorktreeCheckoutResult {
+  branch: string;
+  headSha: string;
+  created: boolean;
+}
+
+export interface WorktreePushResult {
+  remote: string;
+  branch: string;
+  summary: string;
+}
+
+export interface WorktreePrStatusCheckSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+  conclusion: "passing" | "failing" | "pending" | "none";
+}
+
+export interface WorktreePrStatusResult {
+  available: boolean;
+  reason?: string;
+  number?: number;
+  url?: string;
+  state?: "OPEN" | "CLOSED" | "MERGED";
+  title?: string;
+  isDraft?: boolean;
+  checks?: WorktreePrStatusCheckSummary;
+}
+
+export const WORKTREE_GIT_CHANGED_EVENT = "nous:worktree-git-changed";
+
+export interface WorktreeGitChangedDetail {
+  nodeId: string;
+  worktreePath: string;
+}
+
+export function dispatchWorktreeGitChanged(detail: WorktreeGitChangedDetail): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<WorktreeGitChangedDetail>(WORKTREE_GIT_CHANGED_EVENT, { detail }));
+}
+
+export async function fetchWorktreeStatusApi(
+  hubUrl: string,
+  nodeId: string,
+  worktreePath: string,
+  opts?: { repoPath?: string; baseRef?: string },
+): Promise<WorktreeStatus> {
+  const qs = new URLSearchParams({ worktreePath });
+  if (opts?.repoPath) qs.set("repoPath", opts.repoPath);
+  if (opts?.baseRef && opts.baseRef !== "HEAD") qs.set("baseRef", opts.baseRef);
+  return await hubFetch<WorktreeStatus>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/status?${qs.toString()}`,
+  );
+}
+
+export async function commitWorktreeApi(
+  hubUrl: string,
+  nodeId: string,
+  payload: { worktreePath: string; message: string; stageAll?: boolean },
+): Promise<WorktreeCommitResult> {
+  return await hubFetch<WorktreeCommitResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/commit`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function discardWorktreeFilesApi(
+  hubUrl: string,
+  nodeId: string,
+  payload: { worktreePath: string; paths: string[]; includeUntracked?: boolean },
+): Promise<WorktreeDiscardResult> {
+  return await hubFetch<WorktreeDiscardResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/discard`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function checkoutWorktreeBranchApi(
+  hubUrl: string,
+  nodeId: string,
+  payload: { worktreePath: string; branch: string; create?: boolean; baseRef?: string },
+): Promise<WorktreeCheckoutResult> {
+  return await hubFetch<WorktreeCheckoutResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/checkout`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function pushWorktreeApi(
+  hubUrl: string,
+  nodeId: string,
+  payload: { worktreePath: string; remote?: string; branch?: string; setUpstream?: boolean },
+): Promise<WorktreePushResult> {
+  return await hubFetch<WorktreePushResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/push`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function fetchWorktreePrStatusApi(
+  hubUrl: string,
+  nodeId: string,
+  worktreePath: string,
+): Promise<WorktreePrStatusResult> {
+  const qs = new URLSearchParams({ worktreePath });
+  return await hubFetch<WorktreePrStatusResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/pr-status?${qs.toString()}`,
   );
 }
 

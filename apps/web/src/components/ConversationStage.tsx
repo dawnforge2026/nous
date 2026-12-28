@@ -320,6 +320,7 @@ function ConversationStageInner({
       )}
 
       <ConversationHeader
+        hubUrl={hubUrl}
         session={session} bot={bot} node={node} project={project}
         activeStreamSessionId={stream.activeStreamSessionId}
         topBarLeftInset={topBarLeftInset} isMacOverlay={isMacOverlay} inspectorOpen={inspectorOpen}

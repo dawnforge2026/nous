@@ -5,19 +5,24 @@ import { join, resolve } from "node:path";
 import WebSocket from "ws";
 import {
   captureCheckpoint,
+  checkoutBranch,
   cloneWorktreeCow,
+  commitWorktree,
   copyCheckpoints,
   createWorktree,
   diffCheckpoints,
+  discardWorktreeFiles,
   discoverGitRepos,
   getWorktreeCommitDiff,
   getWorktreeCommitLog,
   getWorktreeLiveDiff,
+  getWorktreePrStatus,
   getWorktreeStatus,
   listCheckpoints,
   listRepoDirectory,
   listWorktrees,
   pruneCheckpointsAfter,
+  pushWorktree,
   readRepoFile,
   removeWorktree,
   restoreCheckpoint,
@@ -107,16 +112,21 @@ import {
   SessionSetConfigOptionParamsSchema,
   SessionSetModeParamsSchema,
   SessionSteerParamsSchema,
+  WorktreeCheckoutParamsSchema,
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
   WorktreeCloneCowParamsSchema,
   WorktreeCommitDiffParamsSchema,
   WorktreeCommitLogParamsSchema,
+  WorktreeCommitParamsSchema,
   WorktreeCopyCheckpointsParamsSchema,
   WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
+  WorktreeDiscardParamsSchema,
   WorktreeListParamsSchema,
   WorktreeLiveDiffParamsSchema,
+  WorktreePrStatusParamsSchema,
+  WorktreePushParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
   WorktreeStageParamsSchema,
@@ -2461,6 +2471,90 @@ export class NodeAgent {
             worktreePath: parsed.worktreePath,
             paths: parsed.paths,
             action: parsed.action,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.commit": {
+          const parsed = WorktreeCommitParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await commitWorktree({
+            worktreePath: parsed.worktreePath,
+            message: parsed.message,
+            stageAll: parsed.stageAll,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.discard": {
+          const parsed = WorktreeDiscardParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await discardWorktreeFiles({
+            worktreePath: parsed.worktreePath,
+            paths: parsed.paths,
+            includeUntracked: parsed.includeUntracked,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.checkout": {
+          const parsed = WorktreeCheckoutParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await checkoutBranch({
+            worktreePath: parsed.worktreePath,
+            branch: parsed.branch,
+            create: parsed.create,
+            baseRef: parsed.baseRef,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.push": {
+          const parsed = WorktreePushParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await pushWorktree({
+            worktreePath: parsed.worktreePath,
+            remote: parsed.remote,
+            branch: parsed.branch,
+            setUpstream: parsed.setUpstream,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.pr_status": {
+          const parsed = WorktreePrStatusParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreePrStatus({
+            worktreePath: parsed.worktreePath,
           });
           replyOk(result);
           return;

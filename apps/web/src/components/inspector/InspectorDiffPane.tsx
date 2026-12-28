@@ -12,6 +12,8 @@ import {
   RefreshCw,
 } from "lucide-react";
 import {
+  discardWorktreeFilesApi,
+  dispatchWorktreeGitChanged,
   hubFetch,
   type ProjectSummary,
   type SessionSummary,
@@ -36,6 +38,7 @@ import {
   DiffCommitLogDrawer,
   formatRelativeCommitTime,
 } from "./DiffCommitLogDrawer.js";
+import { InspectorGitShipBar } from "./InspectorGitShipBar.js";
 import { getPathBasename, type CheckpointItem, type InspectorDiffMode } from "./helpers.js";
 
 const CUSTOM_REF_SENTINEL = "__nous_custom_ref__";
@@ -383,6 +386,7 @@ export function InspectorDiffPane({
   const [rollingBack, setRollingBack] = useState(false);
   const [worktreeStatus, setWorktreeStatus] = useState<WorktreeStatus | null>(null);
   const [stagingPaths, setStagingPaths] = useState<Set<string>>(() => new Set());
+  const [discardingPaths, setDiscardingPaths] = useState<Set<string>>(() => new Set());
   const [commits, setCommits] = useState<WorktreeCommitEntry[]>([]);
   const [commitsTotalAhead, setCommitsTotalAhead] = useState(0);
   const [commitsBaseRef, setCommitsBaseRef] = useState<string | undefined>(undefined);
@@ -653,7 +657,7 @@ export function InspectorDiffPane({
     async (nodeIdArg: string, worktreePathArg: string, baseRef?: string) => {
       const seq = ++statusReqSeqRef.current;
       try {
-        const qs = new URLSearchParams({ worktreePath: worktreePathArg });
+        const qs = new URLSearchParams({ worktreePath: worktreePathArg, includeRefs: "1" });
         if (baseRef && baseRef !== "HEAD") qs.set("baseRef", baseRef);
         const res = await hubFetch<WorktreeStatus>(
           hubUrl,
@@ -1029,6 +1033,7 @@ export function InspectorDiffPane({
         if (session?.id) {
           void loadSessionWorkspaces(session.id);
         }
+        dispatchWorktreeGitChanged({ nodeId: targetNodeId, worktreePath: targetWorktreePath });
       } catch (err) {
         toast.error(
           err instanceof Error
@@ -1069,6 +1074,69 @@ export function InspectorDiffPane({
       onToggleFile: handleToggleStageFile,
     };
   }, [diffMode, handleToggleStageFile, stagingPaths, targetNodeId, targetWorktreePath, worktreeStatus]);
+
+  const handleDiscardFile = useCallback(
+    async (filePath: string, opts: { isUntracked: boolean }) => {
+      if (!targetNodeId || !targetWorktreePath) return;
+      setDiscardingPaths((prev) => {
+        const next = new Set(prev);
+        next.add(filePath);
+        return next;
+      });
+      try {
+        const res = await discardWorktreeFilesApi(hubUrl, targetNodeId, {
+          worktreePath: targetWorktreePath,
+          paths: [filePath],
+          includeUntracked: opts.isUntracked,
+        });
+        toast.success(`已放弃 ${filePath}（安全快照已保存：${res.safetyCheckpointRef}）`);
+        void loadWorktreeStatus(targetNodeId, targetWorktreePath, activeBaseRef);
+        if (diffMode === "working_tree" || diffMode === "staged") {
+          void loadLiveWorktreeDiff(targetNodeId, targetWorktreePath, diffMode, activeBaseRef, {
+            silent: true,
+            sessionId: session?.id ?? null,
+          });
+        }
+        if (session?.id) {
+          void loadSessionWorkspaces(session.id);
+        }
+        dispatchWorktreeGitChanged({ nodeId: targetNodeId, worktreePath: targetWorktreePath });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `放弃 ${filePath} 修改失败`);
+      } finally {
+        setDiscardingPaths((prev) => {
+          if (!prev.has(filePath)) return prev;
+          const next = new Set(prev);
+          next.delete(filePath);
+          return next;
+        });
+      }
+    },
+    [
+      activeBaseRef,
+      diffMode,
+      hubUrl,
+      loadLiveWorktreeDiff,
+      loadSessionWorkspaces,
+      loadWorktreeStatus,
+      session?.id,
+      targetNodeId,
+      targetWorktreePath,
+    ],
+  );
+
+  const fileDiscardAction = useMemo(() => {
+    if ((diffMode !== "working_tree" && diffMode !== "staged") || !targetNodeId || !targetWorktreePath) {
+      return null;
+    }
+    return {
+      canDiscardFile: () => true,
+      isUntrackedFile: (filePath: string) =>
+        Boolean(worktreeStatus?.files.find((f) => f.path === filePath)?.untracked),
+      busyPaths: discardingPaths,
+      onDiscardFile: handleDiscardFile,
+    };
+  }, [diffMode, discardingPaths, handleDiscardFile, targetNodeId, targetWorktreePath, worktreeStatus]);
 
   const prepFileLists = useMemo(() => {
     const stagedFiles: string[] = [];
@@ -1788,6 +1856,20 @@ export function InspectorDiffPane({
             )}
           </div>
 
+          <InspectorGitShipBar
+            hubUrl={hubUrl}
+            nodeId={targetNodeId}
+            worktreePath={targetWorktreePath}
+            sessionId={reviewSessionId}
+            repoName={activeWorkspace?.repoName}
+            branchName={liveBranchName}
+            baseRef={activeBaseRef}
+            worktreeStatus={worktreeStatus}
+            availableBranches={activeWorkspace?.availableBaseRefs ?? worktreeStatus?.availableBaseRefs}
+            recentCommits={commits}
+            onGitMutated={handleManualRefreshDiff}
+          />
+
           {diffMode === "commits" && (
             <>
               <DiffCommitLogDrawer
@@ -1872,6 +1954,7 @@ export function InspectorDiffPane({
               reviewContextLabel={reviewContextLabel}
               reviewBranchName={liveBranchName}
               fileStageAction={fileStageAction}
+              fileDiscardAction={fileDiscardAction}
               onSendReviewComments={reviewSessionId ? onSendReviewComments : undefined}
             />
           </div>

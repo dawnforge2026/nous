@@ -3,7 +3,13 @@ import {
   pruneOrphanCheckpoints,
 } from "@nous/node-agent";
 import { RollbackSessionRequestSchema, type RollbackSessionRequest } from "@nous/protocol";
-import { parseNonNegativeIntOption, printOut, splitCsv, type CliContext } from "../cli-helpers.js";
+import {
+  parseNonNegativeIntOption,
+  printOut,
+  resolveOnlineNodeId,
+  splitCsv,
+  type CliContext,
+} from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profiles.js";
 
 export function registerGitPtyCommands(ctx: CliContext): void {
@@ -251,6 +257,123 @@ export function registerGitPtyCommands(ctx: CliContext): void {
           }),
         }),
         g.json,
+      );
+    });
+  wtCmd
+    .command("commit")
+    .description("Create a safe Git commit in a worktree (enforces Git hooks; never passes --no-verify)")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .requiredOption("-m, --message <message>", "Non-empty commit message")
+    .option("--stage-all", "Stage all tracked and non-sensitive untracked changes before committing", false)
+    .option("--json", "Output JSON", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/commit`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(String(opts.worktree)),
+            message: String(opts.message),
+            ...(opts.stageAll ? { stageAll: true } : {}),
+          }),
+        }),
+        Boolean(opts.json || g.json),
+      );
+    });
+  wtCmd
+    .command("discard")
+    .description("Safely discard worktree file edits after capturing a recoverable Hidden Git Ref safety checkpoint")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .requiredOption("--paths <csv>", "Comma-separated worktree-relative file paths to discard")
+    .option("--include-untracked", "Also remove specified untracked files after saving safety checkpoint", false)
+    .option("--json", "Output JSON", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      const paths = String(opts.paths)
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/discard`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(String(opts.worktree)),
+            paths,
+            ...(opts.includeUntracked ? { includeUntracked: true } : {}),
+          }),
+        }),
+        Boolean(opts.json || g.json),
+      );
+    });
+  wtCmd
+    .command("checkout")
+    .description("Switch to an existing branch or create and check out a new branch in a worktree")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .requiredOption("--branch <branch>", "Branch name to switch to or create")
+    .option("-b, --create", "Create a new branch before checking out", false)
+    .option("--base <ref>", "Optional base ref when creating a new branch")
+    .option("--json", "Output JSON", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/checkout`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(String(opts.worktree)),
+            branch: String(opts.branch).trim(),
+            ...(opts.create ? { create: true } : {}),
+            ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
+          }),
+        }),
+        Boolean(opts.json || g.json),
+      );
+    });
+  wtCmd
+    .command("push")
+    .description("Safely push a worktree branch to a remote (force push is strictly forbidden)")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--remote <remote>", "Git remote name", "origin")
+    .option("--branch <branch>", "Optional branch name (defaults to current branch)")
+    .option("-u, --set-upstream", "Set upstream tracking reference (-u)", false)
+    .option("--json", "Output JSON", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/push`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(String(opts.worktree)),
+            remote: String(opts.remote || "origin").trim(),
+            ...(opts.branch ? { branch: String(opts.branch).trim() } : {}),
+            ...(opts.setUpstream ? { setUpstream: true } : {}),
+          }),
+        }),
+        Boolean(opts.json || g.json),
+      );
+    });
+  wtCmd
+    .command("pr-status")
+    .description("Non-blocking read-only probe for the current branch's GitHub PR status via gh")
+    .option("--node <nodeId>", "Target node ID (auto-resolved when a single online node exists)")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--json", "Output JSON", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const nodeId = await resolveOnlineNodeId(hubApi, opts.node);
+      const qs = new URLSearchParams({
+        worktreePath: normalizeRemotePathInput(String(opts.worktree)),
+      }).toString();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(nodeId)}/worktrees/pr-status?${qs}`),
+        Boolean(opts.json || g.json),
       );
     });
   wtCmd

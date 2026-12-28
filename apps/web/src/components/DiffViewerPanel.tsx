@@ -30,6 +30,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Undo2,
   WrapText,
   X,
 } from "lucide-react";
@@ -558,6 +559,13 @@ export interface DiffViewerPanelProps {
     busyPaths?: ReadonlySet<string>;
     onToggleFile: (filePath: string, action: "stage" | "unstage") => Promise<void> | void;
   } | null;
+  /** Optional per-file safe Discard action (captures recoverable safety checkpoint first). */
+  fileDiscardAction?: {
+    canDiscardFile: (filePath: string) => boolean;
+    isUntrackedFile?: (filePath: string) => boolean;
+    busyPaths?: ReadonlySet<string>;
+    onDiscardFile: (filePath: string, opts: { isUntracked: boolean }) => Promise<void> | void;
+  } | null;
   /** Dispatches formatted Markdown review comments to the active Agent session; resolves `true` on success. */
   onSendReviewComments?: (payload: {
     markdown: string;
@@ -587,6 +595,7 @@ export function DiffViewerPanel({
   reviewContextLabel,
   reviewBranchName = null,
   fileStageAction = null,
+  fileDiscardAction = null,
   onSendReviewComments,
 }: DiffViewerPanelProps) {
   const confirm = useConfirm();
@@ -1542,6 +1551,47 @@ export function DiffViewerPanel({
                           <Minus size={11} />
                         )}
                         <span>{stageAction === "stage" ? "暂存" : "取消暂存"}</span>
+                      </button>
+                    );
+                  })()}
+
+                  {(() => {
+                    if (!fileDiscardAction || !fileDiscardAction.canDiscardFile(file.fileName)) {
+                      return null;
+                    }
+                    const discardBusy = Boolean(fileDiscardAction.busyPaths?.has(file.fileName));
+                    const isUntracked = Boolean(fileDiscardAction.isUntrackedFile?.(file.fileName));
+                    return (
+                      <button
+                        type="button"
+                        data-testid="diff-discard-file-btn"
+                        data-file-path={file.fileName}
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        disabled={discardBusy}
+                        aria-label={`放弃修改 ${file.fileName}`}
+                        title={`放弃修改 ${file.fileName}（放弃前自动保存可恢复安全快照）`}
+                        style={{ color: "var(--status-danger)", padding: "0 5px" }}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          const ok = await confirm({
+                            title: `放弃 ${file.fileName} 的修改？`,
+                            description: isUntracked
+                              ? `将移除未跟踪文件 ${file.fileName}。系统会先自动保存一条可恢复的 Hidden Git Ref 安全快照，确认后再执行删除。`
+                              : `将丢弃 ${file.fileName} 在工作区与暂存区的全部未提交修改。系统会先自动保存一条可恢复的 Hidden Git Ref 安全快照，确认后再恢复到 HEAD。`,
+                            detail: file.fileName,
+                            confirmLabel: "确认放弃",
+                            cancelLabel: "取消",
+                            variant: "danger",
+                          });
+                          if (!ok) return;
+                          await fileDiscardAction.onDiscardFile(file.fileName, { isUntracked });
+                        }}
+                      >
+                        {discardBusy ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : (
+                          <Undo2 size={11} />
+                        )}
                       </button>
                     );
                   })()}
