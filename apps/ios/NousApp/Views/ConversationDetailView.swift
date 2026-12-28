@@ -4180,6 +4180,14 @@ private struct NativeSlashCommandsSheet: View {
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
                                 .background(NousTheme.accentSoft, in: Capsule())
+                            if capabilities.isFallbackSource {
+                                Text(L10n.t("Baseline", "基线"))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(NousTheme.inkTertiary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(NousTheme.surfaceSubtle, in: Capsule())
+                            }
                         }
                     }
                 }

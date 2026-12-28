@@ -59,8 +59,8 @@ interface HubAuthLike {
   signChallenge(nonce: string, nodeId: string, privateKeyPem: string): string;
 }
 
-describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix Chip, Shift+Tab Plan & /compact", () => {
-  it("exercises 3-section `/` picker, `[ ⚡ /goal ]` prefix chip, Shift+Tab Plan toggle, L0 Mode Guard, Extra ConfigOptions, and `/compact` water-level update against live Hub", async () => {
+describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Pure Plan Toggle, Fallback->Live & /compact", () => {
+  it("exercises cold fallback catalogs (Codex & Claude), live WS upgrade, pure Plan toggle + Shift+Tab (zero permission-mode clutter), `[ ⚡ /goal ]` chip, Extra ConfigOptions, and `/compact` water-level update against live Hub", async () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDistDir = resolve(here, "..", "dist");
     const hubDistEntry = resolve(here, "..", "..", "hub", "dist", "hub-server.js");
@@ -149,6 +149,7 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
 
     const capabilitiesSnapshot = {
       provider: "claude-acp",
+      source: "live",
       availableCommands: [
         {
           name: "plan",
@@ -275,7 +276,7 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
                 publicKey: publicKeyPem,
                 challengeSignature: sig,
                 capabilities: {
-                  acpProviders: ["claude-acp"],
+                  acpProviders: ["claude-acp", "codex-acp"],
                   herdrCore: false,
                   agentBrowser: false,
                   osSandbox: "none",
@@ -425,7 +426,17 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
       permissionPolicy: "L1",
       homeDir: tmpWorkDir,
     });
+    const codexBot = hub.orchestrator.createBot({
+      name: "Codex Bot",
+      defaultNodeId: "node-e2e-native",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      defaultEffort: "medium",
+      permissionPolicy: "L1",
+      homeDir: tmpWorkDir,
+    });
     const session = hub.orchestrator.createSession({ botId: bot.id });
+    const codexSession = hub.orchestrator.createSession({ botId: codexBot.id });
     // Seed initial context tokens (150k / 200k = 75%) & nativeSessionRef so mode/config RPCs run live
     hub.coreDb.db
       .prepare(
@@ -434,22 +445,6 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
          WHERE id = ?`,
       )
       .run("native_ref_e2e", 200_000, 150_000, 150_000, session.id);
-
-    // Push initial native capabilities snapshot via session.native_meta
-    nodeWs.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        priority: "normal",
-        method: "session.native_meta",
-        params: {
-          nodeId: "node-e2e-native",
-          sessionId: session.id,
-          nativeSessionRef: "native_ref_e2e",
-          snapshot: capabilitiesSnapshot,
-        },
-      }),
-    );
-    await new Promise((r) => setTimeout(r, 80));
 
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
     cleanupCallbacks.push(() => context.close());
@@ -470,6 +465,23 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
+    // 0a. Cold Codex session BEFORE any live probe -> static fallback catalog works immediately with `基线` badge
+    await page.goto(`${crossOriginWebUrl}/#/session/${encodeURIComponent(codexSession.id)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    const codexPrompt = page.locator("#turn-prompt-input");
+    await codexPrompt.waitFor({ state: "visible", timeout: 15_000 });
+    await page.getByTestId("composer-plan-toggle").waitFor({ state: "visible", timeout: 10_000 });
+    await codexPrompt.click();
+    await codexPrompt.fill("/");
+    await page.getByTestId("slash-section-native").waitFor({ state: "visible", timeout: 5_000 });
+    expect((await page.getByTestId("slash-picker-provider-badge").textContent())?.trim()).toBe("Codex");
+    await page.getByTestId("slash-picker-fallback-badge").waitFor({ state: "visible" });
+    await page.getByTestId("native-slash-option-review").waitFor({ state: "visible" });
+    await page.getByTestId("native-slash-option-review-branch").waitFor({ state: "visible" });
+    await page.getByTestId("native-slash-option-status").waitFor({ state: "visible" });
+
+    // 0b. Cold Claude session BEFORE live WS snapshot -> fallback renders `/batch`, `/loop`, `Fast`/`Ultracode` + `基线`
     await page.goto(`${crossOriginWebUrl}/#/session/${encodeURIComponent(session.id)}`, {
       waitUntil: "domcontentloaded",
     });
@@ -477,16 +489,51 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
     const promptInput = page.locator("#turn-prompt-input");
     await promptInput.waitFor({ state: "visible", timeout: 15_000 });
 
-    // 1. Mode Capsule appears automatically from native capabilities
-    const modeTrigger = page.getByTestId("composer-mode-trigger");
-    await modeTrigger.waitFor({ state: "visible", timeout: 10_000 });
-    expect((await modeTrigger.textContent())?.trim()).toBe("Default");
+    // Pure Plan Toggle Pill appears immediately from fallback; permission-shadowed CLI modes NEVER appear!
+    const planToggle = page.getByTestId("composer-plan-toggle");
+    await planToggle.waitFor({ state: "visible", timeout: 10_000 });
+    expect((await planToggle.textContent())?.trim()).toBe("Plan");
+    expect(await planToggle.getAttribute("data-active")).toBe("false");
+    expect(await page.getByTestId("composer-mode-trigger").count()).toBe(0);
 
-    // 2. Typing `/` opens 3-section picker (Native + Nous + Templates), hides Tier 3 skills & Tier 4 blocked
     await promptInput.click();
     await promptInput.fill("/");
     const picker = page.getByTestId("prompt-template-picker");
     await picker.waitFor({ state: "visible", timeout: 5_000 });
+    await page.getByTestId("slash-section-native").waitFor({ state: "visible" });
+    expect((await page.getByTestId("slash-picker-provider-badge").textContent())?.trim()).toBe("Claude");
+    await page.getByTestId("slash-picker-fallback-badge").waitFor({ state: "visible" });
+    await page.getByTestId("native-slash-option-batch").waitFor({ state: "visible" });
+    await page.getByTestId("native-slash-option-loop").waitFor({ state: "visible" });
+
+    // Verify cold Claude fallback also exposes Fast & Ultracode inside Model·Effort popover
+    await page.keyboard.press("Escape");
+    await promptInput.fill("");
+    await page.getByTestId("composer-model-effort-trigger").click();
+    await page.getByTestId("composer-extra-config-row-fast").waitFor({ state: "visible" });
+    await page.getByTestId("composer-extra-config-row-ultracode").waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+
+    // 1. Live WS `session.native_meta` upgrades `source: "fallback"` -> `source: "live"` seamlessly (`基线` badge vanishes!)
+    nodeWs.send(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: "node-e2e-native",
+          sessionId: session.id,
+          nativeSessionRef: "native_ref_e2e",
+          snapshot: capabilitiesSnapshot,
+        },
+      }),
+    );
+
+    // 2. Typing `/` now reflects live snapshot (3 sections, NO `基线` badge, Tier 3 skills & Tier 4 blocked hidden)
+    await promptInput.click();
+    await promptInput.fill("/");
+    await picker.waitFor({ state: "visible", timeout: 5_000 });
+    await page.getByTestId("slash-picker-fallback-badge").waitFor({ state: "hidden", timeout: 8_000 });
     await page.getByTestId("slash-section-native").waitFor({ state: "visible" });
     await page.getByTestId("slash-section-nous").waitFor({ state: "visible" });
     expect((await page.getByTestId("slash-picker-provider-badge").textContent())?.trim()).toBe("Claude");
@@ -528,31 +575,32 @@ describe("@nous/web real-browser Playwright E2E: ACP Native Slash Picker, Prefix
     );
     expect(receivedPrompts).toContain("/goal Ship PR 2 cleanly");
 
-    // 4. `Shift+Tab` toggles default <-> plan live and shows Plan banner + calm accent border
-    await promptInput.click();
-    await promptInput.press("Shift+Tab");
+    // 4. Pure Plan Toggle Pill click & `Shift+Tab` cycle `default <-> plan` cleanly (zero permission-mode clutter!)
+    await planToggle.click();
     const planBanner = page.getByTestId("composer-plan-mode-banner");
     await planBanner.waitFor({ state: "visible", timeout: 10_000 });
     expect(await page.getByTestId("composer-card").getAttribute("data-plan-mode")).toBe("true");
-    expect((await modeTrigger.textContent())?.trim()).toBe("Plan");
+    expect(await planToggle.getAttribute("data-active")).toBe("true");
+    expect((await planToggle.textContent())?.trim()).toBe("Plan 已开");
     expect(receivedModes).toContain("plan");
 
-    // Clicking `[退出 Plan]` returns cleanly to Default
+    // `Shift+Tab` cycles Plan -> Default cleanly
+    await promptInput.click();
+    await promptInput.press("Shift+Tab");
+    await planBanner.waitFor({ state: "hidden", timeout: 10_000 });
+    expect(await planToggle.getAttribute("data-active")).toBe("false");
+    expect((await planToggle.textContent())?.trim()).toBe("Plan");
+
+    // `Shift+Tab` cycles Default -> Plan, and `[退出 Plan]` exits cleanly
+    await promptInput.press("Shift+Tab");
+    await planBanner.waitFor({ state: "visible", timeout: 10_000 });
     await page.getByTestId("composer-exit-plan-btn").click();
     await planBanner.waitFor({ state: "hidden", timeout: 10_000 });
-    expect((await modeTrigger.textContent())?.trim()).toBe("Default");
+    expect((await planToggle.textContent())?.trim()).toBe("Plan");
 
-    // 4b. L0 Read-Only policy disables write-capable modes (`acceptEdits`) in Mode dropdown with hint
-    await page.getByTestId("composer-permission-trigger").click();
-    await page.getByText("L0 只读 · 禁止写文件与执行命令").click();
-    await modeTrigger.click();
-    const writeModeItem = page.getByTestId("composer-mode-option-acceptEdits");
-    await writeModeItem.waitFor({ state: "visible" });
-    expect(await writeModeItem.getAttribute("data-blocked-l0")).toBe("true");
-    expect((await writeModeItem.textContent()) ?? "").toContain("受 L0 只读策略限制");
-    await page.keyboard.press("Escape");
-    await page.getByTestId("composer-permission-trigger").click();
-    await page.getByText("L1 自动 · 常规读写自动放行，L2 高危需审批").click();
+    // Confirm permission-shadowed modes (Default / Accept Edits / Auto / Bypass) are NEVER shown in toolbar
+    expect(await page.getByTestId("composer-mode-trigger").count()).toBe(0);
+    expect(await page.getByTestId("composer-custom-mode-trigger").count()).toBe(0);
 
     // 5. Extra ConfigOptions (`Fast mode`) inside existing Model · Effort popover + subtle ⚡ badge
     await page.getByTestId("composer-model-effort-trigger").click();

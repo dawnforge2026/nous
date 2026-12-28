@@ -7,6 +7,7 @@ import {
   triggerSessionCompact,
   type ProviderExtraConfigOption,
   type ProviderMode,
+  type ProviderModeSemantic,
   type ProviderNativeCapabilitiesSnapshot,
   type SessionNativeGoalState,
   type SessionSummary,
@@ -78,6 +79,59 @@ export function matchesNativeMetaEvent(
     return true;
   }
   return false;
+}
+
+/**
+ * Returns true for CLI permission-tier modes (`default`, `accept_edits`, `auto`, `bypass`)
+ * that are shadowed by Nous's own L0/L1/L2 permission control plane, so UI controls never
+ * render redundant/conflicting permission choices alongside L0/L1/L2.
+ */
+export function isPermissionShadowedModeSemantic(semantic: ProviderModeSemantic): boolean {
+  return (
+    semantic === "default" ||
+    semantic === "accept_edits" ||
+    semantic === "auto" ||
+    semantic === "bypass"
+  );
+}
+
+/**
+ * Extracts only non-permission, non-plan custom workflow modes (`semantic === "custom"`).
+ */
+export function getCustomWorkflowModes(modes: readonly ProviderMode[]): ProviderMode[] {
+  return modes.filter((m) => !isPermissionShadowedModeSemantic(m.semantic) && m.semantic === "custom");
+}
+
+/**
+ * Merges an incoming WS `session_native_meta` snapshot into local state, ensuring that
+ * a `"live"` snapshot cleanly upgrades & replaces a prior `"fallback"` baseline catalog.
+ */
+export function mergeLiveNativeSnapshot(
+  prev: ProviderNativeCapabilitiesSnapshot | null,
+  incoming: ProviderNativeCapabilitiesSnapshot,
+): ProviderNativeCapabilitiesSnapshot {
+  const incomingSource = incoming.source ?? "live";
+  if (!prev) {
+    return { ...incoming, source: incomingSource };
+  }
+  const upgradingFromFallback = prev.source === "fallback" && incomingSource === "live";
+  return {
+    ...prev,
+    ...incoming,
+    source: incomingSource,
+    availableCommands:
+      upgradingFromFallback || incoming.availableCommands.length > 0
+        ? incoming.availableCommands
+        : prev.availableCommands,
+    availableModes:
+      upgradingFromFallback || incoming.availableModes.length > 0
+        ? incoming.availableModes
+        : prev.availableModes,
+    extraConfigOptions:
+      upgradingFromFallback || incoming.extraConfigOptions.length > 0
+        ? incoming.extraConfigOptions
+        : prev.extraConfigOptions,
+  };
 }
 
 export function resolveCurrentProviderMode(
@@ -248,26 +302,7 @@ export function useSessionNativeCapabilities({
         provider: sessionRef.current.provider,
       };
       if (!matchesNativeMetaEvent(detail, curSession)) return;
-      setSnapshot((prev) => {
-        const incoming = detail.snapshot;
-        if (!prev) return incoming;
-        return {
-          ...prev,
-          ...incoming,
-          availableCommands:
-            incoming.availableCommands.length > 0
-              ? incoming.availableCommands
-              : prev.availableCommands,
-          availableModes:
-            incoming.availableModes.length > 0
-              ? incoming.availableModes
-              : prev.availableModes,
-          extraConfigOptions:
-            incoming.extraConfigOptions.length > 0
-              ? incoming.extraConfigOptions
-              : prev.extraConfigOptions,
-        };
-      });
+      setSnapshot((prev) => mergeLiveNativeSnapshot(prev, detail.snapshot));
     };
 
     const onCompactionUpdate = (evt: Event) => {

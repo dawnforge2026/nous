@@ -24,9 +24,12 @@ import {
 import { SLASH_COMMANDS } from "./components/conversation/helpers.js";
 import {
   formatProviderShortBadge,
+  getCustomWorkflowModes,
   hasActiveExtraConfigOption,
   isActiveGoalState,
+  isPermissionShadowedModeSemantic,
   matchesNativeMetaEvent,
+  mergeLiveNativeSnapshot,
   resolveEffortChoices,
   resolveTogglePlanModeId,
 } from "./components/conversation/useSessionNativeCapabilities.js";
@@ -112,6 +115,7 @@ function makeCapabilities(
 ): ProviderNativeCapabilitiesSnapshot {
   return {
     provider: "claude-acp",
+    source: "live",
     availableCommands: CLAUDE_NATIVE_COMMANDS,
     availableModes: [
       { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
@@ -254,6 +258,7 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         entries: emptyEntries,
         activeIdx: 0,
         providerBadge: formatProviderShortBadge("claude-acp"),
+        capabilitiesSource: "fallback",
         onChangeActiveIdx: () => undefined,
         onSelectEntry: () => undefined,
         onOpenManager: () => undefined,
@@ -263,6 +268,8 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(htmlEmpty).toContain("slash-section-native");
     expect(htmlEmpty).toContain("⚡ 原生指令");
     expect(htmlEmpty).toContain("Claude");
+    expect(htmlEmpty).toContain('data-testid="slash-picker-fallback-badge"');
+    expect(htmlEmpty).toContain("基线");
     expect(htmlEmpty).toContain("🧭 Nous 快捷动作");
     expect(htmlEmpty).toContain("📄 提示词模板");
     expect(htmlEmpty).toContain("切模式");
@@ -270,6 +277,23 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(htmlEmpty).toContain("&lt;参数&gt;");
     expect(htmlEmpty).not.toContain("slash-section-cli-skills");
     expect(htmlEmpty).not.toContain("logout");
+
+    // Once source upgrades to "live", the muted "基线" cue vanishes automatically
+    const htmlLive = renderToStaticMarkup(
+      createElement(PromptTemplatePicker, {
+        open: true,
+        mode: "slash",
+        entries: emptyEntries,
+        activeIdx: 0,
+        providerBadge: formatProviderShortBadge("claude-acp"),
+        capabilitiesSource: "live",
+        onChangeActiveIdx: () => undefined,
+        onSelectEntry: () => undefined,
+        onOpenManager: () => undefined,
+        onClose: () => undefined,
+      }),
+    );
+    expect(htmlLive).not.toContain('data-testid="slash-picker-fallback-badge"');
 
     const skillEntries = buildSlashPickerEntries({
       templates: SAMPLE_TEMPLATES,
@@ -326,9 +350,33 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(formatProviderShortBadge("claude-acp")).toBe("Claude");
     expect(isActiveGoalState({ objective: "Fix tests", status: "running" })).toBe(true);
     expect(isActiveGoalState({ objective: "Fix tests", status: "completed" })).toBe(false);
+
+    // Permission-shadowed mode filtering & fallback -> live snapshot upgrade
+    expect(isPermissionShadowedModeSemantic("default")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("accept_edits")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("auto")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("bypass")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("plan")).toBe(false);
+    expect(isPermissionShadowedModeSemantic("custom")).toBe(false);
+    expect(getCustomWorkflowModes(caps.availableModes)).toEqual([]);
+    expect(
+      getCustomWorkflowModes([
+        ...caps.availableModes,
+        { id: "architect", name: "Architect", semantic: "custom", requiresWritePermission: false },
+      ]).map((m) => m.id),
+    ).toEqual(["architect"]);
+
+    const fallbackSnap = makeCapabilities({ source: "fallback" });
+    const liveSnap = makeCapabilities({
+      source: "live",
+      availableCommands: [CLAUDE_NATIVE_COMMANDS[0]!],
+    });
+    const merged = mergeLiveNativeSnapshot(fallbackSnap, liveSnap);
+    expect(merged.source).toBe("live");
+    expect(merged.availableCommands.map((c) => c.name)).toEqual(["plan"]);
   });
 
-  it("renders Composer Mode Capsule, Plan Banner, Highlighted Prefix Chip, Extra Config Badge & Compacting Banner", () => {
+  it("renders pure Plan Toggle Pill (hiding permission-shadowed CLI modes), Plan Banner, Prefix Chip, Extra Config Badge & Compacting Banner", () => {
     const capsPlan = makeCapabilities({ currentModeId: "plan" });
     const goalCmd = CLAUDE_NATIVE_COMMANDS.find((c) => c.name === "goal")!;
     const html = renderToStaticMarkup(
@@ -374,14 +422,21 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     expect(html).toContain('data-plan-mode="true"');
     expect(html).toContain('data-testid="composer-native-command-chip"');
     expect(html).toContain("⚡ /goal");
-    expect(html).toContain('data-testid="composer-mode-trigger"');
+    expect(html).toContain('data-testid="composer-plan-toggle"');
+    expect(html).toContain('data-active="true"');
+    expect(html).toContain("Plan 已开");
     expect(html).toContain('data-testid="composer-extra-config-active-badge"');
-    // Mode capsule sits cleanly to the left of permission trigger
-    expect(html.indexOf('data-testid="composer-mode-trigger"')).toBeLessThan(
+    // Permission-shadowed CLI modes MUST NEVER render in composer toolbar
+    expect(html).not.toContain('data-testid="composer-mode-trigger"');
+    expect(html).not.toContain('data-testid="composer-custom-mode-trigger"');
+    expect(html).not.toContain("Accept Edits");
+    expect(html).not.toContain("Bypass");
+    // Pure Plan toggle sits cleanly to the left of permission trigger
+    expect(html.indexOf('data-testid="composer-plan-toggle"')).toBeLessThan(
       html.indexOf('data-testid="composer-permission-trigger"'),
     );
 
-    // When availableModes is empty, Mode capsule is NOT rendered (zero toolbar clutter)
+    // When availableModes is empty, neither Plan toggle nor custom dropdown is rendered
     const htmlNoModes = renderToStaticMarkup(
       createElement(ConversationComposer, {
         session: makeSession({ currentModeId: null }),
@@ -418,10 +473,56 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         onSendOrSteer: async () => undefined,
       }),
     );
+    expect(htmlNoModes).not.toContain('data-testid="composer-plan-toggle"');
     expect(htmlNoModes).not.toContain('data-testid="composer-mode-trigger"');
     expect(htmlNoModes).not.toContain('data-testid="composer-extra-config-active-badge"');
     expect(htmlNoModes).toContain('data-testid="composer-compacting-banner"');
     expect(htmlNoModes).toContain("底层正在原地压缩上下文");
+
+    // When a provider advertises an orthogonal custom workflow mode, secondary dropdown renders
+    const htmlWithCustom = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({ currentModeId: "default" }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: { primary: [], others: [] },
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "Cmd+V",
+        nativeCapabilities: makeCapabilities({
+          availableModes: [
+            { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+            { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+            { id: "architect", name: "Architect", semantic: "custom", requiresWritePermission: false },
+          ],
+        }),
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+    expect(htmlWithCustom).toContain('data-testid="composer-plan-toggle"');
+    expect(htmlWithCustom).toContain('data-testid="composer-custom-mode-trigger"');
   });
 
   it("matches live session_native_meta events cleanly and routes them without WS refresh storms", () => {

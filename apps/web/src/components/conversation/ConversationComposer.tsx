@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Compass,
   EyeOff,
   FileCode2,
   Film,
@@ -54,6 +55,7 @@ import {
 } from "../../lib/api.js";
 import {
   formatProviderShortBadge,
+  getCustomWorkflowModes,
   hasActiveExtraConfigOption,
   resolveCurrentProviderMode,
   resolveEffortChoices,
@@ -507,6 +509,21 @@ export function ConversationComposer({
     () => availableModes.some((m) => m.semantic === "plan" || m.id.toLowerCase() === "plan"),
     [availableModes],
   );
+  const customWorkflowModes = useMemo(
+    () => getCustomWorkflowModes(availableModes),
+    [availableModes],
+  );
+  const activeCustomMode = useMemo(
+    () => (currentMode?.semantic === "custom" ? currentMode : null),
+    [currentMode],
+  );
+  const defaultFallbackModeId = useMemo(
+    () =>
+      availableModes.find((m) => m.semantic === "default")?.id ??
+      availableModes.find((m) => !m.requiresWritePermission && m.semantic !== "plan" && m.semantic !== "custom")?.id ??
+      "default",
+    [availableModes],
+  );
   const extraConfigOptions = nativeCapabilities?.extraConfigOptions ?? [];
   const activeExtraConfigBadge = useMemo(
     () => hasActiveExtraConfigOption(extraConfigOptions),
@@ -920,6 +937,7 @@ export function ConversationComposer({
           activeIdx={slashActiveIdx}
           onChangeActiveIdx={setSlashActiveIdx}
           providerBadge={providerShortBadge}
+          capabilitiesSource={nativeCapabilities?.source ?? null}
           searchQuery={templatePopoverQuery}
           onSearchQueryChange={setTemplatePopoverQuery}
           onSelectEntry={handleSelectSlashEntry}
@@ -1999,52 +2017,79 @@ export function ConversationComposer({
               </DropdownMenu.Root>
               )}
 
-              {/* Group 1b-2: Native Provider Mode Capsule (strictly shown only when provider advertises modes) */}
-              {availableModes.length > 0 && (
+              {/* Group 1b-2: Pure Plan Workflow Toggle Pill (permission-shadowed CLI modes never shown alongside L0/L1/L2) */}
+              {hasPlanMode && (
+                <button
+                  type="button"
+                  data-testid="composer-plan-toggle"
+                  data-active={isPlanMode ? "true" : "false"}
+                  aria-pressed={isPlanMode}
+                  disabled={switchingMode || isViewingOlderSegment}
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  title="规划模式：先出方案不直接改文件 (Shift+Tab)"
+                  onClick={() => void onTogglePlanMode?.()}
+                  style={{
+                    flexShrink: 0,
+                    gap: 4,
+                    ...(isPlanMode
+                      ? {
+                          color: "var(--accent-primary)",
+                          background: "color-mix(in srgb, var(--accent-primary) 12%, var(--bg-subtle))",
+                          borderColor: "color-mix(in srgb, var(--accent-primary) 42%, transparent)",
+                        }
+                      : {}),
+                  }}
+                >
+                  <Compass size={12} style={{ flexShrink: 0 }} />
+                  <span>{isPlanMode ? "Plan 已开" : "Plan"}</span>
+                </button>
+              )}
+
+              {/* Optional secondary dropdown ONLY when provider advertises orthogonal custom workflow modes */}
+              {customWorkflowModes.length > 0 && (
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger asChild>
                     <button
                       type="button"
-                      data-testid="composer-mode-trigger"
-                      data-mode-id={currentMode?.id ?? ""}
-                      data-mode-semantic={currentMode?.semantic ?? "default"}
+                      data-testid="composer-custom-mode-trigger"
+                      data-mode-id={activeCustomMode?.id ?? ""}
                       disabled={switchingMode || isViewingOlderSegment}
                       className="ui-btn ui-btn-ghost ui-btn-xs"
                       title={
-                        hasPlanMode
-                          ? `当前模式：${currentMode?.name ?? "Default"}（按 Shift+Tab 可快速切换 Plan 模式）`
-                          : `当前模式：${currentMode?.name ?? "Default"}`
+                        activeCustomMode
+                          ? `自定义工作流模式：${activeCustomMode.name}`
+                          : `切换 ${providerShortBadge} 自定义工作流模式`
                       }
                       style={{
                         flexShrink: 0,
                         gap: 4,
-                        color: isPlanMode ? "var(--accent-primary)" : undefined,
+                        ...(activeCustomMode ? { color: "var(--accent-primary)" } : {}),
                       }}
                     >
-                      <span>{currentMode?.name ?? "Default"}</span>
+                      <span>{activeCustomMode?.name ?? "工作流"}</span>
                       <ChevronDown size={11} />
                     </button>
                   </DropdownMenu.Trigger>
                   <DropdownMenu.Portal>
                     <DropdownMenu.Content
                       className="radix-menu"
-                      data-testid="composer-mode-menu"
+                      data-testid="composer-custom-mode-menu"
                       side="top"
                       align="start"
                       sideOffset={6}
-                      style={{ minWidth: 240 }}
+                      style={{ minWidth: 220 }}
                     >
                       <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
-                        运行模式 ({providerShortBadge})
+                        自定义工作流模式 ({providerShortBadge})
                       </div>
-                      {availableModes.map((m) => {
-                        const isSelected = currentMode?.id === m.id;
+                      {customWorkflowModes.map((m) => {
+                        const isSelected = activeCustomMode?.id === m.id;
                         const blockedByL0 = permissionLevel === "L0" && m.requiresWritePermission;
                         return (
                           <DropdownMenu.Item
                             key={m.id}
                             disabled={blockedByL0}
-                            data-testid={`composer-mode-option-${m.id}`}
+                            data-testid={`composer-custom-mode-option-${m.id}`}
                             data-blocked-l0={blockedByL0 ? "true" : "false"}
                             className="radix-menu-item"
                             style={{
@@ -2076,6 +2121,21 @@ export function ConversationComposer({
                           </DropdownMenu.Item>
                         );
                       })}
+                      {activeCustomMode && (
+                        <DropdownMenu.Item
+                          data-testid="composer-custom-mode-exit"
+                          className="radix-menu-item"
+                          style={{
+                            marginTop: 4,
+                            borderTop: "1px solid var(--border-hairline)",
+                            color: "var(--text-muted)",
+                            fontSize: 11.5,
+                          }}
+                          onSelect={() => void onSetMode?.(defaultFallbackModeId)}
+                        >
+                          <span>退出 {activeCustomMode.name} 模式</span>
+                        </DropdownMenu.Item>
+                      )}
                     </DropdownMenu.Content>
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>

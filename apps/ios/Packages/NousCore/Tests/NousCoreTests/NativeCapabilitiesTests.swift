@@ -6,6 +6,7 @@ final class NativeCapabilitiesTests: XCTestCase {
         let json = """
         {
           "provider": "claude-acp",
+          "source": "fallback",
           "availableCommands": [
             {
               "name": "plan",
@@ -87,12 +88,45 @@ final class NativeCapabilitiesTests: XCTestCase {
         )
 
         XCTAssertEqual(snapshot.provider, "claude-acp")
+        XCTAssertEqual(snapshot.source, "fallback")
+        XCTAssertTrue(snapshot.isFallbackSource)
+        XCTAssertTrue(snapshot.hasPlanMode)
+        XCTAssertTrue(snapshot.customWorkflowModes.isEmpty)
+        XCTAssertTrue(ProviderModeSemantic.default.isPermissionShadowed)
+        XCTAssertTrue(ProviderModeSemantic.acceptEdits.isPermissionShadowed)
+        XCTAssertTrue(ProviderModeSemantic.auto.isPermissionShadowed)
+        XCTAssertTrue(ProviderModeSemantic.bypass.isPermissionShadowed)
+        XCTAssertFalse(ProviderModeSemantic.plan.isPermissionShadowed)
+        XCTAssertFalse(ProviderModeSemantic.custom.isPermissionShadowed)
         XCTAssertEqual(snapshot.providerShortBadge, "Claude")
         XCTAssertTrue(snapshot.supportsCompact)
         XCTAssertFalse(snapshot.isPlanMode)
         XCTAssertEqual(snapshot.togglePlanTargetModeId, "plan")
         XCTAssertTrue(snapshot.hasActiveExtraConfigOption)
         XCTAssertTrue(snapshot.goalState?.isActiveOrPaused == true)
+
+        // Live upgrade cleanly replaces fallback baseline source
+        let liveIncoming = ProviderNativeCapabilitiesSnapshot(
+            provider: "claude-acp",
+            source: "live",
+            availableCommands: [
+                ProviderSlashCommand(name: "plan", description: "Live Plan", tier: .workflow, action: .modeToggle, semanticTags: ["plan"], targetModeId: "plan")
+            ],
+            availableModes: [
+                ProviderMode(id: "default", name: "Default", semantic: .default, requiresWritePermission: false),
+                ProviderMode(id: "plan", name: "Plan", semantic: .plan, requiresWritePermission: false),
+                ProviderMode(id: "architect", name: "Architect", semantic: .custom, requiresWritePermission: false)
+            ],
+            currentModeId: "default",
+            extraConfigOptions: [],
+            supportsCompact: false,
+            updatedAt: 1798350001000
+        )
+        let upgraded = snapshot.merged(with: liveIncoming)
+        XCTAssertEqual(upgraded.source, "live")
+        XCTAssertFalse(upgraded.isFallbackSource)
+        XCTAssertEqual(upgraded.availableCommands.map(\.name), ["plan"])
+        XCTAssertEqual(upgraded.customWorkflowModes.map(\.id), ["architect"])
 
         // Empty query hides Tier 3 skills and Tier 4 blocked commands
         let emptyResult = snapshot.filteredCommands(query: "")

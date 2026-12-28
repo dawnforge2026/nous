@@ -11,7 +11,10 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import type { ProviderSlashCommand } from "../../lib/api.js";
+import type {
+  ProviderNativeCapabilitiesSource,
+  ProviderSlashCommand,
+} from "../../lib/api.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
   fetchPromptTemplates,
@@ -225,6 +228,7 @@ export interface PromptTemplatePickerProps {
   activeIdx: number;
   onChangeActiveIdx: (idx: number) => void;
   providerBadge?: string | null;
+  capabilitiesSource?: ProviderNativeCapabilitiesSource | null;
   searchQuery?: string;
   onSearchQueryChange?: (q: string) => void;
   onSelectEntry: (entry: SlashPickerEntry) => void;
@@ -239,6 +243,7 @@ export function PromptTemplatePicker({
   activeIdx,
   onChangeActiveIdx,
   providerBadge = null,
+  capabilitiesSource = null,
   searchQuery = "",
   onSearchQueryChange,
   onSelectEntry,
@@ -402,12 +407,30 @@ export function PromptTemplatePicker({
                       <span>⚡ 原生指令</span>
                     </span>
                     {providerBadge && (
-                      <span
-                        className="ui-badge mono"
-                        data-testid="slash-picker-provider-badge"
-                        style={{ fontSize: 9.5, padding: "0 5px", lineHeight: "16px" }}
-                      >
-                        {providerBadge}
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <span
+                          className="ui-badge mono"
+                          data-testid="slash-picker-provider-badge"
+                          style={{ fontSize: 9.5, padding: "0 5px", lineHeight: "16px" }}
+                        >
+                          {providerBadge}
+                        </span>
+                        {capabilitiesSource === "fallback" && (
+                          <span
+                            className="ui-badge"
+                            data-testid="slash-picker-fallback-badge"
+                            title="内置基线能力目录，节点实时探测到达后将自动刷新"
+                            style={{
+                              fontSize: 9.5,
+                              padding: "0 5px",
+                              lineHeight: "16px",
+                              color: "var(--text-faint)",
+                              opacity: 0.85,
+                            }}
+                          >
+                            基线
+                          </span>
+                        )}
                       </span>
                     )}
                   </div>

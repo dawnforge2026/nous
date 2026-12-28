@@ -6211,8 +6211,11 @@ export interface SessionNativeGoalState {
   updatedAt?: number;
 }
 
+export type ProviderNativeCapabilitiesSource = "live" | "fallback";
+
 export interface ProviderNativeCapabilitiesSnapshot {
   provider: string;
+  source?: ProviderNativeCapabilitiesSource;
   availableCommands: ProviderSlashCommand[];
   availableModes: ProviderMode[];
   currentModeId?: string | null;

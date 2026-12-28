@@ -72,6 +72,16 @@ public enum ProviderModeSemantic: String, Codable, Sendable, Equatable {
     case auto
     case bypass
     case custom
+
+    /// True for CLI permission-tier modes shadowed by Nous's L0/L1/L2 permission model.
+    public var isPermissionShadowed: Bool {
+        switch self {
+        case .default, .acceptEdits, .auto, .bypass:
+            return true
+        case .plan, .custom:
+            return false
+        }
+    }
 }
 
 public struct ProviderMode: Codable, Sendable, Equatable, Identifiable {
@@ -190,6 +200,7 @@ public struct SessionNativeGoalState: Codable, Sendable, Equatable {
 
 public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
     public let provider: String
+    public let source: String?
     public let availableCommands: [ProviderSlashCommand]
     public let availableModes: [ProviderMode]
     public var currentModeId: String?
@@ -200,6 +211,7 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
 
     public init(
         provider: String,
+        source: String? = "live",
         availableCommands: [ProviderSlashCommand] = [],
         availableModes: [ProviderMode] = [],
         currentModeId: String? = nil,
@@ -209,6 +221,7 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         updatedAt: Int64 = 0
     ) {
         self.provider = provider
+        self.source = source
         self.availableCommands = availableCommands
         self.availableModes = availableModes
         self.currentModeId = currentModeId
@@ -219,12 +232,13 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, availableCommands, availableModes, currentModeId, extraConfigOptions, supportsCompact, goalState, updatedAt
+        case provider, source, availableCommands, availableModes, currentModeId, extraConfigOptions, supportsCompact, goalState, updatedAt
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.provider = (try? c.decode(String.self, forKey: .provider)) ?? ""
+        self.source = try? c.decodeIfPresent(String.self, forKey: .source)
         self.availableCommands = (try? c.decode([ProviderSlashCommand].self, forKey: .availableCommands)) ?? []
         self.availableModes = (try? c.decode([ProviderMode].self, forKey: .availableModes)) ?? []
         self.currentModeId = try? c.decodeIfPresent(String.self, forKey: .currentModeId)
@@ -232,6 +246,25 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
         self.supportsCompact = (try? c.decode(Bool.self, forKey: .supportsCompact)) ?? false
         self.goalState = try? c.decodeIfPresent(SessionNativeGoalState.self, forKey: .goalState)
         self.updatedAt = (try? c.decode(Int64.self, forKey: .updatedAt)) ?? 0
+    }
+
+    public var isFallbackSource: Bool {
+        source?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "fallback"
+    }
+
+    public var hasPlanMode: Bool {
+        availableModes.contains(where: { $0.semantic == .plan || $0.id.lowercased() == "plan" })
+    }
+
+    /// Only orthogonal non-permission, non-plan workflow modes (`semantic == .custom`).
+    public var customWorkflowModes: [ProviderMode] {
+        availableModes.filter { !$0.semantic.isPermissionShadowed && $0.semantic == .custom }
+    }
+
+    public var defaultFallbackModeId: String {
+        availableModes.first(where: { $0.semantic == .default })?.id
+            ?? availableModes.first(where: { !$0.requiresWritePermission && $0.semantic != .plan && $0.semantic != .custom })?.id
+            ?? "default"
     }
 
     public var currentMode: ProviderMode? {
@@ -311,13 +344,16 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
     }
 
     public func merged(with incoming: ProviderNativeCapabilitiesSnapshot) -> ProviderNativeCapabilitiesSnapshot {
-        ProviderNativeCapabilitiesSnapshot(
+        let incomingSource = incoming.source ?? "live"
+        let upgradingFromFallback = isFallbackSource && incomingSource.lowercased() != "fallback"
+        return ProviderNativeCapabilitiesSnapshot(
             provider: incoming.provider.isEmpty ? provider : incoming.provider,
-            availableCommands: incoming.availableCommands.isEmpty ? availableCommands : incoming.availableCommands,
-            availableModes: incoming.availableModes.isEmpty ? availableModes : incoming.availableModes,
+            source: incomingSource,
+            availableCommands: (upgradingFromFallback || !incoming.availableCommands.isEmpty) ? incoming.availableCommands : availableCommands,
+            availableModes: (upgradingFromFallback || !incoming.availableModes.isEmpty) ? incoming.availableModes : availableModes,
             currentModeId: incoming.currentModeId ?? currentModeId,
-            extraConfigOptions: incoming.extraConfigOptions.isEmpty ? extraConfigOptions : incoming.extraConfigOptions,
-            supportsCompact: incoming.supportsCompact || supportsCompact,
+            extraConfigOptions: (upgradingFromFallback || !incoming.extraConfigOptions.isEmpty) ? incoming.extraConfigOptions : extraConfigOptions,
+            supportsCompact: upgradingFromFallback ? incoming.supportsCompact : (incoming.supportsCompact || supportsCompact),
             goalState: incoming.goalState ?? goalState,
             updatedAt: max(updatedAt, incoming.updatedAt)
         )
