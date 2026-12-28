@@ -31,6 +31,7 @@ import {
 import {
   MultiBotBroadcastModal,
   OPEN_BROADCAST_MODAL_EVENT,
+  type OpenBroadcastModalOptions,
 } from "../MultiBotBroadcastModal.js";
 
 export interface CockpitModalsProps {
@@ -107,10 +108,15 @@ function CockpitModalsInner({
 }: CockpitModalsProps) {
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const [broadcastOpen, setBroadcastOpen] = useState(false);
+  const [broadcastInitOpts, setBroadcastInitOpts] = useState<OpenBroadcastModalOptions | null>(null);
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
-    const onOpenBroadcast = () => setBroadcastOpen(true);
+    const onOpenBroadcast = (evt: Event) => {
+      const custom = evt as CustomEvent<OpenBroadcastModalOptions | undefined>;
+      setBroadcastInitOpts(custom.detail ?? null);
+      setBroadcastOpen(true);
+    };
     window.addEventListener(OPEN_BROADCAST_MODAL_EVENT, onOpenBroadcast);
     return () => window.removeEventListener(OPEN_BROADCAST_MODAL_EVENT, onOpenBroadcast);
   }, []);
@@ -307,11 +313,16 @@ function CockpitModalsInner({
       />
       <MultiBotBroadcastModal
         open={broadcastOpen}
-        onOpenChange={setBroadcastOpen}
+        onOpenChange={(next) => {
+          setBroadcastOpen(next);
+          if (!next) setBroadcastInitOpts(null);
+        }}
         hubUrl={hubUrl}
         bots={bots}
         nodes={nodes}
+        projects={projects}
         workstreams={workstreams}
+        initialOptions={broadcastInitOpts}
         onNavigateGuarded={onNavigateGuarded}
         onRefreshSessions={onRefreshSessions}
         onRefreshWorkstreams={onRefreshWorkstreams}

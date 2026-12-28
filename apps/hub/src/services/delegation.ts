@@ -411,6 +411,9 @@ export class DelegationService implements DelegationServiceFacade {
             worktreeId: provisioned.worktreeId,
             worktreePath: provisioned.worktreePath,
             branchName: provisioned.branchName,
+            ...(task.provider?.trim() ? { provider: task.provider.trim() } : {}),
+            ...(task.model?.trim() ? { model: task.model.trim() } : {}),
+            ...(task.effort ? { effort: task.effort } : {}),
           });
           createdNewSession = true;
         } catch (err) {
@@ -447,6 +450,9 @@ export class DelegationService implements DelegationServiceFacade {
           worktreeId: typeof task.worktreeId === "string" ? task.worktreeId : undefined,
           worktreePath: typeof task.worktreePath === "string" ? task.worktreePath : undefined,
           branchName: typeof task.branch === "string" ? task.branch : undefined,
+          ...(task.provider?.trim() ? { provider: task.provider.trim() } : {}),
+          ...(task.model?.trim() ? { model: task.model.trim() } : {}),
+          ...(task.effort ? { effort: task.effort } : {}),
         });
         createdNewSession = true;
         resolvedCwd =

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { redactSecrets } from "@nous/knowledge";
 import {
   DelegationWakePolicySchema,
+  EffortLevelSchema,
   ExternalDelegationCreateInputSchema,
   ExternalDelegationUpdateInputSchema,
   SessionContextModeSchema,
@@ -73,6 +74,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           baseRef: { type: "string" },
           worktreeId: { type: "string" },
           worktreePath: { type: "string" },
+          provider: { type: "string", description: "Optional provider override for the delegated child session" },
+          model: { type: "string", description: "Optional model override for the delegated child session" },
+          effort: { type: "string", enum: ["low", "medium", "high", "xhigh"], description: "Optional effort override" },
           useSandbox: { type: "boolean" },
           inheritedSoftGrants: {
             type: "array",
@@ -114,6 +118,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         baseRef: typeof args.baseRef === "string" ? args.baseRef : undefined,
         worktreeId: typeof args.worktreeId === "string" ? args.worktreeId : undefined,
         worktreePath: typeof args.worktreePath === "string" ? args.worktreePath : undefined,
+        provider: typeof args.provider === "string" ? args.provider : undefined,
+        model: typeof args.model === "string" ? args.model : undefined,
+        effort:
+          args.effort !== undefined ? EffortLevelSchema.parse(args.effort) : undefined,
         useSandbox: typeof args.useSandbox === "boolean" ? args.useSandbox : undefined,
         inheritedSoftGrants: Array.isArray(args.inheritedSoftGrants)
           ? args.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
@@ -197,6 +205,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
                 branch: { type: "string" },
                 baseRef: { type: "string" },
                 worktreePath: { type: "string" },
+                provider: { type: "string" },
+                model: { type: "string" },
+                effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
                 useSandbox: { type: "boolean" },
                 inheritedSoftGrants: {
                   type: "array",
@@ -255,6 +266,10 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
           baseRef: typeof obj.baseRef === "string" ? obj.baseRef : undefined,
           worktreeId: typeof obj.worktreeId === "string" ? obj.worktreeId : undefined,
           worktreePath: typeof obj.worktreePath === "string" ? obj.worktreePath : undefined,
+          provider: typeof obj.provider === "string" ? obj.provider : undefined,
+          model: typeof obj.model === "string" ? obj.model : undefined,
+          effort:
+            obj.effort !== undefined ? EffortLevelSchema.parse(obj.effort) : undefined,
           useSandbox: typeof obj.useSandbox === "boolean" ? obj.useSandbox : undefined,
           inheritedSoftGrants: Array.isArray(obj.inheritedSoftGrants)
             ? obj.inheritedSoftGrants.filter((x): x is string => typeof x === "string")
@@ -785,8 +800,46 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             type: "boolean",
             description: "Optional sandbox flag forwarded to the remote turn.",
           },
+          race: {
+            type: "object",
+            description:
+              "Optional Multi-Lane Race configuration to spawn a native 2..6 lane race directly on the peer Hub instead of a single remote session.",
+            properties: {
+              targets: {
+                type: "array",
+                minItems: 2,
+                maxItems: 6,
+                items: {
+                  type: "object",
+                  properties: {
+                    laneId: { type: "string" },
+                    label: { type: "string" },
+                    botId: { type: "string" },
+                    nodeId: { type: "string" },
+                    provider: { type: "string" },
+                    model: { type: "string" },
+                    effort: { type: "string", enum: ["low", "medium", "high", "xhigh"] },
+                    baseRef: { type: "string" },
+                  },
+                  required: ["botId"],
+                },
+              },
+              isolationMode: {
+                type: "string",
+                enum: ["auto_isolated", "cow_clone", "new_worktree", "shared_readonly"],
+              },
+              baseRef: { type: "string" },
+              blindMode: { type: "boolean" },
+              projectId: { type: "string" },
+              wakePolicy: {
+                type: "string",
+                enum: ["immediate", "wait_all", "wait_all_or_error"],
+              },
+            },
+            required: ["targets"],
+          },
         },
-        required: ["peerId", "targetBot", "prompt"],
+        required: ["peerId", "prompt"],
       },
     },
     async (args, toolCtx) => {
@@ -794,7 +847,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         callerSessionId: toolCtx.sessionId,
         input: {
           peerId: String(args.peerId ?? ""),
-          targetBot: String(args.targetBot ?? ""),
+          ...(typeof args.targetBot === "string" && args.targetBot.trim()
+            ? { targetBot: args.targetBot }
+            : {}),
           prompt: String(args.prompt ?? ""),
           ...(typeof args.title === "string" ? { title: args.title } : {}),
           ...(typeof args.cwd === "string" ? { cwd: args.cwd } : {}),
@@ -820,6 +875,9 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
             ? { summary: args.summary === null ? null : String(args.summary) }
             : {}),
           ...(typeof args.useSandbox === "boolean" ? { useSandbox: args.useSandbox } : {}),
+          ...(args.race && typeof args.race === "object"
+            ? { race: args.race as import("@nous/protocol").FederationRaceSpec }
+            : {}),
         },
       });
     },

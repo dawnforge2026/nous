@@ -794,6 +794,8 @@ export const SessionRecordSchema = z.object({
   rolledOverTo: z.string().nullable().optional(),
   forkedFromSessionId: z.string().nullable().optional(),
   forkedAtTurn: z.number().int().nonnegative().nullable().optional(),
+  raceId: z.string().nullable().optional(),
+  raceLaneId: z.string().nullable().optional(),
   latestPlan: SessionPlanSnapshotSchema.nullable().optional(),
   effectiveToolGroups: z.array(McpToolGroupSchema).nullable().optional(),
   archived: z.boolean(),

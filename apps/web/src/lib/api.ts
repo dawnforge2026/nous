@@ -373,6 +373,8 @@ export interface SessionSummary {
   delegationDepth?: number;
   forkedFromSessionId?: string | null;
   forkedAtTurn?: number | null;
+  raceId?: string | null;
+  raceLaneId?: string | null;
   title?: string | null;
   archived?: boolean;
   pinned?: boolean;
@@ -4026,18 +4028,108 @@ export interface SessionBroadcastModelOverride {
   effort?: "low" | "medium" | "high" | "xhigh";
 }
 
+export type SessionRaceIsolationMode =
+  | "auto_isolated"
+  | "cow_clone"
+  | "new_worktree"
+  | "shared_readonly";
+
+export type SessionRaceStatus = "running" | "completed" | "decided" | "archived";
+export type SessionRaceLaneStatus = "active" | "eliminated" | "winner" | "failed";
+
+export interface SessionRaceTargetPayload {
+  laneId?: string;
+  label?: string;
+  botId: string;
+  nodeId?: string;
+  provider?: string;
+  model?: string;
+  effort?: "low" | "medium" | "high" | "xhigh";
+  worktreeMode?: SessionRaceIsolationMode;
+  baseRef?: string;
+}
+
+export interface SessionRaceLaneRecord {
+  raceId: string;
+  laneId: string;
+  laneIndex: number;
+  label: string;
+  blindAlias: string;
+  botId: string;
+  botName?: string;
+  nodeId: string;
+  sessionId: string;
+  provider: string;
+  model: string;
+  effort: string;
+  worktreeId: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+  status: SessionRaceLaneStatus;
+  eliminatedAt: number | null;
+  eliminatedReason: string | null;
+  createdAt: number;
+  sessionStatus?: string;
+  derivedState?: SessionDerivedState;
+  turnCount?: number;
+  stepCount?: number;
+  elapsedMs?: number;
+  totalInputTokens?: number;
+  totalCachedTokens?: number;
+  totalOutputTokens?: number;
+  weightedCostUnits?: number;
+  pendingApprovalsCount?: number;
+  errorCount?: number;
+  filesChanged?: number | null;
+  additions?: number | null;
+  deletions?: number | null;
+  latestStepPreview?: string | null;
+  finalResponsePreview?: string | null;
+  lastMessagePreview?: string | null;
+}
+
+export interface SessionRaceRecord {
+  id: string;
+  title: string;
+  initialPrompt: string;
+  sourceSessionId: string | null;
+  sourceTurnIndex: number | null;
+  parentSessionId: string | null;
+  workstreamId: string | null;
+  projectId: string | null;
+  isolationMode: SessionRaceIsolationMode;
+  blindMode: boolean;
+  blindRevealedAt: number | null;
+  status: SessionRaceStatus;
+  winnerLaneId: string | null;
+  winnerSessionId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  lanes: SessionRaceLaneRecord[];
+  pendingApprovalsCount?: number;
+}
+
 export interface SessionBroadcastRequestPayload {
-  botIds: string[];
+  botIds?: string[];
+  targets?: SessionRaceTargetPayload[];
   prompt: string;
   title?: string;
   workstreamId?: string;
   projectId?: string;
+  isolationMode?: SessionRaceIsolationMode;
+  baseRef?: string;
+  blindMode?: boolean;
+  parentSessionId?: string;
+  wakePolicy?: "immediate" | "wait_all" | "wait_all_or_error";
   artifacts?: Array<UploadedArtifactRef | { artifactId: string; filename?: string }>;
   modelOverrides?: Record<string, SessionBroadcastModelOverride>;
   permissionLevel?: "L0" | "L1" | "L2";
 }
 
 export interface SessionBroadcastCreatedItem {
+  laneId?: string;
+  label?: string;
+  blindAlias?: string;
   botId: string;
   botName: string;
   sessionId: string;
@@ -4045,11 +4137,16 @@ export interface SessionBroadcastCreatedItem {
   jobId: string;
   status: string;
   title?: string;
+  provider?: string;
   model?: string;
   effort?: string;
+  worktreeId?: string | null;
+  worktreePath?: string | null;
+  branchName?: string | null;
 }
 
 export interface SessionBroadcastErrorItem {
+  laneId?: string;
   botId: string;
   botName?: string;
   sessionId?: string;
@@ -4059,8 +4156,81 @@ export interface SessionBroadcastErrorItem {
 
 export interface SessionBroadcastResponse {
   broadcastId: string;
+  raceId?: string;
+  race?: SessionRaceRecord;
+  batchId?: string;
   created: SessionBroadcastCreatedItem[];
   errors: SessionBroadcastErrorItem[];
+}
+
+export interface SessionRaceForkRequestPayload {
+  atTurn?: number;
+  title?: string;
+  prompt?: string;
+  targets: SessionRaceTargetPayload[];
+  isolationMode?: SessionRaceIsolationMode;
+  baseRef?: string;
+  blindMode?: boolean;
+  includeUncommitted?: boolean;
+  parentSessionId?: string;
+  wakePolicy?: "immediate" | "wait_all" | "wait_all_or_error";
+  permissionLevel?: "L0" | "L1" | "L2";
+}
+
+export interface SessionRaceFollowupResponse {
+  raceId: string;
+  dispatched: Array<{
+    laneId: string;
+    sessionId: string;
+    runId?: string;
+    jobId?: string;
+    status: string;
+    error?: string;
+  }>;
+  skipped: Array<{ laneId: string; sessionId: string; reason: string }>;
+  errors: Array<{ laneId: string; sessionId: string; error: string }>;
+}
+
+export interface SessionRaceLaneDiffFile {
+  path: string;
+  status?: string;
+  additions: number;
+  deletions: number;
+  diff?: string;
+}
+
+export interface SessionRaceLaneDiff {
+  laneId: string;
+  laneIndex: number;
+  label: string;
+  blindAlias: string;
+  sessionId: string;
+  status: SessionRaceLaneStatus;
+  worktreePath: string | null;
+  branchName: string | null;
+  baseRef: string | null;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  truncated: boolean;
+  diff: string;
+  files: SessionRaceLaneDiffFile[];
+  error?: string | null;
+}
+
+export interface SessionRaceDiffsResponse {
+  raceId: string;
+  baseRef?: string | null;
+  generatedAt: number;
+  lanes: SessionRaceLaneDiff[];
+}
+
+export interface SessionRaceWinnerResponse {
+  ok: true;
+  race: SessionRaceRecord;
+  archivedSessionIds: string[];
+  cleanedWorktreeIds: string[];
+  cleanupWarnings?: string[];
 }
 
 export async function broadcastSessions(
@@ -4076,6 +4246,163 @@ export async function broadcastSessions(
     },
     body: JSON.stringify(payload),
   });
+}
+
+export async function createRace(
+  hubUrl: string,
+  payload: SessionBroadcastRequestPayload,
+  opts?: { idempotencyKey?: string },
+): Promise<SessionBroadcastResponse> {
+  return await hubFetch<SessionBroadcastResponse>(hubUrl, "/api/v1/races", {
+    method: "POST",
+    headers: {
+      "x-caller-id": "web",
+      ...(opts?.idempotencyKey ? { "idempotency-key": opts.idempotencyKey } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function forkSessionToRace(
+  hubUrl: string,
+  sessionId: string,
+  payload: SessionRaceForkRequestPayload,
+): Promise<SessionBroadcastResponse> {
+  return await hubFetch<SessionBroadcastResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/fork-race`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "web" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function fetchRaces(
+  hubUrl: string,
+  opts?: {
+    parentSessionId?: string;
+    workstreamId?: string;
+    status?: string;
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<SessionRaceRecord[]> {
+  const qs = new URLSearchParams();
+  if (opts?.parentSessionId) qs.set("parentSessionId", opts.parentSessionId);
+  if (opts?.workstreamId) qs.set("workstreamId", opts.workstreamId);
+  if (opts?.status) qs.set("status", opts.status);
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await hubFetch<{ races: SessionRaceRecord[] }>(
+    hubUrl,
+    `/api/v1/races${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+  return Array.isArray(res.races) ? res.races : [];
+}
+
+export async function fetchRace(
+  hubUrl: string,
+  raceId: string,
+  signal?: AbortSignal,
+): Promise<SessionRaceRecord> {
+  const res = await hubFetch<{ race: SessionRaceRecord }>(
+    hubUrl,
+    `/api/v1/races/${encodeURIComponent(raceId)}`,
+    signal ? { signal } : undefined,
+  );
+  return res.race;
+}
+
+export async function followupRace(
+  hubUrl: string,
+  raceId: string,
+  payload: { prompt: string; laneIds?: string[] },
+): Promise<SessionRaceFollowupResponse> {
+  return await hubFetch<SessionRaceFollowupResponse>(
+    hubUrl,
+    `/api/v1/races/${encodeURIComponent(raceId)}/followup`,
+    {
+      method: "POST",
+      headers: { "x-caller-id": "web" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function eliminateRaceLane(
+  hubUrl: string,
+  raceId: string,
+  laneId: string,
+  opts?: { reason?: string; cleanupWorktree?: boolean },
+): Promise<{ ok: true; race: SessionRaceRecord; cancelledActiveRun: boolean; cleanedWorktree: boolean }> {
+  return await hubFetch(
+    hubUrl,
+    `/api/v1/races/${encodeURIComponent(raceId)}/lanes/${encodeURIComponent(laneId)}/eliminate`,
+    {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    },
+  );
+}
+
+export async function revealRaceBlindMode(
+  hubUrl: string,
+  raceId: string,
+): Promise<{ ok: true; race: SessionRaceRecord }> {
+  return await hubFetch(hubUrl, `/api/v1/races/${encodeURIComponent(raceId)}/reveal`, {
+    method: "POST",
+  });
+}
+
+export async function fetchRaceDiffs(
+  hubUrl: string,
+  raceId: string,
+  opts?: { baseRef?: string; mode?: "working_tree" | "staged" | "vs_base"; signal?: AbortSignal },
+): Promise<SessionRaceDiffsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.baseRef) qs.set("baseRef", opts.baseRef);
+  if (opts?.mode) qs.set("mode", opts.mode);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<SessionRaceDiffsResponse>(
+    hubUrl,
+    `/api/v1/races/${encodeURIComponent(raceId)}/diffs${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function selectRaceWinner(
+  hubUrl: string,
+  raceId: string,
+  payload: {
+    laneId: string;
+    archiveLosers?: boolean;
+    cleanupLoserWorktrees?: boolean;
+    revealBlind?: boolean;
+  },
+): Promise<SessionRaceWinnerResponse> {
+  return await hubFetch<SessionRaceWinnerResponse>(
+    hubUrl,
+    `/api/v1/races/${encodeURIComponent(raceId)}/winner`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function fetchProviderCatalog(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<ProviderCatalogEntry[]> {
+  const res = await hubFetch<{ providers?: ProviderCatalogEntry[] }>(
+    hubUrl,
+    "/api/v1/providers/models",
+    signal ? { signal } : undefined,
+  );
+  return Array.isArray(res.providers) ? res.providers : [];
 }
 
 export async function fetchSidechats(

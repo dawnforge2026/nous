@@ -227,6 +227,22 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
       }
     }
     ctx.broadcastUi({ scope: "durable", event: evt });
+    if (
+      evt.kind === "assistant_final" ||
+      evt.kind === "error" ||
+      evt.kind === "cancelled" ||
+      evt.kind === "approval_req" ||
+      evt.kind === "approval_res" ||
+      evt.kind === "job_state" ||
+      evt.kind === "tool_call" ||
+      evt.kind === "checkpoint"
+    ) {
+      try {
+        ctx.services.race.handleSessionEventForRace(evt.sessionId, evt.kind);
+      } catch {
+        // isolate race event observer errors
+      }
+    }
   });
 
   const unsubJobsAutoDismissed = ctx.orchestrator.onJobsAutoDismissed((info) => {

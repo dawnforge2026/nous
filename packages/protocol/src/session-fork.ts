@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   CowStrategySchema,
+  EffortLevelSchema,
   SessionRecordSchema,
 } from "./common.js";
 import { McpServerConfigSchema } from "./knowledge.js";
@@ -22,6 +23,7 @@ export const SessionForkRequestSchema = z.object({
   includeUncommitted: z.boolean().default(true),
   provider: z.string().trim().min(1).optional(),
   model: z.string().trim().min(1).optional(),
+  effort: EffortLevelSchema.optional(),
 });
 export type SessionForkRequest = z.infer<typeof SessionForkRequestSchema>;
 
