@@ -386,4 +386,42 @@ final class NousAppUITests: XCTestCase {
             "Current device ('This Device') must NOT display a Revoke button"
         )
     }
+
+    // MARK: - 7. Hub Switcher Sheet Chaining (iOS 26/27 Dismissal -> Next Sheet)
+
+    func testHubSwitcherChainsToSettingsAndPairSheets() {
+        let app = launchShowcase(route: "sessions")
+
+        let hubCapsule = app.buttons["hub-switcher-capsule"]
+        XCTAssertTrue(ensureExists(hubCapsule, timeout: 8), "Top Hub Switcher capsule should appear")
+        hubCapsule.tap()
+
+        let settingsRow = app.buttons["hub-switcher-settings"]
+        XCTAssertTrue(ensureExists(settingsRow, timeout: 5), "Hub & Security Settings row should appear in HubSwitcherSheet")
+        settingsRow.tap()
+
+        let appearancePicker = app.descendants(matching: .any)["settings-appearance-picker"]
+        XCTAssertTrue(
+            ensureExists(appearancePicker, timeout: 6),
+            "Chaining from HubSwitcherSheet -> Settings must reliably present SettingsSheetView on iOS 26/27"
+        )
+
+        let doneButton = app.navigationBars.buttons["Done"]
+        XCTAssertTrue(ensureExists(doneButton, timeout: 4), "Settings Done button should exist")
+        doneButton.tap()
+
+        XCTAssertTrue(ensureExists(hubCapsule, timeout: 5), "Hub Switcher capsule should be reachable after dismissing Settings")
+        hubCapsule.tap()
+
+        let pairRow = app.buttons["hub-switcher-pair-new"]
+        XCTAssertTrue(ensureExists(pairRow, timeout: 5), "Pair New Hub row should appear in HubSwitcherSheet")
+        pairRow.tap()
+
+        let pairingEditor = app.descendants(matching: .any)["pairing-payload-editor"]
+        let pasteButton = app.buttons["pairing-paste-clipboard-button"]
+        XCTAssertTrue(
+            ensureExists(pairingEditor, timeout: 6) || ensureExists(pasteButton, timeout: 3),
+            "Chaining from HubSwitcherSheet -> Pair New Hub must reliably present QRScannerSheetView on iOS 26/27"
+        )
+    }
 }

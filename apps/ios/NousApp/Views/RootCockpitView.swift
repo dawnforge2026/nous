@@ -28,6 +28,7 @@ struct RootCockpitView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var activeSheet: RootModalSheet? = nil
+    @State private var pendingSheetAfterDismiss: RootModalSheet? = nil
     @State private var didApplyInitialModal = false
 
     var body: some View {
@@ -122,7 +123,10 @@ struct RootCockpitView: View {
             .zIndex(60)
         }
         .sheet(item: $activeSheet, onDismiss: {
-            if store.pendingPairingUri != nil {
+            if let next = pendingSheetAfterDismiss {
+                pendingSheetAfterDismiss = nil
+                activeSheet = next
+            } else if store.pendingPairingUri != nil {
                 store.pendingPairingUri = nil
             }
         }) { sheet in
@@ -130,8 +134,14 @@ struct RootCockpitView: View {
             case .hubSwitcher:
                 HubSwitcherSheet(
                     store: store,
-                    onOpenPair: { activeSheet = .qrScanner(initialInput: store.pendingPairingUri) },
-                    onOpenSettings: { activeSheet = .settings }
+                    onOpenPair: {
+                        pendingSheetAfterDismiss = .qrScanner(initialInput: store.pendingPairingUri)
+                        activeSheet = nil
+                    },
+                    onOpenSettings: {
+                        pendingSheetAfterDismiss = .settings
+                        activeSheet = nil
+                    }
                 )
             case .settings:
                 SettingsSheetView(store: store, notificationManager: notificationManager)
@@ -193,17 +203,26 @@ struct RootCockpitView: View {
         }
     }
 
+    private func presentSheetSafely(_ next: RootModalSheet) {
+        if activeSheet != nil {
+            pendingSheetAfterDismiss = next
+            activeSheet = nil
+        } else {
+            activeSheet = next
+        }
+    }
+
     private func consumePendingVoiceRequestIfNeeded() {
         guard let request = store.pendingVoiceSheetRequest else { return }
         store.pendingVoiceSheetRequest = nil
         let bot = store.resolveBot(matching: request.botQuery)
-        activeSheet = .voice(preferredBot: bot)
+        presentSheetSafely(.voice(preferredBot: bot))
     }
 
     private func consumePendingPairingUriIfNeeded() {
         guard let uri = store.pendingPairingUri, !store.hubs.isEmpty else { return }
         if case .qrScanner = activeSheet { return }
-        activeSheet = .qrScanner(initialInput: uri)
+        presentSheetSafely(.qrScanner(initialInput: uri))
     }
 
     @ToolbarContentBuilder
