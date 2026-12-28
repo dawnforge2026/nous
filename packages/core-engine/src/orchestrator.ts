@@ -111,6 +111,7 @@ import {
   verifyExternalCallbackTokenHash,
   type CreateExternalDelegationParams,
   type CreateExternalDelegationResult,
+  type ExternalDelegationsSummaryCounts,
   type ListExternalDelegationsFilter,
   type UpdateExternalDelegationParams,
   type UpdateExternalDelegationResult,
@@ -288,6 +289,7 @@ export {
   verifyExternalCallbackTokenHash,
   type CreateExternalDelegationParams,
   type CreateExternalDelegationResult,
+  type ExternalDelegationsSummaryCounts,
   type FederationCancelRemoteOutboxPayload,
   type ListExternalDelegationsFilter,
   type UpdateExternalDelegationParams,
@@ -695,8 +697,18 @@ export class CoreOrchestrator {
 
   public deleteProject(id: string): boolean { return this.botsProjects.deleteProject(id); }
 
-  public createWorkstream(raw: WorkstreamCreateInput): WorkstreamRecord {
-    return this.workstreams.createWorkstream(raw);
+  public createWorkstream(
+    raw: WorkstreamCreateInput,
+    opts?: {
+      starterDocs?: ReadonlyArray<{
+        slug: string;
+        title: string;
+        contentMd: string;
+        authorBotId?: string | null;
+      }>;
+    },
+  ): WorkstreamRecord {
+    return this.workstreams.createWorkstream(raw, opts);
   }
 
   public getWorkstream(id: string): WorkstreamRecord | null { return this.workstreams.getWorkstream(id); }
@@ -2105,6 +2117,10 @@ export class CoreOrchestrator {
     filter?: ListExternalDelegationsFilter,
   ): ExternalDelegationRecord[] {
     return this.externalDelegations.listExternalDelegations(filter);
+  }
+
+  public summarizeExternalDelegations(): ExternalDelegationsSummaryCounts {
+    return this.externalDelegations.summarizeExternalDelegations();
   }
 
   public listExternalDelegationsForSession(

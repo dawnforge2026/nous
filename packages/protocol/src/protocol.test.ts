@@ -393,9 +393,14 @@ describe("@nous/protocol schemas", () => {
 
     expect(WorkstreamDocSlugSchema.parse("prd-v1")).toBe("prd-v1");
     expect(WorkstreamDocSlugSchema.parse("api_contract_2")).toBe("api_contract_2");
+    expect(WorkstreamDocSlugSchema.parse("prd.md")).toBe("prd.md");
+    expect(WorkstreamDocSlugSchema.parse("root-cause.md")).toBe("root-cause.md");
     expect(() => WorkstreamDocSlugSchema.parse("PRD")).toThrow();
     expect(() => WorkstreamDocSlugSchema.parse("-leading-dash")).toThrow();
     expect(() => WorkstreamDocSlugSchema.parse("../escape")).toThrow();
+    expect(() => WorkstreamDocSlugSchema.parse("foo..bar.md")).toThrow();
+    expect(() => WorkstreamDocSlugSchema.parse(".hidden.md")).toThrow();
+    expect(() => WorkstreamDocSlugSchema.parse("trailing.")).toThrow();
     expect(() => WorkstreamDocSlugSchema.parse("a".repeat(65))).toThrow();
 
     // Multi-byte UTF-8 enforcement: 2730 CJK chars = 8190 bytes (<= 8192); 2731 CJK chars = 8193 bytes (> 8192)

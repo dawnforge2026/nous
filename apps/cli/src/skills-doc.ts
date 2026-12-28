@@ -63,8 +63,9 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
 
+- \`nous workstreams blueprints --json\` — List built-in workstream blueprints/playbooks with default briefs and starter docs.
 - \`nous workstreams list [--status active|archived|all] --json\` — List active or archived workstreams with session/doc/worktree counts.
-- \`nous workstreams create --title "<title>" [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\` — Create a workstream (single-writer \`briefMd\` <= 8 KiB when \`--coordinator\` is set; bound L1+ Bots can author their own \`workstream_docs\`).
+- \`nous workstreams create --title "<title>" [--blueprint <id>] [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\` — Create a workstream (optionally seeding default brief & starter docs from a built-in blueprint; single-writer \`briefMd\` <= 8 KiB when \`--coordinator\` is set).
 - \`nous workstreams get <workstreamId> --json\` — Inspect workstream brief, on-demand docs index, staged sessions, and tracked cross-repo worktrees.
 - \`nous workstreams trace <workstreamId> --json\` — Inspect aggregated multi-Bot collaboration topology, 4-quadrant FinOps token costs, and anomalies across all task trees in a workstream.
 - \`nous workstreams update <workstreamId> [--title "<title>"] [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId|clear>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\`
@@ -78,6 +79,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous workstreams archive-preview <workstreamId> --json\` — Probe live Git health (clean/dirty/unmerged/offline) across linked worktrees and preview deterministic closure summary.
 - \`nous workstreams archive <workstreamId> [--summary "<md>"|--summary-file <path>] [--keep-sessions] [--cancel-running] [--remove-worktrees <csv>] [--force-worktrees <csv>] --json\` — Freeze brief, archive sessions, index closure summary, and safely reclaim selected worktrees.
 - \`nous workstreams reopen <workstreamId> [--restore-sessions] --json\` — Reactivate an archived workstream.
+- \`nous federation peers --json\` / \`nous federation delegations [--status active|pending|running|completed|failed|cancelled] [--limit <n>] --json\` / \`nous federation overview [--limit <n>] --json\` — Inspect sanitized Cross-Hub Federation peers, DLP status, summary counters, and external delegations.
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\` + built-in interactive PTY) & Git Time Machine
 

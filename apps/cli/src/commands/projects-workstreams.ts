@@ -93,6 +93,13 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
     .alias("workstream")
     .description("Manage multi-Bot workstreams, shared briefs, on-demand docs, staged sessions, and cold archiving");
   workstreamsCmd
+    .command("blueprints")
+    .description("List built-in workstream blueprints/playbooks with default briefs and starter docs")
+    .action(async () => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi("/api/v1/workstreams/blueprints"), g.json);
+    });
+  workstreamsCmd
     .command("list")
     .description("List workstreams with active session, doc, and worktree counts")
     .option("--status <status>", "Filter by active|archived|all")
@@ -105,6 +112,7 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
     .command("create")
     .description("Create a new workstream")
     .requiredOption("--title <title>", "Workstream title")
+    .option("--blueprint <id>", "Optional built-in blueprint ID (e.g. feature-delivery, bug-investigation, rfc-architecture, release-train)")
     .option("--phase <phase>", "Workstream lifecycle phase: planning|in_progress|verifying|ready_to_archive")
     .option("--coordinator <botId>", "Optional coordinator Bot ID (enforces single-writer briefMd)")
     .option("--brief <md>", "Optional initial shared contract markdown (<= 8 KiB)")
@@ -113,6 +121,9 @@ export function registerProjectWorkstreamCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const body: Record<string, unknown> = { title: opts.title };
+      if (opts.blueprint !== undefined) {
+        body.blueprintId = String(opts.blueprint);
+      }
       if (opts.phase !== undefined) {
         body.phase = String(opts.phase);
       }
