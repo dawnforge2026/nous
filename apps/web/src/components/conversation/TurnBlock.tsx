@@ -51,6 +51,7 @@ import {
   formatDurationHuman,
   formatPolicyRejectionLabel,
   getSessionStatusMeta,
+  groupSubagentToolSteps,
   parseChannelMessage,
   parseChildReport,
   type CheckpointSummary,
@@ -89,7 +90,7 @@ import {
   ThinkingBlock,
   ToolTimelineGroup,
 } from "./ToolTimelineGroup.js";
-import { sanitizeInternalIds } from "./SubagentSwimlanes.js";
+import { sanitizeInternalIds, SubagentSwimlanes } from "./SubagentSwimlanes.js";
 
 export function CollapsibleUserMessageBody({
   body,
@@ -671,9 +672,12 @@ function ConversationTurnBlockInner({
       !isRunning,
   );
 
+  const { lanes: turnSubagentLanes } = groupSubagentToolSteps(turn.tools, turn.subagents);
+
   const hasAssistantShell = Boolean(
     turn.thinkingText ||
       turn.tools.length > 0 ||
+      turnSubagentLanes.length > 0 ||
       (turn.narrationSegments?.length ?? 0) > 0 ||
       (turn.failovers?.length ?? 0) > 0 ||
       (turn.acpExtensions?.length ?? 0) > 0 ||
@@ -1208,7 +1212,11 @@ function ConversationTurnBlockInner({
           {/* 2. Chronologically Interleaved Tool Groups, Phased Narration Segments, L2 Approval Cards & Browser Takeover Cards */}
           {inlineChronologicalBlocks.map((block) =>
             block.kind === "tools" ? (
-              <ToolTimelineGroup key={block.key} tools={block.tools} />
+              <ToolTimelineGroup
+                key={block.key}
+                tools={block.tools}
+                suppressInlineSubagents={true}
+              />
             ) : block.kind === "narration" ? (
               <div
                 key={block.key}
@@ -1312,6 +1320,18 @@ function ConversationTurnBlockInner({
                 onCancel={(id) => void onCancelTakeover(id)}
               />
             ),
+          )}
+
+          {/* 2b. First-Class Turn-Level Concurrent Subagent Orchestration Block */}
+          {turnSubagentLanes.length > 0 && (
+            <SubagentSwimlanes
+              lanes={turnSubagentLanes}
+              sessionId={segmentSessionId}
+              hubUrl={hubUrl}
+              theme={theme}
+              onOpenFile={onOpenFile}
+              linkContext={linkContext}
+            />
           )}
 
           {/* 3. Compact 2-Column Delegation Cards (hides raw internal IDs & 0 tokens) */}

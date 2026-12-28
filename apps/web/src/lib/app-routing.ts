@@ -440,7 +440,10 @@ export function classifyDurableWsEvent(event: {
     kind === "tool_call" ||
     kind === "tool_result" ||
     kind === "subagent_spawn" ||
+    kind === "subagent_progress" ||
     kind === "subagent_done" ||
+    kind === "subagent_thought" ||
+    kind === "subagent_message" ||
     kind === "checkpoint" ||
     kind === "user_msg" ||
     kind === "user_steer" ||

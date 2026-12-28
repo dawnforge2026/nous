@@ -8,6 +8,7 @@ import {
   type RolloverChainGeneration,
   type RolloverChainResponse,
   type SessionSummary,
+  type SubagentSummaryRecord,
   type TokenQuadrant,
 } from "../../lib/api.js";
 import {
@@ -535,6 +536,9 @@ export function useConversationStream({
   const lastProcessedLiveRolloverKeyRef = useRef<string>("");
 
   const [events, setEvents] = useState<DurableEventRecord[]>([]);
+  const [subagentSummaries, setSubagentSummaries] = useState<SubagentSummaryRecord[]>([]);
+  const subagentSummariesRef = useRef<SubagentSummaryRecord[]>([]);
+  subagentSummariesRef.current = subagentSummaries;
   const effectiveEvents = useMemo(
     () => mergeHydratedDurableEvents(events, liveDurableEvents, activeStreamSessionId),
     [events, liveDurableEvents, activeStreamSessionId],
@@ -627,6 +631,7 @@ export function useConversationStream({
 
       const ts = params.timestamp ?? Date.now();
       const currentEventsSnapshot = eventsRef.current;
+      const currentSummariesSnapshot = subagentSummariesRef.current;
       const prevChain = rolloverChainRef.current;
       const existingFromGen = prevChain?.generations.find((g) => g.sessionId === fromSessionId);
       const prevGenIndex =
@@ -689,6 +694,9 @@ export function useConversationStream({
               ? {
                   ...seg,
                   events: currentEventsSnapshot.length > 0 ? currentEventsSnapshot : seg.events,
+                  ...(currentSummariesSnapshot.length > 0
+                    ? { subagentSummaries: currentSummariesSnapshot }
+                    : {}),
                   generation: frozenGen,
                 }
               : seg,
@@ -700,6 +708,9 @@ export function useConversationStream({
             sessionId: fromSessionId,
             generationIndex: prevGenIndex,
             events: currentEventsSnapshot,
+            ...(currentSummariesSnapshot.length > 0
+              ? { subagentSummaries: currentSummariesSnapshot }
+              : {}),
             generation: frozenGen,
           },
         ].sort((a, b) => a.generationIndex - b.generationIndex);
@@ -778,6 +789,7 @@ export function useConversationStream({
       setLoadingEvents(false);
       setActiveStreamSessionId(toSessionId);
       setEvents([]);
+      setSubagentSummaries([]);
       retainedLiveRef.current = null;
       setRetainedLive(null);
       prevLastTurnSettlementRef.current = null;
@@ -842,6 +854,7 @@ export function useConversationStream({
     setHasMoreEvents(false);
     setLoadingEarlierEvents(false);
     setEvents([]);
+    setSubagentSummaries([]);
     setOptimisticMsg(null);
     setServerActiveTurnStartedAt(null);
     setReplayedLiveThinking("");
@@ -998,6 +1011,15 @@ export function useConversationStream({
           }
           return merged.events;
         });
+        if (Array.isArray(res.subagentSummaries)) {
+          setSubagentSummaries((prev) => {
+            if (res.subagentSummaries!.length === 0 && prev.length === 0) return prev;
+            const byKey = new Map<string, SubagentSummaryRecord>();
+            for (const s of prev) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+            for (const s of res.subagentSummaries!) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+            return [...byKey.values()];
+          });
+        }
         if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
           setHasMoreEvents(Boolean(res.hasMore));
         }
@@ -1071,6 +1093,9 @@ export function useConversationStream({
               sessionId: targetGen.sessionId,
               generationIndex: targetGen.generationIndex,
               events: res.events ?? [],
+              ...(Array.isArray(res.subagentSummaries) && res.subagentSummaries.length > 0
+                ? { subagentSummaries: res.subagentSummaries }
+                : {}),
               generation: targetGen,
             },
           ].sort((a, b) => a.generationIndex - b.generationIndex);
@@ -1136,6 +1161,14 @@ export function useConversationStream({
         for (const e of prev) bySeq.set(e.seq, e);
         return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
       });
+      if (Array.isArray(res.subagentSummaries) && res.subagentSummaries.length > 0) {
+        setSubagentSummaries((prev) => {
+          const byKey = new Map<string, SubagentSummaryRecord>();
+          for (const s of res.subagentSummaries!) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+          for (const s of prev) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+          return [...byKey.values()];
+        });
+      }
       setHasMoreEvents(Boolean(res.hasMore) && older.length > 0);
     } catch (err) {
       prependAnchorRef.current = null;
@@ -1217,8 +1250,8 @@ export function useConversationStream({
   );
 
   const turns = useMemo(
-    () => buildConversationTimeline(effectiveEvents, delegationChildSessions),
-    [effectiveEvents, delegationChildSessions],
+    () => buildConversationTimeline(effectiveEvents, delegationChildSessions, subagentSummaries),
+    [effectiveEvents, delegationChildSessions, subagentSummaries],
   );
 
   const eventsByTurn = useMemo(() => {
@@ -1234,7 +1267,11 @@ export function useConversationStream({
   // Pre-build structured timelines for stitched prior generations
   const priorSegmentTimelines = useMemo(() => {
     return loadedPriorSegments.map((seg) => {
-      const segTurns = buildConversationTimeline(seg.events, delegationChildSessions);
+      const segTurns = buildConversationTimeline(
+        seg.events,
+        delegationChildSessions,
+        seg.subagentSummaries,
+      );
       const segEventsByTurn = new Map<number, DurableEventRecord[]>();
       for (const evt of seg.events) {
         const list = segEventsByTurn.get(evt.turnIndex);

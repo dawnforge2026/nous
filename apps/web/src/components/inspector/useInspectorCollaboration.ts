@@ -10,6 +10,7 @@ import {
   type DurableEventRecord,
   type LiveStepUsage,
   type SessionSummary,
+  type SubagentSummaryRecord,
   type TaskTraceResponse,
   type TaskTraceSession,
 } from "../../lib/api.js";
@@ -71,6 +72,7 @@ export function useInspectorCollaboration({
 
   // Active child transcript state
   const [childEvents, setChildEvents] = useState<DurableEventRecord[]>([]);
+  const [childSubagentSummaries, setChildSubagentSummaries] = useState<SubagentSummaryRecord[]>([]);
   const [childLoading, setChildLoading] = useState(false);
   const [childRefreshNonce, setChildRefreshNonce] = useState(0);
   const [delegationBatches, setDelegationBatches] = useState<DelegationBatchView[]>([]);
@@ -711,6 +713,7 @@ export function useInspectorCollaboration({
         .then((res) => {
           if (!ac.signal.aborted && loadedChildIdRef.current === targetChildId) {
             setChildEvents(res.events ?? []);
+            setChildSubagentSummaries(Array.isArray(res.subagentSummaries) ? res.subagentSummaries : []);
           }
         })
         .catch((err) => {
@@ -740,6 +743,7 @@ export function useInspectorCollaboration({
       childAbortRef.current = null;
       loadedChildIdRef.current = null;
       setChildEvents([]);
+      setChildSubagentSummaries([]);
       setChildLoading(false);
       return;
     }
@@ -763,6 +767,7 @@ export function useInspectorCollaboration({
     if (isInitialOrSwitched) {
       lastChildRefreshNonceRef.current = childRefreshNonce;
       setChildEvents([]);
+      setChildSubagentSummaries([]);
       fetchChildEventsNow(effectiveChildId, { initial: true });
       return;
     }
@@ -815,7 +820,10 @@ export function useInspectorCollaboration({
     fetchChildEventsNow,
   ]);
 
-  const childTurns = useMemo(() => buildConversationTimeline(childEvents), [childEvents]);
+  const childTurns = useMemo(
+    () => buildConversationTimeline(childEvents, [], childSubagentSummaries),
+    [childEvents, childSubagentSummaries],
+  );
 
   const externalDelegations = useMemo(
     () => liveTrace?.externalDelegations ?? [],

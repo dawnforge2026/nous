@@ -83,7 +83,17 @@ function isSessionAbnormalStatus(status: string): boolean {
   );
 }
 
-export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] }) {
+export function ChildTurnToolsCompact({
+  tools,
+  sessionId,
+  hubUrl,
+  theme,
+}: {
+  tools: ToolExecutionStep[];
+  sessionId?: string;
+  hubUrl?: string;
+  theme?: "light" | "dark";
+}) {
   const [open, setOpen] = useState(false);
   const [stepOpen, setStepOpen] = useState<Record<string, boolean>>({});
   if (tools.length === 0) return null;
@@ -252,7 +262,13 @@ export function ChildTurnToolsCompact({ tools }: { tools: ToolExecutionStep[] })
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       {parentEl}
-      <SubagentSwimlanes lanes={subagentLanes} compact={true} />
+      <SubagentSwimlanes
+        lanes={subagentLanes}
+        compact={true}
+        sessionId={sessionId}
+        hubUrl={hubUrl}
+        theme={theme}
+      />
     </div>
   );
 }
@@ -363,6 +379,7 @@ function formatTraceSessionPillTitle(sess: TaskTraceSession): string {
 
 export function InspectorChildSessionStream({
   sessionId,
+  hubUrl,
   turns,
   loading,
   theme,
@@ -371,6 +388,7 @@ export function InspectorChildSessionStream({
   linkContext,
 }: {
   sessionId: string | null;
+  hubUrl?: string;
   turns: ConversationTurn[];
   loading: boolean;
   theme: "light" | "dark";
@@ -424,7 +442,12 @@ export function InspectorChildSessionStream({
             {t.thinkingText && (
               <ChildThinkingCompact text={t.thinkingText} durationMs={t.thinkingDurationMs} />
             )}
-            <ChildTurnToolsCompact tools={t.tools} />
+            <ChildTurnToolsCompact
+              tools={t.tools}
+              sessionId={sessionId ?? undefined}
+              hubUrl={hubUrl}
+              theme={theme}
+            />
             {t.assistantFinal && cleanedAssistantMarkdown && (
               <MarkdownRenderer
                 content={cleanedAssistantMarkdown}
@@ -457,6 +480,7 @@ export function InspectorChildSessionStream({
 }
 
 export interface InspectorCollaborationPanelProps {
+  hubUrl?: string;
   trace: TaskTraceResponse;
   maximized: boolean;
   theme: "light" | "dark";
@@ -484,6 +508,7 @@ export interface InspectorCollaborationPanelProps {
 }
 
 export function InspectorCollaborationPanel({
+  hubUrl,
   trace,
   maximized,
   theme,
@@ -1370,7 +1395,31 @@ export function InspectorCollaborationPanel({
 
                 {/* Native Provider Subagents surfaced alongside cross-bot delegations */}
                 {nativeSubagentLanes.length > 0 && (
-                  <SubagentSwimlanes lanes={nativeSubagentLanes} compact={false} />
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>同会话并发子代理</span>
+                      <span>点击卡片查看完整轨迹与汇报</span>
+                    </div>
+                    <SubagentSwimlanes
+                      lanes={nativeSubagentLanes}
+                      compact={false}
+                      sessionId={selectedSession?.sessionId ?? activeSessionId ?? undefined}
+                      hubUrl={hubUrl}
+                      theme={theme}
+                      onOpenFile={onOpenFile}
+                      onOpenWebPreview={onOpenWebPreview}
+                      linkContext={linkContext}
+                    />
+                  </div>
                 )}
 
                 {/* Selected Bot Generation / Session List */}
@@ -1865,7 +1914,31 @@ export function InspectorCollaborationPanel({
 
             {/* Native Provider Subagents surfaced alongside cross-bot delegations */}
             {nativeSubagentLanes.length > 0 && (
-              <SubagentSwimlanes lanes={nativeSubagentLanes} compact={true} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    fontSize: 11,
+                    color: "var(--text-muted)",
+                  }}
+                >
+                  <span style={{ fontWeight: 600 }}>同会话并发子代理</span>
+                  <span>点击查看轨迹</span>
+                </div>
+                <SubagentSwimlanes
+                  lanes={nativeSubagentLanes}
+                  compact={true}
+                  sessionId={selectedSession?.sessionId ?? activeSessionId ?? undefined}
+                  hubUrl={hubUrl}
+                  theme={theme}
+                  onOpenFile={onOpenFile}
+                  onOpenWebPreview={onOpenWebPreview}
+                  linkContext={linkContext}
+                />
+              </div>
             )}
 
             {/* Selected Session Full Event / Conversation Stream */}
@@ -1891,6 +1964,7 @@ export function InspectorCollaborationPanel({
               </div>
               <InspectorChildSessionStream
                 sessionId={selectedSession?.sessionId ?? null}
+                hubUrl={hubUrl}
                 turns={childTurns}
                 loading={childLoading}
                 theme={theme}

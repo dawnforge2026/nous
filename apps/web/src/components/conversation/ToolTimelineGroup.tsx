@@ -7,20 +7,26 @@ import {
   ChevronRight,
   FileText,
   Globe,
+  Layers,
   OctagonX,
   Sparkles,
   Terminal,
   Wrench,
 } from "lucide-react";
 import {
+  clusterRepeatedToolErrors,
   formatDurationHuman,
   formatToolPayload,
   groupSubagentToolSteps,
+  isHighErrorRate,
+  type ClusteredToolTraceItem,
+  type NativeSubagentLane,
   type ToolExecutionStep,
 } from "../../lib/chat-stream.js";
 import { cleanToolDisplayPath } from "./helpers.js";
 import { SubagentSwimlanes } from "./SubagentSwimlanes.js";
 export { SubagentSwimlanes } from "./SubagentSwimlanes.js";
+export { clusterRepeatedToolErrors, type ClusteredToolTraceItem };
 export {
   AcpExtensionChipList,
   ProviderFailoverBanner,
@@ -30,21 +36,29 @@ export {
 } from "./FailoverExtensionBadge.js";
 
 /**
- * Formats tool steps into concise human-readable activity phrasing
+ * Formats tool steps into concise, honest human-readable activity phrasing
  * (e.g. `读取 7 个文件 · 编辑 3 处 · 执行 2 条命令 · 10 次扩展调用`).
+ * Failed attempts are NEVER counted as successful actions; they are surfaced
+ * separately as `N 次失败`.
  */
 export function formatHumanToolSummary(tools: readonly ToolExecutionStep[]): string {
   let read = 0;
   let edit = 0;
   let exec = 0;
   let delegate = 0;
+  let subagent = 0;
   let browser = 0;
   let computer = 0;
   let knowledge = 0;
   let mcp = 0;
   let other = 0;
+  let failed = 0;
 
   for (const step of tools) {
+    if (step.status === "error" || Boolean(step.isError)) {
+      failed += 1;
+      continue;
+    }
     switch (step.category) {
       case "read":
         read += 1;
@@ -57,6 +71,9 @@ export function formatHumanToolSummary(tools: readonly ToolExecutionStep[]): str
         break;
       case "delegate":
         delegate += 1;
+        break;
+      case "subagent":
+        subagent += 1;
         break;
       case "browser":
         browser += 1;
@@ -83,25 +100,33 @@ export function formatHumanToolSummary(tools: readonly ToolExecutionStep[]): str
   if (read > 0) parts.push(`读取 ${read} 个文件`);
   if (edit > 0) parts.push(`编辑 ${edit} 处`);
   if (exec > 0) parts.push(`执行 ${exec} 条命令`);
+  if (subagent > 0) parts.push(`编排 ${subagent} 次子代理`);
   if (delegate > 0) parts.push(`委派 ${delegate} 项任务`);
   if (browser > 0) parts.push(`浏览器 ${browser} 次操作`);
   if (computer > 0) parts.push(`桌面 ${computer} 次操作`);
   if (knowledge > 0) parts.push(`检索 ${knowledge} 次知识`);
   if (mcp > 0) parts.push(`${mcp} 次扩展调用`);
   if (other > 0) parts.push(`${other} 次工具调用`);
+  if (failed > 0) parts.push(`${failed} 次失败`);
   return parts.join(" · ");
 }
 
 export interface ToolTimelineErrorClassification {
-  severity: "none" | "recovered" | "fatal";
+  severity: "none" | "recovered" | "warning" | "fatal";
   errorCount: number;
   recoveredCount: number;
+  errorRate: number;
+  maxConsecutiveErrors: number;
 }
 
 /**
- * Distinguishes recovered/non-fatal intermediate tool errors from true blocking failures:
- * when subsequent steps succeeded and the trailing completed step is not in error, errors
- * are classified as `"recovered"` (calm amber muted indicator instead of alarming danger red).
+ * Classifies tool timeline errors honestly:
+ * - `"none"`: zero errors
+ * - `"recovered"`: strictly low-rate transient failures (< 30% error rate AND < 5 consecutive errors)
+ *   where subsequent steps succeeded
+ * - `"warning"`: high-error-rate (>= 30% OR >= 5 consecutive errors) loops even if a later step
+ *   succeeded — NEVER whitewashed as calm `"recovered"`
+ * - `"fatal"`: trailing completed step failed (blocking failure)
  */
 export function classifyToolTimelineErrors(
   tools: readonly ToolExecutionStep[],
@@ -109,6 +134,8 @@ export function classifyToolTimelineErrors(
   let errorCount = 0;
   let lastErrorIdx = -1;
   let lastSuccessIdx = -1;
+  let curConsecutive = 0;
+  let maxConsecutiveErrors = 0;
 
   for (let i = 0; i < tools.length; i++) {
     const step = tools[i]!;
@@ -116,20 +143,58 @@ export function classifyToolTimelineErrors(
     if (errored) {
       errorCount += 1;
       lastErrorIdx = i;
-    } else if (step.status === "done") {
-      lastSuccessIdx = i;
+      curConsecutive += 1;
+      if (curConsecutive > maxConsecutiveErrors) {
+        maxConsecutiveErrors = curConsecutive;
+      }
+    } else {
+      curConsecutive = 0;
+      if (step.status === "done") {
+        lastSuccessIdx = i;
+      }
     }
   }
 
+  const errorRate = tools.length > 0 ? errorCount / tools.length : 0;
+
   if (errorCount === 0) {
-    return { severity: "none", errorCount: 0, recoveredCount: 0 };
+    return {
+      severity: "none",
+      errorCount: 0,
+      recoveredCount: 0,
+      errorRate: 0,
+      maxConsecutiveErrors: 0,
+    };
   }
+
+  const highRate = isHighErrorRate(tools.length, errorCount, maxConsecutiveErrors);
 
   if (lastSuccessIdx > lastErrorIdx) {
-    return { severity: "recovered", errorCount, recoveredCount: errorCount };
+    if (highRate) {
+      return {
+        severity: "warning",
+        errorCount,
+        recoveredCount: 0,
+        errorRate,
+        maxConsecutiveErrors,
+      };
+    }
+    return {
+      severity: "recovered",
+      errorCount,
+      recoveredCount: errorCount,
+      errorRate,
+      maxConsecutiveErrors,
+    };
   }
 
-  return { severity: "fatal", errorCount, recoveredCount: 0 };
+  return {
+    severity: "fatal",
+    errorCount,
+    recoveredCount: 0,
+    errorRate,
+    maxConsecutiveErrors,
+  };
 }
 
 export function ToolCategoryIcon({ category }: { category: ToolExecutionStep["category"] }) {
@@ -139,6 +204,8 @@ export function ToolCategoryIcon({ category }: { category: ToolExecutionStep["ca
       return <FileText size={13} style={{ flexShrink: 0 }} />;
     case "exec":
       return <Terminal size={13} style={{ flexShrink: 0 }} />;
+    case "subagent":
+      return <Layers size={13} style={{ flexShrink: 0 }} />;
     case "delegate":
       return <Sparkles size={13} style={{ flexShrink: 0 }} />;
     case "browser":
@@ -150,14 +217,29 @@ export function ToolCategoryIcon({ category }: { category: ToolExecutionStep["ca
   }
 }
 
-export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
+export function ToolTimelineGroup({
+  tools,
+  explicitLanes,
+  suppressInlineSubagents = false,
+  sessionId,
+  hubUrl,
+  theme,
+}: {
+  tools: ToolExecutionStep[];
+  explicitLanes?: readonly NativeSubagentLane[];
+  suppressInlineSubagents?: boolean;
+  sessionId?: string;
+  hubUrl?: string;
+  theme?: "light" | "dark";
+}) {
   const [groupOpen, setGroupOpen] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
-  if (tools.length === 0) return null;
+  if (tools.length === 0 && (!explicitLanes || explicitLanes.length === 0)) return null;
 
-  const { parentTools, lanes: subagentLanes } = groupSubagentToolSteps(tools);
-  if (parentTools.length === 0 && subagentLanes.length === 0) return null;
+  const { parentTools, lanes: subagentLanes } = groupSubagentToolSteps(tools, explicitLanes);
+  const renderSubagentLanes = suppressInlineSubagents ? [] : subagentLanes;
+  if (parentTools.length === 0 && renderSubagentLanes.length === 0) return null;
 
   const totalMs = parentTools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
   const runningStep = parentTools.find((t) => t.status === "running");
@@ -203,6 +285,8 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
               <OctagonX size={13} color="var(--text-muted)" style={{ flexShrink: 0 }} />
             ) : errorInfo.severity === "fatal" ? (
               <AlertTriangle size={13} color="var(--status-danger)" style={{ flexShrink: 0 }} />
+            ) : errorInfo.severity === "warning" ? (
+              <AlertTriangle size={13} color="var(--status-warn)" style={{ flexShrink: 0 }} />
             ) : (
               <Check
                 size={13}
@@ -248,6 +332,16 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
                 title={`执行过程中有 ${errorInfo.recoveredCount} 处中间报错，后续步骤已自动恢复`}
               >
                 · {errorInfo.recoveredCount} 处重试已恢复
+              </span>
+            )}
+            {errorInfo.severity === "warning" && (
+              <span
+                className="ui-badge ui-badge-warn"
+                data-testid="tool-warning-badge"
+                style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                title={`高错误率告警：${errorInfo.errorCount}/${parentTools.length} 步失败 (${Math.round(errorInfo.errorRate * 100)}%)`}
+              >
+                ⚠ {errorInfo.errorCount} 次失败 ({Math.round(errorInfo.errorRate * 100)}%)
               </span>
             )}
             {errorInfo.severity === "fatal" && (
@@ -443,14 +537,19 @@ export function ToolTimelineGroup({ tools }: { tools: ToolExecutionStep[] }) {
       </div>
     ) : null;
 
-  if (subagentLanes.length === 0) {
+  if (renderSubagentLanes.length === 0) {
     return parentGroupEl;
   }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {parentGroupEl}
-      <SubagentSwimlanes lanes={subagentLanes} />
+      <SubagentSwimlanes
+        lanes={renderSubagentLanes}
+        sessionId={sessionId}
+        hubUrl={hubUrl}
+        theme={theme}
+      />
     </div>
   );
 }

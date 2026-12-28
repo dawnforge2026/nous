@@ -186,14 +186,17 @@ export class OrchestratorContext {
     createdAt: number,
     durationMs?: number,
     dedup?: { runId?: string; nodeSeq?: number },
+    subagentId?: string | null,
   ): DurableEventBroadcast {
     const eventId = `evt_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const runId = dedup?.runId && dedup.nodeSeq && dedup.nodeSeq > 0 ? dedup.runId : null;
     const nodeSeq = runId && dedup?.nodeSeq && dedup.nodeSeq > 0 ? Math.trunc(dedup.nodeSeq) : null;
+    const normalizedSubagentId =
+      typeof subagentId === "string" && subagentId.trim().length > 0 ? subagentId.trim() : null;
     const info = this.coreDb.db
       .prepare(
-        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at, run_id, node_seq)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO session_events (event_id, session_id, turn_index, generation, kind, payload_json, duration_ms, created_at, run_id, node_seq, subagent_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         eventId,
@@ -206,6 +209,7 @@ export class OrchestratorContext {
         createdAt,
         runId,
         nodeSeq,
+        normalizedSubagentId,
       );
 
     return {

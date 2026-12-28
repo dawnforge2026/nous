@@ -67,6 +67,7 @@ import type {
   SkillDraftKind,
   SkillDraftSourceKind,
   SkillDraftStatus,
+  SubagentSummaryRecord,
   SyncEntityType,
   SyncOp,
   TaskTraceResponse,
@@ -214,6 +215,8 @@ import {
   type JobRecord,
   type JobsAutoDismissedNotification,
   type ListSessionEventsOptions,
+  type ListSubagentEventsOptions,
+  type ListSubagentEventsResult,
   type LiveStepUsage,
   type NodeRecord,
   type NodeTelemetryUpdate,
@@ -683,6 +686,7 @@ export class CoreOrchestrator {
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
     homeDir: string;
+    additionalReadDirs?: string[];
     enabledSkills?: string[];
     skillPacks?: string[];
     mcpServers?: McpServerConfig[];
@@ -710,6 +714,7 @@ export class CoreOrchestrator {
       maxDelegationDepth?: number;
       tokenBudgetPerRoot?: number;
       homeDir?: string;
+      additionalReadDirs?: string[] | null;
       enabledSkills?: string[];
       skillPacks?: string[];
       mcpServers?: McpServerConfig[];
@@ -1456,9 +1461,24 @@ export class CoreOrchestrator {
   public countSessionEventsBefore(
     sessionId: string,
     beforeSeq: number,
-    opts?: { includeSuperseded?: boolean },
+    opts?: { includeSuperseded?: boolean; excludeSubagentDetails?: boolean },
   ): number {
     return this.historySearch.countSessionEventsBefore(sessionId, beforeSeq, opts);
+  }
+
+  public listSubagentSummaries(
+    sessionId: string,
+    opts?: { turnIndices?: number[]; turnIndex?: number },
+  ): SubagentSummaryRecord[] {
+    return this.historySearch.listSubagentSummaries(sessionId, opts);
+  }
+
+  public listSubagentEvents(
+    sessionId: string,
+    subagentId: string,
+    opts?: ListSubagentEventsOptions,
+  ): ListSubagentEventsResult {
+    return this.historySearch.listSubagentEvents(sessionId, subagentId, opts);
   }
 
   public searchHistory(

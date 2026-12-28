@@ -239,6 +239,7 @@ export interface BotSummary {
   maxDelegationDepth?: number;
   tokenBudgetPerRoot?: number;
   homeDir: string;
+  additionalReadDirs?: string[];
   enabledSkills?: string[];
   skillPacks?: string[];
   toolGroups?: McpToolGroup[];
@@ -826,9 +827,64 @@ export interface DurableEventRecord {
   createdAt: number;
 }
 
+export interface SubagentErrorGroup {
+  key: string;
+  toolName?: string;
+  count: number;
+  sampleMessage?: string;
+}
+
+export interface SubagentUsageMetrics {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+}
+
+export interface SubagentSummaryRecord {
+  subagentId: string;
+  turnIndex: number;
+  parentCallId?: string;
+  role?: string;
+  agentType?: string;
+  model?: string;
+  status: "running" | "completed" | "error" | "cancelled";
+  promptPreview?: string;
+  prompt?: string;
+  summaryPreview?: string;
+  finalReport?: string;
+  workspaceUris?: string[];
+  startedAt: number;
+  completedAt?: number;
+  durationMs?: number;
+  stepCount: number;
+  successCount: number;
+  errorCount: number;
+  highErrorRate: boolean;
+  errorGroups: SubagentErrorGroup[];
+  currentAction?: string;
+  thinkingPreview?: string;
+  usage?: SubagentUsageMetrics;
+}
+
+export interface SessionSubagentsResponse {
+  sessionId: string;
+  subagents: SubagentSummaryRecord[];
+}
+
+export interface SubagentEventsResponse {
+  sessionId: string;
+  subagentId: string;
+  summary: SubagentSummaryRecord | null;
+  events: DurableEventRecord[];
+  hasMore: boolean;
+  totalCount: number;
+  errorCount: number;
+}
+
 export interface SessionEventsResponse {
   session?: SessionSummary | null;
   events: DurableEventRecord[];
+  subagentSummaries?: SubagentSummaryRecord[];
   hasMore?: boolean;
   liveThinking?: string;
   activeTurnStartedAt?: number | null;
@@ -1577,6 +1633,7 @@ export type ToolCategory =
   | "file_edit"
   | "mcp"
   | "delegate"
+  | "subagent"
   | "browser"
   | "computer"
   | "other";
@@ -2991,6 +3048,60 @@ export async function fetchSessionEvents(
   return await hubFetch<SessionEventsResponse>(
     hubUrl,
     `/api/v1/sessions/${encodeURIComponent(sessionId)}/events${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchSessionSubagents(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { turnIndex?: number; signal?: AbortSignal },
+): Promise<SessionSubagentsResponse> {
+  const qs = new URLSearchParams();
+  if (typeof opts?.turnIndex === "number" && Number.isFinite(opts.turnIndex) && opts.turnIndex >= 0) {
+    qs.set("turnIndex", String(Math.floor(opts.turnIndex)));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<SessionSubagentsResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/subagents${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchSubagentEvents(
+  hubUrl: string,
+  sessionId: string,
+  subagentId: string,
+  opts?: {
+    onlyErrors?: boolean;
+    limit?: number;
+    beforeSeq?: number;
+    afterSeq?: number;
+    tail?: number;
+    signal?: AbortSignal;
+  },
+): Promise<SubagentEventsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.onlyErrors !== undefined) {
+    qs.set("onlyErrors", opts.onlyErrors ? "1" : "0");
+  }
+  if (typeof opts?.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
+    qs.set("limit", String(Math.floor(opts.limit)));
+  }
+  if (typeof opts?.beforeSeq === "number" && Number.isFinite(opts.beforeSeq) && opts.beforeSeq > 0) {
+    qs.set("beforeSeq", String(Math.floor(opts.beforeSeq)));
+  }
+  if (typeof opts?.afterSeq === "number" && Number.isFinite(opts.afterSeq) && opts.afterSeq > 0) {
+    qs.set("afterSeq", String(Math.floor(opts.afterSeq)));
+  }
+  if (typeof opts?.tail === "number" && Number.isFinite(opts.tail) && opts.tail > 0) {
+    qs.set("tail", String(Math.floor(opts.tail)));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<SubagentEventsResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/subagents/${encodeURIComponent(subagentId)}/events${suffix}`,
     opts?.signal ? { signal: opts.signal } : undefined,
   );
 }
