@@ -48,6 +48,7 @@ import {
 import { formatShortcut } from "../lib/platform.js";
 import "../styles/views-v2.css";
 import { useConfirm } from "./ConfirmDialog.js";
+import { KnowledgeHistoryAndDoctorPanel } from "./KnowledgeHistoryAndDoctorPanel.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
 
 export const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -378,6 +379,7 @@ export function BotKnowledgeEditor({
   const [extSkillsExpanded, setExtSkillsExpanded] = useState(false);
   const [compiledSkillNames, setCompiledSkillNames] = useState<Set<string> | null>(null);
   const [commitsExpanded, setCommitsExpanded] = useState(false);
+  const [historyDoctorOpen, setHistoryDoctorOpen] = useState(false);
 
   // Create Skill modal state
   const [newSkillOpen, setNewSkillOpen] = useState(false);
@@ -611,6 +613,7 @@ export function BotKnowledgeEditor({
         });
         if (!ok) return;
       }
+      setHistoryDoctorOpen(false);
       setSelectedPath(nextPath);
     },
     [selectedPath, isDirty, confirm],
@@ -831,11 +834,16 @@ export function BotKnowledgeEditor({
     });
     if (!ok) return;
     try {
-      const res = await hubFetch<{ commitOid: string }>(hubUrl, "/api/v1/knowledge/revert", {
-        method: "POST",
-        body: JSON.stringify({ commitOid: commit.oid }),
-      });
-      toast.success(`已还原并生成新提交 ${res.commitOid.slice(0, 7)}`);
+      const res = await hubFetch<{ commitOid?: string; newCommitSha?: string }>(
+        hubUrl,
+        "/api/v1/knowledge/revert",
+        {
+          method: "POST",
+          body: JSON.stringify({ sha: commit.oid, commitOid: commit.oid }),
+        },
+      );
+      const newSha = res.newCommitSha ?? res.commitOid ?? "";
+      toast.success(`已还原并生成新提交 ${newSha.slice(0, 7)}`);
       await loadTree();
       if (selectedPath) await loadFile(selectedPath);
     } catch (err) {
@@ -1281,6 +1289,17 @@ export function BotKnowledgeEditor({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className={`ui-btn ui-btn-xs ${historyDoctorOpen ? "ui-btn-primary" : ""}`}
+              data-testid="knowledge-history-doctor-toggle"
+              onClick={() => setHistoryDoctorOpen((v) => !v)}
+              title="查看知识库 Git 版本历史、差异对比、安全回滚与新鲜度体检"
+            >
+              <History size={12} />
+              <span>版本历史与体检</span>
+            </button>
+
             {onOpenPromptPreview && !isGlobalMode && (
               <button
                 type="button"
@@ -1459,80 +1478,95 @@ export function BotKnowledgeEditor({
           </div>
         )}
 
-        {/* Editor & Live Preview Area — CodeMirror stays mounted during preview toggle to preserve undo stack */}
-        <div
-          style={{
-            flex: 1,
-            minHeight: 0,
-            overflow: "hidden",
-            display: "flex",
-            position: "relative",
-          }}
-        >
-          {loadingFile ? (
-            <div style={{ padding: 20, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
-              <div className="nous-skeleton" style={{ height: 18, width: "42%" }} />
-              <div className="nous-skeleton" style={{ height: 14, width: "92%" }} />
-              <div className="nous-skeleton" style={{ height: 14, width: "86%" }} />
-              <div className="nous-skeleton" style={{ height: 14, width: "74%" }} />
-              <div className="nous-skeleton" style={{ height: 14, width: "88%" }} />
-            </div>
-          ) : (
-            <>
-              <div
-                className="nous-cm-wrap"
-                style={{
-                  display: effectiveViewMode === "preview" ? "none" : "block",
-                  flex: 1,
-                  minWidth: 0,
-                  height: "100%",
-                }}
-              >
-                <CodeMirror
-                  value={content}
-                  height="100%"
-                  extensions={cmExtensions}
-                  theme={theme === "dark" ? oneDark : cmLightTheme}
-                  readOnly={isReadOnly}
-                  editable={!isReadOnly}
-                  onChange={(val) => {
-                    if (!isReadOnly) setContent(val);
-                  }}
-                  basicSetup={{
-                    lineNumbers: true,
-                    foldGutter: true,
-                    highlightActiveLine: !isReadOnly,
-                    syntaxHighlighting: theme === "dark",
-                  }}
-                />
+        {/* Editor & Live Preview Area — or Knowledge Time-Machine & Doctor Panel */}
+        {historyDoctorOpen ? (
+          <KnowledgeHistoryAndDoctorPanel
+            hubUrl={hubUrl}
+            theme={theme}
+            activeFilePath={selectedPath || undefined}
+            onMutated={() => {
+              void loadTree({ silent: true });
+              if (selectedPathRef.current) {
+                void loadFile(selectedPathRef.current);
+              }
+            }}
+            onClose={() => setHistoryDoctorOpen(false)}
+          />
+        ) : (
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              overflow: "hidden",
+              display: "flex",
+              position: "relative",
+            }}
+          >
+            {loadingFile ? (
+              <div style={{ padding: 20, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="nous-skeleton" style={{ height: 18, width: "42%" }} />
+                <div className="nous-skeleton" style={{ height: 14, width: "92%" }} />
+                <div className="nous-skeleton" style={{ height: 14, width: "86%" }} />
+                <div className="nous-skeleton" style={{ height: 14, width: "74%" }} />
+                <div className="nous-skeleton" style={{ height: 14, width: "88%" }} />
               </div>
-
-              {(effectiveViewMode === "preview" || effectiveViewMode === "split") && (
+            ) : (
+              <>
                 <div
+                  className="nous-cm-wrap"
                   style={{
+                    display: effectiveViewMode === "preview" ? "none" : "block",
                     flex: 1,
                     minWidth: 0,
                     height: "100%",
-                    overflowY: "auto",
-                    padding: 18,
-                    borderLeft:
-                      effectiveViewMode === "split" ? "1px solid var(--border-hairline)" : undefined,
-                    background: "var(--bg-canvas)",
                   }}
                 >
-                  <MarkdownRenderer
-                    content={content || "_暂无内容_"}
-                    eventId={`preview_${selectedPath}`}
-                    theme={theme}
+                  <CodeMirror
+                    value={content}
+                    height="100%"
+                    extensions={cmExtensions}
+                    theme={theme === "dark" ? oneDark : cmLightTheme}
+                    readOnly={isReadOnly}
+                    editable={!isReadOnly}
+                    onChange={(val) => {
+                      if (!isReadOnly) setContent(val);
+                    }}
+                    basicSetup={{
+                      lineNumbers: true,
+                      foldGutter: true,
+                      highlightActiveLine: !isReadOnly,
+                      syntaxHighlighting: theme === "dark",
+                    }}
                   />
                 </div>
-              )}
-            </>
-          )}
-        </div>
+
+                {(effectiveViewMode === "preview" || effectiveViewMode === "split") && (
+                  <div
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      height: "100%",
+                      overflowY: "auto",
+                      padding: 18,
+                      borderLeft:
+                        effectiveViewMode === "split" ? "1px solid var(--border-hairline)" : undefined,
+                      background: "var(--bg-canvas)",
+                    }}
+                  >
+                    <MarkdownRenderer
+                      content={content || "_暂无内容_"}
+                      eventId={`preview_${selectedPath}`}
+                      theme={theme}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         {/* Default-Collapsed Single-Line Git Commit History Footer — maximizes CodeMirror vertical height (PR-C-5) */}
-        {!isReadOnly && (
+        {!isReadOnly && !historyDoctorOpen && (
           <div
             style={{
               borderTop: "1px solid var(--border-hairline)",

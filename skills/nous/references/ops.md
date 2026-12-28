@@ -113,7 +113,11 @@ nous knowledge context --json
 nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
 nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
-nous knowledge revert <commitOid> --json
+nous knowledge history [--limit 20] [--path <relPath>] --json
+nous knowledge diff <sha> --json
+nous knowledge revert --sha <sha> --json
+nous knowledge doctor [--stale-days 90] --json
+nous knowledge verify-invariant --scope global --id <invariantId> --json
 nous templates list [--bot <botId>] [--category review] --json
 nous templates show code-review --json
 nous templates create --name release-audit --title "Release Audit" --category ops --body "Audit {{version}} before release." --json

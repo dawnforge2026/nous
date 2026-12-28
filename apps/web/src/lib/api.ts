@@ -1199,6 +1199,79 @@ export interface KnowledgeFileWriteResult {
   changed: boolean;
 }
 
+export interface KnowledgeHistoryEntry {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authoredAtMs: number;
+  filesChanged: string[];
+}
+
+export interface KnowledgeHistoryResponse {
+  commits: KnowledgeHistoryEntry[];
+}
+
+export interface KnowledgeCommitDiff {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authoredAtMs: number;
+  diff: string;
+  filesChanged: string[];
+  truncated?: boolean;
+}
+
+export interface KnowledgeRevertResult {
+  ok: true;
+  revertedSha: string;
+  newCommitSha: string;
+  commitOid: string;
+  message: string;
+}
+
+export interface KnowledgeInvalidSkillDiagnostic {
+  scope: string;
+  path: string;
+  errorCode: string;
+  message: string;
+}
+
+export interface KnowledgeShadowedSkillDiagnostic {
+  name: string;
+  winnerScope: string;
+  shadowedScope: string;
+}
+
+export interface KnowledgeStaleInvariantDiagnostic {
+  scope: string;
+  id: string;
+  verifiedAt: string;
+  ageDays: number;
+  text: string;
+}
+
+export interface KnowledgeDiagnosticsResult {
+  invalidSkills: KnowledgeInvalidSkillDiagnostic[];
+  shadowedSkills: KnowledgeShadowedSkillDiagnostic[];
+  staleInvariants: KnowledgeStaleInvariantDiagnostic[];
+  totalSkills: number;
+  totalInvariants: number;
+  healthy: boolean;
+  staleInvariantDays?: number;
+}
+
+export interface KnowledgeVerifyInvariantResult {
+  ok: true;
+  scope: string;
+  invariantId: string;
+  verifiedAt: string;
+  path: string;
+  commitOid: string;
+  changed: boolean;
+}
+
 export interface UploadedArtifactRef {
   artifactId: string;
   mime: string;

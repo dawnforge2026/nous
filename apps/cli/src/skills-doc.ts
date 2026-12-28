@@ -115,7 +115,9 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
 - \`nous knowledge tree [--bot <botId>] --json\` / \`nous knowledge read [--bot <botId>] --path <relPath> --json\`
 - \`nous knowledge write [--bot <botId>] --path <relPath> --content "<md>"|--file <absPath> [--confirm-global] --json\`
-- \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert <commitOid> --json\`
+- \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert --sha <sha> --json\`
+- \`nous knowledge history [--limit 20] [--path <relPath>] --json\` / \`nous knowledge diff <sha> --json\`
+- \`nous knowledge doctor [--stale-days 90] --json\` / \`nous knowledge verify-invariant --scope <global|bot:slug> --id <invariantId> [--date YYYY-MM-DD] --json\`
 - \`nous templates list [--bot <botId>] [--category <cat>] --json\` / \`nous templates show <slug> [--bot <botId>] --json\` / \`nous templates create --name <slug> --title "<title>" [--category <cat>] [--scope global|bot] [--bot <botId>] [--body "<text>"|--file <path>] --json\` / \`nous templates delete <slug> [--scope global|bot] [--bot <botId>] --json\` / \`nous templates render <slug> [--var key=val...] --json\` — Manage Git-backed slash prompt templates with \`{{variable}}\` substitution and built-in read-only fallbacks.
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve <draftId> [--scope bot|global] [--remove-invariants <ids...>] --json\` / \`nous drafts reject <draftId> --json\` (skill/invariant drafts default to \`--scope bot\`, writing to the source Bot's private knowledge repo)
 - \`nous traces get <rootSessionId> --json\` — Inspect full-tree multi-Bot collaboration topology, 4-quadrant FinOps tokens, delegation edges, and anomalies.

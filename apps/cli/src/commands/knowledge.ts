@@ -176,13 +176,70 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
       printOut(await hubApi(`${base}?${qs}`, { method: "DELETE" }), g.json);
     });
   knowledgeCmd
-    .command("revert <commitOid>")
-    .action(async (commitOid: string) => {
+    .command("history")
+    .description("List Git commit history for the Knowledge repository")
+    .option("--limit <n>", "Maximum number of commits to return (default 20)")
+    .option("--path <relPath>", "Optional relative path filter inside the Knowledge repo")
+    .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
+      const params = new URLSearchParams();
+      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
+      else params.set("limit", "20");
+      if (opts.path) params.set("path", String(opts.path));
+      printOut(await hubApi(`/api/v1/knowledge/history?${params.toString()}`), g.json);
+    });
+  knowledgeCmd
+    .command("diff <sha>")
+    .description("Show redacted unified diff for a Knowledge Git commit")
+    .action(async (sha: string) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(await hubApi(`/api/v1/knowledge/commits/${encodeURIComponent(sha)}`), g.json);
+    });
+  knowledgeCmd
+    .command("revert [commitOid]")
+    .description("Safely revert a Knowledge Git commit via non-destructive git revert")
+    .option("--sha <sha>", "Commit SHA to revert")
+    .action(async (commitOid: string | undefined, opts: { sha?: string }) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const targetSha = (opts.sha ?? commitOid ?? "").trim();
+      if (!targetSha) {
+        throw new Error("Missing commit SHA: pass --sha <sha> or positional <commitOid>");
+      }
       printOut(
         await hubApi("/api/v1/knowledge/revert", {
           method: "POST",
-          body: JSON.stringify({ commitOid }),
+          body: JSON.stringify({ sha: targetSha, commitOid: targetSha }),
+        }),
+        g.json,
+      );
+    });
+  knowledgeCmd
+    .command("doctor")
+    .description("Diagnose malformed skills, shadowed skills, and stale invariants across Knowledge layers")
+    .option("--stale-days <n>", "Mark invariants older than N days as stale (default 90)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const params = new URLSearchParams();
+      if (opts.staleDays !== undefined) params.set("staleDays", String(Number(opts.staleDays)));
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      printOut(await hubApi(`/api/v1/knowledge/diagnostics${qs}`), g.json);
+    });
+  knowledgeCmd
+    .command("verify-invariant")
+    .description("Refresh verified_at date for an invariant and commit to the Knowledge Git repo")
+    .requiredOption("--scope <scope>", 'Scope ("global" or "bot:<slug>")')
+    .requiredOption("--id <invariantId>", "Invariant ID to mark verified")
+    .option("--date <YYYY-MM-DD>", "Optional explicit verification date (defaults to today)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      printOut(
+        await hubApi("/api/v1/knowledge/invariants/verify", {
+          method: "POST",
+          body: JSON.stringify({
+            scope: String(opts.scope),
+            invariantId: String(opts.id),
+            ...(opts.date ? { date: String(opts.date) } : {}),
+          }),
         }),
         g.json,
       );
