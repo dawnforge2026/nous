@@ -386,6 +386,8 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
           reqPath === "/api/v1/lifecycle" ||
           reqPath.startsWith("/api/v1/lifecycle/") ||
           reqPath === "/api/v1/nodes/enroll-token" ||
+          /^\/api\/v1\/nodes\/[^/]+\/cli-versions\/update$/.test(reqPath) ||
+          reqPath === "/api/v1/settings/provider-quota" ||
           reqPath === "/api/v1/devices/pairing-tickets" ||
           /^\/api\/v1\/devices\/[^/]+\/revoke$/.test(reqPath))) ||
       (method === "DELETE" && /^\/api\/v1\/bots\/[^/]+$/.test(reqPath));

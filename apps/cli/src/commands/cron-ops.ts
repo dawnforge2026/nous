@@ -180,6 +180,33 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       printOut(await hubApi(`/api/v1/providers/health${suffix}`), g.json);
     });
+  providersCmd
+    .command("quota")
+    .description("Inspect account-safe provider plan quota windows & reset timers across nodes")
+    .option("--node <nodeId>", "Filter/refresh by Node ID")
+    .option("--provider <name>", "Filter/refresh by Provider (antigravity|codex|claude)")
+    .option("--refresh", "Trigger an on-demand quota refresh before returning snapshots", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      if (opts.refresh) {
+        const body: Record<string, unknown> = { force: true };
+        if (opts.node) body.nodeId = String(opts.node);
+        if (opts.provider) body.provider = String(opts.provider);
+        printOut(
+          await hubApi("/api/v1/providers/quota/refresh", {
+            method: "POST",
+            body: JSON.stringify(body),
+          }),
+          g.json,
+        );
+        return;
+      }
+      const qs = new URLSearchParams();
+      if (opts.node) qs.set("nodeId", String(opts.node));
+      if (opts.provider) qs.set("provider", String(opts.provider));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/providers/quota${suffix}`), g.json);
+    });
   const updatesCmd = program.command("updates").description("Check Hub-proxied Nous release updates");
   updatesCmd
     .command("latest")
