@@ -72,6 +72,26 @@ struct WorkstreamDetailView: View {
         return store.snapshot.bots.first(where: { $0.id == botId })
     }
 
+    private var filePreviewContext: FilePreviewTarget {
+        if let primary = linkedSessions.first {
+            let repoPath = primary.projectId.flatMap { pid in
+                store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+            }
+            return FilePreviewTarget(
+                sessionId: primary.id,
+                nodeId: primary.nodeId,
+                cwd: primary.worktreePath ?? repoPath
+            )
+        }
+        let nodeId = coordinatorBot?.defaultNodeId
+            ?? store.snapshot.nodes.first(where: { $0.status == "online" })?.id
+            ?? store.snapshot.nodes.first?.id
+        let repoPath = coordinatorBot?.defaultProjectId.flatMap { pid in
+            store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+        }
+        return FilePreviewTarget(sessionId: nil, nodeId: nodeId, cwd: repoPath)
+    }
+
     private var activeDocSummary: WorkstreamDocSummary? {
         guard let slug = selectedDocSlug else { return nil }
         return docs.first(where: { $0.slug == slug })
@@ -161,6 +181,7 @@ struct WorkstreamDetailView: View {
             .padding(.vertical, 14)
         }
         .background(NousTheme.surface.ignoresSafeArea())
+        .environment(\.nousFilePreviewContext, filePreviewContext)
         .navigationTitle(workstream?.title ?? L10n.t("Workstream", "工作流"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)

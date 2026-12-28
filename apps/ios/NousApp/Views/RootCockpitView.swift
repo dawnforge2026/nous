@@ -7,6 +7,7 @@ private enum RootModalSheet: Identifiable {
     case qrScanner(initialInput: String?)
     case voice(preferredBot: BotSummary?)
     case sessionInspector(sessionId: String)
+    case filePreview(ref: ClickableFileRef, target: FilePreviewTarget)
 
     var id: String {
         switch self {
@@ -15,6 +16,7 @@ private enum RootModalSheet: Identifiable {
         case .qrScanner(let input): return "qrScanner:\(input ?? "")"
         case .voice(let bot): return "voice:\(bot?.id ?? "any")"
         case .sessionInspector(let sid): return "sessionInspector:\(sid)"
+        case .filePreview(let ref, _): return "filePreview:\(ref.formatted)"
         }
     }
 }
@@ -157,6 +159,8 @@ struct RootCockpitView: View {
                 .presentationDetents([.medium, .large])
             case .sessionInspector(let sid):
                 SessionInspectorSheetView(store: store, sessionId: sid)
+            case .filePreview(let ref, let target):
+                FilePreviewSheetView(store: store, initialRef: ref, target: target)
             }
         }
         .alert(
@@ -191,6 +195,29 @@ struct RootCockpitView: View {
                 if let sid = store.selectedSessionId {
                     activeSheet = .sessionInspector(sessionId: sid)
                 }
+            case "filePreview":
+                activeSheet = .filePreview(
+                    ref: ClickableFileRef(path: "/workspace/nous/docs/reader_plan.md", isAbsolute: true),
+                    target: FilePreviewTarget(
+                        sessionId: store.selectedSessionId,
+                        nodeId: "node_mac_studio",
+                        cwd: "/workspace/nous/.worktrees/feat-ios-calm-precision"
+                    )
+                )
+            case "filePreviewCode":
+                activeSheet = .filePreview(
+                    ref: ClickableFileRef(
+                        path: "apps/ios/NousApp/Views/FilePreviewSheetView.swift",
+                        isAbsolute: false,
+                        startLine: 18,
+                        endLine: 26
+                    ),
+                    target: FilePreviewTarget(
+                        sessionId: store.selectedSessionId,
+                        nodeId: "node_mac_studio",
+                        cwd: "/workspace/nous/.worktrees/feat-ios-calm-precision"
+                    )
+                )
             default:
                 break
             }

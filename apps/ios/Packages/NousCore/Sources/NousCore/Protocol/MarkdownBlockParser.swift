@@ -8,6 +8,26 @@ public enum MarkdownTableAlignment: String, Sendable, Equatable {
     case trailing
 }
 
+public enum MarkdownCalloutKind: String, Sendable, Equatable, CaseIterable {
+    case note
+    case tip
+    case important
+    case warning
+    case caution
+}
+
+public struct MarkdownHeadingEntry: Sendable, Equatable, Identifiable {
+    public let id: Int
+    public let level: Int
+    public let title: String
+
+    public init(id: Int, level: Int, title: String) {
+        self.id = id
+        self.level = level
+        self.title = title
+    }
+}
+
 public struct MarkdownListItem: Sendable, Equatable, Identifiable {
     public let id: Int
     public let marker: String // "•", "◦", "▪", "1.", etc.
@@ -44,6 +64,8 @@ public enum MarkdownBlockKind: Sendable, Equatable {
     case blockquote(text: String)
     /// Recursive structured blockquote containing headings, lists, code blocks, tables, or nested quotes.
     case blockquoteBlocks(blocks: [MarkdownBlock])
+    /// GitHub-style alert callout (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`).
+    case callout(kind: MarkdownCalloutKind, blocks: [MarkdownBlock])
     case thematicBreak
     case table(headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]])
     case codeBlock(language: String, code: String)
@@ -206,7 +228,7 @@ public enum MarkdownBlockParser {
                 continue
             }
 
-            // 7. Recursive Blockquote (> ...)
+            // 7. Recursive Blockquote (> ...) & GitHub Alert Callouts (> [!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION])
             if trimmed.hasPrefix(">") {
                 var quoteLines: [String] = []
                 while idx < lines.count {
@@ -217,14 +239,18 @@ public enum MarkdownBlockParser {
                     quoteLines.append(content)
                     idx += 1
                 }
-                let innerRaw = quoteLines.joined(separator: "\n")
-                let innerBlocks = parse(innerRaw)
-                if innerBlocks.count == 1, case .paragraph(let text) = innerBlocks[0].kind {
-                    append(.blockquote(text: text))
-                } else if innerBlocks.isEmpty {
-                    append(.blockquote(text: innerRaw))
+                if let callout = parseGitHubCallout(from: quoteLines) {
+                    append(.callout(kind: callout.kind, blocks: callout.blocks))
                 } else {
-                    append(.blockquoteBlocks(blocks: innerBlocks))
+                    let innerRaw = quoteLines.joined(separator: "\n")
+                    let innerBlocks = parse(innerRaw)
+                    if innerBlocks.count == 1, case .paragraph(let text) = innerBlocks[0].kind {
+                        append(.blockquote(text: text))
+                    } else if innerBlocks.isEmpty {
+                        append(.blockquote(text: innerRaw))
+                    } else {
+                        append(.blockquoteBlocks(blocks: innerBlocks))
+                    }
                 }
                 continue
             }
@@ -279,6 +305,82 @@ public enum MarkdownBlockParser {
         }
 
         return blocks
+    }
+
+    // MARK: - Heading Extraction (Document Outline / TOC)
+
+    /// Extracts ATX headings from parsed Markdown blocks with inline formatting stripped
+    /// so the Document Outline / TOC displays crisp readable section titles.
+    public static func extractHeadings(from blocks: [MarkdownBlock]) -> [MarkdownHeadingEntry] {
+        var entries: [MarkdownHeadingEntry] = []
+        for block in blocks {
+            if case .heading(let level, let rawText) = block.kind {
+                let cleanTitle = stripInlineMarkdownForOutline(rawText)
+                if !cleanTitle.isEmpty {
+                    entries.append(MarkdownHeadingEntry(id: block.id, level: level, title: cleanTitle))
+                }
+            }
+        }
+        return entries
+    }
+
+    private static func stripInlineMarkdownForOutline(_ text: String) -> String {
+        var out = text
+        // Convert [label](url) -> label
+        out = out.replacingOccurrences(
+            of: #"\[([^\]]+)\]\([^)]+\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        // Strip backticks, bold/italic/strikethrough markers
+        out = out.replacingOccurrences(of: "`", with: "")
+        out = out.replacingOccurrences(of: "**", with: "")
+        out = out.replacingOccurrences(of: "__", with: "")
+        out = out.replacingOccurrences(of: "~~", with: "")
+        out = out.replacingOccurrences(of: "*", with: "")
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - GitHub Alert Callout Parser
+
+    private static let githubCalloutMarkerRegex = try! NSRegularExpression(
+        pattern: #"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+(.*))?$"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func parseGitHubCallout(
+        from quoteLines: [String]
+    ) -> (kind: MarkdownCalloutKind, blocks: [MarkdownBlock])? {
+        guard let firstNonEmptyIdx = quoteLines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+            return nil
+        }
+        let firstLine = quoteLines[firstNonEmptyIdx].trimmingCharacters(in: .whitespaces)
+        let nsFirst = firstLine as NSString
+        guard let match = githubCalloutMarkerRegex.firstMatch(
+            in: firstLine,
+            range: NSRange(location: 0, length: nsFirst.length)
+        ),
+              match.numberOfRanges >= 2,
+              let kindRange = Range(match.range(at: 1), in: firstLine),
+              let kind = MarkdownCalloutKind(rawValue: String(firstLine[kindRange]).lowercased()) else {
+            return nil
+        }
+
+        var bodyLines: [String] = []
+        if match.numberOfRanges >= 3,
+           match.range(at: 2).location != NSNotFound,
+           let tailRange = Range(match.range(at: 2), in: firstLine) {
+            let tail = String(firstLine[tailRange]).trimmingCharacters(in: .whitespaces)
+            if !tail.isEmpty {
+                bodyLines.append(tail)
+            }
+        }
+        if firstNonEmptyIdx + 1 < quoteLines.count {
+            bodyLines.append(contentsOf: quoteLines[(firstNonEmptyIdx + 1)...])
+        }
+        let bodyRaw = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let innerBlocks = bodyRaw.isEmpty ? [] : parse(bodyRaw)
+        return (kind, innerBlocks)
     }
 
     // MARK: - Inline HTML Normalization Helpers

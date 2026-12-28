@@ -927,8 +927,20 @@ struct DecisionCardView: View {
             }
 
             if let ctxMd = decision.contextMd?.trimmingCharacters(in: .whitespacesAndNewlines), !ctxMd.isEmpty {
+                let sess = store?.snapshot.sessions.first(where: { $0.id == decision.sessionId })
+                let repo = sess?.projectId.flatMap { pid in
+                    store?.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+                }
                 MarkdownContentView(text: ctxMd, artifacts: [], store: store, density: .compact)
                     .equatable()
+                    .environment(
+                        \.nousFilePreviewContext,
+                        FilePreviewTarget(
+                            sessionId: decision.sessionId,
+                            nodeId: sess?.nodeId,
+                            cwd: sess?.worktreePath ?? repo
+                        )
+                    )
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1251,8 +1263,20 @@ private struct KnowledgeDraftRowView: View {
             .buttonStyle(.plain)
 
             if isExpanded {
+                let sourceSess = store.snapshot.sessions.first(where: { $0.id == draft.sourceSession })
+                let sourceRepo = sourceSess?.projectId.flatMap { pid in
+                    store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+                }
                 MarkdownContentView(text: draft.contentMd, artifacts: [], store: store, density: .compact)
                     .equatable()
+                    .environment(
+                        \.nousFilePreviewContext,
+                        FilePreviewTarget(
+                            sessionId: draft.sourceSession,
+                            nodeId: sourceSess?.nodeId,
+                            cwd: sourceSess?.worktreePath ?? sourceRepo
+                        )
+                    )
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))

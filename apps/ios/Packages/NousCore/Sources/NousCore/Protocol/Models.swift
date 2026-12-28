@@ -2458,3 +2458,272 @@ public struct SubmitTurnResponse: Codable, Sendable, Equatable {
 public struct CreateSessionResponse: Codable, Sendable, Equatable {
     public let session: SessionSummary
 }
+
+// MARK: - Universal File Preview & Workspace Tree Contracts
+
+public enum FilePreviewKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case markdown
+    case text
+    case image
+    case pdf
+    case binary
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        self = FilePreviewKind(rawValue: raw) ?? .binary
+    }
+}
+
+public struct FilePreviewResponse: Codable, Sendable, Equatable {
+    public let nodeId: String
+    public let path: String
+    public let name: String
+    public let ext: String
+    public let kind: FilePreviewKind
+    public let mimeType: String
+    public let language: String?
+    public let size: Int
+    public let mtimeMs: Int64?
+    public let truncated: Bool
+    public let tooLarge: Bool
+    public let maxBytes: Int
+    public let lineCount: Int?
+    public let content: String?
+    public let rawUrl: String?
+
+    public init(
+        nodeId: String,
+        path: String,
+        name: String,
+        ext: String = "",
+        kind: FilePreviewKind,
+        mimeType: String = "application/octet-stream",
+        language: String? = nil,
+        size: Int = 0,
+        mtimeMs: Int64? = nil,
+        truncated: Bool = false,
+        tooLarge: Bool = false,
+        maxBytes: Int = 0,
+        lineCount: Int? = nil,
+        content: String? = nil,
+        rawUrl: String? = nil
+    ) {
+        self.nodeId = nodeId
+        self.path = path
+        self.name = name
+        self.ext = ext
+        self.kind = kind
+        self.mimeType = mimeType
+        self.language = language
+        self.size = size
+        self.mtimeMs = mtimeMs
+        self.truncated = truncated
+        self.tooLarge = tooLarge
+        self.maxBytes = maxBytes
+        self.lineCount = lineCount
+        self.content = content
+        self.rawUrl = rawUrl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId, path, name, ext, kind, mimeType, language, size, mtimeMs
+        case truncated, tooLarge, maxBytes, lineCount, content, rawUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+            ?? (path as NSString).lastPathComponent
+        ext = try c.decodeIfPresent(String.self, forKey: .ext) ?? ""
+        kind = try c.decodeIfPresent(FilePreviewKind.self, forKey: .kind) ?? .binary
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "application/octet-stream"
+        language = try c.decodeIfPresent(String.self, forKey: .language)
+        size = try c.decodeIfPresent(Int.self, forKey: .size) ?? 0
+        mtimeMs = try c.decodeIfPresent(Int64.self, forKey: .mtimeMs)
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        tooLarge = try c.decodeIfPresent(Bool.self, forKey: .tooLarge) ?? false
+        maxBytes = try c.decodeIfPresent(Int.self, forKey: .maxBytes) ?? 0
+        lineCount = try c.decodeIfPresent(Int.self, forKey: .lineCount)
+        content = try c.decodeIfPresent(String.self, forKey: .content)
+        rawUrl = try c.decodeIfPresent(String.self, forKey: .rawUrl)
+    }
+}
+
+public struct FilePreviewTarget: Sendable, Equatable, Hashable {
+    public let sessionId: String?
+    public let nodeId: String?
+    public let cwd: String?
+
+    public init(sessionId: String? = nil, nodeId: String? = nil, cwd: String? = nil) {
+        self.sessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.nodeId = nodeId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    public var isResolvable: Bool {
+        sessionId != nil || nodeId != nil
+    }
+}
+
+public struct FilePreviewOpenExternalResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let opened: Bool
+    public let path: String
+    public let app: String
+    public let command: String?
+    public let reason: String?
+    public let message: String?
+
+    public init(
+        ok: Bool,
+        opened: Bool,
+        path: String,
+        app: String,
+        command: String? = nil,
+        reason: String? = nil,
+        message: String? = nil
+    ) {
+        self.ok = ok
+        self.opened = opened
+        self.path = path
+        self.app = app
+        self.command = command
+        self.reason = reason
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, opened, path, app, command, reason, message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        opened = try c.decodeIfPresent(Bool.self, forKey: .opened) ?? false
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        app = try c.decodeIfPresent(String.self, forKey: .app) ?? "default"
+        command = try c.decodeIfPresent(String.self, forKey: .command)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+public enum FilePreviewErrorCode: String, Sendable, Equatable {
+    case nodeOffline = "NODE_OFFLINE"
+    case fileNotFound = "FILE_NOT_FOUND"
+    case sessionNotFound = "SESSION_NOT_FOUND"
+    case nodeNotFound = "NODE_NOT_FOUND"
+    case pathOutsideAllowedRoots = "PATH_OUTSIDE_ALLOWED_ROOTS"
+    case sensitiveFileBlocked = "SENSITIVE_FILE_BLOCKED"
+    case fileTooLarge = "FILE_TOO_LARGE"
+    case notAFile = "NOT_A_FILE"
+    case missingPath = "MISSING_PATH"
+    case invalidPath = "INVALID_PATH"
+    case missingCwd = "MISSING_CWD"
+    case missingTarget = "MISSING_TARGET"
+    case unknown = "UNKNOWN"
+}
+
+public struct FilePreviewError: Error, Sendable, Equatable, LocalizedError {
+    public let code: FilePreviewErrorCode
+    public let status: Int?
+    public let message: String
+
+    public init(code: FilePreviewErrorCode, status: Int? = nil, message: String) {
+        self.code = code
+        self.status = status
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        message
+    }
+
+    public static func fromHttpResponse(status: Int, body: String) -> FilePreviewError {
+        struct HubErrBody: Decodable {
+            let error: String?
+            let message: String?
+        }
+        var rawCode: String? = nil
+        var rawMessage: String? = nil
+        if let data = body.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(HubErrBody.self, from: data) {
+            rawCode = decoded.error
+            rawMessage = decoded.message
+        }
+        let msg = (rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+            ?? (body.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+            ?? "HTTP \(status)"
+
+        if let rawCode, let matched = FilePreviewErrorCode(rawValue: rawCode.uppercased()) {
+            return FilePreviewError(code: matched, status: status, message: msg)
+        }
+        let fallbackCode: FilePreviewErrorCode = switch status {
+        case 503: .nodeOffline
+        case 413: .fileTooLarge
+        case 404: .fileNotFound
+        case 403: .pathOutsideAllowedRoots
+        case 400: .invalidPath
+        default: .unknown
+        }
+        return FilePreviewError(code: fallbackCode, status: status, message: msg)
+    }
+}
+
+public enum WorkspaceTreeEntryKind: String, Codable, Sendable, Equatable {
+    case dir
+    case file
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        self = WorkspaceTreeEntryKind(rawValue: raw) ?? .file
+    }
+}
+
+public struct WorkspaceTreeEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { path }
+    public let name: String
+    public let path: String
+    public let kind: WorkspaceTreeEntryKind
+    public let size: Int?
+
+    public init(name: String, path: String, kind: WorkspaceTreeEntryKind, size: Int? = nil) {
+        self.name = name
+        self.path = path
+        self.kind = kind
+        self.size = size
+    }
+}
+
+public struct WorkspaceTreeResponse: Codable, Sendable, Equatable {
+    public let relPath: String
+    public let entries: [WorkspaceTreeEntry]
+    public let truncated: Bool
+
+    public init(relPath: String = "", entries: [WorkspaceTreeEntry] = [], truncated: Bool = false) {
+        self.relPath = relPath
+        self.entries = entries
+        self.truncated = truncated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case relPath, entries, truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        relPath = try c.decodeIfPresent(String.self, forKey: .relPath) ?? ""
+        entries = try c.decodeIfPresent([WorkspaceTreeEntry].self, forKey: .entries) ?? []
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}
