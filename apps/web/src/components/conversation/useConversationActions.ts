@@ -8,6 +8,7 @@ import {
   cancelBrowserTakeover,
   deleteCronJob,
   dismissDecision,
+  exportSessionToDownload,
   fetchSessionWakeups,
   forkSession,
   formatPermissionBadge,
@@ -27,6 +28,7 @@ import {
   type ProviderCatalogEntry,
   type RolloverChainResponse,
   type SessionContextMode,
+  type SessionExportFormat,
   type SessionSummary,
   type UploadArtifactProgress,
   type UploadedArtifactRef,
@@ -34,9 +36,11 @@ import {
 } from "../../lib/api.js";
 import {
   parseChannelMessage,
+  parseChildReport,
   type CheckpointSummary,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
+import { isSyntheticSystemTurn } from "../../lib/system-turn-envelopes.js";
 import {
   clearSessionComposerDraft,
   getSessionComposerDraft,
@@ -85,6 +89,31 @@ import {
   type PendingAttachment,
 } from "./helpers.js";
 
+export const INSERT_COMPOSER_QUOTE_EVENT = "nous:insert-composer-quote";
+
+export interface InsertComposerQuoteDetail {
+  text: string;
+  sessionId?: string | null;
+}
+
+export function dispatchInsertComposerQuote(text: string, sessionId?: string | null): void {
+  const clean = text.trim();
+  if (!clean || typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<InsertComposerQuoteDetail>(INSERT_COMPOSER_QUOTE_EVENT, {
+      detail: { text: clean, sessionId: sessionId ?? null },
+    }),
+  );
+}
+
+/**
+ * Pure guard for native Tauri drag-hover / file-drop scoping in Split View.
+ * Only the focused pane may show the native drop overlay or attach dropped files.
+ */
+export function shouldHandleNativeDropForPane(isFocusedPane: boolean): boolean {
+  return Boolean(isFocusedPane);
+}
+
 export interface UseConversationActionsParams {
   hubUrl: string;
   session: SessionSummary;
@@ -92,6 +121,7 @@ export interface UseConversationActionsParams {
   node: NodeSummary | null;
   bots: BotSummary[];
   effectiveCwd: string;
+  isFocusedPane?: boolean;
   isRunning: boolean;
   turns: ConversationTurn[];
   activeStreamSessionId: string;
@@ -126,6 +156,7 @@ export function useConversationActions({
   node,
   bots,
   effectiveCwd,
+  isFocusedPane = true,
   isRunning,
   turns,
   activeStreamSessionId,
@@ -154,6 +185,8 @@ export function useConversationActions({
   );
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
+  const isFocusedPaneRef = useRef(isFocusedPane);
+  isFocusedPaneRef.current = isFocusedPane;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const activeBlobUrlsRef = useRef<Set<string>>(new Set());
@@ -533,12 +566,46 @@ export function useConversationActions({
     bot?.permissionPolicy,
   ]);
 
-  // Native Tauri drag-hover overlay + smart cross-node/image/video upload with optimistic progress & abort (P0-05)
+  // Listen for Inspector File Preview `@path#Lstart-Lend` quote insertions scoped to active/focused pane
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onInsertQuote = (evt: Event) => {
+      const detail = (evt as CustomEvent<InsertComposerQuoteDetail>).detail;
+      const quote = detail?.text?.trim();
+      if (!quote) return;
+      const targetSid = detail?.sessionId?.trim() || null;
+      const matchesPane = targetSid
+        ? activeStreamSessionIdRef.current === targetSid
+        : isFocusedPaneRef.current;
+      if (!matchesPane) return;
+      const prev = promptRef.current;
+      const next = prev.trim().length > 0 ? `${prev.replace(/[ \t]+$/, "")} ${quote} ` : `${quote} `;
+      setPromptProgrammatically(next);
+      focusComposerEnd();
+    };
+    window.addEventListener(INSERT_COMPOSER_QUOTE_EVENT, onInsertQuote);
+    return () => window.removeEventListener(INSERT_COMPOSER_QUOTE_EVENT, onInsertQuote);
+  }, [activeStreamSessionIdRef, setPromptProgrammatically, focusComposerEnd]);
+
+  // Native Tauri drag-hover overlay + smart cross-node/image/video upload with optimistic progress & abort (P0-05)
+  // Strictly scoped to the focused pane in Split View so a native file drop NEVER double-attaches into both panes!
+  useEffect(() => {
+    if (!shouldHandleNativeDropForPane(isFocusedPane)) {
+      setDragHoverActive(false);
+      return;
+    }
     const unsubHover = subscribeNativeDragHover((active) => {
+      if (!shouldHandleNativeDropForPane(isFocusedPaneRef.current)) {
+        setDragHoverActive(false);
+        return;
+      }
       setDragHoverActive(active);
     });
     const unsubDrop = subscribeNativeFileDrop((paths) => {
+      if (!shouldHandleNativeDropForPane(isFocusedPaneRef.current)) {
+        setDragHoverActive(false);
+        return;
+      }
       setDragHoverActive(false);
       void (async () => {
         const targetSessionId = activeStreamSessionIdRef.current;
@@ -759,7 +826,7 @@ export function useConversationActions({
       unsubHover();
       unsubDrop();
     };
-  }, [hubUrl, activeStreamSessionId, node?.platform, activeStreamSessionIdRef]);
+  }, [hubUrl, activeStreamSessionId, node?.platform, activeStreamSessionIdRef, isFocusedPane]);
 
   const modelGroups = useMemo(() => {
     const primary: Array<{ id: string; label: string; contextWindowTokens?: number }> = [];
@@ -1693,6 +1760,37 @@ export function useConversationActions({
     }
   }
 
+  const handleQuickEditLastTurn = useCallback(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i]!;
+      if (
+        !t.userEvent ||
+        parseChildReport(t.userEvent.text).isChildReport ||
+        isSyntheticSystemTurn(t.userEvent.text)
+      ) {
+        continue;
+      }
+      startRollbackEdit({
+        turnIndex: t.turnIndex,
+        text: parseChannelMessage(t.userEvent.text).body,
+        artifacts: t.userEvent.artifacts,
+      });
+      return;
+    }
+  }, [turns, startRollbackEdit]);
+
+  const handleExportSession = useCallback(
+    async (format: SessionExportFormat) => {
+      try {
+        const res = await exportSessionToDownload(hubUrl, session.id, format, true);
+        toast.success(`已导出 ${res.filename}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "导出会话失败");
+      }
+    },
+    [hubUrl, session.id],
+  );
+
   const botCapability = normalizePermissionCapability(bot?.permissionPolicy);
   const botPermissionCeiling = PERMISSION_RANK[botCapability];
   const botPermissionBadge = formatPermissionBadge(bot?.permissionPolicy);
@@ -1840,6 +1938,8 @@ export function useConversationActions({
     handleSaveTitle,
     handleRefreshTitleFromGoal,
     handleQuickUpgradeToWorkstream,
+    handleExportSession,
+    handleQuickEditLastTurn,
     handleTriggerWakeupNow,
     handleCancelWakeup,
     handleSaveWorkstreamLink,

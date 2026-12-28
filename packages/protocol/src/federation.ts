@@ -212,3 +212,48 @@ export const FederationDelegateInputSchema = z.object({
 });
 export type FederationDelegateInput = z.infer<typeof FederationDelegateInputSchema>;
 export type FederationDelegateInputRaw = z.input<typeof FederationDelegateInputSchema>;
+
+/**
+ * Sanitized read-only external delegation projection exposed by
+ * `GET /api/v1/federation/delegations` and `GET /api/v1/federation/overview`.
+ * Strictly omits callback tokens, callback token hashes, and DLP rule internals.
+ */
+export const SanitizedExternalDelegationSchema = z.object({
+  id: z.string().min(1),
+  parentSessionId: z.string().min(1),
+  rootSessionId: z.string().min(1),
+  workstreamId: z.string().min(1).nullable().optional(),
+  batchKey: z.string().min(1).nullable().optional(),
+  targetHubLabel: z.string().min(1),
+  targetProfile: z.string().min(1).nullable().optional(),
+  targetBotName: z.string().min(1),
+  remoteSessionId: z.string().min(1),
+  remoteHubUrl: FederationHttpUrlSchema.nullable().optional(),
+  title: z.string().min(1),
+  branchName: z.string().min(1).nullable().optional(),
+  status: ExternalDelegationStatusSchema,
+  stepCount: z.number().int().nonnegative(),
+  summary: z.string().nullable().optional(),
+  prUrl: FederationHttpUrlSchema.nullable().optional(),
+  wakePolicy: ExternalDelegationWakePolicySchema.optional().default("immediate"),
+  createdAt: z.number().int().positive(),
+  updatedAt: z.number().int().positive(),
+  completedAt: z.number().int().positive().nullable().optional(),
+});
+export type SanitizedExternalDelegation = z.infer<typeof SanitizedExternalDelegationSchema>;
+
+export const FederationDelegationsSummarySchema = z.object({
+  activeCount: z.number().int().nonnegative(),
+  completedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  cancelledCount: z.number().int().nonnegative(),
+  totalCount: z.number().int().nonnegative(),
+});
+export type FederationDelegationsSummary = z.infer<typeof FederationDelegationsSummarySchema>;
+
+export const FederationOverviewResponseSchema = z.object({
+  peers: z.array(FederationPeerSummarySchema),
+  summary: FederationDelegationsSummarySchema,
+  delegations: z.array(SanitizedExternalDelegationSchema),
+});
+export type FederationOverviewResponse = z.infer<typeof FederationOverviewResponseSchema>;

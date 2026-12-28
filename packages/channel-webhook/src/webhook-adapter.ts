@@ -4,11 +4,21 @@ import type { ChannelCapabilities, InboundEnvelope, OutboundResponse } from "@no
 
 export interface WebhookAdapterOptions {
   id?: string;
-  /** Shared HMAC-SHA256 secret used to authenticate incoming webhook payloads. */
+  /** Shared HMAC-SHA256 secret used to authenticate incoming and outgoing webhook payloads. */
   hmacSecret: string;
   /** Allowlist of sender IDs treated as owner (default empty => untrusted webhooks stay non-owner). */
   trustedSenderIds?: string[];
-  /** Optional outbound callback dispatcher (defaults to recording or HTTP POST if callbackUrl set). */
+  /** Optional outbound HTTP callback URL receiving HMAC-signed POST payloads (`x-nous-signature` + `x-nous-timestamp`). */
+  callbackUrl?: string;
+  /** Optional timeout (ms) for outbound `callbackUrl` POST requests (default 15_000 ms). */
+  callbackTimeoutMs?: number;
+  /** Optional anti-replay skew window (seconds) validated against inbound `x-nous-timestamp`. */
+  maxReplaySkewSec?: number;
+  /** Optional custom `fetch` implementation (for deterministic offline tests). */
+  fetchImpl?: typeof fetch;
+  /** Optional clock override (for deterministic offline tests). */
+  nowMs?: () => number;
+  /** Optional outbound callback dispatcher (takes precedence over `callbackUrl` when provided). */
   onOutbound?: (res: OutboundResponse) => Promise<{ externalMessageId: string }>;
 }
 
@@ -45,6 +55,15 @@ export function verifyWebhookSignature(
   return timingSafeEqual(a, b);
 }
 
+function parseTimestampEpochSec(rawHeader: string | undefined): number | null {
+  if (!rawHeader) return null;
+  const trimmed = rawHeader.trim();
+  if (!/^\d{9,16}$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+}
+
 /**
  * Generic HMAC-authenticated Webhook channel adapter for GitHub / GitLab / CI / monitoring alerts.
  */
@@ -54,6 +73,11 @@ export class WebhookChannelAdapter implements ChannelAdapter {
 
   private readonly hmacSecret: string;
   private readonly trustedSenders: Set<string>;
+  private readonly callbackUrl?: string;
+  private readonly callbackTimeoutMs: number;
+  private readonly maxReplaySkewSec?: number;
+  private readonly fetchImpl: typeof fetch;
+  private readonly nowMs: () => number;
   private readonly onOutbound?: (res: OutboundResponse) => Promise<{ externalMessageId: string }>;
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
   private sentCount = 0;
@@ -62,6 +86,11 @@ export class WebhookChannelAdapter implements ChannelAdapter {
     this.id = opts.id ?? "webhook";
     this.hmacSecret = opts.hmacSecret;
     this.trustedSenders = new Set(opts.trustedSenderIds ?? []);
+    this.callbackUrl = opts.callbackUrl?.trim() || undefined;
+    this.callbackTimeoutMs = Math.max(500, opts.callbackTimeoutMs ?? 15_000);
+    this.maxReplaySkewSec = opts.maxReplaySkewSec;
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.nowMs = opts.nowMs ?? Date.now;
     this.onOutbound = opts.onOutbound;
   }
 
@@ -77,12 +106,56 @@ export class WebhookChannelAdapter implements ChannelAdapter {
     if (this.onOutbound) {
       return this.onOutbound(res);
     }
+    if (this.callbackUrl) {
+      const body = JSON.stringify({
+        channelId: this.id,
+        conversationKey: res.conversationKey,
+        ...(res.threadKey ? { threadKey: res.threadKey } : {}),
+        markdown: res.markdown,
+        ...(res.artifactIds ? { artifactIds: res.artifactIds } : {}),
+        ...(res.actions ? { actions: res.actions } : {}),
+        ...(res.editMessageId ? { editMessageId: res.editMessageId } : {}),
+        ...(res.isFinal !== undefined ? { isFinal: res.isFinal } : {}),
+      });
+      const timestamp = String(Math.floor(this.nowMs() / 1000));
+      const signature = computeWebhookSignature(body, this.hmacSecret);
+      const response = await this.fetchImpl(this.callbackUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nous-signature": signature,
+          "x-nous-timestamp": timestamp,
+        },
+        body,
+        signal: AbortSignal.timeout(this.callbackTimeoutMs),
+      });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new Error(
+          `Webhook outbound callback POST failed (${response.status}): ${errText.slice(0, 200)}`,
+        );
+      }
+      this.sentCount += 1;
+      try {
+        const parsed = (await response.json()) as { externalMessageId?: unknown; id?: unknown };
+        if (typeof parsed.externalMessageId === "string" && parsed.externalMessageId) {
+          return { externalMessageId: parsed.externalMessageId };
+        }
+        if (typeof parsed.id === "string" && parsed.id) {
+          return { externalMessageId: parsed.id };
+        }
+      } catch {
+        // Non-JSON 2xx acknowledgement is valid
+      }
+      return { externalMessageId: `wh_out_${this.sentCount}` };
+    }
     this.sentCount += 1;
     return { externalMessageId: `wh_out_${this.sentCount}` };
   }
 
   /**
-   * Verifies HMAC-SHA256 signature and normalizes incoming HTTP webhook payload into an InboundEnvelope.
+   * Verifies HMAC-SHA256 signature (and optional anti-replay timestamp skew) and normalizes
+   * incoming HTTP webhook payload into an InboundEnvelope.
    */
   public async handleHttpRequest(req: IncomingWebhookRequest): Promise<{ accepted: boolean; reason?: string }> {
     const lowerHeaders: Record<string, string | undefined> = {};
@@ -93,6 +166,17 @@ export class WebhookChannelAdapter implements ChannelAdapter {
     const sig = lowerHeaders["x-hub-signature-256"] ?? lowerHeaders["x-nous-signature"];
     if (!verifyWebhookSignature(req.rawBody, sig, this.hmacSecret)) {
       return { accepted: false, reason: "INVALID_HMAC_SIGNATURE" };
+    }
+
+    if (this.maxReplaySkewSec !== undefined && this.maxReplaySkewSec >= 0) {
+      const tsSec = parseTimestampEpochSec(lowerHeaders["x-nous-timestamp"]);
+      if (tsSec === null) {
+        return { accepted: false, reason: "INVALID_TIMESTAMP" };
+      }
+      const nowSec = Math.floor(this.nowMs() / 1000);
+      if (Math.abs(nowSec - tsSec) > this.maxReplaySkewSec) {
+        return { accepted: false, reason: "REPLAY_TIMESTAMP_SKEW" };
+      }
     }
 
     if (!this.onInbound) {
@@ -143,7 +227,7 @@ export class WebhookChannelAdapter implements ChannelAdapter {
       },
       text,
       attachments: [],
-      timestamp: Date.now(),
+      timestamp: this.nowMs(),
     });
 
     return { accepted: true };

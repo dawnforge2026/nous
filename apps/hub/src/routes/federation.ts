@@ -5,9 +5,12 @@ import {
   EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
   ExternalDelegationCallbackInputSchema,
   ExternalDelegationCreateInputSchema,
+  ExternalDelegationStatusSchema,
   ExternalDelegationUpdateInputSchema,
   FederationDelegateInputSchema,
   type ExternalDelegationRecord,
+  type ExternalDelegationStatus,
+  type SanitizedExternalDelegation,
 } from "@nous/protocol";
 import { extractBearerToken } from "../auth.js";
 import type { HubContext } from "../context.js";
@@ -301,8 +304,54 @@ export function registerFederationCallbackRoute(app: Hono, ctx: HubContext): voi
 }
 
 /**
+ * Strictly projects an external delegation record into its sanitized read-only form
+ * for observability endpoints (`GET /api/v1/federation/delegations` & `/overview`).
+ * Never exposes callback tokens, callback token hashes, or DLP rules.
+ */
+export function sanitizeExternalDelegationForRead(
+  record: ExternalDelegationRecord,
+): SanitizedExternalDelegation {
+  return {
+    id: record.id,
+    parentSessionId: record.parentSessionId,
+    rootSessionId: record.rootSessionId,
+    workstreamId: record.workstreamId ?? null,
+    batchKey: record.batchKey ?? null,
+    targetHubLabel: redactSecrets(record.targetHubLabel),
+    targetProfile: record.targetProfile ? redactSecrets(record.targetProfile) : null,
+    targetBotName: redactSecrets(record.targetBotName),
+    remoteSessionId: record.remoteSessionId,
+    remoteHubUrl: record.remoteHubUrl ?? null,
+    title: redactSecrets(record.title),
+    branchName: record.branchName ? redactSecrets(record.branchName) : null,
+    status: record.status,
+    stepCount: record.stepCount,
+    summary:
+      typeof record.summary === "string"
+        ? redactSecrets(record.summary).slice(0, EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS)
+        : null,
+    prUrl: record.prUrl ?? null,
+    wakePolicy: record.wakePolicy ?? "immediate",
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    completedAt: record.completedAt ?? null,
+  };
+}
+
+function parseDelegationLimitParam(raw: string | undefined, fallback = 50): number | null {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 200) {
+    return null;
+  }
+  return parsed;
+}
+
+/**
  * Registers owner/Hub authenticated Cross-Hub Federation Delegation management routes:
  * - `GET /api/v1/federation/peers`
+ * - `GET /api/v1/federation/delegations`
+ * - `GET /api/v1/federation/overview`
  * - `POST /api/v1/sessions/:id/federation/delegate`
  * - `POST /api/v1/sessions/:id/external-delegations`
  * - `GET /api/v1/sessions/:id/external-delegations`
@@ -311,6 +360,75 @@ export function registerFederationCallbackRoute(app: Hono, ctx: HubContext): voi
 export function registerFederationRoutes(app: Hono, ctx: HubContext): void {
   app.get("/api/v1/federation/peers", (c) => {
     return c.json({ peers: ctx.services.federation.listSanitizedPeers() });
+  });
+
+  app.get("/api/v1/federation/delegations", (c) => {
+    const rawStatus = c.req.query("status")?.trim();
+    let statusFilter: ExternalDelegationStatus | "active" | undefined;
+    if (rawStatus && rawStatus !== "all") {
+      if (rawStatus === "active") {
+        statusFilter = "active";
+      } else {
+        const parsedStatus = ExternalDelegationStatusSchema.safeParse(rawStatus);
+        if (!parsedStatus.success) {
+          return c.json(
+            {
+              error: "VALIDATION_ERROR",
+              message: `Invalid status query parameter: ${rawStatus}`,
+            },
+            400,
+          );
+        }
+        statusFilter = parsedStatus.data;
+      }
+    }
+
+    const limit = parseDelegationLimitParam(c.req.query("limit"), 50);
+    if (limit === null) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: "limit query parameter must be an integer between 1 and 200",
+        },
+        400,
+      );
+    }
+
+    const records = ctx.orchestrator.listExternalDelegations({
+      ...(statusFilter ? { status: statusFilter } : {}),
+      limit,
+      order: "desc",
+    });
+    const summary = ctx.orchestrator.summarizeExternalDelegations();
+    return c.json({
+      delegations: records.map(sanitizeExternalDelegationForRead),
+      summary,
+    });
+  });
+
+  app.get("/api/v1/federation/overview", (c) => {
+    const limit = parseDelegationLimitParam(c.req.query("limit"), 50);
+    if (limit === null) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: "limit query parameter must be an integer between 1 and 200",
+        },
+        400,
+      );
+    }
+
+    const peers = ctx.services.federation.listSanitizedPeers();
+    const summary = ctx.orchestrator.summarizeExternalDelegations();
+    const delegations = ctx.orchestrator
+      .listExternalDelegations({ limit, order: "desc" })
+      .map(sanitizeExternalDelegationForRead);
+
+    return c.json({
+      peers,
+      summary,
+      delegations,
+    });
   });
 
   app.post("/api/v1/sessions/:id/federation/delegate", async (c) => {

@@ -12,7 +12,7 @@ import { describeToolCall, parseChildReport } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 
 export type InspectorTab = "diff" | "child" | "schedule" | "terminal" | "files" | "web" | "info";
-export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "checkpoint";
+export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "commits" | "checkpoint";
 
 export interface TraceAbortRecoveryInput {
   abortedRootId: string | null;
@@ -79,6 +79,12 @@ export interface RightInspectorProps {
   bot: BotSummary | null;
   node: NodeSummary | null;
   project?: ProjectSummary | null;
+  /** Compact pane/session indicator shown when Split View is open. */
+  splitPaneIndicator?: {
+    pane: "primary" | "secondary";
+    sessionId: string;
+    sessionTitle: string;
+  } | null;
   nodes: NodeSummary[];
   bots: BotSummary[];
   workstreams?: WorkstreamSummary[];
@@ -137,6 +143,7 @@ export interface RightInspectorProps {
 }
 
 export const CHILD_REFRESH_FALLBACK_COOLDOWN_MS = 2000;
+export const TRACE_REFRESH_THROTTLE_MS = 1800;
 const SESSION_ID_RE = /\b(sess_[a-zA-Z0-9_-]+)\b/g;
 
 export function defaultShellForPlatform(platform?: string): string {

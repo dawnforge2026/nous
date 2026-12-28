@@ -16,10 +16,15 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import {
+  getWorkstreamBlueprint,
+  listWorkstreamBlueprints,
+} from "../services/workstream-blueprints.js";
+import {
   parseWorkstreamStatusFilter,
   WorkstreamBindSessionBodySchema,
 } from "../utils/http-helpers.js";
 import { isUnderRemoteRoot } from "../utils/path-git.js";
+import { enrichTaskTraceWithRemoteSubTraces } from "./observatory.js";
 
 function mapWorkstreamRouteError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
@@ -239,6 +244,10 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
     return c.json({ workstreams: ctx.orchestrator.listWorkstreams({ status }) });
   });
 
+  app.get("/api/v1/workstreams/blueprints", (c) => {
+    return c.json({ blueprints: listWorkstreamBlueprints() });
+  });
+
   app.post("/api/v1/workstreams", async (c) => {
     try {
       const parsed = WorkstreamCreateInputSchema.parse(await c.req.json());
@@ -247,9 +256,53 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       for (const tag of parsed.tags ?? []) {
         assertNoSecrets(tag);
       }
+
+      if (parsed.blueprintId) {
+        const blueprint = getWorkstreamBlueprint(parsed.blueprintId);
+        if (!blueprint) {
+          return c.json(
+            {
+              error: "WORKSTREAM_BLUEPRINT_NOT_FOUND",
+              message: `Unknown workstream blueprint: ${parsed.blueprintId}`,
+            },
+            400,
+          );
+        }
+
+        const effectiveBriefMd =
+          parsed.briefMd !== undefined && parsed.briefMd.trim().length > 0
+            ? parsed.briefMd
+            : blueprint.briefTemplate;
+        const effectivePhase = parsed.phase ?? blueprint.defaultPhase;
+        const effectiveTags =
+          parsed.tags && parsed.tags.length > 0 ? parsed.tags : blueprint.tags;
+
+        assertNoSecrets(effectiveBriefMd);
+        for (const doc of blueprint.starterDocs) {
+          assertNoSecrets(doc.title);
+          assertNoSecrets(doc.contentMd);
+        }
+
+        const workstream = ctx.orchestrator.createWorkstream(
+          {
+            ...parsed,
+            phase: effectivePhase,
+            briefMd: effectiveBriefMd,
+            tags: effectiveTags,
+          },
+          { starterDocs: blueprint.starterDocs },
+        );
+        const seededDocs = blueprint.starterDocs.map((d) => d.slug);
+        ctx.broadcastWorkstreamUpdate(workstream.id, "created", {
+          blueprintId: blueprint.id,
+          seededDocs,
+        });
+        return c.json({ workstream, seededDocs, blueprintId: blueprint.id }, 201);
+      }
+
       const workstream = ctx.orchestrator.createWorkstream(parsed);
       ctx.broadcastWorkstreamUpdate(workstream.id, "created");
-      return c.json({ workstream }, 201);
+      return c.json({ workstream, seededDocs: [] }, 201);
     } catch (err) {
       const mapped = mapWorkstreamRouteError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
@@ -290,14 +343,14 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
     });
   });
 
-  app.get("/api/v1/workstreams/:id/trace", (c) => {
+  app.get("/api/v1/workstreams/:id/trace", async (c) => {
     try {
       const id = c.req.param("id");
-      return c.json(
-        ctx.services.turnLifecycle.redactTaskTraceContinuityBriefs(
-          ctx.orchestrator.getWorkstreamTrace(id),
-        ),
+      const redacted = ctx.services.turnLifecycle.redactTaskTraceContinuityBriefs(
+        ctx.orchestrator.getWorkstreamTrace(id),
       );
+      const enriched = await enrichTaskTraceWithRemoteSubTraces(ctx, redacted);
+      return c.json(enriched);
     } catch (err) {
       if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
         return c.json({ error: err.code, message: err.message }, 404);
@@ -907,5 +960,23 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       if (mapped) return c.json(mapped.body, mapped.status);
       throw err;
     }
+  });
+
+  app.get("/api/v1/workstreams/:id/delegation-batches", (c) => {
+    const id = c.req.param("id");
+    const ws = ctx.orchestrator.getWorkstream(id);
+    if (!ws) {
+      return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
+    }
+    const rawStatus = c.req.query("status")?.trim();
+    const status =
+      rawStatus === "open" || rawStatus === "flushed" || rawStatus === "cancelled" || rawStatus === "all"
+        ? rawStatus
+        : undefined;
+    const batches = ctx.services.delegation.listDelegationBatchViews({
+      workstreamId: id,
+      ...(status ? { status } : {}),
+    });
+    return c.json({ batches });
   });
 }

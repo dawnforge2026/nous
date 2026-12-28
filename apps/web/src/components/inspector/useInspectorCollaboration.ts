@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelDelegationBatch,
+  fetchSessionDelegationBatches,
   fetchSessionEvents,
   fetchTaskTrace,
+  flushDelegationBatch,
   hubFetch,
+  type DelegationBatchView,
   type DurableEventRecord,
   type LiveStepUsage,
   type SessionSummary,
@@ -15,14 +19,15 @@ import {
   mergeLiveStepUsageIntoTrace,
   type TokenMetricMode,
 } from "../../lib/rollover-chains.js";
+import { useLiveStepUsageMap } from "../../lib/live-stream-store.js";
 import {
   CHILD_REFRESH_FALLBACK_COOLDOWN_MS,
+  TRACE_REFRESH_THROTTLE_MS,
   extractDelegatedChildIdsFromEvents,
   isAbortError,
   resolveTraceAbortRecovery,
   type InspectorTab,
 } from "./helpers.js";
-import { TRACE_REFRESH_THROTTLE_MS } from "./InspectorCollaborationPanel.js";
 
 export interface UseInspectorCollaborationParams {
   hubUrl: string;
@@ -68,6 +73,9 @@ export function useInspectorCollaboration({
   const [childEvents, setChildEvents] = useState<DurableEventRecord[]>([]);
   const [childLoading, setChildLoading] = useState(false);
   const [childRefreshNonce, setChildRefreshNonce] = useState(0);
+  const [delegationBatches, setDelegationBatches] = useState<DelegationBatchView[]>([]);
+  const [busyBatchId, setBusyBatchId] = useState<string | null>(null);
+  const [batchRefreshNonce, setBatchRefreshNonce] = useState(0);
   const loadedChildIdRef = useRef<string | null>(null);
   const lastChildRefreshAtRef = useRef<number>(0);
   const lastChildRefreshNonceRef = useRef<number>(0);
@@ -423,11 +431,6 @@ export function useInspectorCollaboration({
     [hubUrl],
   );
 
-  const liveTrace = useMemo(() => {
-    if (!rawTrace) return null;
-    return mergeLiveStepUsageIntoTrace(rawTrace, liveStepUsageBySession ?? {});
-  }, [rawTrace, liveStepUsageBySession]);
-
   const traceKnownSessionIds = useMemo(() => {
     const ids = new Set<string>();
     if (session?.id) ids.add(session.id);
@@ -441,6 +444,17 @@ export function useInspectorCollaboration({
     }
     return ids;
   }, [session?.id, traceRootId, chainSessionIdList, aggregatedChildSessions, rawTrace]);
+
+  const storeStepUsageBySession = useLiveStepUsageMap(
+    activeTab === "child" && liveStepUsageBySession === undefined,
+    traceKnownSessionIds,
+  );
+  const effectiveLiveStepUsageBySession = liveStepUsageBySession ?? storeStepUsageBySession;
+
+  const liveTrace = useMemo(() => {
+    if (!rawTrace) return null;
+    return mergeLiveStepUsageIntoTrace(rawTrace, effectiveLiveStepUsageBySession);
+  }, [rawTrace, effectiveLiveStepUsageBySession]);
 
   // Cleanup trace request & timer on unmount or leaving child tab (FE-R2-P1-3)
   useEffect(() => {
@@ -817,8 +831,55 @@ export function useInspectorCollaboration({
         ? aggregatedChildSessions.length
         : undefined;
 
+  useEffect(() => {
+    if (activeTab !== "child" || !session) {
+      return;
+    }
+    const ac = new AbortController();
+    void fetchSessionDelegationBatches(hubUrl, session.id, {
+      includeTree: true,
+      signal: ac.signal,
+    })
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          setDelegationBatches(res.batches ?? []);
+        }
+      })
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [activeTab, hubUrl, session?.id, eventTick, batchRefreshNonce]);
+
+  const handleFlushDelegationBatch = useCallback(
+    async (batchId: string) => {
+      setBusyBatchId(batchId);
+      try {
+        await flushDelegationBatch(hubUrl, batchId);
+        setBatchRefreshNonce((n) => n + 1);
+        setTraceRefreshNonce((n) => n + 1);
+      } finally {
+        setBusyBatchId(null);
+      }
+    },
+    [hubUrl],
+  );
+
+  const handleCancelDelegationBatch = useCallback(
+    async (batchId: string) => {
+      setBusyBatchId(batchId);
+      try {
+        await cancelDelegationBatch(hubUrl, batchId);
+        setBatchRefreshNonce((n) => n + 1);
+        setTraceRefreshNonce((n) => n + 1);
+      } finally {
+        setBusyBatchId(null);
+      }
+    },
+    [hubUrl],
+  );
+
   const refreshTrace = useCallback(() => {
     setTraceRefreshNonce((n) => n + 1);
+    setBatchRefreshNonce((n) => n + 1);
   }, []);
 
   const refreshChildEvents = useCallback(() => {
@@ -839,6 +900,10 @@ export function useInspectorCollaboration({
     handleSelectTraceSession,
     refreshTrace,
     externalDelegations,
+    delegationBatches,
+    busyBatchId,
+    handleFlushDelegationBatch,
+    handleCancelDelegationBatch,
     childTurns,
     childLoading,
     refreshChildEvents,

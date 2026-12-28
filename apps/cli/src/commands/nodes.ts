@@ -104,6 +104,19 @@ export function registerNodesCommand(ctx: CliContext): void {
       );
     });
   nodesCmd
+    .command("doctor")
+    .description("Run Owner-only remote diagnostics (dependencies, ACP adapters, sandbox, CUA) on a connected node")
+    .requiredOption("--node <nodeId>", "Target online node ID")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/doctor`, {
+          method: "POST",
+        }),
+        g.json,
+      );
+    });
+  nodesCmd
     .command("doctor-sync")
     .description("Run Owner-only remote dependency sync (agent-browser / manifest binaries) on a connected node")
     .requiredOption("--node <nodeId>", "Target online node ID")

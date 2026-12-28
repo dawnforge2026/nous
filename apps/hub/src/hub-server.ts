@@ -64,6 +64,7 @@ import type {
   ControlAuthResult,
   EnrichedSkillDraft,
   FederationDelegateResult,
+  FederationLivenessReconcileSummary,
   HubContext,
   HubFederationPeerRuntimeConfig,
   HubLifecycleLauncher,
@@ -99,6 +100,7 @@ import { registerAllBuiltinMcpTools } from "./mcp/index.js";
 import { buildHubHttpApp } from "./routes/index.js";
 import {
   AnomalyService,
+  getAnomalyService,
   type EnrichedAgentAnomaly,
   type HubAnomalyScanResponse,
   type HubTrajectoryDistillResult,
@@ -108,6 +110,8 @@ import { DecisionService } from "./services/decision-service.js";
 import { DelegationService } from "./services/delegation.js";
 import { HubFailoverService } from "./services/failover-service.js";
 import {
+  DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
+  DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
   extractFirstSafePullRequestUrl,
   FederationCallbackDeliveryError,
   FederationService,
@@ -116,10 +120,24 @@ import {
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
 import {
+  APNS_JWT_CACHE_TTL_MS,
+  APNS_PRODUCTION_BASE_URL,
+  APNS_SANDBOX_BASE_URL,
+  createApnsJwt,
+  NodeHttp2ApnsProvider,
+  resolveApnsProviderConfigFromEnv,
+  type ApnsJwtResult,
+  type NodeHttp2ApnsProviderConfig,
+} from "./services/apns-provider.js";
+import {
   buildMobilePushDeepLink,
   encryptBarkPayloadAes256Cbc,
+  isHardL2ApprovalPayload,
+  isInQuietHours,
   MobilePushService,
   type ApnsPushProvider,
+  type ApnsPushSendResult,
+  type DispatchPushOptions,
   type MobilePushDeliveryResult,
   type MobilePushPayload,
 } from "./services/mobile-push.js";
@@ -173,10 +191,16 @@ import { attachWsUpgradeRouter } from "./ws/upgrade-router.js";
 // Preserve 100% of named value, class, function, constant, interface, and type exports
 export {
   AnomalyService,
+  APNS_JWT_CACHE_TTL_MS,
+  APNS_PRODUCTION_BASE_URL,
+  APNS_SANDBOX_BASE_URL,
   BrowserLeaseRegistry,
   buildMobilePushDeepLink,
   classifyDesktopCuaError,
   compareSemver,
+  createApnsJwt,
+  DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
+  DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
@@ -191,6 +215,8 @@ export {
   HubHookRegistry,
   inspectNodeUpgradeTransport,
   isDisallowedUpdateIp,
+  isHardL2ApprovalPayload,
+  isInQuietHours,
   isLoopbackBindHost,
   isLoopbackRemoteAddress,
   isUnderRemoteRoot,
@@ -198,21 +224,27 @@ export {
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
   MobilePushService,
+  NodeHttp2ApnsProvider,
   NodeNotConnectedError,
   NodeRpcError,
   normalizeBrowserAllowedDomains,
   normalizeRemotePath,
   parseSafeUpdateEndpointUrl,
   RelayTunnelService,
+  resolveApnsProviderConfigFromEnv,
   scanFederationOutboundDlp,
+  type ApnsJwtResult,
   type ApnsPushProvider,
+  type ApnsPushSendResult,
   type ControlAuthHeaders,
   type ControlAuthResult,
   type DesktopCuaMaterializedScreenshot,
+  type DispatchPushOptions,
   type EnrichedAgentAnomaly,
   type EnrichedBrowserTakeover,
   type EnrichedSkillDraft,
   type FederationDelegateResult,
+  type FederationLivenessReconcileSummary,
   type GuardEvaluationResult,
   type GuardHookHandlerContext,
   type HubAnomalyScanResponse,
@@ -227,6 +259,7 @@ export {
   type LocalObserverHookHandler,
   type MobilePushDeliveryResult,
   type MobilePushPayload,
+  type NodeHttp2ApnsProviderConfig,
   type NodeTransportSecurityInfo,
   type ObserverHookHandlerContext,
   type RegisteredHookSummary,
@@ -270,9 +303,11 @@ export class HubServer {
 
   private server: ServerType | null = null;
   private wss: WebSocketServer | null = null;
+  private nodeWss: WebSocketServer | null = null;
   private staleTurnTimer: NodeJS.Timeout | null = null;
   private artifactPruneTimer: NodeJS.Timeout | null = null;
   private browserLeaseSweepTimer: NodeJS.Timeout | null = null;
+  private dbMaintenanceTimer: NodeJS.Timeout | null = null;
   private startedAt = Date.now();
   private boundPort = 0;
 
@@ -286,6 +321,9 @@ export class HubServer {
   private readonly staleInflightTurnTtlMs: number;
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
+  private readonly dbMaintenanceIntervalMs: number;
+  private readonly anomalyScanIntervalMs: number;
+  private anomalySweepTimer: NodeJS.Timeout | null = null;
   private readonly cookieSecret: string;
   private readonly internalRelayDispatchSecret: string;
   private readonly deviceLastSeenTouchAt = new Map<string, number>();
@@ -338,6 +376,8 @@ export class HubServer {
       opts.artifactPruneIntervalMs ?? DEFAULT_ARTIFACT_PRUNE_INTERVAL_MS;
     this.browserLeaseSweepIntervalMs =
       opts.browserLeaseSweepIntervalMs ?? DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS;
+    this.dbMaintenanceIntervalMs = opts.dbMaintenanceIntervalMs ?? 60 * 60_000;
+    this.anomalyScanIntervalMs = opts.anomalyScanIntervalMs ?? 120_000;
     const browserLeaseIdleTtlMs = Math.max(
       1,
       opts.browserLeaseIdleTtlMs ?? DEFAULT_BROWSER_LEASE_IDLE_TTL_MS,
@@ -452,7 +492,7 @@ export class HubServer {
       redactSecrets,
     });
     this.outbox = new OutboxWorker(this.orchestrator, {
-      pollIntervalMs: opts.outboxPollMs ?? 30,
+      pollIntervalMs: opts.outboxPollMs ?? 300,
       baseRetryDelayMs: opts.outboxBaseRetryDelayMs ?? 500,
       onCheckpointUnlocked: (sessionId) => {
         if (!this.ctx.services.decisions.handleSessionBecameIdleForTakeovers(sessionId)) {
@@ -485,6 +525,7 @@ export class HubServer {
 
     this.hooks = new HubHookRegistry(this.orchestrator, {
       webhookFetch: opts.hookWebhookFetch,
+      networkBoundary: this.networkBoundary,
     });
 
     if (!this.cloudPortAllowed) {
@@ -506,6 +547,9 @@ export class HubServer {
         allowLocalInsecureWs: parsedRelay.allowLocalInsecureWs,
         proxyUrl: parsedRelay.proxyUrl,
         reconnectIntervalMs: parsedRelay.reconnectIntervalMs,
+        ...(parsedRelay.keepaliveIntervalMs !== undefined
+          ? { keepaliveIntervalMs: parsedRelay.keepaliveIntervalMs }
+          : {}),
         roomId: parsedRelay.roomId,
         identity,
         resolvePeer: (idOrFp) =>
@@ -563,6 +607,9 @@ export class HubServer {
         shouldDeferOneShotJob: (job, now) =>
           this.ctx.services.outboxAndEvents.shouldDeferOneShotWakeup(job, now),
         claimOneShotJob: (id, now) => this.orchestrator.claimOneShotCronJob(id, now),
+        deferOneShotJob: (job, nextRunAt) => {
+          this.orchestrator.restoreClaimedOneShotWakeup(job, nextRunAt);
+        },
         onTrigger: async (job, now) => {
           return await this.ctx.services.outboxAndEvents.executeCronJob(job, now);
         },
@@ -818,6 +865,8 @@ export class HubServer {
       peerCredentials: opts.federationPeerCredentials,
       fetchImpl: opts.federationFetch,
       progressCallbackIntervalMs: opts.federationProgressCallbackIntervalMs,
+      livenessIntervalMs: opts.federationLivenessIntervalMs,
+      staleThresholdMs: opts.federationStaleThresholdMs,
     });
     services.workstream = new WorkstreamService(this.ctx);
     services.browser = new BrowserService(this.ctx);
@@ -826,9 +875,18 @@ export class HubServer {
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
+    const resolvedApnsProvider: ApnsPushProvider | undefined =
+      opts.apnsProvider ??
+      (opts.apnsConfig
+        ? new NodeHttp2ApnsProvider(opts.apnsConfig)
+        : (() => {
+            const envApns = resolveApnsProviderConfigFromEnv();
+            return envApns ? new NodeHttp2ApnsProvider(envApns) : undefined;
+          })());
     services.mobilePush = new MobilePushService(this.ctx, {
       fetchImpl: opts.pushFetch,
-      apnsProvider: opts.apnsProvider,
+      apnsProvider: resolvedApnsProvider,
+      now: opts.pushNow,
     });
     services.relayTunnel = new RelayTunnelService(
       this.ctx,
@@ -888,6 +946,16 @@ export class HubServer {
             decision: res?.decision,
             resolvedBy: res?.resolvedBy,
           },
+        });
+      } else if (evt.kind === "budget_threshold_reached") {
+        const bp =
+          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+            ? (evt.payload as Record<string, unknown>)
+            : {};
+        this.hooks.dispatchObserver("budget_threshold_reached", {
+          sessionId: evt.sessionId,
+          botId: sess?.botId ?? (typeof bp.botId === "string" ? bp.botId : undefined),
+          payload: bp,
         });
       }
     });
@@ -1172,8 +1240,10 @@ export class HubServer {
       );
     }
 
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 1 * 1024 * 1024 });
+    this.nodeWss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
     attachWsUpgradeRouter(this.server, this.wss, {
+      nodeWss: this.nodeWss,
       getBoundPort: () => this.boundPort,
       isOriginAllowed: (origin, reqHost) => this.isOriginAllowed(origin, reqHost),
       isControlRequestAuthorized: (headers, queryToken) =>
@@ -1222,6 +1292,20 @@ export class HubServer {
 
     this.nodeBridge.startHealthMonitor();
     this.uiSockets.startHeartbeat();
+    this.browserStream.startHeartbeat();
+    this.ptyProxy.startHeartbeat();
+
+    // Periodic SQLite maintenance (hourly prune of terminal outbox/receipts/hook_runs + PASSIVE WAL checkpoint)
+    if (this.dbMaintenanceIntervalMs > 0) {
+      this.dbMaintenanceTimer = setInterval(() => {
+        try {
+          this.orchestrator.runMaintenance();
+        } catch {
+          // Best-effort periodic DB maintenance
+        }
+      }, this.dbMaintenanceIntervalMs);
+      this.dbMaintenanceTimer.unref?.();
+    }
 
     // Shared Infra #2: prune expired artifacts on startup and periodically (default 10m)
     try {
@@ -1250,8 +1334,21 @@ export class HubServer {
       this.browserLeaseSweepTimer.unref?.();
     }
 
+    // Proactive AgentOps periodic anomaly sweep (default 120s; <= 0 disables)
+    if (this.anomalyScanIntervalMs > 0) {
+      this.anomalySweepTimer = setInterval(() => {
+        try {
+          getAnomalyService(this.ctx).scanAnomalies();
+        } catch {
+          // Best-effort periodic anomaly sweep
+        }
+      }, this.anomalyScanIntervalMs);
+      this.anomalySweepTimer.unref?.();
+    }
+
     this.startedAt = Date.now();
     this.ctx.services.lifecycle.startStartupReconcileTimer();
+    this.ctx.services.federation.startLivenessReconciler();
 
     return {
       host: this.host,
@@ -1275,9 +1372,19 @@ export class HubServer {
       clearInterval(this.browserLeaseSweepTimer);
       this.browserLeaseSweepTimer = null;
     }
+    if (this.dbMaintenanceTimer) {
+      clearInterval(this.dbMaintenanceTimer);
+      this.dbMaintenanceTimer = null;
+    }
+    if (this.anomalySweepTimer) {
+      clearInterval(this.anomalySweepTimer);
+      this.anomalySweepTimer = null;
+    }
+    getAnomalyService(this.ctx).stop();
     this.ctx.services.lifecycle.stopTimers();
+    this.ctx.services.federation.stopLivenessReconciler();
     this.cron.stop();
-    this.outbox.stop();
+    void this.outbox.stop();
     this.unsubscribeHookBus();
     this.unsubscribeSessionHooks();
     this.unsubscribeBus();
@@ -1312,6 +1419,10 @@ export class HubServer {
 
     this.nodeBridge.closeAll();
 
+    if (this.nodeWss) {
+      await new Promise<void>((r) => this.nodeWss!.close(() => r()));
+      this.nodeWss = null;
+    }
     if (this.wss) {
       await new Promise<void>((r) => this.wss!.close(() => r()));
       this.wss = null;
@@ -1320,6 +1431,7 @@ export class HubServer {
       await new Promise<void>((r) => this.server!.close(() => r()));
       this.server = null;
     }
+    await this.outbox.waitForIdle(1_000);
     this.coreDb.close();
     for (const dir of this.ephemeralTempDirs.splice(0)) {
       try {
@@ -1331,6 +1443,10 @@ export class HubServer {
   }
 
   // ---------- Delegated Public API Methods ----------
+
+  public flushMobilePush(): Promise<void> {
+    return this.ctx.services.mobilePush.flushPending();
+  }
 
   public isNodeConnected(nodeId: string): boolean {
     return this.rawNodeBridge.isNodeConnected(nodeId);
@@ -1405,6 +1521,13 @@ export class HubServer {
 
   public reconcileAndConsumePendingLifecycleReports() {
     return this.ctx.services.lifecycle.reconcileAndConsumePendingLifecycleReports();
+  }
+
+  public reconcileStaleExternalDelegations(opts?: {
+    staleThresholdMs?: number;
+    now?: number;
+  }): Promise<FederationLivenessReconcileSummary> {
+    return this.ctx.services.federation.reconcileStaleExternalDelegations(opts);
   }
 
   public getUpdateCacheSize(): number {

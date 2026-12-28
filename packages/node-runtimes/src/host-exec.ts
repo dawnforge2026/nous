@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { killProcessTree } from "./platform/process-tree.js";
+import { killProcessTree, sanitizeSubprocessEnv } from "./platform/process-tree.js";
 import { prepareSandboxedCommand, type SandboxSpec } from "./sandbox.js";
 
 export interface HostExecOptions {
@@ -48,10 +48,7 @@ export async function hostExec(opts: HostExecOptions): Promise<HostExecResult> {
     cwd: opts.cwd,
     detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      ...opts.env,
-    },
+    env: sanitizeSubprocessEnv(process.env, opts.env),
   });
 
   let stdout = "";

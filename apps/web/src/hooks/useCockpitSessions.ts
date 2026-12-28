@@ -9,7 +9,6 @@ import {
   normalizePermissionCapability,
   type BotSummary,
   type InboxPayload,
-  type LiveStepUsage,
   type NodeSummary,
   type ProjectSummary,
   type SessionSummary,
@@ -28,7 +27,13 @@ import {
 } from "../lib/app-routing.js";
 import { filterActiveFoldedChains, foldRolloverChains } from "../lib/rollover-chains.js";
 import { clearSessionLaneUnseen } from "../lib/session-read-state.js";
-import { isTauriDesktop, setBadgeCount, setWindowTitle } from "../lib/tauri-bridge.js";
+import {
+  isTauriDesktop,
+  setBadgeCount,
+  setTrayStatus,
+  setWindowTitle,
+  type TrayLampStatus,
+} from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
 
@@ -561,9 +566,56 @@ export function resolveChainAttention(
   };
 }
 
+/**
+ * Synchronizes the OS Dock/Taskbar badge count only from the primary desktop window (`"main"`).
+ * Secondary pop-out windows (`isSecondaryWindow === true`) are suppressed so they never overwrite
+ * global desktop badge state.
+ */
+export function syncPrimaryWindowBadgeCount(params: {
+  isSecondaryWindow?: boolean;
+  connState: ConnectionState;
+  inboxBadgeCount: number;
+}): boolean {
+  if (params.isSecondaryWindow) return false;
+  void setBadgeCount(
+    params.connState === "connected" && params.inboxBadgeCount > 0 ? params.inboxBadgeCount : null,
+  );
+  return true;
+}
+
+/**
+ * Synchronizes the OS system tray lamp, tooltip, and live `"待你处理 (N)"` pending count
+ * only from the primary desktop window (`"main"`).
+ */
+export function syncPrimaryWindowTrayStatus(params: {
+  isSecondaryWindow?: boolean;
+  wsConnected: boolean;
+  onlineNodes: number;
+  totalNodes: number;
+  activeProfile: string;
+  connState: ConnectionState;
+  inboxBadgeCount: number;
+}): boolean {
+  if (params.isSecondaryWindow) return false;
+  const status: TrayLampStatus = !params.wsConnected
+    ? "offline"
+    : params.onlineNodes > 0
+      ? "online"
+      : "degraded";
+  const tooltip = `Nous (${params.activeProfile}) · ${params.wsConnected ? "Hub 在线" : "重连中"} · ${params.onlineNodes}/${params.totalNodes} 节点在线`;
+  const pendingCount =
+    params.connState === "connected" && params.inboxBadgeCount > 0 ? params.inboxBadgeCount : 0;
+  void setTrayStatus(status, tooltip, pendingCount);
+  return true;
+}
+
 export interface UseCockpitSessionsParams {
   hubUrl: string;
   connState: ConnectionState;
+  activeProfile?: string;
+  wsConnected?: boolean;
+  onlineNodes?: number;
+  isSecondaryWindow?: boolean;
   route: MainRoute;
   setRoute: Dispatch<SetStateAction<MainRoute>>;
   nodes: NodeSummary[];
@@ -594,8 +646,11 @@ export interface UseCockpitSessionsParams {
   setInspectorFilePath: Dispatch<SetStateAction<string | null>>;
   setSidebarHidden: Dispatch<SetStateAction<boolean>>;
   sessionInspectorOpenPrefRef: MutableRefObject<boolean>;
+  splitSessionId?: string | null;
+  inspectedSessionId?: string | null;
+  setInspectedSessionId?: Dispatch<SetStateAction<string | null>>;
   setLiveRolloverEvent: Dispatch<SetStateAction<LiveRolloverEvent | null>>;
-  setLiveStepUsageBySession: Dispatch<SetStateAction<Record<string, LiveStepUsage>>>;
+  clearLiveStepUsage: (sessionId: string) => void;
   confirmLeaveUnsavedDrafts: (next?: MainRoute) => Promise<boolean>;
   navigateGuarded: (
     next: MainRoute,
@@ -617,6 +672,10 @@ export interface UseCockpitSessionsParams {
 export function useCockpitSessions({
   hubUrl,
   connState,
+  activeProfile = "work",
+  wsConnected = false,
+  onlineNodes = 0,
+  isSecondaryWindow = false,
   route,
   setRoute,
   nodes,
@@ -643,8 +702,11 @@ export function useCockpitSessions({
   setInspectorFilePath,
   setSidebarHidden,
   sessionInspectorOpenPrefRef,
+  splitSessionId = null,
+  inspectedSessionId = null,
+  setInspectedSessionId,
   setLiveRolloverEvent,
-  setLiveStepUsageBySession,
+  clearLiveStepUsage,
   confirmLeaveUnsavedDrafts,
   navigateGuarded,
   navigateGuardedRef,
@@ -708,6 +770,7 @@ export function useCockpitSessions({
     setInspectorDiffRange(null);
     setInspectorDiffMode(undefined);
     setInspectorChildSessionId(null);
+    setInspectedSessionId?.(null);
     setLiveRolloverEvent((prevEv) =>
       retainLiveRolloverOnRouteChange(prevEv, route.kind, routeSessionId),
     );
@@ -735,6 +798,7 @@ export function useCockpitSessions({
     setInspectorDiffRange,
     setInspectorDiffMode,
     setInspectorChildSessionId,
+    setInspectedSessionId,
     setLiveRolloverEvent,
     setInspectorFocusBotId,
     setInspectorOpen,
@@ -858,6 +922,110 @@ export function useCockpitSessions({
       return true;
     });
   }, [activeSession, activeRolloverChainIds, sessions]);
+
+  // Clear stale inspectedSessionId if the secondary split session closes or disappears
+  useEffect(() => {
+    if (!inspectedSessionId) return;
+    if (route.kind !== "session") {
+      setInspectedSessionId?.(null);
+      return;
+    }
+    const matchesPrimary = Boolean(activeSession && inspectedSessionId === activeSession.id);
+    const matchesSplit = Boolean(
+      splitSessionId &&
+        inspectedSessionId === splitSessionId &&
+        sessions.some((s) => s.id === splitSessionId),
+    );
+    if (!matchesPrimary && !matchesSplit) {
+      setInspectedSessionId?.(null);
+    }
+  }, [inspectedSessionId, route.kind, activeSession, splitSessionId, sessions, setInspectedSessionId]);
+
+  const inspectedSession = useMemo(() => {
+    if (
+      route.kind === "session" &&
+      inspectedSessionId &&
+      splitSessionId &&
+      inspectedSessionId === splitSessionId
+    ) {
+      const splitMatch = sessions.find((s) => s.id === splitSessionId) ?? null;
+      if (splitMatch) return splitMatch;
+    }
+    return activeSession;
+  }, [route.kind, inspectedSessionId, splitSessionId, sessions, activeSession]);
+
+  const isInspectingSplitSecondary = Boolean(
+    route.kind === "session" &&
+      activeSession &&
+      splitSessionId &&
+      inspectedSession &&
+      inspectedSession.id === splitSessionId &&
+      inspectedSession.id !== activeSession.id,
+  );
+
+  const inspectedBot = useMemo(() => {
+    if (!isInspectingSplitSecondary || !inspectedSession) return activeBot;
+    return bots.find((b) => b.id === inspectedSession.botId) ?? null;
+  }, [isInspectingSplitSecondary, inspectedSession, activeBot, bots]);
+
+  const inspectedNode = useMemo(() => {
+    if (!isInspectingSplitSecondary || !inspectedSession) return activeNode;
+    const nid = inspectorTerminalNodeId ?? inspectedSession.nodeId ?? inspectedBot?.defaultNodeId;
+    return nid ? nodes.find((n) => n.id === nid) ?? null : null;
+  }, [isInspectingSplitSecondary, inspectedSession, activeNode, inspectorTerminalNodeId, inspectedBot, nodes]);
+
+  const inspectedProject = useMemo(() => {
+    if (!isInspectingSplitSecondary || !inspectedSession) return activeProject;
+    return inspectedSession.projectId
+      ? projects.find((p) => p.id === inspectedSession.projectId) ?? null
+      : null;
+  }, [isInspectingSplitSecondary, inspectedSession, activeProject, projects]);
+
+  const inspectedRolloverChainIds = useMemo(() => {
+    if (!isInspectingSplitSecondary || !inspectedSession) return activeRolloverChainIds;
+    const chain = allFoldedChains.find((c) => c.allIds.includes(inspectedSession.id)) ?? null;
+    return chain?.allIds ?? [inspectedSession.id];
+  }, [isInspectingSplitSecondary, inspectedSession, activeRolloverChainIds, allFoldedChains]);
+
+  const inspectedChildSessions = useMemo(() => {
+    if (!isInspectingSplitSecondary || !inspectedSession) return childSessionsForActive;
+    const chainIdSet = new Set(inspectedRolloverChainIds ?? [inspectedSession.id]);
+    const directNext = inspectedSession.rolledOverTo?.trim();
+    if (directNext) chainIdSet.add(directNext);
+    const laneId = inspectedSession.logicalLaneId?.trim() || null;
+    return sessions.filter((s) => {
+      if (!s.parentSessionId || !chainIdSet.has(s.parentSessionId)) return false;
+      if (chainIdSet.has(s.id)) return false;
+      if (s.edgeKind === "rollover") return false;
+      if (laneId && s.logicalLaneId?.trim() === laneId) return false;
+      return true;
+    });
+  }, [isInspectingSplitSecondary, inspectedSession, childSessionsForActive, inspectedRolloverChainIds, sessions]);
+
+  const inspectorSplitPaneIndicator = useMemo(() => {
+    if (
+      route.kind !== "session" ||
+      !activeSession ||
+      !splitSessionId ||
+      splitSessionId === activeSession.id ||
+      !inspectedSession
+    ) {
+      return null;
+    }
+    const splitExists = sessions.some((s) => s.id === splitSessionId);
+    if (!splitExists) return null;
+    const pane: "primary" | "secondary" = isInspectingSplitSecondary ? "secondary" : "primary";
+    const title = getSessionDisplayTitle(inspectedSession, inspectedBot?.name);
+    return { pane, sessionId: inspectedSession.id, sessionTitle: title };
+  }, [
+    route.kind,
+    activeSession,
+    splitSessionId,
+    inspectedSession,
+    sessions,
+    isInspectingSplitSecondary,
+    inspectedBot?.name,
+  ]);
 
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -984,10 +1152,35 @@ export function useCockpitSessions({
     botById,
   ]);
 
-  // Sync macOS Dock / Windows Taskbar badge count (P1-05)
+  // Sync macOS Dock / Windows Taskbar badge count (P1-05; suppressed on secondary pop-out windows)
   useEffect(() => {
-    void setBadgeCount(connState === "connected" && inboxBadgeCount > 0 ? inboxBadgeCount : null);
-  }, [connState, inboxBadgeCount]);
+    syncPrimaryWindowBadgeCount({
+      isSecondaryWindow,
+      connState,
+      inboxBadgeCount,
+    });
+  }, [isSecondaryWindow, connState, inboxBadgeCount]);
+
+  // Sync Tauri system tray status, tooltip, and live pendingCount (suppressed on secondary windows)
+  useEffect(() => {
+    syncPrimaryWindowTrayStatus({
+      isSecondaryWindow,
+      wsConnected,
+      onlineNodes,
+      totalNodes: nodes.length,
+      activeProfile,
+      connState,
+      inboxBadgeCount,
+    });
+  }, [
+    isSecondaryWindow,
+    wsConnected,
+    onlineNodes,
+    nodes.length,
+    activeProfile,
+    connState,
+    inboxBadgeCount,
+  ]);
 
   const handleCreateSessionForBot = useCallback(
     async (botId: string) => {
@@ -1080,12 +1273,7 @@ export function useCockpitSessions({
         return updated;
       });
 
-      setLiveStepUsageBySession((prev) => {
-        if (!(prevSessionId in prev)) return prev;
-        const next = { ...prev };
-        delete next[prevSessionId];
-        return next;
-      });
+      clearLiveStepUsage(prevSessionId);
 
       setClickedSessionSection((prev) =>
         prev?.sessionId === prevSessionId
@@ -1115,7 +1303,7 @@ export function useCockpitSessions({
     },
     [
       setSessions,
-      setLiveStepUsageBySession,
+      clearLiveStepUsage,
       setClickedSessionSection,
       setLiveRolloverEvent,
       setRoute,
@@ -1327,7 +1515,7 @@ export function useCockpitSessions({
       commentCount: number;
       mode: DiffReviewDispatchMode;
     }): Promise<boolean> => {
-      const targetSession = activeSession;
+      const targetSession = inspectedSession ?? activeSession;
       if (!targetSession || targetSession.status === "closed" || targetSession.rolledOverTo) {
         toast.error("当前会话已关闭或已滚新，无法发送 Review 批注");
         return false;
@@ -1408,6 +1596,7 @@ export function useCockpitSessions({
       }
     },
     [
+      inspectedSession,
       activeSession,
       botById,
       projects,
@@ -1429,6 +1618,13 @@ export function useCockpitSessions({
     activeRolloverSegments,
     activeRolloverChainIds,
     childSessionsForActive,
+    inspectedSession,
+    inspectedBot,
+    inspectedNode,
+    inspectedProject,
+    inspectedRolloverChainIds,
+    inspectedChildSessions,
+    inspectorSplitPaneIndicator,
     nodeById,
     botById,
     pendingTakeoverCount,

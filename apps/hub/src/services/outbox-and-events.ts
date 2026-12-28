@@ -10,6 +10,7 @@ import {
   GuardrailError,
   isSilentNoReply,
   OUTBOX_MAX_BACKOFF_MS,
+  type FederationCancelRemoteOutboxPayload,
   type FederationNotifyCallbackOutboxPayload,
 } from "@nous/core-engine";
 import {
@@ -30,10 +31,13 @@ import {
 } from "@nous/protocol";
 import type {
   HubContext,
+  LiveTextSnapshot,
   LiveThinkingSnapshot,
   OutboxAndEventsServiceFacade,
 } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
+import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
+import { getAnomalyService } from "./anomaly-service.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
 import {
   extractBindingChannelMeta,
@@ -43,6 +47,7 @@ import {
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const MAX_LIVE_THINKING_SNAPSHOT_BYTES = 16 * 1024;
+export const MAX_LIVE_TEXT_SNAPSHOT_BYTES = 64 * 1024;
 export const WAKEUP_BUSY_DEFER_MS = 15_000;
 
 export function broadcastWorkstreamUpdate(
@@ -74,6 +79,8 @@ export function broadcastNodeStatus(
     lastHeartbeat?: number;
     cpuLoadPct?: number | null;
     memoryUsedMb?: number | null;
+    memoryTotalMb?: number | null;
+    readOnlyRoots?: string[];
     agentVersion?: string | null;
     action?: string;
     offlineDismissedAt?: number | null;
@@ -89,6 +96,8 @@ export function broadcastNodeStatus(
         ...(extra?.lastHeartbeat !== undefined ? { lastHeartbeat: extra.lastHeartbeat } : {}),
         ...(extra?.cpuLoadPct !== undefined ? { cpuLoadPct: extra.cpuLoadPct } : {}),
         ...(extra?.memoryUsedMb !== undefined ? { memoryUsedMb: extra.memoryUsedMb } : {}),
+        ...(extra?.memoryTotalMb !== undefined ? { memoryTotalMb: extra.memoryTotalMb } : {}),
+        ...(extra?.readOnlyRoots !== undefined ? { readOnlyRoots: extra.readOnlyRoots } : {}),
         ...(extra?.agentVersion !== undefined ? { agentVersion: extra.agentVersion } : {}),
         ...(extra?.action !== undefined ? { action: extra.action } : {}),
         ...(extra?.offlineDismissedAt !== undefined
@@ -108,6 +117,14 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
   const unsubEphemeral = ctx.eventBus.onDelta((evt) => {
     if (evt.delta.type === "thinking_delta" && evt.delta.text) {
       ctx.services.outboxAndEvents.appendLiveThinkingDelta({
+        sessionId: evt.sessionId,
+        runId: evt.runId,
+        generation: evt.generation,
+        text: evt.delta.text,
+        timestamp: evt.timestamp,
+      });
+    } else if (evt.delta.type === "text_delta" && evt.delta.text) {
+      ctx.services.outboxAndEvents.appendLiveTextDelta({
         sessionId: evt.sessionId,
         runId: evt.runId,
         generation: evt.generation,
@@ -140,6 +157,7 @@ export function wireUiEventBridges(ctx: HubContext): () => void {
         (evt.payload as { state?: unknown }).state === "cancelled")
     ) {
       ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(evt.sessionId);
+      ctx.services.outboxAndEvents.clearLiveTextSnapshot(evt.sessionId);
     }
     if (evt.kind === "browser_takeover_req") {
       ctx.broadcastUi({
@@ -413,6 +431,12 @@ export function createChannelGatewayHost(deps: {
           sessionIds: res.cancelledSessionIds,
         });
       }
+      for (const extId of res.cancelledExternalDelegationIds) {
+        const rec = ctx.orchestrator.getExternalDelegation(extId);
+        if (rec) {
+          broadcastExternalDelegationUpdated(ctx, rec, "updated");
+        }
+      }
       ctx.services.delegation.wakeAffectedBatchParents(res.affectedBatchParents);
     },
   };
@@ -479,6 +503,7 @@ export function enrichApprovalCardMarkdown(
 
 export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
   private readonly liveThinkingSnapshots = new Map<string, LiveThinkingSnapshot>();
+  private readonly liveTextSnapshots = new Map<string, LiveTextSnapshot>();
   private readonly deferredWakeupsBySession = new Map<string, Set<string>>();
   private readonly wakeupDrainInFlight = new Set<string>();
 
@@ -798,6 +823,57 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     this.liveThinkingSnapshots.delete(sessionId);
   }
 
+  public appendLiveTextDelta(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    timestamp: number;
+  }): LiveTextSnapshot | null {
+    if (!params.text) return null;
+    const existing = this.liveTextSnapshots.get(params.sessionId);
+    const sameRun =
+      existing &&
+      existing.generation === params.generation &&
+      (!params.runId || !existing.runId || existing.runId === params.runId);
+    const prevText = sameRun ? existing.text : "";
+    const prevBytes = Buffer.byteLength(prevText, "utf-8");
+    let nextText = prevText;
+    if (prevBytes < MAX_LIVE_TEXT_SNAPSHOT_BYTES) {
+      const combined = prevText + params.text;
+      nextText =
+        Buffer.byteLength(combined, "utf-8") <= MAX_LIVE_TEXT_SNAPSHOT_BYTES
+          ? combined
+          : truncateToUtf8Bytes(combined, MAX_LIVE_TEXT_SNAPSHOT_BYTES);
+    }
+    const activeTurnStartedAt = sameRun
+      ? existing.activeTurnStartedAt
+      : (this.ctx.orchestrator.getActiveTurnStartedAt(params.sessionId) ?? params.timestamp);
+    const snapshot: LiveTextSnapshot = {
+      sessionId: params.sessionId,
+      runId: params.runId || existing?.runId || "",
+      generation: params.generation,
+      text: nextText,
+      activeTurnStartedAt,
+      updatedAt: params.timestamp,
+    };
+    if (!this.liveTextSnapshots.has(params.sessionId) && this.liveTextSnapshots.size >= 256) {
+      const oldest = this.liveTextSnapshots.keys().next().value;
+      if (oldest !== undefined) this.liveTextSnapshots.delete(oldest);
+    }
+    this.liveTextSnapshots.set(params.sessionId, snapshot);
+    return { ...snapshot };
+  }
+
+  public getLiveTextSnapshot(sessionId: string): LiveTextSnapshot | null {
+    const snap = this.liveTextSnapshots.get(sessionId);
+    return snap ? { ...snap } : null;
+  }
+
+  public clearLiveTextSnapshot(sessionId: string): void {
+    this.liveTextSnapshots.delete(sessionId);
+  }
+
   public sanitizeApprovalRequestForPersistence(req: ApprovalRequest): ApprovalRequest {
     return sanitizeApprovalRequestForPersistence(req);
   }
@@ -990,6 +1066,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         return;
       }
 
+      if (evt.kind === "provider_failover") {
+        getAnomalyService(this.ctx).scheduleTargetedScan(evt.sessionId);
+        return;
+      }
+
       if (evt.kind === "assistant_final") {
         const payload = evt.payload as { finalText?: string };
         const finalText = payload.finalText ?? "";
@@ -1024,7 +1105,8 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
         // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
         const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
-        if (effPerm !== "L0" && hasExplicitFrictionHeading(finalText)) {
+        const isReadOnlyOrNonOwner = this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(evt.sessionId);
+        if (effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
           const existingSkills = this.ctx.knowledge.listSkillIndex(target);
@@ -1040,6 +1122,34 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             const draft = this.ctx.orchestrator.createSkillDraft(proposal);
             pendingDrafts.push(draft);
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
+          }
+        } else if (
+          effPerm !== "L0" &&
+          !isReadOnlyOrNonOwner &&
+          finalText.trim().length > 0 &&
+          !isSilentNoReply(finalText)
+        ) {
+          // 2b. Self-Learning Post-Turn Trajectory Distillation (non-blocking, max 1 deduped draft, never auto-commits)
+          const recentEvents = this.ctx.orchestrator.listSessionEvents(evt.sessionId, { tail: 200 });
+          const turnEvents = recentEvents.filter((e) => e.turnIndex === evt.turnIndex);
+          const hadToolError = turnEvents.some(
+            (e) =>
+              e.kind === "tool_result" &&
+              Boolean((e.payload as { isError?: unknown } | undefined)?.isError === true),
+          );
+          if (hadToolError) {
+            const sid = evt.sessionId;
+            setImmediate(() => {
+              try {
+                if (!this.ctx.orchestrator.getSession(sid)) return;
+                getAnomalyService(this.ctx).distillSessionTrajectory(sid, {
+                  maxDrafts: 1,
+                  skipOnL0: true,
+                });
+              } catch {
+                // Best-effort post-turn trajectory distillation must never disrupt Hub
+              }
+            });
           }
         }
 
@@ -1099,6 +1209,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
           this.drainIdleFollowups(evt.sessionId);
         }
+        getAnomalyService(this.ctx).scheduleTargetedScan(evt.sessionId);
       }
     });
   }
@@ -1296,7 +1407,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         addAllowedHost(this.ctx.getBaseUrl());
       }
       for (const srv of mergedMcp) {
-        if (srv.type === "http") {
+        if (srv.type === "http" || srv.type === "sse") {
           addAllowedHost(srv.url);
         }
       }
@@ -1497,6 +1608,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
     this.ctx.outbox.register("federation.notify_callback", async (effect) => {
       const payload = effect.payload as FederationNotifyCallbackOutboxPayload;
       await this.ctx.services.federation.deliverCompletionCallback(payload);
+      return {};
+    });
+
+    this.ctx.outbox.register("federation.cancel_remote", async (effect) => {
+      const payload = effect.payload as FederationCancelRemoteOutboxPayload;
+      await this.ctx.services.federation.cancelRemoteDelegation(payload);
       return {};
     });
   }

@@ -9,6 +9,8 @@ import {
   distillSkillDraftFromFriction,
   extractFrictionEntries,
   hasExplicitFrictionHeading,
+  parseAndValidateSkillMarkdown,
+  toBotSlug,
 } from "@nous/knowledge";
 import {
   WORKSTREAM_CLOSURE_MAX_BYTES,
@@ -713,15 +715,56 @@ export class WorkstreamService implements WorkstreamServiceFacade {
     const suggestedDrafts: SuggestedWorkstreamDraft[] = [];
     const seenDraftTitles = new Set<string>();
 
+    const buildClosureSkillMarkdown = (params: {
+      slugHint: string;
+      title: string;
+      description: string;
+      bodyMd: string;
+    }): string => {
+      const safeName = toBotSlug(params.slugHint || params.title).replace(/^bot_/, "ws-");
+      const safeDesc = sanitizeTextForClosure(params.description || params.title)
+        .replace(/[\r\n]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220) || "Distilled workstream practice";
+      const safeBody = sanitizeTextForClosure(params.bodyMd).trim();
+      const markdown = [
+        "---",
+        `name: ${safeName}`,
+        `description: ${JSON.stringify(safeDesc)}`,
+        "---",
+        "",
+        safeBody,
+      ].join("\n");
+      // Validate strictly via parseAndValidateSkillMarkdown so owner approval never hits INVALID_SKILL_FRONTMATTER
+      parseAndValidateSkillMarkdown(markdown);
+      return markdown;
+    };
+
     const pushDraftCandidate = (candidate: SuggestedWorkstreamDraft) => {
       const key = candidate.title.trim().toLowerCase();
       if (!key || seenDraftTitles.has(key) || suggestedDrafts.length >= 6) return;
       seenDraftTitles.add(key);
+      const safeTitle = sanitizeTextForClosure(candidate.title).slice(0, 140);
+      const safeSummary = sanitizeTextForClosure(candidate.summary).slice(0, 300);
+      let safeContent = sanitizeTextForClosure(candidate.contentMd).slice(0, 6000);
+      if (candidate.kind === "skill") {
+        try {
+          parseAndValidateSkillMarkdown(safeContent);
+        } catch {
+          safeContent = buildClosureSkillMarkdown({
+            slugHint: safeTitle,
+            title: safeTitle,
+            description: safeSummary || safeTitle,
+            bodyMd: safeContent,
+          });
+        }
+      }
       suggestedDrafts.push({
         ...candidate,
-        title: sanitizeTextForClosure(candidate.title).slice(0, 140),
-        summary: sanitizeTextForClosure(candidate.summary).slice(0, 300),
-        contentMd: sanitizeTextForClosure(candidate.contentMd).slice(0, 6000),
+        title: safeTitle,
+        summary: safeSummary,
+        contentMd: safeContent,
       });
     };
 
@@ -858,13 +901,18 @@ export class WorkstreamService implements WorkstreamServiceFacade {
         pushDraftCandidate({
           title: `${ws.title}: ${doc.title}`,
           summary: docSummary,
-          contentMd: [
-            `# ${doc.title}`,
-            "",
-            `> Distilled from workstream \`${ws.id}\` document \`${doc.slug}\`.`,
-            "",
-            doc.contentMd.trim().slice(0, 4000),
-          ].join("\n"),
+          contentMd: buildClosureSkillMarkdown({
+            slugHint: `${ws.title}-${doc.slug}`,
+            title: `${ws.title}: ${doc.title}`,
+            description: docSummary,
+            bodyMd: [
+              `# ${doc.title}`,
+              "",
+              `> Distilled from workstream \`${ws.id}\` document \`${doc.slug}\`.`,
+              "",
+              doc.contentMd.trim().slice(0, 4000),
+            ].join("\n"),
+          }),
           targetScope: "bot",
           kind: "skill",
         });
@@ -884,18 +932,24 @@ export class WorkstreamService implements WorkstreamServiceFacade {
 
     // If no draft candidates were extracted from friction or docs, synthesize 1 summary candidate when brief/conclusions exist
     if (suggestedDrafts.length === 0 && (briefTrimmed.length > 0 || sessionConclusions.length > 0)) {
+      const summaryDesc = finalPlanLines[0]?.replace(/^-\s*/, "") ?? ws.title;
       pushDraftCandidate({
         title: `${ws.title} 实践总结`,
-        summary: finalPlanLines[0]?.replace(/^-\s*/, "") ?? ws.title,
-        contentMd: [
-          `# ${ws.title} 实践总结`,
-          "",
-          "## 最终方案",
-          ...finalPlanLines,
-          "",
-          "## 关键拍板",
-          ...decisionLines,
-        ].join("\n"),
+        summary: summaryDesc,
+        contentMd: buildClosureSkillMarkdown({
+          slugHint: `${ws.title}-practice`,
+          title: `${ws.title} 实践总结`,
+          description: summaryDesc,
+          bodyMd: [
+            `# ${ws.title} 实践总结`,
+            "",
+            "## 最终方案",
+            ...finalPlanLines,
+            "",
+            "## 关键拍板",
+            ...decisionLines,
+          ].join("\n"),
+        }),
         targetScope: "bot",
         kind: "skill",
       });

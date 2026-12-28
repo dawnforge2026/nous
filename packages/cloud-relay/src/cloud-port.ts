@@ -83,6 +83,14 @@ export class NullCloudPort implements CloudPort {
   ): () => void {
     return () => {};
   }
+
+  public onPeerTunnelReset(_handler: (peerId: string, reason: string) => void): () => void {
+    return () => {};
+  }
+
+  public getBufferedAmount(): number {
+    return 0;
+  }
 }
 
 function assertRelayUrlTransportAllowed(
@@ -134,6 +142,8 @@ export interface E2eeRelayCloudPortOptions {
   /** Optional TLS verification toggle (defaults to `true`; override only in self-signed local TLS tests). */
   rejectUnauthorized?: boolean;
   reconnectIntervalMs?: number;
+  /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 60_000; 0 disables). */
+  keepaliveIntervalMs?: number;
   /** Live lookup by peerId OR SHA-256 fingerprint (must reflect revocations immediately). */
   resolvePeer: (peerIdOrFingerprint: string) => RelayPeerRecord | null;
   listPeers: () => RelayPeerRecord[];
@@ -145,7 +155,11 @@ interface ActivePeerTunnel {
   peerId: string;
   fingerprint: string;
   cipher: E2eeSessionCipher;
+  pendingCipher?: E2eeSessionCipher;
 }
+
+const DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS = 60_000;
+const MAX_SEEN_HANDSHAKE_NONCES = 2048;
 
 /**
  * Self-hosted Zero-Knowledge E2EE `CloudPort` implementation for allowed Hubs.
@@ -165,6 +179,7 @@ export class E2eeRelayCloudPort implements CloudPort {
   private readonly identity: IdentityKeyPair;
   private readonly roomId: string;
   private readonly reconnectIntervalMs: number;
+  private readonly keepaliveIntervalMs: number;
   private readonly resolvePeer: E2eeRelayCloudPortOptions["resolvePeer"];
   private readonly listPeers: E2eeRelayCloudPortOptions["listPeers"];
   private readonly onPeerSeen?: E2eeRelayCloudPortOptions["onPeerSeen"];
@@ -175,12 +190,15 @@ export class E2eeRelayCloudPort implements CloudPort {
   private lastError: string | null = null;
   private stopped = true;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private keepaliveTimer: NodeJS.Timeout | null = null;
 
   private readonly tunnelsByPeerId = new Map<string, ActivePeerTunnel>();
   private readonly peerIdByFingerprint = new Map<string, string>();
+  private readonly seenHandshakeNonces = new Set<string>();
   private readonly messageHandlers = new Set<
     (peerId: string, envelope: CloudPortEnvelope) => void
   >();
+  private readonly tunnelResetHandlers = new Set<(peerId: string, reason: string) => void>();
 
   constructor(opts: E2eeRelayCloudPortOptions) {
     this.targetProtocol = assertRelayUrlTransportAllowed(
@@ -193,6 +211,10 @@ export class E2eeRelayCloudPort implements CloudPort {
     this.identity = opts.identity;
     this.roomId = opts.roomId?.trim() || opts.identity.fingerprint;
     this.reconnectIntervalMs = Math.max(200, opts.reconnectIntervalMs ?? 3_000);
+    this.keepaliveIntervalMs =
+      opts.keepaliveIntervalMs !== undefined
+        ? Math.max(0, Math.trunc(opts.keepaliveIntervalMs))
+        : DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS;
     this.resolvePeer = opts.resolvePeer;
     this.listPeers = opts.listPeers;
     this.onPeerSeen = opts.onPeerSeen;
@@ -236,11 +258,12 @@ export class E2eeRelayCloudPort implements CloudPort {
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    this.stopKeepalive();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.clearAllTunnels();
+    this.clearAllTunnels("HUB_STOPPING");
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -294,6 +317,8 @@ export class E2eeRelayCloudPort implements CloudPort {
     this.tunnelsByPeerId.delete(peerId);
     this.peerIdByFingerprint.delete(tunnel.fingerprint);
     tunnel.cipher.destroy();
+    tunnel.pendingCipher?.destroy();
+    this.emitPeerTunnelReset(peerId, reason);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(
         JSON.stringify({
@@ -314,12 +339,61 @@ export class E2eeRelayCloudPort implements CloudPort {
     };
   }
 
-  private clearAllTunnels(): void {
+  public onPeerTunnelReset(handler: (peerId: string, reason: string) => void): () => void {
+    this.tunnelResetHandlers.add(handler);
+    return () => {
+      this.tunnelResetHandlers.delete(handler);
+    };
+  }
+
+  public getBufferedAmount(): number {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return 0;
+    return this.ws.bufferedAmount;
+  }
+
+  private emitPeerTunnelReset(peerId: string, reason: string): void {
+    for (const handler of this.tunnelResetHandlers) {
+      try {
+        handler(peerId, reason);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  private startKeepalive(ws: WebSocket): void {
+    this.stopKeepalive();
+    if (this.keepaliveIntervalMs <= 0) return;
+    this.keepaliveTimer = setInterval(() => {
+      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "ping" }));
+        } catch {
+          // Best-effort keepalive
+        }
+      }
+    }, this.keepaliveIntervalMs);
+    this.keepaliveTimer.unref?.();
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+  }
+
+  private clearAllTunnels(reason = "RELAY_SOCKET_CLOSED"): void {
+    const activePeerIds = [...this.tunnelsByPeerId.keys()];
     for (const tunnel of this.tunnelsByPeerId.values()) {
       tunnel.cipher.destroy();
+      tunnel.pendingCipher?.destroy();
     }
     this.tunnelsByPeerId.clear();
     this.peerIdByFingerprint.clear();
+    for (const peerId of activePeerIds) {
+      this.emitPeerTunnelReset(peerId, reason);
+    }
   }
 
   private scheduleReconnect(): void {
@@ -405,9 +479,14 @@ export class E2eeRelayCloudPort implements CloudPort {
           return;
         }
 
+        if (msg.type === "pong") {
+          return;
+        }
+
         if (msg.type === "registered") {
           this.state = "connected";
           this.lastError = null;
+          this.startKeepalive(ws);
           finishOk();
           return;
         }
@@ -437,8 +516,9 @@ export class E2eeRelayCloudPort implements CloudPort {
       ws.on("close", () => {
         if (this.ws === ws) {
           this.ws = null;
+          this.stopKeepalive();
         }
-        this.clearAllTunnels();
+        this.clearAllTunnels("RELAY_SOCKET_CLOSED");
         if (!this.stopped) {
           this.state = "disconnected";
           this.scheduleReconnect();
@@ -463,12 +543,31 @@ export class E2eeRelayCloudPort implements CloudPort {
     }
   }
 
+  private recordSeenHandshakeNonce(key: string): boolean {
+    if (this.seenHandshakeNonces.has(key)) {
+      return false;
+    }
+    this.seenHandshakeNonces.add(key);
+    if (this.seenHandshakeNonces.size > MAX_SEEN_HANDSHAKE_NONCES) {
+      const oldest = this.seenHandshakeNonces.values().next().value;
+      if (oldest !== undefined) {
+        this.seenHandshakeNonces.delete(oldest);
+      }
+    }
+    return true;
+  }
+
   private handleForwardedFromPeer(from: string, rawData: unknown): void {
     if (!rawData || typeof rawData !== "object") return;
     const data = rawData as Record<string, unknown>;
 
     if (data.type === "handshake_hello") {
       const peerHello = data as unknown as HandshakeHelloMessage;
+      // Cryptographically bind relay `from` header to the signed hello's fingerprint
+      if (!from || from !== peerHello.fingerprint) {
+        this.rejectPeerFrame(from, "SENDER_FINGERPRINT_MISMATCH");
+        return;
+      }
       const peer = this.resolvePeer(peerHello.fingerprint);
       if (!peer) {
         this.rejectPeerFrame(from, "PEER_NOT_PAIRED");
@@ -477,6 +576,12 @@ export class E2eeRelayCloudPort implements CloudPort {
       if (peer.status !== "active") {
         this.disconnectPeer(peer.peerId, "PEER_REVOKED");
         this.rejectPeerFrame(from, "PEER_REVOKED");
+        return;
+      }
+
+      const nonceKey = `${peerHello.fingerprint}:${peerHello.nonceB64}`;
+      if (this.seenHandshakeNonces.has(nonceKey)) {
+        this.rejectPeerFrame(from, "HANDSHAKE_NONCE_REPLAY");
         return;
       }
 
@@ -491,6 +596,9 @@ export class E2eeRelayCloudPort implements CloudPort {
         this.rejectPeerFrame(from, verified.reason);
         return;
       }
+
+      // Record nonce ONLY after Ed25519 signature verification passes
+      this.recordSeenHandshakeNonce(nonceKey);
 
       const hubHandshake = createSignedHandshakeHello({
         identity: this.identity,
@@ -508,16 +616,20 @@ export class E2eeRelayCloudPort implements CloudPort {
         remoteEphemeralPublicKey: verified.remoteEphemeralPublicKey,
       });
 
-      // Replace any previous tunnel for this peer cleanly
+      const newCipher = new E2eeSessionCipher(keys);
       const prev = this.tunnelsByPeerId.get(peer.peerId);
-      if (prev) prev.cipher.destroy();
-
-      const cipher = new E2eeSessionCipher(keys);
-      this.tunnelsByPeerId.set(peer.peerId, {
-        peerId: peer.peerId,
-        fingerprint: peer.fingerprint,
-        cipher,
-      });
+      if (prev) {
+        // Hold newly derived cipher as `pendingCipher` without destroying the live active cipher
+        // until the peer proves key possession with a valid authenticated `cipher` frame (`seq === 1`).
+        prev.pendingCipher?.destroy();
+        prev.pendingCipher = newCipher;
+      } else {
+        this.tunnelsByPeerId.set(peer.peerId, {
+          peerId: peer.peerId,
+          fingerprint: peer.fingerprint,
+          cipher: newCipher,
+        });
+      }
       this.peerIdByFingerprint.set(peer.fingerprint, peer.peerId);
       this.onPeerSeen?.(peer.peerId, Date.now());
 
@@ -525,7 +637,7 @@ export class E2eeRelayCloudPort implements CloudPort {
         this.ws.send(
           JSON.stringify({
             type: "forward",
-            to: from || peer.fingerprint,
+            to: from,
             data: hubHandshake.hello,
           }),
         );
@@ -551,15 +663,35 @@ export class E2eeRelayCloudPort implements CloudPort {
         return;
       }
 
+      const frame = data as unknown as EncryptedRelayFrame;
       let envelope: CloudPortEnvelope;
+      let promotedPending = false;
       try {
-        envelope = tunnel.cipher.decryptEnvelope(data as unknown as EncryptedRelayFrame);
+        if (
+          tunnel.pendingCipher &&
+          frame.sessionId === tunnel.pendingCipher.sessionId &&
+          frame.seq === 1
+        ) {
+          envelope = tunnel.pendingCipher.decryptEnvelope(frame);
+          // Authenticated `seq === 1` decrypted validly: promote pendingCipher and destroy old active cipher
+          const oldCipher = tunnel.cipher;
+          tunnel.cipher = tunnel.pendingCipher;
+          tunnel.pendingCipher = undefined;
+          oldCipher.destroy();
+          promotedPending = true;
+        } else {
+          envelope = tunnel.cipher.decryptEnvelope(frame);
+        }
       } catch (err) {
         this.onSecurityRejection?.({
           from,
           reason: err instanceof Error ? err.message : String(err),
         });
         return;
+      }
+
+      if (promotedPending) {
+        this.emitPeerTunnelReset(peer.peerId, "PEER_REHANDSHAKE");
       }
 
       this.onPeerSeen?.(peer.peerId, Date.now());
@@ -585,6 +717,8 @@ export interface E2eeRelayPeerClientOptions {
   /** Optional TLS verification toggle (defaults to `true`; override only in self-signed local TLS tests). */
   rejectUnauthorized?: boolean;
   handshakeTimeoutMs?: number;
+  /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 60_000; 0 disables). */
+  keepaliveIntervalMs?: number;
 }
 
 export interface RelayTunnelHttpResponse {
@@ -615,6 +749,7 @@ export interface RelayBlobUploadResult {
   };
   token: string;
   downloadUrl: string;
+  relativeDownloadPath?: string;
 }
 
 interface PendingHttpRequest {
@@ -671,8 +806,10 @@ export class E2eeRelayPeerClient {
   private readonly hubFingerprint: string;
   private readonly roomId: string;
   private readonly handshakeTimeoutMs: number;
+  private readonly keepaliveIntervalMs: number;
 
   private ws: WebSocket | null = null;
+  private keepaliveTimer: NodeJS.Timeout | null = null;
   private cipher: E2eeSessionCipher | null = null;
   private pendingHandshake: LocalHandshakeState | null = null;
   private readonly messageHandlers = new Set<(envelope: CloudPortEnvelope) => void>();
@@ -697,6 +834,32 @@ export class E2eeRelayPeerClient {
     this.hubFingerprint = computePublicKeyFingerprint(opts.hubPublicKeyPem);
     this.roomId = opts.roomId?.trim() || this.hubFingerprint;
     this.handshakeTimeoutMs = Math.max(500, opts.handshakeTimeoutMs ?? 5_000);
+    this.keepaliveIntervalMs =
+      opts.keepaliveIntervalMs !== undefined
+        ? Math.max(0, Math.trunc(opts.keepaliveIntervalMs))
+        : DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS;
+  }
+
+  private startKeepalive(ws: WebSocket): void {
+    this.stopKeepalive();
+    if (this.keepaliveIntervalMs <= 0) return;
+    this.keepaliveTimer = setInterval(() => {
+      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "ping" }));
+        } catch {
+          // Best-effort keepalive
+        }
+      }
+    }, this.keepaliveIntervalMs);
+    this.keepaliveTimer.unref?.();
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer) {
+      clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
   }
 
   public get activeCipher(): E2eeSessionCipher | null {
@@ -791,7 +954,12 @@ export class E2eeRelayPeerClient {
           return;
         }
 
+        if (msg.type === "pong") {
+          return;
+        }
+
         if (msg.type === "registered") {
+          this.startKeepalive(ws);
           const localHs = createSignedHandshakeHello({
             identity: this.peerIdentity,
             role: "peer",
@@ -889,6 +1057,9 @@ export class E2eeRelayPeerClient {
         finishErr(err instanceof Error ? err : new Error(String(err)));
       });
       ws.on("close", () => {
+        if (this.ws === ws) {
+          this.stopKeepalive();
+        }
         this.failAllPendingRequests("RELAY_SOCKET_CLOSED");
         finishErr(new Error("RELAY_SOCKET_CLOSED"));
       });
@@ -1208,6 +1379,7 @@ export class E2eeRelayPeerClient {
   }
 
   public async close(): Promise<void> {
+    this.stopKeepalive();
     this.cipher?.destroy();
     this.cipher = null;
     this.pendingHandshake = null;

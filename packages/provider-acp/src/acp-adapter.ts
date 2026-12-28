@@ -64,6 +64,10 @@ export interface AcpServerLaunchConfig {
   explicitCumulative?: boolean;
   /** Codex cold-start takes 10-15s; Phase 0 locked default >= 35s. */
   initializeTimeoutMs?: number;
+  /** Per-RPC timeout for setup calls (`session/new`, `session/resume`, `session/load`, `session/setConfigOption`), default 30s. */
+  setupRpcTimeoutMs?: number;
+  /** Resettable inactivity watchdog timeout during `session/prompt` (default 300_000 ms; paused while L2 approvals are pending; <=0 disables). */
+  turnInactivityTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
   idleTimeoutMs?: number;
   /** Maximum simultaneous warm processes per adapter (default 8). */
@@ -182,6 +186,9 @@ interface ActiveTurnContext {
   priorRoundUsage: AcpUsageMetrics | null;
   queuedSteers: Array<{ steerId?: string; text: string }>;
   genTimer: GenerationPhaseTimer;
+  pendingApprovalCount: number;
+  onActivity?: () => void;
+  onApprovalPauseChanged?: () => void;
 }
 
 interface WarmProcessEntry {
@@ -272,9 +279,9 @@ function mapDecisionToAcpOption(
 function toAcpMcpServers(mcpServers: McpServerConfig[] | undefined): acp.McpServer[] {
   const out: acp.McpServer[] = [];
   for (const srv of mcpServers ?? []) {
-    if (srv.type === "http") {
+    if (srv.type === "http" || srv.type === "sse") {
       out.push({
-        type: "http",
+        type: srv.type,
         name: srv.name,
         url: srv.url,
         headers: srv.headers.map((h) => ({ name: h.name, value: h.value })),
@@ -1807,8 +1814,21 @@ async function buildPromptContentBlocks(
  * - Provider-normalized usage extraction (`PromptResponse.usage`, `_meta.usage`, `usage_update`) -> `usage` event.
  * - Live mid-turn `steer(runId, text)` (native `session/steer` or queued prompt follow-up).
  */
+const DEFAULT_SETUP_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 300_000;
+
+class AcpSetupTimeoutError extends Error {
+  public readonly isSetupTimeout = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "AcpSetupTimeoutError";
+  }
+}
+
 export class AcpProviderAdapter {
   private readonly initTimeoutMs: number;
+  private readonly setupRpcTimeoutMs: number;
+  private readonly turnInactivityTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
   private readonly pool = new Map<string, WarmProcessEntry>();
@@ -1828,6 +1848,9 @@ export class AcpProviderAdapter {
 
   constructor(private readonly config: AcpServerLaunchConfig) {
     this.initTimeoutMs = config.initializeTimeoutMs ?? 35_000;
+    this.setupRpcTimeoutMs = config.setupRpcTimeoutMs ?? DEFAULT_SETUP_RPC_TIMEOUT_MS;
+    this.turnInactivityTimeoutMs =
+      config.turnInactivityTimeoutMs ?? DEFAULT_TURN_INACTIVITY_TIMEOUT_MS;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 300_000;
     this.maxWarmProcesses = config.maxWarmProcesses ?? 8;
   }
@@ -2111,11 +2134,11 @@ export class AcpProviderAdapter {
 
     try {
       const mcpServers = toAcpMcpServers(opts.mcpServers);
-      const { sessionId: resolvedSessionId, resumed } = await this.resolveOrCreateSession(
-        entry,
-        opts,
-        mcpServers,
-      );
+      const {
+        sessionId: resolvedSessionId,
+        resumed,
+        attachedMcpInThisProcess,
+      } = await this.resolveOrCreateSession(entry, opts, mcpServers);
       sessionId = resolvedSessionId;
 
       if (opts.signal?.aborted) {
@@ -2129,9 +2152,9 @@ export class AcpProviderAdapter {
         };
       }
 
-      // On fresh sessions (including post-rollover), wait briefly for async HTTP MCP tools/list
-      // readiness so the first Hub MCP tool call never races capability registration.
-      if (!resumed && entry.capabilities.supportsMcpOverAcp && opts.mcpServers?.length) {
+      // Wait briefly for async HTTP MCP tools/list readiness whenever MCP servers were newly attached
+      // in this ACP process (`session/new`, `session/resume`, or `session/load`, skipping warm hits).
+      if (attachedMcpInThisProcess && entry.capabilities.supportsMcpOverAcp && opts.mcpServers?.length) {
         await waitForHubMcpToolsReady(opts.mcpServers, { signal: opts.signal });
       }
 
@@ -2200,6 +2223,7 @@ export class AcpProviderAdapter {
         priorRoundUsage: null,
         queuedSteers: [],
         genTimer: new GenerationPhaseTimer(Date.now()),
+        pendingApprovalCount: 0,
       };
 
       entry.activeTurnsBySession.set(sessionId, turnCtx);
@@ -2213,7 +2237,75 @@ export class AcpProviderAdapter {
       // Prevent unhandled rejection if prompt finishes before grace timer
       cancelGracePromise.catch(() => undefined);
 
+      let inactivityTimer: NodeJS.Timeout | null = null;
+      let inactivityTimedOut = false;
+      let inactivityReject: ((err: Error) => void) | null = null;
+      const inactivityPromise = new Promise<never>((_, reject) => {
+        inactivityReject = reject;
+      });
+      inactivityPromise.catch(() => undefined);
+
+      const clearInactivityTimer = () => {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+      };
+
+      const armInactivityTimer = () => {
+        clearInactivityTimer();
+        if (
+          this.turnInactivityTimeoutMs <= 0 ||
+          inactivityTimedOut ||
+          opts.signal?.aborted ||
+          turnCtx.pendingApprovalCount > 0
+        ) {
+          return;
+        }
+        inactivityTimer = setTimeout(() => {
+          if (turnCtx.pendingApprovalCount > 0 || opts.signal?.aborted || inactivityTimedOut) {
+            return;
+          }
+          inactivityTimedOut = true;
+          turnFailedTransport = true;
+          void entry.conn.agent
+            .notify(acp.methods.agent.session.cancel, { sessionId })
+            .catch(() => undefined);
+          const timeoutErr = new Error(
+            `ACP turn inactivity timeout (${this.turnInactivityTimeoutMs}ms) for ${this.config.id} (session ${sessionId})`,
+          );
+          const classified = classifyProviderError(timeoutErr, {
+            stderr: entry.stderrBuf,
+            provider: this.config.id,
+          });
+          inactivityReject?.(
+            new AcpTurnError(
+              timeoutErr,
+              {
+                ...classified,
+                errorClass: "provider_timeout",
+                retryableForFailover: true,
+              },
+              turnCtx.mutatingToolCallIds.size,
+            ),
+          );
+        }, this.turnInactivityTimeoutMs);
+        inactivityTimer.unref?.();
+      };
+
+      turnCtx.onActivity = () => {
+        armInactivityTimer();
+      };
+      turnCtx.onApprovalPauseChanged = () => {
+        if (turnCtx.pendingApprovalCount > 0) {
+          clearInactivityTimer();
+        } else {
+          armInactivityTimer();
+        }
+      };
+
       const onAbort = () => {
+        clearInactivityTimer();
         void entry.conn.agent
           .notify(acp.methods.agent.session.cancel, { sessionId })
           .catch(() => undefined);
@@ -2240,12 +2332,16 @@ export class AcpProviderAdapter {
           entry.supportsImagePrompt,
         );
         const roundUsages: AcpUsageMetrics[] = [];
+        armInactivityTimer();
+        const firstPromptReq = entry.conn.agent.request(acp.methods.agent.session.prompt, {
+          sessionId,
+          prompt: promptBlocks,
+        });
+        firstPromptReq.catch(() => undefined);
         let promptRes = await Promise.race([
-          entry.conn.agent.request(acp.methods.agent.session.prompt, {
-            sessionId,
-            prompt: promptBlocks,
-          }),
+          firstPromptReq,
           cancelGracePromise,
+          inactivityPromise,
         ]);
 
         // Drain any non-native queued steers seamlessly before finishing the turn,
@@ -2273,12 +2369,16 @@ export class AcpProviderAdapter {
             mode: "prompt_followup",
             consumedAt: Date.now(),
           });
+          armInactivityTimer();
+          const steerPromptReq = entry.conn.agent.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [{ type: "text", text: nextSteer.text }],
+          });
+          steerPromptReq.catch(() => undefined);
           promptRes = await Promise.race([
-            entry.conn.agent.request(acp.methods.agent.session.prompt, {
-              sessionId,
-              prompt: [{ type: "text", text: nextSteer.text }],
-            }),
+            steerPromptReq,
             cancelGracePromise,
+            inactivityPromise,
           ]);
         }
 
@@ -2358,27 +2458,64 @@ export class AcpProviderAdapter {
             mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
           };
         }
-        if (entry.conn.signal.aborted || entry.child.exitCode !== null || entry.child.signalCode !== null) {
+        const turnErr =
+          err instanceof AcpTurnError
+            ? err
+            : new AcpTurnError(
+                err,
+                classifyProviderError(err, {
+                  stderr: entry.stderrBuf,
+                  aborted: opts.signal?.aborted,
+                  exitCode: entry.child.exitCode,
+                  signalCode: entry.child.signalCode,
+                  provider: this.config.id,
+                }),
+                turnCtx.mutatingToolCallIds.size,
+              );
+        if (
+          !entry.alive ||
+          entry.conn.signal.aborted ||
+          entry.child.exitCode !== null ||
+          entry.child.signalCode !== null ||
+          turnErr.classified.errorClass === "process_crash" ||
+          turnErr.classified.errorClass === "provider_timeout"
+        ) {
           turnFailedTransport = true;
         }
-        if (err instanceof AcpTurnError) throw err;
-        const classified = classifyProviderError(err, {
-          stderr: entry.stderrBuf,
-          aborted: opts.signal?.aborted,
-          exitCode: entry.child.exitCode,
-          signalCode: entry.child.signalCode,
-          provider: this.config.id,
-        });
-        throw new AcpTurnError(err, classified, turnCtx.mutatingToolCallIds.size);
+        throw turnErr;
       } finally {
+        clearInactivityTimer();
         if (cancelGraceTimer) clearTimeout(cancelGraceTimer);
         opts.signal?.removeEventListener("abort", onAbort);
         entry.activeTurnsBySession.delete(sessionId);
         this.activeRuns.delete(runId);
       }
     } catch (err) {
-      turnFailedTransport = true;
-      if (err instanceof AcpTurnError) throw err;
+      if (opts.signal?.aborted && err instanceof Error && err.name === "AbortError") {
+        return {
+          stopReason: "cancelled",
+          finalText: "",
+          sessionId,
+          capabilities: entry.capabilities,
+          pid: entry.pid,
+          resumed: false,
+        };
+      }
+      const transportDead =
+        !entry.alive ||
+        entry.conn.signal.aborted ||
+        entry.child.exitCode !== null ||
+        entry.child.signalCode !== null;
+      if (err instanceof AcpTurnError) {
+        if (
+          transportDead ||
+          err.classified.errorClass === "process_crash" ||
+          err.classified.errorClass === "provider_timeout"
+        ) {
+          turnFailedTransport = true;
+        }
+        throw err;
+      }
       const classified = classifyProviderError(err, {
         stderr: entry.stderrBuf,
         aborted: opts.signal?.aborted,
@@ -2386,6 +2523,14 @@ export class AcpProviderAdapter {
         signalCode: entry.child.signalCode,
         provider: this.config.id,
       });
+      if (
+        transportDead ||
+        err instanceof AcpSetupTimeoutError ||
+        classified.errorClass === "process_crash" ||
+        classified.errorClass === "provider_timeout"
+      ) {
+        turnFailedTransport = true;
+      }
       throw new AcpTurnError(err, classified, 0);
     } finally {
       entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
@@ -2690,19 +2835,31 @@ export class AcpProviderAdapter {
         const p = ctx.params;
         const turn = entry.activeTurnsBySession.get(p.sessionId);
         turn?.genTimer.pauseForExternalWait(Date.now());
-        const decision: ApprovalDecision = turn?.onApprovalRequest
-          ? await turn.onApprovalRequest({
-              toolCallId: p.toolCall.toolCallId,
-              title: p.toolCall.title ?? "Tool call",
-              kind: p.toolCall.kind ?? undefined,
-              rawInput: p.toolCall.rawInput,
-              options: p.options.map((o) => ({
-                optionId: o.optionId,
-                name: o.name,
-                kind: o.kind,
-              })),
-            })
-          : "reject";
+        if (turn) {
+          turn.pendingApprovalCount += 1;
+          turn.onApprovalPauseChanged?.();
+        }
+        let decision: ApprovalDecision;
+        try {
+          decision = turn?.onApprovalRequest
+            ? await turn.onApprovalRequest({
+                toolCallId: p.toolCall.toolCallId,
+                title: p.toolCall.title ?? "Tool call",
+                kind: p.toolCall.kind ?? undefined,
+                rawInput: p.toolCall.rawInput,
+                options: p.options.map((o) => ({
+                  optionId: o.optionId,
+                  name: o.name,
+                  kind: o.kind,
+                })),
+              })
+            : "reject";
+        } finally {
+          if (turn) {
+            turn.pendingApprovalCount = Math.max(0, turn.pendingApprovalCount - 1);
+            turn.onApprovalPauseChanged?.();
+          }
+        }
 
         const optionId = mapDecisionToAcpOption(
           decision,
@@ -2712,11 +2869,13 @@ export class AcpProviderAdapter {
       })
       .onNotification(acp.methods.client.session.update, async (ctx) => {
         const { sessionId, update: u } = ctx.params;
+        const activeTurn = entry.activeTurnsBySession.get(sessionId);
+        activeTurn?.onActivity?.();
         if (u.sessionUpdate === "config_option_update") {
           this.recordSessionConfigOptions(entry, sessionId, u.configOptions);
           return;
         }
-        const turn = entry.activeTurnsBySession.get(sessionId);
+        const turn = activeTurn;
         if (!turn) return;
 
         const emitFallbackPlanIfApplicable = (
@@ -3350,11 +3509,57 @@ export class AcpProviderAdapter {
     return desired;
   }
 
+  private async requestWithTimeoutAndAbort<T>(
+    reqPromise: Promise<T>,
+    opts: { label: string; timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<T> {
+    const timeoutMs = opts.timeoutMs ?? this.setupRpcTimeoutMs;
+    reqPromise.catch(() => undefined);
+
+    if (opts.signal?.aborted) {
+      const abortErr = new Error(`ACP ${opts.label} aborted for ${this.config.id}`);
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    let timer: NodeJS.Timeout | undefined;
+    let onAbort: (() => void) | undefined;
+
+    try {
+      return await Promise.race([
+        reqPromise,
+        new Promise<never>((_, reject) => {
+          if (timeoutMs > 0) {
+            timer = setTimeout(() => {
+              reject(
+                new AcpSetupTimeoutError(
+                  `ACP ${opts.label} timeout (${timeoutMs}ms) for ${this.config.id}`,
+                ),
+              );
+            }, timeoutMs);
+            timer.unref?.();
+          }
+          if (opts.signal) {
+            onAbort = () => {
+              const abortErr = new Error(`ACP ${opts.label} aborted for ${this.config.id}`);
+              abortErr.name = "AbortError";
+              reject(abortErr);
+            };
+            opts.signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) opts.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   private async resolveOrCreateSession(
     entry: WarmProcessEntry,
     opts: AcpRunTurnOptions,
     mcpServers: acp.McpServer[],
-  ): Promise<{ sessionId: string; resumed: boolean }> {
+  ): Promise<{ sessionId: string; resumed: boolean; attachedMcpInThisProcess: boolean }> {
     const nativeSystemPrompt =
       entry.supportsNativeSystemPrompt && opts.systemPrompt?.trim()
         ? {
@@ -3372,7 +3577,7 @@ export class AcpProviderAdapter {
     if (opts.nativeSessionRef && entry.knownSessions.has(opts.nativeSessionRef)) {
       const boundHubUrl = entry.sessionHubMcpUrls.get(opts.nativeSessionRef);
       if (!requestedHubMcpUrl || !boundHubUrl || boundHubUrl === requestedHubMcpUrl) {
-        return { sessionId: opts.nativeSessionRef, resumed: true };
+        return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: false };
       }
     }
 
@@ -3386,9 +3591,12 @@ export class AcpProviderAdapter {
             mcpServers,
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
           };
-          const resp = (await entry.conn.agent.request(
-            acp.methods.agent.session.resume,
-            req as acp.ResumeSessionRequest,
+          const resp = (await this.requestWithTimeoutAndAbort(
+            entry.conn.agent.request(
+              acp.methods.agent.session.resume,
+              req as acp.ResumeSessionRequest,
+            ),
+            { label: "session/resume", signal: opts.signal },
           )) as acp.ResumeSessionResponse | undefined;
           entry.knownSessions.add(opts.nativeSessionRef);
           if (requestedHubMcpUrl) {
@@ -3398,8 +3606,11 @@ export class AcpProviderAdapter {
           if (nativeSystemPrompt) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
           }
-          return { sessionId: opts.nativeSessionRef, resumed: true };
-        } catch {
+          return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: true };
+        } catch (err) {
+          if (err instanceof AcpSetupTimeoutError || opts.signal?.aborted) {
+            throw err;
+          }
           // Fall through to session/load or session/new
         }
       }
@@ -3412,9 +3623,12 @@ export class AcpProviderAdapter {
             mcpServers,
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
           };
-          const resp = (await entry.conn.agent.request(
-            acp.methods.agent.session.load,
-            req as acp.LoadSessionRequest,
+          const resp = (await this.requestWithTimeoutAndAbort(
+            entry.conn.agent.request(
+              acp.methods.agent.session.load,
+              req as acp.LoadSessionRequest,
+            ),
+            { label: "session/load", signal: opts.signal },
           )) as acp.LoadSessionResponse | undefined;
           entry.knownSessions.add(opts.nativeSessionRef);
           if (requestedHubMcpUrl) {
@@ -3424,8 +3638,11 @@ export class AcpProviderAdapter {
           if (nativeSystemPrompt) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
           }
-          return { sessionId: opts.nativeSessionRef, resumed: true };
-        } catch {
+          return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: true };
+        } catch (err) {
+          if (err instanceof AcpSetupTimeoutError || opts.signal?.aborted) {
+            throw err;
+          }
           // Fall through to creating a fresh session
         }
       }
@@ -3437,9 +3654,12 @@ export class AcpProviderAdapter {
       mcpServers,
       ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
     };
-    const created = await entry.conn.agent.request(
-      acp.methods.agent.session.new,
-      newReq as acp.NewSessionRequest,
+    const created = await this.requestWithTimeoutAndAbort(
+      entry.conn.agent.request(
+        acp.methods.agent.session.new,
+        newReq as acp.NewSessionRequest,
+      ),
+      { label: "session/new", signal: opts.signal },
     );
     entry.knownSessions.add(created.sessionId);
     if (requestedHubMcpUrl) {
@@ -3449,7 +3669,7 @@ export class AcpProviderAdapter {
     if (nativeSystemPrompt) {
       entry.systemPromptAppliedSessions.add(created.sessionId);
     }
-    return { sessionId: created.sessionId, resumed: false };
+    return { sessionId: created.sessionId, resumed: false, attachedMcpInThisProcess: true };
   }
 
   private async applySessionConfigOptions(
@@ -3475,13 +3695,22 @@ export class AcpProviderAdapter {
       if (configId) {
         const mappedModel = this.resolveSelectOptionValue(modelOpt, model);
         try {
-          const resp = await entry.conn.agent.request(
-            acp.methods.agent.session.setConfigOption,
-            { sessionId, configId, value: mappedModel },
+          const resp = await this.requestWithTimeoutAndAbort(
+            entry.conn.agent.request(
+              acp.methods.agent.session.setConfigOption,
+              { sessionId, configId, value: mappedModel },
+            ),
+            { label: "session/setConfigOption", signal },
           );
           this.recordSessionConfigOptions(entry, sessionId, resp?.configOptions);
           applied.model = model;
-        } catch {
+        } catch (err) {
+          if (err instanceof AcpSetupTimeoutError) {
+            throw err;
+          }
+          if (signal?.aborted) {
+            return;
+          }
           // Agent does not support changing this config option; proceed gracefully
         }
       }
@@ -3502,13 +3731,22 @@ export class AcpProviderAdapter {
       if (configId) {
         const mappedEffort = this.resolveSelectOptionValue(effortOpt, effort);
         try {
-          const resp = await entry.conn.agent.request(
-            acp.methods.agent.session.setConfigOption,
-            { sessionId, configId, value: mappedEffort },
+          const resp = await this.requestWithTimeoutAndAbort(
+            entry.conn.agent.request(
+              acp.methods.agent.session.setConfigOption,
+              { sessionId, configId, value: mappedEffort },
+            ),
+            { label: "session/setConfigOption", signal },
           );
           this.recordSessionConfigOptions(entry, sessionId, resp?.configOptions);
           applied.effort = effort;
-        } catch {
+        } catch (err) {
+          if (err instanceof AcpSetupTimeoutError) {
+            throw err;
+          }
+          if (signal?.aborted) {
+            return;
+          }
           // Agent does not support effort config option; proceed gracefully
         }
       }

@@ -21,8 +21,14 @@ import {
 } from "@nous/protocol";
 import { buildCoreHandoffPrompt, type HandoffTurnSummary } from "../continuity.js";
 import { CoreEventBus, type DurableEventBroadcast } from "../event-bus.js";
+import type { TurnBudgetEvaluation } from "./cost-budgets.js";
 import type { LiveStepFlushState, OrchestratorContext } from "./context.js";
-import { deriveAutoSessionTitle, narrowPermissionLevel, sha256Json } from "./helpers.js";
+import {
+  deriveAutoSessionTitle,
+  formatSessionPreviewText,
+  narrowPermissionLevel,
+  sha256Json,
+} from "./helpers.js";
 import {
   DEFAULT_LIVE_USAGE_FLUSH_INTERVAL_MS,
   DEFAULT_LIVE_USAGE_FLUSH_STEP_THRESHOLD,
@@ -93,13 +99,44 @@ export interface TurnServiceDeps {
     token: string;
     now?: number;
   }): void;
+  evaluateTurnBudgets?(params: {
+    sessionId: string;
+    botId: string;
+    workstreamId?: string | null;
+    now?: number;
+  }): TurnBudgetEvaluation;
 }
 
+const JOB_ACTIVITY_THROTTLE_MS = 5_000;
+
 export class TurnService {
+  private readonly jobActivityTracker = new Map<
+    string,
+    { running: boolean; lastDbWriteAt: number }
+  >();
+
   constructor(
     private readonly ctx: OrchestratorContext,
     private readonly deps: TurnServiceDeps,
   ) {}
+
+  private touchJobActivity(runId: string, now: number): void {
+    if (!runId) return;
+    const tracked = this.jobActivityTracker.get(runId);
+    if (tracked?.running && now - tracked.lastDbWriteAt < JOB_ACTIVITY_THROTTLE_MS) {
+      return;
+    }
+    this.ctx.coreDb.db
+      .prepare(
+        "UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?",
+      )
+      .run(now, runId);
+    if (!tracked && this.jobActivityTracker.size >= 1024) {
+      const oldest = this.jobActivityTracker.keys().next().value;
+      if (oldest !== undefined) this.jobActivityTracker.delete(oldest);
+    }
+    this.jobActivityTracker.set(runId, { running: true, lastDbWriteAt: now });
+  }
 
   private isSessionRecordBusy(sess: SessionRecord): boolean {
     return (
@@ -162,8 +199,11 @@ export class TurnService {
     });
 
     const published: DurableEventBroadcast[] = [];
+    const budgetAlertsToEmit: DurableEventBroadcast[] = [];
 
-    const result = this.ctx.coreDb.transaction(() => {
+    let result: SubmitTurnResult;
+    try {
+      result = this.ctx.coreDb.transaction(() => {
       // 1. Check mutation_receipts idempotency
       const existing = this.ctx.coreDb.db
         .prepare("SELECT payload_hash, receipt_json FROM mutation_receipts WHERE caller_id = ? AND request_id = ?")
@@ -212,7 +252,7 @@ export class TurnService {
 
       const bot = this.deps.getBot(initialSess.botId)!;
       const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
-      const effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
+      let effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
 
       const rootTokens = bot.tokenBudgetPerRoot > 0 ? this.deps.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
       const budgetExceeded = bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot;
@@ -224,6 +264,51 @@ export class TurnService {
       }
 
       const now = Date.now();
+      const budgetEval = this.deps.evaluateTurnBudgets?.({
+        sessionId: initialSess.id,
+        botId: initialSess.botId,
+        workstreamId: initialSess.workstreamId,
+        now,
+      });
+      if (budgetEval && budgetEval.triggeredAlerts.length > 0) {
+        for (const alert of budgetEval.triggeredAlerts) {
+          budgetAlertsToEmit.push({
+            seq: 0,
+            eventId: `bdg_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+            sessionId: initialSess.id,
+            turnIndex: initialSess.turnCount,
+            generation: initialSess.generation,
+            kind: "budget_threshold_reached",
+            payload: {
+              budgetId: alert.budget.id,
+              scopeType: alert.budget.scopeType,
+              scopeId: alert.budget.scopeId,
+              scopeLabel: alert.budget.scopeLabel ?? null,
+              window: alert.budget.window,
+              level: alert.level,
+              action: alert.budget.action,
+              currentSpendUsd: alert.budget.currentSpendUsd,
+              softWarnUsd: alert.budget.softWarnUsd,
+              hardLimitUsd: alert.budget.hardLimitUsd,
+              utilizationPct: alert.budget.utilizationPct,
+              botId: initialSess.botId,
+              workstreamId: initialSess.workstreamId ?? null,
+            },
+            createdAt: now,
+          });
+        }
+      }
+      if (budgetEval?.blockedBy) {
+        const b = budgetEval.blockedBy;
+        throw new GuardrailError(
+          "BUDGET_LIMIT_EXCEEDED",
+          `USD cost budget (${b.scopeType}${b.scopeLabel ? `:${b.scopeLabel}` : ""}, ${b.window}) exceeded: $${b.currentSpendUsd.toFixed(4)} / $${(b.hardLimitUsd ?? 0).toFixed(4)}`,
+          { budget: b },
+        );
+      }
+      if (budgetEval?.escalateL2By) {
+        effectiveAcpPermissionPolicy = "strict_ask";
+      }
       let activeSess = initialSess;
       let rolledOverFrom: string | undefined;
       let rolloverReason: string | undefined;
@@ -385,8 +470,9 @@ export class TurnService {
         !activeSess.title && eventKind !== "child_report"
           ? deriveAutoSessionTitle(params.userPrompt)
           : null;
+      const turnPreview = formatSessionPreviewText(params.userPrompt, 120);
 
-      // Update session projection (auto-fill readable title on first human turn when unset;
+      // Update session projection (auto-fill readable title & inline previews on first/latest human turn;
       // never clobber an active awaiting_approval/checkpointing status when queueing a follow-up turn)
       this.ctx.coreDb.db
         .prepare(
@@ -394,10 +480,12 @@ export class TurnService {
            SET status = CASE WHEN status IN ('awaiting_approval', 'checkpointing') THEN status ELSE 'running' END,
                turn_count = ?,
                title = COALESCE(title, ?),
+               first_user_preview = CASE WHEN ? = 'user_msg' THEN COALESCE(first_user_preview, ?) ELSE first_user_preview END,
+               last_message_preview = COALESCE(?, last_message_preview),
                updated_at = ?
            WHERE id = ?`,
         )
-        .run(nextTurn, autoTitle, now, activeSess.id);
+        .run(nextTurn, autoTitle, eventKind, turnPreview, turnPreview, now, activeSess.id);
 
       const resolvedCronJobId =
         params.cronJobId?.trim() ||
@@ -425,8 +513,6 @@ export class TurnService {
           now,
           now,
         );
-      this.ctx.recordSyncChangeInTx("session", activeSess.id, "upsert", now);
-      this.ctx.recordSyncChangeInTx("job", jobId, "upsert", now);
 
       // Auto-supersede any pending decision cards if the owner replies directly in the session chat
       const isDirectOwnerReply =
@@ -566,9 +652,21 @@ export class TurnService {
 
       return { deduplicated: false, ...receipt };
     });
+    } catch (err) {
+      for (const evt of budgetAlertsToEmit) {
+        this.ctx.eventBus.emitDurable(evt);
+      }
+      throw err;
+    }
 
+    for (const evt of budgetAlertsToEmit) {
+      this.ctx.eventBus.emitDurable(evt);
+    }
     for (const evt of published) {
       this.ctx.eventBus.emitDurable(evt);
+    }
+    if (!result.deduplicated) {
+      this.ctx.notifyOutboxEnqueued("turn");
     }
 
     return result;
@@ -838,6 +936,7 @@ export class TurnService {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }): { accepted: boolean; reason?: string } {
     const sess = this.deps.getSession(params.sessionId);
     if (!sess) return { accepted: false, reason: "session_not_found" };
@@ -851,9 +950,7 @@ export class TurnService {
 
     // ACP extension events: routed through FailoverService for redaction, 8 KiB cap, hot/cold split & dedup
     if (params.event.type === "acp_extension" && this.deps.recordAcpExtensionEvent) {
-      this.ctx.coreDb.db
-        .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
-        .run(now, params.runId);
+      this.touchJobActivity(params.runId, now);
       const { type: _t, ...payload } = params.event;
       const extRes = this.deps.recordAcpExtensionEvent({
         sessionId: params.sessionId,
@@ -867,9 +964,7 @@ export class TurnService {
 
     // Hot path: ephemeral deltas & live step_usage NEVER write to SQLite session_events!
     if (CoreEventBus.isEphemeralDelta(params.event)) {
-      this.ctx.coreDb.db
-        .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
-        .run(now, params.runId);
+      this.touchJobActivity(params.runId, now);
       if (params.event.type === "step_usage") {
         this.recordLiveStepUsage(params.sessionId, {
           rootSessionId: sess.rootSessionId,
@@ -901,12 +996,28 @@ export class TurnService {
     const autoDismissed: JobsAutoDismissedNotification[] = [];
     let metricsNotification: SessionMetricsUpdatedNotification | null = null;
     let skippedReason: string | null = null;
+    let enqueuedCheckpoint = false;
+    const dedupKey =
+      params.runId && typeof params.nodeSeq === "number" && params.nodeSeq > 0
+        ? { runId: params.runId, nodeSeq: Math.trunc(params.nodeSeq) }
+        : undefined;
+
     this.ctx.coreDb.transaction(() => {
       // Re-verify generation inside write lock
       const locked = this.deps.getSession(params.sessionId);
       if (!locked || params.generation < locked.generation) {
         skippedReason = !locked ? "session_not_found" : "stale_generation";
         return;
+      }
+
+      if (dedupKey) {
+        const dup = this.ctx.coreDb.db
+          .prepare("SELECT 1 FROM session_events WHERE run_id = ? AND node_seq = ? LIMIT 1")
+          .get(dedupKey.runId, dedupKey.nodeSeq);
+        if (dup) {
+          skippedReason = "duplicate_node_seq";
+          return;
+        }
       }
 
       const ev = params.event;
@@ -927,9 +1038,9 @@ export class TurnService {
         }
       }
 
-      this.ctx.coreDb.db
-        .prepare("UPDATE jobs SET last_activity_at = ?, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END WHERE run_id = ?")
-        .run(now, params.runId);
+      if (ev.type !== "done" && ev.type !== "error") {
+        this.touchJobActivity(params.runId, now);
+      }
       switch (ev.type) {
         case "tool_start": {
           const toolCategory: ToolCategory = ev.toolCategory ?? classifyToolCategory(ev.name);
@@ -984,6 +1095,8 @@ export class TurnService {
                 ...(isSubagentTool ? { subagentStepCount: flushState.subagentStepCount } : {}),
               },
               now,
+              undefined,
+              dedupKey,
             ),
           );
           break;
@@ -1006,6 +1119,7 @@ export class TurnService {
               },
               now,
               ev.durationMs,
+              dedupKey,
             ),
           );
           break;
@@ -1022,6 +1136,7 @@ export class TurnService {
               ev,
               now,
               ev.type === "subagent_done" ? ev.durationMs : undefined,
+              dedupKey,
             ),
           );
           break;
@@ -1042,6 +1157,8 @@ export class TurnService {
                     : now,
               },
               now,
+              undefined,
+              dedupKey,
             ),
           );
           break;
@@ -1133,6 +1250,8 @@ export class TurnService {
                 ...(ttftMs !== undefined ? { ttftMs } : {}),
               },
               now,
+              undefined,
+              dedupKey,
             ),
           );
           break;
@@ -1208,6 +1327,8 @@ export class TurnService {
                 snapshot,
               },
               now,
+              undefined,
+              dedupKey,
             ),
           );
           if (snapshot && snapshot.entries.length >= 2 && this.deps.maybeAutoEvolveTitleInTx) {
@@ -1235,26 +1356,27 @@ export class TurnService {
               ? "closed"
               : "idle";
           const nextJobState = needsCheckpoint ? "checkpointing" : "succeeded";
+          const finalPreview = formatSessionPreviewText(ev.finalText, 120);
 
           this.ctx.coreDb.db
             .prepare(
               `UPDATE sessions SET
                  status = ?,
                  native_session_ref = COALESCE(?, native_session_ref),
+                 last_message_preview = COALESCE(?, last_message_preview),
                  updated_at = ?
                WHERE id = ?`,
             )
-            .run(nextStatus, ev.nativeSessionRef ?? null, now, locked.id);
+            .run(nextStatus, ev.nativeSessionRef ?? null, finalPreview, now, locked.id);
           this.ctx.clearLiveStepState(locked.id);
+          this.jobActivityTracker.delete(params.runId);
 
           this.ctx.coreDb.db
             .prepare(
-              `UPDATE jobs SET state = ?, finished_at = CASE WHEN ? = 'succeeded' THEN ? ELSE finished_at END
+              `UPDATE jobs SET state = ?, last_activity_at = ?, finished_at = CASE WHEN ? = 'succeeded' THEN ? ELSE finished_at END
                WHERE run_id = ?`,
             )
-            .run(nextJobState, nextJobState, now, params.runId);
-          this.ctx.recordSyncChangeInTx("session", locked.id, "upsert", now);
-          this.ctx.recordSyncChangeInTx("job", params.runId, "upsert", now);
+            .run(nextJobState, now, nextJobState, now, params.runId);
           if (nextJobState === "succeeded") {
             const cleared = this.ctx.autoDismissPriorFailedJobsInTx({
               sessionId: locked.id,
@@ -1276,7 +1398,16 @@ export class TurnService {
           );
 
           published.push(
-            this.ctx.appendEventInTx(locked.id, locked.turnCount, params.generation, "assistant_final", ev, now),
+            this.ctx.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "assistant_final",
+              ev,
+              now,
+              undefined,
+              dedupKey,
+            ),
           );
           if (ev.finalText.trim().length > 0) {
             this.ctx.indexFtsInTx(locked.id, locked.botId, locked.turnCount, "assistant", ev.finalText);
@@ -1304,6 +1435,7 @@ export class TurnService {
                 now,
                 now,
               );
+            enqueuedCheckpoint = true;
           }
           break;
         }
@@ -1323,9 +1455,7 @@ export class TurnService {
           const cpJobInfo = this.ctx.coreDb.db
             .prepare("UPDATE jobs SET state = 'succeeded', finished_at = ? WHERE run_id = ? AND state = 'checkpointing'")
             .run(now, params.runId);
-          this.ctx.recordSyncChangeInTx("session", locked.id, "upsert", now);
           if (Number(cpJobInfo.changes) > 0) {
-            this.ctx.recordSyncChangeInTx("job", params.runId, "upsert", now);
             const cleared = this.ctx.autoDismissPriorFailedJobsInTx({
               sessionId: locked.id,
               runId: params.runId,
@@ -1336,7 +1466,16 @@ export class TurnService {
             }
           }
           published.push(
-            this.ctx.appendEventInTx(locked.id, ev.turnIndex, params.generation, "checkpoint", ev, now),
+            this.ctx.appendEventInTx(
+              locked.id,
+              ev.turnIndex,
+              params.generation,
+              "checkpoint",
+              ev,
+              now,
+              undefined,
+              dedupKey,
+            ),
           );
           break;
 
@@ -1354,22 +1493,39 @@ export class TurnService {
             .run(now, locked.id);
           this.ctx.clearLiveStepState(locked.id);
           this.ctx.mutatingToolCallsByRun.delete(params.runId);
+          this.jobActivityTracker.delete(params.runId);
           this.ctx.coreDb.db
-            .prepare("UPDATE jobs SET state = 'failed', error_text = ?, finished_at = ? WHERE run_id = ?")
-            .run(ev.message, now, params.runId);
-          this.ctx.recordSyncChangeInTx("session", locked.id, "upsert", now);
-          this.ctx.recordSyncChangeInTx("job", params.runId, "upsert", now);
+            .prepare("UPDATE jobs SET state = 'failed', last_activity_at = ?, error_text = ?, finished_at = ? WHERE run_id = ?")
+            .run(now, ev.message, now, params.runId);
           this.ctx.coreDb.db
             .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
             .run(ev.message, now, params.runId);
           published.push(
-            this.ctx.appendEventInTx(locked.id, locked.turnCount, params.generation, "error", ev, now),
+            this.ctx.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              "error",
+              ev,
+              now,
+              undefined,
+              dedupKey,
+            ),
           );
           break;
 
         default:
           published.push(
-            this.ctx.appendEventInTx(locked.id, locked.turnCount, params.generation, ev.type, ev, now),
+            this.ctx.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              ev.type,
+              ev,
+              now,
+              undefined,
+              dedupKey,
+            ),
           );
           break;
       }
@@ -1388,8 +1544,39 @@ export class TurnService {
     if (metricsNotification) {
       this.ctx.emitSessionMetricsUpdated(metricsNotification);
     }
+    if (enqueuedCheckpoint) {
+      this.ctx.notifyOutboxEnqueued("checkpoint");
+    }
 
     return { accepted: true };
+  }
+
+  private hasApprovalEventInTx(
+    sessionId: string,
+    approvalId: string,
+  ): { hasReq: boolean; hasRes: boolean } {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT kind, payload_json FROM session_events
+         WHERE session_id = ? AND kind IN ('approval_req', 'approval_res')
+         ORDER BY seq DESC`,
+      )
+      .all(sessionId) as Array<{ kind: string; payload_json: string }>;
+    let hasReq = false;
+    let hasRes = false;
+    for (const row of rows) {
+      try {
+        const p = JSON.parse(row.payload_json) as { approvalId?: unknown };
+        if (p.approvalId === approvalId) {
+          if (row.kind === "approval_req") hasReq = true;
+          else if (row.kind === "approval_res") hasRes = true;
+          if (hasReq && hasRes) break;
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return { hasReq, hasRes };
   }
 
   public recordApprovalRequest(req: ApprovalRequest): boolean {
@@ -1399,34 +1586,72 @@ export class TurnService {
     }
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
+    let recorded = false;
     this.ctx.coreDb.transaction(() => {
+      const locked = this.deps.getSession(req.sessionId);
+      if (
+        !locked ||
+        req.generation < locked.generation ||
+        locked.status === "closed" ||
+        locked.rolledOverTo !== null
+      ) {
+        return;
+      }
+      // Strict idempotency by approvalId: never duplicate approval_req events, UI alerts,
+      // or IM/push cards on reconnect replay, and never reopen already-resolved approvals.
+      const existing = this.hasApprovalEventInTx(locked.id, req.approvalId);
+      if (existing.hasReq || existing.hasRes) {
+        return;
+      }
       this.ctx.coreDb.db
         .prepare(
           "UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ? AND status != 'closed' AND rolled_over_to IS NULL",
         )
-        .run(now, sess.id);
+        .run(now, locked.id);
       this.ctx.coreDb.db
         .prepare("UPDATE jobs SET state = 'waiting_approval', last_activity_at = ? WHERE run_id = ?")
         .run(now, req.runId);
+      this.ctx.coreDb.db
+        .prepare(
+          `INSERT INTO approval_requests (approval_id, session_id, run_id, generation, status, payload_json, resolved_at, created_at)
+           VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?)
+           ON CONFLICT(approval_id) DO UPDATE SET
+             session_id = excluded.session_id,
+             run_id = excluded.run_id,
+             generation = excluded.generation,
+             status = 'pending',
+             payload_json = excluded.payload_json,
+             resolved_at = NULL`,
+        )
+        .run(req.approvalId, sess.id, req.runId, req.generation, JSON.stringify(req), now);
       published = this.ctx.appendEventInTx(
-        sess.id,
-        sess.turnCount,
+        locked.id,
+        locked.turnCount,
         req.generation,
         "approval_req",
         req,
         now,
       );
-      this.ctx.recordSyncChangeInTx("approval", req.approvalId, "upsert", now);
-      this.ctx.recordSyncChangeInTx("session", sess.id, "upsert", now);
+      recorded = true;
     });
     if (published) this.ctx.eventBus.emitDurable(published);
-    return true;
+    return recorded;
   }
 
   private findApprovalRequestPayloadInTx(
     sessionId: string,
     approvalId: string,
   ): ApprovalRequest | null {
+    const indexedRow = this.ctx.coreDb.db
+      .prepare("SELECT payload_json FROM approval_requests WHERE approval_id = ?")
+      .get(approvalId) as { payload_json: string } | undefined;
+    if (indexedRow) {
+      try {
+        return JSON.parse(indexedRow.payload_json) as ApprovalRequest;
+      } catch {
+        // fall through to session_events scan
+      }
+    }
     const rows = this.ctx.coreDb.db
       .prepare(
         `SELECT payload_json FROM session_events
@@ -1466,6 +1691,11 @@ export class TurnService {
       this.ctx.coreDb.db
         .prepare("UPDATE jobs SET state = 'running', last_activity_at = ? WHERE session_id = ? AND state = 'waiting_approval'")
         .run(now, sess.id);
+      this.ctx.coreDb.db
+        .prepare(
+          "UPDATE approval_requests SET status = 'resolved', resolved_at = ? WHERE approval_id = ?",
+        )
+        .run(now, params.approvalId);
 
       const originalReq = this.findApprovalRequestPayloadInTx(sess.id, params.approvalId);
       const matchedRule = originalReq?.matchedRule?.trim();
@@ -1527,8 +1757,6 @@ export class TurnService {
         resolution,
         now,
       );
-      this.ctx.recordSyncChangeInTx("approval", params.approvalId, "upsert", now);
-      this.ctx.recordSyncChangeInTx("session", sess.id, "upsert", now);
 
       if (params.dispatchToNode !== false) {
         const effId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -1542,6 +1770,9 @@ export class TurnService {
     });
 
     if (published) this.ctx.eventBus.emitDurable(published);
+    if (params.dispatchToNode !== false) {
+      this.ctx.notifyOutboxEnqueued("control");
+    }
     return {
       generation: sess.generation,
       nodeId: sess.nodeId,
@@ -1550,45 +1781,31 @@ export class TurnService {
   }
 
   /**
-   * Lists unresolved L2 approval requests across all non-closed sessions for the Needs You inbox.
+   * Lists unresolved L2 approval requests across all non-closed sessions for the Needs You inbox
+   * via the indexed `approval_requests` table (O(limit), immune to historical LIMIT starvation).
    */
   public listPendingApprovals(limit = 50): PendingApprovalSummary[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.trunc(limit) || 50));
     const reqRows = this.ctx.coreDb.db
       .prepare(
-        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id, s.node_id, s.title, s.status, s.generation, e.generation AS ev_generation
-         FROM session_events e
-         JOIN sessions s ON s.id = e.session_id
-         WHERE e.kind = 'approval_req' AND e.superseded = 0 AND s.status != 'closed'
-         ORDER BY e.seq DESC
+        `SELECT a.approval_id, a.session_id, a.payload_json, a.created_at,
+                s.bot_id, s.node_id, s.title
+         FROM approval_requests a
+         JOIN sessions s ON s.id = a.session_id
+         WHERE a.status = 'pending' AND s.status != 'closed' AND a.generation >= s.generation
+         ORDER BY a.created_at DESC
          LIMIT ?`,
       )
-      .all(Math.max(limit * 3, 100)) as Array<Record<string, unknown>>;
+      .all(safeLimit) as Array<Record<string, unknown>>;
 
     if (reqRows.length === 0) return [];
 
-    const resRows = this.ctx.coreDb.db
-      .prepare("SELECT payload_json FROM session_events WHERE kind = 'approval_res'")
-      .all() as Array<{ payload_json: string }>;
-    const resolvedIds = new Set<string>();
-    for (const r of resRows) {
-      try {
-        const p = JSON.parse(r.payload_json) as { approvalId?: string };
-        if (p.approvalId) resolvedIds.add(p.approvalId);
-      } catch {
-        // ignore malformed json
-      }
-    }
-
     const out: PendingApprovalSummary[] = [];
-    const seen = new Set<string>();
     for (const row of reqRows) {
-      // Ignore approvals superseded by a newer generation (e.g. cancelled/rolled back)
-      if (Number(row.ev_generation) < Number(row.generation)) continue;
       try {
         const p = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
-        const approvalId = String(p.approvalId ?? "");
-        if (!approvalId || resolvedIds.has(approvalId) || seen.has(approvalId)) continue;
-        seen.add(approvalId);
+        const approvalId = String(row.approval_id ?? p.approvalId ?? "");
+        if (!approvalId) continue;
         out.push({
           approvalId,
           sessionId: String(row.session_id),
@@ -1618,7 +1835,6 @@ export class TurnService {
           ...(p.rawInput !== undefined ? { rawInput: p.rawInput } : {}),
           createdAt: Number(row.created_at),
         });
-        if (out.length >= limit) break;
       } catch {
         // ignore malformed json
       }

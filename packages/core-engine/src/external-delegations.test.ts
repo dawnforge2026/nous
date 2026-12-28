@@ -427,4 +427,86 @@ describe("@nous/core-engine Wave B4: SQLite v21 external_delegations & federatio
       coreDb.close();
     }
   });
+
+  it("cancelSessionTree cancels active external_delegations, enqueues federation.cancel_remote outbox effects, and listStaleRunningExternalDelegations filters by staleness", () => {
+    const coreDb = new CoreDatabase(":memory:");
+    const orch = new CoreOrchestrator(coreDb, new CoreEventBus());
+    try {
+      const { bot, rootSession } = seedBase(orch);
+      const childSession = orch.createSession({
+        botId: bot.id,
+        parentSessionId: rootSession.id,
+      });
+
+      const t0 = 1_700_000_000_000;
+      const activeRootExt = orch.createExternalDelegation({
+        parentSessionId: rootSession.id,
+        targetHubLabel: "Peer Hub",
+        targetProfile: "oss",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_root_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Root active remote task",
+        status: "running",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+        now: t0,
+      });
+      const activeChildExt = orch.createExternalDelegation({
+        parentSessionId: childSession.id,
+        targetHubLabel: "Peer Hub",
+        targetProfile: "oss",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_child_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Child active remote task",
+        status: "pending",
+        stepCount: 0,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+        now: t0 + 120_000,
+      });
+      const doneExt = orch.createExternalDelegation({
+        parentSessionId: rootSession.id,
+        targetHubLabel: "Peer Hub",
+        targetProfile: "oss",
+        targetBotName: "MaintainerBot",
+        remoteSessionId: "rem_done_1",
+        remoteHubUrl: "http://127.0.0.1:9991",
+        title: "Already done remote task",
+        status: "completed",
+        stepCount: 2,
+        wakePolicy: "immediate",
+        wakeParentOnComplete: true,
+        now: t0,
+      });
+
+      // Stale query at t0 + 60_000 with threshold 30_000 only picks activeRootExt (updated_at = t0)
+      const stale = orch.listStaleRunningExternalDelegations(30_000, t0 + 60_000);
+      expect(stale.map((d) => d.id)).toEqual([activeRootExt.record.id]);
+
+      // cancelSessionTree cancels active external delegations across root + child and enqueues control-lane cancel effects
+      const cancelRes = orch.cancelSessionTree(rootSession.id, "owner_stopped_tree");
+      expect(cancelRes.cancelledExternalDelegationIds.sort()).toEqual(
+        [activeRootExt.record.id, activeChildExt.record.id].sort(),
+      );
+      expect(orch.getExternalDelegation(activeRootExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getExternalDelegation(activeChildExt.record.id)?.status).toBe("cancelled");
+      expect(orch.getExternalDelegation(doneExt.record.id)?.status).toBe("completed");
+
+      const outboxEffects = orch.claimPendingOutbox("control", 20);
+      const remoteCancels = outboxEffects.filter(
+        (e) => e.effectType === "federation.cancel_remote",
+      );
+      expect(remoteCancels).toHaveLength(2);
+      expect(
+        remoteCancels
+          .map((e) => (e.payload as { remoteSessionId?: string }).remoteSessionId)
+          .sort(),
+      ).toEqual(["rem_child_1", "rem_root_1"]);
+    } finally {
+      coreDb.close();
+    }
+  });
 });

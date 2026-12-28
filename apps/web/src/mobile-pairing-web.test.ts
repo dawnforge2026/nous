@@ -377,11 +377,11 @@ describe("@nous/web Mobile Client Foundation: QR Encoder & Settings Mobile Pairi
     );
 
     expect(html).toContain("mobile-devices-panel");
-    expect(html).toContain("Mobile Devices &amp; Pairing");
-    expect(html).toContain("Pair Mobile Device");
+    expect(html).toContain("移动端设备与扫码配对");
+    expect(html).toContain("配对移动端设备");
     expect(html).toContain("Personal iPhone");
     expect(html).toContain("dev_a1b2c3d4e5f6");
     expect(html).toContain("ios");
-    expect(html).toContain("Revoke");
+    expect(html).toContain("吊销");
   });
 });

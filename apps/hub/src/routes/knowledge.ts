@@ -4,6 +4,10 @@ import { assertNoSecrets, KnowledgeGuardError, TrajectoryDistillError } from "@n
 import {
   DraftApprovalScopeSchema,
   KnowledgeFileWriteInputSchema,
+  KnowledgeRevertInputSchema,
+  KnowledgeVerifyInvariantInputSchema,
+  PromptTemplateScopeSchema,
+  PromptTemplateUpsertInputSchema,
   SkillDraftSourceKindSchema,
   TrajectoryDistillInputSchema,
   type DraftApprovalScope,
@@ -15,10 +19,21 @@ import { getAnomalyService } from "../services/anomaly-service.js";
 
 function handleKnowledgeError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
-    const status = err.code === "KNOWLEDGE_FILE_NOT_FOUND" ? 404 : 400;
+    const status =
+      err.code === "KNOWLEDGE_FILE_NOT_FOUND" ||
+      err.code === "TEMPLATE_NOT_FOUND" ||
+      err.code === "COMMIT_NOT_FOUND" ||
+      err.code === "INVARIANT_NOT_FOUND"
+        ? 404
+        : err.code === "REVERT_CONFLICT"
+          ? 409
+          : 400;
     return { status, body: { error: err.code, message: err.message } } as const;
   }
-  if (err instanceof Error && err.name === "ZodError") {
+  if (err instanceof SyntaxError || (err instanceof Error && err.name === "ZodError")) {
+    return { status: 400, body: { error: "VALIDATION_ERROR", message: err.message } } as const;
+  }
+  if (err instanceof SyntaxError) {
     return { status: 400, body: { error: "VALIDATION_ERROR", message: err.message } } as const;
   }
   return null;
@@ -159,11 +174,192 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.get("/api/v1/knowledge/history", async (c) => {
+    try {
+      const rawLimit = c.req.query("limit");
+      let limit = 30;
+      if (rawLimit !== undefined && rawLimit !== "") {
+        const parsed = Number(rawLimit);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+            400,
+          );
+        }
+        limit = Math.min(200, Math.floor(parsed));
+      }
+      const targetPath = c.req.query("path") || undefined;
+      const commits = await ctx.knowledge.listHistory({ limit, targetPath });
+      return c.json({ commits });
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/knowledge/commits/:sha", async (c) => {
+    try {
+      const sha = c.req.param("sha");
+      const result = await ctx.knowledge.getCommitDiff(sha);
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
   app.post("/api/v1/knowledge/revert", async (c) => {
     try {
-      const body = (await c.req.json()) as { commitOid?: string };
-      const commitOid = await ctx.knowledge.revertCommit(String(body.commitOid ?? ""));
-      return c.json({ ok: true, commitOid });
+      const body = KnowledgeRevertInputSchema.parse(await c.req.json());
+      const targetSha = (body.sha ?? body.commitOid ?? "").trim();
+      const result = await ctx.knowledge.revertCommit(targetSha, {
+        authorName: body.authorName,
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/knowledge/diagnostics", (c) => {
+    try {
+      const rawStaleDays = c.req.query("staleDays");
+      let staleInvariantDays = 90;
+      if (rawStaleDays !== undefined && rawStaleDays !== "") {
+        const parsed = Number(rawStaleDays);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid staleDays: "${rawStaleDays}"` },
+            400,
+          );
+        }
+        staleInvariantDays = Math.floor(parsed);
+      }
+      return c.json(ctx.knowledge.diagnose({ staleInvariantDays }));
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/knowledge/invariants/verify", async (c) => {
+    try {
+      const body = KnowledgeVerifyInvariantInputSchema.parse(await c.req.json());
+      const result = await ctx.knowledge.refreshInvariantVerifiedAt({
+        scope: body.scope,
+        invariantId: body.invariantId,
+        date: body.date,
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // Git-Backed Prompt Templates CRUD (Built-in + Global + Per-Bot)
+  app.get("/api/v1/knowledge/templates", (c) => {
+    const botRef = c.req.query("botId")?.trim();
+    const target = botRef
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef))
+      : undefined;
+    const category = c.req.query("category")?.trim().toLowerCase();
+    let templates = ctx.knowledge.listPromptTemplates(target);
+    if (category) {
+      templates = templates.filter((t) => t.category === category);
+    }
+    return c.json({ templates });
+  });
+
+  app.get("/api/v1/knowledge/templates/:slug", (c) => {
+    const slug = c.req.param("slug");
+    const botRef = c.req.query("botId")?.trim();
+    const target = botRef
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef))
+      : undefined;
+    try {
+      const template = ctx.knowledge.getPromptTemplate(slug, target);
+      if (!template) {
+        return c.json(
+          { error: "TEMPLATE_NOT_FOUND", message: `Unknown prompt template: ${slug}` },
+          404,
+        );
+      }
+      return c.json({ template });
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/knowledge/templates", async (c) => {
+    try {
+      const body = PromptTemplateUpsertInputSchema.parse(await c.req.json());
+      let target: ReturnType<typeof ctx.services.knowledge.botKnowledgeTarget>;
+      if (body.scope === "bot") {
+        if (!body.botId?.trim()) {
+          return c.json(
+            {
+              error: "VALIDATION_ERROR",
+              message: "botId is required when saving a bot-scoped prompt template.",
+            },
+            400,
+          );
+        }
+        const bot = ctx.orchestrator.getBotByNameOrId(body.botId.trim());
+        if (!bot) {
+          return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${body.botId}` }, 404);
+        }
+        target = ctx.services.knowledge.botKnowledgeTarget(bot);
+      }
+      const result = await ctx.knowledge.upsertPromptTemplate(body, { target });
+      return c.json(result, 201);
+    } catch (err) {
+      const mapped = handleKnowledgeError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/knowledge/templates/:slug", async (c) => {
+    const slug = c.req.param("slug");
+    const rawScope = c.req.query("scope")?.trim() || "global";
+    const parsedScope = PromptTemplateScopeSchema.safeParse(rawScope);
+    if (!parsedScope.success) {
+      return c.json(
+        { error: "VALIDATION_ERROR", message: `Invalid template scope: "${rawScope}"` },
+        400,
+      );
+    }
+    const scope = parsedScope.data;
+    const botRef = c.req.query("botId")?.trim();
+    let target: ReturnType<typeof ctx.services.knowledge.botKnowledgeTarget>;
+    if (scope === "bot") {
+      if (!botRef) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: "botId is required when deleting a bot-scoped prompt template.",
+          },
+          400,
+        );
+      }
+      const bot = ctx.orchestrator.getBotByNameOrId(botRef);
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${botRef}` }, 404);
+      }
+      target = ctx.services.knowledge.botKnowledgeTarget(bot);
+    }
+    try {
+      const result = await ctx.knowledge.deletePromptTemplate(slug, { scope, target });
+      return c.json({ ok: true, ...result });
     } catch (err) {
       const mapped = handleKnowledgeError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

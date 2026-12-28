@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { memo, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
 import {
   bindSessionToWorkstream,
@@ -12,6 +12,7 @@ import {
   type WorkstreamSummary,
 } from "../../lib/api.js";
 import type { MainRoute, SidebarSection } from "../../lib/app-routing.js";
+import { dispatchOpenSplitSession } from "../../hooks/useCockpitNavigation.js";
 import { inferIsLocalNode, setActiveLinkContext } from "../../lib/link-policy.js";
 import {
   getDesktopRuntimeInfo,
@@ -20,11 +21,17 @@ import {
 } from "../../lib/tauri-bridge.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { CommandPalette } from "../CommandPalette.js";
+import { GlobalSearchModal } from "../GlobalSearchModal.js";
+import { PromptTemplateManagerModal } from "../PromptTemplateManagerModal.js";
 import {
   CreateBotDialog,
   CreateProjectDialog,
   CreateWorkstreamDialog,
 } from "../CreateEntityModals.js";
+import {
+  MultiBotBroadcastModal,
+  OPEN_BROADCAST_MODAL_EVENT,
+} from "../MultiBotBroadcastModal.js";
 
 export interface CockpitModalsProps {
   hubUrl: string;
@@ -42,6 +49,8 @@ export interface CockpitModalsProps {
   pendingTakeoverCount: number;
   cmdkOpen: boolean;
   setCmdkOpen: Dispatch<SetStateAction<boolean>>;
+  globalSearchOpen?: boolean;
+  setGlobalSearchOpen?: Dispatch<SetStateAction<boolean>>;
   createBotOpen: boolean;
   setCreateBotOpen: Dispatch<SetStateAction<boolean>>;
   createProjectOpen: boolean;
@@ -62,7 +71,7 @@ export interface CockpitModalsProps {
   onRefreshWorkstreams: () => Promise<void>;
 }
 
-export function CockpitModals({
+function CockpitModalsInner({
   hubUrl,
   resolvedTheme,
   route,
@@ -78,6 +87,8 @@ export function CockpitModals({
   pendingTakeoverCount,
   cmdkOpen,
   setCmdkOpen,
+  globalSearchOpen = false,
+  setGlobalSearchOpen,
   createBotOpen,
   setCreateBotOpen,
   createProjectOpen,
@@ -95,6 +106,14 @@ export function CockpitModals({
   onRefreshWorkstreams,
 }: CockpitModalsProps) {
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
+  const [broadcastOpen, setBroadcastOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onOpenBroadcast = () => setBroadcastOpen(true);
+    window.addEventListener(OPEN_BROADCAST_MODAL_EVENT, onOpenBroadcast);
+    return () => window.removeEventListener(OPEN_BROADCAST_MODAL_EVENT, onOpenBroadcast);
+  }, []);
 
   useEffect(() => {
     if (!isTauriDesktop()) return;
@@ -152,6 +171,13 @@ export function CockpitModals({
             { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
           )
         }
+        onOpenSessionInSplit={(sid) => {
+          if (route.kind === "session" && route.sessionId !== sid) {
+            dispatchOpenSplitSession(sid);
+          } else {
+            void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null });
+          }
+        }}
         onSelectBot={(bid) =>
           onNavigateAndCloseDrawer({
             kind: "bot",
@@ -165,8 +191,48 @@ export function CockpitModals({
           setPromoteSessionDraft(null);
           setCreateWorkstreamOpen(true);
         }}
+        onOpenGlobalSearch={setGlobalSearchOpen ? () => setGlobalSearchOpen(true) : undefined}
         onNavigate={(view) => onNavigateAndCloseDrawer({ kind: view })}
         onToggleTheme={onToggleTheme}
+      />
+
+      {/* Global Full-Text Search Modal (Cmd/Ctrl+Shift+F) */}
+      {setGlobalSearchOpen && (
+        <GlobalSearchModal
+          open={globalSearchOpen}
+          onOpenChange={setGlobalSearchOpen}
+          hubUrl={hubUrl}
+          sessions={sessions}
+          bots={bots}
+          workstreams={workstreams}
+          onSelectSession={(sid, turnIndex) =>
+            void onNavigateGuarded(
+              { kind: "session", sessionId: sid },
+              { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
+            )
+          }
+          onSelectWorkstream={(wid) => onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })}
+          onSelectBot={(bid) =>
+            onNavigateAndCloseDrawer({
+              kind: "bot",
+              botId: bid,
+              subTab: route.kind === "bot" ? lastBotSubTab : "chats",
+            })
+          }
+        />
+      )}
+
+      {/* Git-Backed Prompt Template Manager Modal (triggered via nous:open-template-manager) */}
+      <PromptTemplateManagerModal
+        hubUrl={hubUrl}
+        bots={bots}
+        activeBotId={
+          route.kind === "bot"
+            ? route.botId
+            : route.kind === "session"
+              ? (sessions.find((s) => s.id === route.sessionId)?.botId ?? null)
+              : null
+        }
       />
 
       {/* Creation Modals */}
@@ -239,6 +305,19 @@ export function CockpitModals({
           void onNavigateGuarded({ kind: "workstream", workstreamId: ws.id });
         }}
       />
+      <MultiBotBroadcastModal
+        open={broadcastOpen}
+        onOpenChange={setBroadcastOpen}
+        hubUrl={hubUrl}
+        bots={bots}
+        nodes={nodes}
+        workstreams={workstreams}
+        onNavigateGuarded={onNavigateGuarded}
+        onRefreshSessions={onRefreshSessions}
+        onRefreshWorkstreams={onRefreshWorkstreams}
+      />
     </>
   );
 }
+
+export const CockpitModals = memo(CockpitModalsInner);

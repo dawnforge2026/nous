@@ -1,6 +1,70 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
-import { parseNonNegativeIntOption, printOut, splitCsv, type CliContext } from "../cli-helpers.js";
+import type { SessionBroadcastResponse } from "@nous/protocol";
+import {
+  parseBoundedIntOption,
+  parseNonNegativeIntOption,
+  printOut,
+  resolveCliToken,
+  splitCsv,
+  type CliContext,
+} from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profiles.js";
+
+async function readStdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array));
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
+
+async function resolveSessionPromptInput(opts: {
+  prompt?: string;
+  promptFile?: string;
+}): Promise<string> {
+  if (opts.promptFile) {
+    const content = readFileSync(opts.promptFile, "utf-8");
+    if (!content.trim()) {
+      throw new Error(`Prompt file "${opts.promptFile}" is empty.`);
+    }
+    return content;
+  }
+  if (opts.prompt === "-") {
+    const content = await readStdinText();
+    if (!content.trim()) {
+      throw new Error("Stdin prompt (`--prompt -`) is empty.");
+    }
+    return content;
+  }
+  if (typeof opts.prompt === "string" && opts.prompt.length > 0) {
+    return opts.prompt;
+  }
+  throw new Error("Either `--prompt <text>` (or `--prompt -` for stdin) or `--prompt-file <path>` is required.");
+}
+
+interface SessionEventRow {
+  seq?: number;
+  type?: string;
+  runId?: string;
+  payload?: Record<string, unknown>;
+}
+
+function extractEventList(resp: unknown): SessionEventRow[] {
+  if (Array.isArray(resp)) return resp as SessionEventRow[];
+  if (resp && typeof resp === "object" && Array.isArray((resp as { events?: unknown }).events)) {
+    return (resp as { events: SessionEventRow[] }).events;
+  }
+  return [];
+}
+
+function extractEventText(ev: SessionEventRow): string {
+  const p = ev.payload ?? {};
+  for (const key of ["finalText", "text", "delta", "message", "error", "reason"] as const) {
+    if (typeof p[key] === "string" && p[key]) return p[key] as string;
+  }
+  return "";
+}
 
 export function registerSessionCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -119,10 +183,68 @@ export function registerSessionCommands(ctx: CliContext): void {
       );
     });
   sessCmd
+    .command("broadcast")
+    .description("Broadcast the same prompt concurrently to 2..6 Bots in independent sessions")
+    .requiredOption("--bots <id1,id2,...>", "Comma-separated list of 2..6 unique Bot IDs or names")
+    .requiredOption("--prompt <text>", "Prompt text to send concurrently to all selected Bots")
+    .option("--title <title>", "Optional shared base title for the created sessions")
+    .option("--workstream <workstreamId>", "Optional Workstream ID to bind created sessions to")
+    .option("--project <projectId>", "Optional Project ID to bind created sessions to")
+    .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach to every broadcast turn")
+    .option("--request-id <id>", "Optional Idempotency-Key header for safe retries")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const botIds = splitCsv(opts.bots) ?? [];
+      if (botIds.length < 2 || botIds.length > 6) {
+        throw new Error(
+          `Invalid --bots "${opts.bots}": expected 2..6 comma-separated unique Bot IDs (got ${botIds.length}).`,
+        );
+      }
+      const prompt = String(opts.prompt ?? "").trim();
+      if (!prompt) {
+        throw new Error("--prompt must be a non-empty string.");
+      }
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
+      const result = (await hubApi("/api/v1/sessions/broadcast", {
+        method: "POST",
+        headers: opts.requestId
+          ? { "idempotency-key": String(opts.requestId), "x-caller-id": "cli" }
+          : { "x-caller-id": "cli" },
+        body: JSON.stringify({
+          botIds,
+          prompt,
+          ...(opts.title ? { title: String(opts.title).trim() } : {}),
+          ...(opts.workstream ? { workstreamId: String(opts.workstream).trim() } : {}),
+          ...(opts.project ? { projectId: String(opts.project).trim() } : {}),
+          ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+        }),
+      })) as SessionBroadcastResponse;
+
+      if (g.json) {
+        printOut(result, true);
+        return;
+      }
+
+      const lines = [
+        `Broadcast ${result.broadcastId}: created ${result.created.length} session(s), ${result.errors.length} error(s)`,
+        ...result.created.map(
+          (item) =>
+            `  ✓ ${item.botName} (${item.botId}) -> session=${item.sessionId} run=${item.runId} status=${item.status}`,
+        ),
+        ...result.errors.map(
+          (err) => `  ✗ ${err.botName ?? err.botId} (${err.botId}): ${err.error}`,
+        ),
+      ];
+      printOut(lines.join("\n"), false);
+    });
+  sessCmd
     .command("send")
     .requiredOption("--session <sessionId>")
     .requiredOption("--cwd <dir>")
-    .requiredOption("--prompt <text>")
+    .option("--prompt <text>", "Prompt text (pass `-` to read from stdin)")
+    .option("--prompt-file <path>", "Read UTF-8 prompt text from a local file")
     .option("--request-id <id>", "Idempotency key")
     .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
     .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
@@ -131,29 +253,125 @@ export function registerSessionCommands(ctx: CliContext): void {
       "Rotate to a fresh root session when ROOT_TOKEN_BUDGET_EXCEEDED (preserves unconsumed child reports and IM bindings)",
       false,
     )
+    .option("--wait", "Block until the turn reaches a terminal event (assistant_final|error|cancelled)", false)
+    .option("--wait-timeout-sec <n>", "Timeout in seconds when using --wait or --stream (1..3600)", "300")
+    .option("--stream", "Wait and stream incremental output until the turn reaches a terminal event", false)
     .option("--sandbox", "Enable OS sandbox for this turn")
     .option("--no-sandbox", "Disable OS sandbox for this turn")
     .action(async (opts, cmd: Command) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
+      const g = program.opts<{ hub?: string; json: boolean }>();
+      const promptText = await resolveSessionPromptInput({
+        prompt: opts.prompt,
+        promptFile: opts.promptFile,
+      });
+      const shouldWait = Boolean(opts.wait || opts.stream);
+      const waitTimeoutSec = shouldWait
+        ? parseBoundedIntOption(String(opts.waitTimeoutSec ?? "300"), "--wait-timeout-sec", 1, 3600)
+        : 300;
+      const encodedSessionId = encodeURIComponent(opts.session);
+
+      let cursorSeq = 0;
+      if (shouldWait) {
+        try {
+          const tailResp = await hubApi(`/api/v1/sessions/${encodedSessionId}/events?tail=1`);
+          const tailEvents = extractEventList(tailResp);
+          const lastSeq = tailEvents[tailEvents.length - 1]?.seq;
+          if (typeof lastSeq === "number" && Number.isFinite(lastSeq)) {
+            cursorSeq = lastSeq;
+          }
+        } catch {
+          // Best-effort baseline seq lookup
+        }
+      }
+
       const explicitSandbox =
         cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
       const artifacts = Array.isArray(opts.artifact)
         ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
         : undefined;
-      printOut(
-        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/turns`, {
-          method: "POST",
-          headers: opts.requestId ? { "idempotency-key": opts.requestId, "x-caller-id": "cli" } : { "x-caller-id": "cli" },
-          body: JSON.stringify({
-            userPrompt: opts.prompt,
-            cwd: normalizeRemotePathInput(opts.cwd),
-            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
-            ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
-            ...(opts.allowNewRoot ? { allowNewRootOnBudgetExceeded: true } : {}),
-            ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
-          }),
+      const turnResp = (await hubApi(`/api/v1/sessions/${encodedSessionId}/turns`, {
+        method: "POST",
+        headers: opts.requestId
+          ? { "idempotency-key": opts.requestId, "x-caller-id": "cli" }
+          : { "x-caller-id": "cli" },
+        body: JSON.stringify({
+          userPrompt: promptText,
+          cwd: normalizeRemotePathInput(opts.cwd),
+          ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+          ...(opts.acpPolicy ? { acpPermissionPolicy: opts.acpPolicy } : {}),
+          ...(opts.allowNewRoot ? { allowNewRootOnBudgetExceeded: true } : {}),
+          ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
         }),
-        g.json,
+      })) as Record<string, unknown>;
+
+      if (!shouldWait) {
+        printOut(turnResp, g.json);
+        return;
+      }
+
+      const targetRunId =
+        typeof turnResp?.runId === "string" && turnResp.runId.trim()
+          ? turnResp.runId.trim()
+          : undefined;
+      const targetSessionId =
+        typeof turnResp?.sessionId === "string" && turnResp.sessionId.trim()
+          ? turnResp.sessionId.trim()
+          : String(opts.session);
+      const pollSessionPath = `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/events`;
+      const deadline = Date.now() + waitTimeoutSec * 1000;
+      const seenEvents: SessionEventRow[] = [];
+      let streamedText = false;
+
+      while (Date.now() < deadline) {
+        const resp = await hubApi(`${pollSessionPath}?afterSeq=${cursorSeq}&limit=100`);
+        const batch = extractEventList(resp);
+        for (const ev of batch) {
+          if (typeof ev.seq === "number" && ev.seq > cursorSeq) {
+            cursorSeq = ev.seq;
+          }
+          if (targetRunId && ev.runId && ev.runId !== targetRunId) {
+            continue;
+          }
+          seenEvents.push(ev);
+          if (opts.stream && !g.json && ev.type === "text_delta") {
+            const chunk = extractEventText(ev);
+            if (chunk) {
+              process.stdout.write(chunk);
+              streamedText = true;
+            }
+          }
+          if (ev.type === "assistant_final" || ev.type === "error" || ev.type === "cancelled") {
+            if (opts.stream && !g.json) {
+              if (ev.type === "assistant_final") {
+                if (!streamedText) {
+                  const finalText = extractEventText(ev);
+                  if (finalText) process.stdout.write(`${finalText}\n`);
+                } else {
+                  process.stdout.write("\n");
+                }
+              } else {
+                const detail = extractEventText(ev) || ev.type;
+                console.error(detail);
+              }
+            } else {
+              printOut(
+                g.json
+                  ? { turn: turnResp, terminalEvent: ev, events: seenEvents }
+                  : extractEventText(ev) || JSON.stringify(ev, null, 2),
+                g.json,
+              );
+            }
+            if (ev.type === "error" || ev.type === "cancelled") {
+              process.exitCode = 1;
+            }
+            return;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+
+      throw new Error(
+        `Timed out waiting for session "${targetSessionId}" turn completion after ${waitTimeoutSec}s`,
       );
     });
   sessCmd
@@ -187,7 +405,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await hubApi(`/api/v1/sessions/${opts.session}/switch-model`, {
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/switch-model`, {
           method: "POST",
           body: JSON.stringify({ provider: opts.provider, model: opts.model, effort: opts.effort }),
         }),
@@ -223,7 +441,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await hubApi(`/api/v1/sessions/${opts.session}/cancel`, {
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}/cancel`, {
           method: "POST",
           body: JSON.stringify({ reason: opts.reason }),
         }),
@@ -262,6 +480,64 @@ export function registerSessionCommands(ctx: CliContext): void {
         }),
         g.json,
       );
+    });
+  sessCmd
+    .command("export")
+    .description("Export a secret-redacted session transcript (Markdown, JSONL, or Trace JSON bundle)")
+    .requiredOption("--session <sessionId>", "Session ID to export")
+    .option("--format <format>", "Export format: markdown|jsonl|trace_bundle", "markdown")
+    .option("--chain", "Include the full ordered rollover chain (default true)", true)
+    .option("--no-chain", "Export only the single specified session without rollover chain")
+    .option("--out <file>", "Write exported output to a local file instead of stdout")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; token?: string; json: boolean }>();
+      const sessionId = String(opts.session).trim();
+      const format = String(opts.format ?? "markdown").trim();
+      const includeChain = opts.chain !== false;
+      const qs = new URLSearchParams({
+        format,
+        includeRolloverChain: includeChain ? "true" : "false",
+      });
+      const bearer = resolveCliToken(g.token);
+      const url = `${g.hub.replace(/\/$/, "")}/api/v1/sessions/${encodeURIComponent(sessionId)}/export?${qs.toString()}`;
+      const res = await fetch(url, {
+        headers: bearer ? { authorization: `Bearer ${bearer}` } : undefined,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}: ${text}`);
+      }
+      if (opts.out) {
+        const outPath = String(opts.out);
+        writeFileSync(outPath, text, "utf-8");
+        if (g.json) {
+          printOut(
+            {
+              ok: true,
+              sessionId,
+              format,
+              includeRolloverChain: includeChain,
+              out: outPath,
+              bytes: Buffer.byteLength(text, "utf-8"),
+            },
+            true,
+          );
+        } else {
+          console.log(
+            `Exported session ${sessionId} (${format}) to ${outPath} (${Buffer.byteLength(text, "utf-8")} bytes)`,
+          );
+        }
+        return;
+      }
+      if (g.json) {
+        if (format === "trace_bundle") {
+          printOut(JSON.parse(text), true);
+        } else {
+          printOut({ sessionId, format, includeRolloverChain: includeChain, content: text }, true);
+        }
+        return;
+      }
+      process.stdout.write(text);
     });
   const approvalsCmd = program.command("approvals").description("Inspect pending L2 approval requests");
   approvalsCmd
@@ -311,7 +587,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       printOut(
-        await hubApi(`/api/v1/approvals/${opts.approval}/resolve`, {
+        await hubApi(`/api/v1/approvals/${encodeURIComponent(opts.approval)}/resolve`, {
           method: "POST",
           body: JSON.stringify({
             sessionId: opts.session,

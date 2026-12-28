@@ -6,7 +6,9 @@ import {
   Archive,
   ArrowLeft,
   ArrowRight,
+  Bookmark,
   Bot,
+  Columns2,
   FolderGit2,
   Globe,
   Inbox,
@@ -36,12 +38,16 @@ import {
   type WorkstreamSearchMatchSource,
   type WorkstreamSummary,
 } from "../lib/api.js";
-import { formatShortcut, inspectorShortcutLabel } from "../lib/platform.js";
+import { formatShortcut, inspectorShortcutLabel, isMacOS } from "../lib/platform.js";
+import { dispatchOpenSplitSession } from "../hooks/useCockpitNavigation.js";
 import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
+import { isTauriDesktop, toggleWindowAlwaysOnTop } from "../lib/tauri-bridge.js";
 import {
   ShortcutCheatSheetModal,
   TOGGLE_SHORTCUT_CHEATSHEET_EVENT,
 } from "./ui/ShortcutCheatSheetModal.js";
+import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
+import { dispatchOpenBroadcastModal } from "./MultiBotBroadcastModal.js";
 
 export type CommandPaletteScope = "all" | "commands" | "bots" | "workstreams_projects";
 
@@ -121,10 +127,13 @@ export interface CommandPaletteProps {
   inboxCount: number;
   pendingTakeoverCount?: number;
   onSelectSession: (sessionId: string, turnIndex?: number) => void;
+  /** Optional handler to open a session in Dual-Pane Split View (Alt+Enter or split button). */
+  onOpenSessionInSplit?: (sessionId: string) => void;
   onSelectBot: (botId: string) => void;
   onSelectProject: (projectId: string) => void;
   onSelectWorkstream?: (workstreamId: string) => void;
   onCreateWorkstream?: () => void;
+  onOpenGlobalSearch?: () => void;
   onNavigate: (view: "inbox" | "nodes" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
 }
@@ -285,10 +294,12 @@ export function CommandPalette({
   inboxCount,
   pendingTakeoverCount = 0,
   onSelectSession,
+  onOpenSessionInSplit,
   onSelectBot,
   onSelectProject,
   onSelectWorkstream,
   onCreateWorkstream,
+  onOpenGlobalSearch,
   onNavigate,
   onToggleTheme,
 }: CommandPaletteProps) {
@@ -490,6 +501,16 @@ export function CommandPalette({
     fn();
   };
 
+  const openInSplit = (sessionId: string) => {
+    closeAfter(() => {
+      if (onOpenSessionInSplit) {
+        onOpenSessionInSplit(sessionId);
+      } else {
+        dispatchOpenSplitSession(sessionId);
+      }
+    });
+  };
+
   const applyScopePrefix = (prefix: ">" | "@" | "#") => {
     const next = `${prefix} ${cleanQuery}`.trimStart();
     setQuery(next);
@@ -500,6 +521,18 @@ export function CommandPalette({
     if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
       userNavigatedRef.current = true;
       return;
+    }
+    if (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      const selectedItem = dialogRef.current?.querySelector<HTMLElement>(
+        '[cmdk-item][aria-selected="true"]',
+      );
+      const splitSid = selectedItem?.getAttribute("data-session-id")?.trim();
+      if (splitSid) {
+        e.preventDefault();
+        e.stopPropagation();
+        openInSplit(splitSid);
+        return;
+      }
     }
     if (e.key === "Tab" && dialogRef.current) {
       const focusables = getFocusableElements(dialogRef.current);
@@ -694,6 +727,7 @@ export function CommandPalette({
                         <Command.Item
                           key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
                           value={ftsItemValue(hit, idx)}
+                          data-session-id={hit.sessionId}
                           onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
                         >
                           <div style={{ minWidth: 0, flex: 1 }}>
@@ -732,17 +766,33 @@ export function CommandPalette({
                           </div>
                           <div
                             style={{
-                              display: "flex",
-                              flexDirection: "column",
-                              alignItems: "flex-end",
-                              gap: 2,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
                               flexShrink: 0,
                               fontSize: 11,
                               color: "var(--text-muted)",
                             }}
                           >
-                            {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
-                            <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                            <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2 }}>
+                              {matchedSess && <span>{formatRelativeTime(matchedSess.updatedAt)}</span>}
+                              <span className="mono" style={{ opacity: 0.78 }}>{shortId}</span>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`cmdk-split-fts-${hit.sessionId}`}
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ width: 22, height: 22, padding: 0 }}
+                              title="在分屏对比中打开 (Alt+Enter)"
+                              aria-label={`在分屏中打开 ${title}`}
+                              onClick={(ev) => {
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                openInSplit(hit.sessionId);
+                              }}
+                            >
+                              <Columns2 size={12} />
+                            </button>
                           </div>
                         </Command.Item>
                       );
@@ -797,6 +847,7 @@ export function CommandPalette({
                         <Command.Item
                           key={sess.id}
                           value={`session ${title} ${sess.firstUserPreview ?? ""} ${sess.id} ${botName ?? ""} ${sess.branchName ?? ""}`}
+                          data-session-id={sess.id}
                           onSelect={() => closeAfter(() => onSelectSession(sess.id))}
                         >
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -818,7 +869,7 @@ export function CommandPalette({
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
-                              gap: 8,
+                              gap: 6,
                               flexShrink: 0,
                               fontSize: 11,
                               color: "var(--text-muted)",
@@ -826,6 +877,21 @@ export function CommandPalette({
                           >
                             <span className="mono">{botName ?? sess.botId}</span>
                             <span>{formatRelativeTime(sess.updatedAt)}</span>
+                            <button
+                              type="button"
+                              data-testid={`cmdk-split-session-${sess.id}`}
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ width: 22, height: 22, padding: 0 }}
+                              title="在分屏对比中打开 (Alt+Enter)"
+                              aria-label={`在分屏中打开 ${title}`}
+                              onClick={(ev) => {
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                openInSplit(sess.id);
+                              }}
+                            >
+                              <Columns2 size={12} />
+                            </button>
                           </span>
                         </Command.Item>
                       );
@@ -893,6 +959,33 @@ export function CommandPalette({
                       </span>
                       <kbd className="nous-kbd">{formatShortcut("N")}</kbd>
                     </Command.Item>
+                    {onOpenGlobalSearch && (
+                      <Command.Item
+                        value="action global search 全局搜索 全文检索 消息 需求 文档"
+                        onSelect={() => closeAfter(onOpenGlobalSearch)}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <Search size={15} /> 全局全文搜索 (会话 · 需求 · 文档)
+                        </span>
+                        <kbd className="nous-kbd">{formatShortcut("F", { shift: true })}</kbd>
+                      </Command.Item>
+                    )}
+                    <Command.Item
+                      value="action prompt templates slash 提示词模板 管理模板 斜杠模板"
+                      onSelect={() => closeAfter(() => dispatchOpenTemplateManager())}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Bookmark size={15} /> 管理提示词模板 (/ 模板库)
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      value="action multi bot broadcast compare ab 多 Bot 并发派发 A-B 对比 分屏对比"
+                      onSelect={() => closeAfter(() => dispatchOpenBroadcastModal())}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Columns2 size={15} color="var(--accent-primary)" /> 多 Bot 并发派发 / A-B 对比
+                      </span>
+                    </Command.Item>
                     <Command.Item
                       value="action toggle theme 切换主题 深色 浅色 dark light"
                       onSelect={() => closeAfter(onToggleTheme)}
@@ -902,6 +995,21 @@ export function CommandPalette({
                         切换到{theme === "light" ? "深色" : "浅色"}主题
                       </span>
                     </Command.Item>
+                    {isTauriDesktop() && (
+                      <Command.Item
+                        data-testid="cmdk-toggle-always-on-top"
+                        value="action always on top pin window 切换窗口置顶 窗口置顶 置顶"
+                        onSelect={() =>
+                          closeAfter(() => {
+                            void toggleWindowAlwaysOnTop();
+                          })
+                        }
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                          <Pin size={15} /> 切换窗口置顶
+                        </span>
+                      </Command.Item>
+                    )}
                     {onCreateWorkstream && (
                       <Command.Item
                         value="action create new workstream 新建需求 工作流 事项"
@@ -1056,7 +1164,7 @@ export function CommandPalette({
                   </button>
                 </div>
                 <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span>↑↓ 选择 · ↵ 打开</span>
+                  <span>↑↓ 选择 · ↵ 打开 · {isMacOS() ? "⌥↵" : "Alt+↵"} 分屏</span>
                   <span>·</span>
                   <span>? 快捷键</span>
                 </span>

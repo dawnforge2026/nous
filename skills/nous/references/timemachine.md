@@ -21,6 +21,9 @@ nous worktree create --node <nodeId> --repo <absRepoPath> --worktree <absWorktre
 nous worktree list --node <nodeId> --repo <absRepoPath> --json
 nous worktree status --node <nodeId> --worktree <absWorktreePath> --json
 nous worktree diff --node <nodeId> --worktree <absWorktreePath> --mode working_tree --json
+nous worktree commits --node <nodeId> --worktree <absWorktreePath> [--base <ref>] [--limit 30] --json
+nous worktree commit-diff --node <nodeId> --worktree <absWorktreePath> --sha <commitSha> --json
+nous worktree stage --node <nodeId> --worktree <absWorktreePath> --paths <file1,file2> [--unstage] --json
 nous worktree remove --node <nodeId> --repo <absRepoPath> --worktree <absWorktreePath> [--force] --json
 ```
 

@@ -12,8 +12,11 @@ import { applyMigrationV21 } from "./migrations/v21-external-delegations.js";
 import { applyMigrationV22 } from "./migrations/v22-session-completion-callbacks.js";
 import { applyMigrationV23 } from "./migrations/v23-steer-recovery.js";
 import { applyMigrationV24 } from "./migrations/v24-mobile-devices-and-sync.js";
+import { applyMigrationV25 } from "./migrations/v25-perf-hooks-sync-triggers.js";
+import { applyMigrationV26 } from "./migrations/v26-agentops-budgets-and-batch-meta.js";
+import { applyMigrationV27 } from "./migrations/v27-push-preferences.js";
 
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 27;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -264,6 +267,7 @@ CREATE TABLE IF NOT EXISTS pending_child_reports (
   status            TEXT NOT NULL,
   summary_text      TEXT NOT NULL,
   batch_id          TEXT,
+  meta_json         TEXT,
   created_at        INTEGER NOT NULL,
   consumed_at       INTEGER
 );
@@ -656,6 +660,23 @@ export class CoreDatabase {
       });
     }
 
+    // Defensive guard: if sync_changelog was dropped (e.g. partial legacy restore/test fixture)
+    // while v25 triggers still reference it, drop orphaned trg_sync_* triggers before running
+    // pre-v24 backfills; applyMigrationV24 + applyMigrationV25 recreate both cleanly below.
+    const hasSyncChangelog = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_changelog' LIMIT 1")
+        .get(),
+    );
+    if (!hasSyncChangelog) {
+      const orphanedTriggers = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_sync_%'")
+        .all() as Array<{ name: string }>;
+      for (const trg of orphanedTriggers) {
+        this.db.exec(`DROP TRIGGER IF EXISTS "${trg.name.replaceAll('"', '""')}";`);
+      }
+    }
+
     // Idempotent v9 backfill #1: peak_context_tokens = COALESCE(last_turn_context_tokens, 0)
     this.db.exec(
       `UPDATE sessions
@@ -852,6 +873,12 @@ export class CoreDatabase {
     applyMigrationV23(this.db);
     // Idempotent v24 migration: client_devices, sync_changelog, device_push_channels for mobile clients
     applyMigrationV24(this.db);
+    // Idempotent v25 migration: inline previews, approval_requests index, event dedup, hub_hooks & sync triggers
+    applyMigrationV25(this.db);
+    // Idempotent v26 migration: cost_budgets & pending_child_reports.meta_json
+    applyMigrationV26(this.db);
+    // Idempotent v27 migration: device_push_channels.preferences_json for quiet hours & muted sessions
+    applyMigrationV27(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

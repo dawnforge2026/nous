@@ -27,7 +27,7 @@ export function registerSystemCommands(ctx: CliContext): void {
   program
     .command("doctor")
     .description("Check or sync local node dependencies against binary-manifest.json")
-    .option("--manifest <path>", "Path to binary-manifest.json", resolve("binary-manifest.json"))
+    .option("--manifest <path>", "Path to binary-manifest.json (defaults to bundled manifest)")
     .option("--sync", "Download & SHA-256 verify pinned binaries from binary-manifest.json", false)
     .option("--dry-run", "Show planned --sync actions without mutating disk", false)
     .option("--install-npm", "Also install pinned npm CLI packages during --sync", false)
@@ -330,6 +330,44 @@ export function registerSystemCommands(ctx: CliContext): void {
       if (opts.session) qs.set("sessionId", String(opts.session).trim());
       if (opts.outcome) qs.set("outcome", String(opts.outcome).trim());
       const res = await hubApi(`/api/v1/hooks/runs?${qs.toString()}`);
+      printOut(res, g.json);
+    });
+  hooksCmd
+    .command("test")
+    .description("Dry-run Hub lifecycle hooks against a sample context (zero side effects, zero audit writes)")
+    .requiredOption("--event <eventName>", "Hook event name (e.g. before_tool_call, before_turn, after_turn)")
+    .option("--tool <toolName>", "Sample tool name")
+    .option("--prompt <text>", "Sample user prompt text")
+    .option("--args <json>", "Optional JSON object string for sample tool arguments")
+    .option("--bot <botId>", "Optional bot ID, slug, or name")
+    .option("--session <sessionId>", "Optional session ID")
+    .option("--hook <hookId>", "Optional single hook ID to evaluate")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {
+        event: String(opts.event).trim(),
+      };
+      if (opts.tool !== undefined) body.toolName = String(opts.tool);
+      if (opts.prompt !== undefined) body.userPrompt = String(opts.prompt);
+      if (opts.args !== undefined) {
+        let parsedArgs: unknown;
+        try {
+          parsedArgs = JSON.parse(String(opts.args));
+        } catch (err) {
+          throw new Error(`Invalid --args JSON: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+          throw new Error("--args must be a JSON object");
+        }
+        body.args = parsedArgs;
+      }
+      if (opts.bot !== undefined) body.botId = String(opts.bot).trim();
+      if (opts.session !== undefined) body.sessionId = String(opts.session).trim();
+      if (opts.hook !== undefined) body.hookId = String(opts.hook).trim();
+      const res = await hubApi("/api/v1/hooks/dry-run", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
       printOut(res, g.json);
     });
 

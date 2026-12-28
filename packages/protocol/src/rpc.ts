@@ -6,6 +6,7 @@ import {
   NodeCapabilitiesSchema,
   PlatformSchema,
   WorktreeLiveDiffModeSchema,
+  WorktreeStageActionSchema,
 } from "./common.js";
 import {
   BrowserActionParamsSchema,
@@ -23,6 +24,7 @@ import {
   BrowserStreamStartParamsSchema,
   BrowserTabLeaseSchema,
   NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorParamsSchema,
   NodeDoctorSyncParamsSchema,
 } from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
@@ -86,6 +88,8 @@ export const NodeRegisterParamsSchema = z.object({
   activeRuns: z.array(ActiveRunReportSchema).default([]),
   /** Reconnect reconciliation payload: buffered durable `session.event` frames emitted while WS was offline, replayed before reconcile retires missing runs. */
   bufferedEvents: z.array(SessionEventPushSchema).default([]),
+  /** Reconnect reconciliation payload: unresolved L2 approval requests still blocking active runs on this node. */
+  pendingApprovals: z.array(ApprovalRequestSchema).default([]),
   /** Reconnect reconciliation payload: Hub reconciles live browser tab leases on node registration. */
   activeBrowserLeases: z.array(BrowserTabLeaseSchema).default([]),
   challengeSignature: z.string().min(1),
@@ -93,6 +97,8 @@ export const NodeRegisterParamsSchema = z.object({
   enrollToken: z.string().min(1).optional(),
   /** Optional NodeAgent package version string (e.g. "0.7.2"). */
   agentVersion: z.string().min(1).max(64).optional(),
+  /** Optional host total physical RAM in MiB reported on register (backward-compatible with older nodes). */
+  memoryTotalMb: z.number().nonnegative().optional(),
 });
 export type NodeRegisterParams = z.infer<typeof NodeRegisterParamsSchema>;
 
@@ -101,6 +107,7 @@ export const NodeHeartbeatParamsSchema = z.object({
   timestamp: z.number().int().positive(),
   cpuLoadPct: z.number().min(0).max(100).optional(),
   memoryUsedMb: z.number().nonnegative().optional(),
+  memoryTotalMb: z.number().nonnegative().optional(),
   agentVersion: z.string().min(1).max(64).optional(),
   activeRuns: z.array(ActiveRunReportSchema).default([]),
 });
@@ -270,6 +277,29 @@ export const WorktreeLiveDiffParamsSchema = z.object({
 });
 export type WorktreeLiveDiffParams = z.infer<typeof WorktreeLiveDiffParamsSchema>;
 
+export const WorktreeCommitLogParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  baseRef: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(200).default(30),
+});
+export type WorktreeCommitLogParams = z.infer<typeof WorktreeCommitLogParamsSchema>;
+
+export const WorktreeCommitDiffParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  commitSha: z
+    .string()
+    .regex(/^[0-9a-fA-F]{7,40}$/, "commitSha must be a 7-40 character hexadecimal Git commit SHA"),
+  maxDiffBytes: z.number().int().min(1024).max(16 * 1024 * 1024).optional(),
+});
+export type WorktreeCommitDiffParams = z.infer<typeof WorktreeCommitDiffParamsSchema>;
+
+export const WorktreeStageParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  paths: z.array(z.string().min(1)).min(1).max(200),
+  action: WorktreeStageActionSchema,
+});
+export type WorktreeStageParams = z.infer<typeof WorktreeStageParamsSchema>;
+
 export const GitDiscoverReposParamsSchema = z.object({
   maxDepth: z.number().int().min(0).max(4).default(2),
 });
@@ -358,6 +388,7 @@ export type RpcFrame = z.infer<typeof RpcFrameSchema>;
 export const RpcMethodSchemas = {
   "node.register": NodeRegisterParamsSchema,
   "node.heartbeat": NodeHeartbeatParamsSchema,
+  "node.doctor": NodeDoctorParamsSchema,
   "node.doctor_sync": NodeDoctorSyncParamsSchema,
   "node.capabilities_update": NodeCapabilitiesUpdateParamsSchema,
   "session.run_turn": RunTurnParamsSchema,
@@ -375,6 +406,9 @@ export const RpcMethodSchemas = {
   "worktree.list": WorktreeListParamsSchema,
   "worktree.status": WorktreeStatusParamsSchema,
   "worktree.live_diff": WorktreeLiveDiffParamsSchema,
+  "worktree.commit_log": WorktreeCommitLogParamsSchema,
+  "worktree.commit_diff": WorktreeCommitDiffParamsSchema,
+  "worktree.stage": WorktreeStageParamsSchema,
   "worktree.checkpoint": WorktreeCheckpointParamsSchema,
   "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
   "worktree.diff": WorktreeDiffParamsSchema,

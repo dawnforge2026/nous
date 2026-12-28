@@ -11,6 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -170,6 +171,73 @@ function versionMatches(detected: string | undefined, expected: string | undefin
   return detected.includes(expected);
 }
 
+const ARCHIVE_DOC_BASENAME_RE =
+  /^(?:readme|license|licence|copying|notice|changelog|changes|history|authors|contributors|contributing|install|makefile|dockerfile|third[-_]?party|patents)(?:\..+)?$/i;
+
+const ARCHIVE_NON_BINARY_EXT_RE =
+  /\.(?:md|markdown|txt|rst|adoc|html|htm|json|ya?ml|toml|xml|csv|tsv|log|man|pdf|png|jpe?g|gif|webp|svg|ico|sig|asc|sha256|sha512|d\.ts|map|ts|tsx|jsx|css|scss|less|c|h|cc|cpp|hpp|rs|go|java|rb|php|pl|in|cfg|conf|ini|plist|desktop|service|1|2|3|4|5|6|7|8|9)$/i;
+
+/**
+ * Returns `true` only for actual executable/binary artifacts extracted from a release archive,
+ * filtering out documentation (`README.md`, `LICENSE`, `*.txt`), checksums, configs, and dotfiles
+ * so they are never copied into `~/.local/bin`.
+ */
+export function isInstallableArchiveBinary(filePath: string): boolean {
+  const name = basename(filePath);
+  if (!name || name.startsWith(".")) return false;
+  if (ARCHIVE_DOC_BASENAME_RE.test(name)) return false;
+  if (ARCHIVE_NON_BINARY_EXT_RE.test(name)) return false;
+  return true;
+}
+
+/**
+ * Reads the real installed semver version from `<pkgName>/package.json` across `npmToolsDir`,
+ * `extraBinDirs` (resolving sibling `node_modules/<pkgName>/package.json`), and Node module resolution.
+ */
+export function readInstalledNpmPackageVersion(
+  pkgName: string,
+  opts: { npmToolsDir?: string; extraBinDirs?: string[] } = {},
+): { version: string; path: string } | null {
+  const pkgJsonCandidates: string[] = [];
+  const parts = pkgName.split("/");
+
+  if (opts.npmToolsDir) {
+    pkgJsonCandidates.push(join(resolve(opts.npmToolsDir), "node_modules", ...parts, "package.json"));
+  }
+  for (const dir of opts.extraBinDirs ?? []) {
+    if (!dir) continue;
+    const absDir = resolve(dir);
+    if (basename(absDir) === ".bin" && basename(dirname(absDir)) === "node_modules") {
+      pkgJsonCandidates.push(join(dirname(absDir), ...parts, "package.json"));
+    }
+  }
+
+  for (const candidate of pkgJsonCandidates) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const parsed = JSON.parse(readFileSync(candidate, "utf-8")) as { version?: unknown };
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return { version: parsed.version.trim(), path: dirname(candidate) };
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+
+  try {
+    const req = createRequire(import.meta.url);
+    const resolvedPath = req.resolve(`${pkgName}/package.json`);
+    const parsed = JSON.parse(readFileSync(resolvedPath, "utf-8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return { version: parsed.version.trim(), path: dirname(resolvedPath) };
+    }
+  } catch {
+    // not resolvable from workspace/bundled node_modules
+  }
+
+  return null;
+}
+
 function findExtractedFiles(dir: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dir)) {
@@ -298,6 +366,11 @@ export async function runDoctor(opts: {
   }
 
   const gitBin = findExecutableOnPath("git", searchDirs);
+  const npmBin = findExecutableOnPath("npm", searchDirs);
+  const pythonBin =
+    process.platform !== "win32"
+      ? (findExecutableOnPath("python3", searchDirs) ?? findExecutableOnPath("python", searchDirs))
+      : null;
   const hcBin = findExecutableOnPath("hc", searchDirs) ?? findExecutableOnPath("herdr-core", searchDirs);
   const abBin = resolveAgentBrowserBinary(extraDirs);
   const desktopCuaBin =
@@ -318,8 +391,10 @@ export async function runDoctor(opts: {
   }));
 
   // Probe all independent binary versions and stateless Desktop CUA probe in parallel
-  const [gitVer, hcVer, abVer, desktopCuaCaps, ...acpVers] = await Promise.all([
+  const [gitVer, npmVer, pythonVer, hcVer, abVer, desktopCuaCaps, ...acpVers] = await Promise.all([
     gitBin ? probeVersion(gitBin) : Promise.resolve(null),
+    npmBin ? probeVersion(npmBin) : Promise.resolve(null),
+    pythonBin ? probeVersion(pythonBin) : Promise.resolve(null),
     hcBin ? probeVersion(hcBin) : Promise.resolve(null),
     abBin ? probeVersion(abBin) : Promise.resolve(null),
     probeDesktopCuaCapabilities({
@@ -349,37 +424,74 @@ export async function runDoctor(opts: {
     path: gitBin,
   });
 
+  // 2b. npm (required for `nous doctor --sync --install-npm`)
+  checks.push({
+    name: "npm",
+    status: npmBin ? "ok" : "warn",
+    detectedVersion: npmVer ?? undefined,
+    path: npmBin,
+    note: npmBin ? undefined : "npm not found on PATH (required for `nous doctor --sync --install-npm`)",
+  });
+
+  // 2c. python3 (Unix real PTY bridge)
+  if (process.platform !== "win32") {
+    checks.push({
+      name: "python3",
+      status: pythonBin ? "ok" : "warn",
+      detectedVersion: pythonVer ?? undefined,
+      path: pythonBin,
+      note: pythonBin
+        ? undefined
+        : "python3 not found on PATH; built-in interactive PTY will fall back to piped shell",
+    });
+  }
+
   // 3. herdr-core (hc)
   const hcExpected = manifest.standaloneBinaries?.["herdr-core"]?.version;
+  const hcDrift = Boolean(hcBin && hcExpected && hcVer && !versionMatches(hcVer, hcExpected));
   checks.push({
     name: "herdr-core",
-    status: hcBin ? "ok" : "warn",
+    status: hcBin && !hcDrift ? "ok" : "warn",
     expectedVersion: hcExpected,
     detectedVersion: hcVer ?? undefined,
     path: hcBin,
-    note: hcBin ? undefined : "Run `nous doctor --sync` to install SHA-256 verified herdr-core",
+    note: !hcBin
+      ? "Run `nous doctor --sync` to install SHA-256 verified herdr-core"
+      : hcDrift
+        ? `Version drift: detected "${hcVer}", expected "${hcExpected}". Run \`nous doctor --sync\` to align.`
+        : undefined,
   });
 
   // 4. agent-browser
   const abExpected = manifest.npmPackages?.["agent-browser"]?.version;
+  const abDrift = Boolean(abBin && abExpected && abVer && !versionMatches(abVer, abExpected));
   checks.push({
     name: "agent-browser",
-    status: abBin ? "ok" : "warn",
+    status: abBin && !abDrift ? "ok" : "warn",
     expectedVersion: abExpected,
     detectedVersion: abVer ?? undefined,
     path: abBin,
+    note: abDrift
+      ? `Version drift: detected "${abVer}", expected "${abExpected}". Run \`nous doctor --sync --install-npm\` to align.`
+      : undefined,
   });
 
   // 5. ACP adapters
   const acpProviders: string[] = [];
   acpBins.forEach((item, idx) => {
     if (item.found) acpProviders.push(item.label);
+    const expected = item.pkgKey ? manifest.npmPackages?.[item.pkgKey]?.version : undefined;
+    const detected = acpVers[idx] ?? undefined;
+    const drifted = Boolean(item.found && expected && detected && !versionMatches(detected, expected));
     checks.push({
       name: item.label,
-      status: item.found ? "ok" : "warn",
-      expectedVersion: item.pkgKey ? manifest.npmPackages?.[item.pkgKey]?.version : undefined,
-      detectedVersion: acpVers[idx] ?? undefined,
+      status: item.found && !drifted ? "ok" : "warn",
+      expectedVersion: expected,
+      detectedVersion: detected,
       path: item.found,
+      note: drifted
+        ? `Version drift: detected "${detected}", expected "${expected}".`
+        : undefined,
     });
   });
 
@@ -509,7 +621,7 @@ export async function syncManifestDependencies(
       const scratch = join(tmpdir(), `nous-sync-${binName}-${Date.now()}`);
       mkdirSync(scratch, { recursive: true });
       try {
-        const res = await fetch(target.url);
+        const res = await fetch(target.url, { signal: AbortSignal.timeout(60_000) });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status} downloading ${target.url}`);
         }
@@ -531,7 +643,7 @@ export async function syncManifestDependencies(
           const extractDir = join(scratch, "extract");
           mkdirSync(extractDir, { recursive: true });
           await execFileAsync("tar", ["-xzf", downloadPath, "-C", extractDir], { timeout: 30_000 });
-          for (const f of findExtractedFiles(extractDir)) {
+          for (const f of findExtractedFiles(extractDir).filter(isInstallableArchiveBinary)) {
             const dest = join(installBinDir, basename(f));
             copyFileSync(f, dest);
             if (process.platform !== "win32") chmodSync(dest, 0o755);
@@ -553,7 +665,7 @@ export async function syncManifestDependencies(
           } else {
             await execFileAsync("unzip", ["-o", downloadPath, "-d", extractDir], { timeout: 30_000 });
           }
-          for (const f of findExtractedFiles(extractDir)) {
+          for (const f of findExtractedFiles(extractDir).filter(isInstallableArchiveBinary)) {
             const dest = join(installBinDir, basename(f));
             copyFileSync(f, dest);
             if (process.platform !== "win32") chmodSync(dest, 0o755);
@@ -608,13 +720,21 @@ export async function syncManifestDependencies(
     const pkgSpec = manifest.npmPackages[item.pkg];
     if (!pkgSpec) continue;
     const existing = initialReport.checks.find((c) => c.name === item.checkName);
-    if (existing?.status === "ok" && versionMatches(existing.detectedVersion, pkgSpec.version)) {
+    const installedPkg = readInstalledNpmPackageVersion(item.pkg, {
+      npmToolsDir,
+      extraBinDirs,
+    });
+    const isUpToDateByCheck =
+      existing?.status === "ok" && versionMatches(existing.detectedVersion, pkgSpec.version);
+    const isUpToDateByPkgJson =
+      installedPkg !== null && versionMatches(installedPkg.version, pkgSpec.version);
+    if (isUpToDateByCheck || isUpToDateByPkgJson) {
       actions.push({
         name: item.pkg,
         kind: "npm_package",
         version: pkgSpec.version,
         status: "up_to_date",
-        installedPath: existing.path ?? undefined,
+        installedPath: existing?.path ?? installedPkg?.path ?? undefined,
       });
       continue;
     }

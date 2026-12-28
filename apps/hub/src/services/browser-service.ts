@@ -311,9 +311,11 @@ export class BrowserService implements BrowserServiceFacade {
       publicKey: existing.publicKey,
       capabilities,
       allowedRoots: existing.allowedRoots,
+      readOnlyRoots: existing.readOnlyRoots,
       status: this.ctx.nodeBridge.isNodeConnected(nodeId) ? "online" : existing.status,
       cpuLoadPct: existing.cpuLoadPct,
       memoryUsedMb: existing.memoryUsedMb,
+      memoryTotalMb: existing.memoryTotalMb,
       agentVersion: existing.agentVersion,
     });
     const ts = timestamp ?? Date.now();

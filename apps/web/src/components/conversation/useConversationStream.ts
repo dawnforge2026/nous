@@ -22,6 +22,9 @@ import {
   isSessionTurnActive,
   mergeReloadedSessionEvents,
 } from "../../lib/rollback-ux.js";
+import { useSessionLiveStream } from "../../lib/live-stream-store.js";
+import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
+import { toggleTurnBookmark, useSessionBookmarks } from "../../lib/turn-bookmarks.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
 import {
   evaluateLiveRolloverEvent,
@@ -38,8 +41,10 @@ export interface UseConversationStreamParams {
   hubUrl: string;
   session: SessionSummary;
   childSessions: SessionSummary[];
-  liveText: string;
-  liveThinking: string;
+  /** Optional explicit override (when omitted, subscribed per-session from `liveStreamStore`). */
+  liveText?: string;
+  /** Optional explicit override (when omitted, subscribed per-session from `liveStreamStore`). */
+  liveThinking?: string;
   /** Optional terminal durable events hydrated directly from `/ws/ui` before HTTP catch-up resolves. */
   liveDurableEvents?: readonly DurableEventRecord[];
   eventTick: number;
@@ -48,6 +53,7 @@ export interface UseConversationStreamParams {
   highlightTurnIndex?: number | null;
   rolloverSegments?: SessionSummary[];
   liveStepUsage?: LiveStepUsage | null;
+  liveStreamRate?: LiveStreamRateSnapshot | null;
   liveRolloverEvent?: LiveRolloverEvent | null;
   onConsumeLiveRollover?: () => void;
   onSeamlessSessionRollover?: (
@@ -473,15 +479,16 @@ export function useConversationStream({
   hubUrl,
   session,
   childSessions,
-  liveText,
-  liveThinking,
-  liveDurableEvents,
+  liveText: liveTextProp,
+  liveThinking: liveThinkingProp,
+  liveDurableEvents: liveDurableEventsProp,
   eventTick,
   lastEventSessionId,
   reconnectTick,
   highlightTurnIndex = null,
   rolloverSegments,
-  liveStepUsage = null,
+  liveStepUsage: liveStepUsageProp,
+  liveStreamRate: liveStreamRateProp,
   liveRolloverEvent = null,
   onConsumeLiveRollover,
   onSeamlessSessionRollover,
@@ -494,6 +501,22 @@ export function useConversationStream({
   const [activeStreamSessionId, setActiveStreamSessionId] = useState<string>(session.id);
   const activeStreamSessionIdRef = useRef<string>(session.id);
   const streamLaneIdRef = useRef<string>(session.logicalLaneId?.trim() || session.id);
+
+  // Scoped per-session external store subscription (0 re-renders for unrelated sessions or AppShell)
+  const hasExplicitLiveProps =
+    liveTextProp !== undefined &&
+    liveThinkingProp !== undefined &&
+    liveStepUsageProp !== undefined &&
+    liveStreamRateProp !== undefined &&
+    liveDurableEventsProp !== undefined;
+  const storeLive = useSessionLiveStream(hasExplicitLiveProps ? null : activeStreamSessionId);
+  const liveText = liveTextProp !== undefined ? liveTextProp : storeLive.liveText;
+  const liveThinking = liveThinkingProp !== undefined ? liveThinkingProp : storeLive.liveThinking;
+  const liveDurableEvents =
+    liveDurableEventsProp !== undefined ? liveDurableEventsProp : storeLive.liveDurableEvents;
+  const liveStepUsage = liveStepUsageProp !== undefined ? liveStepUsageProp : storeLive.liveStepUsage;
+  const liveStreamRate =
+    liveStreamRateProp !== undefined ? liveStreamRateProp : storeLive.liveStreamRate;
   const [rolloverChain, setRolloverChain] = useState<RolloverChainResponse | null>(null);
   const rolloverChainRef = useRef<RolloverChainResponse | null>(null);
   rolloverChainRef.current = rolloverChain;
@@ -536,6 +559,14 @@ export function useConversationStream({
   const retainedLiveRef = useRef<RetainedLiveSnapshot | null>(null);
   const prevLastTurnSettlementRef = useRef<TurnSettlementSnapshot | null>(null);
   const [flashedTurn, setFlashedTurn] = useState<number | null>(null);
+  const [outlineJumpTarget, setOutlineJumpTarget] = useState<{
+    turnIndex: number;
+    seq: number;
+  } | null>(null);
+  const [outlineFlashedTurn, setOutlineFlashedTurn] = useState<number | null>(null);
+  const outlineJumpSeqRef = useRef(0);
+  const outlineFlashTimerRef = useRef<number | null>(null);
+  const bookmarkedTurns = useSessionBookmarks(activeStreamSessionId);
 
   // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -1741,6 +1772,70 @@ export function useConversationStream({
     [inPlaceTransitions],
   );
 
+  const toggleBookmark = useCallback(
+    (turnIndex: number) => {
+      toggleTurnBookmark(activeStreamSessionId, turnIndex);
+    },
+    [activeStreamSessionId],
+  );
+
+  const jumpToTurn = useCallback(
+    (turnIndex: number) => {
+      userAtBottomRef.current = false;
+      userLockedReadingRef.current = true;
+      outlineJumpSeqRef.current += 1;
+      setOutlineJumpTarget({ turnIndex, seq: outlineJumpSeqRef.current });
+      setOutlineFlashedTurn(turnIndex);
+      if (typeof window !== "undefined") {
+        if (outlineFlashTimerRef.current !== null) {
+          window.clearTimeout(outlineFlashTimerRef.current);
+        }
+        outlineFlashTimerRef.current = window.setTimeout(() => {
+          outlineFlashTimerRef.current = null;
+          setOutlineFlashedTurn(null);
+        }, 1800);
+      }
+    },
+    [],
+  );
+
+  const jumpToEdge = useCallback(
+    (edge: "top" | "bottom") => {
+      if (edge === "bottom") {
+        scrollToBottom("smooth");
+        return;
+      }
+      if (turns.length > 0) {
+        jumpToTurn(turns[0]!.turnIndex);
+        return;
+      }
+      const el = scrollContainerRef.current;
+      if (el) {
+        userAtBottomRef.current = false;
+        userLockedReadingRef.current = true;
+        el.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    [scrollToBottom, turns, jumpToTurn],
+  );
+
+  useEffect(() => {
+    setOutlineJumpTarget(null);
+    setOutlineFlashedTurn(null);
+    if (typeof window !== "undefined" && outlineFlashTimerRef.current !== null) {
+      window.clearTimeout(outlineFlashTimerRef.current);
+      outlineFlashTimerRef.current = null;
+    }
+  }, [activeStreamSessionId]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && outlineFlashTimerRef.current !== null) {
+        window.clearTimeout(outlineFlashTimerRef.current);
+      }
+    };
+  }, []);
+
   return {
     activeStreamSessionId,
     activeStreamSessionIdRef,
@@ -1757,7 +1852,14 @@ export function useConversationStream({
     runningElapsedMs,
     effectiveLiveText,
     effectiveLiveThinking,
+    effectiveLiveStreamRate: liveStreamRate,
     flashedTurn,
+    outlineJumpTarget,
+    outlineFlashedTurn,
+    bookmarkedTurns,
+    toggleBookmark,
+    jumpToTurn,
+    jumpToEdge,
     scrollContainerRef,
     userAtBottomRef,
     userLockedReadingRef,

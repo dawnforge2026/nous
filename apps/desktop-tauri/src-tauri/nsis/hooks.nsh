@@ -10,3 +10,14 @@
   Delete "$INSTDIR\nous-desktop.exe"
   ClearErrors
 !macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  WriteRegStr HKCU "Software\Classes\nous" "" "URL:Nous Protocol"
+  WriteRegStr HKCU "Software\Classes\nous" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\nous\DefaultIcon" "" "$INSTDIR\Nous.exe,0"
+  WriteRegStr HKCU "Software\Classes\nous\shell\open\command" "" '"$INSTDIR\Nous.exe" "%1"'
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegKey HKCU "Software\Classes\nous"
+!macroend

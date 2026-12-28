@@ -1,4 +1,4 @@
-import type { CronJob } from "@nous/protocol";
+import type { CronJob, CronSchedulePreview } from "@nous/protocol";
 
 function parseFieldValue(part: string, min: number, max: number): number[] {
   const values: number[] = [];
@@ -154,6 +154,178 @@ export function matchesCronExpression(expr: string, date: Date, timezone?: strin
   );
 }
 
+function parseFieldToSet(field: string, min: number, max: number): Set<number> {
+  const out = new Set<number>();
+  for (const part of field.split(",")) {
+    for (const value of parseFieldValue(part.trim(), min, max)) {
+      out.add(value);
+    }
+  }
+  return out;
+}
+
+/**
+ * Computes the next `count` upcoming fire times for a 5-field cron expression in the requested
+ * IANA timezone (default `"UTC"`), returning validation errors cleanly without throwing.
+ */
+export function previewCronSchedule(
+  expr: string,
+  timezone?: string,
+  count = 5,
+  nowMs = Date.now(),
+): CronSchedulePreview {
+  const clampedCount = Number.isFinite(count)
+    ? Math.max(1, Math.min(20, Math.trunc(count)))
+    : 5;
+  const rawTz = timezone?.trim();
+  let resolvedTz = "UTC";
+  if (rawTz) {
+    try {
+      resolvedTz = validateCronTimezone(rawTz);
+    } catch (err) {
+      return {
+        valid: false,
+        error: err instanceof Error ? err.message : String(err),
+        timezone: rawTz,
+        nextRunAtMs: [],
+        nextRunIso: [],
+      };
+    }
+  }
+
+  try {
+    validateCronExpression(expr);
+  } catch (err) {
+    return {
+      valid: false,
+      error: err instanceof Error ? err.message : String(err),
+      timezone: resolvedTz,
+      nextRunAtMs: [],
+      nextRunIso: [],
+    };
+  }
+
+  const [minF, hourF, domF, monF, dowF] = expr.trim().split(/\s+/) as [
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  const minSet = parseFieldToSet(minF, 0, 59);
+  const hourSet = parseFieldToSet(hourF, 0, 23);
+  const domSet = parseFieldToSet(domF, 1, 31);
+  const monSet = parseFieldToSet(monF, 1, 12);
+  const dowSet = parseFieldToSet(dowF.replaceAll("7", "0"), 0, 6);
+
+  const isUtc = resolvedTz.toUpperCase() === "UTC" || resolvedTz === "Etc/UTC";
+  const formatter = isUtc
+    ? null
+    : new Intl.DateTimeFormat("en-US", {
+        timeZone: resolvedTz,
+        hourCycle: "h23",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        weekday: "short",
+      });
+
+  const readParts = (ms: number) => {
+    const date = new Date(ms);
+    if (!formatter) {
+      return {
+        minute: date.getUTCMinutes(),
+        hour: date.getUTCHours(),
+        day: date.getUTCDate(),
+        month: date.getUTCMonth() + 1,
+        dow: date.getUTCDay(),
+      };
+    }
+    const parts = formatter.formatToParts(date);
+    let minute = 0;
+    let hour = 0;
+    let day = 1;
+    let month = 1;
+    let dow = date.getUTCDay();
+    for (const p of parts) {
+      if (p.type === "minute") minute = Number(p.value);
+      else if (p.type === "hour") {
+        const h = Number(p.value);
+        hour = h === 24 ? 0 : h;
+      } else if (p.type === "day") day = Number(p.value);
+      else if (p.type === "month") month = Number(p.value);
+      else if (p.type === "weekday") dow = DOW_MAP[p.value] ?? dow;
+    }
+    return { minute, hour, day, month, dow };
+  };
+
+  const nextRunAtMs: number[] = [];
+  const nextRunIso: string[] = [];
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  // Start strictly at the next full minute boundary after `nowMs`
+  let curMs = (Math.floor(safeNow / 60_000) + 1) * 60_000;
+  // Search up to 5 years ahead (covers leap day Feb 29 schedules)
+  const maxMs = curMs + 5 * 366 * 24 * 60 * 60_000;
+  const MAX_ITERATIONS = 200_000;
+
+  for (let i = 0; i < MAX_ITERATIONS && curMs <= maxMs && nextRunAtMs.length < clampedCount; i += 1) {
+    const z = readParts(curMs);
+
+    if (!monSet.has(z.month)) {
+      if (z.day <= 26) {
+        curMs += 24 * 60 * 60_000;
+      } else if (z.hour <= 20) {
+        curMs += 2 * 60 * 60_000;
+      } else {
+        curMs += 60_000;
+      }
+      continue;
+    }
+
+    if (!domSet.has(z.day) || !dowSet.has(z.dow)) {
+      if (z.hour <= 20) {
+        curMs += 2 * 60 * 60_000;
+      } else {
+        curMs += 60_000;
+      }
+      continue;
+    }
+
+    if (!hourSet.has(z.hour)) {
+      if (z.minute < 15) {
+        curMs += 15 * 60_000;
+      } else {
+        curMs += 60_000;
+      }
+      continue;
+    }
+
+    if (minSet.has(z.minute)) {
+      nextRunAtMs.push(curMs);
+      nextRunIso.push(new Date(curMs).toISOString());
+    }
+    curMs += 60_000;
+  }
+
+  if (nextRunAtMs.length === 0) {
+    return {
+      valid: false,
+      error: `Cron expression "${expr}" has no matching fire times within the next 5 years`,
+      timezone: resolvedTz,
+      nextRunAtMs: [],
+      nextRunIso: [],
+    };
+  }
+
+  return {
+    valid: true,
+    timezone: resolvedTz,
+    nextRunAtMs,
+    nextRunIso,
+  };
+}
+
 export interface CronSchedulerDeps {
   listJobs: () => CronJob[];
   markJobRan: (jobId: string, now: number) => void;
@@ -161,6 +333,10 @@ export interface CronSchedulerDeps {
   shouldDeferOneShotJob?: (job: CronJob, now: number) => boolean;
   /** Atomic claim callback for `scheduleMode === "once"` jobs; returns true iff this caller won exact-once fire. */
   claimOneShotJob?: (jobId: string, now: number) => boolean;
+  /** Optional preservation/retry callback invoked if a claimed one-shot job fails transiently during dispatch. */
+  deferOneShotJob?: (job: CronJob, nextRunAt: number) => void;
+  /** Optional error hook invoked when an individual job fails inside `tick()`. */
+  onJobError?: (job: CronJob, err: unknown) => void;
   onTrigger: (job: CronJob, now: Date) => Promise<{ deferred?: boolean } | void>;
 }
 
@@ -206,37 +382,54 @@ export class HubCronScheduler {
       for (const job of this.deps.listJobs()) {
         if (!job.enabled) continue;
 
-        if (job.scheduleMode === "once") {
-          if (job.firedAt !== null && job.firedAt !== undefined) continue;
-          if (typeof job.runAt !== "number" || !Number.isFinite(job.runAt) || job.runAt > nowMs) {
-            continue;
-          }
-          if (this.deps.shouldDeferOneShotJob?.(job, nowMs)) {
-            continue;
-          }
-          if (this.deps.claimOneShotJob) {
-            if (!this.deps.claimOneShotJob(job.id, nowMs)) {
+        try {
+          if (job.scheduleMode === "once") {
+            if (job.firedAt !== null && job.firedAt !== undefined) continue;
+            if (typeof job.runAt !== "number" || !Number.isFinite(job.runAt) || job.runAt > nowMs) {
               continue;
             }
-          } else {
-            if (this.fallbackClaimedOnce.has(job.id)) continue;
-            this.fallbackClaimedOnce.add(job.id);
-            this.deps.markJobRan(job.id, nowMs);
+            if (this.deps.shouldDeferOneShotJob?.(job, nowMs)) {
+              continue;
+            }
+            let claimedViaCallback = false;
+            if (this.deps.claimOneShotJob) {
+              if (!this.deps.claimOneShotJob(job.id, nowMs)) {
+                continue;
+              }
+              claimedViaCallback = true;
+            } else {
+              if (this.fallbackClaimedOnce.has(job.id)) continue;
+              this.fallbackClaimedOnce.add(job.id);
+              this.deps.markJobRan(job.id, nowMs);
+            }
+            try {
+              const outcome = await this.deps.onTrigger(job, now);
+              if (!outcome || !outcome.deferred) {
+                triggered.push(job.id);
+              }
+            } catch (triggerErr) {
+              // Preserve & retry one-shot wakeup on transient dispatch failure instead of losing it
+              if (claimedViaCallback) {
+                this.deps.deferOneShotJob?.(job, nowMs + 15_000);
+              } else {
+                this.fallbackClaimedOnce.delete(job.id);
+              }
+              this.deps.onJobError?.(job, triggerErr);
+            }
+            continue;
           }
-          const outcome = await this.deps.onTrigger(job, now);
-          if (!outcome || !outcome.deferred) {
+
+          if (job.lastRunAt && Math.floor(job.lastRunAt / 60_000) === minuteBucket) {
+            continue;
+          }
+          if (matchesCronExpression(job.cronExpr, now, job.timezone)) {
+            this.deps.markJobRan(job.id, nowMs);
+            await this.deps.onTrigger(job, now);
             triggered.push(job.id);
           }
-          continue;
-        }
-
-        if (job.lastRunAt && Math.floor(job.lastRunAt / 60_000) === minuteBucket) {
-          continue;
-        }
-        if (matchesCronExpression(job.cronExpr, now, job.timezone)) {
-          this.deps.markJobRan(job.id, nowMs);
-          await this.deps.onTrigger(job, now);
-          triggered.push(job.id);
+        } catch (err) {
+          // Per-job fault isolation: one failing job must NEVER block subsequent jobs in the tick
+          this.deps.onJobError?.(job, err);
         }
       }
     } finally {

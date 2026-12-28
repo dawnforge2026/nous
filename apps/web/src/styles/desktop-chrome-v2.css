@@ -110,6 +110,75 @@
   color: #ffffff;
 }
 
+.nous-win-ctrl-pin {
+  width: 38px;
+}
+
+.nous-win-ctrl-pin[data-pinned="true"] {
+  color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 12%, transparent);
+}
+
+.nous-win-ctrl-pin[data-pinned="true"]:hover {
+  background: color-mix(in srgb, var(--accent-primary) 18%, transparent);
+}
+
+.nous-win-ctx-menu {
+  position: fixed;
+  z-index: 120;
+  min-width: 196px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-md, 0 10px 28px rgba(15, 23, 42, 0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nous-win-ctx-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 460;
+  padding: 7px 9px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.nous-win-ctx-item:hover,
+.nous-win-ctx-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.nous-win-ctx-item-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.nous-win-ctx-item-danger:hover,
+.nous-win-ctx-item-danger:focus-visible {
+  background: color-mix(in srgb, #e81123 12%, transparent);
+  color: #e81123;
+}
+
+.nous-win-ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border-hairline);
+}
+
 .nous-win-ctrl-icon {
   width: 10px;
   height: 10px;

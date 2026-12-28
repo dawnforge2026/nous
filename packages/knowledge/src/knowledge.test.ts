@@ -480,8 +480,10 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     expect(delRes.deleted).toBe(true);
 
     // 6. One-click revert restores deleted skill commit cleanly
-    const revertedOid = await registry.revertCommit(delRes.commitOid);
-    expect(revertedOid).not.toBe(delRes.commitOid);
+    const reverted = await registry.revertCommit(delRes.commitOid);
+    expect(reverted.ok).toBe(true);
+    expect(reverted.revertedSha).toBe(delRes.commitOid);
+    expect(reverted.newCommitSha).not.toBe(delRes.commitOid);
     const afterRevert = await registry.readKnowledgeFile("skills/fast-lint/SKILL.md", { target });
     expect(afterRevert.exists).toBe(true);
     expect(afterRevert.content).toContain("Fast Lint");
@@ -1441,5 +1443,166 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
     const redactedCyclic = redactUnknownPayload(cyclic) as Record<string, unknown>;
     expect(redactedCyclic.secretUrl).toBe("https://example.com?api_key=[REDACTED_SECRET]");
     expect(redactedCyclic.self).toBe("[Circular]");
+  });
+
+  it("supports Knowledge Git Time-Machine (listHistory, getCommitDiff, safe revertCommit with conflict abort) and freshness diagnostics + invariant verification", async () => {
+    const emptyDir = makeRepoDir("nous-empty-know");
+    const emptyRepo = new KnowledgeRegistry(emptyDir, { includeDefaultExternalSkills: false });
+    // Uninitialized / unborn repo returns [] cleanly
+    expect(await emptyRepo.listHistory()).toEqual([]);
+
+    const repoDir = makeRepoDir("nous-timemachine-know");
+    const registry = new KnowledgeRegistry(repoDir, { includeDefaultExternalSkills: false });
+    await registry.init();
+
+    // 1. Write two edits to a bot's SOUL.md so we have rich commit history
+    const target = { slug: "alpha-bot", name: "Alpha Bot" };
+    const c1 = await registry.writeKnowledgeFile(
+      "SOUL.md",
+      "# SOUL\n\nVersion 1: precise reviewer.\n",
+      { target, commitMessage: "feat(soul): alpha v1" },
+    );
+    const c2 = await registry.writeKnowledgeFile(
+      "SOUL.md",
+      "# SOUL\n\nVersion 2: regressive edit.\n",
+      { target, commitMessage: "feat(soul): alpha v2" },
+    );
+
+    const historyAll = await registry.listHistory({ limit: 10 });
+    expect(historyAll.length).toBeGreaterThanOrEqual(3);
+    expect(historyAll[0]?.sha).toBe(c2.commitOid);
+    expect(historyAll[0]?.shortSha).toBe(c2.commitOid.slice(0, 7));
+    expect(historyAll[0]?.message).toBe("feat(soul): alpha v2");
+    expect(historyAll[0]?.authoredAtMs).toBeGreaterThan(0);
+    expect(historyAll[0]?.filesChanged).toContain("bots/alpha-bot/SOUL.md");
+
+    // Path-filtered history
+    const filteredHistory = await registry.listHistory({
+      limit: 10,
+      targetPath: "bots/alpha-bot/SOUL.md",
+    });
+    expect(filteredHistory).toHaveLength(2);
+    expect(filteredHistory.map((h) => h.sha)).toEqual([c2.commitOid, c1.commitOid]);
+
+    // 2. getCommitDiff validates SHA strictly and returns unified diff
+    await expect(registry.getCommitDiff("not-a-sha!")).rejects.toMatchObject({
+      code: "INVALID_COMMIT_SHA",
+    });
+    await expect(registry.getCommitDiff("--stat")).rejects.toMatchObject({
+      code: "INVALID_COMMIT_SHA",
+    });
+    await expect(registry.getCommitDiff("deadbeef1234")).rejects.toMatchObject({
+      code: "COMMIT_NOT_FOUND",
+    });
+
+    const diff2 = await registry.getCommitDiff(c2.commitOid);
+    expect(diff2.sha).toBe(c2.commitOid);
+    expect(diff2.filesChanged).toContain("bots/alpha-bot/SOUL.md");
+    expect(diff2.diff).toContain("-Version 1: precise reviewer.");
+    expect(diff2.diff).toContain("+Version 2: regressive edit.");
+
+    // 3. Safe non-destructive revertCommit restores Version 1 and appends a new revert commit
+    const revertRes = await registry.revertCommit(c2.commitOid, { authorName: "Owner Reviewer" });
+    expect(revertRes.ok).toBe(true);
+    expect(revertRes.revertedSha).toBe(c2.commitOid);
+    expect(revertRes.newCommitSha).not.toBe(c2.commitOid);
+    expect(revertRes.message).toMatch(/Revert/i);
+    expect(registry.readSoul(target)).toContain("Version 1: precise reviewer.");
+
+    // 4. Reverting an earlier conflicting commit fails cleanly with REVERT_CONFLICT & leaves repo clean
+    const c3 = await registry.writeKnowledgeFile(
+      "SOUL.md",
+      "# SOUL\n\nVersion 3: totally rewritten line.\n",
+      { target, commitMessage: "feat(soul): alpha v3" },
+    );
+    await expect(registry.revertCommit(c2.commitOid)).rejects.toMatchObject({
+      code: "REVERT_CONFLICT",
+    });
+    // Ensure git revert --abort ran and left no REVERT_HEAD / conflict markers on disk
+    expect(existsSync(join(repoDir, ".git", "REVERT_HEAD"))).toBe(false);
+    expect(registry.readSoul(target)).toContain("Version 3: totally rewritten line.");
+    expect(c3.commitOid).toBeTruthy();
+
+    // 5. Diagnostics: detect malformed YAML skill, shadowed skill, and >90d stale invariant
+    // Valid global skill + bot skill with same name -> shadowed!
+    mkdirSync(join(repoDir, "global", "skills", "shared-lint"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "global", "skills", "shared-lint", "SKILL.md"),
+      "---\nname: shared-lint\ndescription: Global lint skill\n---\n# Global Lint\n",
+      "utf-8",
+    );
+    mkdirSync(join(repoDir, "bots", "alpha-bot", "skills", "shared-lint"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "bots", "alpha-bot", "skills", "shared-lint", "SKILL.md"),
+      "---\nname: shared-lint\ndescription: Bot private lint skill\n---\n# Bot Lint\n",
+      "utf-8",
+    );
+    // Malformed YAML skill
+    mkdirSync(join(repoDir, "bots", "alpha-bot", "skills", "broken-yaml"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "bots", "alpha-bot", "skills", "broken-yaml", "SKILL.md"),
+      "---\nname: [unterminated\ndescription: oops\n---\n# Broken\n",
+      "utf-8",
+    );
+    // Stale invariant (> 90 days old) in alpha-bot
+    await registry.writeKnowledgeFile(
+      "bots/alpha-bot/INVARIANTS.md",
+      "# INVARIANTS\n\n- [inv-old-rule] (verified_at: 2025-01-10) Keep lockfiles clean.\n",
+      { target, commitMessage: "chore(inv): seed stale invariant" },
+    );
+
+    const fixedNow = new Date("2026-12-28T00:00:00Z");
+    const diagBefore = registry.diagnose({ staleInvariantDays: 90, now: fixedNow });
+    expect(diagBefore.healthy).toBe(false);
+    expect(diagBefore.totalSkills).toBe(2);
+    expect(diagBefore.totalInvariants).toBeGreaterThanOrEqual(2);
+    expect(diagBefore.invalidSkills).toEqual([
+      expect.objectContaining({
+        scope: "bot:alpha-bot",
+        path: "bots/alpha-bot/skills/broken-yaml/SKILL.md",
+        errorCode: "INVALID_SKILL_FRONTMATTER",
+      }),
+    ]);
+    expect(diagBefore.shadowedSkills).toEqual([
+      {
+        name: "shared-lint",
+        winnerScope: "bot:alpha-bot",
+        shadowedScope: "global",
+      },
+    ]);
+    expect(diagBefore.staleInvariants).toEqual([
+      expect.objectContaining({
+        scope: "bot:alpha-bot",
+        id: "inv-old-rule",
+        verifiedAt: "2025-01-10",
+        text: "Keep lockfiles clean.",
+      }),
+    ]);
+    expect(diagBefore.staleInvariants[0]!.ageDays).toBeGreaterThan(90);
+
+    // 6. refreshInvariantVerifiedAt updates date & commits cleanly to Git
+    const verified = await registry.refreshInvariantVerifiedAt({
+      scope: "bot:alpha-bot",
+      invariantId: "inv-old-rule",
+      date: "2026-12-28",
+    });
+    expect(verified).toMatchObject({
+      ok: true,
+      scope: "bot:alpha-bot",
+      invariantId: "inv-old-rule",
+      verifiedAt: "2026-12-28",
+      path: "bots/alpha-bot/INVARIANTS.md",
+      changed: true,
+    });
+
+    const diagAfterVerify = registry.diagnose({ staleInvariantDays: 90, now: fixedNow });
+    expect(diagAfterVerify.staleInvariants).toHaveLength(0);
+    // Missing invariant returns INVARIANT_NOT_FOUND
+    await expect(
+      registry.refreshInvariantVerifiedAt({
+        scope: "bot:alpha-bot",
+        invariantId: "nonexistent-inv",
+      }),
+    ).rejects.toMatchObject({ code: "INVARIANT_NOT_FOUND" });
   });
 });

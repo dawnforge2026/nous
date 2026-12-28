@@ -2,9 +2,17 @@ import {
   GuardrailError,
   isSilentNoReply,
   type AffectedBatchParent,
+  type DelegationBatchRecord,
+  type PendingChildReport,
   type SessionRecord,
 } from "@nous/core-engine";
-import { SessionContextModeSchema, type SessionContextMode } from "@nous/protocol";
+import {
+  SessionContextModeSchema,
+  type ChildReportMeta,
+  type DelegationBatchChildStatus,
+  type DelegationBatchView,
+  type SessionContextMode,
+} from "@nous/protocol";
 import type {
   DelegatedTaskInput,
   DelegationServiceFacade,
@@ -618,6 +626,341 @@ export class DelegationService implements DelegationServiceFacade {
     return cursor;
   }
 
+  private collectChildReportMeta(childSessionId: string): ChildReportMeta {
+    const child = this.ctx.orchestrator.getSession(childSessionId);
+    if (!child) return {};
+
+    // 1. Branch name (session or primary session_worktree)
+    let branchName: string | null = child.branchName?.trim() || null;
+    if (!branchName) {
+      const swts = this.ctx.orchestrator.listSessionWorktrees(childSessionId);
+      const primary = swts.find((w) => w.isPrimary && w.branchName?.trim()) ?? swts.find((w) => w.branchName?.trim());
+      if (primary?.branchName?.trim()) {
+        branchName = primary.branchName.trim();
+      }
+    }
+
+    // 2. Latest checkpoint OID & filesChangedCount + artifacts + docs written from session events
+    const events = this.ctx.orchestrator.listSessionEvents(childSessionId, { tail: 400 });
+    let checkpointOid: string | null = null;
+    let filesChangedCount: number | null = null;
+    const artifactIdSet = new Set<string>();
+    const docSlugSet = new Set<string>();
+
+    for (const ev of events) {
+      const p =
+        ev.payload && typeof ev.payload === "object" && !Array.isArray(ev.payload)
+          ? (ev.payload as Record<string, unknown>)
+          : {};
+      if (ev.kind === "checkpoint") {
+        if (typeof p.commitOid === "string" && p.commitOid.trim()) {
+          checkpointOid = p.commitOid.trim();
+        }
+        if (typeof p.filesChanged === "number" && Number.isFinite(p.filesChanged)) {
+          filesChangedCount = Math.max(0, Math.trunc(p.filesChanged));
+        }
+      } else if (ev.kind === "assistant_final" && Array.isArray(p.artifacts)) {
+        for (const a of p.artifacts) {
+          if (a && typeof a === "object" && typeof (a as { artifactId?: unknown }).artifactId === "string") {
+            const aid = (a as { artifactId: string }).artifactId.trim();
+            if (aid) artifactIdSet.add(aid);
+          }
+        }
+      } else if (ev.kind === "tool_call") {
+        const name = typeof p.name === "string" ? p.name : "";
+        if (name === "nous_workstream_write_doc" || name.endsWith("workstream_write_doc")) {
+          const inp =
+            p.input && typeof p.input === "object" && !Array.isArray(p.input)
+              ? (p.input as Record<string, unknown>)
+              : {};
+          if (typeof inp.slug === "string" && inp.slug.trim()) {
+            docSlugSet.add(inp.slug.trim());
+          }
+        }
+      }
+    }
+
+    // Also inspect persisted artifacts table for this child session
+    const artifactRows = this.ctx.coreDb.db
+      .prepare("SELECT id FROM artifacts WHERE session_id = ? ORDER BY created_at ASC LIMIT 20")
+      .all(childSessionId) as Array<{ id: string }>;
+    for (const ar of artifactRows) {
+      if (ar.id) artifactIdSet.add(ar.id);
+    }
+
+    // Also inspect workstream_docs authored by this bot inside the child's workstream since child creation
+    if (child.workstreamId) {
+      const docRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT slug FROM workstream_docs
+           WHERE workstream_id = ? AND author_bot_id = ? AND updated_at >= ?
+           ORDER BY updated_at ASC LIMIT 20`,
+        )
+        .all(child.workstreamId, child.botId, child.createdAt) as Array<{ slug: string }>;
+      for (const dr of docRows) {
+        if (dr.slug) docSlugSet.add(dr.slug);
+      }
+    }
+
+    // 3. Tokens & duration
+    const tokensUsed = Math.max(
+      0,
+      Math.trunc((child.totalInputTokens ?? 0) + (child.totalOutputTokens ?? 0)),
+    );
+    const latestJob = this.ctx.coreDb.db
+      .prepare(
+        `SELECT created_at, finished_at, last_activity_at
+         FROM jobs
+         WHERE session_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(childSessionId) as
+      | { created_at: number; finished_at: number | null; last_activity_at: number }
+      | undefined;
+    const endTs = latestJob?.finished_at ?? Date.now();
+    const startTs = latestJob?.created_at ?? child.createdAt;
+    const durationMs = Math.max(0, Math.round(endTs - startTs));
+
+    return {
+      ...(branchName ? { branchName } : {}),
+      ...(checkpointOid ? { checkpointOid } : {}),
+      ...(filesChangedCount !== null ? { filesChangedCount } : {}),
+      ...(artifactIdSet.size > 0 ? { artifactIds: [...artifactIdSet] } : {}),
+      ...(docSlugSet.size > 0 ? { docSlugsWritten: [...docSlugSet] } : {}),
+      ...(tokensUsed > 0 ? { tokensUsed } : {}),
+      durationMs,
+    };
+  }
+
+  private formatChildReportMetaHeader(meta: ChildReportMeta | null | undefined): string {
+    if (!meta) return "";
+    const parts: string[] = [];
+    if (meta.branchName) parts.push(`branch=${meta.branchName}`);
+    if (meta.checkpointOid) {
+      const shortOid = meta.checkpointOid.slice(0, 12);
+      const filesSuffix =
+        typeof meta.filesChangedCount === "number" ? ` (${meta.filesChangedCount} files)` : "";
+      parts.push(`checkpoint=${shortOid}${filesSuffix}`);
+    } else if (typeof meta.filesChangedCount === "number") {
+      parts.push(`filesChanged=${meta.filesChangedCount}`);
+    }
+    if (meta.artifactIds && meta.artifactIds.length > 0) {
+      parts.push(`artifacts=${meta.artifactIds.join(",")}`);
+    }
+    if (meta.docSlugsWritten && meta.docSlugsWritten.length > 0) {
+      parts.push(`docs=${meta.docSlugsWritten.join(",")}`);
+    }
+    if (typeof meta.tokensUsed === "number" && meta.tokensUsed > 0) {
+      parts.push(`tokens=${meta.tokensUsed}`);
+    }
+    if (typeof meta.durationMs === "number" && meta.durationMs >= 0) {
+      parts.push(`duration=${(meta.durationMs / 1000).toFixed(1)}s`);
+    }
+    return parts.length > 0 ? `Meta: ${parts.join(" | ")}` : "";
+  }
+
+  public buildDelegationBatchView(batch: DelegationBatchRecord): DelegationBatchView {
+    const reportsByChild = new Map<string, PendingChildReport>();
+    for (const r of this.ctx.orchestrator.listChildReportsByBatch(batch.id)) {
+      reportsByChild.set(r.childSessionId, r);
+    }
+
+    const completedSet = new Set(batch.completedSessions);
+    const rawSessions = batch.expectedSessions
+      .map((sid) => this.ctx.orchestrator.getSession(sid))
+      .filter((s): s is SessionRecord => s !== null);
+    const enrichedSessions =
+      rawSessions.length > 0
+        ? this.ctx.orchestrator.attachSessionDerivedStates(rawSessions)
+        : [];
+    const sessById = new Map(enrichedSessions.map((s) => [s.id, s]));
+
+    const children: DelegationBatchChildStatus[] = batch.expectedSessions.map((sid) => {
+      const sess = sessById.get(sid);
+      const bot = sess ? this.ctx.orchestrator.getBot(sess.botId) : null;
+      const report = reportsByChild.get(sid);
+      const latestJob = this.ctx.coreDb.db
+        .prepare(
+          "SELECT last_activity_at FROM jobs WHERE session_id = ? ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(sid) as { last_activity_at: number } | undefined;
+
+      return {
+        sessionId: sid,
+        botId: sess?.botId ?? null,
+        botName: bot?.name ?? report?.botName ?? sess?.botId ?? sid,
+        status: sess?.status ?? "unknown",
+        derivedState: sess?.derivedState ?? "unknown",
+        completed: completedSet.has(sid),
+        stepCount: sess?.stepCount ?? 0,
+        totalTokens: sess ? (sess.totalInputTokens ?? 0) + (sess.totalOutputTokens ?? 0) : 0,
+        branchName: sess?.branchName ?? report?.meta?.branchName ?? null,
+        lastActivityAt: latestJob?.last_activity_at ?? sess?.updatedAt ?? null,
+        reportStatus: report?.status ?? null,
+        meta: report?.meta ?? null,
+      };
+    });
+
+    return {
+      id: batch.id,
+      parentSessionId: batch.parentSessionId,
+      workstreamId: batch.workstreamId,
+      wakePolicy: batch.wakePolicy,
+      status: batch.status,
+      expectedCount: batch.expectedSessions.length,
+      completedCount: batch.completedSessions.length,
+      expectedSessions: batch.expectedSessions,
+      completedSessions: batch.completedSessions,
+      children,
+      createdAt: batch.createdAt,
+      updatedAt: batch.updatedAt,
+    };
+  }
+
+  public broadcastDelegationBatchUpdated(
+    batchId: string,
+    action: "created" | "child_completed" | "flushed" | "cancelled",
+    extra?: Record<string, unknown>,
+  ): void {
+    const batch = this.ctx.orchestrator.getDelegationBatch(batchId);
+    if (!batch) return;
+    const view = this.buildDelegationBatchView(batch);
+    this.ctx.broadcastUi({
+      scope: "durable",
+      event: {
+        kind: "delegation_batch_updated",
+        sessionId: batch.parentSessionId,
+        ...(batch.workstreamId ? { workstreamId: batch.workstreamId } : {}),
+        payload: {
+          action,
+          batch: view,
+          ...(extra ?? {}),
+        },
+        createdAt: Date.now(),
+      },
+    });
+  }
+
+  public listDelegationBatchViews(filter: {
+    sessionId?: string;
+    workstreamId?: string;
+    includeTree?: boolean;
+    status?: "open" | "flushed" | "cancelled" | "all";
+  }): DelegationBatchView[] {
+    let parentSessionIds: string[] | undefined;
+    if (filter.sessionId) {
+      const sess = this.ctx.orchestrator.getSession(filter.sessionId);
+      if (!sess) {
+        throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${filter.sessionId}`);
+      }
+      if (filter.includeTree) {
+        const treeSessions = this.ctx.orchestrator.listSessionsByRoot(sess.rootSessionId);
+        parentSessionIds = treeSessions.map((s) => s.id);
+      } else {
+        // Include rollover chain predecessors/successors in the same lane
+        try {
+          const chain = this.ctx.orchestrator.getSessionRolloverChain(sess.id);
+          parentSessionIds = chain.generations.map((g) => g.sessionId);
+        } catch {
+          parentSessionIds = [sess.id];
+        }
+      }
+    }
+    const batches = this.ctx.orchestrator.listDelegationBatches({
+      ...(parentSessionIds ? { parentSessionIds } : {}),
+      ...(filter.workstreamId ? { workstreamId: filter.workstreamId } : {}),
+      ...(filter.status ? { status: filter.status } : {}),
+    });
+    return batches.map((b) => this.buildDelegationBatchView(b));
+  }
+
+  public flushDelegationBatchByOwner(batchId: string): {
+    batch: DelegationBatchView;
+    woken: boolean;
+    remainingSessions: string[];
+  } {
+    const { batch, remainingSessions } = this.ctx.orchestrator.flushDelegationBatch(batchId);
+    const view = this.buildDelegationBatchView(batch);
+    this.broadcastDelegationBatchUpdated(batch.id, "flushed", {
+      remainingSessions,
+      ownerOverride: true,
+    });
+
+    const parent =
+      this.ctx.orchestrator.getSession(batch.parentSessionId) ??
+      this.resolveActiveParentSession(batch.expectedSessions[0] ?? "");
+    let woken = false;
+    if (parent && parent.status !== "closed") {
+      const remainingDetails = remainingSessions.map((sid) => {
+        const child = view.children.find((c) => c.sessionId === sid);
+        return `${sid}(${child?.botName ?? "child"}:${child?.status ?? "running"})`;
+      });
+      const overrideNote =
+        remainingSessions.length > 0
+          ? `[BATCH_OVERRIDE batch=${batch.id} completed=${batch.completedSessions.length}/${batch.expectedSessions.length} remaining_uncompleted=${remainingDetails.join(", ")}]\nOwner manually flushed this delegation batch before all children finished. Synthesize the completed reports below; remaining children are still running or skipped.`
+          : undefined;
+      woken = this.flushQueuedChildReportsIfIdle(parent.id, {
+        forceBatchId: batch.id,
+        batchOverrideNote: overrideNote,
+      });
+    }
+
+    return {
+      batch: view,
+      woken,
+      remainingSessions,
+    };
+  }
+
+  public cancelDelegationBatchByOwner(
+    batchId: string,
+    reason = "owner_batch_cancelled",
+  ): {
+    batch: DelegationBatchView;
+    cancelledSessionIds: string[];
+  } {
+    const { batch, pendingSessions } = this.ctx.orchestrator.cancelDelegationBatch(batchId);
+    const cancelledSet = new Set<string>();
+    let takeoversChanged = false;
+
+    for (const sid of pendingSessions) {
+      const sess = this.ctx.orchestrator.getSession(sid);
+      if (!sess) continue;
+      const openTakeovers = this.ctx.orchestrator.listPendingBrowserTakeovers({ sessionId: sid });
+      const res = this.ctx.orchestrator.cancelSessionTree(sid, reason);
+      if (openTakeovers.length > 0) takeoversChanged = true;
+      for (const cid of res.cancelledSessionIds) {
+        cancelledSet.add(cid);
+        this.ctx.services.browser.reclaimSessionBrowserLeases(cid);
+        if (
+          this.ctx.services.browser.cleanupSessionTakeoverRuntimeState(cid, {
+            unpauseOnNode: false,
+          })
+        ) {
+          takeoversChanged = true;
+        }
+      }
+    }
+
+    if (takeoversChanged) {
+      this.ctx.services.browser.broadcastBrowserTakeoversUpdated("cancelled", undefined, {
+        reason,
+        sessionIds: [...cancelledSet],
+      });
+    }
+
+    const view = this.buildDelegationBatchView(batch);
+    this.broadcastDelegationBatchUpdated(batch.id, "cancelled", {
+      cancelledSessionIds: [...cancelledSet],
+      ownerOverride: true,
+    });
+
+    return {
+      batch: view,
+      cancelledSessionIds: [...cancelledSet],
+    };
+  }
+
   public handleChildSessionTerminalEvent(
     childSessionId: string,
     status: "succeeded" | "failed",
@@ -648,6 +991,10 @@ export class DelegationService implements DelegationServiceFacade {
           childSessionId,
           status,
         );
+        this.broadcastDelegationBatchUpdated(batch.id, "child_completed", {
+          childSessionId,
+          childStatus: status,
+        });
         if (shouldWakeParent) {
           const parent = resolveParent();
           if (parent) {
@@ -664,6 +1011,7 @@ export class DelegationService implements DelegationServiceFacade {
     const child = this.ctx.orchestrator.getSession(childSessionId);
     const childBot = child ? this.ctx.orchestrator.getBot(child.botId) : null;
     const botName = childBot?.name ?? child?.botId ?? "child-bot";
+    const meta = this.collectChildReportMeta(childSessionId);
 
     this.ctx.orchestrator.enqueuePendingChildReport({
       parentSessionId: parent.id,
@@ -672,6 +1020,7 @@ export class DelegationService implements DelegationServiceFacade {
       status,
       summaryText: summaryText.trim().slice(0, 4000) || `(${status})`,
       batchId: batch?.id ?? null,
+      meta,
     });
 
     if (batch) {
@@ -680,6 +1029,10 @@ export class DelegationService implements DelegationServiceFacade {
         childSessionId,
         status,
       );
+      this.broadcastDelegationBatchUpdated(batch.id, "child_completed", {
+        childSessionId,
+        childStatus: status,
+      });
       if (!shouldWakeParent) {
         return;
       }
@@ -731,20 +1084,31 @@ export class DelegationService implements DelegationServiceFacade {
     }
   }
 
-  public flushQueuedChildReportsIfIdle(parentSessionId: string): void {
-    if (this.ctx.childReportFlushInFlight.has(parentSessionId)) return;
+  public flushQueuedChildReportsIfIdle(
+    parentSessionId: string,
+    opts?: { forceBatchId?: string; batchOverrideNote?: string },
+  ): boolean {
+    if (this.ctx.childReportFlushInFlight.has(parentSessionId)) return false;
     const parent = this.ctx.orchestrator.getSession(parentSessionId);
-    if (!parent || parent.status !== "idle") return;
+    if (!parent || parent.status !== "idle") return false;
 
     // [BE-P0-1] Non-destructive peek BEFORE submitTurn so budget/session failures NEVER lose child reports
-    const reports = this.ctx.orchestrator.peekPendingChildReports(parent.id, { readyOnly: true });
-    if (reports.length === 0) return;
+    const reports = this.ctx.orchestrator.peekPendingChildReports(parent.id, {
+      readyOnly: true,
+      ...(opts?.forceBatchId ? { forceBatchId: opts.forceBatchId } : {}),
+    });
+    if (reports.length === 0 && !opts?.batchOverrideNote) return false;
 
     const parentBot = this.ctx.orchestrator.getBot(parent.botId);
-    const blocks = reports.map(
-      (r) =>
-        `[CHILD_REPORT from ${r.botName} (session=${r.childSessionId}, status=${r.status})]\n${r.summaryText}`,
-    );
+    const blocks = reports.map((r) => {
+      const metaHeader = this.formatChildReportMetaHeader(r.meta);
+      return metaHeader
+        ? `[CHILD_REPORT from ${r.botName} (session=${r.childSessionId}, status=${r.status})]\n${metaHeader}\n${r.summaryText}`
+        : `[CHILD_REPORT from ${r.botName} (session=${r.childSessionId}, status=${r.status})]\n${r.summaryText}`;
+    });
+    if (opts?.batchOverrideNote) {
+      blocks.unshift(opts.batchOverrideNote);
+    }
     const combinedPrompt = blocks.join("\n\n");
     // Never check remote parentBot.homeDir with local Hub existsSync (cross-OS path space belongs to target Node)
     const cwd =
@@ -755,9 +1119,14 @@ export class DelegationService implements DelegationServiceFacade {
       process.cwd();
     const reportIds = reports.map((r) => r.id);
 
+    const requestId =
+      reports.length > 0
+        ? `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}${opts?.forceBatchId ? `_flush_${opts.forceBatchId}` : ""}`
+        : `wake_${parent.id}_flush_${opts?.forceBatchId ?? "manual"}_${Date.now()}`;
+
     const submitParams = {
       callerId: "hub:child_wakeup",
-      requestId: `wake_${parent.id}_${reports[0]!.id}_${reports[reports.length - 1]!.id}_${reports.length}`,
+      requestId,
       sessionId: parent.id,
       userPrompt: combinedPrompt,
       cwd,
@@ -770,7 +1139,9 @@ export class DelegationService implements DelegationServiceFacade {
           status: r.status,
           summaryText: r.summaryText,
           ...(r.batchId ? { batchId: r.batchId } : {}),
+          ...(r.meta ? { meta: r.meta } : {}),
         })),
+        ...(opts?.forceBatchId ? { flushedBatchId: opts.forceBatchId } : {}),
       },
     };
 
@@ -790,16 +1161,18 @@ export class DelegationService implements DelegationServiceFacade {
         .finally(() => {
           this.ctx.childReportFlushInFlight.delete(parent.id);
         });
-      return;
+      return true;
     }
 
     try {
       this.ctx.services.turnLifecycle.submitTurnWithBriefRefresh(submitParams);
       // Mark reports consumed ONLY AFTER submitTurn succeeds
       this.ctx.orchestrator.markPendingChildReportsConsumed(reportIds);
+      return true;
     } catch (err) {
       // Leave pending_child_reports UNCONSUMED and record a visible error event + channel notification
       this.recordChildWakeupError(parent.id, reports, err);
+      return false;
     }
   }
 

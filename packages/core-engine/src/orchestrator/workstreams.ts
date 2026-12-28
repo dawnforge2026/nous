@@ -10,6 +10,9 @@ import {
   WorkstreamPhaseSchema,
   WorkstreamUpdateInputSchema,
   WorktreeRecordStatusSchema,
+  computeTokenQuadrant,
+  estimateTokenCostUsd,
+  roundUsd,
   type CowStrategy,
   type WorkstreamCreateInput,
   type WorkstreamDoc,
@@ -113,7 +116,17 @@ export class WorkstreamService {
       .run(doc.id, doc.workstreamId, doc.slug, doc.title, doc.contentMd);
   }
 
-  public createWorkstream(raw: WorkstreamCreateInput): WorkstreamRecord {
+  public createWorkstream(
+    raw: WorkstreamCreateInput,
+    opts?: {
+      starterDocs?: ReadonlyArray<{
+        slug: string;
+        title: string;
+        contentMd: string;
+        authorBotId?: string | null;
+      }>;
+    },
+  ): WorkstreamRecord {
     const parsed = WorkstreamCreateInputSchema.parse(raw);
     const briefMd = parsed.briefMd ?? "";
     if (utf8ByteLength(briefMd) > WORKSTREAM_BRIEF_MAX_BYTES) {
@@ -131,6 +144,27 @@ export class WorkstreamService {
       }
       coordinatorBotId = bot.id;
     }
+
+    const validatedStarterDocs = (opts?.starterDocs ?? []).map((doc) => {
+      const validSlug = WorkstreamDocSlugSchema.parse(doc.slug);
+      const validDoc = WorkstreamDocUpsertInputSchema.parse({
+        title: doc.title,
+        contentMd: doc.contentMd,
+        authorBotId: doc.authorBotId ?? null,
+      });
+      if (utf8ByteLength(validDoc.contentMd) > WORKSTREAM_DOC_MAX_BYTES) {
+        throw new GuardrailError(
+          "WORKSTREAM_DOC_TOO_LARGE",
+          `contentMd must not exceed ${WORKSTREAM_DOC_MAX_BYTES} bytes`,
+        );
+      }
+      return {
+        slug: validSlug,
+        title: validDoc.title,
+        contentMd: validDoc.contentMd,
+        authorBotId: validDoc.authorBotId ?? null,
+      };
+    });
 
     const phase: WorkstreamPhase = parsed.phase ?? "in_progress";
     const tags = [...new Set(parsed.tags ?? [])];
@@ -152,7 +186,26 @@ export class WorkstreamService {
         briefMd,
         closureSummary: null,
       });
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
+      const insertDocStmt = this.ctx.coreDb.db.prepare(
+        `INSERT INTO workstream_docs (id, workstream_id, slug, title, content_md, author_bot_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workstream_id, slug) DO UPDATE SET
+           title = excluded.title,
+           content_md = excluded.content_md,
+           author_bot_id = excluded.author_bot_id,
+           updated_at = excluded.updated_at`,
+      );
+      for (const doc of validatedStarterDocs) {
+        const docId = `wsdoc_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+        insertDocStmt.run(docId, id, doc.slug, doc.title, doc.contentMd, doc.authorBotId, now);
+        this.reindexWorkstreamDocFtsInTx({
+          id: docId,
+          workstreamId: id,
+          slug: doc.slug,
+          title: doc.title,
+          contentMd: doc.contentMd,
+        });
+      }
     });
 
     return this.getWorkstream(id)!;
@@ -174,33 +227,193 @@ export class WorkstreamService {
       totalSessionCount: number;
       activeWorktreeCount: number;
       docCount: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+      pendingAttentionCount: number;
+      openBatchCount: number;
     }
   > {
     const statusFilter = opts?.status && opts.status !== "all" ? opts.status : null;
-    const whereClause = statusFilter ? "WHERE w.status = ?" : "";
-    const sql = `SELECT
-        w.*,
-        (SELECT COUNT(*) FROM sessions s WHERE s.workstream_id = w.id AND s.archived = 0 AND s.status != 'closed') AS active_session_count,
-        (SELECT COUNT(*) FROM sessions s WHERE s.workstream_id = w.id) AS total_session_count,
-        (SELECT COUNT(*) FROM worktrees wt WHERE wt.workstream_id = w.id AND wt.status = 'active') AS active_worktree_count,
-        (SELECT COUNT(*) FROM workstream_docs d WHERE d.workstream_id = w.id) AS doc_count
-      FROM workstreams w
-      ${whereClause}
-      ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END ASC, w.updated_at DESC`;
-
-    const rows = (
+    const whereClause = statusFilter ? "WHERE status = ?" : "";
+    const wsRows = (
       statusFilter
-        ? this.ctx.coreDb.db.prepare(sql).all(statusFilter)
-        : this.ctx.coreDb.db.prepare(sql).all()
+        ? this.ctx.coreDb.db
+            .prepare(
+              `SELECT * FROM workstreams
+               ${whereClause}
+               ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, updated_at DESC`,
+            )
+            .all(statusFilter)
+        : this.ctx.coreDb.db
+            .prepare(
+              `SELECT * FROM workstreams
+               ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC, updated_at DESC`,
+            )
+            .all()
     ) as Array<Record<string, unknown>>;
 
-    return rows.map((row) => ({
-      ...this.mapWorkstreamRow(row),
-      activeSessionCount: Number(row.active_session_count ?? 0),
-      totalSessionCount: Number(row.total_session_count ?? 0),
-      activeWorktreeCount: Number(row.active_worktree_count ?? 0),
-      docCount: Number(row.doc_count ?? 0),
-    }));
+    if (wsRows.length === 0) return [];
+
+    // Batched aggregations (zero per-row correlated subqueries!)
+    const sessAgg = new Map<
+      string,
+      {
+        activeCount: number;
+        totalCount: number;
+        totalTokens: number;
+        estimatedUsd: number;
+        hasKnownCost: boolean;
+      }
+    >();
+    const sessGroupRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT
+           workstream_id,
+           model,
+           SUM(CASE WHEN archived = 0 AND status != 'closed' THEN 1 ELSE 0 END) AS active_cnt,
+           COUNT(*) AS total_cnt,
+           SUM(total_input_tokens) AS sum_in,
+           SUM(total_cached_tokens) AS sum_cached,
+           SUM(total_output_tokens) AS sum_out
+         FROM sessions
+         WHERE workstream_id IS NOT NULL
+         GROUP BY workstream_id, model`,
+      )
+      .all() as Array<{
+      workstream_id: string;
+      model: string;
+      active_cnt: number;
+      total_cnt: number;
+      sum_in: number;
+      sum_cached: number;
+      sum_out: number;
+    }>;
+
+    for (const r of sessGroupRows) {
+      let agg = sessAgg.get(r.workstream_id);
+      if (!agg) {
+        agg = { activeCount: 0, totalCount: 0, totalTokens: 0, estimatedUsd: 0, hasKnownCost: false };
+        sessAgg.set(r.workstream_id, agg);
+      }
+      agg.activeCount += Number(r.active_cnt ?? 0);
+      agg.totalCount += Number(r.total_cnt ?? 0);
+      const q = computeTokenQuadrant({
+        inputTokens: Number(r.sum_in ?? 0),
+        cachedTokens: Number(r.sum_cached ?? 0),
+        outputTokens: Number(r.sum_out ?? 0),
+      });
+      agg.totalTokens += q.grossInput + q.output;
+      const usd = estimateTokenCostUsd({
+        model: r.model,
+        uncachedInputTokens: q.uncachedInput,
+        cachedTokens: q.cachedInput,
+        outputTokens: q.output,
+      });
+      if (usd !== null) {
+        agg.estimatedUsd += usd;
+        agg.hasKnownCost = true;
+      }
+    }
+
+    const worktreeCounts = new Map<string, number>();
+    for (const r of this.ctx.coreDb.db
+      .prepare(
+        `SELECT workstream_id, COUNT(*) AS cnt
+         FROM worktrees
+         WHERE workstream_id IS NOT NULL AND status = 'active'
+         GROUP BY workstream_id`,
+      )
+      .all() as Array<{ workstream_id: string; cnt: number }>) {
+      worktreeCounts.set(r.workstream_id, Number(r.cnt ?? 0));
+    }
+
+    const docCounts = new Map<string, number>();
+    for (const r of this.ctx.coreDb.db
+      .prepare(
+        `SELECT workstream_id, COUNT(*) AS cnt
+         FROM workstream_docs
+         GROUP BY workstream_id`,
+      )
+      .all() as Array<{ workstream_id: string; cnt: number }>) {
+      docCounts.set(r.workstream_id, Number(r.cnt ?? 0));
+    }
+
+    const openBatchCounts = new Map<string, number>();
+    for (const r of this.ctx.coreDb.db
+      .prepare(
+        `SELECT workstream_id, COUNT(*) AS cnt
+         FROM delegation_batches
+         WHERE workstream_id IS NOT NULL AND status = 'open'
+         GROUP BY workstream_id`,
+      )
+      .all() as Array<{ workstream_id: string; cnt: number }>) {
+      openBatchCounts.set(r.workstream_id, Number(r.cnt ?? 0));
+    }
+
+    const pendingAttentionCounts = new Map<string, number>();
+    const addAttention = (wsId: string, cnt: number) => {
+      if (!wsId || cnt <= 0) return;
+      pendingAttentionCounts.set(wsId, (pendingAttentionCounts.get(wsId) ?? 0) + cnt);
+    };
+
+    // Pending decisions per workstream
+    for (const r of this.ctx.coreDb.db
+      .prepare(
+        `SELECT s.workstream_id, COUNT(*) AS cnt
+         FROM decision_requests d
+         JOIN sessions s ON s.id = d.session_id
+         WHERE s.workstream_id IS NOT NULL AND d.status = 'pending'
+         GROUP BY s.workstream_id`,
+      )
+      .all() as Array<{ workstream_id: string; cnt: number }>) {
+      addAttention(r.workstream_id, Number(r.cnt ?? 0));
+    }
+
+    // Active browser takeovers per workstream
+    for (const r of this.ctx.coreDb.db
+      .prepare(
+        `SELECT s.workstream_id, COUNT(*) AS cnt
+         FROM browser_takeovers t
+         JOIN sessions s ON s.id = t.session_id
+         WHERE s.workstream_id IS NOT NULL AND t.status IN ('waiting_human', 'in_progress')
+         GROUP BY s.workstream_id`,
+      )
+      .all() as Array<{ workstream_id: string; cnt: number }>) {
+      addAttention(r.workstream_id, Number(r.cnt ?? 0));
+    }
+
+    // Awaiting-approval sessions per workstream
+    for (const r of this.ctx.coreDb.db
+      .prepare(
+        `SELECT workstream_id, COUNT(*) AS cnt
+         FROM sessions
+         WHERE workstream_id IS NOT NULL AND archived = 0 AND status = 'awaiting_approval'
+         GROUP BY workstream_id`,
+      )
+      .all() as Array<{ workstream_id: string; cnt: number }>) {
+      addAttention(r.workstream_id, Number(r.cnt ?? 0));
+    }
+
+    return wsRows.map((row) => {
+      const ws = this.mapWorkstreamRow(row);
+      const sAgg = sessAgg.get(ws.id);
+      const totalTokens = sAgg?.totalTokens ?? 0;
+      return {
+        ...ws,
+        activeSessionCount: sAgg?.activeCount ?? 0,
+        totalSessionCount: sAgg?.totalCount ?? 0,
+        activeWorktreeCount: worktreeCounts.get(ws.id) ?? 0,
+        docCount: docCounts.get(ws.id) ?? 0,
+        totalTokens,
+        estimatedCostUsd: sAgg?.hasKnownCost
+          ? roundUsd(sAgg.estimatedUsd)
+          : totalTokens === 0
+            ? 0
+            : null,
+        pendingAttentionCount: pendingAttentionCounts.get(ws.id) ?? 0,
+        openBatchCount: openBatchCounts.get(ws.id) ?? 0,
+      };
+    });
   }
 
   public updateWorkstream(id: string, raw: WorkstreamUpdateInput): WorkstreamRecord | null {
@@ -257,7 +470,6 @@ export class WorkstreamService {
         briefMd: nextBriefMd,
         closureSummary: existing.closureSummary ?? null,
       });
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return this.getWorkstream(id);
@@ -340,11 +552,9 @@ export class WorkstreamService {
           for (const sid of archivedSessionIds) {
             supersedeTakeover.run(now, sid);
             supersedeDecision.run(now, sid);
-            this.ctx.recordSyncChangeInTx("session", sid, "upsert", now);
           }
         }
       }
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return { workstream: this.getWorkstream(id)!, archivedSessionIds };
@@ -401,12 +611,8 @@ export class WorkstreamService {
                WHERE workstream_id = ? AND archived = 1`,
             )
             .run(now, id);
-          for (const sid of restoredSessionIds) {
-            this.ctx.recordSyncChangeInTx("session", sid, "upsert", now);
-          }
         }
       }
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return { workstream: this.getWorkstream(id)!, restoredSessionIds };
@@ -427,9 +633,6 @@ export class WorkstreamService {
       this.ctx.coreDb.db.prepare("DELETE FROM workstream_docs_fts WHERE workstream_id = ?").run(id);
       this.ctx.coreDb.db.prepare("DELETE FROM workstream_fts WHERE workstream_id = ?").run(id);
       const info = this.ctx.coreDb.db.prepare("DELETE FROM workstreams WHERE id = ?").run(id);
-      if (Number(info.changes) > 0) {
-        this.ctx.recordSyncChangeInTx("workstream", id, "delete", now);
-      }
       return Number(info.changes) > 0;
     });
   }

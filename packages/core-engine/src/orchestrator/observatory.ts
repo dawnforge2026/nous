@@ -1,6 +1,8 @@
 import {
   classifyToolCategory,
   computeTokenQuadrant,
+  estimateTokenCostUsd,
+  roundUsd,
   ToolCategorySchema,
   type ObservatoryBotUsage,
   type ObservatoryCategoryLatency,
@@ -91,6 +93,8 @@ export class ObservatoryService {
     let totalInput = 0;
     let totalCached = 0;
     let totalOutput = 0;
+    let totalEstimatedUsd = 0;
+    let totalHasKnownCost = false;
 
     // Daily usage accumulation (YYYY-MM-DD UTC)
     const dailyMap = new Map<
@@ -102,13 +106,24 @@ export class ObservatoryService {
         output: number;
         steps: number;
         sessionIds: Set<string>;
+        estimatedUsd: number;
+        hasKnownCost: boolean;
       }
     >();
     const ensureDay = (ts: number) => {
       const date = new Date(ts).toISOString().slice(0, 10);
       let entry = dailyMap.get(date);
       if (!entry) {
-        entry = { grossInput: 0, cachedInput: 0, uncachedInput: 0, output: 0, steps: 0, sessionIds: new Set() };
+        entry = {
+          grossInput: 0,
+          cachedInput: 0,
+          uncachedInput: 0,
+          output: 0,
+          steps: 0,
+          sessionIds: new Set(),
+          estimatedUsd: 0,
+          hasKnownCost: false,
+        };
         dailyMap.set(date, entry);
       }
       return entry;
@@ -122,12 +137,21 @@ export class ObservatoryService {
         cachedInput: number;
         output: number;
         sessionIds: Set<string>;
+        estimatedUsd: number;
+        hasKnownCost: boolean;
       }
     >();
     const ensureBotAgg = (bid: string) => {
       let entry = botAggMap.get(bid);
       if (!entry) {
-        entry = { grossInput: 0, cachedInput: 0, output: 0, sessionIds: new Set() };
+        entry = {
+          grossInput: 0,
+          cachedInput: 0,
+          output: 0,
+          sessionIds: new Set(),
+          estimatedUsd: 0,
+          hasKnownCost: false,
+        };
         botAggMap.set(bid, entry);
       }
       return entry;
@@ -146,7 +170,7 @@ export class ObservatoryService {
     }
     const usageRows = this.ctx.coreDb.db
       .prepare(
-        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id
+        `SELECT e.session_id, e.payload_json, e.created_at, s.bot_id, s.model
          FROM session_events e
          JOIN sessions s ON s.id = e.session_id
          WHERE ${usageConditions.join(" AND ")}`,
@@ -156,6 +180,7 @@ export class ObservatoryService {
       payload_json: string;
       created_at: number;
       bot_id: string;
+      model: string;
     }>;
 
     const sessionsWithUsageEvents = new Set<string>();
@@ -171,6 +196,12 @@ export class ObservatoryService {
           cachedTokens: typeof p.cachedTokens === "number" ? p.cachedTokens : 0,
           outputTokens: typeof p.outputTokens === "number" ? p.outputTokens : 0,
         });
+        const costUsd = estimateTokenCostUsd({
+          model: r.model,
+          uncachedInputTokens: q.uncachedInput,
+          cachedTokens: q.cachedInput,
+          outputTokens: q.output,
+        });
         sessionsWithUsageEvents.add(r.session_id);
         const day = ensureDay(Number(r.created_at));
         day.grossInput += q.grossInput;
@@ -178,16 +209,28 @@ export class ObservatoryService {
         day.uncachedInput += q.uncachedInput;
         day.output += q.output;
         day.sessionIds.add(r.session_id);
+        if (costUsd !== null) {
+          day.estimatedUsd += costUsd;
+          day.hasKnownCost = true;
+        }
 
         if (sinceMs !== undefined) {
           totalInput += q.grossInput;
           totalCached += q.cachedInput;
           totalOutput += q.output;
+          if (costUsd !== null) {
+            totalEstimatedUsd += costUsd;
+            totalHasKnownCost = true;
+          }
           const b = ensureBotAgg(r.bot_id);
           b.grossInput += q.grossInput;
           b.cachedInput += q.cachedInput;
           b.output += q.output;
           b.sessionIds.add(r.session_id);
+          if (costUsd !== null) {
+            b.estimatedUsd += costUsd;
+            b.hasKnownCost = true;
+          }
         }
       } catch {
         // ignore malformed row
@@ -196,15 +239,16 @@ export class ObservatoryService {
 
     if (sinceMs === undefined) {
       const tokSql = botId
-        ? `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
+        ? `SELECT id, bot_id, model, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
            FROM sessions WHERE bot_id = ?`
-        : `SELECT id, bot_id, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
+        : `SELECT id, bot_id, model, total_input_tokens, total_cached_tokens, total_output_tokens, updated_at
            FROM sessions`;
       const sessTokRows = (
         botId ? this.ctx.coreDb.db.prepare(tokSql).all(botId) : this.ctx.coreDb.db.prepare(tokSql).all()
       ) as Array<{
         id: string;
         bot_id: string;
+        model: string;
         total_input_tokens: number;
         total_cached_tokens: number;
         total_output_tokens: number;
@@ -216,14 +260,28 @@ export class ObservatoryService {
           cachedTokens: Number(s.total_cached_tokens ?? 0),
           outputTokens: Number(s.total_output_tokens ?? 0),
         });
+        const costUsd = estimateTokenCostUsd({
+          model: s.model,
+          uncachedInputTokens: q.uncachedInput,
+          cachedTokens: q.cachedInput,
+          outputTokens: q.output,
+        });
         totalInput += q.grossInput;
         totalCached += q.cachedInput;
         totalOutput += q.output;
+        if (costUsd !== null) {
+          totalEstimatedUsd += costUsd;
+          totalHasKnownCost = true;
+        }
         const b = ensureBotAgg(s.bot_id);
         b.grossInput += q.grossInput;
         b.cachedInput += q.cachedInput;
         b.output += q.output;
         b.sessionIds.add(s.id);
+        if (costUsd !== null) {
+          b.estimatedUsd += costUsd;
+          b.hasKnownCost = true;
+        }
 
         // Preserve legacy rows that hold token totals without matching session_events rows
         if (!sessionsWithUsageEvents.has(s.id) && (q.grossInput > 0 || q.output > 0)) {
@@ -233,6 +291,10 @@ export class ObservatoryService {
           day.uncachedInput += q.uncachedInput;
           day.output += q.output;
           day.sessionIds.add(s.id);
+          if (costUsd !== null) {
+            day.estimatedUsd += costUsd;
+            day.hasKnownCost = true;
+          }
         }
       }
     }
@@ -547,6 +609,11 @@ export class ObservatoryService {
         grossInput: d.grossInput,
         steps: d.steps,
         sessions: d.sessionIds.size,
+        estimatedCostUsd: d.hasKnownCost
+          ? roundUsd(d.estimatedUsd)
+          : d.grossInput === 0 && d.output === 0
+            ? 0
+            : null,
       }))
       .sort((a, b) => a.date.localeCompare(b.date));
 
@@ -575,6 +642,11 @@ export class ObservatoryService {
           grossInput: q.grossInput,
           cacheHitRatio: q.grossInput > 0 ? Math.min(1, q.cachedInput / q.grossInput) : 0,
           weightedCostUnits: q.weightedCostUnits,
+          estimatedCostUsd: b.hasKnownCost
+            ? roundUsd(b.estimatedUsd)
+            : q.grossInput === 0 && q.output === 0
+              ? 0
+              : null,
         };
       })
       .sort((a, b) =>
@@ -743,6 +815,8 @@ export class ObservatoryService {
       capabilities: n.capabilities,
       cpuLoadPct: n.cpuLoadPct ?? null,
       memoryUsedMb: n.memoryUsedMb ?? null,
+      memoryTotalMb: n.memoryTotalMb ?? null,
+      readOnlyRoots: n.readOnlyRoots ?? [],
       agentVersion: n.agentVersion ?? null,
     }));
 
@@ -771,6 +845,11 @@ export class ObservatoryService {
         cacheHitRatio: totalQuadrant.grossInput > 0 ? Math.min(1, totalQuadrant.cachedInput / totalQuadrant.grossInput) : 0,
         uncachedInput: totalQuadrant.uncachedInput,
         weightedCostUnits: totalQuadrant.weightedCostUnits,
+        estimatedCostUsd: totalHasKnownCost
+          ? roundUsd(totalEstimatedUsd)
+          : totalQuadrant.grossInput === 0 && totalQuadrant.output === 0
+            ? 0
+            : null,
       },
       sessions: {
         total: totalSessions,

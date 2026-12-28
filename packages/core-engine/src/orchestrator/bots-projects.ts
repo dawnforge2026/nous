@@ -4,10 +4,13 @@ import {
   ApprovalRulesConfigSchema,
   DEFAULT_MCP_TOOL_GROUPS,
   inspectApprovalRuleOverrides,
+  isReservedMcpServerName,
   McpServerConfigSchema,
   McpToolGroupSchema,
   ProjectCreateInputSchema,
   ProjectUpdateInputSchema,
+  validateMcpServerUrl,
+  validateStdioMcpCommand,
   type AcpPermissionPolicy,
   type ApprovalRulesConfig,
   type ApprovalRulesConfigInput,
@@ -39,6 +42,55 @@ export interface BotProjectServiceDeps {
   getSession(sessionId: string): SessionRecord | null;
   hasClusterDesktopCuaCapability(): boolean;
   mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
+}
+
+function validateBotMcpServers(servers: readonly McpServerConfig[]): McpServerConfig[] {
+  const validated: McpServerConfig[] = [];
+  const seenNames = new Set<string>();
+  for (const raw of servers) {
+    let parsed: McpServerConfig;
+    try {
+      parsed = McpServerConfigSchema.parse(raw);
+    } catch (err) {
+      throw new GuardrailError(
+        "INVALID_MCP_SERVERS",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    const cleanName = parsed.name.trim();
+    if (!cleanName) {
+      throw new GuardrailError("INVALID_MCP_SERVERS", "MCP server name must not be empty");
+    }
+    if (isReservedMcpServerName(cleanName)) {
+      throw new GuardrailError(
+        "RESERVED_MCP_SERVER_NAME",
+        `MCP server name "${cleanName}" is reserved for Nous Hub built-in tools`,
+      );
+    }
+    const lowerName = cleanName.toLowerCase();
+    if (seenNames.has(lowerName)) {
+      throw new GuardrailError(
+        "DUPLICATE_MCP_SERVER_NAME",
+        `Duplicate external MCP server name: "${cleanName}"`,
+      );
+    }
+    seenNames.add(lowerName);
+
+    if (parsed.type === "http" || parsed.type === "sse") {
+      const urlCheck = validateMcpServerUrl(parsed.url);
+      if (!urlCheck.ok) {
+        throw new GuardrailError("UNSAFE_MCP_SERVER_URL", urlCheck.error);
+      }
+      validated.push({ ...parsed, name: cleanName, url: parsed.url.trim() });
+    } else {
+      const cmdCheck = validateStdioMcpCommand(parsed.command);
+      if (!cmdCheck.ok) {
+        throw new GuardrailError("UNSAFE_MCP_COMMAND", cmdCheck.error);
+      }
+      validated.push({ ...parsed, name: cleanName, command: cmdCheck.command });
+    }
+  }
+  return validated;
 }
 
 export class BotProjectService {
@@ -122,9 +174,7 @@ export class BotProjectService {
         ruleOverrides: checked.sanitized,
       };
     }
-    const validatedMcpServers = (params.mcpServers ?? []).map((srv) =>
-      McpServerConfigSchema.parse(srv),
-    );
+    const validatedMcpServers = validateBotMcpServers(params.mcpServers ?? []);
     let validatedToolGroups: McpToolGroup[] | undefined;
     if (Array.isArray(params.toolGroups) && params.toolGroups.length > 0) {
       const unique = new Set<McpToolGroup>();
@@ -197,7 +247,6 @@ export class BotProjectService {
         configJson,
         now,
       );
-    this.ctx.recordSyncChangeInTx("bot", id, "upsert", now);
     return this.getBot(id)!;
   }
 
@@ -300,14 +349,7 @@ export class BotProjectService {
 
     let nextMcpServers = existing.mcpServers;
     if (patch.mcpServers !== undefined) {
-      try {
-        nextMcpServers = patch.mcpServers.map((srv) => McpServerConfigSchema.parse(srv));
-      } catch (err) {
-        throw new GuardrailError(
-          "INVALID_MCP_SERVERS",
-          err instanceof Error ? err.message : String(err),
-        );
-      }
+      nextMcpServers = validateBotMcpServers(patch.mcpServers);
     }
 
     let nextToolGroups: McpToolGroup[] | undefined = existing.toolGroups;
@@ -427,7 +469,6 @@ export class BotProjectService {
         now,
         existing.id,
       );
-    this.ctx.recordSyncChangeInTx("bot", existing.id, "upsert", now);
 
     return this.getBot(existing.id);
   }
@@ -483,7 +524,6 @@ export class BotProjectService {
         .prepare("DELETE FROM approval_grants WHERE bot_id = ? OR (scope_kind = 'bot' AND scope_id = ?)")
         .run(existing.id, existing.id);
       this.ctx.coreDb.db.prepare("DELETE FROM bots WHERE id = ?").run(existing.id);
-      this.ctx.recordSyncChangeInTx("bot", existing.id, "delete", now);
     });
 
     return {

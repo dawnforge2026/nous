@@ -3,12 +3,14 @@ import {
   parseSubagentCallId,
   SessionPlanSnapshotSchema,
   type EffortLevel,
+  type CronRunHistoryItem,
   type PermissionLevel,
   type RollbackSkipReason,
 } from "@nous/protocol";
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
+import { formatSessionPreviewText } from "./helpers.js";
 import {
   GuardrailError,
   type AffectedBatchParent,
@@ -181,6 +183,7 @@ export class SessionControlService {
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
     let resolvedSessionId = params.sessionId;
+    let enqueuedControlCancel = false;
 
     this.ctx.coreDb.transaction(() => {
       const sess = this.assertCanRollback(params.sessionId, params.targetTurn);
@@ -226,6 +229,15 @@ export class SessionControlService {
              AND (turn_index IS NULL OR turn_index > ?)`,
         )
         .run(now, sess.id, params.targetTurn);
+
+      // Supersede any pending approval_requests on this session
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE approval_requests
+           SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+           WHERE session_id = ? AND status = 'pending'`,
+        )
+        .run(now, sess.id);
 
       // Cancel any pending steer recoveries belonging to rolled-back turns
       this.ctx.coreDb.db
@@ -281,6 +293,7 @@ export class SessionControlService {
             now,
             now,
           );
+        enqueuedControlCancel = true;
       }
 
       // Restore latest_plan_json from the last non-superseded plan_update at or before targetTurn
@@ -398,6 +411,52 @@ export class SessionControlService {
         restoredStepCount += 1;
       }
 
+      // Recompute inline session previews from non-superseded events at or before targetTurn
+      const firstPreviewRow = this.ctx.coreDb.db
+        .prepare(
+          `SELECT payload_json FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'user_msg'
+           ORDER BY seq ASC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as { payload_json: string } | undefined;
+      let restoredFirstPreview: string | null = null;
+      if (firstPreviewRow) {
+        try {
+          const p = JSON.parse(firstPreviewRow.payload_json) as { text?: unknown };
+          if (typeof p.text === "string") {
+            restoredFirstPreview = formatSessionPreviewText(p.text, 120);
+          }
+        } catch {
+          restoredFirstPreview = null;
+        }
+      }
+      const lastPreviewRow = this.ctx.coreDb.db
+        .prepare(
+          `SELECT kind, payload_json FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0
+             AND kind IN ('user_msg', 'assistant_final', 'child_report')
+           ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as { kind: string; payload_json: string } | undefined;
+      let restoredLastPreview: string | null = restoredFirstPreview;
+      if (lastPreviewRow) {
+        try {
+          const p = JSON.parse(lastPreviewRow.payload_json) as { text?: unknown; finalText?: unknown };
+          const rawText =
+            lastPreviewRow.kind === "assistant_final"
+              ? typeof p.finalText === "string"
+                ? p.finalText
+                : ""
+              : typeof p.text === "string"
+                ? p.text
+                : "";
+          const formatted = formatSessionPreviewText(rawText, 120);
+          if (formatted) restoredLastPreview = formatted;
+        } catch {
+          // keep fallback
+        }
+      }
+
       this.ctx.coreDb.db
         .prepare(
           `UPDATE sessions SET
@@ -410,6 +469,8 @@ export class SessionControlService {
              last_turn_input_tokens = ?,
              last_turn_context_tokens = ?,
              peak_context_tokens = ?,
+             first_user_preview = ?,
+             last_message_preview = ?,
              updated_at = ?
            WHERE id = ?`,
         )
@@ -422,6 +483,8 @@ export class SessionControlService {
           restoredInputTokens,
           restoredContextTokens,
           restoredContextTokens,
+          restoredFirstPreview,
+          restoredLastPreview,
           now,
           sess.id,
         );
@@ -449,6 +512,9 @@ export class SessionControlService {
     if (published) {
       this.ctx.eventBus.emitDurable(published);
     }
+    if (enqueuedControlCancel) {
+      this.ctx.notifyOutboxEnqueued("control");
+    }
 
     return this.deps.getSession(resolvedSessionId)!;
   }
@@ -456,12 +522,17 @@ export class SessionControlService {
   public cancelSessionTree(
     sessionId: string,
     reason = "user_cancelled",
-  ): { cancelledSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
+  ): {
+    cancelledSessionIds: string[];
+    affectedBatchParents: AffectedBatchParent[];
+    cancelledExternalDelegationIds: string[];
+  } {
     const target = this.deps.getSession(sessionId);
     if (!target) throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${sessionId}`);
 
     const now = Date.now();
     const cancelledSessionIds: string[] = [];
+    const cancelledExternalDelegationIds: string[] = [];
     const rawAffectedParents: AffectedBatchParent[] = [];
     const published: DurableEventBroadcast[] = [];
 
@@ -531,11 +602,73 @@ export class SessionControlService {
 
         this.ctx.coreDb.db
           .prepare(
+            `UPDATE approval_requests
+             SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+             WHERE session_id = ? AND status = 'pending'`,
+          )
+          .run(now, s.id);
+
+        this.ctx.coreDb.db
+          .prepare(
             `UPDATE pending_steer_recoveries
              SET status = 'cancelled'
              WHERE session_id = ? AND status IN ('pending', 'claiming')`,
           )
           .run(s.id);
+
+        // Cancel any active cross-Hub external delegations owned by this cancelled session
+        // and enqueue best-effort remote cancellation outbox effects on the control lane.
+        const activeExternalDelegations = this.ctx.coreDb.db
+          .prepare(
+            `SELECT id, remote_session_id, remote_hub_url, target_hub_label, target_profile
+             FROM external_delegations
+             WHERE parent_session_id = ? AND status IN ('pending', 'running')
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all(s.id) as Array<{
+          id: string;
+          remote_session_id: string;
+          remote_hub_url: string | null;
+          target_hub_label: string;
+          target_profile: string | null;
+        }>;
+        if (activeExternalDelegations.length > 0) {
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE external_delegations
+               SET status = 'cancelled',
+                   summary = COALESCE(summary, ?),
+                   updated_at = ?,
+                   completed_at = COALESCE(completed_at, ?)
+               WHERE parent_session_id = ? AND status IN ('pending', 'running')`,
+            )
+            .run(`Parent session cancelled (${reason})`, now, now, s.id);
+          const insCancelRemote = this.ctx.coreDb.db.prepare(
+            `INSERT INTO outbox_effects (id, lane, session_id, generation, effect_type, target, payload_json, status, created_at, updated_at)
+             VALUES (?, 'control', ?, ?, 'federation.cancel_remote', ?, ?, 'pending', ?, ?)`,
+          );
+          for (const ext of activeExternalDelegations) {
+            cancelledExternalDelegationIds.push(ext.id);
+            const cancelRemoteEffId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+            insCancelRemote.run(
+              cancelRemoteEffId,
+              s.id,
+              nextGen,
+              ext.remote_hub_url ?? ext.target_hub_label,
+              JSON.stringify({
+                externalDelegationId: ext.id,
+                parentSessionId: s.id,
+                remoteSessionId: ext.remote_session_id,
+                remoteHubUrl: ext.remote_hub_url,
+                targetHubLabel: ext.target_hub_label,
+                targetProfile: ext.target_profile,
+                reason,
+              }),
+              now,
+              now,
+            );
+          }
+        }
 
         const openTakeovers = this.ctx.coreDb.db
           .prepare(
@@ -657,10 +790,14 @@ export class SessionControlService {
     for (const evt of published) {
       this.ctx.eventBus.emitDurable(evt);
     }
+    if (cancelledSessionIds.length > 0) {
+      this.ctx.notifyOutboxEnqueued("control");
+    }
 
     return {
       cancelledSessionIds,
       affectedBatchParents: this.deps.mergeAffectedBatchParents(rawAffectedParents),
+      cancelledExternalDelegationIds,
     };
   }
 
@@ -709,13 +846,45 @@ export class SessionControlService {
     };
   }
 
+  public listCronJobRuns(cronJobId: string, limit = 20): CronRunHistoryItem[] {
+    const clampedLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(100, Math.trunc(limit)))
+      : 20;
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, run_id, session_id, state, created_at, finished_at, error_text
+         FROM jobs
+         WHERE cron_job_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(cronJobId, clampedLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      const createdAt = Number(row.created_at);
+      const finishedAt =
+        row.finished_at !== null && row.finished_at !== undefined ? Number(row.finished_at) : null;
+      const state = String(row.state);
+      const startedAt = state === "queued" ? null : createdAt;
+      const durationMs =
+        finishedAt !== null ? Math.max(0, finishedAt - createdAt) : null;
+      return {
+        jobId: String(row.id),
+        runId: String(row.run_id),
+        sessionId: String(row.session_id),
+        state,
+        createdAt,
+        startedAt,
+        finishedAt,
+        durationMs,
+        errorText: (row.error_text as string | null) ?? null,
+      };
+    });
+  }
+
   public dismissJob(jobId: string, now = Date.now()): boolean {
     const info = this.ctx.coreDb.db
       .prepare("UPDATE jobs SET dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ?")
       .run(now, jobId);
-    if (Number(info.changes) > 0) {
-      this.ctx.recordSyncChangeInTx("job", jobId, "upsert", now);
-    }
     return Number(info.changes) > 0;
   }
 
@@ -733,9 +902,6 @@ export class SessionControlService {
         let dismissed = 0;
         for (const id of uniqueIds) {
           const info = stmt.run(now, id);
-          if (Number(info.changes) > 0) {
-            this.ctx.recordSyncChangeInTx("job", id, "upsert", now);
-          }
           dismissed += Number(info.changes);
         }
         return dismissed;
@@ -748,9 +914,6 @@ export class SessionControlService {
            AND dismissed_at IS NULL`,
       )
       .run(now);
-    if (Number(info.changes) > 0) {
-      this.ctx.recordSyncChangeInTx("job", "bulk_dismiss", "upsert", now);
-    }
     return Number(info.changes);
   }
 

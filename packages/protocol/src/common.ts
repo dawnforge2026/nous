@@ -327,6 +327,39 @@ export const WorktreeLiveDiffResultSchema = z.object({
 });
 export type WorktreeLiveDiffResult = z.infer<typeof WorktreeLiveDiffResultSchema>;
 
+export const WorktreeCommitEntrySchema = z.object({
+  sha: z.string().regex(/^[0-9a-fA-F]{7,40}$/),
+  shortSha: z.string().min(4).max(16),
+  subject: z.string(),
+  authorName: z.string(),
+  authoredAtMs: z.number().int().nonnegative(),
+  filesChanged: z.number().int().nonnegative(),
+  insertions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+});
+export type WorktreeCommitEntry = z.infer<typeof WorktreeCommitEntrySchema>;
+
+export const WorktreeCommitLogResultSchema = z.object({
+  commits: z.array(WorktreeCommitEntrySchema),
+  baseRef: z.string().optional(),
+  totalAhead: z.number().int().nonnegative(),
+});
+export type WorktreeCommitLogResult = z.infer<typeof WorktreeCommitLogResultSchema>;
+
+export const WorktreeCommitDiffResultSchema = z.object({
+  commitSha: z.string().regex(/^[0-9a-fA-F]{7,40}$/),
+  subject: z.string(),
+  authorName: z.string(),
+  authoredAtMs: z.number().int().nonnegative(),
+  diff: z.string(),
+  truncated: z.boolean(),
+  byteSize: z.number().int().nonnegative(),
+});
+export type WorktreeCommitDiffResult = z.infer<typeof WorktreeCommitDiffResultSchema>;
+
+export const WorktreeStageActionSchema = z.enum(["stage", "unstage"]);
+export type WorktreeStageAction = z.infer<typeof WorktreeStageActionSchema>;
+
 export const RepoFileEntrySchema = z.object({
   name: z.string().min(1),
   path: z.string().min(1),
@@ -392,9 +425,11 @@ export const NodeRecordSchema = z.object({
   status: NodeStatusSchema,
   capabilities: NodeCapabilitiesSchema,
   allowedRoots: z.array(z.string()).default([]),
+  readOnlyRoots: z.array(z.string()).optional(),
   lastHeartbeat: z.number().int().nonnegative(),
   cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
   memoryUsedMb: z.number().nonnegative().nullable().optional(),
+  memoryTotalMb: z.number().nonnegative().nullable().optional(),
   agentVersion: z.string().nullable().optional(),
   offlineDismissedAt: z.number().int().positive().nullable().optional(),
 });

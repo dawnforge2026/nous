@@ -799,7 +799,7 @@ const REHYPE_PLUGINS_STATIC = [
 ] as never;
 const REHYPE_PLUGINS_STREAMING = [
   rehypeStripLeadingCodeBlankLines,
-  [rehypeHighlight, { detect: true, ignoreMissing: true }],
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
   rehypeInlineStreamCursor,
 ] as never;
 

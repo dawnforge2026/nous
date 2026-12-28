@@ -10,6 +10,8 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous skills get [name] --json\` — Print this full CLI manual (no args), a skill (\`nous\`), or an on-demand reference (\`nous/browser\`, \`nous/computer\`, \`nous/pty\`, \`nous/timemachine\`, \`nous/ops\`).
 - \`nous skills install --target claude|codex|antigravity|cursor|agents|all [--include-meta] --json\` — Install the single \`nous\` skill (~55 tokens always-loaded + zero-cost \`references/*.md\`) into external AI auto-discovery directories.
 - \`nous schema\` — Print JSON metadata for all CLI commands, bundled skills, and RPC methods.
+- \`nous status [--watch [seconds]] [--no-color] [--json]\` — Live cluster dashboard showing Hub health, execution nodes (CPU/RAM/CUA badges), active & needs-you sessions, and Needs You attention counts/summaries.
+- \`nous completion <bash|zsh|fish>\` — Generate auto-introspected shell completion scripts dynamically from live CLI commands, subcommands, aliases, and flags.
 
 ## Node Diagnostics, Dual-Instance Profiles & 3-OS Deployment
 
@@ -32,12 +34,13 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous decisions list [--status pending|answered|dismissed|superseded|all] [--session <sessionId>] [--bot <botId>] --json\` / \`nous decisions answer <decisionId> [--option <id...>] [--text "<text>"] --json\` / \`nous decisions dismiss <decisionId> [--reason "<text>"] --json\`
 - **Structured Decision Cards (\`nous_ask_decision\`)**: Base \`L1\` Hub MCP tool (\`L0\` blocked) enabling Bots to pause via \`async_handoff\` and ask structured single-select or multi-select questions (2..8 options + optional custom text) in chat and Needs You; answering atomically resolves and resumes the session.
 - \`nous approvals list [--session <sessionId>] [--limit 50] --json\` / \`nous jobs dismiss <jobId> --json\` / \`nous jobs dismiss-failed [--ids <csv>] --json\`
-- \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json\` (Owner-only remote dependency sync; refreshes node capabilities without restarting) / \`nous nodes dismiss-offline <nodeId> --json\` / \`nous nodes delete <nodeId> [--force] --json\`
+- \`nous nodes list --json\` / \`nous nodes repos --node <nodeId> [--depth 2] --json\` / \`nous nodes enroll-token [--ttl 900] [--max-uses 1] --json\` / \`nous nodes doctor --node <nodeId> --json\` (Owner-only remote node capability & dependency diagnostics) / \`nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json\` (Owner-only remote dependency sync; refreshes node capabilities without restarting) / \`nous nodes dismiss-offline <nodeId> --json\` / \`nous nodes delete <nodeId> [--force] --json\`
 - \`nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json\` / \`nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json\`
-- \`nous devices list [--status all|active|revoked] --json\` / \`nous devices pair-ticket [--ttl <15..300>] [--hub-name "<name>"] [--scopes full] --json\` / \`nous devices revoke <deviceId> --json\` — Manage QR-paired mobile/desktop client devices, one-time 60s pairing tickets, and instant revocation.
+- \`nous devices list [--status all|active|revoked] --json\` / \`nous devices pair-ticket [--ttl <15..300>] [--hub-name "<name>"] [--scopes full] --json\` / \`nous devices rotate-token --device <deviceId> --json\` / \`nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] --json\` / \`nous devices revoke <deviceId> --json\` — Manage QR-paired mobile/desktop client devices, one-time 60s pairing tickets, zero-downtime token rotation, per-session push mute, and instant revocation.
 - \`nous bots list --json\`
 - \`nous bots create --name dev --node node-local --provider codex-acp --model gpt-5.4 --home ~/.nous/bots/dev [--description "<role>"] [--default-project <projectId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass] [--token-budget <n>] [--tool-groups <csv|preset>] --json\`
 - \`nous bots update <idOrName> [--description "<role>"] [--default-project <projectId|clear>] [--model <model>] [--effort <effort>] [--node <nodeId>] [--policy L0|L1] [--acp-policy auto_l1|strict_ask|bypass|clear] [--token-budget <n>] [--tool-groups <csv|preset|clear>] [--skills <csv>] --json\`
+- \`nous bots mcp list|add|remove|probe --bot <idOrName> [--name <name>] [--type http|sse|stdio] [--url <url>] [--header k=v] [--command <cmd>] [--args <csv|json>] [--env k=v] [--probe] --json\` — Manage and connectivity-probe per-Bot external MCP servers (sensitive headers/env masked in responses; \`nous-hub\` reserved; cloud-metadata SSRF blocked).
 - **Cache-Safe MCP Tool Pruning (\`toolGroups\`)**: Configure per-Bot MCP tool groups (\`core,delegation,workstream,git,browser,computer,channel,scheduling,decisions\`, plus privileged opt-in \`lifecycle\`) or role presets (\`all\`, \`coordinator\`, \`coder\`, \`ops-cua\`, \`readonly\`). Effective groups are frozen onto each session at creation time, intersected with \`L0\` read-only bounds and cluster \`desktopCua\` capability, and serialized in deterministic ASCII order with \`listChanged: false\` so LLM KV Prefix Cache hit rates stay optimal.
 - \`nous bots delete <idOrName> --json\`
 - **Plan B Permissions**: Bot capability is two-state (\`L0\` hard read-only vs \`L1\` read/write with mandatory Owner approval on all \`L2\` high-risk actions; legacy \`L2\` behaves identically to \`L1\`). Local \`--acp-policy bypass\` never overrides \`L0\` read-only bounds or Hub \`L2\` tools, and delegations monotonically narrow permissions.
@@ -46,9 +49,10 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous projects list --json\` / \`nous projects add --name <name> --node <nodeId> --repo <absPath> [--branch main] [--bot <botId>] --json\`
 - \`nous projects update <projectId> [--name <name>] [--branch <branch>] [--bot <botId>] --json\` / \`nous projects delete <projectId> --json\`
 - \`nous projects session <projectId> [--mode new_worktree|main_checkout|existing_worktree] [--worktree <absPath>] [--bot <botId>] [--branch <branch>] [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
-- \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session rollover-chain <sessionId> --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
+- \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session rollover-chain <sessionId> --json\` / \`nous session export --session <sessionId> [--format markdown|jsonl|trace_bundle] [--chain|--no-chain] [--out <file>]\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
 - \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] [--workstream <workstreamId|clear> [--include-subtree]] [--stage <tag|clear>] [--context-mode standard|minimal] --json\` / \`nous session delete --session <sessionId> --json\`
 - \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] [--allow-new-root] --request-id <id> --json\`
+- \`nous session broadcast --bots <id1,id2,...> --prompt "<text>" [--title "<title>"] [--workstream <workstreamId>] [--project <projectId>] [--artifact <artId...>] [--request-id <id>] --json\` — Fan out the same prompt concurrently to 2..6 Bots in independent sessions for parallel comparison.
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--before-seq <n>] [--limit <n>] [--include-superseded] --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
@@ -62,8 +66,9 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
 
+- \`nous workstreams blueprints --json\` — List built-in workstream blueprints/playbooks with default briefs and starter docs.
 - \`nous workstreams list [--status active|archived|all] --json\` — List active or archived workstreams with session/doc/worktree counts.
-- \`nous workstreams create --title "<title>" [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\` — Create a workstream (single-writer \`briefMd\` <= 8 KiB when \`--coordinator\` is set; bound L1+ Bots can author their own \`workstream_docs\`).
+- \`nous workstreams create --title "<title>" [--blueprint <id>] [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\` — Create a workstream (optionally seeding default brief & starter docs from a built-in blueprint; single-writer \`briefMd\` <= 8 KiB when \`--coordinator\` is set).
 - \`nous workstreams get <workstreamId> --json\` — Inspect workstream brief, on-demand docs index, staged sessions, and tracked cross-repo worktrees.
 - \`nous workstreams trace <workstreamId> --json\` — Inspect aggregated multi-Bot collaboration topology, 4-quadrant FinOps token costs, and anomalies across all task trees in a workstream.
 - \`nous workstreams update <workstreamId> [--title "<title>"] [--phase planning|in_progress|verifying|ready_to_archive] [--coordinator <botId|clear>] [--brief "<md>"|--brief-file <path>] [--tags <csv>] --json\`
@@ -77,6 +82,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous workstreams archive-preview <workstreamId> --json\` — Probe live Git health (clean/dirty/unmerged/offline) across linked worktrees and preview deterministic closure summary.
 - \`nous workstreams archive <workstreamId> [--summary "<md>"|--summary-file <path>] [--keep-sessions] [--cancel-running] [--remove-worktrees <csv>] [--force-worktrees <csv>] --json\` — Freeze brief, archive sessions, index closure summary, and safely reclaim selected worktrees.
 - \`nous workstreams reopen <workstreamId> [--restore-sessions] --json\` — Reactivate an archived workstream.
+- \`nous federation peers --json\` / \`nous federation delegations [--status active|pending|running|completed|failed|cancelled] [--limit <n>] --json\` / \`nous federation overview [--limit <n>] --json\` — Inspect sanitized Cross-Hub Federation peers, DLP status, summary counters, and external delegations.
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\` + built-in interactive PTY) & Git Time Machine
 
@@ -92,7 +98,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous browser sso-probe --node <nodeId> --profile <profileId> --url <checkUrl> [--login-pattern /login] [--expected-selector <sel>] --json\`
 - \`nous browser release --node <nodeId> --lease <leaseId> --json\`
 - \`nous pty list|run|read|write|kill --node <nodeId> ... --json\` (\`run\` supports optional \`--cwd\`/\`--cmd\`/\`--mode auto|interactive|herdr\`)
-- \`nous worktree create|list|remove|status|diff --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks)
+- \`nous worktree create|list|remove|status|diff|commits|commit-diff|stage --node <nodeId> ... --json\` (\`status\` accepts optional \`--repo <absPath> --base <ref>\` for merge-base checks; \`commits\` lists branch commit log; \`commit-diff --sha <sha>\` inspects a single commit patch; \`stage --paths <csv> [--unstage]\` safely stages/unstages files)
 - \`nous timemachine checkpoints|diff|rollback --session <sessionId> [--worktree <dir>] [--turn <n>] [--ref <refName>] [--chat-only] --json\` (supports non-worktree chat-only rollback, \`--chat-only\` on worktree sessions to leave files untouched, and automatic checkpoint ref lookup when \`--ref\` is omitted; \`--turn 0\` restores \`HEAD\` on worktree sessions)
 
 ## Native Desktop CUA (Opt-In macOS / Windows GUI Control)
@@ -108,13 +114,18 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 ## Knowledge, FTS5 Search, Traces, Observatory & Cron
 
 - \`nous search "<query>" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json\` — Bilingual Chinese + code FTS5 trigram search with \`<mark>\` snippets & per-session deduplication.
-- \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
+- \`nous knowledge context [--bot <botId>] --json\` / \`nous knowledge doctor [--bot <botId>] [--stale-days 90] --json\` / \`nous knowledge skill <name> [--bot <botId>] [--ref <path>] --json\`
 - \`nous knowledge tree [--bot <botId>] --json\` / \`nous knowledge read [--bot <botId>] --path <relPath> --json\`
 - \`nous knowledge write [--bot <botId>] --path <relPath> --content "<md>"|--file <absPath> [--confirm-global] --json\`
-- \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert <commitOid> --json\`
+- \`nous knowledge delete [--bot <botId>] --path <relPath> [--confirm-global] --json\` / \`nous knowledge revert --sha <sha> --json\`
+- \`nous knowledge history [--limit 20] [--path <relPath>] --json\` / \`nous knowledge diff <sha> --json\`
+- \`nous knowledge doctor [--stale-days 90] --json\` / \`nous knowledge verify-invariant --scope <global|bot:slug> --id <invariantId> [--date YYYY-MM-DD] --json\`
+- \`nous templates list [--bot <botId>] [--category <cat>] --json\` / \`nous templates show <slug> [--bot <botId>] --json\` / \`nous templates create --name <slug> --title "<title>" [--category <cat>] [--scope global|bot] [--bot <botId>] [--body "<text>"|--file <path>] --json\` / \`nous templates delete <slug> [--scope global|bot] [--bot <botId>] --json\` / \`nous templates render <slug> [--var key=val...] --json\` — Manage Git-backed slash prompt templates with \`{{variable}}\` substitution and built-in read-only fallbacks.
 - \`nous drafts list [--status proposed] --json\` / \`nous drafts approve <draftId> [--scope bot|global] [--remove-invariants <ids...>] --json\` / \`nous drafts reject <draftId> --json\` (skill/invariant drafts default to \`--scope bot\`, writing to the source Bot's private knowledge repo)
 - \`nous traces get <rootSessionId> --json\` — Inspect full-tree multi-Bot collaboration topology, 4-quadrant FinOps tokens, delegation edges, and anomalies.
 - \`nous observatory [--range today|24h|7d|30d|all] [--bot <botId>] --json\` / \`nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json\` / \`nous observatory compact [--days 30] --json\`
-- \`nous cron list [--mode recurring|once] [--session <sessionId>] [--bot <botId>] [--active] --json\` / \`nous cron add --name <name> [--expr "<5-field>" --timezone <IANA> | --once --in <dur>|--at <ISO> [--session <id>] [--auto-delete]] --kind turn --prompt "<text>" --json\` / \`nous cron update|run|tick|delete --json\`
+- \`nous budget list|status|set|delete --json\` — Manage UTC daily/monthly USD cost budgets for global, bot, or workstream scopes and inspect live spend vs thresholds.
+- \`nous cron list [--mode recurring|once] [--session <sessionId>] [--bot <botId>] [--active] --json\` / \`nous cron preview --expr "<5-field>" [--timezone <IANA>] [--count 5] --json\` / \`nous cron runs <cronId> [--limit 20] --json\` / \`nous cron add --name <name> [--expr "<5-field>" --timezone <IANA> | --once --in <dur>|--at <ISO> [--session <id>] [--auto-delete]] --kind turn --prompt "<text>" --json\` / \`nous cron update|run|tick|delete --json\`
+- \`nous hooks list --json\` / \`nous hooks runs [--event <eventName>] [--hook <hookId>] [--session <sessionId>] [--outcome <outcome>] [--limit 50] --json\` / \`nous hooks test --event <eventName> [--tool <name>] [--prompt "<text>"] [--args '<json>'] [--bot <botId>] [--hook <hookId>] --json\` — Inspect, audit, and read-only dry-run Hub Lifecycle Hooks (Guard + Observer) with zero side effects.
 - **One-Shot Delayed Wakeups (\`nous_schedule_wakeup\`, \`nous_schedule_list\`, \`nous_schedule_cancel\`)**: Native Hub MCP tools allowing L1+ Bots to schedule exact-once delayed self-wakeups (10s..7d or ISO-8601 \`runAt\`, capped at 20 pending per session) that automatically resume the target session without polling turns.
 `;

@@ -27,6 +27,37 @@ export interface NodeServiceDeps {
   mergeAffectedBatchParents(entries: AffectedBatchParent[]): AffectedBatchParent[];
 }
 
+function parseNodeMetaJson(raw: string | null | undefined): Record<string, unknown> {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function readNodeMetaFields(raw: string | null | undefined): {
+  memoryTotalMb: number | null;
+  readOnlyRoots: string[];
+} {
+  const meta = parseNodeMetaJson(raw);
+  const memoryTotalMb =
+    typeof meta.memoryTotalMb === "number" &&
+    Number.isFinite(meta.memoryTotalMb) &&
+    meta.memoryTotalMb >= 0
+      ? meta.memoryTotalMb
+      : null;
+  const readOnlyRoots = Array.isArray(meta.readOnlyRoots)
+    ? meta.readOnlyRoots.filter(
+        (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+      )
+    : [];
+  return { memoryTotalMb, readOnlyRoots };
+}
+
 export class NodeService {
   constructor(
     private readonly ctx: OrchestratorContext,
@@ -41,9 +72,11 @@ export class NodeService {
     publicKey: string;
     capabilities: NodeCapabilities;
     allowedRoots?: string[];
+    readOnlyRoots?: string[];
     status?: "online" | "offline" | "draining";
     cpuLoadPct?: number | null;
     memoryUsedMb?: number | null;
+    memoryTotalMb?: number | null;
     agentVersion?: string | null;
   }): NodeRecord {
     const now = Date.now();
@@ -57,17 +90,34 @@ export class NodeService {
       typeof params.memoryUsedMb === "number" && Number.isFinite(params.memoryUsedMb)
         ? Math.max(0, params.memoryUsedMb)
         : null;
+    const memoryTotalMb =
+      typeof params.memoryTotalMb === "number" && Number.isFinite(params.memoryTotalMb)
+        ? Math.max(0, params.memoryTotalMb)
+        : null;
     const agentVersion =
       typeof params.agentVersion === "string" && params.agentVersion.trim().length > 0
         ? params.agentVersion.trim().slice(0, 64)
         : null;
+    const existingMetaRow = this.ctx.coreDb.db
+      .prepare("SELECT meta_json FROM nodes WHERE id = ?")
+      .get(params.id) as { meta_json?: string } | undefined;
+    const nextMeta = parseNodeMetaJson(existingMetaRow?.meta_json);
+    if (memoryTotalMb !== null) {
+      nextMeta.memoryTotalMb = memoryTotalMb;
+    }
+    if (params.readOnlyRoots !== undefined) {
+      nextMeta.readOnlyRoots = params.readOnlyRoots
+        .map((r) => r.trim())
+        .filter((r) => r.length > 0);
+    }
+    const metaJson = JSON.stringify(nextMeta);
     this.ctx.coreDb.db
       .prepare(
         `INSERT INTO nodes (
            id, name, platform, arch, public_key, status, capabilities, allowed_roots,
            last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}')
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            platform = excluded.platform,
@@ -80,7 +130,8 @@ export class NodeService {
            cpu_load_pct = COALESCE(excluded.cpu_load_pct, nodes.cpu_load_pct),
            memory_used_mb = COALESCE(excluded.memory_used_mb, nodes.memory_used_mb),
            agent_version = COALESCE(excluded.agent_version, nodes.agent_version),
-           offline_dismissed_at = CASE WHEN excluded.status = 'online' THEN NULL ELSE nodes.offline_dismissed_at END`,
+           offline_dismissed_at = CASE WHEN excluded.status = 'online' THEN NULL ELSE nodes.offline_dismissed_at END,
+           meta_json = excluded.meta_json`,
       )
       .run(
         params.id,
@@ -95,8 +146,8 @@ export class NodeService {
         cpuLoadPct,
         memoryUsedMb,
         agentVersion,
+        metaJson,
       );
-    this.ctx.recordSyncChangeInTx("node", params.id, "upsert", now);
     return this.getNode(params.id)!;
   }
 
@@ -104,7 +155,7 @@ export class NodeService {
     const row = this.ctx.coreDb.db
       .prepare(
         `SELECT id, name, platform, arch, public_key, status, capabilities, allowed_roots,
-                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at
+                last_heartbeat, cpu_load_pct, memory_used_mb, agent_version, offline_dismissed_at, meta_json
          FROM nodes WHERE id = ?`,
       )
       .get(nodeId) as
@@ -122,9 +173,11 @@ export class NodeService {
           memory_used_mb: number | null;
           agent_version: string | null;
           offline_dismissed_at: number | null;
+          meta_json?: string | null;
         }
       | undefined;
     if (!row) return null;
+    const metaFields = readNodeMetaFields(row.meta_json);
     return {
       id: row.id,
       name: row.name,
@@ -134,10 +187,12 @@ export class NodeService {
       status: row.status,
       capabilities: JSON.parse(row.capabilities) as NodeCapabilities,
       allowedRoots: JSON.parse(row.allowed_roots) as string[],
+      readOnlyRoots: metaFields.readOnlyRoots,
       lastHeartbeat: row.last_heartbeat,
       cpuLoadPct: row.cpu_load_pct !== null && row.cpu_load_pct !== undefined ? Number(row.cpu_load_pct) : null,
       memoryUsedMb:
         row.memory_used_mb !== null && row.memory_used_mb !== undefined ? Number(row.memory_used_mb) : null,
+      memoryTotalMb: metaFields.memoryTotalMb,
       agentVersion: row.agent_version ?? null,
       offlineDismissedAt:
         row.offline_dismissed_at !== null && row.offline_dismissed_at !== undefined
@@ -181,17 +236,13 @@ export class NodeService {
     this.ctx.coreDb.db
       .prepare("UPDATE nodes SET offline_dismissed_at = ? WHERE id = ?")
       .run(now, nodeId);
-    this.ctx.recordSyncChangeInTx("node", nodeId, "upsert", now);
     return { nodeId: existing.id, dismissedAt: now };
   }
 
   public markNodeOffline(nodeId: string): void {
-    const info = this.ctx.coreDb.db
+    this.ctx.coreDb.db
       .prepare("UPDATE nodes SET status = 'offline' WHERE id = ?")
       .run(nodeId);
-    if (Number(info.changes ?? 0) > 0) {
-      this.ctx.recordSyncChangeInTx("node", nodeId, "upsert");
-    }
   }
 
   public touchNodeHeartbeat(
@@ -214,10 +265,38 @@ export class NodeService {
       typeof telemetry?.memoryUsedMb === "number" && Number.isFinite(telemetry.memoryUsedMb)
         ? Math.max(0, telemetry.memoryUsedMb)
         : null;
+    const memoryTotalMb =
+      typeof telemetry?.memoryTotalMb === "number" && Number.isFinite(telemetry.memoryTotalMb)
+        ? Math.max(0, telemetry.memoryTotalMb)
+        : null;
     const agentVersion =
       typeof telemetry?.agentVersion === "string" && telemetry.agentVersion.trim().length > 0
         ? telemetry.agentVersion.trim().slice(0, 64)
         : null;
+
+    if (memoryTotalMb !== null) {
+      const existingMetaRow = this.ctx.coreDb.db
+        .prepare("SELECT meta_json FROM nodes WHERE id = ?")
+        .get(nodeId) as { meta_json?: string } | undefined;
+      if (existingMetaRow) {
+        const nextMeta = parseNodeMetaJson(existingMetaRow.meta_json);
+        nextMeta.memoryTotalMb = memoryTotalMb;
+        this.ctx.coreDb.db
+          .prepare(
+            `UPDATE nodes SET
+               status = 'online',
+               last_heartbeat = ?,
+               cpu_load_pct = COALESCE(?, cpu_load_pct),
+               memory_used_mb = COALESCE(?, memory_used_mb),
+               agent_version = COALESCE(?, agent_version),
+               offline_dismissed_at = NULL,
+               meta_json = ?
+             WHERE id = ?`,
+          )
+          .run(now, cpuLoadPct, memoryUsedMb, agentVersion, JSON.stringify(nextMeta), nodeId);
+        return;
+      }
+    }
 
     this.ctx.coreDb.db
       .prepare(
@@ -344,7 +423,6 @@ export class NodeService {
       this.ctx.coreDb.db.prepare("DELETE FROM browser_profiles_meta WHERE node_id = ?").run(nodeId);
       this.ctx.coreDb.db.prepare("DELETE FROM worktrees WHERE node_id = ?").run(nodeId);
       this.ctx.coreDb.db.prepare("DELETE FROM nodes WHERE id = ?").run(nodeId);
-      this.ctx.recordSyncChangeInTx("node", nodeId, "delete", now);
     });
 
     return {
@@ -400,7 +478,6 @@ export class NodeService {
       this.ctx.coreDb.db
         .prepare("UPDATE nodes SET status = 'online', last_heartbeat = ? WHERE id = ?")
         .run(now, nodeId);
-      this.ctx.recordSyncChangeInTx("node", nodeId, "upsert", now);
 
       const inflightJobs = this.ctx.coreDb.db
         .prepare(

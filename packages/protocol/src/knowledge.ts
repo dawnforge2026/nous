@@ -68,6 +68,12 @@ export const McpServerConfigSchema = z.discriminatedUnion("type", [
     headers: z.array(McpHttpHeaderSchema).default([]),
   }),
   z.object({
+    type: z.literal("sse"),
+    name: z.string().min(1),
+    url: z.string().url(),
+    headers: z.array(McpHttpHeaderSchema).default([]),
+  }),
+  z.object({
     type: z.literal("stdio"),
     name: z.string().min(1),
     command: z.string().min(1),
@@ -76,6 +82,257 @@ export const McpServerConfigSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+
+export const RESERVED_MCP_SERVER_NAMES = ["nous-hub"] as const;
+
+export const MASKED_MCP_SECRET_VALUE = "••••••••";
+
+const SENSITIVE_MCP_KEY_REGEX =
+  /token|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth|password|passwd|cookie|credential|bearer|session[-_]?id|signing/i;
+
+export function isReservedMcpServerName(name: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  return (RESERVED_MCP_SERVER_NAMES as readonly string[]).includes(normalized);
+}
+
+export function isSensitiveMcpKey(key: string): boolean {
+  return SENSITIVE_MCP_KEY_REGEX.test(key.trim());
+}
+
+const BLOCKED_METADATA_HOSTNAMES = new Set([
+  "metadata.google.internal",
+  "metadata.goog",
+  "metadata",
+  "instance-data",
+  "instance-data.ec2.internal",
+  "metadata.azure.internal",
+  "metadata.tencentyun.com",
+]);
+
+/**
+ * Checks whether an IPv4/IPv6 literal is a cloud-metadata, link-local, or unspecified address
+ * that must never be contacted by MCP HTTP/SSE endpoints (SSRF guard).
+ */
+export function isBlockedMcpIpAddress(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (!ip) return true;
+
+  // Unspecified
+  if (ip === "0.0.0.0" || ip === "::" || ip === "0:0:0:0:0:0:0:0") return true;
+
+  // IPv4 dotted-quad check
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    // 169.254.0.0/16 (link-local & AWS/GCP/Azure IMDS 169.254.169.254 / ECS 169.254.170.2)
+    if (a === 169 && b === 254) return true;
+    // Alibaba Cloud metadata endpoint 100.100.100.200
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    // 0.0.0.0/8 ("this host")
+    if (a === 0) return true;
+    return false;
+  }
+
+  // IPv4-mapped IPv6 in dotted form (e.g. ::ffff:169.254.169.254)
+  const v4MappedDotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(ip);
+  if (v4MappedDotted?.[1]) {
+    return isBlockedMcpIpAddress(v4MappedDotted[1]);
+  }
+
+  // IPv4-mapped IPv6 in hex form (Node URL normalizes ::ffff:169.254.169.254 -> ::ffff:a9fe:a9fe)
+  const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+  if (v4MappedHex?.[1] && v4MappedHex?.[2]) {
+    const hi = parseInt(v4MappedHex[1], 16);
+    const lo = parseInt(v4MappedHex[2], 16);
+    const reconstructed = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedMcpIpAddress(reconstructed);
+  }
+
+  // Link-local IPv6 fe80::/10 (fe80..febf)
+  if (/^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+
+  // AWS IPv6 IMDS fd00:ec2::254 (compact or expanded)
+  if (ip === "fd00:ec2::254" || ip === "fd00:0ec2:0000:0000:0000:0000:0000:0254") return true;
+
+  return false;
+}
+
+/**
+ * Validates an HTTP/SSE external MCP server URL against scheme and cloud-metadata/link-local SSRF.
+ * Allows http(s) endpoints including localhost/LAN for self-hosted MCP servers.
+ */
+export function validateMcpServerUrl(urlStr: string): { ok: true; url: URL } | { ok: false; error: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr.trim());
+  } catch {
+    return { ok: false, error: `Invalid MCP server URL: "${urlStr}"` };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      error: `Unsupported MCP URL protocol "${parsed.protocol}": only http:// and https:// are allowed`,
+    };
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!hostname) {
+    return { ok: false, error: "MCP server URL must specify a non-empty hostname" };
+  }
+  if (BLOCKED_METADATA_HOSTNAMES.has(hostname) || hostname.endsWith(".metadata.google.internal")) {
+    return {
+      ok: false,
+      error: `Blocked cloud metadata hostname in MCP URL: "${hostname}"`,
+    };
+  }
+  if (isBlockedMcpIpAddress(hostname)) {
+    return {
+      ok: false,
+      error: `Blocked link-local or cloud metadata IP in MCP URL: "${hostname}"`,
+    };
+  }
+  return { ok: true, url: parsed };
+}
+
+const UNSAFE_STDIO_COMMAND_REGEX = /[;&|`$()<>\r\n\0]/;
+
+/**
+ * Validates a stdio MCP executable command string against shell metacharacter injection.
+ */
+export function validateStdioMcpCommand(command: string): { ok: true; command: string } | { ok: false; error: string } {
+  const trimmed = command.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Stdio MCP command must not be empty" };
+  }
+  if (UNSAFE_STDIO_COMMAND_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      error: `Unsafe shell metacharacters detected in stdio MCP command: "${trimmed}"`,
+    };
+  }
+  if (trimmed.startsWith("-")) {
+    return {
+      ok: false,
+      error: `Stdio MCP command must be an executable name or path, not a flag: "${trimmed}"`,
+    };
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      ok: false,
+      error: `Stdio MCP command must be a single executable without embedded spaces (put arguments in args[]): "${trimmed}"`,
+    };
+  }
+  return { ok: true, command: trimmed };
+}
+
+export type SanitizedMcpServerConfig =
+  | {
+      type: "http" | "sse";
+      name: string;
+      url: string;
+      headers: McpHttpHeader[];
+      maskedHeaderKeys: string[];
+    }
+  | {
+      type: "stdio";
+      name: string;
+      command: string;
+      args: string[];
+      env: McpHttpHeader[];
+      maskedEnvKeys: string[];
+    };
+
+/**
+ * Pure helper that masks sensitive MCP `env` / `headers` values while preserving non-sensitive
+ * keys and returning `maskedEnvKeys` / `maskedHeaderKeys` for safe UI display.
+ */
+export function maskMcpServerSecrets(server: McpServerConfig): SanitizedMcpServerConfig {
+  if (server.type === "http" || server.type === "sse") {
+    const maskedHeaderKeys: string[] = [];
+    const headers = server.headers.map((entry) => {
+      if (isSensitiveMcpKey(entry.name) && entry.value.length > 0) {
+        maskedHeaderKeys.push(entry.name);
+        return { name: entry.name, value: MASKED_MCP_SECRET_VALUE };
+      }
+      return { name: entry.name, value: entry.value };
+    });
+    return {
+      type: server.type,
+      name: server.name,
+      url: server.url,
+      headers,
+      maskedHeaderKeys,
+    };
+  }
+  const maskedEnvKeys: string[] = [];
+  const env = server.env.map((entry) => {
+    if (isSensitiveMcpKey(entry.name) && entry.value.length > 0) {
+      maskedEnvKeys.push(entry.name);
+      return { name: entry.name, value: MASKED_MCP_SECRET_VALUE };
+    }
+    return { name: entry.name, value: entry.value };
+  });
+  return {
+    type: "stdio",
+    name: server.name,
+    command: server.command,
+    args: [...server.args],
+    env,
+    maskedEnvKeys,
+  };
+}
+
+export const McpServerProbeRequestSchema = z.union([
+  z.object({
+    server: McpServerConfigSchema,
+  }),
+  z.object({
+    serverName: z.string().trim().min(1),
+  }),
+]);
+export type McpServerProbeRequest = z.infer<typeof McpServerProbeRequestSchema>;
+
+export const McpServerProbeResultSchema = z.object({
+  ok: z.boolean(),
+  type: z.enum(["http", "sse", "stdio"]),
+  name: z.string().min(1),
+  latencyMs: z.number().nonnegative(),
+  statusCode: z.number().int().optional(),
+  resolvedPath: z.string().optional(),
+  message: z.string(),
+});
+export type McpServerProbeResult = z.infer<typeof McpServerProbeResultSchema>;
+
+export const CronSchedulePreviewSchema = z.object({
+  valid: z.boolean(),
+  error: z.string().optional(),
+  timezone: z.string(),
+  nextRunAtMs: z.array(z.number().int()),
+  nextRunIso: z.array(z.string()),
+});
+export type CronSchedulePreview = z.infer<typeof CronSchedulePreviewSchema>;
+
+export const CronRunHistoryItemSchema = z.object({
+  jobId: z.string().min(1),
+  runId: z.string().min(1),
+  sessionId: z.string().min(1),
+  state: z.string().min(1),
+  createdAt: z.number().int(),
+  startedAt: z.number().int().nullable(),
+  finishedAt: z.number().int().nullable(),
+  durationMs: z.number().int().nonnegative().nullable(),
+  errorText: z.string().nullable(),
+});
+export type CronRunHistoryItem = z.infer<typeof CronRunHistoryItemSchema>;
+
+export const CronRunsResponseSchema = z.object({
+  cronJobId: z.string().min(1),
+  runs: z.array(CronRunHistoryItemSchema),
+});
+export type CronRunsResponse = z.infer<typeof CronRunsResponseSchema>;
 
 export const MCP_TOOL_GROUPS = [
   "core",
@@ -284,5 +541,190 @@ export const KnowledgeFileWriteResultSchema = z.object({
   changed: z.boolean(),
 });
 export type KnowledgeFileWriteResult = z.infer<typeof KnowledgeFileWriteResultSchema>;
+
+export const TEMPLATE_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const TEMPLATE_VARIABLE_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+
+export const PROMPT_TEMPLATE_CATEGORIES = [
+  "engineering",
+  "review",
+  "ops",
+  "planning",
+  "custom",
+] as const;
+
+export const PromptTemplateCategorySchema = z.enum(PROMPT_TEMPLATE_CATEGORIES);
+export type PromptTemplateCategory = z.infer<typeof PromptTemplateCategorySchema>;
+
+export const PromptTemplateSourceSchema = z.enum(["builtin", "global", "bot"]);
+export type PromptTemplateSource = z.infer<typeof PromptTemplateSourceSchema>;
+
+export const PromptTemplateScopeSchema = z.enum(["global", "bot"]);
+export type PromptTemplateScope = z.infer<typeof PromptTemplateScopeSchema>;
+
+export const PromptTemplateVariableSchema = z.object({
+  name: z.string().regex(TEMPLATE_VARIABLE_NAME_REGEX),
+  label: z.string().min(1).max(120).optional(),
+  defaultValue: z.string().max(2000).optional(),
+  required: z.boolean().optional(),
+});
+export type PromptTemplateVariable = z.infer<typeof PromptTemplateVariableSchema>;
+
+export const PromptTemplateSchema = z.object({
+  name: z.string().regex(TEMPLATE_SLUG_REGEX),
+  title: z.string().min(1).max(120),
+  description: z.string().max(400).default(""),
+  category: PromptTemplateCategorySchema.default("custom"),
+  variables: z.array(PromptTemplateVariableSchema).default([]),
+  defaultBotSlug: z.string().regex(TEMPLATE_SLUG_REGEX).optional(),
+  body: z.string(),
+  source: PromptTemplateSourceSchema,
+  path: z.string().min(1).optional(),
+  overridesBuiltin: z.boolean().optional(),
+});
+export type PromptTemplate = z.infer<typeof PromptTemplateSchema>;
+
+export const PromptTemplateUpsertInputSchema = z.object({
+  name: z.string().regex(TEMPLATE_SLUG_REGEX),
+  title: z.string().min(1).max(120),
+  description: z.string().max(400).optional().default(""),
+  category: PromptTemplateCategorySchema.optional().default("custom"),
+  variables: z.array(PromptTemplateVariableSchema).optional(),
+  defaultBotSlug: z.string().regex(TEMPLATE_SLUG_REGEX).optional(),
+  body: z.string().min(1),
+  scope: PromptTemplateScopeSchema.optional().default("global"),
+  botId: z.string().min(1).optional(),
+  commitMessage: z.string().max(200).optional(),
+});
+export type PromptTemplateUpsertInput = z.infer<typeof PromptTemplateUpsertInputSchema>;
+
+export const PromptTemplateRenderResultSchema = z.object({
+  rendered: z.string(),
+  missingRequired: z.array(z.string()),
+});
+export type PromptTemplateRenderResult = z.infer<typeof PromptTemplateRenderResultSchema>;
+
+export const KNOWLEDGE_COMMIT_SHA_REGEX = /^[0-9a-fA-F]{7,40}$/;
+
+export const KnowledgeHistoryEntrySchema = z.object({
+  sha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  shortSha: z.string().min(7),
+  message: z.string(),
+  authorName: z.string(),
+  authoredAtMs: z.number().int().nonnegative(),
+  filesChanged: z.array(z.string()),
+});
+export type KnowledgeHistoryEntry = z.infer<typeof KnowledgeHistoryEntrySchema>;
+
+export const KnowledgeHistoryResponseSchema = z.object({
+  commits: z.array(KnowledgeHistoryEntrySchema),
+});
+export type KnowledgeHistoryResponse = z.infer<typeof KnowledgeHistoryResponseSchema>;
+
+export const KnowledgeCommitDiffSchema = z.object({
+  sha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  shortSha: z.string().min(7),
+  message: z.string(),
+  authorName: z.string(),
+  authoredAtMs: z.number().int().nonnegative(),
+  diff: z.string(),
+  filesChanged: z.array(z.string()),
+  truncated: z.boolean().optional(),
+});
+export type KnowledgeCommitDiff = z.infer<typeof KnowledgeCommitDiffSchema>;
+
+export const KnowledgeRevertInputSchema = z
+  .object({
+    sha: z.string().min(1).optional(),
+    commitOid: z.string().min(1).optional(),
+    authorName: z.string().trim().min(1).max(120).optional(),
+  })
+  .refine((v) => Boolean((v.sha ?? v.commitOid)?.trim()), {
+    message: "sha (or commitOid) is required",
+  });
+export type KnowledgeRevertInput = z.infer<typeof KnowledgeRevertInputSchema>;
+
+export const KnowledgeRevertResultSchema = z.object({
+  ok: z.literal(true),
+  revertedSha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  newCommitSha: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  commitOid: z.string().regex(KNOWLEDGE_COMMIT_SHA_REGEX),
+  message: z.string(),
+});
+export type KnowledgeRevertResult = z.infer<typeof KnowledgeRevertResultSchema>;
+
+export const KnowledgeInvalidSkillDiagnosticSchema = z.object({
+  scope: z.string().min(1),
+  path: z.string().min(1),
+  errorCode: z.string().min(1),
+  message: z.string().min(1),
+});
+export type KnowledgeInvalidSkillDiagnostic = z.infer<
+  typeof KnowledgeInvalidSkillDiagnosticSchema
+>;
+
+export const KnowledgeShadowedSkillDiagnosticSchema = z.object({
+  name: z.string().min(1),
+  winnerScope: z.string().min(1),
+  shadowedScope: z.string().min(1),
+});
+export type KnowledgeShadowedSkillDiagnostic = z.infer<
+  typeof KnowledgeShadowedSkillDiagnosticSchema
+>;
+
+export const KnowledgeStaleInvariantDiagnosticSchema = z.object({
+  scope: z.string().min(1),
+  id: z.string().min(1),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  ageDays: z.number().int().nonnegative(),
+  text: z.string(),
+});
+export type KnowledgeStaleInvariantDiagnostic = z.infer<
+  typeof KnowledgeStaleInvariantDiagnosticSchema
+>;
+
+export const KnowledgeDiagnosticsResultSchema = z.object({
+  invalidSkills: z.array(KnowledgeInvalidSkillDiagnosticSchema),
+  shadowedSkills: z.array(KnowledgeShadowedSkillDiagnosticSchema),
+  staleInvariants: z.array(KnowledgeStaleInvariantDiagnosticSchema),
+  totalSkills: z.number().int().nonnegative(),
+  totalInvariants: z.number().int().nonnegative(),
+  healthy: z.boolean(),
+  staleInvariantDays: z.number().int().positive().optional(),
+  checkedAt: z.number().int().positive().optional(),
+  staleDaysThreshold: z.number().int().positive().optional(),
+  ok: z.boolean().optional(),
+  summary: z
+    .object({
+      invalidSkillsCount: z.number().int().nonnegative(),
+      shadowedSkillsCount: z.number().int().nonnegative(),
+      staleInvariantsCount: z.number().int().nonnegative(),
+    })
+    .optional(),
+});
+export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
+export const KnowledgeDiagnosticsResponseSchema = KnowledgeDiagnosticsResultSchema;
+export type KnowledgeDiagnosticsResponse = KnowledgeDiagnosticsResult;
+
+export const KnowledgeVerifyInvariantInputSchema = z.object({
+  scope: z.string().trim().min(1),
+  invariantId: z.string().trim().min(1),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD")
+    .optional(),
+});
+export type KnowledgeVerifyInvariantInput = z.infer<typeof KnowledgeVerifyInvariantInputSchema>;
+
+export const KnowledgeVerifyInvariantResultSchema = z.object({
+  ok: z.literal(true),
+  scope: z.string().min(1),
+  invariantId: z.string().min(1),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  path: z.string().min(1),
+  commitOid: z.string().min(7),
+  changed: z.boolean(),
+});
+export type KnowledgeVerifyInvariantResult = z.infer<typeof KnowledgeVerifyInvariantResultSchema>;
 
 

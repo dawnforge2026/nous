@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import * as Tabs from "@radix-ui/react-tabs";
 import { toast } from "sonner";
 import {
@@ -9,26 +10,34 @@ import {
   Bot,
   Check,
   Clock,
+  DollarSign,
+  Download,
   Globe,
   Pause,
   Play,
+  Plus,
   RefreshCw,
-  Rocket,
   Search,
   Server,
+  ShieldAlert,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
   X,
 } from "lucide-react";
 import {
+  createCostBudget,
+  deleteCostBudget,
   distillSessionTrajectory,
+  fetchCostBudgetsStatus,
   fetchObservatory,
   fetchObservatoryAnomalies,
   formatDraftReviewFeedback,
   formatPlatformShort,
   hubFetch,
   scanObservatoryAnomalies,
+  updateCostBudget,
   updateObservatoryAnomalyStatus,
   type AgentAnomalyKind,
   type AgentAnomalyRecord,
@@ -36,6 +45,10 @@ import {
   type AgentAnomalyStatus,
   type AgentAnomalySummary,
   type BotSummary,
+  type CostBudgetAction,
+  type CostBudgetScopeType,
+  type CostBudgetStatusResponse,
+  type CostBudgetWindow,
   type CronJobRecord,
   type DraftReviewResponse,
   type ObservatoryBotUsage,
@@ -61,15 +74,218 @@ import {
   sanitizeSessionTitle,
 } from "../lib/rollover-chains.js";
 import "../styles/views-v2.css";
-import { useConfirm } from "../components/ConfirmDialog.js";
+import { CronStudioPanel } from "../components/CronStudioPanel.js";
+import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { MarkdownRenderer } from "../components/MarkdownRenderer.js";
 import { describeCronExpression } from "./BotHubView.js";
 
-type ObservatorySubTab = "usage" | "anomalies" | "cron" | "drafts";
+type ObservatorySubTab = "usage" | "anomalies" | "federation" | "cron" | "drafts";
 export type ObservatoryWindowRange = Extract<ObservatoryRange, "today" | "7d" | "30d">;
 export type DailyChartMode = "net" | "gross";
 export type ObservatoryRecentRunFilter = "all" | "delegation" | "rollover" | "abnormal";
 export type CronScopeFilter = "recurring" | "once" | "all";
+
+export interface ObservatoryPricingRates {
+  uncachedInputPerMillionUsd: number;
+  cachedInputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
+export const OBSERVATORY_PRICING_RATES_STORAGE_KEY = "nous.observatory.pricingRates.v1";
+
+export const DEFAULT_OBSERVATORY_PRICING_RATES: Readonly<ObservatoryPricingRates> = Object.freeze({
+  uncachedInputPerMillionUsd: 3.0,
+  cachedInputPerMillionUsd: 0.3,
+  outputPerMillionUsd: 15.0,
+});
+
+function sanitizeRateValue(val: unknown, fallback: number): number {
+  const num = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  return Number(num.toFixed(4));
+}
+
+export function loadObservatoryPricingRates(): ObservatoryPricingRates {
+  if (typeof localStorage === "undefined") {
+    return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
+  }
+  try {
+    const raw = localStorage.getItem(OBSERVATORY_PRICING_RATES_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
+    const parsed = JSON.parse(raw) as Partial<ObservatoryPricingRates>;
+    return {
+      uncachedInputPerMillionUsd: sanitizeRateValue(
+        parsed.uncachedInputPerMillionUsd,
+        DEFAULT_OBSERVATORY_PRICING_RATES.uncachedInputPerMillionUsd,
+      ),
+      cachedInputPerMillionUsd: sanitizeRateValue(
+        parsed.cachedInputPerMillionUsd,
+        DEFAULT_OBSERVATORY_PRICING_RATES.cachedInputPerMillionUsd,
+      ),
+      outputPerMillionUsd: sanitizeRateValue(
+        parsed.outputPerMillionUsd,
+        DEFAULT_OBSERVATORY_PRICING_RATES.outputPerMillionUsd,
+      ),
+    };
+  } catch {
+    return { ...DEFAULT_OBSERVATORY_PRICING_RATES };
+  }
+}
+
+export function saveObservatoryPricingRates(rates: ObservatoryPricingRates): ObservatoryPricingRates {
+  const normalized: ObservatoryPricingRates = {
+    uncachedInputPerMillionUsd: sanitizeRateValue(
+      rates.uncachedInputPerMillionUsd,
+      DEFAULT_OBSERVATORY_PRICING_RATES.uncachedInputPerMillionUsd,
+    ),
+    cachedInputPerMillionUsd: sanitizeRateValue(
+      rates.cachedInputPerMillionUsd,
+      DEFAULT_OBSERVATORY_PRICING_RATES.cachedInputPerMillionUsd,
+    ),
+    outputPerMillionUsd: sanitizeRateValue(
+      rates.outputPerMillionUsd,
+      DEFAULT_OBSERVATORY_PRICING_RATES.outputPerMillionUsd,
+    ),
+  };
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(OBSERVATORY_PRICING_RATES_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore restricted storage
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Computes a client-side estimated USD spend from token counters and configurable $/1M token rates.
+ */
+export function estimateObservatoryUsdSpend(
+  tokens: { uncachedInput: number; cachedInput: number; output: number },
+  rates: ObservatoryPricingRates = DEFAULT_OBSERVATORY_PRICING_RATES,
+): number {
+  const uncached = Math.max(0, Number.isFinite(tokens.uncachedInput) ? tokens.uncachedInput : 0);
+  const cached = Math.max(0, Number.isFinite(tokens.cachedInput) ? tokens.cachedInput : 0);
+  const output = Math.max(0, Number.isFinite(tokens.output) ? tokens.output : 0);
+  const usd =
+    (uncached / 1_000_000) * Math.max(0, rates.uncachedInputPerMillionUsd) +
+    (cached / 1_000_000) * Math.max(0, rates.cachedInputPerMillionUsd) +
+    (output / 1_000_000) * Math.max(0, rates.outputPerMillionUsd);
+  return Number.isFinite(usd) ? usd : 0;
+}
+
+export function formatEstimatedUsd(usd: number): string {
+  const safe = Number.isFinite(usd) && usd > 0 ? usd : 0;
+  if (safe > 0 && safe < 0.01) {
+    return `~$${safe.toFixed(4)}`;
+  }
+  return `~$${safe.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+/**
+ * Pure RFC 4180 CSV field escaper with spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`).
+ */
+export function escapeCsvField(raw: string | number | null | undefined): string {
+  const str = raw === null || raw === undefined ? "" : String(raw);
+  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[,"\r\n]/.test(neutralized)) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
+/**
+ * Builds an RFC 4180 CSV export covering daily token usage & per-Bot breakdown with estimated USD spend.
+ */
+export function buildObservatoryUsageCsv(params: {
+  range: ObservatoryWindowRange;
+  dailyUsage: readonly ObservatoryDailyUsage[];
+  byBot: readonly ObservatoryBotUsage[];
+  rates?: ObservatoryPricingRates;
+}): string {
+  const rates = params.rates ?? DEFAULT_OBSERVATORY_PRICING_RATES;
+  const rows: string[] = [];
+  rows.push(
+    [
+      "section",
+      "range",
+      "date_or_bot",
+      "sessions",
+      "steps",
+      "uncached_input_tokens",
+      "cached_input_tokens",
+      "output_tokens",
+      "cache_hit_pct",
+      "estimated_usd",
+    ]
+      .map(escapeCsvField)
+      .join(","),
+  );
+
+  for (const d of params.dailyUsage) {
+    const uncached = Math.max(0, d.uncachedInput);
+    const cached = Math.max(0, d.cachedInput);
+    const output = Math.max(0, d.output);
+    const cachePct = computeCacheHitPercent(uncached + cached, cached);
+    const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
+    rows.push(
+      [
+        "daily",
+        params.range,
+        d.date,
+        d.sessions,
+        d.steps,
+        uncached,
+        cached,
+        output,
+        `${cachePct}%`,
+        estUsd.toFixed(4),
+      ]
+        .map(escapeCsvField)
+        .join(","),
+    );
+  }
+
+  for (const b of params.byBot) {
+    const uncached = Math.max(0, b.uncachedInput);
+    const cached = Math.max(0, b.cachedInput);
+    const output = Math.max(0, b.output);
+    const cachePct = formatRatioPercent(b.cacheHitRatio, b.grossInput, b.cachedInput);
+    const estUsd = estimateObservatoryUsdSpend({ uncachedInput: uncached, cachedInput: cached, output }, rates);
+    rows.push(
+      [
+        "bot",
+        params.range,
+        b.name,
+        b.sessionCount,
+        "",
+        uncached,
+        cached,
+        output,
+        `${cachePct}%`,
+        estUsd.toFixed(4),
+      ]
+        .map(escapeCsvField)
+        .join(","),
+    );
+  }
+
+  return rows.join("\r\n");
+}
+
+/**
+ * Pure guard avoiding redundant `range="7d"` fetch on initial mount when `overview` prop is already hydrated.
+ */
+export function shouldSkipInitialObservatoryFetch(params: {
+  range: ObservatoryWindowRange;
+  hasHydratedOverview: boolean;
+  hasFetchedForCurrentHub: boolean;
+}): boolean {
+  return params.range === "7d" && params.hasHydratedOverview && !params.hasFetchedForCurrentHub;
+}
 
 export function filterCronJobsByScope(
   jobs: readonly CronJobRecord[],
@@ -356,6 +572,8 @@ export interface ObservatoryViewProps {
   onOpenSession?: (sessionId: string) => void;
   /** Optional callback to open a session AND automatically reveal the RightInspector trace tab. */
   onOpenSessionWithTrace?: (sessionId: string) => void;
+  /** Optional initial sub-tab (defaults to "usage"). */
+  initialSubTab?: ObservatorySubTab;
   onRefresh: () => void;
 }
 
@@ -371,12 +589,12 @@ export function ObservatoryView({
   topBarLeftInset = 0,
   onOpenSession,
   onOpenSessionWithTrace,
+  initialSubTab = "usage",
   onRefresh,
 }: ObservatoryViewProps) {
-  const confirm = useConfirm();
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
 
-  const [subTab, setSubTab] = useState<ObservatorySubTab>("usage");
+  const [subTab, setSubTab] = useState<ObservatorySubTab>(initialSubTab);
   const [range, setRange] = useState<ObservatoryWindowRange>("7d");
   const [dailyMode, setDailyMode] = useState<DailyChartMode>("net");
   const [hoveredDay, setHoveredDay] = useState<ObservatoryDailyUsage | null>(null);
@@ -385,23 +603,25 @@ export function ObservatoryView({
 
   const [windowedOverview, setWindowedOverview] = useState<ObservatoryOverview | null>(null);
   const [loadingWindow, setLoadingWindow] = useState(false);
+  const [pricingRates, setPricingRates] = useState<ObservatoryPricingRates>(() =>
+    loadObservatoryPricingRates(),
+  );
+  const [rateDraft, setRateDraft] = useState<ObservatoryPricingRates>(() =>
+    loadObservatoryPricingRates(),
+  );
+  const [ratePopoverOpen, setRatePopoverOpen] = useState(false);
+  const fetchedForHubRef = useRef<{ hubUrl: string; fetched: boolean }>({
+    hubUrl,
+    fetched: false,
+  });
+  const overviewHydratedRef = useRef<boolean>(overview !== null);
+  overviewHydratedRef.current = overview !== null;
 
   const [compacting, setCompacting] = useState(false);
   const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
-  const [runningCronId, setRunningCronId] = useState<string | null>(null);
-  const [expandedCronPrompts, setExpandedCronPrompts] = useState<Record<string, boolean>>({});
-  const [cronScopeFilter, setCronScopeFilter] = useState<CronScopeFilter>("recurring");
 
   const recurringCrons = useMemo(() => filterCronJobsByScope(cronJobs, "recurring"), [cronJobs]);
   const activeOnceWakeups = useMemo(() => filterCronJobsByScope(cronJobs, "once"), [cronJobs]);
-  const filteredCronJobs = useMemo(
-    () => filterCronJobsByScope(cronJobs, cronScopeFilter),
-    [cronJobs, cronScopeFilter],
-  );
-  const sessionById = useMemo(
-    () => new Map((sessions ?? []).map((s) => [s.id, s])),
-    [sessions],
-  );
 
   // AgentOps Anomalies state
   const [anomalies, setAnomalies] = useState<AgentAnomalyRecord[]>([]);
@@ -413,6 +633,97 @@ export function ObservatoryView({
   const [anomalyStatusFilter, setAnomalyStatusFilter] = useState<AgentAnomalyStatus | "all">("open");
   const [anomalySeverityFilter, setAnomalySeverityFilter] = useState<AgentAnomalySeverity | "all">("all");
   const [anomalyKindFilter, setAnomalyKindFilter] = useState<AgentAnomalyKind | "all">("all");
+
+  // USD Cost Budgets state
+  const [budgetStatus, setBudgetStatus] = useState<CostBudgetStatusResponse | null>(null);
+  const [loadingBudgets, setLoadingBudgets] = useState(false);
+  const [showNewBudgetForm, setShowNewBudgetForm] = useState(false);
+  const [newBudgetScope, setNewBudgetScope] = useState<CostBudgetScopeType>("global");
+  const [newBudgetScopeId, setNewBudgetScopeId] = useState("");
+  const [newBudgetWindow, setNewBudgetWindow] = useState<CostBudgetWindow>("daily");
+  const [newBudgetSoftUsd, setNewBudgetSoftUsd] = useState("5");
+  const [newBudgetHardUsd, setNewBudgetHardUsd] = useState("20");
+  const [newBudgetAction, setNewBudgetAction] = useState<CostBudgetAction>("warn");
+  const [savingBudget, setSavingBudget] = useState(false);
+  const [busyBudgetId, setBusyBudgetId] = useState<string | null>(null);
+
+  const loadBudgets = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingBudgets(true);
+      try {
+        const res = await fetchCostBudgetsStatus(hubUrl, { signal });
+        if (!signal?.aborted) setBudgetStatus(res);
+      } catch {
+        // Non-fatal on older Hubs or aborted requests
+      } finally {
+        if (!signal?.aborted) setLoadingBudgets(false);
+      }
+    },
+    [hubUrl],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadBudgets(ctrl.signal);
+    return () => ctrl.abort();
+  }, [loadBudgets]);
+
+  const handleCreateBudget = async () => {
+    const soft = newBudgetSoftUsd.trim() ? Number(newBudgetSoftUsd) : null;
+    const hard = newBudgetHardUsd.trim() ? Number(newBudgetHardUsd) : null;
+    if ((soft === null || !Number.isFinite(soft)) && (hard === null || !Number.isFinite(hard))) {
+      toast.error("请至少填写一个有效的软预警或硬上限金额（USD）");
+      return;
+    }
+    if (newBudgetScope !== "global" && !newBudgetScopeId.trim()) {
+      toast.error("请选择预算作用对象");
+      return;
+    }
+    setSavingBudget(true);
+    try {
+      await createCostBudget(hubUrl, {
+        scopeType: newBudgetScope,
+        ...(newBudgetScope !== "global" ? { scopeId: newBudgetScopeId.trim() } : {}),
+        window: newBudgetWindow,
+        ...(soft !== null && Number.isFinite(soft) ? { softWarnUsd: soft } : {}),
+        ...(hard !== null && Number.isFinite(hard) ? { hardLimitUsd: hard } : {}),
+        action: newBudgetAction,
+        enabled: true,
+      });
+      toast.success("已创建 USD 费用预算守卫");
+      setShowNewBudgetForm(false);
+      await loadBudgets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "创建预算失败");
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const handleToggleBudget = async (budgetId: string, enabled: boolean) => {
+    setBusyBudgetId(budgetId);
+    try {
+      await updateCostBudget(hubUrl, budgetId, { enabled });
+      await loadBudgets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新预算状态失败");
+    } finally {
+      setBusyBudgetId(null);
+    }
+  };
+
+  const handleDeleteBudget = async (budgetId: string) => {
+    setBusyBudgetId(budgetId);
+    try {
+      await deleteCostBudget(hubUrl, budgetId);
+      toast.success("已删除预算规则");
+      await loadBudgets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除预算失败");
+    } finally {
+      setBusyBudgetId(null);
+    }
+  };
 
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
 
@@ -447,13 +758,15 @@ export function ObservatoryView({
   );
 
   useEffect(() => {
+    if (subTab !== "anomalies") return;
     const ctrl = new AbortController();
     void loadAnomalies(ctrl.signal);
     return () => ctrl.abort();
-  }, [loadAnomalies]);
+  }, [subTab, loadAnomalies]);
 
   const loadWindowedOverview = useCallback(
     async (signal?: AbortSignal) => {
+      fetchedForHubRef.current = { hubUrl, fetched: true };
       setLoadingWindow(true);
       try {
         const res = await fetchObservatory(hubUrl, { range, signal });
@@ -474,17 +787,33 @@ export function ObservatoryView({
   );
 
   useEffect(() => {
-    const ctrl = new AbortController();
+    if (fetchedForHubRef.current.hubUrl !== hubUrl) {
+      fetchedForHubRef.current = { hubUrl, fetched: false };
+      setWindowedOverview(null);
+    }
     setHoveredDay(null);
+    if (
+      shouldSkipInitialObservatoryFetch({
+        range,
+        hasHydratedOverview: overviewHydratedRef.current,
+        hasFetchedForCurrentHub: fetchedForHubRef.current.fetched,
+      })
+    ) {
+      return;
+    }
+    const ctrl = new AbortController();
     void loadWindowedOverview(ctrl.signal);
     return () => ctrl.abort();
-  }, [loadWindowedOverview]);
+  }, [hubUrl, range, loadWindowedOverview]);
 
   const activeOverview = windowedOverview ?? overview;
 
   async function handleManualRefresh() {
     onRefresh();
-    await Promise.all([loadWindowedOverview(), loadAnomalies()]);
+    await Promise.all([
+      loadWindowedOverview(),
+      ...(subTab === "anomalies" ? [loadAnomalies()] : []),
+    ]);
   }
 
   async function handleScanAnomalies() {
@@ -592,61 +921,6 @@ export function ObservatoryView({
     }
   }
 
-  async function handleToggleCron(job: CronJobRecord) {
-    try {
-      await hubFetch(hubUrl, `/api/v1/cron/${encodeURIComponent(job.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ enabled: !job.enabled }),
-      });
-      toast.success(job.enabled ? "已暂停定时任务" : "已启用定时任务");
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "切换失败");
-    }
-  }
-
-  async function handleRunCronNow(job: CronJobRecord) {
-    setRunningCronId(job.id);
-    try {
-      const res = await hubFetch<{ ok?: boolean; sessionId?: string }>(
-        hubUrl,
-        `/api/v1/cron/${encodeURIComponent(job.id)}/run`,
-        { method: "POST" },
-      );
-      toast.success(`已触发定时任务「${job.name}」立即执行`);
-      onRefresh();
-      if (res.sessionId && onOpenSession) {
-        onOpenSession(res.sessionId);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "手动触发失败");
-    } finally {
-      setRunningCronId(null);
-    }
-  }
-
-  async function handleDeleteCron(job: CronJobRecord) {
-    const display = formatObservatoryCronDisplay(job);
-    const ok = await confirm({
-      title: job.scheduleMode === "once" ? `取消定时唤醒 "${job.name}"？` : `删除定时任务 "${job.name}"？`,
-      description:
-        job.scheduleMode === "once"
-          ? "取消后该一次性唤醒不会再自动触发。"
-          : "删除后将不再按计划自动调度执行。",
-      detail: display.specBadge ? `${display.specBadge} · ${display.scheduleBadge}` : display.scheduleBadge,
-      confirmLabel: job.scheduleMode === "once" ? "确认取消" : "确认删除",
-      variant: "danger",
-    });
-    if (!ok) return;
-    try {
-      await hubFetch(hubUrl, `/api/v1/cron/${encodeURIComponent(job.id)}`, { method: "DELETE" });
-      toast.success("已删除定时任务");
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除失败");
-    }
-  }
-
   // Objective telemetry derived data
   const totalInput = activeOverview?.tokens.totalInput ?? 0;
   const totalCached = activeOverview?.tokens.totalCached ?? 0;
@@ -658,6 +932,36 @@ export function ObservatoryView({
   const safeCacheHitPct = activeOverview
     ? formatRatioPercent(activeOverview.tokens.cacheHitRatio, totalInput, totalCached)
     : 0;
+  const estimatedUsdSpend = useMemo(
+    () =>
+      estimateObservatoryUsdSpend(
+        { uncachedInput, cachedInput: totalCached, output: totalOutput },
+        pricingRates,
+      ),
+    [uncachedInput, totalCached, totalOutput, pricingRates],
+  );
+
+  const handleExportUsageCsv = useCallback(() => {
+    const csv = buildObservatoryUsageCsv({
+      range,
+      dailyUsage: activeOverview?.dailyUsage ?? [],
+      byBot: activeOverview?.byBot ?? [],
+      rates: pricingRates,
+    });
+    const blob = new Blob([`\uFEFF${csv}`], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `nous-observatory-usage-${range}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast.success("已导出用量统计 CSV");
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 4_000);
+    }
+  }, [range, activeOverview?.dailyUsage, activeOverview?.byBot, pricingRates]);
 
   const dailyUsage: ObservatoryDailyUsage[] = activeOverview?.dailyUsage ?? [];
   const byBot: ObservatoryBotUsage[] = activeOverview?.byBot ?? [];
@@ -857,6 +1161,13 @@ export function ObservatoryView({
                         : "ui-badge-warn",
                   },
                   {
+                    id: "federation",
+                    label: "跨 Hub 联邦",
+                    icon: Globe,
+                    badge: null,
+                    badgeClass: "ui-badge-info",
+                  },
+                  {
                     id: "cron",
                     label: `定时任务 (${recurringCrons.length})`,
                     icon: Clock,
@@ -878,6 +1189,7 @@ export function ObservatoryView({
                   <Tabs.Trigger
                     key={item.id}
                     value={item.id}
+                    data-testid={`observatory-tab-${item.id}`}
                     className="nous-touch-target"
                     style={{
                       border: "none",
@@ -933,31 +1245,44 @@ export function ObservatoryView({
                 <section className="v2-obs-card">
                   <div className="v2-obs-card-head">
                     <h2 className="v2-obs-card-title">Token 用量与缓存结构</h2>
-                    <div
-                      className="nous-segmented"
-                      role="radiogroup"
-                      aria-label="按天柱状图口径切换"
-                    >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <button
                         type="button"
-                        role="radio"
-                        aria-checked={dailyMode === "net"}
-                        className="nous-segmented-item"
-                        data-active={dailyMode === "net"}
-                        onClick={() => setDailyMode("net")}
+                        data-testid="observatory-export-csv-btn"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        onClick={handleExportUsageCsv}
+                        disabled={dailyUsage.length === 0 && byBot.length === 0}
+                        title="导出按日及按 Bot 用量明细（RFC 4180 CSV）"
                       >
-                        净新增 / 输出
+                        <Download size={12} />
+                        <span>导出 CSV</span>
                       </button>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={dailyMode === "gross"}
-                        className="nous-segmented-item"
-                        data-active={dailyMode === "gross"}
-                        onClick={() => setDailyMode("gross")}
+                      <div
+                        className="nous-segmented"
+                        role="radiogroup"
+                        aria-label="按天柱状图口径切换"
                       >
-                        含缓存总量
-                      </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={dailyMode === "net"}
+                          className="nous-segmented-item"
+                          data-active={dailyMode === "net"}
+                          onClick={() => setDailyMode("net")}
+                        >
+                          净新增 / 输出
+                        </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={dailyMode === "gross"}
+                          className="nous-segmented-item"
+                          data-active={dailyMode === "gross"}
+                          onClick={() => setDailyMode("gross")}
+                        >
+                          含缓存总量
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -980,8 +1305,11 @@ export function ObservatoryView({
                         accent: "var(--text-primary)",
                       },
                       {
-                        label: "总输入含缓存",
-                        value: formatTokenCompact(totalInput),
+                        label: "预估费用 (USD)",
+                        value:
+                          typeof activeOverview?.tokens.estimatedCostUsd === "number"
+                            ? `$${activeOverview.tokens.estimatedCostUsd.toFixed(4)}`
+                            : "--",
                         accent: "var(--text-secondary)",
                       },
                     ].map((metric) => (
@@ -992,6 +1320,145 @@ export function ObservatoryView({
                         </div>
                       </div>
                     ))}
+                    <div style={{ minWidth: 0 }} data-testid="observatory-usd-kpi">
+                      <div
+                        className="v2-obs-kpi-label"
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                      >
+                        <span>参考估算花费</span>
+                        <Popover.Root
+                          open={ratePopoverOpen}
+                          onOpenChange={(nextOpen) => {
+                            setRatePopoverOpen(nextOpen);
+                            if (nextOpen) setRateDraft(pricingRates);
+                          }}
+                        >
+                          <Popover.Trigger asChild>
+                            <button
+                              type="button"
+                              data-testid="observatory-pricing-config-btn"
+                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                              style={{ height: 18, width: 18, padding: 0 }}
+                              title="配置前端参考估算单价 ($ / 1M Tokens)"
+                              aria-label="配置参考估算单价"
+                            >
+                              <SlidersHorizontal size={11} />
+                            </button>
+                          </Popover.Trigger>
+                          <Popover.Portal>
+                            <Popover.Content
+                              align="end"
+                              sideOffset={6}
+                              style={{
+                                zIndex: 1200,
+                                width: 256,
+                                padding: 12,
+                                borderRadius: "var(--radius-md)",
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-strong)",
+                                boxShadow: "var(--shadow-md)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                                fontSize: 12,
+                              }}
+                            >
+                              <div style={{ fontWeight: 650 }}>参考估算单价 ($ / 1M Tokens)</div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                                仅用于前端按量估算，不代表实际账单结算金额。
+                              </div>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span>净新增输入</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min="0"
+                                  className="ui-input mono"
+                                  style={{ width: 88, height: 24, fontSize: 11.5 }}
+                                  value={rateDraft.uncachedInputPerMillionUsd}
+                                  onChange={(e) =>
+                                    setRateDraft((p) => ({
+                                      ...p,
+                                      uncachedInputPerMillionUsd: Number(e.target.value),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span>缓存读取</span>
+                                <input
+                                  type="number"
+                                  step="0.05"
+                                  min="0"
+                                  className="ui-input mono"
+                                  style={{ width: 88, height: 24, fontSize: 11.5 }}
+                                  value={rateDraft.cachedInputPerMillionUsd}
+                                  onChange={(e) =>
+                                    setRateDraft((p) => ({
+                                      ...p,
+                                      cachedInputPerMillionUsd: Number(e.target.value),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <span>模型输出</span>
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min="0"
+                                  className="ui-input mono"
+                                  style={{ width: 88, height: 24, fontSize: 11.5 }}
+                                  value={rateDraft.outputPerMillionUsd}
+                                  onChange={(e) =>
+                                    setRateDraft((p) => ({
+                                      ...p,
+                                      outputPerMillionUsd: Number(e.target.value),
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <div style={{ display: "flex", justifyContent: "space-between", gap: 6, marginTop: 4 }}>
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                                  onClick={() => {
+                                    const reset = saveObservatoryPricingRates({
+                                      ...DEFAULT_OBSERVATORY_PRICING_RATES,
+                                    });
+                                    setPricingRates(reset);
+                                    setRateDraft(reset);
+                                    setRatePopoverOpen(false);
+                                    toast.success("已恢复默认参考单价");
+                                  }}
+                                >
+                                  重置默认
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-primary ui-btn-xs"
+                                  onClick={() => {
+                                    const saved = saveObservatoryPricingRates(rateDraft);
+                                    setPricingRates(saved);
+                                    setRatePopoverOpen(false);
+                                    toast.success("已保存估算单价");
+                                  }}
+                                >
+                                  保存
+                                </button>
+                              </div>
+                            </Popover.Content>
+                          </Popover.Portal>
+                        </Popover.Root>
+                      </div>
+                      <div
+                        className="v2-obs-kpi-value mono"
+                        style={{ color: "var(--text-primary)" }}
+                        title={`客户端参考估算：净增 $${pricingRates.uncachedInputPerMillionUsd}/1M · 缓存 $${pricingRates.cachedInputPerMillionUsd}/1M · 输出 $${pricingRates.outputPerMillionUsd}/1M`}
+                      >
+                        {formatEstimatedUsd(estimatedUsdSpend)}
+                      </div>
+                    </div>
                   </div>
 
                   {/* Daily Stacked Bar Chart with Y-Axis Ticks, Dashed Gridlines & Rich Hover Tooltip */}
@@ -1064,13 +1531,14 @@ export function ObservatoryView({
                                   key={d.date}
                                   className="nous-obs-daily-col"
                                   tabIndex={0}
+                                  role="button"
+                                  aria-label={`${d.date}，净新增输入 ${formatTokenCompact(uncached)}，缓存读取 ${formatTokenCompact(cached)} (${dayCachePct}%)，模型输出 ${formatTokenCompact(output)}，共 ${d.steps} 步`}
                                   title={tooltip}
                                   onMouseEnter={() => setHoveredDay(d)}
                                   onMouseLeave={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
                                   onFocus={() => setHoveredDay(d)}
                                   onBlur={() => setHoveredDay((cur) => (cur?.date === d.date ? null : cur))}
                                   style={{
-                                    outline: "none",
                                     opacity: hoveredDay && !isHovered ? 0.58 : 1,
                                     transition: "opacity 120ms ease",
                                   }}
@@ -1291,6 +1759,270 @@ export function ObservatoryView({
                   )}
                 </section>
               </div>
+
+              {/* Cost Budgets Guardrail Card (USD Daily / Monthly Budgets) */}
+              <section
+                className="v2-obs-card"
+                data-testid="observatory-budgets-panel"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div className="v2-obs-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <DollarSign size={14} color="var(--accent-primary)" />
+                    <h2 className="v2-obs-card-title">预算与费用守卫 (Cost Budgets)</h2>
+                    {budgetStatus && (
+                      <span className="ui-badge mono" style={{ fontSize: 11 }}>
+                        今日 ${budgetStatus.totalDailySpendUsd.toFixed(4)} · 本月 ${budgetStatus.totalMonthlySpendUsd.toFixed(4)}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => void loadBudgets()}
+                      disabled={loadingBudgets}
+                      title="刷新费用预算状态"
+                    >
+                      <RefreshCw size={12} className={loadingBudgets ? "animate-spin" : undefined} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="observatory-budget-create-toggle"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      onClick={() => setShowNewBudgetForm((v) => !v)}
+                    >
+                      <Plus size={12} />
+                      <span>{showNewBudgetForm ? "收起" : "新增预算"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showNewBudgetForm && (
+                  <div
+                    data-testid="observatory-budget-create-form"
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      alignItems: "end",
+                    }}
+                  >
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>作用范围</span>
+                      <select
+                        className="ui-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetScope}
+                        onChange={(e) => {
+                          setNewBudgetScope(e.target.value as CostBudgetScopeType);
+                          setNewBudgetScopeId("");
+                        }}
+                      >
+                        <option value="global">全局 (Global)</option>
+                        <option value="bot">指定 Bot</option>
+                        <option value="workstream">指定 Workstream</option>
+                      </select>
+                    </label>
+                    {newBudgetScope !== "global" && (
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                        <span>{newBudgetScope === "bot" ? "目标 Bot" : "Workstream ID"}</span>
+                        {newBudgetScope === "bot" ? (
+                          <select
+                            className="ui-input"
+                            style={{ height: 28, fontSize: 12 }}
+                            value={newBudgetScopeId}
+                            onChange={(e) => setNewBudgetScopeId(e.target.value)}
+                          >
+                            <option value="">选择 Bot...</option>
+                            {bots.map((b) => (
+                              <option key={b.id} value={b.id}>{b.name}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            className="ui-input"
+                            style={{ height: 28, fontSize: 12 }}
+                            placeholder="ws_..."
+                            value={newBudgetScopeId}
+                            onChange={(e) => setNewBudgetScopeId(e.target.value)}
+                          />
+                        )}
+                      </label>
+                    )}
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>周期 (UTC)</span>
+                      <select
+                        className="ui-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetWindow}
+                        onChange={(e) => setNewBudgetWindow(e.target.value as CostBudgetWindow)}
+                      >
+                        <option value="daily">每日 (Daily)</option>
+                        <option value="monthly">每月 (Monthly)</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>软预警 (USD)</span>
+                      <input
+                        className="ui-input mono"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetSoftUsd}
+                        onChange={(e) => setNewBudgetSoftUsd(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>硬上限 (USD)</span>
+                      <input
+                        className="ui-input mono"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetHardUsd}
+                        onChange={(e) => setNewBudgetHardUsd(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>超限动作</span>
+                      <select
+                        className="ui-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetAction}
+                        onChange={(e) => setNewBudgetAction(e.target.value as CostBudgetAction)}
+                      >
+                        <option value="warn">仅告警 (warn)</option>
+                        <option value="escalate_l2">升级 L2 审批</option>
+                        <option value="block">硬拦截 429 (block)</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      data-testid="observatory-budget-submit-btn"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      style={{ height: 28 }}
+                      disabled={savingBudget}
+                      onClick={() => void handleCreateBudget()}
+                    >
+                      {savingBudget ? "保存中..." : "保存规则"}
+                    </button>
+                  </div>
+                )}
+
+                {!budgetStatus || budgetStatus.budgets.length === 0 ? (
+                  <div
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      fontSize: 12,
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    尚未配置 USD 费用预算守卫。点击「新增预算」为全局、单个 Bot 或需求设置日/月预算上限。
+                  </div>
+                ) : (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 8 }}>
+                    {budgetStatus.budgets.map((b) => {
+                      const cap = b.hardLimitUsd ?? b.softWarnUsd ?? 0;
+                      const pct = Math.min(100, Math.max(0, b.utilizationPct ?? (cap > 0 ? (b.currentSpendUsd / cap) * 100 : 0)));
+                      const barColor = b.hardLimitReached
+                        ? "var(--status-danger)"
+                        : b.softWarnReached
+                          ? "var(--status-warn)"
+                          : "var(--accent-primary)";
+                      const actionLabel =
+                        b.action === "block" ? "硬拦截" : b.action === "escalate_l2" ? "升级审批" : "告警";
+                      return (
+                        <div
+                          key={b.id}
+                          data-testid="observatory-budget-item"
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-subtle)",
+                            opacity: b.enabled ? 1 : 0.6,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                              {b.hardLimitReached && <ShieldAlert size={13} color="var(--status-danger)" />}
+                              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {b.scopeType === "global" ? "全局" : `${b.scopeType}: ${b.scopeLabel ?? b.scopeId}`}
+                              </span>
+                              <span className="ui-badge" style={{ fontSize: 10 }}>
+                                {b.window === "daily" ? "每日" : "每月"} · {actionLabel}
+                              </span>
+                            </div>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                disabled={busyBudgetId === b.id}
+                                onClick={() => void handleToggleBudget(b.id, !b.enabled)}
+                                title={b.enabled ? "暂停该预算规则" : "启用该预算规则"}
+                              >
+                                {b.enabled ? <Pause size={11} /> : <Play size={11} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                disabled={busyBudgetId === b.id}
+                                onClick={() => void handleDeleteBudget(b.id)}
+                                title="删除预算规则"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", fontSize: 11.5 }}>
+                            <span className="mono" style={{ fontWeight: 650, color: barColor }}>
+                              ${b.currentSpendUsd.toFixed(4)}
+                            </span>
+                            <span className="mono" style={{ color: "var(--text-muted)" }}>
+                              {b.softWarnUsd !== null ? `软 $${b.softWarnUsd}` : ""}
+                              {b.softWarnUsd !== null && b.hardLimitUsd !== null ? " / " : ""}
+                              {b.hardLimitUsd !== null ? `硬 $${b.hardLimitUsd}` : ""}
+                              {b.utilizationPct !== null ? ` (${b.utilizationPct.toFixed(0)}%)` : ""}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              height: 5,
+                              borderRadius: 999,
+                              background: "var(--border-hairline)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${pct}%`,
+                                height: "100%",
+                                background: barColor,
+                                transition: "width 200ms ease",
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
 
               {/* Module 2 — Row 2 (Full Width): 最近任务运行记录 (Recent Runs) */}
               <section className="v2-obs-card">
@@ -2073,249 +2805,22 @@ export function ObservatoryView({
           )}
 
           {subTab === "cron" && (
-            <section
-              style={{
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                padding: 16,
-                background: "var(--bg-surface)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  flexWrap: "wrap",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                  <Clock size={15} color="var(--accent-primary)" />
-                  <h2 style={{ margin: 0, fontSize: 14, fontWeight: 650 }}>
-                    {cronScopeFilter === "once"
-                      ? `一次性定时唤醒 (${activeOnceWakeups.length})`
-                      : cronScopeFilter === "all"
-                        ? `全部定时调度 (${filteredCronJobs.length})`
-                        : `Bot 周期定时任务 (${recurringCrons.length})`}
-                  </h2>
-                </div>
-                <div className="nous-segmented" role="group" aria-label="定时任务类型筛选">
-                  <button
-                    type="button"
-                    data-testid="obs-cron-filter-recurring"
-                    className="nous-segmented-item"
-                    data-active={cronScopeFilter === "recurring"}
-                    onClick={() => setCronScopeFilter("recurring")}
-                  >
-                    周期定时 ({recurringCrons.length})
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="obs-cron-filter-once"
-                    className="nous-segmented-item"
-                    data-active={cronScopeFilter === "once"}
-                    onClick={() => setCronScopeFilter("once")}
-                  >
-                    一次性唤醒 ({activeOnceWakeups.length})
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="obs-cron-filter-all"
-                    className="nous-segmented-item"
-                    data-active={cronScopeFilter === "all"}
-                    onClick={() => setCronScopeFilter("all")}
-                  >
-                    全部 ({recurringCrons.length + activeOnceWakeups.length})
-                  </button>
-                </div>
-              </div>
-              {filteredCronJobs.length === 0 ? (
-                <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                  {cronScopeFilter === "once"
-                    ? "当前暂无待触发的一次性定时唤醒。"
-                    : "暂无周期定时任务。可在任意 Bot 页面的“定时任务”子页中创建。"}
-                </div>
-              ) : (
-                filteredCronJobs.map((job) => {
-                  const promptText = job.prompt ?? "";
-                  const isLong = promptText.length > 120 || promptText.includes("\n");
-                  const expanded = Boolean(expandedCronPrompts[job.id]);
-                  const display = formatObservatoryCronDisplay(job);
-                  const linkedSession = job.sessionId ? sessionById.get(job.sessionId) : undefined;
+            <CronStudioPanel
+              hubUrl={hubUrl}
+              cronJobs={cronJobs}
+              bots={bots}
+              sessions={sessions}
+              onOpenSession={onOpenSession}
+              onRefresh={onRefresh}
+            />
+          )}
 
-                  return (
-                    <div
-                      key={job.id}
-                      data-testid="observatory-cron-row"
-                      data-schedule-mode={display.isOnce ? "once" : "recurring"}
-                      style={{
-                        border: "1px solid var(--border-hairline)",
-                        borderRadius: "var(--radius-md)",
-                        padding: "10px 12px",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ minWidth: 0, flex: "1 1 240px" }}>
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 7,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <strong style={{ fontSize: 13 }}>{job.name}</strong>
-                            {job.botId && (
-                              <span className="ui-badge">
-                                {botById.get(job.botId)?.name ?? job.botId}
-                              </span>
-                            )}
-                            <span
-                              className={`ui-badge ${display.isOnce ? "ui-badge-info" : "ui-badge-accent"}`}
-                            >
-                              {display.scheduleBadge}
-                            </span>
-                            {display.specBadge && (
-                              <span
-                                className="ui-badge mono"
-                                style={{
-                                  maxWidth: "100%",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                }}
-                              >
-                                {display.specBadge}
-                              </span>
-                            )}
-                            <span className={`ui-badge ${display.statusBadgeClass}`}>
-                              {display.statusLabel}
-                            </span>
-                            {job.sessionId && (
-                              <button
-                                type="button"
-                                className="ui-badge mono"
-                                style={{
-                                  border: "none",
-                                  cursor: onOpenSession ? "pointer" : "default",
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 3,
-                                }}
-                                onClick={() => onOpenSession?.(job.sessionId!)}
-                                title={`跳转到目标会话 ${job.sessionId}`}
-                              >
-                                <span>
-                                  {linkedSession?.title
-                                    ? `会话：${sanitizeSessionTitle(linkedSession.title, 24)}`
-                                    : job.sessionId}
-                                </span>
-                                {onOpenSession && <ArrowUpRight size={10} />}
-                              </button>
-                            )}
-                          </div>
-                          <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
-                            {display.isOnce
-                              ? job.firedAt
-                                ? `触发于：${formatRelativeTime(job.firedAt)}`
-                                : `创建于：${formatRelativeTime(job.createdAt)}`
-                              : job.lastRunAt
-                                ? `上次执行：${formatRelativeTime(job.lastRunAt)}`
-                                : "尚未执行"}
-                          </div>
-                        </div>
-
-                        <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-xs"
-                            disabled={runningCronId === job.id}
-                            onClick={() => void handleRunCronNow(job)}
-                            title={display.isOnce ? "立即唤醒目标会话" : "立即试跑此定时任务并自动进入会话"}
-                          >
-                            <Rocket size={11} />
-                            <span>
-                              {runningCronId === job.id
-                                ? "触发中..."
-                                : display.isOnce
-                                  ? "立即触发"
-                                  : "试跑"}
-                            </span>
-                          </button>
-                          {!display.isOnce && (
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-xs"
-                              onClick={() => void handleToggleCron(job)}
-                            >
-                              {job.enabled ? <Pause size={11} /> : <Play size={11} />}
-                              <span>{job.enabled ? "暂停" : "启用"}</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="ui-btn ui-btn-danger-ghost ui-btn-xs"
-                            onClick={() => void handleDeleteCron(job)}
-                            aria-label={display.isOnce ? `取消定时唤醒 ${job.name}` : `删除定时任务 ${job.name}`}
-                          >
-                            <Trash2 size={11} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {promptText && (
-                        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                          <div
-                            style={
-                              !expanded && isLong
-                                ? {
-                                    display: "-webkit-box",
-                                    WebkitLineClamp: 2,
-                                    WebkitBoxOrient: "vertical",
-                                    overflow: "hidden",
-                                    whiteSpace: "pre-wrap",
-                                  }
-                                : { whiteSpace: "pre-wrap", wordBreak: "break-word" }
-                            }
-                          >
-                            {promptText}
-                          </div>
-                          {isLong && (
-                            <button
-                              type="button"
-                              className="ui-btn ui-btn-ghost ui-btn-xs"
-                              style={{ height: 20, padding: "0 4px", marginTop: 2 }}
-                              onClick={() =>
-                                setExpandedCronPrompts((prev) => ({
-                                  ...prev,
-                                  [job.id]: !prev[job.id],
-                                }))
-                              }
-                            >
-                              {expanded ? "收起" : "展开完整指令"}
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </section>
+          {subTab === "federation" && (
+            <FederationDashboardPanel
+              hubUrl={hubUrl}
+              onOpenSession={onOpenSession}
+              variant="observatory"
+            />
           )}
 
           {subTab === "drafts" && (

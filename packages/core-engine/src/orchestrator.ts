@@ -14,9 +14,17 @@ import type {
   BrowserProfileMetaUpsert,
   BrowserTakeoverRecord,
   CanonicalTurnEvent,
+  ChildReportMeta,
   ClientDeviceRecord,
+  ClientDeviceScope,
+  CostBudgetCreateInput,
+  CostBudgetRecord,
+  CostBudgetScopeType,
+  CostBudgetStatusResponse,
+  CostBudgetUpdateInput,
   CowStrategy,
   CronJob,
+  CronRunHistoryItem,
   CronScheduleMode,
   DecisionRequestRecord,
   DelegationWakePolicy,
@@ -100,6 +108,12 @@ import {
   type SessionCompletionCallbackRecord,
 } from "./orchestrator/completion-callbacks.js";
 import { OrchestratorContext } from "./orchestrator/context.js";
+import {
+  CostBudgetService,
+  getUtcWindowBounds,
+  type TriggeredBudgetAlert,
+  type TurnBudgetEvaluation,
+} from "./orchestrator/cost-budgets.js";
 import { DecisionService } from "./orchestrator/decisions.js";
 import { DelegationService } from "./orchestrator/delegations.js";
 import {
@@ -109,6 +123,7 @@ import {
   verifyExternalCallbackTokenHash,
   type CreateExternalDelegationParams,
   type CreateExternalDelegationResult,
+  type ExternalDelegationsSummaryCounts,
   type ListExternalDelegationsFilter,
   type UpdateExternalDelegationParams,
   type UpdateExternalDelegationResult,
@@ -123,7 +138,12 @@ import {
   type RecordAcpExtensionParams,
   type RecordAcpExtensionResult,
 } from "./orchestrator/failover.js";
-import { HistorySearchService } from "./orchestrator/history-search.js";
+import {
+  HistorySearchService,
+  type GlobalSearchEntityType,
+  type GlobalSearchHit,
+  type GlobalSearchOptions,
+} from "./orchestrator/history-search.js";
 import { HooksAndRelayService } from "./orchestrator/hooks.js";
 import { LifecycleReportService } from "./orchestrator/lifecycle.js";
 import {
@@ -136,6 +156,7 @@ import {
   type RegisterClientDeviceParams,
   type SyncDeltaQueryResult,
   type SyncWatermarks,
+  type UpdateClientDeviceParams,
 } from "./orchestrator/mobile-devices-sync.js";
 import { NodeService } from "./orchestrator/nodes.js";
 import { ObservatoryService } from "./orchestrator/observatory.js";
@@ -281,10 +302,17 @@ export {
   verifyExternalCallbackTokenHash,
   type CreateExternalDelegationParams,
   type CreateExternalDelegationResult,
+  type ExternalDelegationsSummaryCounts,
+  type FederationCancelRemoteOutboxPayload,
   type ListExternalDelegationsFilter,
   type UpdateExternalDelegationParams,
   type UpdateExternalDelegationResult,
 } from "./orchestrator/external-delegations.js";
+export {
+  type GlobalSearchEntityType,
+  type GlobalSearchHit,
+  type GlobalSearchOptions,
+} from "./orchestrator/history-search.js";
 export {
   DEFAULT_SYNC_CHANGELOG_MAX_AGE_MS,
   DEFAULT_SYNC_CHANGELOG_MAX_ROWS,
@@ -294,7 +322,13 @@ export {
   type RegisterClientDeviceParams,
   type SyncDeltaQueryResult,
   type SyncWatermarks,
+  type UpdateClientDeviceParams,
 } from "./orchestrator/mobile-devices-sync.js";
+export {
+  getUtcWindowBounds,
+  type TriggeredBudgetAlert,
+  type TurnBudgetEvaluation,
+} from "./orchestrator/cost-budgets.js";
 export {
   narrowPermissionLevel,
   cleanSessionPreviewText,
@@ -341,6 +375,7 @@ export class CoreOrchestrator {
   private readonly terminalAttention: TerminalAttentionService;
   private readonly hooksAndRelay: HooksAndRelayService;
   private readonly mobileDevicesSync: MobileDevicesSyncService;
+  private readonly costBudgets: CostBudgetService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
   private get liveStepUsageBySession() {
@@ -446,6 +481,7 @@ export class CoreOrchestrator {
       submitTurn: (params) => this.submitTurn(params),
       upsertApprovalGrantInTx: (params) => this.approvalGrants.upsertGrantInTx(params),
       registerSessionCompletionCallbackInTx: (params) => this.completionCallbacks.registerInTx(params),
+      evaluateTurnBudgets: (params) => this.costBudgets.evaluateTurnBudgets(params),
     });
     this.sessionControl = new SessionControlService(this.ctx, {
       advanceOpenBatchesForDisruptedChildInTx: (childSessionId, reason, opts) => this.delegations.advanceOpenBatchesForDisruptedChildInTx(childSessionId, reason, opts),
@@ -497,6 +533,11 @@ export class CoreOrchestrator {
     this.terminalAttention = new TerminalAttentionService(this.ctx);
     this.hooksAndRelay = new HooksAndRelayService(this.ctx);
     this.mobileDevicesSync = new MobileDevicesSyncService(this.ctx);
+    this.costBudgets = new CostBudgetService(this.ctx, {
+      getBot: (botId) => this.botsProjects.getBot(botId),
+      getBotByNameOrId: (idOrName) => this.botsProjects.getBotByNameOrId(idOrName),
+      getWorkstream: (id) => this.workstreams.getWorkstream(id),
+    });
     this.backfillAutoSessionTitles();
   }
 
@@ -510,6 +551,10 @@ export class CoreOrchestrator {
     listener: (info: SessionMetricsUpdatedNotification) => void,
   ): () => void {
     return this.ctx.onSessionMetricsUpdated(listener);
+  }
+
+  public onOutboxEnqueued(listener: (lane: OutboxLane) => void): () => void {
+    return this.ctx.onOutboxEnqueued(listener);
   }
 
   public onSessionLifecycle(listener: (evt: SessionLifecycleEvent) => void): () => void {
@@ -537,9 +582,11 @@ export class CoreOrchestrator {
     publicKey: string;
     capabilities: NodeCapabilities;
     allowedRoots?: string[];
+    readOnlyRoots?: string[];
     status?: "online" | "offline" | "draining";
     cpuLoadPct?: number | null;
     memoryUsedMb?: number | null;
+    memoryTotalMb?: number | null;
     agentVersion?: string | null;
   }): NodeRecord {
     return this.nodes.upsertNode(params);
@@ -678,8 +725,18 @@ export class CoreOrchestrator {
 
   public deleteProject(id: string): boolean { return this.botsProjects.deleteProject(id); }
 
-  public createWorkstream(raw: WorkstreamCreateInput): WorkstreamRecord {
-    return this.workstreams.createWorkstream(raw);
+  public createWorkstream(
+    raw: WorkstreamCreateInput,
+    opts?: {
+      starterDocs?: ReadonlyArray<{
+        slug: string;
+        title: string;
+        contentMd: string;
+        authorBotId?: string | null;
+      }>;
+    },
+  ): WorkstreamRecord {
+    return this.workstreams.createWorkstream(raw, opts);
   }
 
   public getWorkstream(id: string): WorkstreamRecord | null { return this.workstreams.getWorkstream(id); }
@@ -692,6 +749,10 @@ export class CoreOrchestrator {
       totalSessionCount: number;
       activeWorktreeCount: number;
       docCount: number;
+      totalTokens: number;
+      estimatedCostUsd: number | null;
+      pendingAttentionCount: number;
+      openBatchCount: number;
     }
   > {
     return this.workstreams.listWorkstreams(opts);
@@ -1009,6 +1070,28 @@ export class CoreOrchestrator {
     return this.delegations.getDelegationBatch(batchId);
   }
 
+  public listDelegationBatches(filter?: {
+    parentSessionId?: string;
+    parentSessionIds?: string[];
+    workstreamId?: string;
+    status?: "open" | "flushed" | "cancelled" | "all";
+    limit?: number;
+  }): DelegationBatchRecord[] {
+    return this.delegations.listDelegationBatches(filter);
+  }
+
+  public flushDelegationBatch(batchId: string) {
+    return this.delegations.flushDelegationBatch(batchId);
+  }
+
+  public cancelDelegationBatch(batchId: string) {
+    return this.delegations.cancelDelegationBatch(batchId);
+  }
+
+  public listChildReportsByBatch(batchId: string): PendingChildReport[] {
+    return this.delegations.listChildReportsByBatch(batchId);
+  }
+
   public findOpenBatchForChild(childSessionId: string): DelegationBatchRecord | null {
     return this.delegations.findOpenBatchForChild(childSessionId);
   }
@@ -1043,13 +1126,14 @@ export class CoreOrchestrator {
     status: string;
     summaryText: string;
     batchId?: string | null;
+    meta?: ChildReportMeta | null;
   }): PendingChildReport {
     return this.delegations.enqueuePendingChildReport(params);
   }
 
   public peekPendingChildReports(
     parentSessionId: string,
-    opts?: { readyOnly?: boolean },
+    opts?: { readyOnly?: boolean; forceBatchId?: string },
   ): PendingChildReport[] {
     return this.delegations.peekPendingChildReports(parentSessionId, opts);
   }
@@ -1105,6 +1189,7 @@ export class CoreOrchestrator {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }): { accepted: boolean; reason?: string } {
     return this.turns.ingestTurnEvent(params);
   }
@@ -1218,7 +1303,11 @@ export class CoreOrchestrator {
   public cancelSessionTree(
     sessionId: string,
     reason = "user_cancelled",
-  ): { cancelledSessionIds: string[]; affectedBatchParents: AffectedBatchParent[] } {
+  ): {
+    cancelledSessionIds: string[];
+    affectedBatchParents: AffectedBatchParent[];
+    cancelledExternalDelegationIds: string[];
+  } {
     return this.sessionControl.cancelSessionTree(sessionId, reason);
   }
 
@@ -1374,6 +1463,10 @@ export class CoreOrchestrator {
     return this.historySearch.searchSessionEvents(query, limit, opts);
   }
 
+  public searchGlobal(query: string, opts?: GlobalSearchOptions): GlobalSearchHit[] {
+    return this.historySearch.searchGlobal(query, opts);
+  }
+
   public compactColdToolResults(olderThanMs = 30 * 24 * 60 * 60 * 1000, now = Date.now()): number {
     return this.historySearch.compactColdToolResults(olderThanMs, now);
   }
@@ -1492,6 +1585,10 @@ export class CoreOrchestrator {
     return this.channelsCronDrafts.listCronJobs(filter);
   }
 
+  public listCronJobRuns(cronJobId: string, limit = 20): CronRunHistoryItem[] {
+    return this.sessionControl.listCronJobRuns(cronJobId, limit);
+  }
+
   public claimOneShotCronJob(id: string, now = Date.now()): boolean {
     return this.channelsCronDrafts.claimOneShotCronJob(id, now);
   }
@@ -1502,6 +1599,10 @@ export class CoreOrchestrator {
     opts?: { sessionId?: string },
   ): CronJob | null {
     return this.channelsCronDrafts.reschedulePendingOneShotWakeup(id, nextRunAt, opts);
+  }
+
+  public restoreClaimedOneShotWakeup(job: CronJob, nextRunAt: number): CronJob | null {
+    return this.channelsCronDrafts.restoreClaimedOneShotWakeup(job, nextRunAt);
   }
 
   public deferOneShotCronJob(
@@ -2073,6 +2174,10 @@ export class CoreOrchestrator {
     return this.externalDelegations.listExternalDelegations(filter);
   }
 
+  public summarizeExternalDelegations(): ExternalDelegationsSummaryCounts {
+    return this.externalDelegations.summarizeExternalDelegations();
+  }
+
   public listExternalDelegationsForSession(
     sessionId: string,
     opts?: { scope?: "session" | "root" },
@@ -2089,6 +2194,13 @@ export class CoreOrchestrator {
 
   public resolveActiveExternalDelegationParent(parentSessionId: string): SessionRecord | null {
     return this.externalDelegations.resolveActiveParentSession(parentSessionId);
+  }
+
+  public listStaleRunningExternalDelegations(
+    staleThresholdMs: number,
+    now = Date.now(),
+  ): ExternalDelegationRecord[] {
+    return this.externalDelegations.listStaleRunningExternalDelegations(staleThresholdMs, now);
   }
 
   // ---------- Target-Hub Session Completion Callbacks (SQLite v22) ----------
@@ -2171,6 +2283,19 @@ export class CoreOrchestrator {
     return this.mobileDevicesSync.touchClientDeviceLastSeen(deviceId, now);
   }
 
+  public updateClientDevice(
+    deviceId: string,
+    patch: UpdateClientDeviceParams,
+  ): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.updateClientDevice(deviceId, patch);
+  }
+
+  public rotateClientDeviceToken(
+    deviceId: string,
+    newTokenHash: string,
+  ): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.rotateClientDeviceToken(deviceId, newTokenHash);
+  }
   public revokeClientDevice(deviceId: string, now = Date.now()): ClientDeviceRecord | null {
     return this.mobileDevicesSync.revokeClientDevice(deviceId, now);
   }
@@ -2208,6 +2333,15 @@ export class CoreOrchestrator {
     return this.mobileDevicesSync.upsertDevicePushChannel(deviceId, input, now);
   }
 
+  public setDevicePushSessionMuted(
+    deviceId: string,
+    sessionId: string,
+    muted: boolean,
+    now = Date.now(),
+  ): DevicePushChannelSummary {
+    return this.mobileDevicesSync.setDevicePushSessionMuted(deviceId, sessionId, muted, now);
+  }
+
   public getDevicePushChannelSummary(deviceId: string): DevicePushChannelSummary | null {
     return this.mobileDevicesSync.getDevicePushChannelSummary(deviceId);
   }
@@ -2220,5 +2354,119 @@ export class CoreOrchestrator {
     eventKind: MobilePushEventKind,
   ): DevicePushChannelInternalRecord[] {
     return this.mobileDevicesSync.listEnabledDevicePushChannelsForEvent(eventKind);
+  }
+
+  // ---------- Durable Hub Hooks & Periodic SQLite Maintenance (SQLite v25) ----------
+
+  public upsertHubHook(params: {
+    id: string;
+    definitionJson: string;
+    webhookSecret?: string | null;
+    now?: number;
+  }): void {
+    this.hooksAndRelay.upsertHubHook(params);
+  }
+
+  public deleteHubHook(id: string): boolean {
+    return this.hooksAndRelay.deleteHubHook(id);
+  }
+
+  public listHubHooks(): Array<{
+    id: string;
+    definitionJson: string;
+    webhookSecret: string | null;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    return this.hooksAndRelay.listHubHooks();
+  }
+
+  public runMaintenance(opts?: {
+    now?: number;
+    outboxMaxAgeMs?: number;
+    receiptsMaxAgeMs?: number;
+    hookRunsMaxAgeMs?: number;
+  }): {
+    prunedOutbox: number;
+    prunedReceipts: number;
+    prunedHookRuns: number;
+    prunedSyncChangelog: number;
+  } {
+    const now = opts?.now ?? Date.now();
+    const outboxCutoff = now - (opts?.outboxMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
+    const receiptsCutoff = now - (opts?.receiptsMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
+    const hookRunsCutoff = now - (opts?.hookRunsMaxAgeMs ?? 30 * 24 * 60 * 60 * 1000);
+
+    let prunedOutbox = 0;
+    let prunedReceipts = 0;
+    let prunedHookRuns = 0;
+    let prunedSyncChangelog = 0;
+
+    this.ctx.coreDb.transaction(() => {
+      prunedOutbox = Number(
+        this.ctx.coreDb.db
+          .prepare(
+            `DELETE FROM outbox_effects
+             WHERE status IN ('done', 'dead', 'retired') AND updated_at < ?`,
+          )
+          .run(outboxCutoff).changes ?? 0,
+      );
+      prunedReceipts = Number(
+        this.ctx.coreDb.db
+          .prepare("DELETE FROM mutation_receipts WHERE created_at < ?")
+          .run(receiptsCutoff).changes ?? 0,
+      );
+      prunedHookRuns = Number(
+        this.ctx.coreDb.db
+          .prepare("DELETE FROM hub_hook_runs WHERE created_at < ?")
+          .run(hookRunsCutoff).changes ?? 0,
+      );
+      prunedSyncChangelog = this.ctx.pruneSyncChangelogInTx({ now });
+    });
+
+    if (this.ctx.coreDb.dbPath !== ":memory:") {
+      try {
+        this.ctx.coreDb.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+      } catch {
+        // Best-effort WAL checkpoint
+      }
+    }
+
+    return {
+      prunedOutbox,
+      prunedReceipts,
+      prunedHookRuns,
+      prunedSyncChangelog,
+    };
+  }
+
+  // ---------- Cost Budgets (v26) ----------
+
+  public createCostBudget(input: CostBudgetCreateInput): CostBudgetRecord {
+    return this.costBudgets.createCostBudget(input);
+  }
+
+  public getCostBudget(id: string): CostBudgetRecord | null {
+    return this.costBudgets.getCostBudget(id);
+  }
+
+  public listCostBudgets(opts?: {
+    scopeType?: CostBudgetScopeType;
+    scopeId?: string;
+    enabledOnly?: boolean;
+  }): CostBudgetRecord[] {
+    return this.costBudgets.listCostBudgets(opts);
+  }
+
+  public updateCostBudget(id: string, patch: CostBudgetUpdateInput): CostBudgetRecord | null {
+    return this.costBudgets.updateCostBudget(id, patch);
+  }
+
+  public deleteCostBudget(id: string): boolean {
+    return this.costBudgets.deleteCostBudget(id);
+  }
+
+  public getCostBudgetsStatus(now = Date.now()): CostBudgetStatusResponse {
+    return this.costBudgets.getCostBudgetsStatus(now);
   }
 }

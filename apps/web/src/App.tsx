@@ -28,7 +28,7 @@ import {
   type UiWsRefreshScope,
 } from "./lib/app-routing.js";
 import { macDragRegionProps } from "./lib/platform.js";
-import { isTauriDesktop } from "./lib/tauri-bridge.js";
+import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri-bridge.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { RightInspector } from "./components/RightInspector.js";
@@ -94,6 +94,7 @@ function AppShell() {
 
   // Modals & Command Palette
   const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [createWorkstreamOpen, setCreateWorkstreamOpen] = useState(false);
@@ -119,11 +120,14 @@ function AppShell() {
     onClearLiveOnHubSwitchRef,
   });
 
+  const isSecondaryWindow = shouldSuppressPrimaryDesktopEffects(conn.desktopInfo);
+
   const ws = useHubWebSocket({
     hubUrl: conn.hubUrl,
     connState: conn.connState,
     authEpoch: conn.authEpoch,
     activeProfile: conn.activeProfile,
+    isSecondaryWindow,
     nodes: conn.nodes,
     sessions: conn.sessions,
     setSessions: conn.setSessions,
@@ -148,6 +152,10 @@ function AppShell() {
   const cockpit = useCockpitSessions({
     hubUrl: conn.hubUrl,
     connState: conn.connState,
+    activeProfile: conn.activeProfile,
+    wsConnected: ws.wsConnected,
+    onlineNodes: ws.onlineNodes,
+    isSecondaryWindow,
     route: nav.route,
     setRoute: nav.setRoute,
     nodes: conn.nodes,
@@ -174,8 +182,11 @@ function AppShell() {
     setInspectorFilePath: nav.setInspectorFilePath,
     setSidebarHidden,
     sessionInspectorOpenPrefRef: nav.sessionInspectorOpenPrefRef,
+    splitSessionId: nav.splitSessionId,
+    inspectedSessionId: nav.inspectedSessionId,
+    setInspectedSessionId: nav.setInspectedSessionId,
     setLiveRolloverEvent: ws.setLiveRolloverEvent,
-    setLiveStepUsageBySession: ws.setLiveStepUsageBySession,
+    clearLiveStepUsage: ws.clearLiveStepUsage,
     confirmLeaveUnsavedDrafts: nav.confirmLeaveUnsavedDrafts,
     navigateGuarded: nav.navigateGuarded,
     navigateGuardedRef: nav.navigateGuardedRef,
@@ -190,12 +201,14 @@ function AppShell() {
     isMobileViewport,
     inspectorOpen: nav.inspectorOpen,
     cmdkOpen,
+    globalSearchOpen,
     createBotOpen,
     createProjectOpen,
     createWorkstreamOpen,
     activeBot: cockpit.activeBot,
     bots: conn.bots,
     setCmdkOpen,
+    setGlobalSearchOpen,
     setMobileDrawerOpen,
     setSidebarHidden,
     setCreateBotOpen,
@@ -210,7 +223,7 @@ function AppShell() {
     workstreamDirtyRef: nav.workstreamDirtyRef,
   });
 
-  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
+  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
 
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
   const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);
@@ -322,6 +335,7 @@ function AppShell() {
       onHideSidebar={() => setSidebarHidden(true)}
       onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
       onOpenCmdk={() => setCmdkOpen(true)}
+      onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
       onOpenCreateWorkstream={() => {
         setPromoteSessionDraft(null);
         setCreateWorkstreamOpen(true);
@@ -376,12 +390,10 @@ function AppShell() {
       activeLogicalLaneKey={cockpit.activeLogicalLaneKey}
       activeRolloverSegments={cockpit.activeRolloverSegments}
       childSessionsForActive={cockpit.childSessionsForActive}
-      liveTextBySession={ws.liveTextBySession}
-      liveThinkingBySession={ws.liveThinkingBySession}
-      liveStepUsageBySession={ws.liveStepUsageBySession}
-      liveStreamRateBySession={ws.liveStreamRateBySession}
-      liveDurableEventsBySession={ws.liveDurableEventsBySession}
       liveRolloverEvent={ws.liveRolloverEvent}
+      splitSessionId={nav.splitSessionId}
+      onOpenSplitSession={nav.openSplitSession}
+      onCloseSplitSession={nav.closeSplitSession}
       eventTick={ws.eventTick}
       takeoverEventTick={ws.takeoverEventTick}
       lastEventSessionId={ws.lastEventSessionId}
@@ -457,23 +469,24 @@ function AppShell() {
       maximized={nav.inspectorMaximized}
       onToggleMaximize={() => nav.setInspectorMaximized((v) => !v)}
       onClose={nav.closeInspectorPanel}
-      session={cockpit.activeSession}
-      bot={cockpit.activeBot}
-      node={cockpit.activeNode}
-      project={cockpit.activeProject}
+      session={cockpit.inspectedSession}
+      bot={cockpit.inspectedBot}
+      node={cockpit.inspectedNode}
+      project={cockpit.inspectedProject}
+      splitPaneIndicator={cockpit.inspectorSplitPaneIndicator}
       nodes={conn.nodes}
       bots={conn.bots}
       workstreams={conn.workstreams}
       eventTick={ws.eventTick}
       cronEventTick={ws.cronEventTick}
       sessionCheckpointTick={
-        cockpit.activeSession ? (ws.sessionCheckpointTickBySession[cockpit.activeSession.id] ?? 0) : 0
+        cockpit.inspectedSession ? (ws.sessionCheckpointTickBySession[cockpit.inspectedSession.id] ?? 0) : 0
       }
       topBarLeftInset={
         isMacOverlay && !isMacFullscreen && (nav.inspectorMaximized || isMobileViewport) ? 78 : 0
       }
       isMacOverlay={isMacOverlay}
-      childSessions={cockpit.childSessionsForActive}
+      childSessions={cockpit.inspectedChildSessions}
       activeChildSessionId={nav.inspectorChildSessionId}
       onSelectChildSession={nav.setInspectorChildSessionId}
       onPromoteChildToMain={(sid) => {
@@ -490,9 +503,8 @@ function AppShell() {
       initialDiffRange={nav.inspectorDiffRange}
       initialWorktreePath={nav.inspectorWorktreePath}
       initialDiffMode={nav.inspectorDiffMode}
-      rolloverChainSessionIds={cockpit.activeRolloverChainIds}
+      rolloverChainSessionIds={cockpit.inspectedRolloverChainIds}
       allSessions={conn.sessions}
-      liveStepUsageBySession={ws.liveStepUsageBySession}
       initialFocusBotId={nav.inspectorFocusBotId}
       onClearInitialFocusBotId={nav.handleClearInitialFocusBotId}
       initialFilePath={nav.inspectorFilePath}
@@ -670,6 +682,7 @@ function AppShell() {
         nodes={conn.nodes} bots={conn.bots} projects={conn.projects} sessions={conn.sessions} workstreams={conn.workstreams}
         botById={cockpit.botById} inboxBadgeCount={cockpit.inboxBadgeCount} pendingTakeoverCount={cockpit.pendingTakeoverCount}
         cmdkOpen={cmdkOpen} setCmdkOpen={setCmdkOpen}
+        globalSearchOpen={globalSearchOpen} setGlobalSearchOpen={setGlobalSearchOpen}
         createBotOpen={createBotOpen} setCreateBotOpen={setCreateBotOpen}
         createProjectOpen={createProjectOpen} setCreateProjectOpen={setCreateProjectOpen}
         createWorkstreamOpen={createWorkstreamOpen} setCreateWorkstreamOpen={setCreateWorkstreamOpen}

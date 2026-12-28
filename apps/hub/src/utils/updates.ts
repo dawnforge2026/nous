@@ -125,7 +125,7 @@ export function isDisallowedUpdateIp(rawIp: string): boolean {
   return false;
 }
 
-function isDisallowedUpdateHostname(rawHostname: string): boolean {
+export function isDisallowedUpdateHostname(rawHostname: string): boolean {
   const host = rawHostname
     .trim()
     .replace(/^\[|\]$/g, "")
@@ -147,6 +147,44 @@ function isDisallowedUpdateHostname(rawHostname: string): boolean {
     return true;
   }
   return false;
+}
+
+export function assertSafeHookWebhookUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new GuardrailError(
+      "INVALID_WEBHOOK_URL",
+      "webhookUrl must be a valid http(s) URL",
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new GuardrailError(
+      "INVALID_WEBHOOK_URL",
+      `Unsupported webhook protocol "${parsed.protocol}"; only http: and https: are allowed`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new GuardrailError(
+      "INVALID_WEBHOOK_URL",
+      "webhookUrl must not embed credentials",
+    );
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (isDisallowedUpdateHostname(hostname)) {
+    throw new GuardrailError(
+      "INVALID_WEBHOOK_URL",
+      `Webhook host "${parsed.hostname}" is disallowed (loopback/metadata SSRF protection)`,
+    );
+  }
+  if (isIP(hostname) !== 0 && isDisallowedUpdateIp(hostname)) {
+    throw new GuardrailError(
+      "INVALID_WEBHOOK_URL",
+      `Webhook IP "${hostname}" is disallowed (loopback/link-local/metadata SSRF protection)`,
+    );
+  }
+  return parsed.toString();
 }
 
 export function parseSafeUpdateEndpointUrl(raw?: string): string | null {

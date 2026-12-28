@@ -3,6 +3,29 @@ import type { OrchestratorContext } from "./context.js";
 import { buildBoundaryAwareSnippet, escapeSqlLike, sanitizeSearchQuery } from "./helpers.js";
 import type { ListSessionEventsOptions, SessionSearchHit } from "./types.js";
 
+export type GlobalSearchEntityType = "sessions" | "messages" | "workstreams" | "docs";
+
+export interface GlobalSearchHit {
+  type: "session" | "message" | "workstream" | "doc";
+  id: string;
+  title: string;
+  snippet: string;
+  score: number;
+  updatedAt: number;
+  sessionId?: string;
+  workstreamId?: string;
+  slug?: string;
+  botId?: string;
+  turnIndex?: number;
+  role?: string;
+}
+
+export interface GlobalSearchOptions {
+  types?: GlobalSearchEntityType[];
+  limit?: number;
+  includeArchived?: boolean;
+}
+
 export class HistorySearchService {
   constructor(
     private readonly ctx: OrchestratorContext
@@ -132,6 +155,8 @@ export class HistorySearchService {
   ): SessionSearchHit[] {
     const trimmed = sanitizeSearchQuery(query);
     if (!trimmed) return [];
+    const tokens = [...new Set(trimmed.split(/\s+/).filter(Boolean))].slice(0, 16);
+    if (tokens.length === 0) return [];
     const safeLimit = Math.max(1, Math.min(100, Math.trunc(limit) || 20));
     const fetchLimit = Math.max(safeLimit * 6, 100);
 
@@ -142,6 +167,7 @@ export class HistorySearchService {
       role: string;
       content: string;
       session_title: string | null;
+      updated_at: number;
     };
 
     const extraConditions: string[] = [];
@@ -163,35 +189,47 @@ export class HistorySearchService {
     }
     const extraWhereSql = extraConditions.length > 0 ? ` AND ${extraConditions.join(" AND ")}` : "";
 
-    const runLikeSearch = (): RawSearchRow[] =>
-      this.ctx.coreDb.db
+    const runLikeSearch = (): RawSearchRow[] => {
+      const likeClauses = tokens.map(() => "session_fts.content LIKE ? ESCAPE '\\'");
+      const likeArgs = tokens.map((tok) => `%${escapeSqlLike(tok)}%`);
+      return this.ctx.coreDb.db
         .prepare(
           `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
                   session_fts.role, session_fts.content,
-                  s.title AS session_title
+                  s.title AS session_title, s.updated_at
            FROM session_fts
            JOIN sessions s ON s.id = session_fts.session_id
-           WHERE session_fts.content LIKE ? ESCAPE '\\'${extraWhereSql}
+           WHERE ${likeClauses.join(" AND ")}${extraWhereSql}
            ORDER BY s.updated_at DESC
            LIMIT ?`,
         )
-        .all(`%${escapeSqlLike(trimmed)}%`, ...extraParams, fetchLimit) as RawSearchRow[];
+        .all(...likeArgs, ...extraParams, fetchLimit) as RawSearchRow[];
+    };
+
+    const ftsTokens = tokens.filter((tok) => [...tok].length >= 3);
+    const shortTokens = tokens.filter((tok) => [...tok].length < 3);
 
     let rows: RawSearchRow[];
-    if ([...trimmed].length >= 3) {
+    if (ftsTokens.length > 0) {
       try {
+        const matchExpr = ftsTokens.map((tok) => `"${tok.replaceAll('"', '""')}"`).join(" AND ");
+        const shortLikeSql =
+          shortTokens.length > 0
+            ? ` AND ${shortTokens.map(() => "session_fts.content LIKE ? ESCAPE '\\'").join(" AND ")}`
+            : "";
+        const shortLikeArgs = shortTokens.map((tok) => `%${escapeSqlLike(tok)}%`);
         rows = this.ctx.coreDb.db
           .prepare(
             `SELECT session_fts.session_id, session_fts.bot_id, session_fts.turn_index,
                     session_fts.role, session_fts.content,
-                    s.title AS session_title
+                    s.title AS session_title, s.updated_at
              FROM session_fts
              JOIN sessions s ON s.id = session_fts.session_id
-             WHERE session_fts MATCH ?${extraWhereSql}
-             ORDER BY bm25(session_fts) ASC
+             WHERE session_fts MATCH ?${shortLikeSql}${extraWhereSql}
+             ORDER BY bm25(session_fts) ASC, s.updated_at DESC
              LIMIT ?`,
           )
-          .all(`"${trimmed.replaceAll('"', '""')}"`, ...extraParams, fetchLimit) as RawSearchRow[];
+          .all(matchExpr, ...shortLikeArgs, ...extraParams, fetchLimit) as RawSearchRow[];
       } catch {
         rows = runLikeSearch();
       }
@@ -199,7 +237,7 @@ export class HistorySearchService {
       rows = runLikeSearch();
     }
 
-    const snippetTokens = [trimmed, ...trimmed.split(/\s+/).filter(Boolean)].slice(0, 16);
+    const snippetTokens = [trimmed, ...tokens].slice(0, 16);
     const deduped: SessionSearchHit[] = [];
     const seenSessions = new Set<string>();
     for (const r of rows) {
@@ -232,6 +270,207 @@ export class HistorySearchService {
     },
   ): SessionSearchHit[] {
     return this.searchHistory(sanitizeSearchQuery(query), limit, opts);
+  }
+
+  /**
+   * Unified ranked global search across session titles/briefs, messages, workstreams, and workstream docs.
+   * Supports multi-word EN and CJK queries (1-2 char + 3+ char tokens).
+   */
+  public searchGlobal(query: string, opts: GlobalSearchOptions = {}): GlobalSearchHit[] {
+    const trimmed = sanitizeSearchQuery(query);
+    if (!trimmed) return [];
+    const tokens = [...new Set(trimmed.split(/\s+/).filter(Boolean))].slice(0, 16);
+    if (tokens.length === 0) return [];
+
+    const safeLimit = Math.max(1, Math.min(100, Math.trunc(opts.limit ?? 20) || 20));
+    const types = new Set<GlobalSearchEntityType>(
+      opts.types && opts.types.length > 0
+        ? opts.types
+        : ["sessions", "messages", "workstreams", "docs"],
+    );
+    const includeArchived = opts.includeArchived !== false;
+    const lowerQuery = trimmed.toLowerCase();
+    const snippetTokens = [trimmed, ...tokens].slice(0, 16);
+    const hits: GlobalSearchHit[] = [];
+
+    const scoreTitleAndBody = (title: string, body: string, baseScore: number): number => {
+      const lowerTitle = title.toLowerCase();
+      let score = baseScore;
+      if (lowerTitle === lowerQuery) score += 100;
+      else if (lowerTitle.includes(lowerQuery)) score += 60;
+      else if (tokens.every((t) => lowerTitle.includes(t.toLowerCase()))) score += 45;
+      else if (tokens.some((t) => lowerTitle.includes(t.toLowerCase()))) score += 20;
+      if (body.toLowerCase().includes(lowerQuery)) score += 15;
+      return score;
+    };
+
+    if (types.has("sessions")) {
+      const clauses = tokens.map(
+        () =>
+          "(COALESCE(title, '') LIKE ? ESCAPE '\\' OR COALESCE(continuity_brief, '') LIKE ? ESCAPE '\\' OR COALESCE(first_user_preview, '') LIKE ? ESCAPE '\\' OR COALESCE(last_message_preview, '') LIKE ? ESCAPE '\\')",
+      );
+      const args: Array<string | number> = [];
+      for (const tok of tokens) {
+        const pat = `%${escapeSqlLike(tok)}%`;
+        args.push(pat, pat, pat, pat);
+      }
+      if (!includeArchived) {
+        clauses.push("archived = 0");
+      }
+      const sessRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT id, bot_id, workstream_id, title, continuity_brief, first_user_preview, last_message_preview, updated_at
+           FROM sessions
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY updated_at DESC
+           LIMIT ?`,
+        )
+        .all(...args, safeLimit * 2) as Array<{
+        id: string;
+        bot_id: string;
+        workstream_id: string | null;
+        title: string | null;
+        continuity_brief: string | null;
+        first_user_preview: string | null;
+        last_message_preview: string | null;
+        updated_at: number;
+      }>;
+
+      for (const s of sessRows) {
+        const title = s.title?.trim() || s.id;
+        const body = [s.title ?? "", s.continuity_brief ?? "", s.first_user_preview ?? "", s.last_message_preview ?? ""]
+          .filter(Boolean)
+          .join(" ");
+        hits.push({
+          type: "session",
+          id: s.id,
+          sessionId: s.id,
+          botId: s.bot_id,
+          ...(s.workstream_id ? { workstreamId: s.workstream_id } : {}),
+          title,
+          snippet: buildBoundaryAwareSnippet(body, snippetTokens),
+          score: scoreTitleAndBody(title, body, 50),
+          updatedAt: Number(s.updated_at),
+        });
+      }
+    }
+
+    if (types.has("messages")) {
+      const msgHits = this.searchHistory(trimmed, safeLimit * 2, { includeArchived });
+      const updatedMap = new Map<string, number>();
+      if (msgHits.length > 0) {
+        const ids = [...new Set(msgHits.map((m) => m.sessionId))];
+        const placeholders = ids.map(() => "?").join(", ");
+        const uRows = this.ctx.coreDb.db
+          .prepare(`SELECT id, updated_at FROM sessions WHERE id IN (${placeholders})`)
+          .all(...ids) as Array<{ id: string; updated_at: number }>;
+        for (const u of uRows) updatedMap.set(u.id, Number(u.updated_at));
+      }
+      for (const m of msgHits) {
+        const title = m.sessionTitle?.trim() || m.sessionId;
+        hits.push({
+          type: "message",
+          id: `${m.sessionId}:${m.turnIndex}:${m.role}`,
+          sessionId: m.sessionId,
+          botId: m.botId,
+          turnIndex: m.turnIndex,
+          role: m.role,
+          title,
+          snippet: m.snippet,
+          score: scoreTitleAndBody(title, m.content, 40),
+          updatedAt: updatedMap.get(m.sessionId) ?? 0,
+        });
+      }
+    }
+
+    if (types.has("workstreams")) {
+      const clauses = tokens.map(
+        () =>
+          "(title LIKE ? ESCAPE '\\' OR brief_md LIKE ? ESCAPE '\\' OR COALESCE(closure_summary, '') LIKE ? ESCAPE '\\')",
+      );
+      const args: Array<string | number> = [];
+      for (const tok of tokens) {
+        const pat = `%${escapeSqlLike(tok)}%`;
+        args.push(pat, pat, pat);
+      }
+      if (!includeArchived) {
+        clauses.push("status = 'active'");
+      }
+      const wsRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT id, title, brief_md, closure_summary, updated_at
+           FROM workstreams
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY updated_at DESC
+           LIMIT ?`,
+        )
+        .all(...args, safeLimit * 2) as Array<{
+        id: string;
+        title: string;
+        brief_md: string;
+        closure_summary: string | null;
+        updated_at: number;
+      }>;
+      for (const w of wsRows) {
+        const body = [w.title, w.brief_md, w.closure_summary ?? ""].filter(Boolean).join(" ");
+        hits.push({
+          type: "workstream",
+          id: w.id,
+          workstreamId: w.id,
+          title: w.title,
+          snippet: buildBoundaryAwareSnippet(body, snippetTokens),
+          score: scoreTitleAndBody(w.title, body, 55),
+          updatedAt: Number(w.updated_at),
+        });
+      }
+    }
+
+    if (types.has("docs")) {
+      const clauses = tokens.map(
+        () => "(d.slug LIKE ? ESCAPE '\\' OR d.title LIKE ? ESCAPE '\\' OR d.content_md LIKE ? ESCAPE '\\')",
+      );
+      const args: Array<string | number> = [];
+      for (const tok of tokens) {
+        const pat = `%${escapeSqlLike(tok)}%`;
+        args.push(pat, pat, pat);
+      }
+      if (!includeArchived) {
+        clauses.push("w.status = 'active'");
+      }
+      const docRows = this.ctx.coreDb.db
+        .prepare(
+          `SELECT d.id, d.workstream_id, d.slug, d.title, d.content_md, d.updated_at
+           FROM workstream_docs d
+           JOIN workstreams w ON w.id = d.workstream_id
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY d.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(...args, safeLimit * 2) as Array<{
+        id: string;
+        workstream_id: string;
+        slug: string;
+        title: string;
+        content_md: string;
+        updated_at: number;
+      }>;
+      for (const d of docRows) {
+        const body = [d.slug, d.title, d.content_md].filter(Boolean).join(" ");
+        hits.push({
+          type: "doc",
+          id: d.id,
+          workstreamId: d.workstream_id,
+          slug: d.slug,
+          title: d.title,
+          snippet: buildBoundaryAwareSnippet(body, snippetTokens),
+          score: scoreTitleAndBody(d.title, body, 45),
+          updatedAt: Number(d.updated_at),
+        });
+      }
+    }
+
+    hits.sort((a, b) => b.score - a.score || b.updatedAt - a.updatedAt);
+    return hits.slice(0, safeLimit);
   }
 
   /**

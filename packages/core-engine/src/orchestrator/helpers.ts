@@ -88,6 +88,13 @@ export function cleanSessionPreviewText(raw: string): string {
   return s.replace(/[ \t]+/g, " ").trim();
 }
 
+export function formatSessionPreviewText(raw: string | null | undefined, maxChars = 120): string | null {
+  if (!raw) return null;
+  const cleaned = cleanSessionPreviewText(raw).replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
 /**
  * Sanitizes a raw prompt or title candidate by stripping machine wrappers (`<card title="...">`,
  * `[TIER:*]`, `[turn:...]`, `【来自...】` bridge headers, HTML comments, markdown syntax) into a

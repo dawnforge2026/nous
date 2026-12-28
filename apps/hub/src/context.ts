@@ -26,6 +26,7 @@ import type {
   CloudPort,
   CronJob,
   DecisionRequestRecord,
+  DelegationBatchView,
   DraftApprovalScope,
   ExternalDelegationRecord,
   FederationDelegateInputRaw,
@@ -67,6 +68,7 @@ import type {
 import type { ControlledToolGateway } from "./controlled-tools.js";
 import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
+import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
 import type { RelayTunnelService } from "./services/relay-tunnel.js";
 import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
@@ -233,8 +235,12 @@ export interface HubServerOptions {
   continuityBriefTimeoutMs?: number;
   /** Interval (ms) for periodic ArtifactStore.pruneExpired() sweep. Default 10 minutes (0 disables periodic timer). */
   artifactPruneIntervalMs?: number;
+  /** Interval (ms) for periodic SQLite maintenance (prune terminal outbox/receipts/hook_runs + PASSIVE WAL checkpoint). Default 1 hour (0 disables). */
+  dbMaintenanceIntervalMs?: number;
   /** Interval (ms) for periodic idle browser lease sweep. Default 60s (0 disables periodic timer). */
   browserLeaseSweepIntervalMs?: number;
+  /** Interval (ms) for periodic proactive AgentOps anomaly sweep. Default 120s (<= 0 disables periodic timer). */
+  anomalyScanIntervalMs?: number;
   /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
   browserLeaseIdleTtlMs?: number;
   /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
@@ -253,8 +259,12 @@ export interface HubServerOptions {
   hookWebhookFetch?: typeof fetch;
   /** Optional fetch implementation for outbound mobile push notifications (Bark / Webhook; useful for tests). */
   pushFetch?: typeof fetch;
+  /** Optional clock for deterministic Quiet Hours evaluation in mobile push tests. */
+  pushNow?: () => number;
   /** Optional Apple APNs HTTP/2 provider implementation. */
   apnsProvider?: ApnsPushProvider;
+  /** Optional native Node HTTP/2 APNs configuration (falls back to NOUS_APNS_* env vars when omitted). */
+  apnsConfig?: NodeHttp2ApnsProviderConfig;
   /** Optional unidirectional cross-Hub federation peer registry (never persisted with plaintext tokens). */
   federationPeers?: HubFederationPeerRuntimeConfig[];
   /** Optional in-memory credentials map (e.g. from 0600 credentials.env) used to resolve peer `tokenEnv`. */
@@ -263,6 +273,10 @@ export interface HubServerOptions {
   federationFetch?: typeof fetch;
   /** Optional throttle interval (ms) for target-Hub running progress callbacks. Default 15_000ms. */
   federationProgressCallbackIntervalMs?: number;
+  /** Optional interval (ms) for periodic stale external delegation liveness sweeps. Default 60_000ms (0 disables). */
+  federationLivenessIntervalMs?: number;
+  /** Optional inactivity threshold (ms) before probing a `running` external delegation on its Peer Hub. Default 10 minutes. */
+  federationStaleThresholdMs?: number;
   /** Optional profile logs directory for reading detached runner status JSON files (`lifecycle-<id>.status.json`). */
   profileLogsDir?: string;
   /** Override reported Hub version (defaults to HUB_VERSION; useful for deterministic lifecycle tests). */
@@ -350,8 +364,31 @@ export interface DelegationServiceFacade {
     reports: Array<{ id: string }>,
     err: unknown,
   ): void;
-  flushQueuedChildReportsIfIdle(parentSessionId: string): void;
+  flushQueuedChildReportsIfIdle(
+    parentSessionId: string,
+    opts?: { forceBatchId?: string; batchOverrideNote?: string },
+  ): boolean;
   wakeAffectedBatchParents(affected: AffectedBatchParent[] | undefined): void;
+  broadcastDelegationBatchUpdated(
+    batchId: string,
+    action: "created" | "child_completed" | "flushed" | "cancelled",
+    extra?: Record<string, unknown>,
+  ): void;
+  listDelegationBatchViews(filter: {
+    sessionId?: string;
+    workstreamId?: string;
+    includeTree?: boolean;
+    status?: "open" | "flushed" | "cancelled" | "all";
+  }): DelegationBatchView[];
+  flushDelegationBatchByOwner(batchId: string): {
+    batch: DelegationBatchView;
+    woken: boolean;
+    remainingSessions: string[];
+  };
+  cancelDelegationBatchByOwner(batchId: string, reason?: string): {
+    batch: DelegationBatchView;
+    cancelledSessionIds: string[];
+  };
 }
 
 export interface WorkstreamServiceFacade {
@@ -601,6 +638,15 @@ export interface LiveThinkingSnapshot {
   updatedAt: number;
 }
 
+export interface LiveTextSnapshot {
+  sessionId: string;
+  runId: string;
+  generation: number;
+  text: string;
+  activeTurnStartedAt: number;
+  updatedAt: number;
+}
+
 export interface OutboxAndEventsServiceFacade {
   registerOutboxHandlers(): void;
   wireDurableEventListeners(): () => void;
@@ -624,6 +670,15 @@ export interface OutboxAndEventsServiceFacade {
   getLiveThinkingSnapshot(sessionId: string): LiveThinkingSnapshot | null;
   listLiveThinkingSnapshots(): LiveThinkingSnapshot[];
   clearLiveThinkingSnapshot(sessionId: string): void;
+  appendLiveTextDelta(params: {
+    sessionId: string;
+    runId: string;
+    generation: number;
+    text: string;
+    timestamp: number;
+  }): LiveTextSnapshot | null;
+  getLiveTextSnapshot(sessionId: string): LiveTextSnapshot | null;
+  clearLiveTextSnapshot(sessionId: string): void;
 }
 
 export interface FailoverServiceFacade {
@@ -644,6 +699,7 @@ export interface FailoverServiceFacade {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }): {
     accepted: boolean;
     reason?: string;
@@ -686,6 +742,14 @@ export interface FederationDelegateResult {
   delegation: ExternalDelegationRecord;
 }
 
+export interface FederationLivenessReconcileSummary {
+  checked: number;
+  reconciledIds: string[];
+  wokeParentSessionIds: string[];
+  skippedActiveIds: string[];
+  failedProbeIds: string[];
+}
+
 export interface FederationServiceFacade {
   readonly progressCallbackIntervalMs: number;
   listSanitizedPeers(): FederationPeerSummary[];
@@ -697,6 +761,15 @@ export interface FederationServiceFacade {
   deliverCompletionCallback(
     payload: import("@nous/core-engine").FederationNotifyCallbackOutboxPayload,
   ): Promise<void>;
+  cancelRemoteDelegation(
+    payload: import("@nous/core-engine").FederationCancelRemoteOutboxPayload,
+  ): Promise<void>;
+  reconcileStaleExternalDelegations(opts?: {
+    staleThresholdMs?: number;
+    now?: number;
+  }): Promise<FederationLivenessReconcileSummary>;
+  startLivenessReconciler(): void;
+  stopLivenessReconciler(): void;
 }
 
 export interface ControlAuthHeaders {
@@ -814,6 +887,8 @@ export interface HubContext {
       lastHeartbeat?: number;
       cpuLoadPct?: number | null;
       memoryUsedMb?: number | null;
+      memoryTotalMb?: number | null;
+      readOnlyRoots?: string[];
       agentVersion?: string | null;
       action?: string;
       offlineDismissedAt?: number | null;

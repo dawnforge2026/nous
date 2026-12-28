@@ -11,15 +11,21 @@ import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
   RollbackSessionRequestSchema,
+  SessionBroadcastRequestSchema,
   SessionCompletionCallbackInputSchema,
   SessionUpdateInputSchema,
   WorktreeLiveDiffModeSchema,
   type RollbackRestoreSummary,
+  type SessionBroadcastCreatedItem,
+  type SessionBroadcastErrorItem,
+  type SessionBroadcastResponse,
   type WorktreeLiveDiffResult,
   type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
-import { SubmitTurnRequestSchema } from "../utils/http-helpers.js";
+import { broadcastExternalDelegationUpdated } from "./federation.js";
+import { buildSessionExport } from "../services/session-export.js";
+import { sha256Utf8, SubmitTurnRequestSchema } from "../utils/http-helpers.js";
 import {
   assertSafeGitRef,
   classifyNodeFsRpcError,
@@ -65,7 +71,326 @@ function resignEventPayloadArtifacts(
   return changed ? { ...obj, artifacts: refreshed } : payload;
 }
 
+export interface SessionContextMeter {
+  usedTokens: number;
+  windowTokens: number;
+  pct: number;
+  level: "normal" | "warn" | "critical";
+  unknown: boolean;
+}
+
+function computeSessionContextMeter(session: SessionRecord): SessionContextMeter {
+  const peak =
+    session.peakContextTokens > 0
+      ? Math.round(session.peakContextTokens)
+      : Math.max(0, Math.round(session.lastTurnContextTokens ?? 0));
+  const windowTokens =
+    typeof session.contextWindowTokens === "number" &&
+    Number.isFinite(session.contextWindowTokens) &&
+    session.contextWindowTokens > 0
+      ? Math.round(session.contextWindowTokens)
+      : 200_000;
+  const unknown =
+    peak <= 0 && ((session.totalInputTokens ?? 0) > 0 || (session.lastTurnInputTokens ?? 0) > 0);
+  const pct = Math.min(100, Math.max(0, Math.round((peak / windowTokens) * 100)));
+  const level: SessionContextMeter["level"] =
+    pct >= 80 ? "critical" : pct >= 65 ? "warn" : "normal";
+  return { usedTokens: peak, windowTokens, pct, level, unknown };
+}
+
 export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
+  // Unified global search across sessions, messages, workstreams, and workstream docs
+  app.get("/api/v1/search/global", (c) => {
+    const q = c.req.query("q") ?? "";
+    const rawLimit = Number(c.req.query("limit") ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.trunc(rawLimit))) : 20;
+    const rawTypes = c.req.query("types")?.trim();
+    const allowedTypes = new Set(["sessions", "messages", "workstreams", "docs"]);
+    const types = rawTypes
+      ? (rawTypes
+          .split(",")
+          .map((t) => t.trim().toLowerCase())
+          .filter((t) => allowedTypes.has(t)) as Array<
+          "sessions" | "messages" | "workstreams" | "docs"
+        >)
+      : undefined;
+    const rawBotId = c.req.query("botId")?.trim() || undefined;
+    const botId = rawBotId
+      ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
+      : undefined;
+    const workstreamId = c.req.query("workstreamId")?.trim() || undefined;
+    const includeArchivedParam = c.req.query("includeArchived");
+    const includeArchived =
+      includeArchivedParam === "false" || includeArchivedParam === "0"
+        ? false
+        : includeArchivedParam === "true" || includeArchivedParam === "1"
+          ? true
+          : undefined;
+    return c.json({
+      hits: ctx.orchestrator.searchGlobal(q, {
+        limit,
+        ...(types && types.length > 0 ? { types } : {}),
+        ...(botId ? { botId } : {}),
+        ...(workstreamId ? { workstreamId } : {}),
+        ...(includeArchived !== undefined ? { includeArchived } : {}),
+      }),
+    });
+  });
+
+  const broadcastIdempotencyCache = new Map<
+    string,
+    { payloadHash: string; promise: Promise<SessionBroadcastResponse> }
+  >();
+  const MAX_BROADCAST_IDEMPOTENCY_ENTRIES = 500;
+
+  // MUST be registered BEFORE /api/v1/sessions/:id!
+  app.post("/api/v1/sessions/broadcast", async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch (parseErr) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+        },
+        400,
+      );
+    }
+
+    const parsed = SessionBroadcastRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parsed.error.issues
+            .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const body = parsed.data;
+
+    // Validate all target Bots exist and resolve to unique canonical Bot IDs before mutating state
+    const resolvedBots: Array<{
+      rawId: string;
+      bot: NonNullable<ReturnType<CoreOrchestrator["getBotByNameOrId"]>>;
+    }> = [];
+    const seenCanonicalIds = new Set<string>();
+    for (const rawId of body.botIds) {
+      const bot = ctx.orchestrator.getBotByNameOrId(rawId);
+      if (!bot) {
+        return c.json({ error: "BOT_NOT_FOUND", message: `Unknown bot: ${rawId}` }, 400);
+      }
+      if (seenCanonicalIds.has(bot.id)) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: `Duplicate target bot after resolution: "${bot.id}"`,
+          },
+          400,
+        );
+      }
+      seenCanonicalIds.add(bot.id);
+      resolvedBots.push({ rawId, bot });
+    }
+
+    // Validate optional Workstream binding
+    if (body.workstreamId) {
+      const ws = ctx.orchestrator.getWorkstream(body.workstreamId);
+      if (!ws) {
+        return c.json(
+          { error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${body.workstreamId}` },
+          400,
+        );
+      }
+      if (ws.status === "archived") {
+        return c.json(
+          { error: "WORKSTREAM_ARCHIVED", message: `Workstream "${ws.title}" is archived` },
+          400,
+        );
+      }
+    }
+
+    // Validate optional Project binding
+    const boundProject = body.projectId ? ctx.orchestrator.getProject(body.projectId) : null;
+    if (body.projectId && !boundProject) {
+      return c.json(
+        { error: "PROJECT_NOT_FOUND", message: `Unknown project: ${body.projectId}` },
+        400,
+      );
+    }
+
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
+    let resolvedArtifacts: ReturnType<HubContext["services"]["turnLifecycle"]["resolveTurnArtifacts"]>;
+    try {
+      resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(body.artifacts, reqBaseUrl);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+
+    const callerId = c.req.header("x-caller-id")?.trim() || "http";
+    const idempotencyKey = c.req.header("idempotency-key")?.trim() || "";
+    const payloadHash = sha256Utf8(
+      JSON.stringify({
+        botIds: resolvedBots.map((entry) => entry.bot.id),
+        prompt: body.prompt,
+        title: body.title ?? null,
+        workstreamId: body.workstreamId ?? null,
+        projectId: body.projectId ?? null,
+        artifacts: resolvedArtifacts.map((a) => a.artifactId),
+        modelOverrides: body.modelOverrides ?? null,
+        permissionLevel: body.permissionLevel ?? null,
+        acpPermissionPolicy: body.acpPermissionPolicy ?? null,
+        useSandbox: body.useSandbox ?? null,
+      }),
+    );
+
+    const cacheKey = idempotencyKey ? `${callerId}:${idempotencyKey}` : "";
+    if (cacheKey) {
+      const existing = broadcastIdempotencyCache.get(cacheKey);
+      if (existing) {
+        if (existing.payloadHash !== payloadHash) {
+          return c.json(
+            {
+              error: "IDEMPOTENCY_CONFLICT",
+              message: `Idempotency-Key "${idempotencyKey}" was already used with a different broadcast payload`,
+            },
+            409,
+          );
+        }
+        const replayed = await existing.promise;
+        return c.json(replayed, 201);
+      }
+    }
+
+    const executeBroadcast = async (): Promise<SessionBroadcastResponse> => {
+      const broadcastId = `bcast_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const baseTitle = (
+        body.title?.trim() || body.prompt.trim().replace(/\s+/g, " ").slice(0, 48)
+      ).trim();
+
+      const perBotResults = await Promise.all(
+        resolvedBots.map(
+          async ({
+            rawId,
+            bot,
+          }): Promise<
+            | { ok: true; item: SessionBroadcastCreatedItem }
+            | { ok: false; item: SessionBroadcastErrorItem }
+          > => {
+            let createdSessionId: string | undefined;
+            try {
+              const override = body.modelOverrides?.[bot.id] ?? body.modelOverrides?.[rawId];
+              const sameNodeProject =
+                boundProject && boundProject.nodeId === bot.defaultNodeId ? boundProject : null;
+              const sessionTitle = `[对比] ${baseTitle} · ${bot.name}`.slice(0, 200);
+              const session = ctx.orchestrator.createSession({
+                botId: bot.id,
+                title: sessionTitle,
+                source: "broadcast",
+                ...(body.workstreamId ? { workstreamId: body.workstreamId } : {}),
+                ...(boundProject ? { projectId: boundProject.id } : {}),
+                ...(sameNodeProject
+                  ? {
+                      worktreePath: sameNodeProject.repoPath,
+                      branchName: sameNodeProject.defaultBranch,
+                    }
+                  : {}),
+                ...(override?.provider ? { provider: override.provider } : {}),
+                ...(override?.model ? { model: override.model } : {}),
+                ...(override?.effort ? { effort: override.effort } : {}),
+              });
+              createdSessionId = session.id;
+              if (session.workstreamId) {
+                ctx.broadcastWorkstreamUpdate(session.workstreamId, "session_created", {
+                  sessionId: session.id,
+                });
+              }
+
+              const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+                callerId,
+                requestId: `${broadcastId}:${bot.id}`,
+                sessionId: session.id,
+                userPrompt: body.prompt,
+                cwd: (sameNodeProject ? sameNodeProject.repoPath : bot.homeDir) || undefined,
+                artifacts: resolvedArtifacts,
+                permissionLevel: body.permissionLevel,
+                acpPermissionPolicy: body.acpPermissionPolicy,
+                useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+              });
+
+              const latestSession = ctx.orchestrator.getSession(receipt.sessionId);
+              return {
+                ok: true,
+                item: {
+                  botId: bot.id,
+                  botName: bot.name,
+                  sessionId: receipt.sessionId,
+                  runId: receipt.runId,
+                  jobId: receipt.jobId,
+                  status: latestSession?.status ?? "running",
+                  title: latestSession?.title ?? sessionTitle,
+                  model: latestSession?.model ?? session.model,
+                  effort: latestSession?.effort ?? session.effort,
+                },
+              };
+            } catch (err) {
+              return {
+                ok: false,
+                item: {
+                  botId: bot.id,
+                  botName: bot.name,
+                  ...(createdSessionId ? { sessionId: createdSessionId } : {}),
+                  error: err instanceof Error ? err.message : String(err),
+                  ...(err instanceof GuardrailError ? { code: err.code } : {}),
+                },
+              };
+            }
+          },
+        ),
+      );
+
+      const created: SessionBroadcastCreatedItem[] = [];
+      const errors: SessionBroadcastErrorItem[] = [];
+      for (const result of perBotResults) {
+        if (result.ok) {
+          created.push(result.item);
+        } else {
+          errors.push(result.item);
+        }
+      }
+      return { broadcastId, created, errors };
+    };
+
+    const runPromise = executeBroadcast();
+    if (cacheKey) {
+      if (broadcastIdempotencyCache.size >= MAX_BROADCAST_IDEMPOTENCY_ENTRIES) {
+        const oldestKey = broadcastIdempotencyCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          broadcastIdempotencyCache.delete(oldestKey);
+        }
+      }
+      broadcastIdempotencyCache.set(cacheKey, { payloadHash, promise: runPromise });
+      runPromise.catch(() => {
+        const cur = broadcastIdempotencyCache.get(cacheKey);
+        if (cur?.promise === runPromise) {
+          broadcastIdempotencyCache.delete(cacheKey);
+        }
+      });
+    }
+
+    const result = await runPromise;
+    return c.json(result, 201);
+  });
+
   // MUST be registered BEFORE /api/v1/sessions/:id!
   app.get("/api/v1/sessions/search", (c) => {
     const q = c.req.query("q") ?? "";
@@ -129,7 +454,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
 
   app.get("/api/v1/sessions/:id", (c) => {
     const sessionId = c.req.param("id");
-    const session = ctx.orchestrator.getSession(sessionId);
+    const session = ctx.orchestrator.getSessionWithDerivedState(sessionId);
     if (!session) {
       return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
     }
@@ -140,11 +465,20 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const liveSnapshot = isActiveTurnStatus(session.status)
       ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
       : null;
+    const liveTextSnapshot = isActiveTurnStatus(session.status)
+      ? ctx.services.outboxAndEvents.getLiveTextSnapshot(sessionId)
+      : null;
+    const contextMeter = computeSessionContextMeter(merged);
+    const pendingAsyncContinuation = ctx.orchestrator.hasPendingAsyncContinuation(sessionId);
     return c.json({
       session: {
         ...merged,
         ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
       },
+      contextMeter,
+      ...(liveTextSnapshot?.text ? { liveText: liveTextSnapshot.text } : {}),
+      hasPendingAsyncContinuation: pendingAsyncContinuation.waiting,
+      pendingAsyncContinuation,
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });
@@ -201,6 +535,101 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
           { error: err.code, message: err.message },
           err.code === "SESSION_BUSY" ? 409 : 400,
         );
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/sessions/:id/export", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const format = c.req.query("format")?.trim() || "markdown";
+      const includeChainRaw = c.req.query("includeRolloverChain");
+      const includeRolloverChain =
+        includeChainRaw === "false" || includeChainRaw === "0" ? false : true;
+      const exported = buildSessionExport(ctx, {
+        sessionId,
+        format,
+        includeRolloverChain,
+      });
+      return new Response(exported.body, {
+        status: 200,
+        headers: {
+          "content-type": exported.contentType,
+          "content-disposition": `attachment; filename="${exported.filename}"`,
+        },
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError || (err instanceof Error && err.name === "ZodError")) {
+        return c.json({ error: "INVALID_EXPORT_REQUEST", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/sessions/:id/delegation-batches", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const includeTree =
+        c.req.query("includeTree") === "true" || c.req.query("includeTree") === "1";
+      const rawStatus = c.req.query("status")?.trim();
+      const status =
+        rawStatus === "open" || rawStatus === "flushed" || rawStatus === "cancelled" || rawStatus === "all"
+          ? rawStatus
+          : undefined;
+      const batches = ctx.services.delegation.listDelegationBatchViews({
+        sessionId,
+        includeTree,
+        ...(status ? { status } : {}),
+      });
+      return c.json({ batches });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/delegation-batches/:batchId/flush", (c) => {
+    try {
+      const batchId = c.req.param("batchId");
+      const res = ctx.services.delegation.flushDelegationBatchByOwner(batchId);
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/delegation-batches/:batchId/cancel", async (c) => {
+    try {
+      const batchId = c.req.param("batchId");
+      const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+      const res = ctx.services.delegation.cancelDelegationBatchByOwner(
+        batchId,
+        typeof body.reason === "string" && body.reason.trim()
+          ? body.reason.trim()
+          : "owner_batch_cancelled",
+      );
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
       }
       throw err;
     }
@@ -587,6 +1016,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
       }
       if (err instanceof GuardrailError) {
+        if (err.code === "BUDGET_LIMIT_EXCEEDED") {
+          return c.json(
+            { error: err.code, message: err.message, ...(err.details ?? {}) },
+            429,
+          );
+        }
         return c.json(
           { error: err.code, message: err.message },
           err.code === "SESSION_BUSY" ? 409 : 400,
@@ -657,6 +1092,93 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.post("/api/v1/sessions/:id/retry", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const session = ctx.orchestrator.getSession(sessionId);
+      if (!session) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      if (session.status === "closed") {
+        return c.json({ error: "SESSION_CLOSED", message: `Session "${sessionId}" is closed` }, 400);
+      }
+      if (isActiveTurnStatus(session.status) || ctx.orchestrator.isSessionBusy(sessionId)) {
+        return c.json(
+          { error: "SESSION_BUSY", message: `Session "${sessionId}" already has an active turn` },
+          409,
+        );
+      }
+      const events = ctx.orchestrator.listSessionEvents(sessionId, { tail: 200 });
+      let lastUserPrompt = "";
+      let lastRawArtifacts: unknown[] | undefined;
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!;
+        if (ev.kind !== "user_msg") continue;
+        const payload = ev.payload as { text?: unknown; artifacts?: unknown } | null;
+        if (payload && typeof payload.text === "string" && payload.text.trim()) {
+          lastUserPrompt = payload.text;
+          if (Array.isArray(payload.artifacts)) {
+            lastRawArtifacts = payload.artifacts;
+          }
+          break;
+        }
+      }
+      if (!lastUserPrompt) {
+        return c.json(
+          { error: "NO_USER_TURN_TO_RETRY", message: "No previous user prompt found to retry" },
+          400,
+        );
+      }
+      const body = (await c.req.json().catch(() => ({}))) as {
+        cwd?: string;
+        useSandbox?: boolean;
+      };
+      const bot = ctx.orchestrator.getBot(session.botId);
+      const cwd =
+        (typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined) ??
+        ctx.sessionLastCwd.get(sessionId) ??
+        (session.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        ctx.defaultCwd ??
+        process.cwd();
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        lastRawArtifacts,
+        reqBaseUrl,
+        { skipUnknown: true },
+      );
+      const callerId = c.req.header("x-caller-id") ?? "http:retry";
+      const requestId = c.req.header("idempotency-key") ?? `retry_${randomUUID()}`;
+      const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId,
+        requestId,
+        sessionId,
+        userPrompt: lastUserPrompt,
+        cwd,
+        ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+        useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+      });
+      const safeReceipt = receipt.continuityBrief
+        ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
+        : receipt;
+      return c.json(safeReceipt, 202);
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions/:id/cancel", async (c) => {
     const sessionId = c.req.param("id");
     const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
@@ -683,6 +1205,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         sessionIds: res.cancelledSessionIds,
         cancelledTakeoverIds: cancelledTakeovers,
       });
+    }
+    for (const extId of res.cancelledExternalDelegationIds) {
+      const rec = ctx.orchestrator.getExternalDelegation(extId);
+      if (rec) {
+        broadcastExternalDelegationUpdated(ctx, rec, "updated");
+      }
     }
     ctx.services.delegation.wakeAffectedBatchParents(res.affectedBatchParents);
     return c.json(res);
@@ -759,12 +1287,19 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const liveSnapshot = isRunningSession
       ? ctx.services.outboxAndEvents.getLiveThinkingSnapshot(sessionId)
       : null;
-    const safeSession = rawSession
+    const liveTextSnapshot = isRunningSession
+      ? ctx.services.outboxAndEvents.getLiveTextSnapshot(sessionId)
+      : null;
+    const mergedSession = rawSession
+      ? ctx.services.turnLifecycle.mergeLiveSessionUsage(rawSession)
+      : null;
+    const safeSession = mergedSession
       ? {
-          ...ctx.services.turnLifecycle.mergeLiveSessionUsage(rawSession),
+          ...mergedSession,
           ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
         }
       : null;
+    const contextMeter = mergedSession ? computeSessionContextMeter(mergedSession) : null;
     const reqBaseUrl = ctx.resolveRequestBaseUrl({
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
@@ -794,6 +1329,8 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       session: safeSession,
       events: safeEvents,
       hasMore,
+      ...(contextMeter ? { contextMeter } : {}),
+      ...(liveTextSnapshot?.text ? { liveText: liveTextSnapshot.text } : {}),
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });

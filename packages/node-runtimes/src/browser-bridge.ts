@@ -66,7 +66,10 @@ const NAVIGATION_CAPABLE_ACTIONS = new Set<BrowserActionParams["action"]>([
   "frame",
 ]);
 
-export type BrowserGuardErrorCode = "BROWSER_DOMAIN_BLOCKED" | "BROWSER_SCHEME_BLOCKED";
+export type BrowserGuardErrorCode =
+  | "BROWSER_DOMAIN_BLOCKED"
+  | "BROWSER_SCHEME_BLOCKED"
+  | "BROWSER_LEASE_GONE";
 
 export class BrowserGuardError extends Error {
   constructor(
@@ -590,7 +593,9 @@ export class BrowserBridge {
   private readonly createStreamSocket: (url: string) => WebSocket;
 
   private readonly leases = new Map<string, InternalLease>();
+  private readonly deadLeases = new Set<string>();
   private readonly profileLeases = new Map<string, Set<string>>();
+  private readonly touchedProfiles = new Set<string>();
   private readonly profileTabCounters = new Map<string, number>();
   private readonly profileLocks = new Map<string, Promise<void>>();
   private readonly streamInitLocks = new Map<string, Promise<void>>();
@@ -843,18 +848,66 @@ export class BrowserBridge {
     return { profiles };
   }
 
+  private evictLease(lease: InternalLease, markDead = true): void {
+    this.leases.delete(lease.leaseId);
+    this.pausedLeases.delete(lease.leaseId);
+    this.activeTabBySession.delete(lease.sessionName);
+    if (!lease.ephemeral) {
+      const set = this.profileLeases.get(lease.profileId);
+      set?.delete(lease.leaseId);
+      if (set && set.size === 0) {
+        this.profileLeases.delete(lease.profileId);
+      }
+    }
+    if (markDead) {
+      this.deadLeases.add(lease.leaseId);
+      if (this.deadLeases.size > 2048) {
+        const oldest = this.deadLeases.values().next().value;
+        if (oldest !== undefined) this.deadLeases.delete(oldest);
+      }
+    }
+  }
+
+  private evictProfileLeases(profileKey: string, markDead = true): string[] {
+    const evicted: string[] = [];
+    const set = this.profileLeases.get(profileKey);
+    const ids = set ? [...set] : [];
+    for (const leaseId of ids) {
+      const lease = this.leases.get(leaseId);
+      if (lease && !lease.ephemeral) {
+        this.evictLease(lease, markDead);
+        evicted.push(leaseId);
+      }
+    }
+    this.profileLeases.delete(profileKey);
+    this.activeTabBySession.delete(this.getSessionName(profileKey));
+    return evicted;
+  }
+
+  private isDaemonOrTabGoneError(err: unknown): boolean {
+    if (err instanceof BrowserGuardError) return false;
+    if (err instanceof Error && err.name === "AbortError") return false;
+    const msg = err instanceof Error ? err.message : String(err);
+    return /not launched|closed|disconnected|daemon|socket|econn|epipe|target.*not found|tab.*not found|no such tab|browser.*exit|session.*not found/i.test(
+      msg,
+    );
+  }
+
   /**
    * Lists open tabs for a persistent profile WITHOUT cold-launching Chrome.
-   * Probes daemon liveness via `get cdp-url --json` first, joins tabs with active leases,
-   * and redacts URLs/titles.
+   * Probes daemon liveness via `get cdp-url --json` first, reconciles/evicts dead leases
+   * if the Chrome daemon is gone, joins tabs with active leases, and redacts URLs/titles.
    */
   public async listTabs(profileId: string): Promise<BrowserListTabsResult> {
     const profileKey = sanitizeSessionToken(profileId);
     const profileDir = join(this.profilesDir, profileKey);
 
     return this.withProfileLock(profileKey, async () => {
-      const daemonRunning = await this.probeDaemonRunning(profileKey, profileDir);
-      if (!daemonRunning) {
+      const daemonState = await this.probeDaemonState(profileKey, profileDir);
+      if (daemonState !== "running") {
+        if (daemonState === "stopped") {
+          this.evictProfileLeases(profileKey, true);
+        }
         return {
           profileId: profileKey,
           daemonRunning: false,
@@ -1036,8 +1089,11 @@ export class BrowserBridge {
         const profileDir = join(this.profilesDir, profileKey);
         mkdirSync(profileDir, { recursive: true });
 
-        const daemonRunning = await this.probeDaemonRunning(profileKey, profileDir);
-        if (!daemonRunning) {
+        const daemonState = await this.probeDaemonState(profileKey, profileDir);
+        if (daemonState !== "running") {
+          if (daemonState === "stopped") {
+            this.evictProfileLeases(profileKey, true);
+          }
           await this.runForProfile(profileKey, profileDir, ["open", "--", "about:blank"]);
           const initialTabs = await this.tryListRawTabs(profileKey, profileDir);
           const blankTab = initialTabs?.find((t) => t.url === "about:blank") ?? initialTabs?.[0];
@@ -1166,6 +1222,12 @@ export class BrowserBridge {
     const delta = params.delta ?? false;
     const lease = this.leases.get(params.leaseId);
     if (!lease) {
+      if (this.deadLeases.has(params.leaseId)) {
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${params.leaseId}" is no longer valid (Chrome daemon exited or tab closed)`,
+        );
+      }
       throw new Error(`Unknown or released browser tab lease: ${params.leaseId}`);
     }
 
@@ -1193,8 +1255,14 @@ export class BrowserBridge {
         if (controller.signal.aborted) {
           throw makeAbortError(controller.signal.reason);
         }
-        // Re-check lease existence after acquiring lock in case it was released while waiting
+        // Re-check lease existence after acquiring lock in case it was released or evicted while waiting
         if (!this.leases.has(lease.leaseId)) {
+          if (this.deadLeases.has(lease.leaseId)) {
+            throw new BrowserGuardError(
+              "BROWSER_LEASE_GONE",
+              `Browser tab lease "${lease.leaseId}" is no longer valid (Chrome daemon exited or tab closed)`,
+            );
+          }
           throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
         }
 
@@ -1204,7 +1272,28 @@ export class BrowserBridge {
         // Focus this lease's dedicated tab ONLY when switching away from another tab
         // (or when focus state is unknown). Redundant `tab <label>` calls on an already-focused
         // tab wipe agent-browser's `@eN` document ref map!
-        await this.ensureLeaseTabFocused(lease, runOpts);
+        try {
+          await this.ensureLeaseTabFocused(lease, runOpts);
+        } catch (err) {
+          if (this.isDaemonOrTabGoneError(err)) {
+            if (!lease.ephemeral) {
+              const profileDir = join(this.profilesDir, lease.profileId);
+              const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
+              if (!alive) {
+                this.evictProfileLeases(lease.profileId, true);
+              } else {
+                this.evictLease(lease, true);
+              }
+            } else {
+              this.evictLease(lease, true);
+            }
+            throw new BrowserGuardError(
+              "BROWSER_LEASE_GONE",
+              `Browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          throw err;
+        }
 
         const needsDomainContainment =
           lease.allowedDomains.length > 0 && NAVIGATION_CAPABLE_ACTIONS.has(params.action);
@@ -1556,6 +1645,32 @@ export class BrowserBridge {
           if (isSessionResetError(err)) {
             this.activeTabBySession.delete(lease.sessionName);
           }
+          if (this.isDaemonOrTabGoneError(err)) {
+            if (!lease.ephemeral) {
+              const profileDir = join(this.profilesDir, lease.profileId);
+              const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
+              if (!alive) {
+                this.evictProfileLeases(lease.profileId, true);
+                throw new BrowserGuardError(
+                  "BROWSER_LEASE_GONE",
+                  `Browser tab lease "${lease.leaseId}" is gone (Chrome daemon stopped): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+              if (/target.*not found|tab.*not found|no such tab/i.test(err instanceof Error ? err.message : String(err))) {
+                this.evictLease(lease, true);
+                throw new BrowserGuardError(
+                  "BROWSER_LEASE_GONE",
+                  `Browser tab lease "${lease.leaseId}" tab was closed: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            } else {
+              this.evictLease(lease, true);
+              throw new BrowserGuardError(
+                "BROWSER_LEASE_GONE",
+                `Ephemeral browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
           if (params.action === "insert_text") {
             throw sanitizeInsertTextError(err, params.value ?? "");
           }
@@ -1780,6 +1895,7 @@ export class BrowserBridge {
 
       const profileDir = join(this.profilesDir, profileKey);
       mkdirSync(profileDir, { recursive: true });
+      this.activeTabBySession.delete(this.getSessionName(profileKey));
       const { stdout } = await this.runForProfile(profileKey, profileDir, args);
       let resolvedUrl: string | undefined = safeUrl;
       if (params.action !== "open") {
@@ -2214,11 +2330,13 @@ export class BrowserBridge {
     for (const profileId of streamProfileIds) {
       await this.stopStream(profileId);
     }
-    const profileIds = [...this.profileLeases.keys()];
+    const profileIds = [...new Set([...this.profileLeases.keys(), ...this.touchedProfiles])];
     const ephemeralLeases = [...this.leases.values()].filter((l) => l.ephemeral);
     this.leases.clear();
+    this.deadLeases.clear();
     this.pausedLeases.clear();
     this.profileLeases.clear();
+    this.touchedProfiles.clear();
     this.activeTabBySession.clear();
     for (const profileId of profileIds) {
       const profileDir = join(this.profilesDir, profileId);
@@ -2764,11 +2882,11 @@ export class BrowserBridge {
     }
   }
 
-  private async probeDaemonRunning(
+  private async probeDaemonState(
     profileKey: string,
     profileDir: string,
     runOpts?: BrowserCliRunOptions,
-  ): Promise<boolean> {
+  ): Promise<"running" | "stopped" | "unknown"> {
     const sessionName = this.getSessionName(profileKey);
     try {
       const { stdout } = await this.runForProfile(
@@ -2781,23 +2899,32 @@ export class BrowserBridge {
       const parsed = tryParseJson(stdout);
       if (!parsed || typeof parsed !== "object") {
         this.activeTabBySession.delete(sessionName);
-        return false;
+        return "unknown";
       }
       const obj = parsed as { success?: boolean; data?: { cdpUrl?: unknown } | null; cdpUrl?: unknown };
       if (obj.success === false) {
         this.activeTabBySession.delete(sessionName);
-        return false;
+        return "stopped";
       }
       const cdpUrl = obj.data?.cdpUrl ?? obj.cdpUrl;
       const alive = typeof cdpUrl === "string" && cdpUrl.length > 0;
       if (!alive) {
         this.activeTabBySession.delete(sessionName);
+        return "stopped";
       }
-      return alive;
+      return "running";
     } catch {
       this.activeTabBySession.delete(sessionName);
-      return false;
+      return "stopped";
     }
+  }
+
+  private async probeDaemonRunning(
+    profileKey: string,
+    profileDir: string,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<boolean> {
+    return (await this.probeDaemonState(profileKey, profileDir, runOpts)) === "running";
   }
 
   private async waitForInitialTabNavigation(
@@ -3050,8 +3177,13 @@ export class BrowserBridge {
   ): Promise<{ stdout: string; stderr: string }> {
     // STRICT: NEVER pass --allowed-domains or AGENT_BROWSER_ALLOWED_DOMAINS with --profile!
     const sessionName = this.getSessionName(profileKey);
-    if (args[0] === "close") {
+    const isClose = args[0] === "close";
+    const isReadOnlyProbe = args[0] === "get" && args[1] === "cdp-url";
+    if (isClose) {
       this.activeTabBySession.delete(sessionName);
+      this.touchedProfiles.delete(profileKey);
+    } else if (!isReadOnlyProbe) {
+      this.touchedProfiles.add(profileKey);
     }
     try {
       return await this.executor.run(

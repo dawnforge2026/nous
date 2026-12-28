@@ -8,10 +8,18 @@ export class KnowledgeGuardError extends Error {
       | "INVALID_SKILL_NAME"
       | "SECRET_DETECTED"
       | "INVALID_KNOWLEDGE_PATH"
+      | "INVALID_COMMIT_SHA"
+      | "COMMIT_NOT_FOUND"
+      | "REVERT_CONFLICT"
+      | "INVARIANT_NOT_FOUND"
       | "GLOBAL_EDIT_CONFIRM_REQUIRED"
       | "PROTECTED_KNOWLEDGE_FILE"
       | "KNOWLEDGE_FILE_NOT_FOUND"
-      | "EXTERNAL_SKILL_READ_ONLY",
+      | "EXTERNAL_SKILL_READ_ONLY"
+      | "INVALID_TEMPLATE_SLUG"
+      | "INVALID_TEMPLATE_FRONTMATTER"
+      | "TEMPLATE_NOT_FOUND"
+      | "BUILTIN_TEMPLATE_READ_ONLY",
     message: string,
   ) {
     super(message);
@@ -75,7 +83,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
   },
   {
     label: "Nous API token",
-    regex: /\bnous_(?:enroll_)?[a-f0-9]{16,}\b/i,
+    regex: /\bnous_(?:enroll_|dev_)?[a-f0-9]{16,}\b/i,
   },
   {
     label: "API key (sk-)",

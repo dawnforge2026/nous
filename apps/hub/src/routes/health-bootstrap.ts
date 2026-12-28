@@ -2,7 +2,12 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import type { Hono } from "hono";
 import { GuardrailError, type SessionRecord } from "@nous/core-engine";
-import type { HubContext } from "../context.js";
+import type { ControlAuthResult, HubContext } from "../context.js";
+import {
+  INTERNAL_RELAY_DEVICE_HEADER,
+  INTERNAL_RELAY_PEER_HEADER,
+  INTERNAL_RELAY_SECRET_HEADER,
+} from "../services/relay-tunnel.js";
 import {
   INLINE_SAFE_ARTIFACT_MIMES,
   INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
@@ -20,11 +25,26 @@ import { WebBundleLimitError } from "../web-bundle.js";
 
 const MOBILE_WORKSTREAM_BRIEF_MAX_CHARS = 512;
 
-export function trimSessionForMobile(session: SessionRecord): SessionRecord {
+export interface MobilePlanSummary {
+  completed: number;
+  total: number;
+}
+
+export type MobileTrimmedSessionRecord = SessionRecord & {
+  planSummary: MobilePlanSummary | null;
+};
+
+export function trimSessionForMobile(session: SessionRecord): MobileTrimmedSessionRecord {
+  const priorCompleted = Math.max(0, session.latestPlan?.priorCompletedCount ?? 0);
+  const currentEntries = session.latestPlan?.entries ?? [];
+  const total = priorCompleted + currentEntries.length;
+  const completed =
+    priorCompleted + currentEntries.filter((entry) => entry.status === "completed").length;
   return {
     ...session,
     continuityBrief: null,
     latestPlan: null,
+    planSummary: total > 0 ? { completed, total } : null,
   };
 }
 
@@ -64,6 +84,13 @@ export function buildInboxPayload(ctx: HubContext) {
     }));
   const offlineNodes = ctx.orchestrator.listOfflineNodesForInbox();
   const failedJobs = ctx.orchestrator.listActiveFailedJobs(200);
+  const actionableCount =
+    pendingApprovals.length +
+    pendingDecisions.length +
+    pendingDrafts.length +
+    pendingTakeovers.length +
+    pendingTerminalAttention.length +
+    failedJobs.length;
   return {
     generatedAt: Date.now(),
     pendingApprovals,
@@ -73,14 +100,8 @@ export function buildInboxPayload(ctx: HubContext) {
     pendingTerminalAttention,
     offlineNodes,
     failedJobs,
-    totalCount:
-      pendingApprovals.length +
-      pendingDecisions.length +
-      pendingDrafts.length +
-      pendingTakeovers.length +
-      pendingTerminalAttention.length +
-      offlineNodes.length +
-      failedJobs.length,
+    actionableCount,
+    totalCount: actionableCount + offlineNodes.length,
   };
 }
 
@@ -334,11 +355,13 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
     });
+    const relativeDownloadPath = `/api/v1/artifacts/${encodeURIComponent(meta.id)}?token=${encodeURIComponent(token)}`;
     return c.json(
       {
         artifact: meta,
         token,
-        downloadUrl: `${reqBaseUrl}/api/v1/artifacts/${meta.id}?token=${token}`,
+        relativeDownloadPath,
+        downloadUrl: `${reqBaseUrl}${relativeDownloadPath}`,
       },
       201,
     );
@@ -354,13 +377,15 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
     });
+    const relativeDownloadPath = `/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`;
     return c.json({
       artifactId: stored.id,
       mime: stored.mimeType,
       byteSize: stored.byteSize,
       sha256: stored.sha256,
       token,
-      downloadUrl: `${reqBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+      relativeDownloadPath,
+      downloadUrl: `${reqBaseUrl}${relativeDownloadPath}`,
     });
   });
 
@@ -380,6 +405,7 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
         byteSize: number;
         sha256: string;
         token: string;
+        relativeDownloadPath: string;
         downloadUrl: string;
       } | null
     > = {};
@@ -393,13 +419,15 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
         continue;
       }
       const token = ctx.artifacts.signToken(stored.id);
+      const relativeDownloadPath = `/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`;
       urls[id] = {
         artifactId: stored.id,
         mime: stored.mimeType,
         byteSize: stored.byteSize,
         sha256: stored.sha256,
         token,
-        downloadUrl: `${reqBaseUrl}/api/v1/artifacts/${encodeURIComponent(stored.id)}?token=${encodeURIComponent(token)}`,
+        relativeDownloadPath,
+        downloadUrl: `${reqBaseUrl}${relativeDownloadPath}`,
       };
     }
     return c.json({ urls });
@@ -409,12 +437,17 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     const id = c.req.param("id");
     const token = c.req.query("token") ?? "";
     const hasValidSignedToken = Boolean(token) && ctx.artifacts.verifyToken(id, token);
+    const contextControlAuth = c.get("controlAuth" as never) as ControlAuthResult | undefined;
     const hasControlAuth =
       !hasValidSignedToken &&
-      ctx.isControlRequestAuthorized({
-        authorization: c.req.header("authorization"),
-        cookie: c.req.header("cookie"),
-      });
+      (Boolean(contextControlAuth?.authorized) ||
+        ctx.isControlRequestAuthorized({
+          authorization: c.req.header("authorization"),
+          cookie: c.req.header("cookie"),
+          internalRelaySecret: c.req.header(INTERNAL_RELAY_SECRET_HEADER),
+          internalRelayPeerId: c.req.header(INTERNAL_RELAY_PEER_HEADER),
+          internalRelayDeviceId: c.req.header(INTERNAL_RELAY_DEVICE_HEADER),
+        }));
     if (!hasValidSignedToken && !hasControlAuth) {
       return c.json({ error: "UNAUTHORIZED" }, 401);
     }

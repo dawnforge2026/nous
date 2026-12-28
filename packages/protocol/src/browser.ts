@@ -485,6 +485,9 @@ export const BrowserNavigateParamsSchema = z
   });
 export type BrowserNavigateParams = z.infer<typeof BrowserNavigateParamsSchema>;
 
+export const NodeDoctorParamsSchema = z.object({}).default({});
+export type NodeDoctorParams = z.infer<typeof NodeDoctorParamsSchema>;
+
 export const NodeDoctorSyncScopeSchema = z.enum(["browser", "all"]);
 export type NodeDoctorSyncScope = z.infer<typeof NodeDoctorSyncScopeSchema>;
 
@@ -575,6 +578,7 @@ export const ObservatoryDailyUsageSchema = z.object({
   grossInput: z.number().int().nonnegative(),
   steps: z.number().int().nonnegative(),
   sessions: z.number().int().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
 });
 export type ObservatoryDailyUsage = z.infer<typeof ObservatoryDailyUsageSchema>;
 
@@ -589,6 +593,7 @@ export const ObservatoryBotUsageSchema = z.object({
   grossInput: z.number().int().nonnegative(),
   cacheHitRatio: z.number().min(0).max(1),
   weightedCostUnits: z.number().int().nonnegative(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
 });
 export type ObservatoryBotUsage = z.infer<typeof ObservatoryBotUsageSchema>;
 
@@ -640,6 +645,7 @@ export const ObservatoryOverviewSchema = z.object({
     cacheHitRatio: z.number().min(0).max(1),
     uncachedInput: z.number().int().nonnegative().optional(),
     weightedCostUnits: z.number().int().nonnegative().optional(),
+    estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   }),
   sessions: z.object({
     total: z.number().int().nonnegative(),
@@ -666,6 +672,8 @@ export const ObservatoryOverviewSchema = z.object({
       capabilities: NodeCapabilitiesSchema,
       cpuLoadPct: z.number().min(0).max(100).nullable().optional(),
       memoryUsedMb: z.number().nonnegative().nullable().optional(),
+      memoryTotalMb: z.number().nonnegative().nullable().optional(),
+      readOnlyRoots: z.array(z.string()).optional(),
       agentVersion: z.string().nullable().optional(),
     }),
   ),

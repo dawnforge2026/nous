@@ -21,6 +21,7 @@ import { TOGGLE_SHORTCUT_CHEATSHEET_EVENT } from "../components/ui/ShortcutCheat
 export type CockpitShortcutIntent =
   | "close_inspector"
   | "toggle_needs_you_drawer"
+  | "toggle_global_search"
   | "toggle_inspector"
   | "toggle_cmdk"
   | "toggle_sidebar"
@@ -87,6 +88,11 @@ export function classifyCockpitShortcut(
     return "toggle_needs_you_drawer";
   }
 
+  // Cmd/Ctrl + Shift + F -> toggle Global Search Modal
+  if (hasMod && e.shiftKey && !e.altKey && keyLower === "f") {
+    return "toggle_global_search";
+  }
+
   // Platform inspector toggle (macOS: Cmd+. / Cmd+\, Win/Linux: Ctrl+\)
   if (isInspectorShortcutEvent(e as KeyboardEvent, ctx.isMac)) {
     return "toggle_inspector";
@@ -120,12 +126,14 @@ export interface UseCockpitShortcutsParams {
   isMobileViewport: boolean;
   inspectorOpen: boolean;
   cmdkOpen: boolean;
+  globalSearchOpen?: boolean;
   createBotOpen: boolean;
   createProjectOpen: boolean;
   createWorkstreamOpen: boolean;
   activeBot: BotSummary | null;
   bots: BotSummary[];
   setCmdkOpen: Dispatch<SetStateAction<boolean>>;
+  setGlobalSearchOpen?: Dispatch<SetStateAction<boolean>>;
   setMobileDrawerOpen: Dispatch<SetStateAction<boolean>>;
   setSidebarHidden: Dispatch<SetStateAction<boolean>>;
   setCreateBotOpen: Dispatch<SetStateAction<boolean>>;
@@ -150,12 +158,14 @@ export function useCockpitShortcuts({
   isMobileViewport,
   inspectorOpen,
   cmdkOpen,
+  globalSearchOpen = false,
   createBotOpen,
   createProjectOpen,
   createWorkstreamOpen,
   activeBot,
   bots,
   setCmdkOpen,
+  setGlobalSearchOpen,
   setMobileDrawerOpen,
   setSidebarHidden,
   setCreateBotOpen,
@@ -286,6 +296,7 @@ export function useCockpitShortcuts({
       ).some((el) => el.getAttribute("data-testid") !== "shortcut-cheatsheet-modal");
       const hasOtherModalOpen =
         cmdkOpen ||
+        globalSearchOpen ||
         createBotOpen ||
         createProjectOpen ||
         createWorkstreamOpen ||
@@ -318,6 +329,9 @@ export function useCockpitShortcuts({
         if (!evt.defaultPrevented) {
           document.getElementById("nav-inbox")?.click();
         }
+      } else if (intent === "toggle_global_search") {
+        setCmdkOpen(false);
+        setGlobalSearchOpen?.((v) => !v);
       } else if (intent === "toggle_inspector") {
         toggleInspectorSmart();
       } else if (intent === "history_back") {
@@ -325,6 +339,7 @@ export function useCockpitShortcuts({
       } else if (intent === "history_forward") {
         window.history.forward();
       } else if (intent === "toggle_cmdk") {
+        setGlobalSearchOpen?.(false);
         setCmdkOpen((v) => !v);
       } else if (intent === "toggle_sidebar") {
         if (isMobileViewport) {
@@ -359,6 +374,7 @@ export function useCockpitShortcuts({
     isMobileViewport,
     inspectorOpen,
     cmdkOpen,
+    globalSearchOpen,
     createBotOpen,
     createProjectOpen,
     createWorkstreamOpen,
@@ -370,6 +386,7 @@ export function useCockpitShortcuts({
     confirmLeaveUnsavedDrafts,
     navigateGuarded,
     setCmdkOpen,
+    setGlobalSearchOpen,
     setMobileDrawerOpen,
     setSidebarHidden,
     setCreateBotOpen,

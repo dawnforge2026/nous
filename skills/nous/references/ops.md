@@ -2,10 +2,25 @@
 
 ## Telemetry & Diagnostics
 ```bash
+# Live multi-machine cluster dashboard (Hub health, nodes, active sessions, Needs You attention; supports --watch [seconds], --no-color, --json)
+nous status --json
+nous status --watch 3
+
+# Auto-introspected shell tab-completion scripts (bash | zsh | fish)
+nous completion bash
+nous completion zsh
+nous completion fish
+
 # Native Observatory (direct Hub SQLite reads: dailyUsage, byBot, recentRuns, toolLatencyByCategory, node matrix)
 nous observatory --range 7d --bot <botId> --json
 nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json
 nous observatory compact --days 30 --json
+
+# USD Cost Budgets (UTC daily/monthly soft warnings & hard limits for global/bot/workstream)
+nous budget list --json
+nous budget status --json
+nous budget set --scope global --window daily --soft-warn 5 --hard-limit 15 --action block --json
+nous budget delete <budgetId> --json
 
 # Full-tree multi-Bot collaboration & FinOps traces (accepts any session in the task tree)
 nous traces get <rootSessionId> --json
@@ -14,7 +29,8 @@ nous traces get <rootSessionId> --json
 nous doctor --json
 nous doctor --sync --dry-run --json
 
-# Remote Owner-only online node dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
+# Remote Owner-only online node diagnostics & dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
+nous nodes doctor --node <nodeId> --json
 nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 ```
 
@@ -57,6 +73,7 @@ export NOUS_API_TOKEN="nous_..." # or pass --token <token>
 nous nodes list --json
 nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous nodes repos --node <nodeId> --depth 2 --json
+nous nodes doctor --node <nodeId> --json
 nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 nous nodes dismiss-offline <offlineNodeId> --json
 nous nodes delete <offlineNodeId> [--force] --json
@@ -64,6 +81,8 @@ nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json
 nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json
 nous devices list [--status all|active|revoked] --json
 nous devices pair-ticket [--ttl 60] [--hub-name "My Hub"] --json
+nous devices rotate-token --device <deviceId> --json
+nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] --json
 nous devices revoke <deviceId> --json
 nous providers models --json
 nous updates latest [--force] [--endpoint <http(s)Url>] --json
@@ -76,11 +95,16 @@ nous updates latest [--force] [--endpoint <http(s)Url>] --json
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
   --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --tool-groups coder --json
 nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --tool-groups core,git,scheduling,decisions --json
+nous bots mcp list --bot dev --json
+nous bots mcp add --bot dev --name docs-mcp --type http --url https://mcp.example.com --header "Authorization=Bearer ..." --probe --json
+nous bots mcp probe --bot dev --name docs-mcp --json
+nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
 nous session list --active --json
 nous session get --session <sessionId> --json
 nous session rollover-chain <sessionId> --json
+nous session export --session <sessionId> [--format markdown|jsonl|trace_bundle] [--chain|--no-chain] [--out <file>]
 nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
@@ -88,6 +112,7 @@ nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
 nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
+nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
 nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 
@@ -105,27 +130,43 @@ nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-b
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
 nous knowledge context --json
+nous knowledge doctor [--bot <botId>] [--stale-days 90] --json
 nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
 nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
-nous knowledge revert <commitOid> --json
+nous knowledge history [--limit 20] [--path <relPath>] --json
+nous knowledge diff <sha> --json
+nous knowledge revert --sha <sha> --json
+nous knowledge doctor [--stale-days 90] --json
+nous knowledge verify-invariant --scope global --id <invariantId> --json
+nous templates list [--bot <botId>] [--category review] --json
+nous templates show code-review --json
+nous templates create --name release-audit --title "Release Audit" --category ops --body "Audit {{version}} before release." --json
+nous templates render code-review --var target="apps/hub" --json
+nous templates delete release-audit --scope global --json
 nous drafts list --status proposed --json
 # Skill/invariant drafts default to `--scope bot` (writes into the source Bot's private knowledge repo); pass `--scope global` to promote globally.
 nous drafts approve <draftId> [--scope bot|global] --json
 nous drafts reject <draftId> --json
 nous cron list [--mode recurring|once] [--session <sessionId>] [--active] --json
+nous cron preview --expr "30 9 * * 1-5" --timezone Asia/Shanghai --count 5 --json
+nous cron runs <cronId> [--limit 20] --json
 nous cron add --name morning-brief --expr "30 9 * * 1-5" --timezone Asia/Shanghai --kind turn --bot <botId> --prompt "Summarize overnight status" --json
 nous cron add --name check-ci --once --in 5m --session <sessionId> --prompt "Verify CI build result and continue" --json
 nous cron add --name deploy-followup --once --at "2026-12-27T09:00:00Z" --bot <botId> --prompt "Run post-deploy health check" --json
 nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 nous cron run <cronId> --json
+nous hooks list --json
+nous hooks runs [--event before_tool_call] [--hook <hookId>] [--outcome deny] [--limit 50] --json
+nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tmp/demo" --json
 ```
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
 ```bash
-# List, create, inspect, trace, update, bind, search, and delete workstreams
+# List built-in workstream blueprints, and create/inspect/manage workstreams
+nous workstreams blueprints --json
 nous workstreams list [--status active|archived|all] --json
-nous workstreams create --title "Auth v2 Migration" --phase planning --coordinator <botId> \
+nous workstreams create --title "Auth v2 Migration" [--blueprint feature-delivery] --phase planning --coordinator <botId> \
   [--brief "# Goals\n..." | --brief-file ./brief.md] --tags auth,backend --json
 nous workstreams get <workstreamId> --json
 nous workstreams trace <workstreamId> --json
@@ -153,5 +194,13 @@ nous workstreams archive-preview <workstreamId> --json
 nous workstreams archive <workstreamId> [--summary "<md>" | --summary-file ./closure.md] \
   [--keep-sessions] [--cancel-running] [--remove-worktrees <wtId1,wtId2>] [--force-worktrees <wtId2>] --json
 nous workstreams reopen <workstreamId> [--restore-sessions] --json
+```
+
+## Cross-Hub Federation Observability
+```bash
+# Inspect sanitized configured federation peers, DLP status, and cross-Hub delegations
+nous federation peers --json
+nous federation delegations [--status active|pending|running|completed|failed|cancelled] [--limit 50] --json
+nous federation overview [--limit 50] --json
 ```
 

@@ -13,7 +13,7 @@ export const WORKSTREAM_BRIEF_MAX_BYTES = 8 * 1024;
 export const WORKSTREAM_DOC_MAX_BYTES = 64 * 1024;
 export const WORKSTREAM_CLOSURE_MAX_BYTES = 8 * 1024;
 
-export const WORKSTREAM_DOC_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const WORKSTREAM_DOC_SLUG_REGEX = /^(?!.*\.\.)[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?$/;
 
 const utf8Encoder = new TextEncoder();
 
@@ -35,8 +35,45 @@ export type DraftApprovalScope = z.infer<typeof DraftApprovalScopeSchema>;
 
 export const WorkstreamDocSlugSchema = z
   .string()
-  .regex(WORKSTREAM_DOC_SLUG_REGEX, "Workstream document slug must match ^[a-z0-9][a-z0-9_-]{0,63}$");
+  .regex(
+    WORKSTREAM_DOC_SLUG_REGEX,
+    "Workstream document slug must be lowercase alphanumeric (supporting '-', '_', and single '.') without path traversal",
+  );
 export type WorkstreamDocSlug = z.infer<typeof WorkstreamDocSlugSchema>;
+
+export const WorkstreamBlueprintIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "Workstream blueprint id must match ^[a-z0-9][a-z0-9_-]{0,63}$");
+export type WorkstreamBlueprintId = z.infer<typeof WorkstreamBlueprintIdSchema>;
+
+export const WorkstreamBlueprintStarterDocSchema = z.object({
+  slug: WorkstreamDocSlugSchema,
+  title: z.string().trim().min(1).max(200),
+  contentMd: z
+    .string()
+    .refine((v) => utf8ByteLength(v) <= WORKSTREAM_DOC_MAX_BYTES, {
+      message: `contentMd must not exceed ${WORKSTREAM_DOC_MAX_BYTES} bytes`,
+    }),
+});
+export type WorkstreamBlueprintStarterDoc = z.infer<typeof WorkstreamBlueprintStarterDocSchema>;
+
+export const WorkstreamBlueprintSchema = z.object({
+  id: WorkstreamBlueprintIdSchema,
+  name: z.string().trim().min(1).max(120),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().trim().min(1).max(500),
+  category: z.string().trim().min(1).max(64),
+  defaultPhase: WorkstreamPhaseSchema,
+  briefTemplate: z
+    .string()
+    .refine((v) => utf8ByteLength(v) <= WORKSTREAM_BRIEF_MAX_BYTES, {
+      message: `briefTemplate must not exceed ${WORKSTREAM_BRIEF_MAX_BYTES} bytes`,
+    }),
+  starterDocs: z.array(WorkstreamBlueprintStarterDocSchema).max(16),
+  tags: z.array(z.string().trim().min(1).max(64)).max(32).default([]),
+});
+export type WorkstreamBlueprint = z.infer<typeof WorkstreamBlueprintSchema>;
 
 export const WorkstreamRecordSchema = z.object({
   id: z.string().min(1),
@@ -58,6 +95,10 @@ export const WorkstreamSummarySchema = WorkstreamRecordSchema.extend({
   totalSessionCount: z.number().int().nonnegative(),
   activeWorktreeCount: z.number().int().nonnegative(),
   docCount: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative().optional(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  pendingAttentionCount: z.number().int().nonnegative().optional(),
+  openBatchCount: z.number().int().nonnegative().optional(),
 });
 export type WorkstreamSummary = z.infer<typeof WorkstreamSummarySchema>;
 
@@ -72,6 +113,7 @@ export const WorkstreamCreateInputSchema = z.object({
     })
     .optional(),
   tags: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+  blueprintId: WorkstreamBlueprintIdSchema.optional(),
 });
 export type WorkstreamCreateInput = z.infer<typeof WorkstreamCreateInputSchema>;
 

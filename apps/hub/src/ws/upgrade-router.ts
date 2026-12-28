@@ -2,7 +2,7 @@ import type { ServerType } from "@hono/node-server";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import type { WebSocket, WebSocketServer } from "ws";
-import type { BrowserStreamMode } from "@nous/protocol";
+import type { BrowserStreamMode, ClientDeviceScope } from "@nous/protocol";
 import {
   inspectNodeUpgradeTransport,
   type NodeTransportSecurityInfo,
@@ -10,7 +10,9 @@ import {
 
 export interface WsUpgradeAuthResult {
   authorized: boolean;
+  kind?: "admin" | "device" | "none";
   deviceId?: string;
+  scopes?: ClientDeviceScope[];
 }
 
 export interface WsUpgradeRouterDeps {
@@ -37,6 +39,8 @@ export interface WsUpgradeRouterDeps {
     opts: {
       maxFps: number;
       mode: BrowserStreamMode;
+      forceSpectate?: boolean;
+      deviceId?: string;
       leaseId?: string;
       takeoverId?: string;
     },
@@ -45,8 +49,16 @@ export interface WsUpgradeRouterDeps {
     ws: WebSocket,
     nodeId: string,
     name: string,
-    opts: { cols?: number; rows?: number; cwd?: string; autoStart?: boolean },
+    opts: { cols?: number; rows?: number; cwd?: string; autoStart?: boolean; deviceId?: string },
   ) => Promise<void>;
+  /** Optional dedicated WebSocketServer for `/ws/node` (16 MiB maxPayload vs 1 MiB for client sockets). */
+  nodeWss?: WebSocketServer;
+}
+
+function isReadOnlyDeviceAuth(auth: WsUpgradeAuthResult): boolean {
+  if (auth.kind !== "device") return false;
+  const scopes = auth.scopes ?? [];
+  return !scopes.includes("full") && !scopes.includes("admin");
 }
 
 function rejectUpgrade(socket: Duplex, status: 401 | 403, error: string): void {
@@ -76,7 +88,8 @@ export function attachWsUpgradeRouter(
       const upgradeAuth =
         typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
       const transportInfo = inspectNodeUpgradeTransport(req);
-      wss.handleUpgrade(req, socket, head, (ws) => {
+      const targetNodeWss = deps.nodeWss ?? wss;
+      targetNodeWss.handleUpgrade(req, socket, head, (ws) => {
         deps.handleNodeSocket(ws, upgradeAuth, transportInfo);
       });
       return;
@@ -88,16 +101,20 @@ export function attachWsUpgradeRouter(
       return;
     }
 
-    if (urlPath === "/ws/ui") {
+    const resolveUpgradeAuth = (): WsUpgradeAuthResult => {
       const authHeaders = {
         authorization:
           typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
         cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
       };
       const queryToken = fullUrl.searchParams.get("token");
-      const authRes: WsUpgradeAuthResult = deps.resolveControlAuth
+      return deps.resolveControlAuth
         ? deps.resolveControlAuth(authHeaders, queryToken)
         : { authorized: deps.isControlRequestAuthorized(authHeaders, queryToken) };
+    };
+
+    if (urlPath === "/ws/ui") {
+      const authRes = resolveUpgradeAuth();
       if (!authRes.authorized) {
         rejectUpgrade(socket, 401, "UNAUTHORIZED");
         return;
@@ -110,24 +127,19 @@ export function attachWsUpgradeRouter(
 
     const browserMatch = /^\/ws\/browser\/([^/]+)\/([^/]+)$/.exec(urlPath);
     if (browserMatch) {
-      const authed = deps.isControlRequestAuthorized(
-        {
-          authorization:
-            typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-          cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
-        },
-        fullUrl.searchParams.get("token"),
-      );
-      if (!authed) {
+      const authRes = resolveUpgradeAuth();
+      if (!authRes.authorized) {
         rejectUpgrade(socket, 401, "UNAUTHORIZED");
         return;
       }
+      const forceSpectate = isReadOnlyDeviceAuth(authRes);
       const nodeId = decodeURIComponent(browserMatch[1]!);
       const profileId = decodeURIComponent(browserMatch[2]!);
       const rawMaxFps = Number(fullUrl.searchParams.get("maxFps") ?? 15);
       const maxFps = Number.isFinite(rawMaxFps) ? Math.max(1, Math.min(30, Math.trunc(rawMaxFps))) : 15;
       const rawMode = fullUrl.searchParams.get("mode")?.trim().toLowerCase();
-      const mode: BrowserStreamMode = rawMode === "spectate" ? "spectate" : "interactive";
+      const mode: BrowserStreamMode =
+        forceSpectate || rawMode === "spectate" ? "spectate" : "interactive";
       const leaseId =
         fullUrl.searchParams.get("lease")?.trim() ||
         fullUrl.searchParams.get("leaseId")?.trim() ||
@@ -140,6 +152,8 @@ export function attachWsUpgradeRouter(
         void deps.handleBrowserProxySocket(ws, nodeId, profileId, {
           maxFps,
           mode,
+          ...(forceSpectate ? { forceSpectate: true } : {}),
+          ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
           ...(leaseId ? { leaseId } : {}),
           ...(takeoverId ? { takeoverId } : {}),
         });
@@ -149,16 +163,13 @@ export function attachWsUpgradeRouter(
 
     const ptyMatch = /^\/ws\/pty\/([^/]+)\/([^/]+)$/.exec(urlPath);
     if (ptyMatch) {
-      const authed = deps.isControlRequestAuthorized(
-        {
-          authorization:
-            typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-          cookie: typeof req.headers.cookie === "string" ? req.headers.cookie : undefined,
-        },
-        fullUrl.searchParams.get("token"),
-      );
-      if (!authed) {
+      const authRes = resolveUpgradeAuth();
+      if (!authRes.authorized) {
         rejectUpgrade(socket, 401, "UNAUTHORIZED");
+        return;
+      }
+      if (isReadOnlyDeviceAuth(authRes)) {
+        rejectUpgrade(socket, 403, "FORBIDDEN_SCOPE");
         return;
       }
       const nodeId = decodeURIComponent(ptyMatch[1]!);
@@ -171,7 +182,13 @@ export function attachWsUpgradeRouter(
       const rows = rowsRaw !== null && Number.isFinite(Number(rowsRaw)) ? Number(rowsRaw) : undefined;
       const autoStart = autoStartRaw === "1" || autoStartRaw === "true";
       wss.handleUpgrade(req, socket, head, (ws) => {
-        void deps.handlePtyProxySocket(ws, nodeId, name, { cols, rows, cwd: cwdParam, autoStart });
+        void deps.handlePtyProxySocket(ws, nodeId, name, {
+          cols,
+          rows,
+          cwd: cwdParam,
+          autoStart,
+          ...(authRes.deviceId ? { deviceId: authRes.deviceId } : {}),
+        });
       });
       return;
     }

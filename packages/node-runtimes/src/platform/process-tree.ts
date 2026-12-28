@@ -261,13 +261,21 @@ export function unwrapWindowsCommandShim(
   return { command: binPath, argsPrefix: [] };
 }
 
-const SUBPROCESS_SENSITIVE_ENV_PATTERNS: readonly RegExp[] = [
-  // Nous Hub / Node / Channel / Webhook credentials
+/**
+ * Nous control-plane credentials that MUST NEVER be passed to agent subprocesses,
+ * even if explicitly requested via provider `allowlistEnvKeys`.
+ */
+export const NON_ALLOWLISTABLE_NOUS_ENV_PATTERNS: readonly RegExp[] = [
   /^NOUS_API_TOKEN$/i,
   /^NOUS_NODE_ENROLL_TOKEN$/i,
   /^NOUS_HUB_/i,
   /^NOUS_HMAC_/i,
   /^NOUS_NODE_PRIVATE_KEY/i,
+];
+
+const SUBPROCESS_SENSITIVE_ENV_PATTERNS: readonly RegExp[] = [
+  // Nous Hub / Node / Channel / Webhook credentials
+  ...NON_ALLOWLISTABLE_NOUS_ENV_PATTERNS,
   /^WEBHOOK_SECRET$/i,
   /^FEISHU_/i,
   /^LARK_/i,

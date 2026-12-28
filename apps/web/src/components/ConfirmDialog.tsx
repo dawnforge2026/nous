@@ -224,6 +224,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                   <button
                     ref={cancelBtnRef}
                     type="button"
+                    data-testid="confirm-dialog-cancel-btn"
                     autoFocus={isDanger}
                     className="ui-btn ui-btn-sm"
                     onClick={() => settle(false, active.id)}
@@ -233,6 +234,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                   <button
                     ref={confirmBtnRef}
                     type="button"
+                    data-testid="confirm-dialog-confirm-btn"
                     autoFocus={!isDanger}
                     className={`ui-btn ui-btn-sm ${isDanger ? "ui-btn-danger-solid" : "ui-btn-primary"}`}
                     onClick={() => settle(true, active.id)}

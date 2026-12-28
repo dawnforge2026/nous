@@ -79,6 +79,10 @@ pub const FULLSCREEN_SPACE_SETTLE_DELAY_MS: u64 = 120;
 pub const MACOS_TRAFFIC_LIGHT_X: f64 = 16.0;
 pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 24.0;
 pub const FULLSCREEN_CHANGED_EVENT: &str = "nous://fullscreen-changed";
+pub const NAVIGATE_ROUTE_EVENT: &str = "nous:navigate-route";
+pub const UPDATE_PROGRESS_EVAL_MIN_INTERVAL_MS: u64 = 100;
+pub const FULLSCREEN_RESIZE_PROBE_INTERVAL_MS: u64 = 80;
+pub const FULLSCREEN_PLAUSIBLE_JUMP_PX: u32 = 160;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +114,7 @@ pub struct DesktopRuntimeInfo {
     pub custom_titlebar: bool,
     pub mac_vibrancy: bool,
     pub is_fullscreen: bool,
+    pub is_secondary_window: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,9 +155,230 @@ pub fn build_macos_sidebar_effects() -> tauri::utils::config::WindowEffectsConfi
 }
 
 /// Returns true only for trusted Nous cockpit webviews (`"main"` and `"nous-popout-*"`),
-/// explicitly excluding untrusted embedded webviews such as `"web-preview"`.
+/// explicitly excluding untrusted embedded webviews such as `"web-preview"` and `"web-preview-*"`.
 pub fn is_trusted_cockpit_webview_label(label: &str) -> bool {
-    label == "main" || label.starts_with(POPOUT_WINDOW_LABEL_PREFIX)
+    if label == "main" {
+        return true;
+    }
+    label.strip_prefix(POPOUT_WINDOW_LABEL_PREFIX).is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Returns true only for the primary `"main"` cockpit window that owns global desktop leadership
+/// (system tray status/tooltip, dock/taskbar badge count, and OS notifications).
+pub fn is_primary_window_label(label: &str) -> bool {
+    label == "main"
+}
+
+/// Enforces that a privileged cockpit IPC command is invoked only by `"main"` or a trusted
+/// `"nous-popout-*"` window (strictly denying `"web-preview*"` child webviews and unknown labels).
+pub fn ensure_trusted_cockpit_caller(label: &str, command_name: &str) -> Result<(), String> {
+    if is_trusted_cockpit_webview_label(label) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} may only be invoked from a trusted Nous cockpit webview",
+            command_name
+        ))
+    }
+}
+
+/// Returns the isolated child Web Preview webview label namespaced to its host cockpit window.
+pub fn web_preview_child_label_for_host(host_label: &str) -> String {
+    format!("{}-{}", WEB_PREVIEW_WEBVIEW_LABEL, host_label)
+}
+
+fn is_safe_deep_link_id(raw: &str) -> bool {
+    let len = raw.len();
+    if len == 0 || len > 128 || raw.starts_with('.') || raw.contains("..") {
+        return false;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_deep_link_kind(raw: &str) -> bool {
+    let len = raw.len();
+    if len == 0 || len > 64 {
+        return false;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Strictly parses a `nous://` deep-link URL into a validated internal SPA hash route.
+/// Supported forms:
+/// - `nous://session/<id>` -> `#/session/<id>`
+/// - `nous://workstream/<id>` (or `nous://workstreams/<id>`) -> `#/workstreams/<id>`
+/// - `nous://inbox` -> `#/inbox`
+/// - `nous://open?session=<id>[&kind=<kind>]` -> `#/session/<id>[?kind=<kind>]`
+/// - `nous://open?workstream=<id>[&kind=<kind>]` -> `#/workstreams/<id>[?kind=<kind>]`
+/// - `nous://open?kind=inbox` -> `#/inbox`
+///
+/// Rejects non-`nous` schemes, embedded credentials/ports, traversal segments, XSS/script payloads,
+/// and validates the resulting route through `validate_popout_hash_route`.
+pub fn parse_nous_deep_link_to_hash_route(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_POPOUT_HASH_ROUTE_LEN
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "nous" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return None;
+    }
+
+    // Reject raw traversal tokens even before URL normalization hides them.
+    let raw_lower = trimmed.to_ascii_lowercase();
+    if raw_lower.contains("/../")
+        || raw_lower.ends_with("/..")
+        || raw_lower.contains("%2e%2e")
+        || raw_lower.contains("%2f")
+        || raw_lower.contains("%5c")
+    {
+        return None;
+    }
+
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|it| it.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    let candidate = match host.as_str() {
+        "session" => {
+            if segments.len() != 1 || parsed.query().is_some() {
+                return None;
+            }
+            let id = segments[0];
+            if !is_safe_deep_link_id(id) {
+                return None;
+            }
+            format!("#/session/{}", id)
+        }
+        "workstream" | "workstreams" => {
+            if segments.len() != 1 || parsed.query().is_some() {
+                return None;
+            }
+            let id = segments[0];
+            if !is_safe_deep_link_id(id) {
+                return None;
+            }
+            format!("#/workstreams/{}", id)
+        }
+        "inbox" => {
+            if !segments.is_empty() || parsed.query().is_some() {
+                return None;
+            }
+            "#/inbox".to_string()
+        }
+        "open" => {
+            if !segments.is_empty() {
+                return None;
+            }
+            let mut session_id: Option<String> = None;
+            let mut workstream_id: Option<String> = None;
+            let mut kind: Option<String> = None;
+
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "session" => {
+                        if session_id.is_some() || !is_safe_deep_link_id(v.as_ref()) {
+                            return None;
+                        }
+                        session_id = Some(v.into_owned());
+                    }
+                    "workstream" => {
+                        if workstream_id.is_some() || !is_safe_deep_link_id(v.as_ref()) {
+                            return None;
+                        }
+                        workstream_id = Some(v.into_owned());
+                    }
+                    "kind" => {
+                        if kind.is_some() || !is_safe_deep_link_kind(v.as_ref()) {
+                            return None;
+                        }
+                        kind = Some(v.into_owned());
+                    }
+                    _ => return None,
+                }
+            }
+
+            if let Some(sid) = session_id {
+                if let Some(k) = kind {
+                    format!("#/session/{}?kind={}", sid, k)
+                } else {
+                    format!("#/session/{}", sid)
+                }
+            } else if let Some(wid) = workstream_id {
+                if let Some(k) = kind {
+                    format!("#/workstreams/{}?kind={}", wid, k)
+                } else {
+                    format!("#/workstreams/{}", wid)
+                }
+            } else if matches!(kind.as_deref(), Some("inbox" | "needs-you")) {
+                "#/inbox".to_string()
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    validate_popout_hash_route(&candidate).ok()
+}
+
+/// Scans process/single-instance arguments for the first valid `nous://` deep link and returns its
+/// validated SPA hash route.
+pub fn extract_nous_deep_link_from_args<S: AsRef<str>>(args: &[S]) -> Option<String> {
+    for arg in args {
+        let trimmed = arg.as_ref().trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("nous://") {
+            if let Some(route) = parse_nous_deep_link_to_hash_route(trimmed) {
+                return Some(route);
+            }
+        }
+    }
+    None
+}
+
+/// Builds the browser-side CustomEvent dispatch snippet for `"nous:navigate-route"` after
+/// re-validating `hash_route` against `validate_popout_hash_route`.
+pub fn build_navigate_route_dispatch_js(hash_route: &str) -> Result<String, String> {
+    let clean = validate_popout_hash_route(hash_route)?;
+    let payload = serde_json::json!({ "hashRoute": clean });
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    Ok(format!(
+        "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
+        NAVIGATE_ROUTE_EVENT, serialized
+    ))
+}
+
+/// Computes the target URL for reloading/switching a cockpit webview across bundle origins,
+/// preserving any valid SPA `#/...` hash route fragment (e.g. pop-out window session routes).
+pub fn resolve_reloaded_window_url(current_url: Option<&Url>, target_base: &Url) -> Url {
+    let mut next = target_base.clone();
+    if let Some(cur) = current_url {
+        if let Some(frag) = cur.fragment() {
+            let candidate = format!("#{}", frag);
+            if validate_popout_hash_route(&candidate).is_ok() {
+                next.set_fragment(Some(frag));
+            }
+        }
+    }
+    next
 }
 
 /// Strictly validates a client-supplied hash route for secondary pop-out windows.
@@ -810,23 +1036,32 @@ pub fn build_web_preview_nav_dispatch_js(url: &str) -> String {
     )
 }
 
-fn emit_web_preview_nav(app: &AppHandle, url: &str) {
+fn emit_web_preview_nav(app: &AppHandle, host_label: &str, url: &str) {
     let payload = WebPreviewNavEventPayload {
         url: url.to_string(),
     };
     let _ = app.emit_to(
-        tauri::EventTarget::webview("main"),
+        tauri::EventTarget::webview(host_label),
         WEB_PREVIEW_NAV_EVENT,
         payload,
     );
-    if let Some(main_webview) = app.get_webview("main") {
-        let _ = main_webview.eval(&build_web_preview_nav_dispatch_js(url));
+    if let Some(host_webview) = app.get_webview(host_label) {
+        let _ = host_webview.eval(&build_web_preview_nav_dispatch_js(url));
     }
 }
 
-fn hide_web_preview_webview(app: &AppHandle) {
-    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+fn hide_web_preview_webview_for_host(app: &AppHandle, host_label: &str) {
+    let child_label = web_preview_child_label_for_host(host_label);
+    if let Some(child) = app.get_webview(&child_label) {
         let _ = child.hide();
+    }
+}
+
+fn close_web_preview_webview_for_host(app: &AppHandle, host_label: &str) {
+    let child_label = web_preview_child_label_for_host(host_label);
+    if let Some(child) = app.get_webview(&child_label) {
+        let _ = child.hide();
+        let _ = child.close();
     }
 }
 
@@ -1158,17 +1393,179 @@ impl InMemoryCredentialStore {
     }
 }
 
+/// Per-window native drag-hover tracker so drag events in one cockpit window never leak into or
+/// suppress hover state in another open window.
+#[derive(Debug, Default)]
+pub struct PerWindowDragHoverState {
+    active_windows: Mutex<HashSet<String>>,
+}
+
+impl PerWindowDragHoverState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `label` as drag-hovered. Returns `true` ONLY on the `false -> true` transition.
+    pub fn enter_or_over(&self, label: &str) -> bool {
+        self.active_windows
+            .lock()
+            .map(|mut set| set.insert(label.to_string()))
+            .unwrap_or(true)
+    }
+
+    /// Clears drag-hover state for `label`. Returns `true` ONLY on the `true -> false` transition.
+    pub fn leave_or_drop(&self, label: &str) -> bool {
+        self.active_windows
+            .lock()
+            .map(|mut set| set.remove(label))
+            .unwrap_or(false)
+    }
+
+    /// Removes any tracked state when a window is destroyed.
+    pub fn remove(&self, label: &str) {
+        if let Ok(mut set) = self.active_windows.lock() {
+            set.remove(label);
+        }
+    }
+
+    pub fn is_active(&self, label: &str) -> bool {
+        self.active_windows
+            .lock()
+            .map(|set| set.contains(label))
+            .unwrap_or(false)
+    }
+}
+
+/// Per-window throttle for `window.is_fullscreen()` queries inside `WindowEvent::Resized` to avoid
+/// 60–120Hz synchronous AppKit overhead during interactive macOS window dragging while still
+/// probing immediately on large fullscreen/snap size jumps or once >= 80ms have elapsed.
+#[derive(Debug, Default)]
+pub struct FullscreenResizeProbeState {
+    last_probed_at: HashMap<String, std::time::Instant>,
+    last_size: HashMap<String, (u32, u32)>,
+}
+
+impl FullscreenResizeProbeState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn should_probe_fullscreen(
+        &mut self,
+        label: &str,
+        size: (u32, u32),
+        now: std::time::Instant,
+    ) -> bool {
+        let prev_size = self.last_size.insert(label.to_string(), size);
+        let plausible_jump = prev_size.is_none_or(|(pw, ph)| {
+            pw.abs_diff(size.0) >= FULLSCREEN_PLAUSIBLE_JUMP_PX
+                || ph.abs_diff(size.1) >= FULLSCREEN_PLAUSIBLE_JUMP_PX
+        });
+        let elapsed_ok = self.last_probed_at.get(label).is_none_or(|prev| {
+            now.saturating_duration_since(*prev)
+                >= Duration::from_millis(FULLSCREEN_RESIZE_PROBE_INTERVAL_MS)
+        });
+        if plausible_jump || elapsed_ok {
+            self.last_probed_at.insert(label.to_string(), now);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove(&mut self, label: &str) {
+        self.last_probed_at.remove(label);
+        self.last_size.remove(label);
+    }
+}
+
+/// Throttles binary updater `nous:update-progress` JS `eval()` emissions so large downloads emit
+/// only when `progress_pct` changes, at least `min_interval` (>= 100ms) has elapsed, or on final 100%.
+#[derive(Debug)]
+pub struct UpdateProgressThrottle {
+    min_interval: Duration,
+    last_pct: Option<u64>,
+    last_emitted_at: Option<std::time::Instant>,
+    emitted_any: bool,
+}
+
+impl UpdateProgressThrottle {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_pct: None,
+            last_emitted_at: None,
+            emitted_any: false,
+        }
+    }
+
+    pub fn should_emit(&mut self, progress_pct: Option<u64>, now: std::time::Instant) -> bool {
+        let first = !self.emitted_any;
+        let pct_changed = match (self.last_pct, progress_pct) {
+            (_, Some(pct)) => self.last_pct != Some(pct),
+            (Some(_), None) => true,
+            (None, None) => false,
+        };
+        let elapsed_enough = self
+            .last_emitted_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.min_interval);
+        let final_complete = progress_pct == Some(100) && self.last_pct != Some(100);
+
+        if first || pct_changed || final_complete || elapsed_enough {
+            self.emitted_any = true;
+            self.last_pct = progress_pct;
+            self.last_emitted_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Formats the dynamic system tray Needs You / Inbox menu item label.
+pub fn format_tray_pending_menu_label(pending_count: u32) -> String {
+    if pending_count > 0 {
+        format!("待你处理 ({})", pending_count)
+    } else {
+        "待你处理（无）".to_string()
+    }
+}
+
+/// Formats the system tray tooltip with optional live pending Needs You count.
+/// When `pending_count` is `None` or `Some(0)`, preserves the caller's tooltip text unchanged.
+pub fn format_tray_tooltip_with_pending(tooltip: &str, pending_count: Option<u32>) -> String {
+    let base = tooltip.trim();
+    let effective_base = if base.is_empty() {
+        "Nous Agent OS Cockpit"
+    } else {
+        base
+    };
+    match pending_count.filter(|&n| n > 0) {
+        Some(n) => {
+            let badge = format!("待你处理 ({})", n);
+            if effective_base.contains(&badge) {
+                effective_base.to_string()
+            } else {
+                format!("{} · {}", effective_base, badge)
+            }
+        }
+        None => effective_base.to_string(),
+    }
+}
+
 pub struct DesktopState {
     profile: Mutex<String>,
     hub_url: Mutex<String>,
     dropped_files: DroppedFileAllowlist,
     inline_visuals: InlineVisualStore,
     web_preview_allowlist: WebPreviewAllowlist,
-    drag_hover_active: AtomicBool,
+    drag_hover_by_window: PerWindowDragHoverState,
     is_quitting: AtomicBool,
     hide_seq: AtomicU64,
     mac_vibrancy_active: AtomicBool,
     fullscreen_by_window: Mutex<HashMap<String, bool>>,
+    fullscreen_probe_by_window: Mutex<FullscreenResizeProbeState>,
+    tray_pending_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
     test_instance: bool,
@@ -1423,15 +1820,27 @@ pub fn normalize_hub_credential_key(hub_url: &str) -> Option<String> {
 
 /// Conservative logical non-client window chrome `(width, height)` fallback used when the OS
 /// has not yet finalized outer frame geometry immediately after `WebviewWindowBuilder::build()`.
+/// - Frameless windows (`decorations(false)`, e.g. Windows custom titlebar) have `0x0` chrome.
 /// - macOS uses `titleBarStyle: "Overlay"`, where inner == outer (`0x0` chrome).
-/// - Windows adds a native DWM titlebar (~32px) + bottom/side resize borders (~16px W, ~40px H).
-/// - Linux desktop environments typically add a top titlebar (~32px) outside the WebView rect.
-pub fn default_fallback_chrome_logical_for_os(os: &str) -> (f64, f64) {
+/// - Decorated Windows windows add a native DWM titlebar (~32px) + resize borders (~16px W, ~40px H).
+/// - Decorated Linux windows typically add a top titlebar (~32px) outside the WebView rect.
+pub fn default_fallback_chrome_logical_for_os_with_mode(os: &str, frameless: bool) -> (f64, f64) {
+    if frameless {
+        return (0.0, 0.0);
+    }
     match os {
         "windows" => (16.0, 40.0),
         "linux" => (0.0, 32.0),
         _ => (0.0, 0.0),
     }
+}
+
+/// Default logical non-client window chrome fallback matching Nous's default window mode per OS:
+/// frameless (`decorations(false)`) on Windows (`(0.0, 0.0)`), Overlay on macOS (`(0.0, 0.0)`),
+/// and decorated on Linux (`(0.0, 32.0)`).
+pub fn default_fallback_chrome_logical_for_os(os: &str) -> (f64, f64) {
+    let frameless = desktop_chrome_flags_for_os(os).custom_titlebar;
+    default_fallback_chrome_logical_for_os_with_mode(os, frameless)
 }
 
 /// Computes logical non-client window chrome `(chrome_w, chrome_h)` from physical
@@ -2014,7 +2423,7 @@ fn cancel_pending_main_window_hide(app: &AppHandle) {
 }
 
 fn hide_main_window_safely(app: &AppHandle, win: &Window) {
-    hide_web_preview_webview(app);
+    hide_web_preview_webview_for_host(app, win.label());
     #[cfg(target_os = "macos")]
     {
         let is_fullscreen = win.is_fullscreen().unwrap_or(false);
@@ -2119,6 +2528,24 @@ fn emit_native_action(app: &AppHandle, action: &str) {
     }
 }
 
+fn dispatch_validated_hash_route(app: &AppHandle, hash_route: &str) -> bool {
+    let Ok(js) = build_navigate_route_dispatch_js(hash_route) else {
+        return false;
+    };
+    focus_main_window(app);
+    let payload = serde_json::json!({ "hashRoute": hash_route });
+    let _ = app.emit_to(
+        tauri::EventTarget::webview("main"),
+        NAVIGATE_ROUTE_EVENT,
+        payload,
+    );
+    if let Some(webview) = app.get_webview("main") {
+        let _ = webview.eval(&js);
+        return true;
+    }
+    false
+}
+
 fn clamp_window_to_monitor_work_area(win: &Window) {
     if win.is_maximized().unwrap_or(false) {
         return;
@@ -2144,7 +2571,13 @@ fn clamp_window_to_monitor_work_area(win: &Window) {
         .map(|(w, h)| (w as f64 / scale, h as f64 / scale))
         .unwrap_or((DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT));
 
-    let fallback_chrome = default_fallback_chrome_logical_for_os(std::env::consts::OS);
+    let default_frameless = desktop_chrome_flags_for_os(std::env::consts::OS).custom_titlebar;
+    let frameless = win
+        .is_decorated()
+        .map(|decorated| !decorated)
+        .unwrap_or(default_frameless);
+    let fallback_chrome =
+        default_fallback_chrome_logical_for_os_with_mode(std::env::consts::OS, frameless);
     let (chrome_w, chrome_h) =
         compute_non_client_chrome_logical(outer_phys, inner_phys, scale, fallback_chrome);
 
@@ -2681,6 +3114,7 @@ fn get_desktop_info(window: Window, state: State<'_, DesktopState>) -> DesktopRu
         custom_titlebar: chrome_flags.custom_titlebar,
         mac_vibrancy,
         is_fullscreen,
+        is_secondary_window: !is_primary_window_label(window.label()),
     }
 }
 
@@ -2710,9 +3144,10 @@ fn window_toggle_maximize(window: Window) -> Result<bool, String> {
 fn window_close(app: AppHandle, window: Window) -> Result<(), String> {
     // Secondary pop-out windows always close cleanly without hiding to tray or quitting the app.
     if window.label() != "main" {
+        close_web_preview_webview_for_host(&app, window.label());
         return window.close().map_err(|e| e.to_string());
     }
-    hide_web_preview_webview(&app);
+    hide_web_preview_webview_for_host(&app, "main");
     let (quitting, test_instance_active) = app
         .try_state::<DesktopState>()
         .map(|s| (s.is_quitting.load(Ordering::SeqCst), s.test_instance))
@@ -2725,6 +3160,7 @@ fn window_close(app: AppHandle, window: Window) -> Result<(), String> {
         hide_main_window_safely(&app, &window);
         Ok(())
     } else {
+        close_web_preview_webview_for_host(&app, "main");
         window.close().map_err(|e| e.to_string())
     }
 }
@@ -2737,6 +3173,25 @@ fn window_is_maximized(window: Window) -> Result<bool, String> {
 #[tauri::command]
 fn window_start_dragging(window: Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_window_always_on_top(
+    caller: Webview,
+    window: Window,
+    always_on_top: bool,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_window_always_on_top")?;
+    window
+        .set_always_on_top(always_on_top)
+        .map_err(|e| e.to_string())?;
+    Ok(window.is_always_on_top().unwrap_or(always_on_top))
+}
+
+#[tauri::command]
+fn get_window_always_on_top(caller: Webview, window: Window) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_window_always_on_top")?;
+    window.is_always_on_top().map_err(|e| e.to_string())
 }
 
 fn handle_cockpit_new_window(app: &AppHandle, url: &Url) -> NewWindowResponse<tauri::Wry> {
@@ -2883,11 +3338,7 @@ async fn open_local_file_in_app(
     line: Option<u32>,
     column: Option<u32>,
 ) -> Result<LocalFileOpenResult, String> {
-    if caller.label() != "main" {
-        return Err(
-            "open_local_file_in_app may only be invoked from the main cockpit webview".to_string(),
-        );
-    }
+    ensure_trusted_cockpit_caller(caller.label(), "open_local_file_in_app")?;
     let trimmed = path.trim().to_string();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("Invalid local file path".to_string());
@@ -2912,12 +3363,7 @@ async fn save_and_open_remote_preview_file(
     line: Option<u32>,
     column: Option<u32>,
 ) -> Result<LocalFileOpenResult, String> {
-    if caller.label() != "main" {
-        return Err(
-            "save_and_open_remote_preview_file may only be invoked from the main cockpit webview"
-                .to_string(),
-        );
-    }
+    ensure_trusted_cockpit_caller(caller.label(), "save_and_open_remote_preview_file")?;
     let normalized_app = normalize_open_file_app(&app)?.to_string();
     let cache_root = app_handle
         .try_state::<DesktopState>()
@@ -2964,7 +3410,19 @@ fn get_local_profile_credentials(profile: String) -> Result<LocalProfileCredenti
 }
 
 #[tauri::command]
-fn set_tray_status(app: AppHandle, status: String, tooltip: String) -> Result<(), String> {
+fn set_tray_status(
+    app: AppHandle,
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    status: String,
+    tooltip: String,
+    pending_count: Option<u32>,
+) -> Result<(), String> {
+    // Only the primary `"main"` window owns global tray status/tooltip leadership.
+    if !is_primary_window_label(caller.label()) {
+        return Ok(());
+    }
+    let formatted_tooltip = format_tray_tooltip_with_pending(&tooltip, pending_count);
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let icon = Image::new_owned(
             render_branded_tray_icon_rgba(&status),
@@ -2972,7 +3430,15 @@ fn set_tray_status(app: AppHandle, status: String, tooltip: String) -> Result<()
             TRAY_ICON_SIZE,
         );
         tray.set_icon(Some(icon)).map_err(|e| e.to_string())?;
-        tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())?;
+        tray.set_tooltip(Some(formatted_tooltip))
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(count) = pending_count {
+        if let Ok(guard) = state.tray_pending_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(format_tray_pending_menu_label(count));
+            }
+        }
     }
     Ok(())
 }
@@ -3033,13 +3499,13 @@ async fn web_preview_open(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    if caller.label() != "main" {
-        return Err("web_preview_open may only be invoked from the main cockpit webview".to_string());
-    }
+    let host_label = caller.label().to_string();
+    ensure_trusted_cockpit_caller(&host_label, "web_preview_open")?;
     let parsed_url = validate_web_preview_child_url(&url)?;
     let bounds = validate_and_clamp_web_preview_bounds(x, y, width, height)?;
+    let child_label = web_preview_child_label_for_host(&host_label);
 
-    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+    if let Some(child) = app.get_webview(&child_label) {
         let _ = child.set_position(LogicalPosition::new(bounds.x, bounds.y));
         let _ = child.set_size(LogicalSize::new(bounds.width, bounds.height));
         child.navigate(parsed_url).map_err(|e| e.to_string())?;
@@ -3047,18 +3513,20 @@ async fn web_preview_open(
         return Ok(());
     }
 
-    let main_window = app
-        .get_window("main")
-        .ok_or_else(|| "Main window not found".to_string())?;
+    let host_window = app
+        .get_window(&host_label)
+        .ok_or_else(|| format!("Host window '{}' not found", host_label))?;
 
     let app_for_nav = app.clone();
+    let host_for_nav = host_label.clone();
     let app_for_load = app.clone();
+    let host_for_load = host_label;
     let app_for_new_win = app.clone();
 
-    let builder = WebviewBuilder::new(WEB_PREVIEW_WEBVIEW_LABEL, WebviewUrl::External(parsed_url))
+    let builder = WebviewBuilder::new(&child_label, WebviewUrl::External(parsed_url))
         .on_navigation(move |nav_url| {
             if is_allowed_external_url(nav_url.as_str()) {
-                emit_web_preview_nav(&app_for_nav, nav_url.as_str());
+                emit_web_preview_nav(&app_for_nav, &host_for_nav, nav_url.as_str());
                 true
             } else {
                 false
@@ -3069,7 +3537,7 @@ async fn web_preview_open(
             if is_allowed_external_url(page_url.as_str())
                 && matches!(payload.event(), PageLoadEvent::Started | PageLoadEvent::Finished)
             {
-                emit_web_preview_nav(&app_for_load, page_url.as_str());
+                emit_web_preview_nav(&app_for_load, &host_for_load, page_url.as_str());
             }
         })
         .on_new_window(move |popup_url, _features| {
@@ -3081,7 +3549,7 @@ async fn web_preview_open(
             NewWindowResponse::Deny
         });
 
-    main_window
+    host_window
         .add_child(
             builder,
             LogicalPosition::new(bounds.x, bounds.y),
@@ -3102,13 +3570,10 @@ async fn web_preview_set_bounds(
     height: f64,
     visible: bool,
 ) -> Result<(), String> {
-    if caller.label() != "main" {
-        return Err(
-            "web_preview_set_bounds may only be invoked from the main cockpit webview".to_string(),
-        );
-    }
+    ensure_trusted_cockpit_caller(caller.label(), "web_preview_set_bounds")?;
     let bounds = validate_and_clamp_web_preview_bounds(x, y, width, height)?;
-    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+    let child_label = web_preview_child_label_for_host(caller.label());
+    if let Some(child) = app.get_webview(&child_label) {
         if visible {
             child
                 .set_position(LogicalPosition::new(bounds.x, bounds.y))
@@ -3130,13 +3595,10 @@ async fn web_preview_navigate(
     caller: Webview,
     action: String,
 ) -> Result<(), String> {
-    if caller.label() != "main" {
-        return Err(
-            "web_preview_navigate may only be invoked from the main cockpit webview".to_string(),
-        );
-    }
+    ensure_trusted_cockpit_caller(caller.label(), "web_preview_navigate")?;
     let js = web_preview_navigate_js(&action)?;
-    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
+    let child_label = web_preview_child_label_for_host(caller.label());
+    if let Some(child) = app.get_webview(&child_label) {
         child.eval(js).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -3144,15 +3606,8 @@ async fn web_preview_navigate(
 
 #[tauri::command]
 async fn web_preview_close(app: AppHandle, caller: Webview) -> Result<(), String> {
-    if caller.label() != "main" {
-        return Err(
-            "web_preview_close may only be invoked from the main cockpit webview".to_string(),
-        );
-    }
-    if let Some(child) = app.get_webview(WEB_PREVIEW_WEBVIEW_LABEL) {
-        let _ = child.hide();
-        let _ = child.close();
-    }
+    ensure_trusted_cockpit_caller(caller.label(), "web_preview_close")?;
+    close_web_preview_webview_for_host(&app, caller.label());
     Ok(())
 }
 
@@ -3325,19 +3780,21 @@ fn confirm_app_quit(
 }
 
 #[tauri::command]
-fn set_window_title(app: AppHandle, title: String) -> Result<(), String> {
+fn set_window_title(window: Window, title: String) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(window.label(), "set_window_title")?;
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    if let Some(win) = app.get_window("main") {
-        win.set_title(trimmed).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    window.set_title(trimmed).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_badge_count(app: AppHandle, count: Option<i64>) -> Result<(), String> {
+fn set_badge_count(app: AppHandle, caller: Webview, count: Option<i64>) -> Result<(), String> {
+    // Only the primary `"main"` window owns global dock/taskbar badge leadership.
+    if !is_primary_window_label(caller.label()) {
+        return Ok(());
+    }
     let normalized = count.filter(|&n| n > 0);
     if let Some(win) = app.get_window("main") {
         let _ = win.set_badge_count(normalized);
@@ -3359,7 +3816,17 @@ fn set_badge_count(app: AppHandle, count: Option<i64>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn send_native_notification(app: AppHandle, title: String, body: String) -> Result<bool, String> {
+fn send_native_notification(
+    app: AppHandle,
+    caller: Webview,
+    title: String,
+    body: String,
+) -> Result<bool, String> {
+    // Only the primary `"main"` window owns OS notification leadership to prevent duplicate alerts
+    // when secondary pop-out windows are open.
+    if !is_primary_window_label(caller.label()) {
+        return Ok(false);
+    }
     let clean_title = title.trim();
     if clean_title.is_empty() {
         return Ok(false);
@@ -3509,6 +3976,9 @@ async fn install_update_impl(
 
     let started = AtomicBool::new(false);
     let downloaded = AtomicU64::new(0);
+    let progress_throttle = Mutex::new(UpdateProgressThrottle::new(Duration::from_millis(
+        UPDATE_PROGRESS_EVAL_MIN_INTERVAL_MS,
+    )));
     let app_for_chunk = app.clone();
     let app_for_finish = app.clone();
 
@@ -3530,15 +4000,21 @@ async fn install_update_impl(
                 let progress_pct = content_length
                     .filter(|&cl| cl > 0)
                     .map(|cl| ((total_dl.saturating_mul(100)) / cl).min(100));
-                if let Some(win) = app_for_chunk.get_webview("main") {
-                    let js = build_update_progress_dispatch_js(&serde_json::json!({
-                        "event": "Progress",
-                        "contentLength": content_length,
-                        "chunkLength": chunk_length,
-                        "downloadedBytes": total_dl,
-                        "progressPct": progress_pct,
-                    }));
-                    let _ = win.eval(&js);
+                let should_eval = progress_throttle
+                    .lock()
+                    .map(|mut t| t.should_emit(progress_pct, std::time::Instant::now()))
+                    .unwrap_or(true);
+                if should_eval {
+                    if let Some(win) = app_for_chunk.get_webview("main") {
+                        let js = build_update_progress_dispatch_js(&serde_json::json!({
+                            "event": "Progress",
+                            "contentLength": content_length,
+                            "chunkLength": chunk_length,
+                            "downloadedBytes": total_dl,
+                            "progressPct": progress_pct,
+                        }));
+                        let _ = win.eval(&js);
+                    }
                 }
             },
             move || {
@@ -3972,23 +4448,32 @@ fn is_main_window_on_nous_app(app: &AppHandle) -> Option<bool> {
         .map(|url| is_nous_app_origin_url(&url))
 }
 
-fn navigate_main_window_to_url(app: &AppHandle, target_url: &str, reload_if_same_origin: bool) {
+fn navigate_all_cockpit_webviews_to_url(
+    app: &AppHandle,
+    target_url: &str,
+    reload_if_same_origin: bool,
+) {
     let Ok(parsed) = Url::parse(target_url) else {
         return;
     };
-    if let Some(win) = app.get_webview("main") {
+    let target_is_nous_app = is_nous_app_origin_url(&parsed);
+    for (label, webview) in app.webviews() {
+        if !is_trusted_cockpit_webview_label(&label) {
+            continue;
+        }
+        let current_url = webview.url().ok();
         if reload_if_same_origin
-            && win
-                .url()
-                .ok()
-                .is_some_and(|cur| is_nous_app_origin_url(&cur))
-            && is_nous_app_origin_url(&parsed)
+            && target_is_nous_app
+            && current_url
+                .as_ref()
+                .is_some_and(is_nous_app_origin_url)
         {
-            if win.reload().is_ok() {
-                return;
+            if webview.reload().is_ok() {
+                continue;
             }
         }
-        let _ = win.navigate(parsed);
+        let next_url = resolve_reloaded_window_url(current_url.as_ref(), &parsed);
+        let _ = webview.navigate(next_url);
     }
 }
 
@@ -4009,7 +4494,7 @@ fn arm_web_bundle_boot_watchdog(
                 short_id
             );
             let _ = store_clone.reset_to_builtin(Some(reason), Some(now_iso8601()));
-            navigate_main_window_to_url(&app_handle, format_builtin_app_url(), false);
+            navigate_all_cockpit_webviews_to_url(&app_handle, format_builtin_app_url(), false);
         }
     });
 }
@@ -4062,7 +4547,7 @@ fn trigger_safe_mode_builtin_reset(app: &AppHandle) {
         let _ = store.reset_to_builtin(None, None);
     }
     focus_main_window(app);
-    navigate_main_window_to_url(app, format_builtin_app_url(), false);
+    navigate_all_cockpit_webviews_to_url(app, format_builtin_app_url(), false);
 }
 
 #[tauri::command]
@@ -4125,7 +4610,7 @@ async fn sync_hub_web_bundle(
                 // Yield briefly so the IPC response resolves cleanly in the WebView before reload.
                 std::thread::sleep(Duration::from_millis(60));
                 arm_web_bundle_boot_watchdog(&app_handle, &store_for_nav, &active_id);
-                navigate_main_window_to_url(&app_handle, format_nous_app_url(), true);
+                navigate_all_cockpit_webviews_to_url(&app_handle, format_nous_app_url(), true);
             });
         }
     }
@@ -4159,7 +4644,7 @@ fn reset_web_bundle_to_builtin(
         let app_handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
-            navigate_main_window_to_url(&app_handle, format_builtin_app_url(), false);
+            navigate_all_cockpit_webviews_to_url(&app_handle, format_builtin_app_url(), false);
         });
     }
     Ok(status)
@@ -4216,10 +4701,18 @@ fn trigger_update_check(app: &AppHandle) {
 fn build_tray_menu(
     app: &tauri::App,
     discovered_profiles: &[LocalProfileSummary],
-) -> tauri::Result<Menu<tauri::Wry>> {
+) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>)> {
     let menu = Menu::new(app)?;
     let show_item = MenuItem::with_id(app, "tray:show", "显示主窗口", true, None::<&str>)?;
+    let inbox_item = MenuItem::with_id(
+        app,
+        "tray:inbox",
+        format_tray_pending_menu_label(0),
+        true,
+        None::<&str>,
+    )?;
     menu.append(&show_item)?;
+    menu.append(&inbox_item)?;
 
     if !discovered_profiles.is_empty() {
         menu.append(&PredefinedMenuItem::separator(app)?)?;
@@ -4253,7 +4746,7 @@ fn build_tray_menu(
 
     let quit_item = MenuItem::with_id(app, "tray:quit", "退出 Nous", true, None::<&str>)?;
     menu.append(&quit_item)?;
-    Ok(menu)
+    Ok((menu, inbox_item))
 }
 
 #[allow(dead_code)]
@@ -4422,11 +4915,23 @@ fn request_app_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// Resolves system tray menu item IDs that navigate the main cockpit webview to a SPA hash route.
+pub fn tray_menu_route_for_id(id: &str) -> Option<&'static str> {
+    match id {
+        "tray:inbox" => Some("#/inbox"),
+        _ => None,
+    }
+}
+
 fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
     if let Some(profile) = id.strip_prefix("tray:profile:") {
         if is_safe_profile_name(profile) {
             switch_profile(app, profile);
         }
+        return;
+    }
+    if let Some(route) = tray_menu_route_for_id(id) {
+        let _ = dispatch_validated_hash_route(app, route);
         return;
     }
     match id {
@@ -4473,8 +4978,12 @@ pub fn run() {
     // from the user's running production desktop app.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if !should_skip_single_instance(test_instance) {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            focus_main_window(app);
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(route) = extract_nous_deep_link_from_args(&args) {
+                let _ = dispatch_validated_hash_route(app, &route);
+            } else {
+                focus_main_window(app);
+            }
         }));
     }
 
@@ -4517,11 +5026,13 @@ pub fn run() {
             dropped_files: DroppedFileAllowlist::new(),
             inline_visuals: InlineVisualStore::new(),
             web_preview_allowlist: WebPreviewAllowlist::new(),
-            drag_hover_active: AtomicBool::new(false),
+            drag_hover_by_window: PerWindowDragHoverState::new(),
             is_quitting: AtomicBool::new(false),
             hide_seq: AtomicU64::new(0),
             mac_vibrancy_active: AtomicBool::new(false),
             fullscreen_by_window: Mutex::new(HashMap::new()),
+            fullscreen_probe_by_window: Mutex::new(FullscreenResizeProbeState::new()),
+            tray_pending_item: Mutex::new(None),
             launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
             test_instance,
@@ -4537,6 +5048,8 @@ pub fn run() {
             window_close,
             window_is_maximized,
             window_start_dragging,
+            set_window_always_on_top,
+            get_window_always_on_top,
             open_route_window,
             list_local_profiles,
             get_local_profile_credentials,
@@ -4618,7 +5131,19 @@ pub fn run() {
             let cold_boot_bundle_id = web_bundle_store
                 .active_bundle_dir()
                 .and_then(|_| web_bundle_store.active_bundle_id());
-            if cold_boot_bundle_id.is_some() {
+            let startup_deep_link_route = if !test_instance {
+                let cli_args: Vec<String> = std::env::args().skip(1).collect();
+                extract_nous_deep_link_from_args(&cli_args)
+            } else {
+                None
+            };
+            if let Some(ref deep_link_route) = startup_deep_link_route {
+                if let Ok(resolved_url) =
+                    resolve_popout_webview_url(cold_boot_bundle_id.is_some(), deep_link_route)
+                {
+                    win_config.url = resolved_url;
+                }
+            } else if cold_boot_bundle_id.is_some() {
                 if let Ok(nous_app_url) = Url::parse(format_nous_app_url()) {
                     win_config.url = WebviewUrl::External(nous_app_url);
                 }
@@ -4691,7 +5216,12 @@ pub fn run() {
             if !test_instance {
                 let discovered_profiles =
                     discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
-                let tray_menu = build_tray_menu(app, &discovered_profiles)?;
+                let (tray_menu, tray_pending_item) = build_tray_menu(app, &discovered_profiles)?;
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    if let Ok(mut slot) = state.tray_pending_item.lock() {
+                        *slot = Some(tray_pending_item);
+                    }
+                }
                 let tray_icon = Image::new_owned(
                     render_branded_tray_icon_rgba("degraded"),
                     TRAY_ICON_SIZE,
@@ -4724,9 +5254,26 @@ pub fn run() {
         .on_window_event(|window, event| match event {
             // Detect macOS/cross-OS fullscreen transitions on resize and notify the window webview
             // so macOS Overlay titlebar clearance smoothly collapses from 80px to 12px in fullscreen.
-            WindowEvent::Resized(_) => {
-                let is_fs = window.is_fullscreen().unwrap_or(false);
+            // Throttled/debounced during rapid drag resizes to avoid 60-120Hz synchronous AppKit
+            // `window.is_fullscreen()` calls.
+            WindowEvent::Resized(size) => {
                 let app = window.app_handle();
+                let should_probe = app
+                    .try_state::<DesktopState>()
+                    .and_then(|s| {
+                        s.fullscreen_probe_by_window.lock().ok().map(|mut probe| {
+                            probe.should_probe_fullscreen(
+                                window.label(),
+                                (size.width, size.height),
+                                std::time::Instant::now(),
+                            )
+                        })
+                    })
+                    .unwrap_or(true);
+                if !should_probe {
+                    return;
+                }
+                let is_fs = window.is_fullscreen().unwrap_or(false);
                 let transitioned = app
                     .try_state::<DesktopState>()
                     .and_then(|s| s.fullscreen_by_window.lock().ok().map(|mut map| {
@@ -4741,10 +5288,16 @@ pub fn run() {
                 }
             }
             WindowEvent::Destroyed => {
-                if let Some(state) = window.app_handle().try_state::<DesktopState>() {
+                let app = window.app_handle();
+                close_web_preview_webview_for_host(app, window.label());
+                if let Some(state) = app.try_state::<DesktopState>() {
                     if let Ok(mut map) = state.fullscreen_by_window.lock() {
                         map.remove(window.label());
                     }
+                    if let Ok(mut probe) = state.fullscreen_probe_by_window.lock() {
+                        probe.remove(window.label());
+                    }
+                    state.drag_hover_by_window.remove(window.label());
                 }
             }
             // Sync keyboard focus directly into WebView2 when the Windows window becomes active
@@ -4755,13 +5308,13 @@ pub fn run() {
                     let _ = webview.set_focus();
                 }
             }
-            // Notify WebView of native OS drag hover states (deduplicated so Over doesn't spam eval).
+            // Notify WebView of native OS drag hover states (isolated per window & deduplicated).
             WindowEvent::DragDrop(DragDropEvent::Enter { .. })
             | WindowEvent::DragDrop(DragDropEvent::Over { .. }) => {
                 let app = window.app_handle();
                 let should_emit = app
                     .try_state::<DesktopState>()
-                    .map(|s| !s.drag_hover_active.swap(true, Ordering::SeqCst))
+                    .map(|s| s.drag_hover_by_window.enter_or_over(window.label()))
                     .unwrap_or(true);
                 if should_emit {
                     if let Some(webview) = app.get_webview(window.label()) {
@@ -4773,8 +5326,8 @@ pub fn run() {
                 let app = window.app_handle();
                 let should_emit = app
                     .try_state::<DesktopState>()
-                    .map(|s| s.drag_hover_active.swap(false, Ordering::SeqCst))
-                    .unwrap_or(true);
+                    .map(|s| s.drag_hover_by_window.leave_or_drop(window.label()))
+                    .unwrap_or(false);
                 if should_emit {
                     if let Some(webview) = app.get_webview(window.label()) {
                         let _ = webview.eval(&build_drag_hover_dispatch_js(false));
@@ -4785,7 +5338,7 @@ pub fn run() {
             WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
                 let app = window.app_handle();
                 if let Some(state) = app.try_state::<DesktopState>() {
-                    if state.drag_hover_active.swap(false, Ordering::SeqCst) {
+                    if state.drag_hover_by_window.leave_or_drop(window.label()) {
                         if let Some(webview) = app.get_webview(window.label()) {
                             let _ = webview.eval(&build_drag_hover_dispatch_js(false));
                         }
@@ -4804,13 +5357,14 @@ pub fn run() {
                 }
             }
             // Hide to tray on close unless confirmed quit, NOUS_QUIT_ON_CLOSE=1, or NOUS_TEST_INSTANCE=1
-            // Secondary pop-out windows always close and destroy cleanly.
+            // Secondary pop-out windows always close and destroy cleanly (along with any child preview).
             WindowEvent::CloseRequested { api, .. } => {
+                let app = window.app_handle();
                 if window.label() != "main" {
+                    close_web_preview_webview_for_host(app, window.label());
                     return;
                 }
-                let app = window.app_handle();
-                hide_web_preview_webview(app);
+                hide_web_preview_webview_for_host(app, "main");
                 let (quitting, test_instance_active) = app
                     .try_state::<DesktopState>()
                     .map(|s| (s.is_quitting.load(Ordering::SeqCst), s.test_instance))
@@ -4822,6 +5376,8 @@ pub fn run() {
                 if !quitting && !quit_on_close {
                     api.prevent_close();
                     hide_main_window_safely(app, window);
+                } else {
+                    close_web_preview_webview_for_host(app, "main");
                 }
             }
             _ => {}
@@ -4831,12 +5387,22 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen {
-            has_visible_windows: false,
-            ..
-        } = event
-        {
-            focus_main_window(app_handle);
+        match event {
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                focus_main_window(app_handle);
+            }
+            tauri::RunEvent::Opened { urls } => {
+                let raw_urls: Vec<String> = urls.iter().map(|u| u.as_str().to_string()).collect();
+                if let Some(route) = extract_nous_deep_link_from_args(&raw_urls) {
+                    let _ = dispatch_validated_hash_route(app_handle, &route);
+                } else {
+                    focus_main_window(app_handle);
+                }
+            }
+            _ => {}
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (app_handle, event);
@@ -5026,34 +5592,63 @@ mod tests {
 
     #[test]
     fn computes_non_client_chrome_from_outer_minus_inner_with_os_fallbacks() {
-        let win_fallback = default_fallback_chrome_logical_for_os("windows");
-        assert_eq!(win_fallback, (16.0, 40.0));
+        // Default Windows mode is frameless (`decorations(false)`) -> (0, 0) fallback;
+        // explicit decorated mode retains conservative (16, 40) DWM fallback.
+        let win_frameless_fallback = default_fallback_chrome_logical_for_os("windows");
+        assert_eq!(win_frameless_fallback, (0.0, 0.0));
+        assert_eq!(
+            default_fallback_chrome_logical_for_os_with_mode("windows", true),
+            (0.0, 0.0)
+        );
+        let win_decorated_fallback =
+            default_fallback_chrome_logical_for_os_with_mode("windows", false);
+        assert_eq!(win_decorated_fallback, (16.0, 40.0));
         assert_eq!(default_fallback_chrome_logical_for_os("macos"), (0.0, 0.0));
         assert_eq!(default_fallback_chrome_logical_for_os("linux"), (0.0, 32.0));
+        assert_eq!(
+            default_fallback_chrome_logical_for_os_with_mode("linux", true),
+            (0.0, 0.0)
+        );
 
-        // Settled Windows 150% DPI window: outer (2064x1349) - inner (2040x1290) = 24x59 phys = 16x39.33 logical
+        // Settled decorated Windows 150% DPI window: outer (2064x1349) - inner (2040x1290) = 24x59 phys = 16x39.33 logical
         let (cw, ch) = compute_non_client_chrome_logical(
             Some((2064, 1349)),
             Some((2040, 1290)),
             1.5,
-            win_fallback,
+            win_decorated_fallback,
         );
         assert!((cw - 16.0).abs() < 0.01);
         assert!((ch - (59.0 / 1.5)).abs() < 0.01);
 
-        // Unsettled Windows cold-start where outer == inner falls back conservatively to (16, 40)
+        // Unsettled decorated Windows cold-start where outer == inner falls back conservatively to (16, 40)
         assert_eq!(
             compute_non_client_chrome_logical(
                 Some((2040, 1290)),
                 Some((2040, 1290)),
                 1.5,
-                win_fallback,
+                win_decorated_fallback,
             ),
             (16.0, 40.0)
         );
         assert_eq!(
-            compute_non_client_chrome_logical(None, Some((2040, 1290)), 1.5, win_fallback),
+            compute_non_client_chrome_logical(
+                None,
+                Some((2040, 1290)),
+                1.5,
+                win_decorated_fallback,
+            ),
             (16.0, 40.0)
+        );
+
+        // Frameless Windows cold-start where outer == inner stays exact (0, 0)
+        assert_eq!(
+            compute_non_client_chrome_logical(
+                Some((2040, 1290)),
+                Some((2040, 1290)),
+                1.5,
+                win_frameless_fallback,
+            ),
+            (0.0, 0.0)
         );
 
         // macOS Overlay titlebar reports outer == inner and keeps zero chrome
@@ -5073,7 +5668,7 @@ mod tests {
                 Some((2500, 2000)),
                 Some((1000, 500)),
                 1.0,
-                win_fallback,
+                win_decorated_fallback,
             ),
             (16.0, 40.0)
         );
@@ -6492,9 +7087,11 @@ mod tests {
             custom_titlebar: false,
             mac_vibrancy: true,
             is_fullscreen: true,
+            is_secondary_window: false,
         };
         let serialized = serde_json::to_value(&info).expect("serialize DesktopRuntimeInfo");
         assert_eq!(serialized["isFullscreen"], serde_json::json!(true));
+        assert_eq!(serialized["isSecondaryWindow"], serde_json::json!(false));
 
         // Fullscreen state transition deduplication on WindowEvent::Resized
         let mut states = HashMap::new();
@@ -6516,5 +7113,372 @@ mod tests {
         assert!(js_enter.contains("\"isFullscreen\":true"));
         let js_exit = build_fullscreen_changed_dispatch_js(false);
         assert!(js_exit.contains("\"isFullscreen\":false"));
+    }
+
+    #[test]
+    fn enforces_trusted_cockpit_callers_per_window_preview_labels_and_primary_leadership() {
+        // Primary & pop-out cockpit windows are trusted
+        assert!(is_trusted_cockpit_webview_label("main"));
+        assert!(is_trusted_cockpit_webview_label("nous-popout-a1b2c3d4"));
+        assert!(ensure_trusted_cockpit_caller("main", "open_local_file_in_app").is_ok());
+        assert!(ensure_trusted_cockpit_caller("nous-popout-a1b2c3d4", "web_preview_open").is_ok());
+
+        // Untrusted web-preview child webviews & arbitrary labels are strictly denied
+        let main_preview_child = web_preview_child_label_for_host("main");
+        let popout_preview_child = web_preview_child_label_for_host("nous-popout-a1b2c3d4");
+        assert_eq!(main_preview_child, "web-preview-main");
+        assert_eq!(popout_preview_child, "web-preview-nous-popout-a1b2c3d4");
+        assert_ne!(main_preview_child, popout_preview_child);
+
+        for untrusted in [
+            WEB_PREVIEW_WEBVIEW_LABEL,
+            main_preview_child.as_str(),
+            popout_preview_child.as_str(),
+            "nous-popout-",
+            "nous-popout-bad/slash",
+            "external-popup",
+            "",
+        ] {
+            assert!(
+                !is_trusted_cockpit_webview_label(untrusted),
+                "must reject untrusted label: {:?}",
+                untrusted
+            );
+            assert!(
+                ensure_trusted_cockpit_caller(untrusted, "web_preview_open").is_err(),
+                "must reject untrusted caller: {:?}",
+                untrusted
+            );
+        }
+
+        // Only `"main"` owns global desktop leadership (tray/badge/OS notifications)
+        assert!(is_primary_window_label("main"));
+        assert!(!is_primary_window_label("nous-popout-a1b2c3d4"));
+        assert!(!is_primary_window_label("web-preview-main"));
+
+        // Secondary window DesktopRuntimeInfo serializes `isSecondaryWindow: true`
+        let secondary_info = DesktopRuntimeInfo {
+            platform: "linux".to_string(),
+            hostname: None,
+            profile: "work".to_string(),
+            tauri_version: "0.9.0".to_string(),
+            hub_url: "http://127.0.0.1:8787".to_string(),
+            updater_endpoint: None,
+            available_profiles: vec![],
+            overlay_titlebar: false,
+            custom_titlebar: false,
+            mac_vibrancy: false,
+            is_fullscreen: false,
+            is_secondary_window: !is_primary_window_label("nous-popout-a1b2c3d4"),
+        };
+        let val = serde_json::to_value(&secondary_info).expect("serialize secondary info");
+        assert_eq!(val["isSecondaryWindow"], serde_json::json!(true));
+
+        // Multi-window hot-reload URL resolution preserves valid pop-out hash routes across origins
+        let hot_base = Url::parse("nous-app://localhost/").unwrap();
+        let builtin_base = Url::parse("tauri://localhost/").unwrap();
+
+        let popout_cur = Url::parse("tauri://localhost/index.html#/session/sess_42").unwrap();
+        assert_eq!(
+            resolve_reloaded_window_url(Some(&popout_cur), &hot_base).as_str(),
+            "nous-app://localhost/#/session/sess_42"
+        );
+
+        let popout_hot = Url::parse("nous-app://localhost/#/workstreams/ws_9").unwrap();
+        assert_eq!(
+            resolve_reloaded_window_url(Some(&popout_hot), &builtin_base).as_str(),
+            "tauri://localhost/#/workstreams/ws_9"
+        );
+
+        // Unsafe fragment is stripped rather than carried over
+        let unsafe_cur = Url::parse("tauri://localhost/#javascript:alert(1)").unwrap();
+        assert_eq!(
+            resolve_reloaded_window_url(Some(&unsafe_cur), &hot_base).as_str(),
+            "nous-app://localhost/"
+        );
+    }
+
+    #[test]
+    fn isolates_drag_hover_state_per_window_and_cleans_up_on_destroy() {
+        let drag = PerWindowDragHoverState::new();
+
+        // Enter on main emits once; repeated Over is deduplicated
+        assert!(drag.enter_or_over("main"));
+        assert!(!drag.enter_or_over("main"));
+        assert!(drag.is_active("main"));
+        assert!(!drag.is_active("nous-popout-11111111"));
+
+        // Independent enter on pop-out window emits for pop-out without disturbing main
+        assert!(drag.enter_or_over("nous-popout-11111111"));
+        assert!(!drag.enter_or_over("nous-popout-11111111"));
+        assert!(drag.is_active("main"));
+        assert!(drag.is_active("nous-popout-11111111"));
+
+        // Leave/drop on main only clears main
+        assert!(drag.leave_or_drop("main"));
+        assert!(!drag.leave_or_drop("main"));
+        assert!(!drag.is_active("main"));
+        assert!(drag.is_active("nous-popout-11111111"));
+
+        // Destroy removes pop-out window cleanly
+        drag.remove("nous-popout-11111111");
+        assert!(!drag.is_active("nous-popout-11111111"));
+        assert!(!drag.leave_or_drop("nous-popout-11111111"));
+    }
+
+    #[test]
+    fn parses_nous_deep_links_strictly_and_rejects_xss_or_traversal_payloads() {
+        // Valid deep-link formats
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://session/sess_123").as_deref(),
+            Some("#/session/sess_123")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://session/sess_123/").as_deref(),
+            Some("#/session/sess_123")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("NOUS://workstream/ws_alpha-1").as_deref(),
+            Some("#/workstreams/ws_alpha-1")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://workstreams/ws_alpha-2").as_deref(),
+            Some("#/workstreams/ws_alpha-2")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://inbox").as_deref(),
+            Some("#/inbox")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://inbox/").as_deref(),
+            Some("#/inbox")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?session=sess_42&kind=approval")
+                .as_deref(),
+            Some("#/session/sess_42?kind=approval")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?session=sess_42").as_deref(),
+            Some("#/session/sess_42")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?workstream=ws_7&kind=brief")
+                .as_deref(),
+            Some("#/workstreams/ws_7?kind=brief")
+        );
+        assert_eq!(
+            parse_nous_deep_link_to_hash_route("nous://open?kind=inbox").as_deref(),
+            Some("#/inbox")
+        );
+
+        // Rejected XSS, traversal, wrong-scheme, credential, and malformed deep links
+        for bad in [
+            "",
+            "https://session/sess_123",
+            "http://inbox",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "nous://javascript:alert(1)",
+            "nous://session/",
+            "nous://session/a/b",
+            "nous://session/..",
+            "nous://session/../etc",
+            "nous://session/%2e%2e/etc",
+            "nous://session/.hidden",
+            "nous://session/a..b",
+            "nous://session/<script>alert(1)</script>",
+            "nous://session/sess'onclick=alert(1)",
+            "nous://session/sess\"bad",
+            "nous://session/sess\nbad",
+            "nous://session/sess\\bad",
+            "nous://workstream/",
+            "nous://inbox/extra",
+            "nous://inbox?foo=bar",
+            "nous://open",
+            "nous://open?session=javascript:alert(1)",
+            "nous://open?session=sess_1&kind=\"><img src=x>",
+            "nous://open?session=sess_1&extra=1",
+            "nous://open?session=sess_1&session=sess_2",
+            "nous://user:pass@session/sess_1",
+            "nous://session:8080/sess_1",
+            "nous://unknown/foo",
+        ] {
+            assert_eq!(
+                parse_nous_deep_link_to_hash_route(bad),
+                None,
+                "expected rejected deep link: {:?}",
+                bad
+            );
+        }
+
+        // Single-instance arg extraction skips binary path, flags, and invalid links
+        let args = vec![
+            "/Applications/Nous.app/Contents/MacOS/Nous",
+            "--flag",
+            "nous://session/<script>",
+            "nous://open?session=sess_99&kind=approval",
+        ];
+        assert_eq!(
+            extract_nous_deep_link_from_args(&args).as_deref(),
+            Some("#/session/sess_99?kind=approval")
+        );
+
+        let js = build_navigate_route_dispatch_js("#/session/sess_99?kind=approval").unwrap();
+        assert!(js.contains(NAVIGATE_ROUTE_EVENT));
+        assert!(js.contains("\"#/session/sess_99?kind=approval\""));
+        assert!(build_navigate_route_dispatch_js("javascript:alert(1)").is_err());
+    }
+
+    #[test]
+    fn formats_dynamic_tray_pending_labels_and_tooltips() {
+        assert_eq!(format_tray_pending_menu_label(0), "待你处理（无）");
+        assert_eq!(format_tray_pending_menu_label(3), "待你处理 (3)");
+
+        assert_eq!(
+            format_tray_tooltip_with_pending("Nous 已连接", None),
+            "Nous 已连接"
+        );
+        assert_eq!(
+            format_tray_tooltip_with_pending("Nous 已连接", Some(0)),
+            "Nous 已连接"
+        );
+        assert_eq!(
+            format_tray_tooltip_with_pending("Nous 已连接", Some(3)),
+            "Nous 已连接 · 待你处理 (3)"
+        );
+        // Does not duplicate if caller already included the exact badge
+        assert_eq!(
+            format_tray_tooltip_with_pending("Nous 已连接 · 待你处理 (3)", Some(3)),
+            "Nous 已连接 · 待你处理 (3)"
+        );
+        assert_eq!(
+            format_tray_tooltip_with_pending("  ", Some(2)),
+            "Nous Agent OS Cockpit · 待你处理 (2)"
+        );
+    }
+
+    #[test]
+    fn clamps_windows_frameless_vs_decorated_geometry_accurately() {
+        let frameless_chrome = default_fallback_chrome_logical_for_os_with_mode("windows", true);
+        let decorated_chrome = default_fallback_chrome_logical_for_os_with_mode("windows", false);
+        assert_eq!(frameless_chrome, (0.0, 0.0));
+        assert_eq!(decorated_chrome, (16.0, 40.0));
+
+        // 14" Windows laptop 1279x727 work area:
+        // Frameless (`decorations(false)`) preserves the full work-area height minus 32px margin
+        let (fw, fh) = clamp_window_size_to_work_area_with_chrome(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1279.0,
+            727.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+            frameless_chrome.0,
+            frameless_chrome.1,
+        );
+        assert_eq!((fw, fh), (1247.0, 695.0));
+
+        // Decorated window subtracts 16x40 DWM chrome so outer frame still stays inside work area
+        let (dw, dh) = clamp_window_size_to_work_area_with_chrome(
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            1279.0,
+            727.0,
+            MIN_WINDOW_WIDTH,
+            MIN_WINDOW_HEIGHT,
+            decorated_chrome.0,
+            decorated_chrome.1,
+        );
+        assert_eq!((dw, dh), (1231.0, 655.0));
+        assert!(fw > dw && fh > dh);
+    }
+
+    #[test]
+    fn throttles_updater_progress_evals_and_fullscreen_resize_probes() {
+        let t0 = std::time::Instant::now();
+        let mut throttle =
+            UpdateProgressThrottle::new(Duration::from_millis(UPDATE_PROGRESS_EVAL_MIN_INTERVAL_MS));
+
+        // First progress event always emits
+        assert!(throttle.should_emit(Some(0), t0));
+        // Rapid chunks at same percentage (<100ms) are suppressed
+        assert!(!throttle.should_emit(Some(0), t0 + Duration::from_millis(10)));
+        assert!(!throttle.should_emit(Some(0), t0 + Duration::from_millis(50)));
+        // Percentage change emits immediately
+        assert!(throttle.should_emit(Some(1), t0 + Duration::from_millis(60)));
+        assert!(!throttle.should_emit(Some(1), t0 + Duration::from_millis(90)));
+        // >= 100ms elapsed since last emit (60ms -> 165ms = 105ms) emits even at same pct
+        assert!(throttle.should_emit(Some(1), t0 + Duration::from_millis(165)));
+        // Final 100% emits immediately even <100ms after 99%
+        assert!(throttle.should_emit(Some(99), t0 + Duration::from_millis(170)));
+        assert!(throttle.should_emit(Some(100), t0 + Duration::from_millis(175)));
+        // Duplicate 100% within <100ms is suppressed
+        assert!(!throttle.should_emit(Some(100), t0 + Duration::from_millis(180)));
+
+        // Unknown content_length (`None`) throttles strictly by 100ms interval
+        let mut unknown_throttle =
+            UpdateProgressThrottle::new(Duration::from_millis(UPDATE_PROGRESS_EVAL_MIN_INTERVAL_MS));
+        assert!(unknown_throttle.should_emit(None, t0));
+        assert!(!unknown_throttle.should_emit(None, t0 + Duration::from_millis(40)));
+        assert!(unknown_throttle.should_emit(None, t0 + Duration::from_millis(105)));
+
+        // Fullscreen resize probe throttle skips 60-120Hz incremental drag ticks
+        let mut probe = FullscreenResizeProbeState::new();
+        assert!(probe.should_probe_fullscreen("main", (1360, 860), t0));
+        assert!(!probe.should_probe_fullscreen("main", (1364, 862), t0 + Duration::from_millis(8)));
+        assert!(!probe.should_probe_fullscreen("main", (1370, 866), t0 + Duration::from_millis(16)));
+        // After >= 80ms elapsed, probes again
+        assert!(probe.should_probe_fullscreen("main", (1380, 870), t0 + Duration::from_millis(85)));
+        // Sudden large fullscreen jump (>= 160px) probes immediately even < 80ms later
+        assert!(probe.should_probe_fullscreen(
+            "main",
+            (2880, 1800),
+            t0 + Duration::from_millis(95)
+        ));
+        // Secondary window tracked independently and cleaned up on remove
+        assert!(probe.should_probe_fullscreen(
+            "nous-popout-12345678",
+            (1180, 780),
+            t0 + Duration::from_millis(95)
+        ));
+        probe.remove("nous-popout-12345678");
+        assert!(probe.should_probe_fullscreen(
+            "nous-popout-12345678",
+            (1180, 780),
+            t0 + Duration::from_millis(96)
+        ));
+    }
+
+    #[test]
+    fn guards_always_on_top_commands_and_resolves_tray_inbox_route_dispatch() {
+        for cmd in ["set_window_always_on_top", "get_window_always_on_top"] {
+            assert!(ensure_trusted_cockpit_caller("main", cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller("nous-popout-deadbeef", cmd).is_ok());
+
+            for untrusted in [
+                WEB_PREVIEW_WEBVIEW_LABEL,
+                &web_preview_child_label_for_host("main"),
+                &web_preview_child_label_for_host("nous-popout-deadbeef"),
+                "",
+                "nous-popout-",
+                "untrusted-webview",
+            ] {
+                let err = ensure_trusted_cockpit_caller(untrusted, cmd)
+                    .expect_err("untrusted caller must be rejected");
+                assert!(err.contains(cmd), "error should mention command name: {}", err);
+            }
+        }
+
+        // `tray:inbox` maps cleanly to `#/inbox` and produces a safe CustomEvent dispatch payload
+        let route = tray_menu_route_for_id("tray:inbox").expect("tray:inbox should resolve route");
+        assert_eq!(route, "#/inbox");
+        let js = build_navigate_route_dispatch_js(route).expect("valid route dispatch js");
+        assert!(js.contains(NAVIGATE_ROUTE_EVENT));
+        assert!(js.contains("\"#/inbox\""));
+
+        for non_route_id in ["tray:show", "tray:new_session", "tray:quit", "tray:unknown", ""] {
+            assert_eq!(tray_menu_route_for_id(non_route_id), None);
+        }
     }
 }

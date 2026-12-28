@@ -10,6 +10,8 @@ import {
   createWorktree,
   diffCheckpoints,
   discoverGitRepos,
+  getWorktreeCommitDiff,
+  getWorktreeCommitLog,
   getWorktreeLiveDiff,
   getWorktreeStatus,
   listCheckpoints,
@@ -19,6 +21,7 @@ import {
   readRepoFile,
   removeWorktree,
   restoreCheckpoint,
+  stageOrUnstageWorktreeFiles,
 } from "@nous/git-workspace";
 import {
   BrowserBridge,
@@ -37,10 +40,12 @@ import {
   normalizeHerdrTerminalState,
   probeBrowserCapabilities,
   redactBrowserText,
+  runDoctor,
   syncManifestDependencies,
   type BrowserBridgeOptions,
   type DesktopCuaPolicyInput,
   type HerdrStatusWatcherOptions,
+  type InteractivePtyManagerOptions,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
@@ -71,6 +76,7 @@ import {
   HostExecParamsSchema,
   isToolCallMutating,
   mergeApprovalRulesConfig,
+  NodeDoctorParamsSchema,
   NodeDoctorSyncParamsSchema,
   parseApprovalTargetScope,
   PtyAttachParamsSchema,
@@ -90,6 +96,8 @@ import {
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
   WorktreeCloneCowParamsSchema,
+  WorktreeCommitDiffParamsSchema,
+  WorktreeCommitLogParamsSchema,
   WorktreeCopyCheckpointsParamsSchema,
   WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
@@ -97,16 +105,19 @@ import {
   WorktreeLiveDiffParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
+  WorktreeStageParamsSchema,
   WorktreeStatusParamsSchema,
   type AcpPermissionPolicy,
   type ActiveRunReport,
   type ApprovalDecision,
+  type ApprovalRequest,
   type ApprovalRiskTier,
   type ApprovalRulesConfig,
   type McpServerConfig,
   type NodeCapabilities,
   type PolicyRejectionRecord,
   type SessionEventPush,
+  type TerminalStatusEntry,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -168,6 +179,10 @@ export interface NodeAgentOptions {
   /** Optional profile root directory for isolated per-profile Desktop CUA helper socket/state paths. */
   profileRootDir?: string;
   herdrRuntime?: HerdrPtyRuntime;
+  /** Optional pre-configured built-in InteractivePtyManager (useful for deterministic testing). */
+  interactivePty?: InteractivePtyManager;
+  /** Optional tuning for built-in InteractivePtyManager (e.g. `promptIdleTimeoutMs`). */
+  interactivePtyOptions?: InteractivePtyManagerOptions;
   /** Optional pre-configured HerdrStatusWatcher (for deterministic unit/E2E testing). */
   herdrStatusWatcher?: HerdrStatusWatcher;
   /** Optional HerdrStatusWatcher polling/lifecycle tuning (`enabled: false` disables background polling). */
@@ -257,6 +272,7 @@ interface PendingApprovalEntry {
   targetScope: string;
   denyAllowSession: boolean;
   riskTier?: ApprovalRiskTier;
+  request: ApprovalRequest;
   settle: (decision: ApprovalDecision) => void;
   timer: NodeJS.Timeout;
 }
@@ -393,6 +409,54 @@ function formatDesktopCuaRpcError(
  *   isolated-index Git checkpoints, `herdr-core` PTY management, `agent-browser` tab leases + real-ack
  *   stream proxy, and opt-in Native Desktop CUA (`computer.*`) via persistent `DesktopCuaBridge`.
  */
+/**
+ * Computes an incremental terminal output delta between two `herdr-core` snapshots using
+ * pure line-overlap matching, falling back to a full screen redraw (`\x1b[2J\x1b[H`) ONLY
+ * when overlap is 0 (e.g. full-screen TUI redraw or terminal clear).
+ */
+export function computeTerminalSnapshotDelta(prev: string, next: string): string {
+  if (prev === next) return "";
+  if (!prev) {
+    return next.replace(/\r?\n/g, "\r\n");
+  }
+  if (next.startsWith(prev)) {
+    return next.slice(prev.length).replace(/\r?\n/g, "\r\n");
+  }
+
+  const normPrev = prev.replace(/\r\n/g, "\n");
+  const normNext = next.replace(/\r\n/g, "\n");
+  const prevLines = normPrev.split("\n");
+  const nextLines = normNext.split("\n");
+
+  const maxOverlap = Math.min(prevLines.length, nextLines.length);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matched = true;
+    for (let i = 0; i < overlap; i++) {
+      if (prevLines[prevLines.length - overlap + i] !== nextLines[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
+    // Skip degenerate overlap consisting solely of empty lines when there are non-empty lines
+    const hasNonEmptyOverlap = prevLines
+      .slice(prevLines.length - overlap)
+      .some((line) => line.length > 0);
+    if (!hasNonEmptyOverlap && prevLines.some((line) => line.length > 0)) {
+      continue;
+    }
+    const appended = nextLines.slice(overlap);
+    if (appended.length === 0) {
+      // Snapshot shrank to a suffix of prev — redraw cleanly
+      break;
+    }
+    const prefix = normPrev.endsWith("\n") ? "" : "\r\n";
+    return `${prefix}${appended.join("\r\n")}`;
+  }
+
+  return `\x1b[2J\x1b[H${normNext.replace(/\n/g, "\r\n")}`;
+}
+
 export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
@@ -403,7 +467,8 @@ export class NodeAgent {
   private pty: HerdrPtyRuntime | null;
   private readonly herdrExplicitlyInjected: boolean;
   private readonly herdrStatusWatcher: HerdrStatusWatcher | null;
-  private readonly interactivePty = new InteractivePtyManager();
+  private readonly interactivePty: InteractivePtyManager;
+  private readonly unsubscribeInteractivePtyStatus: () => void;
   private readonly ptySubscriptions = new Map<string, () => void>();
   private readonly herdrPollTimers = new Map<string, { timer: NodeJS.Timeout; lastSnapshot: string }>();
   private readonly activeBrowserStreamViewers = new Map<
@@ -416,6 +481,7 @@ export class NodeAgent {
   private readonly bufferedRuns = new Map<string, PendingFlushRunState>();
   private nextBufferId = 1;
   private readonly inflightRegisterBufferIds = new Set<number>();
+  private readonly inflightRegisterApprovalIds = new Set<string>();
   /** Highest generation established by `session.cancel` per session, fencing stale late `session.run_turn` RPCs. */
   private readonly fencedGenerations = new Map<string, number>();
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
@@ -496,6 +562,21 @@ export class NodeAgent {
       (findExecutableOnPath("hc") || findExecutableOnPath("herdr-core")
         ? new HerdrPtyRuntime()
         : null);
+    this.interactivePty = opts.interactivePty ?? new InteractivePtyManager(opts.interactivePtyOptions);
+    this.unsubscribeInteractivePtyStatus = this.interactivePty.onStatusChange((evt) => {
+      if (!this.isConnected) return;
+      this.sendJson({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "pty.status_snapshot",
+        params: {
+          nodeId: this.identity.nodeId,
+          timestamp: Date.now(),
+          terminals: [evt.entry],
+          delta: true,
+        },
+      });
+    });
     this.herdrStatusWatcher =
       opts.herdrStatusWatcher ??
       (opts.herdrStatusWatcherOptions?.enabled === false
@@ -504,14 +585,26 @@ export class NodeAgent {
             nodeId: this.identity.nodeId,
             runtime: () => this.pty,
             onSnapshot: (snapshot) => {
-              if (this.isConnected) {
+              if (!this.isConnected) return;
+              if (snapshot.delta) {
                 this.sendJson({
                   jsonrpc: "2.0",
                   priority: "normal",
                   method: "pty.status_snapshot",
                   params: snapshot,
                 });
+                return;
               }
+              this.sendJson({
+                jsonrpc: "2.0",
+                priority: "normal",
+                method: "pty.status_snapshot",
+                params: {
+                  ...snapshot,
+                  terminals: this.mergeTerminalStatusEntries(snapshot.terminals),
+                  delta: false,
+                },
+              });
             },
             ...(opts.herdrStatusWatcherOptions?.activePollMs !== undefined
               ? { activePollMs: opts.herdrStatusWatcherOptions.activePollMs }
@@ -560,11 +653,45 @@ export class NodeAgent {
     }));
   }
 
-  /** Triggers an immediate `herdr-core` status poll & snapshot push (useful for deterministic E2E tests). */
+  private mergeTerminalStatusEntries(herdrEntries?: readonly TerminalStatusEntry[]): TerminalStatusEntry[] {
+    const byAddr = new Map<string, TerminalStatusEntry>();
+    for (const entry of this.interactivePty.getTerminalStatusEntries()) {
+      byAddr.set(entry.address, entry);
+    }
+    const herdr = herdrEntries ?? this.herdrStatusWatcher?.getTrackedTerminals() ?? [];
+    for (const entry of herdr) {
+      byAddr.set(entry.address, entry);
+    }
+    return [...byAddr.values()];
+  }
+
+  private pushMergedTerminalStatusSnapshot(timestamp = Date.now()): boolean {
+    if (!this.isConnected) return false;
+    this.sendJson({
+      jsonrpc: "2.0",
+      priority: "normal",
+      method: "pty.status_snapshot",
+      params: {
+        nodeId: this.identity.nodeId,
+        timestamp,
+        terminals: this.mergeTerminalStatusEntries(),
+        delta: false,
+      },
+    });
+    return true;
+  }
+
+  /** Triggers an immediate merged (`herdr-core` + built-in PTY) status poll & snapshot push (useful for deterministic E2E tests). */
   public async pollTerminalStatusNow(opts?: { forceFull?: boolean }): Promise<boolean> {
-    if (!this.herdrStatusWatcher) return false;
-    const res = await this.herdrStatusWatcher.pollOnce(opts);
-    return res.emitted;
+    let emitted = false;
+    if (this.herdrStatusWatcher) {
+      const res = await this.herdrStatusWatcher.pollOnce(opts);
+      emitted = res.emitted;
+    }
+    if (!emitted && this.isConnected && (opts?.forceFull || this.interactivePty.getTerminalStatusEntries().length > 0)) {
+      return this.pushMergedTerminalStatusSnapshot();
+    }
+    return emitted;
   }
 
   public async start(waitForConnectedMs = 10_000): Promise<void> {
@@ -639,6 +766,7 @@ export class NodeAgent {
     }
     this.stopHeartbeatAndPing();
     this.herdrStatusWatcher?.stop();
+    this.unsubscribeInteractivePtyStatus();
     this.browser.stopIdleReaper();
     this.detachAllPtyStreams();
     this.activeBrowserStreamViewers.clear();
@@ -655,6 +783,7 @@ export class NodeAgent {
     this.fencedGenerations.clear();
     this.bufferedRuns.clear();
     this.inflightRegisterBufferIds.clear();
+    this.inflightRegisterApprovalIds.clear();
     await this.browser.dispose().catch(() => undefined);
     await this.desktopCua.dispose().catch(() => undefined);
     await this.interactivePty.dispose().catch(() => undefined);
@@ -720,6 +849,8 @@ export class NodeAgent {
         // Hub has already processed all buffered events embedded in `node.register` before
         // running `reconcileNodeRuns()`, so remove those acknowledged entries from the buffer.
         this.ackInflightRegisterBufferedEvents();
+        const reportedApprovalIds = new Set(this.inflightRegisterApprovalIds);
+        this.inflightRegisterApprovalIds.clear();
         const reconcile = (
           msg.result as
             | {
@@ -742,12 +873,27 @@ export class NodeAgent {
             }
           }
         }
+        // Flush any approvals created during the register handshake round-trip that were not
+        // yet embedded in `node.register.pendingApprovals`.
+        for (const [approvalId, entry] of this.pendingApprovals.entries()) {
+          if (!reportedApprovalIds.has(approvalId) && this.activeRuns.has(entry.runId)) {
+            this.sendJson({
+              jsonrpc: "2.0",
+              priority: "control",
+              method: "policy.approval_request",
+              params: entry.request,
+            });
+          }
+        }
         // Flush any remaining buffered durable events (e.g. events emitted during the handshake
         // round-trip or overflow beyond inline register cap) in strict chronological order.
         this.flushRemainingBufferedEvents(ws);
         this.startHeartbeat();
         this.startPingMonitor(ws);
         this.herdrStatusWatcher?.start({ forceFull: true });
+        if ((!this.herdrStatusWatcher || !this.pty) && this.interactivePty.getTerminalStatusEntries().length > 0) {
+          this.pushMergedTerminalStatusSnapshot();
+        }
         for (const waiter of this.readyWaiters.splice(0)) {
           waiter.resolve();
         }
@@ -772,6 +918,7 @@ export class NodeAgent {
       this.ws = null;
       this.registered = false;
       this.inflightRegisterBufferIds.clear();
+      this.inflightRegisterApprovalIds.clear();
       this.stopHeartbeatAndPing();
       this.herdrStatusWatcher?.stop();
       this.detachAllPtyStreams();
@@ -856,6 +1003,21 @@ export class NodeAgent {
       }
     }
 
+    const pendingApprovals: ApprovalRequest[] = [];
+    this.inflightRegisterApprovalIds.clear();
+    for (const [approvalId, entry] of this.pendingApprovals.entries()) {
+      if (this.activeRuns.has(entry.runId)) {
+        pendingApprovals.push(entry.request);
+        this.inflightRegisterApprovalIds.add(approvalId);
+      }
+    }
+
+    const rawTotalMem = totalmem();
+    const memoryTotalMb =
+      Number.isFinite(rawTotalMem) && rawTotalMem > 0
+        ? Math.round(rawTotalMem / (1024 * 1024))
+        : undefined;
+
     this.sendJson({
       jsonrpc: "2.0",
       id: "register-handshake",
@@ -873,9 +1035,11 @@ export class NodeAgent {
         ...(this.approvalRules ? { approvalRules: this.approvalRules } : {}),
         activeRuns,
         ...(bufferedEvents.length > 0 ? { bufferedEvents } : {}),
+        ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
         activeBrowserLeases: this.browser.listLeases(),
         challengeSignature: sig,
         agentVersion: this.agentVersion,
+        ...(memoryTotalMb !== undefined ? { memoryTotalMb } : {}),
         ...(this.enrollToken ? { enrollToken: this.enrollToken } : {}),
       },
     });
@@ -894,7 +1058,11 @@ export class NodeAgent {
     }, delay);
   }
 
-  private sampleSystemTelemetry(): { cpuLoadPct?: number; memoryUsedMb?: number } {
+  private sampleSystemTelemetry(): {
+    cpuLoadPct?: number;
+    memoryUsedMb?: number;
+    memoryTotalMb?: number;
+  } {
     let cpuLoadPct: number | undefined;
     const currCpu = readCpuTimesSnapshot();
     const prevCpu = this.lastCpuSample;
@@ -923,6 +1091,10 @@ export class NodeAgent {
 
     const totalMem = totalmem();
     const freeMem = freemem();
+    const memoryTotalMb =
+      Number.isFinite(totalMem) && totalMem > 0
+        ? Math.round(totalMem / (1024 * 1024))
+        : undefined;
     const memoryUsedMb =
       Number.isFinite(totalMem) && Number.isFinite(freeMem) && totalMem >= freeMem
         ? Math.round((totalMem - freeMem) / (1024 * 1024))
@@ -931,6 +1103,7 @@ export class NodeAgent {
     return {
       ...(cpuLoadPct !== undefined ? { cpuLoadPct } : {}),
       ...(Number.isFinite(memoryUsedMb) && memoryUsedMb >= 0 ? { memoryUsedMb } : {}),
+      ...(memoryTotalMb !== undefined ? { memoryTotalMb } : {}),
     };
   }
 
@@ -945,6 +1118,7 @@ export class NodeAgent {
         timestamp: Date.now(),
         ...(telemetry.cpuLoadPct !== undefined ? { cpuLoadPct: telemetry.cpuLoadPct } : {}),
         ...(telemetry.memoryUsedMb !== undefined ? { memoryUsedMb: telemetry.memoryUsedMb } : {}),
+        ...(telemetry.memoryTotalMb !== undefined ? { memoryTotalMb: telemetry.memoryTotalMb } : {}),
         agentVersion: this.agentVersion,
         activeRuns: this.listActiveRuns(),
       },
@@ -1449,6 +1623,29 @@ export class NodeAgent {
                   }, this.approvalTimeoutMs);
                   timer.unref?.();
 
+                  const sanitizedSummary =
+                    redactPolicySnippet(req.title).trim() || (req.kind?.trim() || "execute");
+                  const approvalRequest: ApprovalRequest = {
+                    approvalId,
+                    sessionId: parsed.sessionId,
+                    runId: parsed.runId,
+                    generation: parsed.generation,
+                    source: "acp_permission_request",
+                    level: "L2",
+                    toolName: req.kind ?? "execute",
+                    summary: sanitizedSummary,
+                    ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
+                    ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
+                    ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
+                    ...(verdict.denyAllowSession !== undefined
+                      ? { denyAllowSession: verdict.denyAllowSession }
+                      : {}),
+                    ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
+                    ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
+                    rawInput: req.rawInput,
+                    createdAt: Date.now(),
+                  };
+
                   this.pendingApprovals.set(approvalId, {
                     runId: parsed.runId,
                     sessionId: parsed.sessionId,
@@ -1458,36 +1655,20 @@ export class NodeAgent {
                     targetScope,
                     denyAllowSession: Boolean(verdict.denyAllowSession),
                     riskTier: verdict.riskTier,
+                    request: approvalRequest,
                     settle,
                     timer,
                   });
                   abort.signal.addEventListener("abort", onAbort, { once: true });
 
-                  this.sendJson({
-                    jsonrpc: "2.0",
-                    priority: "control",
-                    method: "policy.approval_request",
-                    params: {
-                      approvalId,
-                      sessionId: parsed.sessionId,
-                      runId: parsed.runId,
-                      generation: parsed.generation,
-                      source: "acp_permission_request",
-                      level: "L2",
-                      toolName: req.kind ?? "execute",
-                      summary: redactPolicySnippet(req.title),
-                      ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
-                      ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
-                      ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
-                      ...(verdict.denyAllowSession !== undefined
-                        ? { denyAllowSession: verdict.denyAllowSession }
-                        : {}),
-                      ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
-                      ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
-                      rawInput: req.rawInput,
-                      createdAt: Date.now(),
-                    },
-                  });
+                  if (this.isConnected) {
+                    this.sendJson({
+                      jsonrpc: "2.0",
+                      priority: "control",
+                      method: "policy.approval_request",
+                      params: approvalRequest,
+                    });
+                  }
                 });
               },
             })
@@ -1815,6 +1996,48 @@ export class NodeAgent {
           return;
         }
 
+        case "worktree.commit_log": {
+          const parsed = WorktreeCommitLogParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreeCommitLog({
+            worktreePath: parsed.worktreePath,
+            baseRef: parsed.baseRef,
+            limit: parsed.limit,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.commit_diff": {
+          const parsed = WorktreeCommitDiffParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreeCommitDiff({
+            worktreePath: parsed.worktreePath,
+            commitSha: parsed.commitSha,
+            maxDiffBytes: parsed.maxDiffBytes,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.stage": {
+          const parsed = WorktreeStageParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await stageOrUnstageWorktreeFiles({
+            worktreePath: parsed.worktreePath,
+            paths: parsed.paths,
+            action: parsed.action,
+          });
+          replyOk(result);
+          return;
+        }
+
         case "git.discover_repos": {
           const parsed = GitDiscoverReposParamsSchema.parse(params ?? {});
           const repos = await discoverGitRepos(this.allowedRoots, parsed.maxDepth);
@@ -1920,6 +2143,9 @@ export class NodeAgent {
             cwd: t.cwd,
             command: t.command,
             pid: t.pid,
+            ...(t.agent ? { agent: t.agent } : {}),
+            ...(t.state ? { state: t.state } : {}),
+            ...(t.turn !== undefined ? { turn: t.turn } : {}),
             status: t.status,
             backend: "builtin" as const,
           }));
@@ -2140,16 +2366,14 @@ export class NodeAgent {
                 .read(parsed.name, 200)
                 .then((snap) => {
                   if (snap === lastSnapshot) return;
-                  const delta = snap.startsWith(lastSnapshot)
-                    ? snap.slice(lastSnapshot.length)
-                    : `\x1b[2J\x1b[H${snap.replace(/\r?\n/g, "\r\n")}`;
+                  const delta = computeTerminalSnapshotDelta(lastSnapshot, snap);
                   lastSnapshot = snap;
                   if (delta) {
                     this.sendJson({
                       jsonrpc: "2.0",
                       priority: "stream",
                       method: "pty.output",
-                      params: { name: parsed.name, data: delta.replace(/\r?\n/g, "\r\n") },
+                      params: { name: parsed.name, data: delta },
                     });
                   }
                 })
@@ -2519,7 +2743,31 @@ export class NodeAgent {
           return;
         }
 
-        // ---------- Owner-only Node Doctor Dependency Sync RPC ----------
+        // ---------- Owner-only Node Doctor Diagnostics & Dependency Sync RPC ----------
+
+        case "node.doctor": {
+          NodeDoctorParamsSchema.parse(params ?? {});
+          const report = await runDoctor({
+            ...(this.browserExtraBinDirs.length > 0
+              ? { extraBinDirs: this.browserExtraBinDirs }
+              : {}),
+          });
+          const capabilities = await this.buildLiveCapabilities({ refreshDesktopCua: true });
+          if (!this.stopped && this.ws === ws && ws.readyState === WebSocket.OPEN) {
+            this.sendJson({
+              jsonrpc: "2.0",
+              priority: "control",
+              method: "node.capabilities_update",
+              params: {
+                nodeId: this.identity.nodeId,
+                capabilities,
+                timestamp: Date.now(),
+              },
+            });
+          }
+          replyOk({ report, capabilities });
+          return;
+        }
 
         case "node.doctor_sync": {
           const parsed = NodeDoctorSyncParamsSchema.parse(params ?? {});

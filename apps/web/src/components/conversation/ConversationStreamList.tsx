@@ -169,6 +169,26 @@ export function stepSearchMatchIndex(currentIndex: number, total: number, delta:
   return (currentIndex + delta + total) % total;
 }
 
+/**
+ * Pure guard for in-conversation `Cmd/Ctrl+F` shortcut scoping:
+ * - Strictly ignores unfocused panes in Split View (prevents dual-open & focus theft).
+ * - Defers to in-file search when focus is inside `[data-testid="inspector-files-pane"]`.
+ */
+export function shouldHandleConversationFindShortcut(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key">,
+  opts: { isFocusedPane: boolean; activeElement?: Element | null },
+): boolean {
+  if (!opts.isFocusedPane) return false;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f") {
+    return false;
+  }
+  const activeEl = opts.activeElement;
+  if (activeEl && typeof activeEl.closest === "function" && activeEl.closest('[data-testid="inspector-files-pane"]')) {
+    return false;
+  }
+  return true;
+}
+
 export type SharedTurnBlockProps = Omit<
   ConversationTurnBlockProps,
   "turn" | "turnEvents" | "segmentSessionId" | "readOnly" | "isCurrentSegment"
@@ -240,9 +260,15 @@ export interface ConversationStreamListProps {
   onOpenFile: (filePath: string) => void;
   linkContext?: ActiveLinkContext;
   sharedTurnProps: SharedTurnBlockProps;
+  /** True when this pane owns keyboard focus in Split View (defaults to true). */
+  isFocusedPane?: boolean;
   /** Optional initial state for in-conversation Cmd/Ctrl+F find bar (useful for tests). */
   initialFindOpen?: boolean;
   initialFindQuery?: string;
+  /** Optional target turn requested by the Conversation Turn Outline navigator. */
+  outlineJumpTarget?: { turnIndex: number; seq: number } | null;
+  /** Set of bookmarked turn indices for the active session (per-turn O(1) lookup). */
+  bookmarkedTurns?: ReadonlySet<number>;
 }
 
 function ConversationStreamListInner({
@@ -286,8 +312,11 @@ function ConversationStreamListInner({
   onOpenFile,
   linkContext,
   sharedTurnProps,
+  isFocusedPane = true,
   initialFindOpen = false,
   initialFindQuery = "",
+  outlineJumpTarget = null,
+  bookmarkedTurns,
 }: ConversationStreamListProps) {
   // Progressive turn windowing for long sessions (>24 turns -> render latest 20 initially)
   const [visibleTurnCount, setVisibleTurnCount] = useState<number>(TURN_WINDOW_INITIAL_COUNT);
@@ -362,16 +391,21 @@ function ConversationStreamListInner({
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !isFocusedPane) return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+      if (
+        shouldHandleConversationFindShortcut(e, {
+          isFocusedPane,
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+        })
+      ) {
         e.preventDefault();
         openFindBar();
       }
     };
     window.addEventListener("keydown", onWindowKeyDown);
     return () => window.removeEventListener("keydown", onWindowKeyDown);
-  }, [openFindBar]);
+  }, [openFindBar, isFocusedPane]);
 
   const allSearchEntries = useMemo(() => {
     const list: Array<{ key: string; turn: ConversationTurn }> = [];
@@ -428,6 +462,41 @@ function ConversationStreamListInner({
     });
     return () => window.cancelAnimationFrame(raf);
   }, [findOpen, activeMatchKey, activeStreamSessionId, turns, windowed.startIndex, scrollContainerRef]);
+
+  const lastHandledOutlineJumpSeqRef = useRef<number>(0);
+
+  // Auto-expand progressive turn window if an Outline jump targets a collapsed earlier turn, then scroll smoothly to it
+  useEffect(() => {
+    if (!outlineJumpTarget) return;
+    const pos = turns.findIndex((t) => t.turnIndex === outlineJumpTarget.turnIndex);
+    if (pos >= 0 && pos < windowed.startIndex) {
+      setVisibleTurnCount((prev) => Math.max(prev, turns.length - pos + 2));
+      return;
+    }
+    if (lastHandledOutlineJumpSeqRef.current === outlineJumpTarget.seq) return;
+    lastHandledOutlineJumpSeqRef.current = outlineJumpTarget.seq;
+    if (typeof window === "undefined") return;
+    const targetKey = `${activeStreamSessionId}:${outlineJumpTarget.turnIndex}`;
+    const raf = window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const byIndex = container.querySelector<HTMLElement>(
+        `[data-turn-index="${outlineJumpTarget.turnIndex}"]`,
+      );
+      if (byIndex) {
+        byIndex.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      const nodes = container.querySelectorAll<HTMLElement>("[data-turn-key]");
+      for (const el of Array.from(nodes)) {
+        if (el.getAttribute("data-turn-key") === targetKey) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          break;
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [outlineJumpTarget, activeStreamSessionId, turns, windowed.startIndex, scrollContainerRef]);
 
   const handleStepMatch = useCallback(
     (delta: 1 | -1) => {
@@ -826,6 +895,7 @@ function ConversationStreamListInner({
                   segmentSessionId={activeStreamSessionId}
                   readOnly={isViewingOlderSegment}
                   isCurrentSegment={true}
+                  isBookmarked={bookmarkedTurns?.has(turn.turnIndex) ?? false}
                 />
               </div>
             );

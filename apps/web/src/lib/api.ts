@@ -30,8 +30,10 @@ export interface NodeSummary {
   lastHeartbeat: number;
   offlineDismissedAt?: number | null;
   allowedRoots?: string[];
+  readOnlyRoots?: string[];
   cpuLoadPct?: number | null;
   memoryUsedMb?: number | null;
+  memoryTotalMb?: number | null;
   agentVersion?: string | null;
   capabilities: {
     acpProviders: string[];
@@ -157,6 +159,70 @@ export interface ApprovalGrantRecord {
   expiresAt?: number | null;
 }
 
+export interface McpKeyValueEntry {
+  name: string;
+  value: string;
+}
+
+export type McpServerConfigItem =
+  | {
+      type: "http";
+      name: string;
+      url: string;
+      headers?: McpKeyValueEntry[];
+      maskedHeaderKeys?: string[];
+    }
+  | {
+      type: "sse";
+      name: string;
+      url: string;
+      headers?: McpKeyValueEntry[];
+      maskedHeaderKeys?: string[];
+    }
+  | {
+      type: "stdio";
+      name: string;
+      command: string;
+      args?: string[];
+      env?: McpKeyValueEntry[];
+      maskedEnvKeys?: string[];
+    };
+
+export interface McpServerProbeResult {
+  ok: boolean;
+  type: "http" | "sse" | "stdio";
+  name: string;
+  latencyMs: number;
+  statusCode?: number;
+  resolvedPath?: string;
+  message: string;
+}
+
+export interface CronSchedulePreview {
+  valid: boolean;
+  error?: string;
+  timezone: string;
+  nextRunAtMs: number[];
+  nextRunIso: string[];
+}
+
+export interface CronRunHistoryItem {
+  jobId: string;
+  runId: string;
+  sessionId: string;
+  state: string;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  durationMs: number | null;
+  errorText: string | null;
+}
+
+export interface CronRunsResponse {
+  cronJobId: string;
+  runs: CronRunHistoryItem[];
+}
+
 export interface BotSummary {
   id: string;
   name: string;
@@ -176,7 +242,7 @@ export interface BotSummary {
   enabledSkills?: string[];
   skillPacks?: string[];
   toolGroups?: McpToolGroup[];
-  mcpServers?: Array<{ type: string; name: string; url?: string; command?: string; args?: string[] }>;
+  mcpServers?: McpServerConfigItem[];
   fallbackProviders?: FallbackProviderTarget[];
   failoverPolicy?: FailoverPolicy;
   updatedAt?: number;
@@ -416,6 +482,30 @@ export interface WorkstreamDoc extends WorkstreamDocSummary {
   contentMd: string;
 }
 
+export interface WorkstreamBlueprintStarterDoc {
+  slug: string;
+  title: string;
+  contentMd: string;
+}
+
+export interface WorkstreamBlueprint {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  defaultPhase: WorkstreamPhase;
+  briefTemplate: string;
+  starterDocs: WorkstreamBlueprintStarterDoc[];
+  tags: string[];
+}
+
+export interface WorkstreamCreateResponse {
+  workstream: WorkstreamRecord;
+  seededDocs?: string[];
+  blueprintId?: string;
+}
+
 export interface WorktreeRecord {
   id: string;
   nodeId: string;
@@ -519,6 +609,35 @@ export interface WorktreeLiveDiffResponse {
 }
 
 export type WorktreeLiveDiffResult = WorktreeLiveDiffResponse;
+
+export interface WorktreeCommitEntry {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  authorName: string;
+  authoredAtMs: number;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface WorktreeCommitLogResponse {
+  commits: WorktreeCommitEntry[];
+  baseRef?: string;
+  totalAhead: number;
+}
+
+export interface WorktreeCommitDiffResponse {
+  commitSha: string;
+  subject: string;
+  authorName: string;
+  authoredAtMs: number;
+  diff: string;
+  truncated: boolean;
+  byteSize: number;
+}
+
+export type WorktreeStageAction = "stage" | "unstage";
 
 export type SessionWorkspaceOrigin = "session" | "child" | "workstream";
 
@@ -963,6 +1082,25 @@ export type BrowserStreamEvent =
       message: string;
     };
 
+export interface NodeDoctorCheckItem {
+  name: string;
+  status: "ok" | "warn" | "missing" | "error";
+  expectedVersion?: string;
+  detectedVersion?: string;
+  path?: string | null;
+  note?: string;
+}
+
+export interface NodeDoctorReport {
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  osSandbox: string;
+  checks: NodeDoctorCheckItem[];
+  capabilities?: NodeSummary["capabilities"];
+  healthy: boolean;
+}
+
 export interface NodeDoctorSyncAction {
   name: string;
   kind: "standalone_binary" | "npm_package";
@@ -981,7 +1119,7 @@ export interface NodeDoctorSyncResult {
   dryRun: boolean;
   actions: NodeDoctorSyncAction[];
   allSynced: boolean;
-  doctor?: {
+  doctor?: Partial<NodeDoctorReport> & {
     healthy: boolean;
     capabilities?: NodeSummary["capabilities"];
   };
@@ -1108,6 +1246,79 @@ export interface KnowledgeFileWriteResult {
   path: string;
   commitOid: string;
   byteSize: number;
+  changed: boolean;
+}
+
+export interface KnowledgeHistoryEntry {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authoredAtMs: number;
+  filesChanged: string[];
+}
+
+export interface KnowledgeHistoryResponse {
+  commits: KnowledgeHistoryEntry[];
+}
+
+export interface KnowledgeCommitDiff {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authoredAtMs: number;
+  diff: string;
+  filesChanged: string[];
+  truncated?: boolean;
+}
+
+export interface KnowledgeRevertResult {
+  ok: true;
+  revertedSha: string;
+  newCommitSha: string;
+  commitOid: string;
+  message: string;
+}
+
+export interface KnowledgeInvalidSkillDiagnostic {
+  scope: string;
+  path: string;
+  errorCode: string;
+  message: string;
+}
+
+export interface KnowledgeShadowedSkillDiagnostic {
+  name: string;
+  winnerScope: string;
+  shadowedScope: string;
+}
+
+export interface KnowledgeStaleInvariantDiagnostic {
+  scope: string;
+  id: string;
+  verifiedAt: string;
+  ageDays: number;
+  text: string;
+}
+
+export interface KnowledgeDiagnosticsResult {
+  invalidSkills: KnowledgeInvalidSkillDiagnostic[];
+  shadowedSkills: KnowledgeShadowedSkillDiagnostic[];
+  staleInvariants: KnowledgeStaleInvariantDiagnostic[];
+  totalSkills: number;
+  totalInvariants: number;
+  healthy: boolean;
+  staleInvariantDays?: number;
+}
+
+export interface KnowledgeVerifyInvariantResult {
+  ok: true;
+  scope: string;
+  invariantId: string;
+  verifiedAt: string;
+  path: string;
+  commitOid: string;
   changed: boolean;
 }
 
@@ -1294,6 +1505,58 @@ export interface ExternalDelegationRecord {
   completedAt?: number | null;
 }
 
+export interface FederationPeerSummary {
+  id: string;
+  label: string;
+  targetProfile?: string | null;
+  hubUrl: string;
+  allowedBots: string[];
+  allowedCallerBots: string[];
+  dlpEnabled: boolean;
+}
+
+export interface SanitizedExternalDelegation {
+  id: string;
+  parentSessionId: string;
+  rootSessionId: string;
+  workstreamId?: string | null;
+  batchKey?: string | null;
+  targetHubLabel: string;
+  targetProfile?: string | null;
+  targetBotName: string;
+  remoteSessionId: string;
+  remoteHubUrl?: string | null;
+  title: string;
+  branchName?: string | null;
+  status: ExternalDelegationStatus;
+  stepCount: number;
+  summary?: string | null;
+  prUrl?: string | null;
+  wakePolicy?: ExternalDelegationWakePolicy;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number | null;
+}
+
+export interface FederationDelegationsSummary {
+  activeCount: number;
+  completedCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  totalCount: number;
+}
+
+export interface FederationDelegationsResponse {
+  delegations: SanitizedExternalDelegation[];
+  summary: FederationDelegationsSummary;
+}
+
+export interface FederationOverviewResponse {
+  peers: FederationPeerSummary[];
+  summary: FederationDelegationsSummary;
+  delegations: SanitizedExternalDelegation[];
+}
+
 export interface ExternalDelegationCreateInput {
   workstreamId?: string | null;
   batchKey?: string | null;
@@ -1451,6 +1714,7 @@ export interface ObservatoryOverview {
     cacheHitRatio: number;
     uncachedInput?: number;
     weightedCostUnits?: number;
+    estimatedCostUsd?: number | null;
   };
   sessions: { total: number; byStatus: Record<string, number> };
   jobs: { total: number; byState: Record<string, number> };
@@ -2232,7 +2496,7 @@ export function formatCompactNumber(n: number): string {
 export const WORKSTREAM_BRIEF_MAX_BYTES = 8 * 1024;
 export const WORKSTREAM_DOC_MAX_BYTES = 64 * 1024;
 export const WORKSTREAM_CLOSURE_MAX_BYTES = 8 * 1024;
-export const WORKSTREAM_DOC_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const WORKSTREAM_DOC_SLUG_RE = /^(?!.*\.\.)[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9_-])?$/;
 
 export const WORKSTREAM_STAGE_PRESETS = ["调研", "方案", "开发", "修Bug", "Review", "测试"] as const;
 
@@ -3212,6 +3476,27 @@ export async function upsertNodeBrowserProfileMeta(
   );
 }
 
+export async function runNodeDoctor(
+  hubUrl: string,
+  nodeId: string,
+): Promise<{
+  ok: boolean;
+  report: NodeDoctorReport;
+  capabilities?: NodeSummary["capabilities"];
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    report: NodeDoctorReport;
+    capabilities?: NodeSummary["capabilities"];
+  }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/doctor`,
+    {
+      method: "POST",
+    },
+  );
+}
+
 export async function syncNodeDoctor(
   hubUrl: string,
   nodeId: string,
@@ -3357,6 +3642,64 @@ export async function resetProviderCircuit(
   }>(hubUrl, "/api/v1/providers/health/reset", {
     method: "POST",
     body: JSON.stringify(filter ?? {}),
+  });
+}
+
+export interface SessionBroadcastModelOverride {
+  provider?: string;
+  model?: string;
+  effort?: "low" | "medium" | "high" | "xhigh";
+}
+
+export interface SessionBroadcastRequestPayload {
+  botIds: string[];
+  prompt: string;
+  title?: string;
+  workstreamId?: string;
+  projectId?: string;
+  artifacts?: Array<UploadedArtifactRef | { artifactId: string; filename?: string }>;
+  modelOverrides?: Record<string, SessionBroadcastModelOverride>;
+  permissionLevel?: "L0" | "L1" | "L2";
+}
+
+export interface SessionBroadcastCreatedItem {
+  botId: string;
+  botName: string;
+  sessionId: string;
+  runId: string;
+  jobId: string;
+  status: string;
+  title?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface SessionBroadcastErrorItem {
+  botId: string;
+  botName?: string;
+  sessionId?: string;
+  error: string;
+  code?: string;
+}
+
+export interface SessionBroadcastResponse {
+  broadcastId: string;
+  created: SessionBroadcastCreatedItem[];
+  errors: SessionBroadcastErrorItem[];
+}
+
+export async function broadcastSessions(
+  hubUrl: string,
+  payload: SessionBroadcastRequestPayload,
+  opts?: { idempotencyKey?: string },
+): Promise<SessionBroadcastResponse> {
+  return await hubFetch<SessionBroadcastResponse>(hubUrl, "/api/v1/sessions/broadcast", {
+    method: "POST",
+    headers: {
+      "x-caller-id": "web",
+      ...(opts?.idempotencyKey ? { "idempotency-key": opts.idempotencyKey } : {}),
+    },
+    body: JSON.stringify(payload),
   });
 }
 
@@ -3661,6 +4004,7 @@ export interface HubHookRecord {
   decision?: GuardHookDecision;
   reason?: string;
   webhookUrl?: string;
+  webhookHeaders?: Record<string, string>;
   toolPattern?: string;
   botId?: string;
   inputPattern?: string;
@@ -3669,6 +4013,81 @@ export interface HubHookRecord {
   enabled: boolean;
   priority: number;
   stats?: HubHookSummaryStats;
+}
+
+export interface HubHookCreateInput {
+  id: string;
+  name?: string;
+  description?: string;
+  kind: HubHookKind;
+  events: HubHookEventName[];
+  handlerType: "declarative" | "webhook";
+  decision?: GuardHookDecision;
+  reason?: string;
+  webhookUrl?: string;
+  webhookHeaders?: Record<string, string>;
+  toolPattern?: string;
+  botId?: string;
+  inputPattern?: string;
+  timeoutMs?: number;
+  failPolicy?: "fail_closed" | "fail_open";
+  enabled?: boolean;
+  priority?: number;
+}
+
+export interface HubHookUpdateInput {
+  name?: string | null;
+  description?: string | null;
+  events?: HubHookEventName[];
+  decision?: GuardHookDecision;
+  reason?: string | null;
+  webhookUrl?: string | null;
+  webhookHeaders?: Record<string, string> | null;
+  toolPattern?: string | null;
+  botId?: string | null;
+  inputPattern?: string | null;
+  timeoutMs?: number;
+  failPolicy?: "fail_closed" | "fail_open";
+  enabled?: boolean;
+  priority?: number;
+}
+
+export type HookDryRunEffectiveDecision = "allow" | "deny" | "require_l2" | "mutate";
+export type HookDryRunMatchAction =
+  | "allow"
+  | "deny"
+  | "require_l2"
+  | "mutate"
+  | "observe"
+  | "webhook_skipped"
+  | "local_skipped";
+
+export interface HubHookDryRunRequest {
+  event: HubHookEventName;
+  toolName?: string;
+  userPrompt?: string;
+  args?: Record<string, unknown>;
+  botId?: string;
+  sessionId?: string;
+  hookId?: string;
+  hook?: HubHookCreateInput;
+}
+
+export interface HubHookDryRunMatchedHook {
+  id: string;
+  name: string;
+  kind: HubHookKind;
+  action: HookDryRunMatchAction;
+  reason?: string;
+  matchedPattern?: string;
+  durationMs: number;
+}
+
+export interface HubHookDryRunResponse {
+  event: HubHookEventName;
+  matchedHooks: HubHookDryRunMatchedHook[];
+  effectiveDecision: HookDryRunEffectiveDecision;
+  dryRun: true;
 }
 
 export interface HubHookListResponse {
@@ -3769,6 +4188,54 @@ export async function fetchHubHookRuns(
     `/api/v1/hooks/runs${suffix}`,
     filter?.signal ? { signal: filter.signal } : undefined,
   );
+}
+
+export async function createHubHook(
+  hubUrl: string,
+  input: HubHookCreateInput,
+): Promise<{ hook: HubHookRecord }> {
+  return await hubFetch<{ hook: HubHookRecord }>(hubUrl, "/api/v1/hooks", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateHubHook(
+  hubUrl: string,
+  id: string,
+  patch: HubHookUpdateInput,
+): Promise<{ hook: HubHookRecord }> {
+  return await hubFetch<{ hook: HubHookRecord }>(
+    hubUrl,
+    `/api/v1/hooks/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteHubHook(
+  hubUrl: string,
+  id: string,
+): Promise<{ ok: boolean; id: string }> {
+  return await hubFetch<{ ok: boolean; id: string }>(
+    hubUrl,
+    `/api/v1/hooks/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function dryRunHubHooks(
+  hubUrl: string,
+  input: HubHookDryRunRequest,
+): Promise<HubHookDryRunResponse> {
+  return await hubFetch<HubHookDryRunResponse>(hubUrl, "/api/v1/hooks/dry-run", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }
 
 export async function fetchRelayStatus(
@@ -4044,6 +4511,66 @@ export async function deleteCronJob(
   );
 }
 
+export async function probeBotMcpServer(
+  hubUrl: string,
+  botId: string,
+  payload: { serverName: string } | { server: McpServerConfigItem },
+): Promise<McpServerProbeResult> {
+  return await hubFetch<McpServerProbeResult>(
+    hubUrl,
+    `/api/v1/bots/${encodeURIComponent(botId)}/mcp-servers/probe`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function previewCronScheduleApi(
+  hubUrl: string,
+  params: { expr: string; timezone?: string; count?: number; signal?: AbortSignal },
+): Promise<CronSchedulePreview> {
+  const qs = new URLSearchParams();
+  qs.set("expr", params.expr);
+  if (params.timezone?.trim()) qs.set("timezone", params.timezone.trim());
+  if (params.count !== undefined) qs.set("count", String(params.count));
+  return await hubFetch<CronSchedulePreview>(
+    hubUrl,
+    `/api/v1/cron/preview?${qs.toString()}`,
+    params.signal ? { signal: params.signal } : undefined,
+  );
+}
+
+export async function fetchCronJobRuns(
+  hubUrl: string,
+  cronJobId: string,
+  opts?: { limit?: number; signal?: AbortSignal },
+): Promise<CronRunsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<CronRunsResponse>(
+    hubUrl,
+    `/api/v1/cron/${encodeURIComponent(cronJobId)}/runs${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function retryJobRun(
+  hubUrl: string,
+  jobId: string,
+): Promise<{ ok: boolean; jobId: string; sessionId?: string; runId?: string; retriedVia?: string }> {
+  return await hubFetch<{
+    ok: boolean;
+    jobId: string;
+    sessionId?: string;
+    runId?: string;
+    retriedVia?: string;
+  }>(hubUrl, `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
+  });
+}
+
 /**
  * Builds pre-filled Workstream creation fields from an existing session (title, summary/plan/brief,
  * and associated worktree/branch metadata) for 1-click Session -> Workstream promotion.
@@ -4081,6 +4608,298 @@ export function buildWorkstreamPrefillFromSession(
   };
 }
 
+export async function fetchWorkstreamBlueprints(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<{ blueprints: WorkstreamBlueprint[] }> {
+  return await hubFetch<{ blueprints: WorkstreamBlueprint[] }>(
+    hubUrl,
+    "/api/v1/workstreams/blueprints",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchFederationOverview(
+  hubUrl: string,
+  opts?: { limit?: number; signal?: AbortSignal },
+): Promise<FederationOverviewResponse> {
+  const params = new URLSearchParams();
+  if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return await hubFetch<FederationOverviewResponse>(
+    hubUrl,
+    `/api/v1/federation/overview${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchFederationDelegations(
+  hubUrl: string,
+  opts?: {
+    status?: ExternalDelegationStatus | "active" | "all";
+    limit?: number;
+    signal?: AbortSignal;
+  },
+): Promise<FederationDelegationsResponse> {
+  const params = new URLSearchParams();
+  if (opts?.status && opts.status !== "all") params.set("status", opts.status);
+  if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return await hubFetch<FederationDelegationsResponse>(
+    hubUrl,
+    `/api/v1/federation/delegations${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+// =========================================================================
+// Proactive AgentOps: USD Cost Budgets, Session Export & Delegation Batches
+// =========================================================================
+
+export type CostBudgetScopeType = "global" | "bot" | "workstream";
+export type CostBudgetWindow = "daily" | "monthly";
+export type CostBudgetAction = "warn" | "escalate_l2" | "block";
+
+export interface CostBudgetRecord {
+  id: string;
+  scopeType: CostBudgetScopeType;
+  scopeId: string | null;
+  window: CostBudgetWindow;
+  softWarnUsd: number | null;
+  hardLimitUsd: number | null;
+  action: CostBudgetAction;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CostBudgetStatusItem extends CostBudgetRecord {
+  scopeLabel?: string | null;
+  currentSpendUsd: number;
+  windowStartAt: number;
+  windowEndAt: number;
+  softWarnReached: boolean;
+  hardLimitReached: boolean;
+  utilizationPct: number | null;
+}
+
+export interface CostBudgetStatusResponse {
+  generatedAt: number;
+  totalDailySpendUsd: number;
+  totalMonthlySpendUsd: number;
+  budgets: CostBudgetStatusItem[];
+}
+
+export async function fetchCostBudgetsStatus(
+  hubUrl: string,
+  opts?: { signal?: AbortSignal },
+): Promise<CostBudgetStatusResponse> {
+  return await hubFetch<CostBudgetStatusResponse>(
+    hubUrl,
+    "/api/v1/budgets/status",
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function createCostBudget(
+  hubUrl: string,
+  input: {
+    scopeType: CostBudgetScopeType;
+    scopeId?: string | null;
+    window: CostBudgetWindow;
+    softWarnUsd?: number | null;
+    hardLimitUsd?: number | null;
+    action?: CostBudgetAction;
+    enabled?: boolean;
+  },
+): Promise<{ budget: CostBudgetRecord }> {
+  return await hubFetch<{ budget: CostBudgetRecord }>(hubUrl, "/api/v1/budgets", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateCostBudget(
+  hubUrl: string,
+  budgetId: string,
+  patch: {
+    window?: CostBudgetWindow;
+    softWarnUsd?: number | null;
+    hardLimitUsd?: number | null;
+    action?: CostBudgetAction;
+    enabled?: boolean;
+  },
+): Promise<{ budget: CostBudgetRecord }> {
+  return await hubFetch<{ budget: CostBudgetRecord }>(
+    hubUrl,
+    `/api/v1/budgets/${encodeURIComponent(budgetId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteCostBudget(
+  hubUrl: string,
+  budgetId: string,
+): Promise<{ deleted: boolean }> {
+  return await hubFetch<{ deleted: boolean }>(
+    hubUrl,
+    `/api/v1/budgets/${encodeURIComponent(budgetId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export type SessionExportFormat = "markdown" | "jsonl" | "trace_bundle";
+
+export function buildSessionExportUrl(
+  hubUrl: string,
+  sessionId: string,
+  format: SessionExportFormat,
+  includeRolloverChain = true,
+): string {
+  const qs = new URLSearchParams({
+    format,
+    includeRolloverChain: includeRolloverChain ? "true" : "false",
+  });
+  return `${hubUrl.replace(/\/+$/, "")}/api/v1/sessions/${encodeURIComponent(sessionId)}/export?${qs.toString()}`;
+}
+
+export async function exportSessionToDownload(
+  hubUrl: string,
+  sessionId: string,
+  format: SessionExportFormat,
+  includeRolloverChain = true,
+): Promise<{ filename: string; bytes: number }> {
+  const url = buildSessionExportUrl(hubUrl, sessionId, format, includeRolloverChain);
+  const token = getHubApiToken();
+  const res = await fetch(url, {
+    credentials: "include",
+    headers: token ? { authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `导出会话失败 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const ext = format === "jsonl" ? "jsonl" : format === "trace_bundle" ? "json" : "md";
+  const disp = res.headers.get("content-disposition") ?? "";
+  const match = /filename="([^"]+)"/i.exec(disp);
+  const filename = match?.[1] ?? `nous-session-${sessionId}.${ext}`;
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5_000);
+  }
+  return { filename, bytes: blob.size };
+}
+
+export interface ChildReportMeta {
+  branchName?: string | null;
+  checkpointOid?: string | null;
+  filesChangedCount?: number | null;
+  artifactIds?: string[];
+  docSlugsWritten?: string[];
+  tokensUsed?: number | null;
+  durationMs?: number | null;
+}
+
+export interface DelegationBatchChildStatus {
+  sessionId: string;
+  botId: string | null;
+  botName: string;
+  status: string;
+  derivedState: string;
+  completed: boolean;
+  stepCount: number;
+  totalTokens: number;
+  branchName: string | null;
+  lastActivityAt: number | null;
+  reportStatus?: string | null;
+  meta?: ChildReportMeta | null;
+}
+
+export interface DelegationBatchView {
+  id: string;
+  parentSessionId: string;
+  workstreamId: string | null;
+  wakePolicy: "immediate" | "wait_all" | "wait_all_or_error";
+  status: "open" | "flushed" | "cancelled";
+  expectedCount: number;
+  completedCount: number;
+  expectedSessions: string[];
+  completedSessions: string[];
+  children: DelegationBatchChildStatus[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export async function fetchSessionDelegationBatches(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { includeTree?: boolean; status?: "open" | "flushed" | "cancelled" | "all"; signal?: AbortSignal },
+): Promise<{ batches: DelegationBatchView[] }> {
+  const qs = new URLSearchParams();
+  if (opts?.includeTree) qs.set("includeTree", "true");
+  if (opts?.status) qs.set("status", opts.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ batches: DelegationBatchView[] }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/delegation-batches${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchWorkstreamDelegationBatches(
+  hubUrl: string,
+  workstreamId: string,
+  opts?: { status?: "open" | "flushed" | "cancelled" | "all"; signal?: AbortSignal },
+): Promise<{ batches: DelegationBatchView[] }> {
+  const qs = new URLSearchParams();
+  if (opts?.status) qs.set("status", opts.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ batches: DelegationBatchView[] }>(
+    hubUrl,
+    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/delegation-batches${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function flushDelegationBatch(
+  hubUrl: string,
+  batchId: string,
+): Promise<{ ok: true; batch: DelegationBatchView; woken: boolean; remainingSessions: string[] }> {
+  return await hubFetch<{
+    ok: true;
+    batch: DelegationBatchView;
+    woken: boolean;
+    remainingSessions: string[];
+  }>(hubUrl, `/api/v1/delegation-batches/${encodeURIComponent(batchId)}/flush`, {
+    method: "POST",
+  });
+}
+
+export async function cancelDelegationBatch(
+  hubUrl: string,
+  batchId: string,
+  reason?: string,
+): Promise<{ ok: true; batch: DelegationBatchView; cancelledSessionIds: string[] }> {
+  return await hubFetch<{
+    ok: true;
+    batch: DelegationBatchView;
+    cancelledSessionIds: string[];
+  }>(hubUrl, `/api/v1/delegation-batches/${encodeURIComponent(batchId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+}
 
 
 

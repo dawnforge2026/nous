@@ -287,6 +287,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
         wakePolicy,
         expectedSessions: preparedList.map((p) => p.childSess.id),
       });
+      ctx.services.delegation.broadcastDelegationBatchUpdated(batch.id, "created");
 
       const tasksOut: Array<Record<string, unknown>> = [];
       try {

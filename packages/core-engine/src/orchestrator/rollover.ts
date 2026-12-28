@@ -361,6 +361,24 @@ export class RolloverService {
       )
       .run(nextSessionId, now, initialSess.id);
 
+    // Migrate multi-repo session_worktrees bindings atomically to successor session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE session_worktrees
+         SET session_id = ?, last_seen_at = ?
+         WHERE session_id = ?`,
+      )
+      .run(nextSessionId, now, initialSess.id);
+
+    // Migrate pending steer recoveries atomically to successor session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE pending_steer_recoveries
+         SET session_id = ?
+         WHERE session_id = ? AND status IN ('pending', 'claiming')`,
+      )
+      .run(nextSessionId, initialSess.id);
+
     // Migrate unconsumed child reports & active delegation batches if this rolled-over session is a parent
     this.ctx.coreDb.db
       .prepare(
@@ -439,6 +457,14 @@ export class RolloverService {
          SET status = 'superseded',
              answered_by = COALESCE(answered_by, 'system:session_rollover'),
              answered_at = COALESCE(answered_at, ?)
+         WHERE session_id = ? AND status = 'pending'`,
+      )
+      .run(now, initialSess.id);
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'superseded',
+             resolved_at = COALESCE(resolved_at, ?)
          WHERE session_id = ? AND status = 'pending'`,
       )
       .run(now, initialSess.id);

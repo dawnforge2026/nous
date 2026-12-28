@@ -1,10 +1,49 @@
 import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
-import type { MainRoute } from "../lib/app-routing.js";
+import { hashToRoute, type MainRoute, type SidebarSection } from "../lib/app-routing.js";
+import {
+  isValidPopoutHashRoute,
+  subscribeDesktopNavigateRoute,
+} from "../lib/tauri-bridge.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorTab } from "../components/RightInspector.js";
 
 export const OPEN_INSPECTOR_TAB_EVENT = "nous:open-inspector-tab";
 export const TOGGLE_NEEDS_YOU_DRAWER_EVENT = "nous:toggle-needs-you-drawer";
+
+const SAFE_DESKTOP_ROUTE_ID_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+
+export type DesktopNavigateRouteAction =
+  | { type: "open_inbox" }
+  | { type: "navigate"; route: Extract<MainRoute, { kind: "session" | "workstream" }> };
+
+/**
+ * Strictly validates and maps a Tauri `"nous:navigate-route"` hash route string into
+ * a safe cockpit navigation action (`#/session/:id`, `#/workstream(s)/:id`, `#/inbox`).
+ * Rejects unknown paths, path traversal (`..`), and XSS/scheme payloads.
+ */
+export function resolveDesktopNavigateRouteAction(
+  hashRoute: string,
+): DesktopNavigateRouteAction | null {
+  if (!isValidPopoutHashRoute(hashRoute)) return null;
+  const parsed = hashToRoute(hashRoute);
+  if (!parsed) return null;
+  if (parsed.kind === "inbox") {
+    return { type: "open_inbox" };
+  }
+  if (parsed.kind === "session") {
+    if (!SAFE_DESKTOP_ROUTE_ID_RE.test(parsed.sessionId) || parsed.sessionId.includes("..")) {
+      return null;
+    }
+    return { type: "navigate", route: parsed };
+  }
+  if (parsed.kind === "workstream") {
+    if (!SAFE_DESKTOP_ROUTE_ID_RE.test(parsed.workstreamId) || parsed.workstreamId.includes("..")) {
+      return null;
+    }
+    return { type: "navigate", route: parsed };
+  }
+  return null;
+}
 
 const VALID_INSPECTOR_TABS: ReadonlySet<InspectorTab> = new Set([
   "diff",
@@ -81,13 +120,20 @@ export interface UseAppShellEventsParams {
   openInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   closeInspectorPanel: () => void;
   routeRef: MutableRefObject<MainRoute>;
+  navigateGuardedRef?: MutableRefObject<
+    (
+      next: MainRoute,
+      opts?: { highlightTurnIndex?: number | null; sidebarSection?: SidebarSection | null },
+    ) => Promise<boolean>
+  >;
   activeSessionNodeId?: string;
   setNeedsYouDrawerOpen: Dispatch<SetStateAction<boolean>>;
 }
 
 /**
- * Wires global cross-track UI v2 CustomEvents (`nous:open-inspector-tab` and
- * `nous:toggle-needs-you-drawer`) emitted by shortcuts & CommandPalette across all routes.
+ * Wires global cross-track UI v2 CustomEvents (`nous:open-inspector-tab`,
+ * `nous:toggle-needs-you-drawer`, and Tauri `nous:navigate-route` deep-links/tray routes)
+ * across all routes.
  */
 export function useAppShellEvents({
   inspectorOpen,
@@ -95,6 +141,7 @@ export function useAppShellEvents({
   openInspector,
   closeInspectorPanel,
   routeRef,
+  navigateGuardedRef,
   activeSessionNodeId: _activeSessionNodeId,
   setNeedsYouDrawerOpen,
 }: UseAppShellEventsParams): void {
@@ -126,11 +173,27 @@ export function useAppShellEvents({
       setNeedsYouDrawerOpen((v) => !v);
     };
 
+    const unsubscribeNavigateRoute = subscribeDesktopNavigateRoute((hashRoute) => {
+      const action = resolveDesktopNavigateRouteAction(hashRoute);
+      if (!action) return;
+      if (action.type === "open_inbox") {
+        if (routeRef.current.kind === "inbox") {
+          setNeedsYouDrawerOpen(false);
+          return;
+        }
+        setNeedsYouDrawerOpen(true);
+        return;
+      }
+      setNeedsYouDrawerOpen(false);
+      void navigateGuardedRef?.current(action.route, { highlightTurnIndex: null });
+    });
+
     window.addEventListener(OPEN_INSPECTOR_TAB_EVENT, onOpenInspectorTab);
     window.addEventListener(TOGGLE_NEEDS_YOU_DRAWER_EVENT, onToggleNeedsYouDrawer);
     return () => {
       window.removeEventListener(OPEN_INSPECTOR_TAB_EVENT, onOpenInspectorTab);
       window.removeEventListener(TOGGLE_NEEDS_YOU_DRAWER_EVENT, onToggleNeedsYouDrawer);
+      unsubscribeNavigateRoute();
     };
   }, [
     inspectorOpen,
@@ -138,6 +201,7 @@ export function useAppShellEvents({
     openInspector,
     closeInspectorPanel,
     routeRef,
+    navigateGuardedRef,
     setNeedsYouDrawerOpen,
   ]);
 }

@@ -1,10 +1,20 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { GuardrailError, type CoreOrchestrator } from "@nous/core-engine";
+import { redactUnknownPayload } from "@nous/knowledge";
 import {
   GuardHookDecisionSchema,
+  HookDryRunRequestSchema,
   HubHookDefinitionSchema,
   HubHookUpdateInputSchema,
   type GuardHookDecision,
   type GuardHookEventName,
+  type HookDryRunEffectiveDecision,
+  type HookDryRunMatchAction,
+  type HookDryRunMatchedHook,
+  type HookDryRunRequestInput,
+  type HookDryRunResponse,
   type HookEventName,
   type HookRunOutcome,
   type HubHookDefinition,
@@ -12,8 +22,10 @@ import {
   type HubHookRunRecord,
   type HubHookSummaryStats,
   type HubHookUpdateInput,
+  type NetworkBoundary,
   type PermissionLevel,
 } from "@nous/protocol";
+import { assertSafeOutboundUrl, isAlwaysBlockedSsrfIp } from "./utils/outbound-url.js";
 
 export interface GuardHookHandlerContext {
   eventName: GuardHookEventName;
@@ -63,8 +75,33 @@ export interface RegisteredHookSummary extends HubHookDefinition {
 
 interface StoredHookEntry {
   def: HubHookDefinition;
+  webhookSecret?: string | null;
   localGuard?: LocalGuardHookHandler;
   localObserver?: LocalObserverHookHandler;
+}
+
+function sanitizeHookDefForOutput(def: HubHookDefinition): HubHookDefinition {
+  if (def.webhookSecret === undefined) return { ...def };
+  const { webhookSecret: _secret, ...rest } = def;
+  return rest;
+}
+
+function buildSignedWebhookHeaders(
+  body: string,
+  secret: string | null | undefined,
+  timestampMs: number,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-nous-timestamp": String(timestampMs),
+  };
+  if (secret) {
+    const sig = createHmac("sha256", secret)
+      .update(`${timestampMs}.${body}`, "utf8")
+      .digest("hex");
+    headers["x-nous-signature"] = `sha256=${sig}`;
+  }
+  return headers;
 }
 
 class HookTimeoutError extends Error {
@@ -185,6 +222,30 @@ async function runWithTimeout<T>(
 
 export interface HubHookRegistryOptions {
   webhookFetch?: typeof fetch;
+  networkBoundary?: NetworkBoundary;
+  webhookDnsLookup?: (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+}
+
+function describeMatchedPattern(def: HubHookDefinition): string {
+  const parts: string[] = [];
+  if (def.toolPattern) parts.push(`tool:${def.toolPattern}`);
+  if (def.inputPattern) parts.push(`input:${def.inputPattern}`);
+  if (def.botId) parts.push(`bot:${def.botId}`);
+  if (parts.length === 0) return "*";
+  if (parts.length === 1) {
+    if (def.toolPattern) return def.toolPattern;
+    if (def.inputPattern) return def.inputPattern;
+    return parts[0]!;
+  }
+  return parts.join(" & ");
+}
+
+function mapGuardDecisionToDryRunAction(
+  decision: GuardHookDecision | undefined,
+): HookDryRunMatchAction {
+  if (decision === "deny") return "deny";
+  if (decision === "escalate_l2") return "require_l2";
+  return "allow";
 }
 
 /**
@@ -195,18 +256,91 @@ export interface HubHookRegistryOptions {
  * - **Observer hooks** (`after_tool_call`, `after_turn`, `session_created`, `session_closed`,
  *   `approval_requested`, `approval_decided`): strictly fire-and-forget, timeout-guarded,
  *   NEVER block or crash the main loop, and persist audit rows to SQLite `hub_hook_runs`.
+ * - Durable persistence via SQLite `hub_hooks` table across Hub restarts; outbound webhook URLs
+ *   are SSRF/networkBoundary-checked, payloads are secret-redacted, and requests are HMAC-signed.
  */
 export class HubHookRegistry {
   private readonly entries = new Map<string, StoredHookEntry>();
   private readonly inFlightObservers = new Set<Promise<void>>();
   private readonly webhookFetch: typeof fetch;
+  private readonly networkBoundary: NetworkBoundary;
+  private readonly webhookDnsLookup?: (
+    hostname: string,
+  ) => Promise<Array<{ address: string; family?: number }>>;
+  private readonly hasCustomWebhookFetch: boolean;
   private disposed = false;
 
   constructor(
     private readonly orchestrator: CoreOrchestrator,
     opts?: HubHookRegistryOptions,
   ) {
+    this.hasCustomWebhookFetch = Boolean(opts?.webhookFetch);
     this.webhookFetch = opts?.webhookFetch ?? globalThis.fetch.bind(globalThis);
+    this.networkBoundary = opts?.networkBoundary ?? "local_only";
+    this.webhookDnsLookup =
+      opts?.webhookDnsLookup ??
+      (this.hasCustomWebhookFetch
+        ? undefined
+        : async (hostname: string) => {
+            const res = await dnsLookup(hostname, { all: true, verbatim: true });
+            return res.map((r) => ({ address: r.address, family: r.family }));
+          });
+    this.hydratePersistedHooks();
+  }
+
+  private hydratePersistedHooks(): void {
+    try {
+      const persisted = this.orchestrator.listHubHooks();
+      for (const row of persisted) {
+        let rawDef: unknown;
+        try {
+          rawDef = JSON.parse(row.definitionJson);
+        } catch {
+          continue;
+        }
+        const parsed = HubHookDefinitionSchema.safeParse(rawDef);
+        if (!parsed.success || parsed.data.handlerType === "local") continue;
+        const cleanDef = sanitizeHookDefForOutput(parsed.data);
+        const secret =
+          row.webhookSecret ??
+          (cleanDef.handlerType === "webhook"
+            ? `nous_hk_${randomBytes(24).toString("hex")}`
+            : null);
+        this.entries.set(cleanDef.id, {
+          def: cleanDef,
+          webhookSecret: secret,
+        });
+      }
+    } catch {
+      // Ignore hydration errors on empty/partially initialized stores
+    }
+  }
+
+  private async assertSafeRuntimeWebhookUrl(rawUrl: string): Promise<string> {
+    const safeUrl = assertSafeOutboundUrl(rawUrl, {
+      networkBoundary: this.networkBoundary,
+      label: "Hook webhookUrl",
+    });
+    if (!this.webhookDnsLookup) return safeUrl;
+    const hostname = new URL(safeUrl).hostname.replace(/^\[|\]$/g, "");
+    if (isIP(hostname) === 0) {
+      const records = await this.webhookDnsLookup(hostname);
+      if (records.length === 0) {
+        throw new GuardrailError(
+          "SSRF_URL_BLOCKED",
+          `Webhook host "${hostname}" resolved to no IP addresses`,
+        );
+      }
+      for (const rec of records) {
+        if (isAlwaysBlockedSsrfIp(rec.address)) {
+          throw new GuardrailError(
+            "SSRF_URL_BLOCKED",
+            `Webhook host "${hostname}" resolved to disallowed IP "${rec.address}" (SSRF protection)`,
+          );
+        }
+      }
+    }
+    return safeUrl;
   }
 
   public registerHook(
@@ -219,35 +353,68 @@ export class HubHookRegistry {
   ): HubHookDefinition {
     const inferredHandlerType =
       opts?.localGuard || opts?.localObserver ? "local" : rawDef.handlerType;
-    const def = HubHookDefinitionSchema.parse({
+    const parsed = HubHookDefinitionSchema.parse({
       ...rawDef,
       ...(inferredHandlerType ? { handlerType: inferredHandlerType } : {}),
     });
 
-    if (!opts?.replace && this.entries.has(def.id)) {
-      throw new GuardrailError("HOOK_ALREADY_EXISTS", `Hook "${def.id}" is already registered`);
+    if (!opts?.replace && this.entries.has(parsed.id)) {
+      throw new GuardrailError("HOOK_ALREADY_EXISTS", `Hook "${parsed.id}" is already registered`);
     }
-    if (def.handlerType === "local") {
-      if (def.kind === "guard" && !opts?.localGuard) {
+    if (parsed.handlerType === "local") {
+      if (parsed.kind === "guard" && !opts?.localGuard) {
         throw new GuardrailError(
           "INVALID_LOCAL_HOOK",
-          `Local guard hook "${def.id}" requires a localGuard handler`,
+          `Local guard hook "${parsed.id}" requires a localGuard handler`,
         );
       }
-      if (def.kind === "observer" && !opts?.localObserver) {
+      if (parsed.kind === "observer" && !opts?.localObserver) {
         throw new GuardrailError(
           "INVALID_LOCAL_HOOK",
-          `Local observer hook "${def.id}" requires a localObserver handler`,
+          `Local observer hook "${parsed.id}" requires a localObserver handler`,
         );
       }
     }
 
-    this.entries.set(def.id, {
-      def,
+    let safeWebhookUrl = parsed.webhookUrl;
+    if (parsed.handlerType === "webhook" || parsed.webhookUrl) {
+      if (!parsed.webhookUrl) {
+        throw new GuardrailError("INVALID_WEBHOOK_URL", `Webhook hook "${parsed.id}" requires webhookUrl`);
+      }
+      safeWebhookUrl = assertSafeOutboundUrl(parsed.webhookUrl, {
+        networkBoundary: this.networkBoundary,
+        label: "Hook webhookUrl",
+      });
+    }
+
+    const existing = this.entries.get(parsed.id);
+    const webhookSecret =
+      parsed.handlerType === "webhook"
+        ? (parsed.webhookSecret ??
+          existing?.webhookSecret ??
+          `nous_hk_${randomBytes(24).toString("hex")}`)
+        : null;
+
+    const cleanDef = sanitizeHookDefForOutput({
+      ...parsed,
+      ...(safeWebhookUrl ? { webhookUrl: safeWebhookUrl } : {}),
+    });
+
+    this.entries.set(cleanDef.id, {
+      def: cleanDef,
+      webhookSecret,
       localGuard: opts?.localGuard,
       localObserver: opts?.localObserver,
     });
-    return def;
+
+    if (cleanDef.handlerType !== "local") {
+      this.orchestrator.upsertHubHook({
+        id: cleanDef.id,
+        definitionJson: JSON.stringify(cleanDef),
+        webhookSecret,
+      });
+    }
+    return cleanDef;
   }
 
   public updateHook(id: string, rawPatch: HubHookUpdateInput): HubHookDefinition | null {
@@ -272,6 +439,7 @@ export class HubHookRegistry {
     assignNullable("description");
     assignNullable("reason");
     assignNullable("webhookUrl");
+    assignNullable("webhookHeaders");
     assignNullable("toolPattern");
     assignNullable("botId");
     assignNullable("inputPattern");
@@ -284,23 +452,68 @@ export class HubHookRegistry {
     if (patch.priority !== undefined) nextCandidate.priority = patch.priority;
 
     const validated = HubHookDefinitionSchema.parse(nextCandidate);
-    existing.def = validated;
-    return validated;
+    let safeWebhookUrl = validated.webhookUrl;
+    if (validated.handlerType === "webhook" || validated.webhookUrl) {
+      if (!validated.webhookUrl) {
+        throw new GuardrailError("INVALID_WEBHOOK_URL", `Webhook hook "${validated.id}" requires webhookUrl`);
+      }
+      safeWebhookUrl = assertSafeOutboundUrl(validated.webhookUrl, {
+        networkBoundary: this.networkBoundary,
+        label: "Hook webhookUrl",
+      });
+    }
+
+    let nextSecret = existing.webhookSecret ?? null;
+    if (patch.webhookSecret !== undefined) {
+      nextSecret =
+        patch.webhookSecret === null
+          ? validated.handlerType === "webhook"
+            ? `nous_hk_${randomBytes(24).toString("hex")}`
+            : null
+          : patch.webhookSecret;
+    } else if (validated.handlerType === "webhook" && !nextSecret) {
+      nextSecret = `nous_hk_${randomBytes(24).toString("hex")}`;
+    }
+
+    const cleanDef = sanitizeHookDefForOutput({
+      ...validated,
+      ...(safeWebhookUrl ? { webhookUrl: safeWebhookUrl } : {}),
+    });
+    existing.def = cleanDef;
+    existing.webhookSecret = nextSecret;
+
+    if (cleanDef.handlerType !== "local") {
+      this.orchestrator.upsertHubHook({
+        id: cleanDef.id,
+        definitionJson: JSON.stringify(cleanDef),
+        webhookSecret: nextSecret,
+      });
+    }
+    return cleanDef;
   }
 
   public removeHook(id: string): boolean {
-    return this.entries.delete(id);
+    const deleted = this.entries.delete(id);
+    if (deleted) {
+      try {
+        this.orchestrator.deleteHubHook(id);
+      } catch {
+        // ignore if already removed
+      }
+    }
+    return deleted;
   }
 
   public getHook(id: string): HubHookDefinition | null {
-    return this.entries.get(id)?.def ?? null;
+    const entry = this.entries.get(id);
+    return entry ? sanitizeHookDefForOutput(entry.def) : null;
   }
 
   public listHooks(): RegisteredHookSummary[] {
     const statsByHook = this.orchestrator.getHookRunStatsByHook();
     return [...this.entries.values()]
       .map((entry) => ({
-        ...entry.def,
+        ...sanitizeHookDefForOutput(entry.def),
         stats: statsByHook[entry.def.id] ?? emptyStats(),
       }))
       .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
@@ -452,14 +665,24 @@ export class HubHookRegistry {
             };
           }
           if (def.handlerType === "webhook" && def.webhookUrl) {
-            const res = await this.webhookFetch(def.webhookUrl, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
+            const safeUrl = await this.assertSafeRuntimeWebhookUrl(def.webhookUrl);
+            const bodyStr = JSON.stringify(
+              redactUnknownPayload({
                 hookId: def.id,
                 kind: "guard",
                 ...ctx,
               }),
+            );
+            const signedHeaders = buildSignedWebhookHeaders(bodyStr, entry.webhookSecret, Date.now());
+            const headers = {
+              ...(def.webhookHeaders ?? {}),
+              ...signedHeaders,
+            };
+            const res = await this.webhookFetch(safeUrl, {
+              method: "POST",
+              headers,
+              body: bodyStr,
+              redirect: "error",
               signal,
             });
             if (!res.ok) {
@@ -595,14 +818,24 @@ export class HubHookRegistry {
           return;
         }
         if (def.handlerType === "webhook" && def.webhookUrl) {
-          const res = await this.webhookFetch(def.webhookUrl, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
+          const safeUrl = await this.assertSafeRuntimeWebhookUrl(def.webhookUrl);
+          const bodyStr = JSON.stringify(
+            redactUnknownPayload({
               hookId: def.id,
               kind: "observer",
               ...ctx,
             }),
+          );
+          const signedHeaders = buildSignedWebhookHeaders(bodyStr, entry.webhookSecret, Date.now());
+          const headers = {
+            ...(def.webhookHeaders ?? {}),
+            ...signedHeaders,
+          };
+          const res = await this.webhookFetch(safeUrl, {
+            method: "POST",
+            headers,
+            body: bodyStr,
+            redirect: "error",
             signal,
           });
           if (!res.ok) {
@@ -642,6 +875,110 @@ export class HubHookRegistry {
         durationMs: Math.max(0, Date.now() - startedAt),
       });
     }
+  }
+
+  /**
+   * Strictly read-only dry-run evaluation against registered hooks, a single `hookId`,
+   * or an inline candidate `hook` definition.
+   * Guarantees ZERO side effects, ZERO webhook network calls, ZERO local handler invocations,
+   * and ZERO writes to SQLite `hub_hook_runs`.
+   */
+  public dryRun(rawInput: HookDryRunRequestInput): HookDryRunResponse {
+    const req = HookDryRunRequestSchema.parse(rawInput);
+
+    let candidates: HubHookDefinition[];
+    if (req.hook) {
+      if (req.hook.handlerType === "webhook" || req.hook.webhookUrl) {
+        if (!req.hook.webhookUrl) {
+          throw new GuardrailError(
+            "INVALID_WEBHOOK_URL",
+            "Candidate webhook hook requires a valid http(s) webhookUrl",
+          );
+        }
+        assertSafeOutboundUrl(req.hook.webhookUrl, {
+          networkBoundary: this.networkBoundary,
+          label: "Hook webhookUrl",
+        });
+      }
+      candidates = [req.hook];
+    } else if (req.hookId) {
+      const entry = this.entries.get(req.hookId);
+      if (!entry) {
+        throw new GuardrailError("HOOK_NOT_FOUND", `Unknown hook: ${req.hookId}`);
+      }
+      candidates = [entry.def];
+    } else {
+      candidates = [...this.entries.values()]
+        .map((e) => e.def)
+        .filter((def) => def.enabled)
+        .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+    }
+
+    const enrichedBot = this.enrichBotIdentity({
+      botId: req.botId,
+      botSlug: undefined as string | null | undefined,
+      botName: undefined as string | null | undefined,
+    });
+    const inputParts: string[] = [];
+    if (req.userPrompt !== undefined) inputParts.push(req.userPrompt);
+    if (req.args !== undefined) inputParts.push(JSON.stringify(req.args));
+    const inputText = inputParts.join("\n");
+
+    const matchedHooks: HookDryRunMatchedHook[] = [];
+    let effectiveDecision: HookDryRunEffectiveDecision = "allow";
+
+    for (const def of candidates) {
+      const startedAt = performance.now();
+      if (!def.events.includes(req.event)) continue;
+      if (!matchesBotScope(def.botId, enrichedBot)) continue;
+      if (def.toolPattern && !matchesPattern(def.toolPattern, req.toolName)) continue;
+      if (def.inputPattern && !matchesInputFilter(def.inputPattern, inputText)) continue;
+
+      let action: HookDryRunMatchAction;
+      let reason: string | undefined;
+
+      if (def.kind === "guard") {
+        if (def.handlerType === "declarative") {
+          action = mapGuardDecisionToDryRunAction(def.decision);
+          reason = def.reason ?? `Matched declarative guard hook "${def.id}"`;
+          if (action === "deny") {
+            effectiveDecision = "deny";
+          } else if (action === "require_l2" && effectiveDecision === "allow") {
+            effectiveDecision = "require_l2";
+          }
+        } else if (def.handlerType === "webhook") {
+          action = "webhook_skipped";
+          reason = "Webhook guard matched (network call skipped in dry-run mode)";
+        } else {
+          action = "local_skipped";
+          reason = "Local guard hook matched (callback skipped in dry-run mode)";
+        }
+      } else {
+        action = "observe";
+        reason =
+          def.handlerType === "webhook"
+            ? "Webhook observer matched (network call skipped in dry-run mode)"
+            : (def.reason ?? `Matched observer hook "${def.id}"`);
+      }
+
+      const durationMs = Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100);
+      matchedHooks.push({
+        id: def.id,
+        name: def.name ?? def.id,
+        kind: def.kind,
+        action,
+        reason,
+        matchedPattern: describeMatchedPattern(def),
+        durationMs,
+      });
+    }
+
+    return {
+      event: req.event,
+      matchedHooks,
+      effectiveDecision,
+      dryRun: true,
+    };
   }
 
   public async flushObservers(): Promise<void> {

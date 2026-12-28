@@ -336,6 +336,59 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
         401,
       );
     }
+
+    // Store resolved control auth on Hono context for downstream handlers (artifacts, devices/me, etc.)
+    c.set("controlAuth" as never, authRes as never);
+
+    const method = c.req.method.toUpperCase();
+    const isReadMethod = method === "GET" || method === "HEAD";
+    const isAdmin = authRes.kind === "admin" || authRes.scopes.includes("admin");
+    const isReadOnlyDevice =
+      authRes.kind === "device" &&
+      !authRes.scopes.includes("full") &&
+      !authRes.scopes.includes("admin");
+
+    const isSelfTokenRotation =
+      method === "POST" &&
+      authRes.kind === "device" &&
+      Boolean(authRes.deviceId) &&
+      reqPath === `/api/v1/devices/${encodeURIComponent(authRes.deviceId!)}/rotate-token`;
+
+    if (isReadOnlyDevice && !isReadMethod && !isSelfTokenRotation) {
+      return c.json(
+        {
+          error: "FORBIDDEN_SCOPE",
+          message: `Device scope "read_only" does not permit ${method} requests`,
+        },
+        403,
+      );
+    }
+
+    const isReadOnlyHooksDryRun = method === "POST" && reqPath === "/api/v1/hooks/dry-run";
+    const requiresAdminScope =
+      (!isReadMethod &&
+        !isReadOnlyHooksDryRun &&
+        (reqPath === "/api/v1/hooks" ||
+          reqPath.startsWith("/api/v1/hooks/") ||
+          reqPath === "/api/v1/relay" ||
+          reqPath.startsWith("/api/v1/relay/") ||
+          reqPath === "/api/v1/lifecycle" ||
+          reqPath.startsWith("/api/v1/lifecycle/") ||
+          reqPath === "/api/v1/nodes/enroll-token" ||
+          reqPath === "/api/v1/devices/pairing-tickets" ||
+          /^\/api\/v1\/devices\/[^/]+\/revoke$/.test(reqPath))) ||
+      (method === "DELETE" && /^\/api\/v1\/bots\/[^/]+$/.test(reqPath));
+
+    if (requiresAdminScope && !isAdmin) {
+      return c.json(
+        {
+          error: "FORBIDDEN_SCOPE",
+          message: `Admin scope is required for ${method} ${reqPath}`,
+        },
+        403,
+      );
+    }
+
     await next();
   });
 }

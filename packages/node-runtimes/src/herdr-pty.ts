@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { findExecutableOnPath } from "./platform/process-tree.js";
+import { findExecutableOnPath, sanitizeSubprocessEnv } from "./platform/process-tree.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,7 +36,7 @@ export class HerdrPtyRuntime {
     const { stdout } = await execFileAsync(this.bin, args, {
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, ...this.env },
+      env: sanitizeSubprocessEnv(process.env, this.env),
     });
     return stdout.trim();
   }

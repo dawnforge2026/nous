@@ -56,6 +56,8 @@ export const HubRelayConfigSchema = z
     roomId: z.string().min(1).max(128).optional(),
     /** Optional reconnect delay in milliseconds (default 3000ms). */
     reconnectIntervalMs: z.number().int().min(200).max(60_000).default(3_000),
+    /** Optional relay keepalive ping interval in milliseconds (default 60000ms; 0 disables). */
+    keepaliveIntervalMs: z.number().int().min(0).max(300_000).optional(),
   })
   .superRefine((val, ctx) => {
     if (val.proxyUrl) {
@@ -193,9 +195,11 @@ export interface CloudPort {
   readonly kind: CloudPortKind;
   isEnabled(): boolean;
   getStatus(): CloudPortStatus;
+  getBufferedAmount(): number;
   start(): Promise<void>;
   stop(): Promise<void>;
   sendToPeer(peerId: string, envelope: CloudPortEnvelope): Promise<boolean>;
   disconnectPeer(peerId: string, reason?: string): void;
   onPeerMessage(handler: (peerId: string, envelope: CloudPortEnvelope) => void): () => void;
+  onPeerTunnelReset(handler: (peerId: string, reason: string) => void): () => void;
 }

@@ -6,6 +6,7 @@ import {
 } from "@nous/core-engine";
 import {
   distillTrajectoryFriction,
+  redactSecrets,
   TrajectoryDistillError,
   type TrajectoryDistilledProposal,
   type TrajectoryEventInput,
@@ -59,7 +60,90 @@ export interface HubAnomalyScanResponse {
  * Keeps `HubContext` untouched for zero-conflict parallel integration via WeakMap singleton lookup.
  */
 export class AnomalyService {
+  private readonly alertedCriticalKeys = new Set<string>();
+  private readonly scheduledSessionScans = new Set<string>();
+  private stopped = false;
+
   constructor(private readonly ctx: HubContext) {}
+
+  public stop(): void {
+    this.stopped = true;
+    this.scheduledSessionScans.clear();
+  }
+
+  private anomalyAlertKey(sessionId: string, kind: string): string {
+    return `${sessionId}::${kind}`;
+  }
+
+  private notifyCriticalAnomalies(
+    candidates: EnrichedAgentAnomaly[],
+    autoResolved: EnrichedAgentAnomaly[],
+  ): void {
+    for (const res of autoResolved) {
+      this.alertedCriticalKeys.delete(this.anomalyAlertKey(res.sessionId, res.kind));
+    }
+
+    const now = Date.now();
+    for (const anom of candidates) {
+      if (anom.status !== "open" || anom.severity !== "critical") continue;
+      const key = this.anomalyAlertKey(anom.sessionId, anom.kind);
+      if (this.alertedCriticalKeys.has(key)) continue;
+      this.alertedCriticalKeys.add(key);
+
+      const safeTitle = redactSecrets(anom.title);
+      const safeSummary = redactSecrets(anom.summary);
+      const payload = {
+        anomalyId: anom.id,
+        kind: anom.kind,
+        severity: anom.severity,
+        sessionId: anom.sessionId,
+        botId: anom.botId,
+        botName: anom.botName,
+        sessionTitle: anom.sessionTitle ? redactSecrets(anom.sessionTitle) : null,
+        title: safeTitle,
+        summary: safeSummary,
+        occurrenceCount: anom.occurrenceCount,
+        firstSeenAt: anom.firstSeenAt,
+        lastSeenAt: anom.lastSeenAt,
+      };
+
+      // Emit on CoreEventBus so UI WS bridge AND MobilePushService both receive it
+      this.ctx.eventBus.emitDurable({
+        seq: 0,
+        eventId: `anom_${anom.id}`,
+        sessionId: anom.sessionId,
+        turnIndex: 0,
+        generation: 1,
+        kind: "anomaly_detected",
+        payload,
+        createdAt: now,
+      });
+
+      this.ctx.hooks.dispatchObserver("anomaly_detected", {
+        sessionId: anom.sessionId,
+        botId: anom.botId,
+        payload,
+      });
+    }
+  }
+
+  /**
+   * Schedules an asynchronous, non-blocking targeted anomaly scan for a single session
+   * (triggered on durable `error` or `provider_failover` events).
+   */
+  public scheduleTargetedScan(sessionId: string): void {
+    if (this.stopped || !sessionId || this.scheduledSessionScans.has(sessionId)) return;
+    this.scheduledSessionScans.add(sessionId);
+    setImmediate(() => {
+      this.scheduledSessionScans.delete(sessionId);
+      if (this.stopped) return;
+      try {
+        this.scanAnomalies({ sessionId });
+      } catch {
+        // Best-effort background scan must never crash Hub
+      }
+    });
+  }
 
   public enrichAnomaly(anomaly: AgentAnomaly): EnrichedAgentAnomaly {
     const bot = this.ctx.orchestrator.getBot(anomaly.botId);
@@ -99,6 +183,9 @@ export class AnomalyService {
   ): EnrichedAgentAnomaly | null {
     const updated = this.ctx.orchestrator.updateAgentAnomalyStatus(anomalyId, status);
     if (!updated) return null;
+    if (status === "resolved" || status === "dismissed") {
+      this.alertedCriticalKeys.delete(this.anomalyAlertKey(updated.sessionId, updated.kind));
+    }
     const enriched = this.enrichAnomaly(updated);
     this.ctx.broadcastUi({
       scope: "durable",
@@ -162,6 +249,8 @@ export class AnomalyService {
 
       distilled = { createdDrafts, skipped };
     }
+
+    this.notifyCriticalAnomalies([...created, ...updated, ...anomalies], autoResolved);
 
     if (created.length > 0 || autoResolved.length > 0) {
       this.ctx.broadcastUi({

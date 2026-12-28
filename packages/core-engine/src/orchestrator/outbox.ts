@@ -19,6 +19,16 @@ export class OutboxService {
   ) {}
 
   public claimPendingOutbox(lane: OutboxLane, limit = 10, now = Date.now()): OutboxEffectRow[] {
+    // Lock-free fast-path check so idle polling NEVER acquires a SQLite BEGIN IMMEDIATE write lock!
+    const hasPending = this.ctx.coreDb.db
+      .prepare(
+        `SELECT 1 FROM outbox_effects
+         WHERE lane = ? AND status = 'pending' AND next_retry_at <= ?
+         LIMIT 1`,
+      )
+      .get(lane, now);
+    if (!hasPending) return [];
+
     return this.ctx.coreDb.transaction(() => {
       const rows = this.ctx.coreDb.db
         .prepare(
@@ -283,7 +293,11 @@ export class OutboxService {
            AND updated_at >= ?`,
       )
       .run(now, now, targetNodeId, cutoff, cutoff);
-    return Number(info.changes);
+    const revived = Number(info.changes);
+    if (revived > 0) {
+      this.ctx.notifyOutboxEnqueued("control");
+    }
+    return revived;
   }
 
   /**
@@ -396,6 +410,11 @@ export class OutboxService {
     }
     for (const item of autoDismissed) {
       this.ctx.emitJobsAutoDismissed(item);
+    }
+    if (recovered > 0) {
+      for (const lane of ["control", "turn", "checkpoint", "channel"] as const) {
+        this.ctx.notifyOutboxEnqueued(lane);
+      }
     }
 
     return { recovered, deadLettered, unlockedCheckpointSessionIds };

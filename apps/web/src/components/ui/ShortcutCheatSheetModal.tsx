@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Keyboard, X } from "lucide-react";
-import { formatShortcut, inspectorShortcutLabel } from "../../lib/platform.js";
+import { formatShortcut, inspectorShortcutLabel, isMacOS } from "../../lib/platform.js";
 
 export const TOGGLE_SHORTCUT_CHEATSHEET_EVENT = "nous:toggle-shortcut-cheatsheet";
 
@@ -17,9 +17,10 @@ export interface ShortcutGroup {
 }
 
 export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
+  const isMac = isMacOverride ?? isMacOS();
   const fmt = (key: string, opts?: { shift?: boolean; alt?: boolean }) =>
-    formatShortcut(key, { ...opts, isMac: isMacOverride });
-  const inspectorKey = inspectorShortcutLabel(isMacOverride);
+    formatShortcut(key, { ...opts, isMac });
+  const inspectorKey = inspectorShortcutLabel(isMac);
 
   return [
     {
@@ -27,6 +28,7 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       title: "导航 Navigation",
       items: [
         { label: "全局命令与搜索面板", keys: [fmt("K")] },
+        { label: "全局全文搜索 (会话 · 需求 · 文档)", keys: [fmt("F", { shift: true })] },
         { label: "切换「待你处理」抽屉", keys: [fmt("I", { shift: true })] },
         { label: "折叠 / 展开侧边栏", keys: [fmt("B")] },
         { label: "历史会话后退 / 前进", keys: [fmt("["), fmt("]")] },
@@ -38,6 +40,9 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       title: "对话 Conversation",
       items: [
         { label: "新建对话", keys: [fmt("N")] },
+        { label: "在当前对话 / 文件预览中查找", keys: [fmt("F")] },
+        { label: "打开 / 关闭对话轮次大纲", keys: [fmt("O", { shift: true })] },
+        { label: "侧边栏分屏对比打开会话", keys: [isMac ? "⌘+点击" : "Ctrl+点击"] },
         { label: "命令面板 · 筛选系统命令", keys: [">"] },
         { label: "命令面板 · 筛选 Bot 军团", keys: ["@"] },
         { label: "命令面板 · 筛选需求与项目", keys: ["#"] },
@@ -48,6 +53,7 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       title: "工作区 Workspace",
       items: [
         { label: "切换右侧工作区 / 检查器", keys: [inspectorKey] },
+        { label: "关闭分屏对比视图", keys: ["Shift+Esc"] },
         { label: "关闭右侧检查器或弹窗", keys: ["Esc"] },
         { label: "显示 / 隐藏快捷键一览", keys: ["?"] },
       ],

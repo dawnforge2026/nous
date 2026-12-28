@@ -13,6 +13,7 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   AlertTriangle,
   ArrowUp,
+  Bookmark,
   Bot,
   Check,
   ChevronDown,
@@ -79,6 +80,19 @@ import {
   appendVideoFirstFrameFragment,
   resolveArtifactDownloadUrl,
 } from "./ArtifactGallery.js";
+import {
+  detectActiveSlashTemplateQuery,
+  dispatchOpenTemplateManager,
+  mergeTemplateVariables,
+  type PromptTemplateRecord,
+} from "../../lib/prompt-templates.js";
+import {
+  buildSlashPickerEntries,
+  PromptTemplatePicker,
+  TemplateVariablesDialog,
+  usePromptTemplates,
+  type SlashPickerEntry,
+} from "./PromptTemplatePicker.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
@@ -161,6 +175,43 @@ export function applyMentionInsertion(
     nextText: `${prefix}${inserted}${suffix}`,
     nextCaret: prefix.length + inserted.length,
   };
+}
+
+export const INSERT_COMPOSER_REF_EVENT = "nous:insert-composer-ref";
+
+export interface InsertComposerRefDetail {
+  text: string;
+  sessionId?: string | null;
+  mode?: "append" | "replace";
+}
+
+/**
+ * Pure helper merging inserted text (e.g. Diff Studio commit/PR prep prompt) into an existing
+ * composer draft without auto-sending.
+ */
+export function mergeComposerInsertedText(
+  current: string,
+  inserted: string,
+  mode: "append" | "replace" = "append",
+): string {
+  const cleanInsert = inserted.trim();
+  if (!cleanInsert) return current;
+  if (mode === "replace" || current.trim().length === 0) {
+    return cleanInsert;
+  }
+  const base = current.replace(/\s+$/, "");
+  return `${base}\n\n${cleanInsert}`;
+}
+
+/**
+ * Dispatches `"nous:insert-composer-ref"` so the active session composer inserts a prepared draft
+ * without ever auto-sending.
+ */
+export function dispatchInsertComposerRef(detail: InsertComposerRefDetail): boolean {
+  if (typeof window === "undefined") return false;
+  if (!detail.text || !detail.text.trim()) return false;
+  window.dispatchEvent(new CustomEvent<InsertComposerRefDetail>(INSERT_COMPOSER_REF_EVENT, { detail }));
+  return true;
 }
 
 /**
@@ -311,6 +362,10 @@ export interface ConversationComposerProps {
   initialLightboxAttachmentId?: string | null;
   /** Optional initial video attachment ID to open in Video Preview modal (useful for deterministic tests). */
   initialVideoPreviewAttachmentId?: string | null;
+  /** Optional Git-backed & built-in prompt templates for `/` slash picker & toolbar popover. */
+  promptTemplates?: readonly PromptTemplateRecord[];
+  /** Optional callback to open the Prompt Template Manager modal. */
+  onOpenTemplateManager?: () => void;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
@@ -356,6 +411,8 @@ export function ConversationComposer({
   onQuickEditLastTurn,
   initialLightboxAttachmentId = null,
   initialVideoPreviewAttachmentId = null,
+  promptTemplates,
+  onOpenTemplateManager,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -366,6 +423,49 @@ export function ConversationComposer({
   const activeSendShortcut = sendShortcut ?? localSendShortcut;
   const activeSendShortcutRef = useRef<ComposerSendShortcut>(activeSendShortcut);
   activeSendShortcutRef.current = activeSendShortcut;
+  const promptRef = useRef<string>(prompt);
+  promptRef.current = prompt;
+
+  // Listen for `"nous:insert-composer-ref"` drafts (e.g. Diff Studio commit/PR prep) — NEVER auto-sends
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleInsertRef = (evt: Event) => {
+      if (isViewingOlderSegment) return;
+      const detail = (evt as CustomEvent<unknown>).detail;
+      let text = "";
+      let targetSessionId: string | null | undefined;
+      let mode: "append" | "replace" = "append";
+      if (typeof detail === "string") {
+        text = detail;
+      } else if (detail && typeof detail === "object") {
+        const obj = detail as Partial<InsertComposerRefDetail>;
+        text = typeof obj.text === "string" ? obj.text : "";
+        targetSessionId = obj.sessionId;
+        if (obj.mode === "replace" || obj.mode === "append") {
+          mode = obj.mode;
+        }
+      }
+      if (!text.trim()) return;
+      if (targetSessionId && targetSessionId !== session.id) return;
+      const nextText = mergeComposerInsertedText(promptRef.current, text, mode);
+      setPromptProgrammatically(nextText);
+      window.requestAnimationFrame(() => {
+        syncTextareaHeight();
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        try {
+          el.setSelectionRange(nextText.length, nextText.length);
+        } catch {
+          // ignore detached selection errors
+        }
+      });
+    };
+    window.addEventListener(INSERT_COMPOSER_REF_EVENT, handleInsertRef);
+    return () => {
+      window.removeEventListener(INSERT_COMPOSER_REF_EVENT, handleInsertRef);
+    };
+  }, [isViewingOlderSegment, session.id, setPromptProgrammatically, syncTextareaHeight, textareaRef]);
 
   // Live-sync send-shortcut preference dispatched by SettingsView (`nous:send-shortcut-changed`) or other tabs
   useEffect(() => {
@@ -390,9 +490,112 @@ export function ConversationComposer({
   const [mentionActiveIdx, setMentionActiveIdx] = useState<number>(0);
   const [dismissedMentionStart, setDismissedMentionStart] = useState<number | null>(null);
 
+  // `/` Prompt Template Picker & Variable-Fill Dialog state
+  const fetchedPromptTemplates = usePromptTemplates(
+    promptTemplates === undefined ? (hubUrl ?? "") : "",
+    session.botId,
+  );
+  const resolvedPromptTemplates = promptTemplates ?? fetchedPromptTemplates;
+  const [templatePopoverOpen, setTemplatePopoverOpen] = useState<boolean>(false);
+  const [templatePopoverQuery, setTemplatePopoverQuery] = useState<string>("");
+  const [dismissedSlashPrompt, setDismissedSlashPrompt] = useState<string | null>(null);
+  const [activeTemplateForVars, setActiveTemplateForVars] = useState<PromptTemplateRecord | null>(
+    null,
+  );
+  const [templateInsertSource, setTemplateInsertSource] = useState<"slash" | "popover">("slash");
+
+  const activeSlashQuery = useMemo(() => {
+    if (isViewingOlderSegment) return null;
+    if (dismissedSlashPrompt !== null && prompt === dismissedSlashPrompt) return null;
+    return detectActiveSlashTemplateQuery(prompt);
+  }, [prompt, isViewingOlderSegment, dismissedSlashPrompt]);
+
+  useEffect(() => {
+    if (dismissedSlashPrompt !== null && prompt !== dismissedSlashPrompt) {
+      setDismissedSlashPrompt(null);
+    }
+  }, [prompt, dismissedSlashPrompt]);
+
+  const slashPickerEntries = useMemo(() => {
+    if (templatePopoverOpen) {
+      return buildSlashPickerEntries({
+        templates: resolvedPromptTemplates,
+        commands: matchedSlashCommands,
+        query: templatePopoverQuery,
+        includeCommands: false,
+      });
+    }
+    if (activeSlashQuery !== null) {
+      return buildSlashPickerEntries({
+        templates: resolvedPromptTemplates,
+        commands: matchedSlashCommands,
+        query: activeSlashQuery,
+        includeCommands: true,
+      });
+    }
+    return [] as SlashPickerEntry[];
+  }, [templatePopoverOpen, templatePopoverQuery, activeSlashQuery, resolvedPromptTemplates, matchedSlashCommands]);
+
+  const showUnifiedSlashPicker =
+    templatePopoverOpen || (activeSlashQuery !== null && slashPickerEntries.length > 0);
+  const effectiveSlashHintsOpen = showUnifiedSlashPicker || showSlashHints;
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [templatePopoverOpen, templatePopoverQuery, activeSlashQuery, setSlashActiveIdx]);
+
+  const insertTemplateBodyIntoComposer = (renderedText: string, source: "slash" | "popover") => {
+    const current = textareaRef.current?.value ?? prompt;
+    let nextText: string;
+    if (source === "slash" || current.trimStart().startsWith("/")) {
+      nextText = renderedText;
+    } else if (current.trim().length === 0) {
+      nextText = renderedText;
+    } else {
+      const sep = current.endsWith("\n") ? "\n" : "\n\n";
+      nextText = `${current}${sep}${renderedText}`;
+    }
+    setPromptProgrammatically(nextText);
+    setCaretPos(nextText.length);
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        try {
+          el.setSelectionRange(nextText.length, nextText.length);
+        } catch {
+          // Ignore detached selection errors
+        }
+      });
+    }
+  };
+
+  const handleSelectSlashEntry = (entry: SlashPickerEntry) => {
+    const source: "slash" | "popover" = templatePopoverOpen ? "popover" : "slash";
+    setTemplatePopoverOpen(false);
+    setTemplatePopoverQuery("");
+    if (entry.kind === "command") {
+      executeSlashCommand(entry.cmd);
+      textareaRef.current?.focus();
+      return;
+    }
+    const tpl = entry.template;
+    const vars = mergeTemplateVariables(tpl.variables, tpl.body);
+    if (vars.length === 0) {
+      insertTemplateBodyIntoComposer(tpl.body, source);
+      return;
+    }
+    if (source === "slash") {
+      setPromptProgrammatically("");
+    }
+    setTemplateInsertSource(source);
+    setActiveTemplateForVars(tpl);
+  };
+
   const activeMentionRange = useMemo(
-    () => (showSlashHints ? null : detectActiveMentionQuery(prompt, caretPos)),
-    [prompt, caretPos, showSlashHints],
+    () => (effectiveSlashHintsOpen ? null : detectActiveMentionQuery(prompt, caretPos)),
+    [prompt, caretPos, effectiveSlashHintsOpen],
   );
   const matchedMentionItems = useMemo(
     () =>
@@ -562,48 +765,35 @@ export function ConversationComposer({
   return (
     <div className="nous-composer-container" style={{ padding: "6px 16px 14px", flexShrink: 0 }}>
       <div className="nous-composer-inner">
-        {/* Slash Command Keyboard-Navigable Menu (P1-08) */}
-        {showSlashHints && (
-          <div
-            className="radix-menu"
-            role="listbox"
-            style={{
-              position: "absolute",
-              bottom: "calc(100% + 6px)",
-              left: 0,
-              width: 300,
-            }}
-          >
-            {matchedSlashCommands.map((item, idx) => {
-              const selected = idx === slashActiveIdx;
-              return (
-                <button
-                  key={item.cmd}
-                  type="button"
-                  role="option"
-                  aria-selected={selected}
-                  className="radix-menu-item"
-                  style={{
-                    width: "100%",
-                    border: "none",
-                    background: selected ? "var(--bg-active)" : "transparent",
-                    color: selected ? "var(--accent-primary)" : "var(--text-primary)",
-                  }}
-                  onMouseEnter={() => setSlashActiveIdx(idx)}
-                  onClick={() => {
-                    executeSlashCommand(item.cmd);
-                    textareaRef.current?.focus();
-                  }}
-                >
-                  <span className="mono" style={{ fontWeight: 600 }}>
-                    {item.cmd}
-                  </span>
-                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{item.desc}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
+        {/* Unified Slash Prompt Templates & Slash Commands Picker (P1-08 + Git-Backed Templates) */}
+        <PromptTemplatePicker
+          open={showUnifiedSlashPicker}
+          mode={templatePopoverOpen ? "popover" : "slash"}
+          entries={slashPickerEntries}
+          activeIdx={slashActiveIdx}
+          onChangeActiveIdx={setSlashActiveIdx}
+          searchQuery={templatePopoverQuery}
+          onSearchQueryChange={setTemplatePopoverQuery}
+          onSelectEntry={handleSelectSlashEntry}
+          onOpenManager={() => {
+            setTemplatePopoverOpen(false);
+            setTemplatePopoverQuery("");
+            if (onOpenTemplateManager) {
+              onOpenTemplateManager();
+            } else {
+              dispatchOpenTemplateManager({ botId: session.botId });
+            }
+          }}
+          onClose={() => {
+            if (templatePopoverOpen) {
+              setTemplatePopoverOpen(false);
+              setTemplatePopoverQuery("");
+            } else {
+              setDismissedSlashPrompt(prompt);
+            }
+            textareaRef.current?.focus();
+          }}
+        />
 
         {/* `@` Context Mention Keyboard-Navigable Menu */}
         {showMentionMenu && (
@@ -1155,32 +1345,32 @@ export function ConversationComposer({
                 }
               }
 
-              if (showSlashHints) {
+              if (showUnifiedSlashPicker && !templatePopoverOpen && slashPickerEntries.length > 0) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  setSlashActiveIdx((i) => (i + 1) % matchedSlashCommands.length);
+                  setSlashActiveIdx((i) => (i + 1) % slashPickerEntries.length);
                   return;
                 }
                 if (e.key === "ArrowUp") {
                   e.preventDefault();
                   setSlashActiveIdx(
-                    (i) => (i - 1 + matchedSlashCommands.length) % matchedSlashCommands.length,
+                    (i) => (i - 1 + slashPickerEntries.length) % slashPickerEntries.length,
                   );
                   return;
                 }
                 if (e.key === "Escape") {
                   e.preventDefault();
-                  setPromptProgrammatically("");
+                  setDismissedSlashPrompt(prompt);
                   return;
                 }
                 if (e.key === "Enter" || e.key === "Tab") {
                   e.preventDefault();
-                  const picked = matchedSlashCommands[slashActiveIdx] ?? matchedSlashCommands[0];
+                  const picked = slashPickerEntries[slashActiveIdx] ?? slashPickerEntries[0];
                   if (picked) {
-                    if (e.key === "Tab") {
+                    if (e.key === "Tab" && picked.kind === "command") {
                       setPromptProgrammatically(picked.cmd);
                     } else {
-                      executeSlashCommand(picked.cmd);
+                      handleSelectSlashEntry(picked);
                     }
                   }
                   return;
@@ -1256,6 +1446,32 @@ export function ConversationComposer({
                 }}
               >
                 <Plus size={14} />
+              </button>
+
+              {/* Group 1a-2: Prompt Templates Popover Trigger */}
+              <button
+                type="button"
+                data-testid="composer-template-button"
+                className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
+                data-active={templatePopoverOpen ? "true" : "false"}
+                disabled={isViewingOlderSegment}
+                onClick={() => {
+                  setTemplatePopoverOpen((v) => !v);
+                  setTemplatePopoverQuery("");
+                }}
+                title="插入提示词模板（或在空输入框键入 / 唤起）"
+                aria-label="插入提示词模板"
+                style={{
+                  flexShrink: 0,
+                  width: 26,
+                  height: 26,
+                  padding: 0,
+                  borderRadius: 999,
+                  border: "1px solid var(--border-hairline)",
+                  color: templatePopoverOpen ? "var(--accent-primary)" : undefined,
+                }}
+              >
+                <Bookmark size={12.5} />
               </button>
 
               {/* Group 1b: Merged `Model · Effort` Compact Pill */}
@@ -1503,6 +1719,19 @@ export function ConversationComposer({
           </div>
         </div>
       </div>
+
+      {/* Prompt Template Variables Fill Dialog */}
+      <TemplateVariablesDialog
+        template={activeTemplateForVars}
+        onClose={() => {
+          setActiveTemplateForVars(null);
+          textareaRef.current?.focus();
+        }}
+        onInsert={(renderedText) => {
+          setActiveTemplateForVars(null);
+          insertTemplateBodyIntoComposer(renderedText, templateInsertSource);
+        }}
+      />
 
       {/* Pending Image Attachment Full-Screen Preview Lightbox */}
       <Dialog.Root

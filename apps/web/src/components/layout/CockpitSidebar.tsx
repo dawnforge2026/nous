@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
@@ -6,6 +6,7 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  Columns2,
   FolderGit2,
   GitBranch,
   Globe,
@@ -56,17 +57,12 @@ import {
   resolveEffectiveDerivedState,
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
-import {
-  getDesktopRuntimeInfo,
-  getWindowFullscreenState,
-  subscribeWindowFullscreenChanged,
-  syncMacFullscreenAttribute,
-  type LocalProfileSummary,
-} from "../../lib/tauri-bridge.js";
+import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import "../../styles/desktop-chrome-v2.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
+import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 
 export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
 
@@ -150,41 +146,6 @@ export function resolveSidebarInboxClick(params: {
   return "navigate";
 }
 
-/**
- * Keeps `html[data-mac-fullscreen="true"]` synchronized across BOTH expanded (`CockpitSidebar`)
- * and collapsed (`CollapsedSidebarRail`) sidebar states so toggling fullscreen while collapsed
- * smoothly compacts `.nous-collapsed-rail` from 78px to 44px without losing event subscriptions.
- */
-function useMacFullscreenSync(isMacOverlay: boolean): void {
-  useEffect(() => {
-    if (!isMacOverlay) {
-      syncMacFullscreenAttribute(false);
-      return;
-    }
-    let cancelled = false;
-    void getDesktopRuntimeInfo()
-      .then((info) => {
-        if (cancelled) return;
-        if (typeof info?.isFullscreen === "boolean") {
-          syncMacFullscreenAttribute(info.isFullscreen);
-          return;
-        }
-        return getWindowFullscreenState().then((fs) => {
-          if (!cancelled) syncMacFullscreenAttribute(fs);
-        });
-      })
-      .catch(() => undefined);
-
-    const unsub = subscribeWindowFullscreenChanged((isFs) => {
-      if (!cancelled) syncMacFullscreenAttribute(isFs);
-    });
-    return () => {
-      cancelled = true;
-      unsub();
-    };
-  }, [isMacOverlay]);
-}
-
 export interface CockpitSidebarProps {
   hubUrl: string;
   activeProfile: string;
@@ -236,6 +197,7 @@ export interface CockpitSidebarProps {
   onHideSidebar: () => void;
   onCloseMobileDrawer: () => void;
   onOpenCmdk: () => void;
+  onOpenGlobalSearch?: () => void;
   onOpenCreateWorkstream: () => void;
   onOpenCreateBot: () => void;
   onOpenCreateProject: () => void;
@@ -247,7 +209,7 @@ export interface CockpitSidebarProps {
   initialTab?: SidebarTabId;
 }
 
-export function CockpitSidebar({
+function CockpitSidebarInner({
   hubUrl,
   activeProfile,
   switchingHub,
@@ -298,6 +260,7 @@ export function CockpitSidebar({
   onHideSidebar,
   onCloseMobileDrawer,
   onOpenCmdk,
+  onOpenGlobalSearch,
   onOpenCreateWorkstream,
   onOpenCreateBot,
   onOpenCreateProject,
@@ -320,8 +283,6 @@ export function CockpitSidebar({
   );
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
-
-  useMacFullscreenSync(isMacOverlay);
 
   const handleSelectTab = (tab: SidebarTabId) => {
     setActiveTab(tab);
@@ -781,121 +742,186 @@ export function CockpitSidebar({
           borderBottom: "1px solid var(--border-hairline)",
         }}
       >
-        {/* Prominent + 新建对话 split button */}
-        <div className="nous-new-chat-split" data-testid="sidebar-new-chat-group">
-          <button
-            id="sidebar-new-chat-btn"
-            type="button"
-            className="nous-new-chat-main"
-            onClick={() => {
-              if (primaryNewChatBotId) {
-                void onCreateSessionForBot(primaryNewChatBotId);
-              } else {
-                onOpenCreateBot();
+        {/* Prominent + 新建对话 split button + subtle 多 Bot 对比 trigger */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <div className="nous-new-chat-split" data-testid="sidebar-new-chat-group" style={{ flex: 1, minWidth: 0 }}>
+            <button
+              id="sidebar-new-chat-btn"
+              type="button"
+              className="nous-new-chat-main"
+              onClick={() => {
+                if (primaryNewChatBotId) {
+                  void onCreateSessionForBot(primaryNewChatBotId);
+                } else {
+                  onOpenCreateBot();
+                }
+              }}
+              title={
+                primaryNewChatBot
+                  ? `与 ${primaryNewChatBot.name} 新建对话 (${formatShortcut("N")})`
+                  : "新建 Bot 并开始对话"
               }
-            }}
-            title={
-              primaryNewChatBot
-                ? `与 ${primaryNewChatBot.name} 新建对话 (${formatShortcut("N")})`
-                : "新建 Bot 并开始对话"
-            }
-          >
-            <Plus size={14} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              新建对话
-            </span>
-          </button>
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                className="nous-new-chat-caret"
-                aria-label="选择 Bot 新建对话"
-                title="选择指定 Bot 新建对话"
-              >
-                <ChevronDown size={12} />
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={4}>
-                <div
-                  style={{
-                    padding: "4px 8px",
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                  }}
+            >
+              <Plus size={14} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                新建对话
+              </span>
+            </button>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  className="nous-new-chat-caret"
+                  aria-label="选择 Bot 新建对话"
+                  title="选择指定 Bot 新建对话"
                 >
-                  选择 Bot 开始对话
-                </div>
-                {bots.map((b) => {
-                  const bNode = nodeById.get(b.defaultNodeId);
-                  return (
-                    <DropdownMenu.Item
-                      key={b.id}
-                      className="radix-menu-item"
-                      onSelect={() => void onCreateSessionForBot(b.id)}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                        <span
-                          className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
-                          style={{ width: 6, height: 6 }}
-                        />
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {b.name}
-                        </span>
-                      </span>
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
-                        {b.defaultModel}
-                      </span>
-                    </DropdownMenu.Item>
-                  );
-                })}
-                {bots.length === 0 && (
-                  <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
-                    暂无可用 Bot
+                  <ChevronDown size={12} />
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content className="radix-menu" side="bottom" align="end" sideOffset={4}>
+                  <div
+                    style={{
+                      padding: "4px 8px",
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    选择 Bot 开始对话
                   </div>
-                )}
-                <DropdownMenu.Separator
-                  style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
-                />
-                <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <Plus size={12} /> 新建 Bot
-                  </span>
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+                  {bots.map((b) => {
+                    const bNode = nodeById.get(b.defaultNodeId);
+                    return (
+                      <DropdownMenu.Item
+                        key={b.id}
+                        className="radix-menu-item"
+                        onSelect={() => void onCreateSessionForBot(b.id)}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                          <span
+                            className={`status-dot ${bNode?.status === "online" ? "online" : "offline"}`}
+                            style={{ width: 6, height: 6 }}
+                          />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {b.name}
+                          </span>
+                        </span>
+                        <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)" }}>
+                          {b.defaultModel}
+                        </span>
+                      </DropdownMenu.Item>
+                    );
+                  })}
+                  {bots.length === 0 && (
+                    <div style={{ padding: "6px 10px", fontSize: 12, color: "var(--text-muted)" }}>
+                      暂无可用 Bot
+                    </div>
+                  )}
+                  <DropdownMenu.Separator
+                    style={{ height: 1, background: "var(--border-hairline)", margin: "4px 0" }}
+                  />
+                  <DropdownMenu.Item
+                    className="radix-menu-item"
+                    onSelect={() => dispatchOpenBroadcastModal()}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Columns2 size={12} color="var(--accent-primary)" /> 多 Bot 对比派发...
+                    </span>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Plus size={12} /> 新建 Bot
+                    </span>
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          </div>
+          <button
+            type="button"
+            data-testid="open-broadcast-modal-btn"
+            className="ui-btn ui-btn-ghost"
+            onClick={() => dispatchOpenBroadcastModal()}
+            title="多 Bot 并发派发 / A-B 对比"
+            aria-label="多 Bot 对比"
+            style={{
+              height: 32,
+              padding: "0 8px",
+              flexShrink: 0,
+              fontSize: 11.5,
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-surface)",
+              gap: 4,
+              whiteSpace: "nowrap",
+            }}
+          >
+            <Columns2 size={13} color="var(--accent-primary)" />
+            <span>多 Bot 对比</span>
+          </button>
         </div>
 
-        {/* Search / Cmd+K bar */}
-        <button
-          id="cmdk-trigger-btn"
-          type="button"
-          onClick={onOpenCmdk}
-          style={{
-            width: "100%",
-            height: 30,
-            padding: "0 9px",
-            borderRadius: "var(--radius-sm)",
-            border: "1px solid var(--border-hairline)",
-            background: "var(--bg-subtle)",
-            color: "var(--text-muted)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            fontSize: "var(--font-size-sm)",
-            cursor: "pointer",
-            transition: "border-color var(--duration-fast) ease, background-color var(--duration-fast) ease",
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-            <Search size={13} />
-            <span>搜索或命令...</span>
-          </span>
-          {!isMobileViewport && <kbd className="nous-kbd">{formatShortcut("K")}</kbd>}
-        </button>
+        {/* Search / Cmd+K + Global Search (Cmd+Shift+F) row */}
+        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <button
+            id="cmdk-trigger-btn"
+            type="button"
+            onClick={onOpenCmdk}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 30,
+              padding: "0 9px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-subtle)",
+              color: "var(--text-muted)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+              fontSize: "var(--font-size-sm)",
+              cursor: "pointer",
+              transition: "border-color var(--duration-fast) ease, background-color var(--duration-fast) ease",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <Search size={13} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                搜索或命令...
+              </span>
+            </span>
+            {!isMobileViewport && <kbd className="nous-kbd">{formatShortcut("K")}</kbd>}
+          </button>
+          {onOpenGlobalSearch && (
+            <button
+              type="button"
+              data-testid="sidebar-global-search-btn"
+              onClick={onOpenGlobalSearch}
+              title={`全局全文搜索 (${formatShortcut("F", { shift: true })})`}
+              aria-label="打开全局全文搜索"
+              style={{
+                height: 30,
+                padding: "0 7px",
+                borderRadius: "var(--radius-sm)",
+                border: "1px solid var(--border-hairline)",
+                background: "var(--bg-subtle)",
+                color: "var(--text-muted)",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 4,
+                fontSize: "var(--font-size-xs)",
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <kbd className="nous-kbd" style={{ border: "none", background: "transparent", padding: 0 }}>
+                {formatShortcut("F", { shift: true })}
+              </kbd>
+            </button>
+          )}
+        </div>
 
         {/* 待你处理 (Needs You Unified Inbox) */}
         <button
@@ -1958,6 +1984,8 @@ export function CockpitSidebar({
   );
 }
 
+export const CockpitSidebar = memo(CockpitSidebarInner);
+
 export interface CollapsedSidebarRailProps {
   isMacOverlay: boolean;
   route: MainRoute;
@@ -1999,7 +2027,6 @@ export function CollapsedSidebarRail({
   onNavigate,
   onToggleInspector,
 }: CollapsedSidebarRailProps) {
-  useMacFullscreenSync(isMacOverlay);
   return (
     <div
       className="nous-collapsed-rail"
