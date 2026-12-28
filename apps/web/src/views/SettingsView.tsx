@@ -42,12 +42,14 @@ import {
   fetchClientDevices,
   fetchHubHookRuns,
   fetchHubHooks,
+  fetchProviderQuotaPolicy,
   fetchRelayPeers,
   fetchRelayStatus,
   getHubApiToken,
   pairRelayPeer,
   revokeClientDevice,
   revokeRelayPeer,
+  updateProviderQuotaPolicy,
   type ClientDeviceRecord,
   type HubHookRecord,
   type HubHookRunRecord,
@@ -277,6 +279,11 @@ export function SettingsView({
   const [hookRuns, setHookRuns] = useState<HubHookRunRecord[]>(() => initialHooksData?.runs ?? []);
   const [hooksLoading, setHooksLoading] = useState(false);
 
+  // Account-safe Provider Plan Quota policy state (default OFF)
+  const [claudeOAuthManualCheckEnabled, setClaudeOAuthManualCheckEnabled] = useState(false);
+  const [quotaPolicyLoading, setQuotaPolicyLoading] = useState(false);
+  const [quotaPolicySaving, setQuotaPolicySaving] = useState(false);
+
   // Wave 3B: Layer 4 Hard Isolation — Optional Self-Hosted E2EE Relay state
   const [relayStatus, setRelayStatus] = useState<RelayStatusResponse | null>(
     () => initialRelayStatus ?? null,
@@ -428,6 +435,19 @@ export function SettingsView({
     if (policy.fetchHooksAndRelay) {
       void refreshHooksAndAudit(ctrl.signal);
       void refreshRelayState(ctrl.signal);
+      setQuotaPolicyLoading(true);
+      void fetchProviderQuotaPolicy(hubUrl, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            setClaudeOAuthManualCheckEnabled(Boolean(res.policy.claudeOAuthManualCheckEnabled));
+          }
+        })
+        .catch(() => {
+          // Non-blocking fallback
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) setQuotaPolicyLoading(false);
+        });
     }
     return () => {
       ctrl.abort();
@@ -1653,9 +1673,64 @@ export function SettingsView({
               <div>
                 <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>高级与开发者</h2>
                 <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
-                  内网更新镜像源、桌面端 Web Bundle 热载与 Hub 生命周期 Hooks 审计。
+                  Provider 配额账号安全策略、内网更新镜像源、桌面端 Web Bundle 热载与 Hub 生命周期 Hooks 审计。
                 </p>
               </div>
+
+              {/* Account-Safe Provider Quota Policy (Claude Opt-In Manual OAuth Check — Default OFF) */}
+              <section className="v2-settings-card" data-testid="settings-claude-oauth-quota-card">
+                <div className="v2-settings-row">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div
+                      className="v2-settings-row-title"
+                      style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                    >
+                      <Shield size={14} color="var(--accent-primary)" />
+                      <span>Claude Manual OAuth Quota Check（手动 OAuth 配额查询）</span>
+                      <span
+                        className={`ui-badge ${claudeOAuthManualCheckEnabled ? "ui-badge-warn" : "ui-badge-ok"}`}
+                        style={{ fontSize: 10 }}
+                      >
+                        {claudeOAuthManualCheckEnabled ? "已开启 · 仅手动点击触发" : "默认关闭 · 零额外请求"}
+                      </span>
+                    </div>
+                    <div className="v2-settings-row-desc" style={{ marginTop: 4 }}>
+                      默认使用<strong>被动会话模式（Passive Session）</strong>：仅从 Claude ACP 会话事件自动采集配额读数，不发起任何额外 HTTP 请求。开启后仅在您手动点击配额面板中的「手动检查」时查询一次（内置 60 秒最小间隔、HTTP 429 指数退避 5m→15m→30m→60m 与 401/403 凭证变更前熔断）；<strong>永不后台轮询，也绝不执行直连 cloudcode-pa 或 wham/usage 抓取</strong>。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={claudeOAuthManualCheckEnabled}
+                    aria-label="Claude Manual OAuth Quota Check"
+                    data-testid="settings-claude-oauth-toggle"
+                    disabled={quotaPolicyLoading || quotaPolicySaving}
+                    className="v2-settings-toggle"
+                    data-checked={claudeOAuthManualCheckEnabled ? "true" : "false"}
+                    onClick={async () => {
+                      const nextValue = !claudeOAuthManualCheckEnabled;
+                      setQuotaPolicySaving(true);
+                      try {
+                        const res = await updateProviderQuotaPolicy(hubUrl, {
+                          claudeOAuthManualCheckEnabled: nextValue,
+                        });
+                        setClaudeOAuthManualCheckEnabled(Boolean(res.policy.claudeOAuthManualCheckEnabled));
+                        toast.success(
+                          nextValue
+                            ? "已开启 Claude 手动 OAuth 配额查询（仅手动点击触发，永不后台轮询）"
+                            : "已关闭 Claude 手动 OAuth 配额查询，恢复纯被动会话模式",
+                        );
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : "保存配额安全策略失败");
+                      } finally {
+                        setQuotaPolicySaving(false);
+                      }
+                    }}
+                  >
+                    <span aria-hidden="true" className="v2-settings-toggle-knob" />
+                  </button>
+                </div>
+              </section>
 
               {/* Intranet / Custom Update Feed Endpoint (`nous.updaterEndpoint`) */}
               <section className="v2-settings-card">

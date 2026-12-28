@@ -39,13 +39,19 @@ import {
   InteractivePtyManager,
   normalizeHerdrTerminalState,
   probeBrowserCapabilities,
+  probeLocalCliVersions,
+  probeNodeProviderQuota,
   redactBrowserText,
   runDoctor,
+  runLocalCliUpdate,
   syncManifestDependencies,
   type BrowserBridgeOptions,
   type DesktopCuaPolicyInput,
   type HerdrStatusWatcherOptions,
   type InteractivePtyManagerOptions,
+  type ProbeLocalCliVersionsOptions,
+  type ProbeNodeProviderQuotaOptions,
+  type RunLocalCliUpdateOptions,
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
@@ -78,8 +84,11 @@ import {
   HostExecParamsSchema,
   isToolCallMutating,
   mergeApprovalRulesConfig,
+  NodeCliUpdateParamsSchema,
+  NodeCliVersionsParamsSchema,
   NodeDoctorParamsSchema,
   NodeDoctorSyncParamsSchema,
+  NodeProviderQuotaParamsSchema,
   parseApprovalTargetScope,
   PtyAttachParamsSchema,
   PtyDetachParamsSchema,
@@ -207,6 +216,10 @@ export interface NodeAgentOptions {
   approvalTimeoutMs?: number;
   /** TTL in ms for completed runs retained in the offline durable event buffer awaiting Hub reconnect (default 10m). */
   offlineBufferTtlMs?: number;
+  /** Optional overrides for deterministic testing of CLI version/update & provider quota RPCs. */
+  cliVersionsOptions?: Partial<ProbeLocalCliVersionsOptions>;
+  cliUpdateOptions?: Partial<RunLocalCliUpdateOptions>;
+  providerQuotaOptions?: Partial<ProbeNodeProviderQuotaOptions>;
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
@@ -518,6 +531,10 @@ export class NodeAgent {
   private stopped = false;
   private registered = false;
   private doctorSyncInFlight = false;
+  private readonly cliUpdatesInFlight = new Set<string>();
+  private readonly cliVersionsOptions?: Partial<ProbeLocalCliVersionsOptions>;
+  private readonly cliUpdateOptions?: Partial<RunLocalCliUpdateOptions>;
+  private readonly providerQuotaOptions?: Partial<ProbeNodeProviderQuotaOptions>;
   private latestCapabilities: NodeCapabilities | null = null;
   private readyWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
 
@@ -545,6 +562,9 @@ export class NodeAgent {
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
     this.offlineBufferTtlMs = Math.max(1_000, opts.offlineBufferTtlMs ?? DEFAULT_OFFLINE_BUFFER_TTL_MS);
+    this.cliVersionsOptions = opts.cliVersionsOptions;
+    this.cliUpdateOptions = opts.cliUpdateOptions;
+    this.providerQuotaOptions = opts.providerQuotaOptions;
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
     this.desktopCua =
       opts.desktopCuaBridge ??
@@ -2768,6 +2788,87 @@ export class NodeAgent {
             });
           }
           replyOk({ report, capabilities });
+          return;
+        }
+
+        // ---------- Multi-Node Agent CLI Versions, Safe Update & Provider Quota RPCs ----------
+
+        case "node.cli_versions": {
+          const parsed = NodeCliVersionsParamsSchema.parse(params ?? {});
+          const report = await probeLocalCliVersions({
+            force: parsed.force,
+            ...(this.browserExtraBinDirs.length > 0
+              ? { extraBinDirs: this.browserExtraBinDirs }
+              : {}),
+            ...this.cliVersionsOptions,
+          });
+          replyOk({
+            ...report,
+            nodeId: this.identity.nodeId,
+            nodeName: this.name,
+          });
+          return;
+        }
+
+        case "node.cli_update": {
+          const parsed = NodeCliUpdateParamsSchema.parse(params ?? {});
+          const cliKey = parsed.cli.trim().toLowerCase();
+          if (this.cliUpdatesInFlight.has(cliKey)) {
+            replyErr(`CLI_UPDATE_IN_PROGRESS: Update for "${cliKey}" is already running on this node`);
+            return;
+          }
+          if (!parsed.forceIfBusy) {
+            const matchingProviders =
+              cliKey === "agy"
+                ? new Set(["agy", "agy-acp", "antigravity"])
+                : cliKey === "claude" || cliKey === "claude-agent-acp"
+                  ? new Set(["claude", "claude-acp", "claude-code", "claude-agent-acp"])
+                  : cliKey === "codex" || cliKey === "codex-acp"
+                    ? new Set(["codex", "codex-acp"])
+                    : new Set([cliKey]);
+            const busyRun = [...this.activeRuns.values()].find((r) =>
+              matchingProviders.has(r.provider.trim().toLowerCase()),
+            );
+            if (busyRun) {
+              replyErr(
+                `PROVIDER_BUSY: Cannot update "${cliKey}" while active session "${busyRun.sessionId}" (${busyRun.provider}) is running on this node`,
+              );
+              return;
+            }
+          }
+          this.cliUpdatesInFlight.add(cliKey);
+          try {
+            const result = await runLocalCliUpdate({
+              cli: cliKey,
+              ...(this.browserExtraBinDirs.length > 0
+                ? { extraBinDirs: this.browserExtraBinDirs }
+                : {}),
+              ...this.cliVersionsOptions,
+              ...this.cliUpdateOptions,
+            });
+            replyOk({
+              ...result,
+              nodeId: this.identity.nodeId,
+            });
+          } finally {
+            this.cliUpdatesInFlight.delete(cliKey);
+          }
+          return;
+        }
+
+        case "node.provider_quota": {
+          const parsed = NodeProviderQuotaParamsSchema.parse(params ?? {});
+          const report = await probeNodeProviderQuota({
+            nodeId: this.identity.nodeId,
+            provider: parsed.provider,
+            allowManualClaudeOAuth: parsed.allowManualClaudeOAuth,
+            skipIfCredentialFingerprintMatches: parsed.skipIfCredentialFingerprintMatches,
+            ...(this.browserExtraBinDirs.length > 0
+              ? { extraBinDirs: this.browserExtraBinDirs }
+              : {}),
+            ...this.providerQuotaOptions,
+          });
+          replyOk(report);
           return;
         }
 

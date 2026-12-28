@@ -4901,6 +4901,279 @@ export async function cancelDelegationBatch(
   });
 }
 
+// ============================================================================
+// Multi-Node Agent CLI Version Audit & Account-Safe Provider Quota Monitor
+// ============================================================================
+
+export type CliInstallSource =
+  | "native"
+  | "homebrew_cask"
+  | "homebrew_formula"
+  | "npm_global"
+  | "winget"
+  | "acp_package"
+  | "unknown";
+
+export type CliUpdateStatus = "up_to_date" | "outdated" | "unknown" | "not_installed" | "error";
+
+export interface CliUpdatePlan {
+  runnable: boolean;
+  command: string;
+  execCommand?: string;
+  execArgs?: string[];
+  note?: string;
+}
+
+export interface CliVersionEntry {
+  id: string;
+  displayName: string;
+  category: "agent_cli" | "acp_adapter";
+  providerId?: string;
+  installed: boolean;
+  installedVersion: string | null;
+  rawVersionOutput?: string | null;
+  latestVersion: string | null;
+  status: CliUpdateStatus;
+  installSource: CliInstallSource;
+  caskName?: string;
+  npmPackage?: string;
+  binaryPath?: string | null;
+  realPath?: string | null;
+  writable: boolean;
+  updatePlan: CliUpdatePlan | null;
+  checkedAt: number;
+  lookupError?: string | null;
+  probeError?: string | null;
+}
+
+export interface NodeCliVersionsReport {
+  nodeId?: string;
+  nodeName?: string;
+  platform: "linux" | "darwin" | "win32";
+  arch: "x64" | "arm64";
+  libc?: "glibc" | "musl";
+  status: "ok" | "offline" | "unsupported_by_node" | "error";
+  checkedAt: number;
+  cached: boolean;
+  entries: CliVersionEntry[];
+  outdatedCount: number;
+  error?: string | null;
+}
+
+export interface FleetCliVersionsResponse {
+  generatedAt: number;
+  totalOutdated: number;
+  nodes: NodeCliVersionsReport[];
+}
+
+export interface CliUpdateResult {
+  ok: boolean;
+  nodeId?: string;
+  cli: string;
+  previousVersion: string | null;
+  newVersion: string | null;
+  verified: boolean;
+  command?: string;
+  stdout: string;
+  stderr: string;
+  exitCode?: number | null;
+  error?: string | null;
+  updatedAt: number;
+}
+
+export type QuotaDataSource =
+  | "official_cli"
+  | "official_rpc"
+  | "passive_session"
+  | "manual_oauth"
+  | "official_api";
+
+export type QuotaStatus =
+  | "ok"
+  | "passive_waiting"
+  | "unavailable"
+  | "rate_limited"
+  | "auth_error"
+  | "unsupported_by_node"
+  | "offline"
+  | "error";
+
+export interface QuotaWindow {
+  id: string;
+  label: string;
+  windowMinutes?: number | null;
+  usedPercent?: number | null;
+  remainingPercent?: number | null;
+  remainingAmount?: number | null;
+  limitAmount?: number | null;
+  unit?: string;
+  resetsAt?: string | null;
+  resetsAtMs?: number | null;
+  exhausted: boolean;
+}
+
+export interface QuotaBucket {
+  id: string;
+  name: string;
+  groupName?: string;
+  window?: string;
+  remainingPercent?: number | null;
+  usedPercent?: number | null;
+  resetsAt?: string | null;
+  resetsAtMs?: number | null;
+  exhausted: boolean;
+}
+
+export interface QuotaExtraUsage {
+  available: boolean;
+  balance?: number | null;
+  limit?: number | null;
+  used?: number | null;
+  currency?: string;
+  unlimited?: boolean;
+}
+
+export interface ProviderQuotaReading {
+  nodeId: string;
+  nodeName?: string;
+  provider: string;
+  displayName: string;
+  status: QuotaStatus;
+  source: QuotaDataSource;
+  planType?: string | null;
+  reason?: string | null;
+  windows: QuotaWindow[];
+  buckets: QuotaBucket[];
+  extraUsage?: QuotaExtraUsage | null;
+  fetchedAt: number;
+  stale: boolean;
+  staleReason?: string | null;
+  lastError?: string | null;
+  cooldownUntilMs?: number | null;
+}
+
+export interface ProviderQuotaPolicy {
+  claudeOAuthManualCheckEnabled: boolean;
+  backgroundRefreshMinIntervalMs: number;
+  freshnessTtlMs: number;
+}
+
+export interface ProviderQuotaNodeStatus {
+  nodeId: string;
+  nodeName?: string;
+  status: "ok" | "offline" | "unsupported_by_node" | "error";
+  error?: string | null;
+}
+
+export interface ProviderQuotaResponse {
+  generatedAt: number;
+  policy: ProviderQuotaPolicy;
+  readings: ProviderQuotaReading[];
+  nodeStatuses: ProviderQuotaNodeStatus[];
+}
+
+export async function fetchFleetCliVersions(
+  hubUrl: string,
+  opts?: { refresh?: boolean; nodeId?: string; signal?: AbortSignal },
+): Promise<FleetCliVersionsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.refresh) qs.set("refresh", "1");
+  if (opts?.nodeId) qs.set("nodeId", opts.nodeId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<FleetCliVersionsResponse>(
+    hubUrl,
+    `/api/v1/fleet/cli-versions${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function checkNodeCliVersions(
+  hubUrl: string,
+  nodeId: string,
+  opts?: { force?: boolean },
+): Promise<NodeCliVersionsReport> {
+  return await hubFetch<NodeCliVersionsReport>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/cli-versions/check`,
+    {
+      method: "POST",
+      body: JSON.stringify({ force: Boolean(opts?.force) }),
+    },
+  );
+}
+
+export async function updateNodeCli(
+  hubUrl: string,
+  nodeId: string,
+  opts: { cli: string; forceIfBusy?: boolean },
+): Promise<CliUpdateResult> {
+  return await hubFetch<CliUpdateResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/cli-versions/update`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        cli: opts.cli,
+        forceIfBusy: Boolean(opts.forceIfBusy),
+      }),
+    },
+  );
+}
+
+export async function fetchProviderQuota(
+  hubUrl: string,
+  opts?: { nodeId?: string; provider?: string; signal?: AbortSignal },
+): Promise<ProviderQuotaResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.nodeId) qs.set("nodeId", opts.nodeId);
+  if (opts?.provider) qs.set("provider", opts.provider);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<ProviderQuotaResponse>(
+    hubUrl,
+    `/api/v1/providers/quota${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function refreshProviderQuota(
+  hubUrl: string,
+  opts?: { nodeId?: string; provider?: string; force?: boolean },
+): Promise<ProviderQuotaResponse> {
+  return await hubFetch<ProviderQuotaResponse>(hubUrl, "/api/v1/providers/quota/refresh", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(opts?.nodeId ? { nodeId: opts.nodeId } : {}),
+      ...(opts?.provider ? { provider: opts.provider } : {}),
+      force: opts?.force ?? true,
+    }),
+  });
+}
+
+export async function fetchProviderQuotaPolicy(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<{ policy: ProviderQuotaPolicy }> {
+  return await hubFetch<{ policy: ProviderQuotaPolicy }>(
+    hubUrl,
+    "/api/v1/settings/provider-quota",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function updateProviderQuotaPolicy(
+  hubUrl: string,
+  patch: { claudeOAuthManualCheckEnabled: boolean },
+): Promise<{ ok: true; policy: ProviderQuotaPolicy }> {
+  return await hubFetch<{ ok: true; policy: ProviderQuotaPolicy }>(
+    hubUrl,
+    "/api/v1/settings/provider-quota",
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
 
 
 

@@ -143,6 +143,19 @@ export function registerNodesCommand(ctx: CliContext): void {
         g.json,
       );
     });
+  nodesCmd
+    .command("cli-status")
+    .description("Audit Agent CLI versions (agy, claude, codex, ACP adapters) and safe update guidance across nodes")
+    .option("--node <nodeId>", "Optional target Node ID filter")
+    .option("--refresh", "Bypass node fingerprint cache and Hub 15m release metadata cache", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.node) qs.set("nodeId", String(opts.node));
+      if (opts.refresh) qs.set("refresh", "1");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/fleet/cli-versions${suffix}`), g.json);
+    });
 }
 
 export function registerExecCommand(ctx: CliContext): void {

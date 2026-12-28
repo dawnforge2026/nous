@@ -8,3 +8,5 @@ export * from "./interactive-pty.js";
 export * from "./browser-bridge.js";
 export * from "./desktop-cua.js";
 export * from "./doctor.js";
+export * from "./cli-versions.js";
+export * from "./provider-quota.js";
