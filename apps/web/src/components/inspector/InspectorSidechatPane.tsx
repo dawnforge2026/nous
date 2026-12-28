@@ -604,6 +604,7 @@ function InspectorSidechatPaneInner({
   const [hydratedParentSessionId, setHydratedParentSessionId] = useState<string | null>(
     parentSessionId,
   );
+  const [loadedSidechatsSessionId, setLoadedSidechatsSessionId] = useState<string | null>(null);
   const prevStatusMapRef = useRef<Map<string, string>>(new Map());
   const activeTabIdRef = useRef<string>(activeTabId);
   activeTabIdRef.current = activeTabId;
@@ -637,13 +638,20 @@ function InspectorSidechatPaneInner({
   );
 
   // Persist active sidechat tab selection across Cmd+. toggles within the same parent session
+  // (only after initial server sidechat list loads so fresh reloads never stamp default DRAFT_TAB_ID first)
   useEffect(() => {
-    if (!parentSessionId || hydratedParentSessionId !== parentSessionId) return;
+    if (
+      !parentSessionId ||
+      hydratedParentSessionId !== parentSessionId ||
+      loadedSidechatsSessionId !== parentSessionId
+    ) {
+      return;
+    }
     patchInspectorPaneState(parentSessionId, {
       sidechatActiveTabId: activeTabId,
       sidechatShowDraftTab: showDraftTab,
     });
-  }, [parentSessionId, hydratedParentSessionId, activeTabId, showDraftTab]);
+  }, [parentSessionId, hydratedParentSessionId, loadedSidechatsSessionId, activeTabId, showDraftTab]);
 
   // Sync draft defaults when parent session switches
   const prevParentSessionIdRef = useRef<string | null>(parentSessionId);
@@ -661,6 +669,7 @@ function InspectorSidechatPaneInner({
       setActiveTabId(saved?.sidechatActiveTabId ?? DRAFT_TAB_ID);
       setShowDraftTab(saved?.sidechatShowDraftTab ?? true);
       setUnreadIds(new Set());
+      setLoadedSidechatsSessionId(null);
       setHydratedParentSessionId(parentSessionId);
     }
   }, [parentSessionId, session?.provider, session?.model, session?.effort, bot?.defaultProvider, bot?.defaultModel, bot?.defaultEffort]);
@@ -738,6 +747,7 @@ function InspectorSidechatPaneInner({
             setShowDraftTab(true);
           }
         }
+        setLoadedSidechatsSessionId(parentSessionId);
       } catch {
         // keep current UI state on transient errors
       } finally {

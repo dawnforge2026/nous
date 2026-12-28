@@ -1340,7 +1340,7 @@ export function useCockpitSessions({
   );
 
   const toggleInspectorSmart = useCallback(
-    (targetSessionId?: string) => {
+    (targetSessionId?: string, opts?: { defaultTab?: InspectorTab }) => {
       const normalizedTargetId = targetSessionId?.trim() || null;
       if (inspectorOpen) {
         if (normalizedTargetId && inspectedSession?.id && normalizedTargetId !== inspectedSession.id) {
@@ -1363,14 +1363,17 @@ export function useCockpitSessions({
           : activeSession;
         const hasExplicitOrSavedTab =
           hasSavedInspectorTab() || Boolean(getInspectorPaneState(targetSess?.id));
-        setInspectorTab((prev) =>
-          resolveInspectorTabOnSmartToggle({
+        setInspectorTab((prev) => {
+          if (!hasExplicitOrSavedTab && opts?.defaultTab) {
+            return opts.defaultTab === "terminal" ? "info" : opts.defaultTab;
+          }
+          return resolveInspectorTabOnSmartToggle({
             routeKind: route.kind,
             hasWorktree: Boolean(targetSess?.worktreePath),
             currentTab: prev,
             hasExplicitOrSavedTab,
-          }),
-        );
+          });
+        });
       } else {
         setInspectorTab("info");
       }

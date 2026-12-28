@@ -326,11 +326,19 @@ export function useSessionNativeCapabilities({
       const detail = (evt as CustomEvent<CompactionUpdateEventDetail>).detail;
       if (!detail || detail.sessionId !== activeSessionRef.current) return;
       const st = (detail.status ?? "").trim().toLowerCase();
-      setCompactionStatus(st || null);
       if (st === "in_progress" || st === "started" || st === "running") {
+        setCompactionStatus(st);
         setCompacting(true);
-      } else if (st === "completed" || st === "done" || st === "failed" || st === "error") {
+      } else if (
+        st === "completed" ||
+        st === "done" ||
+        st === "failed" ||
+        st === "error" ||
+        st === "cancelled" ||
+        st === "turn_terminated"
+      ) {
         setCompacting(false);
+        setCompactionStatus(st === "turn_terminated" ? null : st);
         if (st === "completed" || st === "done") {
           const after =
             typeof detail.tokensAfter === "number"
@@ -339,6 +347,8 @@ export function useSessionNativeCapabilities({
           toast.success(`上下文原地压缩完成${after}`);
           onRefresh();
         }
+      } else {
+        setCompactionStatus(st || null);
       }
     };
 

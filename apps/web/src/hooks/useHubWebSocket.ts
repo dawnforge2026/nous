@@ -1013,7 +1013,16 @@ export function useHubWebSocket({
                 (parsed.event?.payload?.state === "failed" ||
                   parsed.event?.payload?.state === "interrupted_unknown"));
             const isTerminalCompletion =
-              kind === "turn_done" || kind === "assistant_final";
+              kind === "turn_done" || kind === "turn_completed" || kind === "assistant_final";
+
+            if (sid && (isTerminalCompletion || isTerminalError || isTerminalCancel)) {
+              // Unconditionally release any pending /compact spinner on terminal turn frames
+              // even if a fast provider finished before session.status polled "running".
+              dispatchCompactionUpdateEvent({
+                sessionId: sid,
+                status: "turn_terminated",
+              });
+            }
 
             if (sid && (isTerminalCompletion || isTerminalError)) {
               const outcome: "completed" | "error" = isTerminalError ? "error" : "completed";

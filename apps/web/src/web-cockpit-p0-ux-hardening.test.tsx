@@ -209,11 +209,14 @@ describe("Web Cockpit P0/P1/P2 Hardening Regressions", () => {
       ).toBe(false);
     });
 
-    it("distinguishes client-requested compaction state and resets on turn end or reconnectTick", () => {
+    it("distinguishes client-requested compaction state and resets on turn end, terminal WS frame, or reconnectTick", () => {
       const src = readSrc("components/conversation/useSessionNativeCapabilities.ts");
       expect(src).toContain('setCompactionStatus("requested")');
       expect(src).toContain("shouldClearCompactingOnLifecycleChange");
+      expect(src).toContain('st === "turn_terminated"');
       expect(src).toContain("setCompactionStatus(null)");
+      const wsSrc = readSrc("hooks/useHubWebSocket.ts");
+      expect(wsSrc).toContain('status: "turn_terminated"');
       const stageSrc = readSrc("components/ConversationStage.tsx");
       expect(stageSrc).toContain("reconnectTick,");
     });
@@ -264,9 +267,8 @@ describe("Web Cockpit P0/P1/P2 Hardening Regressions", () => {
       expect(rightPrefsSrc).toContain("if (hydratedSessionId !== sessionId) return;");
 
       const sidechatSrc = readSrc("components/inspector/InspectorSidechatPane.tsx");
-      expect(sidechatSrc).toContain(
-        "if (!parentSessionId || hydratedParentSessionId !== parentSessionId) return;",
-      );
+      expect(sidechatSrc).toContain("hydratedParentSessionId !== parentSessionId");
+      expect(sidechatSrc).toContain("loadedSidechatsSessionId !== parentSessionId");
 
       const webPreviewSrc = readSrc("components/inspector/InspectorWebPreviewPane.tsx");
       expect(webPreviewSrc).toContain("if (hydratedSessionId === sessionId) return;");

@@ -183,7 +183,7 @@ export interface CenterStageProps {
   onOpenCreateBot: () => void;
   onOpenCreateWorkstream: (promoteSession?: SessionSummary | null) => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
-  onToggleInspector?: (sessionId?: string) => void;
+  onToggleInspector?: (sessionId?: string, opts?: { defaultTab?: InspectorTab }) => void;
   onOpenInspectorFile: (filePath: string, sessionId?: string) => void;
   onOpenSessionWithTrace: (sessionId: string) => void;
   onConsumeLiveRollover: () => void;
@@ -678,10 +678,13 @@ export function CenterStage({
     [],
   );
   const handleStageToggleInspector = useCallback(() => {
-    latestStageHandlersRef.current.onToggleInspector?.(primarySessionIdRef.current ?? undefined);
+    latestStageHandlersRef.current.onToggleInspector?.(
+      primarySessionIdRef.current ?? undefined,
+      { defaultTab: "info" },
+    );
   }, []);
   const handleSplitToggleInspector = useCallback((sessionId?: string) => {
-    latestStageHandlersRef.current.onToggleInspector?.(sessionId);
+    latestStageHandlersRef.current.onToggleInspector?.(sessionId, { defaultTab: "info" });
   }, []);
   const handleStageOpenFile = useCallback(
     (filePath: string) =>
