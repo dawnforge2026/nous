@@ -527,4 +527,109 @@ final class NousAppUITests: XCTestCase {
         readmeRow.tap()
         XCTAssertTrue(ensureExists(markdownReader, timeout: 5), "Tapping README.md in Workspace Browser should open FilePreviewSheetView")
     }
+
+    // MARK: - 9. Offline Mermaid Diagram Rendering, Source Toggle, Fallback & Lightbox
+
+    func testMermaidDiagramRenderingToggleAndLightbox() {
+        let app = launchShowcase(route: "mermaidShowcase", theme: "light", locale: "zh-Hans")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Conversation scroll view should load")
+
+        // Wait for offline WKWebView Mermaid renderer to produce a verified non-blank UIImage
+        let renderedImage = app.descendants(matching: .any)["mermaid-diagram-image"].firstMatch
+        XCTAssertTrue(
+            ensureExists(renderedImage, timeout: 15),
+            "Mermaid diagram should render into a verified non-blank image on Simulator"
+        )
+
+        // Toggle Diagram -> Source -> Diagram
+        let sourceTab = app.buttons["mermaid-tab-source"].firstMatch
+        XCTAssertTrue(ensureExists(sourceTab, timeout: 4), "Source toggle tab should appear on rendered Mermaid card")
+        sourceTab.tap()
+
+        let sourceView = app.descendants(matching: .any)["mermaid-source-view"].firstMatch
+        XCTAssertTrue(ensureExists(sourceView, timeout: 4), "Tapping Source tab should display Mermaid source code")
+
+        let diagramTab = app.buttons["mermaid-tab-diagram"].firstMatch
+        XCTAssertTrue(ensureExists(diagramTab, timeout: 4), "Diagram toggle tab should remain visible")
+        diagramTab.tap()
+        XCTAssertTrue(ensureExists(renderedImage, timeout: 4), "Tapping Diagram tab should restore rendered diagram image")
+
+        // Open Fullscreen Lightbox and verify Done dismissal
+        let fullscreenBtn = app.buttons["mermaid-btn-fullscreen"].firstMatch
+        XCTAssertTrue(ensureExists(fullscreenBtn, timeout: 4), "Fullscreen Lightbox button should appear")
+        fullscreenBtn.tap()
+
+        let lightboxDone = app.buttons["mermaid-lightbox-done"]
+        XCTAssertTrue(ensureExists(lightboxDone, timeout: 6), "MermaidDiagramLightboxSheet should present with Done button")
+        lightboxDone.tap()
+        XCTAssertTrue(lightboxDone.waitForNonExistence(timeout: 4), "Tapping Done should dismiss Lightbox")
+    }
+
+    // MARK: - 10. Plan A: Inline SVG, Workspace .svg File Preview & Sandboxed Inline Visual Parity
+
+    func testSvgAndInlineVisualParityOnIos() {
+        let app = launchShowcase(route: "visualsShowcase", theme: "light", locale: "zh-Hans")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Conversation scroll view should load")
+
+        // 1. Verify inline SVG renders cleanly into verified Retina image
+        let svgImage = app.descendants(matching: .any)["svg-diagram-image"].firstMatch
+        XCTAssertTrue(ensureExists(svgImage, timeout: 15), "Inline SVG should rasterize into a non-blank image")
+
+        // Toggle Source -> Preview
+        let svgSourceTab = app.buttons["svg-tab-source"].firstMatch
+        XCTAssertTrue(ensureExists(svgSourceTab, timeout: 4), "SVG Source tab should appear")
+        svgSourceTab.tap()
+        XCTAssertTrue(ensureExists(app.descendants(matching: .any)["svg-source-view"].firstMatch, timeout: 4), "SVG source view should display")
+
+        let svgPreviewTab = app.buttons["svg-tab-preview"].firstMatch
+        svgPreviewTab.tap()
+        XCTAssertTrue(ensureExists(svgImage, timeout: 4), "SVG preview image should return")
+
+        // Open SVG Fullscreen Lightbox and dismiss
+        let svgFullscreen = app.buttons["svg-btn-fullscreen"].firstMatch
+        svgFullscreen.tap()
+        let svgLightboxDone = app.buttons["svg-lightbox-done"]
+        XCTAssertTrue(ensureExists(svgLightboxDone, timeout: 5), "SVG Lightbox should present")
+        svgLightboxDone.tap()
+        XCTAssertTrue(svgLightboxDone.waitForNonExistence(timeout: 4), "SVG Lightbox should dismiss")
+
+        // 2. Verify Sandboxed Inline Visual card + Fullscreen sheet
+        let visualCard = app.descendants(matching: .any)["inline-visual-card"].firstMatch
+        for _ in 0..<3 where !visualCard.exists {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(visualCard, timeout: 6), "Sandboxed InlineVisualCardView should render")
+
+        let visualFullscreen = app.buttons["inline-visual-btn-fullscreen"].firstMatch
+        for _ in 0..<2 where !visualFullscreen.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(visualFullscreen, timeout: 4), "Inline Visual fullscreen button should appear")
+        visualFullscreen.tap()
+        let visualLightboxDone = app.buttons["inline-visual-lightbox-done"]
+        XCTAssertTrue(ensureExists(visualLightboxDone, timeout: 5), "Inline Visual fullscreen sheet should present")
+        visualLightboxDone.tap()
+        XCTAssertTrue(visualLightboxDone.waitForNonExistence(timeout: 4), "Inline Visual fullscreen sheet should dismiss")
+
+        // 3. Scroll back up and open workspace `.svg` file preview (`diagram.svg`)
+        let svgLink = app.links["diagram.svg"]
+        for _ in 0..<3 where !svgLink.exists || !svgLink.isHittable {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        XCTAssertTrue(ensureExists(svgLink, timeout: 5), "Clickable diagram.svg link should appear")
+        svgLink.tap()
+
+        let fileSvgImage = app.descendants(matching: .any)["file-preview-svg-image"]
+        XCTAssertTrue(ensureExists(fileSvgImage, timeout: 12), "Workspace .svg file should render cleanly in FilePreviewSheetView (not Unable to load image)")
+
+        let previewDone = app.buttons["file-preview-done-button"]
+        XCTAssertTrue(ensureExists(previewDone, timeout: 4), "Done button should appear in FilePreviewSheetView")
+        previewDone.tap()
+    }
 }

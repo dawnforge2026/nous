@@ -69,6 +69,7 @@ public enum MarkdownBlockKind: Sendable, Equatable {
     case thematicBreak
     case table(headers: [String], alignments: [MarkdownTableAlignment], rows: [[String]])
     case codeBlock(language: String, code: String)
+    case inlineVisual(title: String, html: String)
     case details(summary: String, blocks: [MarkdownBlock])
     case outboundDraft(OutboundDraftCardData)
 
@@ -140,7 +141,13 @@ public enum MarkdownBlockParser {
                     idx += 1
                 }
                 let trimmedCode = trimLeadingBlankLines(codeLines).joined(separator: "\n")
-                append(.codeBlock(language: fence.language, code: trimmedCode))
+                let lowerLang = fence.language.lowercased()
+                if lowerLang == "nous-visual" || lowerLang == "html-visual" {
+                    let resolvedTitle = fence.infoTitle.isEmpty ? "Interactive Visual" : fence.infoTitle
+                    append(.inlineVisual(title: resolvedTitle, html: trimmedCode))
+                } else {
+                    append(.codeBlock(language: fence.language, code: trimmedCode))
+                }
                 continue
             }
 
@@ -649,7 +656,7 @@ public enum MarkdownBlockParser {
 
     // MARK: - Block Matchers
 
-    private static func parseFenceStart(_ trimmed: String) -> (markerChar: Character, markerCount: Int, language: String)? {
+    private static func parseFenceStart(_ trimmed: String) -> (markerChar: Character, markerCount: Int, language: String, infoTitle: String)? {
         guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
         var count = 0
         for ch in trimmed {
@@ -658,8 +665,12 @@ public enum MarkdownBlockParser {
         guard count >= 3 else { return nil }
         let rest = String(trimmed.dropFirst(count)).trimmingCharacters(in: .whitespaces)
         if first == "`" && rest.contains("`") { return nil }
-        let lang = rest.components(separatedBy: .whitespaces).first ?? ""
-        return (first, count, lang)
+        if let spaceIdx = rest.firstIndex(where: { $0.isWhitespace }) {
+            let lang = String(rest[..<spaceIdx])
+            let title = String(rest[spaceIdx...]).trimmingCharacters(in: .whitespaces)
+            return (first, count, lang, title)
+        }
+        return (first, count, rest, "")
     }
 
     private static func isFenceEnd(_ trimmed: String, markerChar: Character, minCount: Int) -> Bool {

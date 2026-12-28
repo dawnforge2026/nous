@@ -186,7 +186,8 @@
   }
 
   .nous-assistant-body > .nous-markdown > .md-table-wrap,
-  .nous-assistant-body > .nous-markdown > .nous-codeblock {
+  .nous-assistant-body > .nous-markdown > .nous-codeblock,
+  .nous-assistant-body > .nous-markdown > .nous-mermaid-card {
     width: 100%;
     max-width: 100%;
     margin-inline: 0;
@@ -1668,4 +1669,641 @@
 
 [data-theme="dark"] .nous-outline-star-btn[data-bookmarked="true"] {
   color: #fbbf24;
+}
+
+/* =========================================================================
+ * Mermaid Diagram Card & Fullscreen Lightbox (Calm Precision v2)
+ * Responsive across Desktop, narrow SideChat (~320px) & Mobile (<= 640px)
+ * ========================================================================= */
+
+@keyframes nous-mermaid-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.nous-spin {
+  animation: nous-mermaid-spin 1s linear infinite;
+}
+
+.nous-mermaid-card {
+  margin: 0.75em 0;
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+  box-shadow: var(--shadow-xs);
+  container-type: inline-size;
+  container-name: mermaid-card;
+  transition: border-color 140ms ease;
+}
+
+.nous-mermaid-card:hover {
+  border-color: var(--border-strong);
+}
+
+.nous-mermaid-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  flex-wrap: wrap;
+}
+
+.nous-mermaid-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.nous-mermaid-icon {
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.nous-mermaid-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nous-mermaid-badge-short {
+  display: none;
+}
+
+.nous-mermaid-streaming-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.nous-mermaid-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.nous-mermaid-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  gap: 2px;
+}
+
+.nous-mermaid-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nous-mermaid-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.nous-mermaid-seg-btn[data-active="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.nous-mermaid-inline-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.nous-mermaid-zoom-fit-btn {
+  min-width: 38px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px !important;
+  padding: 0 5px !important;
+}
+
+.nous-mermaid-action-btn {
+  white-space: nowrap;
+}
+
+.nous-mermaid-stage {
+  position: relative;
+  width: 100%;
+  max-height: 480px;
+  overflow: auto;
+  padding: 16px 14px;
+  background: var(--bg-surface);
+  cursor: zoom-in;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  -webkit-overflow-scrolling: touch;
+}
+
+[data-theme="dark"] .nous-mermaid-stage {
+  background: #131519;
+}
+
+.nous-mermaid-svg-inner {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.nous-mermaid-stage[data-zoom-mode="custom"] {
+  justify-content: flex-start;
+}
+
+.nous-mermaid-stage[data-zoom-mode="custom"] .nous-mermaid-svg-inner {
+  max-width: none;
+  margin: 0 auto;
+}
+
+.nous-mermaid-svg-inner svg {
+  display: block;
+  width: 100% !important;
+  height: auto !important;
+  max-width: 100% !important;
+  font-family: var(--font-sans);
+}
+
+.nous-mermaid-stage[data-zoom-mode="custom"] .nous-mermaid-svg-inner svg {
+  width: 100% !important;
+  max-width: none !important;
+}
+
+.nous-mermaid-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 110px;
+  padding: 18px 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+}
+
+.nous-mermaid-source-wrap,
+.nous-mermaid-streaming-body,
+.nous-mermaid-error-body {
+  background: var(--bg-code);
+}
+
+.nous-mermaid-source-pre {
+  margin: 0 !important;
+  padding: 12px 14px !important;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+  line-height: 1.55;
+  color: var(--hljs-text);
+  background: transparent;
+}
+
+.nous-mermaid-source-pre code {
+  font-family: inherit;
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+}
+
+.nous-mermaid-warning-bar {
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--status-warn-bg);
+}
+
+.nous-mermaid-warning-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 7px 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--status-warn);
+  cursor: pointer;
+  text-align: left;
+}
+
+.nous-mermaid-warning-icon {
+  flex-shrink: 0;
+}
+
+.nous-mermaid-error-details {
+  margin: 0 12px 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 24%, transparent);
+  background: color-mix(in srgb, var(--bg-surface) 85%, transparent);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+/* Narrow container adaptation (SideChat ~320px, narrow split panes, mobile cards) */
+@container mermaid-card (max-width: 520px) {
+  .nous-mermaid-inline-zoom {
+    display: none;
+  }
+  .nous-mermaid-badge-full {
+    display: none;
+  }
+  .nous-mermaid-badge-short {
+    display: inline;
+  }
+  .nous-mermaid-btn-label {
+    display: none;
+  }
+  .nous-mermaid-stage {
+    max-height: 360px;
+    padding: 12px 10px;
+  }
+}
+
+@media (max-width: 640px) {
+  .nous-mermaid-inline-zoom {
+    display: none;
+  }
+  .nous-mermaid-badge-full {
+    display: none;
+  }
+  .nous-mermaid-badge-short {
+    display: inline;
+  }
+  .nous-mermaid-btn-label {
+    display: none;
+  }
+  .nous-mermaid-stage {
+    max-height: 340px;
+    padding: 12px 10px;
+  }
+}
+
+@media (pointer: coarse) {
+  .nous-mermaid-action-btn {
+    min-width: 36px;
+    min-height: 36px;
+    justify-content: center;
+  }
+  .nous-mermaid-seg-btn {
+    min-height: 32px;
+    padding: 0 10px;
+  }
+}
+
+/* =========================================================================
+ * Fullscreen Mermaid Lightbox Modal
+ * ========================================================================= */
+
+.nous-mermaid-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1250;
+  background: rgba(9, 13, 22, 0.72);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.nous-mermaid-lightbox-shell {
+  width: min(1320px, 96vw);
+  height: min(900px, 92vh);
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.nous-mermaid-lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.nous-mermaid-lightbox-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+}
+
+.nous-mermaid-lightbox-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nous-mermaid-zoom-group,
+.nous-mermaid-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.nous-mermaid-zoom-group {
+  padding: 2px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.nous-mermaid-zoom-pct {
+  min-width: 40px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.nous-mermaid-lightbox-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+[data-theme="dark"] .nous-mermaid-lightbox-stage {
+  background: #131519;
+}
+
+.nous-mermaid-lightbox-stage[data-dragging="true"] {
+  cursor: grabbing;
+}
+
+.nous-mermaid-lightbox-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  will-change: transform;
+}
+
+.nous-mermaid-lightbox-canvas svg {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  display: block;
+}
+
+.nous-mermaid-lightbox-source-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-code);
+  padding: 6px;
+}
+
+.nous-mermaid-lightbox-hint {
+  padding: 6px 14px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .nous-mermaid-lightbox-backdrop {
+    padding: 0;
+  }
+  .nous-mermaid-lightbox-shell {
+    width: 100vw;
+    height: 100dvh;
+    border-radius: 0;
+    border: none;
+  }
+  .nous-mermaid-lightbox-header {
+    padding: 8px 10px;
+  }
+}
+
+/* =========================================================================
+ * Inline SVG Card, Backdrop Switcher & Sandboxed Inline Visual Modal
+ * ========================================================================= */
+
+.nous-svg-backdrop-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+}
+
+.nous-svg-bg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  min-width: 24px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nous-svg-bg-btn:hover {
+  color: var(--text-primary);
+}
+
+.nous-svg-bg-btn[data-active="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.nous-svg-backdrop-surface[data-svg-backdrop="light"] {
+  background: #ffffff !important;
+}
+
+.nous-svg-backdrop-surface[data-svg-backdrop="dark"] {
+  background: #131519 !important;
+}
+
+.nous-svg-backdrop-surface[data-svg-backdrop="checkerboard"] {
+  background-color: #f3f4f6 !important;
+  background-image:
+    linear-gradient(45deg, rgba(15, 23, 42, 0.08) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(15, 23, 42, 0.08) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(15, 23, 42, 0.08) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(15, 23, 42, 0.08) 75%) !important;
+  background-size: 16px 16px !important;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0 !important;
+}
+
+[data-theme="dark"] .nous-svg-backdrop-surface[data-svg-backdrop="checkerboard"] {
+  background-color: #1a1d24 !important;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.08) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.08) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.08) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.08) 75%) !important;
+  background-size: 16px 16px !important;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0 !important;
+}
+
+.nous-svg-preview-img {
+  display: block;
+  height: auto;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.nous-svg-lightbox-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  pointer-events: none;
+}
+
+@container mermaid-card (max-width: 520px) {
+  .nous-svg-backdrop-group {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .nous-svg-backdrop-group {
+    display: none;
+  }
+  .visual-card-header {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 10px;
+  }
+  .visual-card-header-actions .nous-mermaid-btn-label {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .nous-svg-bg-btn {
+    min-width: 32px;
+    min-height: 32px;
+  }
+}
+
+.visual-card-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.visual-card-title {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.visual-card-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.visual-lightbox-frame-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  background: var(--bg-surface);
+}
+
+.visual-lightbox-iframe {
+  width: 100%;
+  height: 100%;
+  border: none;
+  display: block;
+  background: var(--bg-surface);
 }

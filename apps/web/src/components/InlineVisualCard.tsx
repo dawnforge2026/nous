@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Code2, ShieldCheck } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { toast } from "sonner";
+import { Check, Code2, Copy, Eye, Maximize2, ShieldCheck, X } from "lucide-react";
 import {
   buildSandboxedVisualSrcDoc,
   INLINE_VISUAL_SANDBOX,
 } from "../lib/inline-visuals.js";
+import { copyTextToClipboard } from "../lib/platform.js";
 import {
   isTauriDesktop,
   registerInlineVisual,
@@ -36,6 +39,9 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState(120);
   const [showSource, setShowSource] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [lightboxShowSource, setLightboxShowSource] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [observedTheme, setObservedTheme] = useState<"light" | "dark">(readDocumentTheme);
   const isDesktop = isTauriDesktop();
   const [desktopUrl, setDesktopUrl] = useState<string | null>(null);
@@ -113,31 +119,121 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
     return () => window.removeEventListener("message", onMessage);
   }, [id]);
 
+  useEffect(() => {
+    if (!lightboxOpen || typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setLightboxOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [lightboxOpen]);
+
+  const handleCopyHtml = useCallback(async () => {
+    const ok = await copyTextToClipboard(html);
+    if (ok) {
+      setCopied(true);
+      toast.success("已复制 HTML 源码");
+      window.setTimeout(() => setCopied(false), 1600);
+    } else {
+      toast.error("复制失败");
+    }
+  }, [html]);
+
+  const renderSandboxedFrame = (className: string, style?: React.CSSProperties, attachRef?: boolean) =>
+    !desktopReady ? (
+      <div
+        className={className}
+        style={{
+          ...style,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color: "var(--text-muted)",
+          fontSize: 12,
+        }}
+      >
+        正在初始化沙箱视图…
+      </div>
+    ) : desktopUrl ? (
+      <iframe
+        ref={attachRef ? iframeRef : undefined}
+        title={title}
+        className={className}
+        style={style}
+        sandbox={INLINE_VISUAL_SANDBOX}
+        referrerPolicy="no-referrer"
+        src={desktopUrl}
+      />
+    ) : (
+      <iframe
+        ref={attachRef ? iframeRef : undefined}
+        title={title}
+        className={className}
+        style={style}
+        sandbox={INLINE_VISUAL_SANDBOX}
+        referrerPolicy="no-referrer"
+        srcDoc={srcDoc}
+      />
+    );
+
   return (
     <div className="visual-card" data-testid="inline-visual-card">
       <div className="visual-card-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <ShieldCheck size={14} color="var(--status-ok)" />
-          <strong style={{ fontSize: 12.5 }}>{title}</strong>
+        <div className="visual-card-header-left">
+          <ShieldCheck size={14} color="var(--status-ok)" style={{ flexShrink: 0 }} />
+          <strong className="visual-card-title">{title}</strong>
           <span
             className="ui-badge ui-badge-ok"
+            style={{ flexShrink: 0 }}
             title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP"
           >
             沙箱 · 零网络
           </span>
         </div>
-        <button
-          type="button"
-          className="ui-btn ui-btn-xs"
-          onClick={() => setShowSource((s) => !s)}
-        >
-          <Code2 size={12} /> {showSource ? "预览" : "HTML"}
-        </button>
+        <div className="visual-card-header-actions">
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+            data-testid="inline-visual-source-btn"
+            onClick={() => setShowSource((s) => !s)}
+            title={showSource ? "切换到沙箱预览" : "查看 HTML 源码"}
+          >
+            {showSource ? <Eye size={12} /> : <Code2 size={12} />}
+            <span className="nous-mermaid-btn-label">{showSource ? "预览" : "HTML"}</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+            data-testid="inline-visual-copy-btn"
+            onClick={() => void handleCopyHtml()}
+            title="复制 HTML 源码"
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span className="nous-mermaid-btn-label">{copied ? "已复制" : "复制"}</span>
+          </button>
+          <button
+            type="button"
+            className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+            data-testid="inline-visual-fullscreen-btn"
+            onClick={() => {
+              setLightboxShowSource(false);
+              setLightboxOpen(true);
+            }}
+            title="全屏查看"
+          >
+            <Maximize2 size={12} />
+            <span className="nous-mermaid-btn-label">全屏</span>
+          </button>
+        </div>
       </div>
 
       {showSource ? (
         <pre
           className="mono"
+          data-testid="inline-visual-source"
           style={{
             margin: 0,
             padding: 12,
@@ -149,41 +245,82 @@ export function InlineVisualCard({ id, title, html, theme }: InlineVisualCardPro
         >
           {html}
         </pre>
-      ) : !desktopReady ? (
-        <div
-          className="visual-card-iframe"
-          style={{
-            height,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            color: "var(--text-muted)",
-            fontSize: 12,
-          }}
-        >
-          正在初始化沙箱视图…
-        </div>
-      ) : desktopUrl ? (
-        <iframe
-          ref={iframeRef}
-          title={title}
-          className="visual-card-iframe"
-          style={{ height }}
-          sandbox={INLINE_VISUAL_SANDBOX}
-          referrerPolicy="no-referrer"
-          src={desktopUrl}
-        />
       ) : (
-        <iframe
-          ref={iframeRef}
-          title={title}
-          className="visual-card-iframe"
-          style={{ height }}
-          sandbox={INLINE_VISUAL_SANDBOX}
-          referrerPolicy="no-referrer"
-          srcDoc={srcDoc}
-        />
+        renderSandboxedFrame("visual-card-iframe", { height }, true)
       )}
+
+      {lightboxOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="nous-mermaid-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${title} 全屏沙箱预览`}
+            data-testid="inline-visual-lightbox"
+            data-theme={effectiveTheme}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setLightboxOpen(false);
+            }}
+          >
+            <div className="nous-mermaid-lightbox-shell" onClick={(e) => e.stopPropagation()}>
+              <div className="nous-mermaid-lightbox-header">
+                <div className="nous-mermaid-lightbox-title">
+                  <ShieldCheck size={14} color="var(--status-ok)" style={{ flexShrink: 0 }} />
+                  <span>{title}</span>
+                  <span
+                    className="ui-badge ui-badge-ok"
+                    title="sandbox='allow-scripts' without allow-same-origin; zero-network CSP"
+                  >
+                    沙箱 · 零网络
+                  </span>
+                </div>
+                <div className="nous-mermaid-lightbox-controls">
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+                    data-testid="inline-visual-lightbox-source-btn"
+                    onClick={() => setLightboxShowSource((s) => !s)}
+                  >
+                    {lightboxShowSource ? <Eye size={12} /> : <Code2 size={12} />}
+                    <span>{lightboxShowSource ? "预览" : "HTML"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+                    data-testid="inline-visual-lightbox-copy-btn"
+                    onClick={() => void handleCopyHtml()}
+                  >
+                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copied ? "已复制" : "复制"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn-ghost ui-btn-xs nous-mermaid-action-btn"
+                    data-testid="inline-visual-lightbox-close"
+                    aria-label="关闭全屏预览"
+                    onClick={() => setLightboxOpen(false)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {lightboxShowSource ? (
+                <div className="nous-mermaid-lightbox-source-wrap">
+                  <pre className="nous-mermaid-source-pre">
+                    <code>{html}</code>
+                  </pre>
+                </div>
+              ) : (
+                <div className="visual-lightbox-frame-wrap">
+                  {renderSandboxedFrame("visual-lightbox-iframe")}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
