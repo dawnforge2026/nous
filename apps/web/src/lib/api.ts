@@ -1302,6 +1302,46 @@ export interface KnowledgeStaleInvariantDiagnostic {
   text: string;
 }
 
+export interface KnowledgeMemoryExpiredDiagnostic {
+  scope: string;
+  scopeId: string | null;
+  category: string;
+  key: string;
+  expiresAt: string;
+}
+
+export interface KnowledgeMemoryStaleDiagnostic {
+  scope: string;
+  scopeId: string | null;
+  category: string;
+  key: string;
+  verifiedAt: string;
+  ageDays: number;
+  hitCount: number;
+}
+
+export interface KnowledgeMemoryQuotaWarning {
+  scope: string;
+  scopeId: string | null;
+  used: number;
+  limit: number;
+}
+
+export interface KnowledgeMemoryDiagnostics {
+  totalCards: number;
+  expiredCards: KnowledgeMemoryExpiredDiagnostic[];
+  staleCards: KnowledgeMemoryStaleDiagnostic[];
+  quotaWarnings: KnowledgeMemoryQuotaWarning[];
+}
+
+export interface KnowledgeCombinedInvariantsWarning {
+  scope: string;
+  byteSize: number;
+  maxBytes: number;
+  count: number;
+  maxCount: number;
+}
+
 export interface KnowledgeDiagnosticsResult {
   invalidSkills: KnowledgeInvalidSkillDiagnostic[];
   shadowedSkills: KnowledgeShadowedSkillDiagnostic[];
@@ -1310,6 +1350,109 @@ export interface KnowledgeDiagnosticsResult {
   totalInvariants: number;
   healthy: boolean;
   staleInvariantDays?: number;
+  memoryDiagnostics?: KnowledgeMemoryDiagnostics;
+  combinedInvariantsWarnings?: KnowledgeCombinedInvariantsWarning[];
+}
+
+export type MemoryCardScope = "global" | "project" | "bot";
+export type MemoryCardCategory = "preference" | "env" | "map" | "pitfall";
+
+export interface MemoryCardRecord {
+  scope: MemoryCardScope;
+  scopeId: string | null;
+  scopeLabel: string;
+  category: MemoryCardCategory;
+  key: string;
+  relativePath: string;
+  summary: string;
+  updatedAt: string;
+  verifiedAt: string;
+  ttlDays: number | null;
+  expiresAt: string | null;
+  isExpired: boolean;
+  isStale: boolean;
+  sourceSession: string | null;
+  byteSize: number;
+  hitCount: number;
+  lastHitAt: number | null;
+}
+
+export interface MemoryCardDetail extends MemoryCardRecord {
+  content: string;
+}
+
+export interface MemoryScopeQuota {
+  label?: string;
+  used: number;
+  limit: number;
+  pitfallUsed: number;
+  pitfallLimit: number;
+}
+
+export interface MemoryListResponse {
+  cards: MemoryCardRecord[];
+  quotas: {
+    global: MemoryScopeQuota;
+    projects: Record<string, MemoryScopeQuota>;
+    bots: Record<string, MemoryScopeQuota>;
+  };
+}
+
+export interface MemoryListResult extends MemoryListResponse {
+  /** True when connected to an older Hub that returns HTTP 404 for `/api/v1/knowledge/memory`. */
+  unsupported?: boolean;
+}
+
+export interface MemoryCardListQuery {
+  scope?: "all" | MemoryCardScope;
+  projectId?: string | null;
+  botId?: string | null;
+  category?: MemoryCardCategory | null;
+  includeExpired?: boolean;
+}
+
+export interface MemoryCardRefParams {
+  scope: MemoryCardScope;
+  category: MemoryCardCategory;
+  key: string;
+  projectId?: string | null;
+  botId?: string | null;
+}
+
+export interface MemoryCardUpsertRequest {
+  scope: MemoryCardScope;
+  projectId?: string | null;
+  botId?: string | null;
+  category: MemoryCardCategory;
+  key: string;
+  summary: string;
+  content: string;
+  ttlDays?: number | null;
+  commitMessage?: string;
+}
+
+export interface MemoryCardUpsertResponse {
+  card: MemoryCardDetail;
+  commitOid: string;
+}
+
+export interface MemoryCardDeleteRequest extends MemoryCardRefParams {
+  reason?: string;
+}
+
+export interface MemoryCardDeleteResponse {
+  ok: true;
+  commitOid: string;
+  relativePath: string;
+}
+
+export interface MemoryCardPromoteRequest extends MemoryCardRefParams {
+  targetKind: "skill" | "invariant";
+  title?: string;
+}
+
+export interface MemoryCardPromoteResponse {
+  draft: SkillDraftRecord;
 }
 
 export interface KnowledgeVerifyInvariantResult {
@@ -4898,6 +5041,145 @@ export async function cancelDelegationBatch(
   }>(hubUrl, `/api/v1/delegation-batches/${encodeURIComponent(batchId)}/cancel`, {
     method: "POST",
     body: JSON.stringify(reason ? { reason } : {}),
+  });
+}
+
+export const EMPTY_MEMORY_SCOPE_QUOTA: MemoryScopeQuota = {
+  used: 0,
+  limit: 20,
+  pitfallUsed: 0,
+  pitfallLimit: 5,
+};
+
+export function buildMemoryListPath(query?: MemoryCardListQuery): string {
+  const qs = new URLSearchParams();
+  qs.set("scope", query?.scope ?? "all");
+  if (query?.projectId) qs.set("projectId", query.projectId);
+  if (query?.botId) qs.set("botId", query.botId);
+  if (query?.category) qs.set("category", query.category);
+  qs.set("includeExpired", query?.includeExpired ? "true" : "false");
+  return `/api/v1/knowledge/memory?${qs.toString()}`;
+}
+
+export function buildMemoryCardPath(
+  params: MemoryCardRefParams,
+  extra?: { reason?: string },
+): string {
+  const qs = new URLSearchParams();
+  qs.set("scope", params.scope);
+  qs.set("category", params.category);
+  qs.set("key", params.key);
+  if (params.projectId) qs.set("projectId", params.projectId);
+  if (params.botId) qs.set("botId", params.botId);
+  if (extra?.reason?.trim()) qs.set("reason", extra.reason.trim());
+  return `/api/v1/knowledge/memory/card?${qs.toString()}`;
+}
+
+export async function fetchMemoryCards(
+  hubUrl: string,
+  query?: MemoryCardListQuery,
+  init?: HubFetchInit,
+): Promise<MemoryListResult> {
+  try {
+    return await hubFetch<MemoryListResponse>(hubUrl, buildMemoryListPath(query), init);
+  } catch (err) {
+    if (err instanceof HubApiError && err.status === 404) {
+      return {
+        cards: [],
+        quotas: {
+          global: { ...EMPTY_MEMORY_SCOPE_QUOTA },
+          projects: {},
+          bots: {},
+        },
+        unsupported: true,
+      };
+    }
+    throw err;
+  }
+}
+
+export async function fetchMemoryCard(
+  hubUrl: string,
+  params: MemoryCardRefParams,
+  init?: HubFetchInit,
+): Promise<{ card: MemoryCardDetail }> {
+  return await hubFetch<{ card: MemoryCardDetail }>(
+    hubUrl,
+    buildMemoryCardPath(params),
+    init,
+  );
+}
+
+export async function upsertMemoryCard(
+  hubUrl: string,
+  body: MemoryCardUpsertRequest,
+  init?: HubFetchInit,
+): Promise<MemoryCardUpsertResponse> {
+  const payload: Record<string, unknown> = {
+    scope: body.scope,
+    category: body.category,
+    key: body.key,
+    summary: body.summary,
+    content: body.content,
+  };
+  if (body.scope === "project" && body.projectId) {
+    payload.projectId = body.projectId;
+  }
+  if (body.scope === "bot" && body.botId) {
+    payload.botId = body.botId;
+  }
+  if (body.ttlDays !== undefined) {
+    payload.ttlDays = body.ttlDays;
+  }
+  if (body.commitMessage?.trim()) {
+    payload.commitMessage = body.commitMessage.trim();
+  }
+  return await hubFetch<MemoryCardUpsertResponse>(hubUrl, "/api/v1/knowledge/memory/card", {
+    ...init,
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteMemoryCard(
+  hubUrl: string,
+  params: MemoryCardDeleteRequest,
+  init?: HubFetchInit,
+): Promise<MemoryCardDeleteResponse> {
+  return await hubFetch<MemoryCardDeleteResponse>(
+    hubUrl,
+    buildMemoryCardPath(params, { reason: params.reason }),
+    {
+      ...init,
+      method: "DELETE",
+    },
+  );
+}
+
+export async function promoteMemoryCard(
+  hubUrl: string,
+  body: MemoryCardPromoteRequest,
+  init?: HubFetchInit,
+): Promise<MemoryCardPromoteResponse> {
+  const payload: Record<string, unknown> = {
+    scope: body.scope,
+    category: body.category,
+    key: body.key,
+    targetKind: body.targetKind,
+  };
+  if (body.scope === "project" && body.projectId) {
+    payload.projectId = body.projectId;
+  }
+  if (body.scope === "bot" && body.botId) {
+    payload.botId = body.botId;
+  }
+  if (body.title?.trim()) {
+    payload.title = body.title.trim();
+  }
+  return await hubFetch<MemoryCardPromoteResponse>(hubUrl, "/api/v1/knowledge/memory/promote", {
+    ...init,
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
