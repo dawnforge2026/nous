@@ -58,7 +58,12 @@ import {
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
-import { shouldTriggerComposerSend, useImeCompositionGuard } from "../../lib/ime.js";
+import {
+  formatSendShortcutLabels,
+  shouldTriggerComposerSend,
+  useComposerSendShortcut,
+  useImeCompositionGuard,
+} from "../../lib/ime.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { useSessionLiveStream } from "../../lib/live-stream-store.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
@@ -594,6 +599,11 @@ function InspectorSidechatPaneInner({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const imeGuard = useImeCompositionGuard();
+  const sendShortcut = useComposerSendShortcut();
+  const sendShortcutLabels = useMemo(() => formatSendShortcutLabels(sendShortcut), [sendShortcut]);
+  const [hydratedParentSessionId, setHydratedParentSessionId] = useState<string | null>(
+    parentSessionId,
+  );
   const prevStatusMapRef = useRef<Map<string, string>>(new Map());
   const activeTabIdRef = useRef<string>(activeTabId);
   activeTabIdRef.current = activeTabId;
@@ -628,12 +638,12 @@ function InspectorSidechatPaneInner({
 
   // Persist active sidechat tab selection across Cmd+. toggles within the same parent session
   useEffect(() => {
-    if (!parentSessionId) return;
+    if (!parentSessionId || hydratedParentSessionId !== parentSessionId) return;
     patchInspectorPaneState(parentSessionId, {
       sidechatActiveTabId: activeTabId,
       sidechatShowDraftTab: showDraftTab,
     });
-  }, [parentSessionId, activeTabId, showDraftTab]);
+  }, [parentSessionId, hydratedParentSessionId, activeTabId, showDraftTab]);
 
   // Sync draft defaults when parent session switches
   const prevParentSessionIdRef = useRef<string | null>(parentSessionId);
@@ -651,6 +661,7 @@ function InspectorSidechatPaneInner({
       setActiveTabId(saved?.sidechatActiveTabId ?? DRAFT_TAB_ID);
       setShowDraftTab(saved?.sidechatShowDraftTab ?? true);
       setUnreadIds(new Set());
+      setHydratedParentSessionId(parentSessionId);
     }
   }, [parentSessionId, session?.provider, session?.model, session?.effort, bot?.defaultProvider, bot?.defaultModel, bot?.defaultEffort]);
 
@@ -813,6 +824,8 @@ function InspectorSidechatPaneInner({
           void loadEventsForSidechat(detail.sessionId);
           void loadSidechats();
         } else if (
+          detail.kind === "tool_call" ||
+          detail.kind === "tool_result" ||
           detail.kind === "tool_start" ||
           detail.kind === "tool_end" ||
           detail.kind === "user_msg"
@@ -989,8 +1002,15 @@ function InspectorSidechatPaneInner({
       if (!rawQ && activeCites.length === 0) return;
 
       const composedPrompt = formatCitationsForPrompt(activeCites, rawQ);
+      const isUsingComposerInput = overrideQuestion === undefined;
+      const snapshotInputText = inputText;
+      const snapshotCitations = citations;
+      const snapshotCitesExpanded = citesExpanded;
+      let targetSid: string | null = null;
+      let prevSidechatStatus: SidechatSummary["status"] | null = null;
+
       setSending(true);
-      if (overrideQuestion === undefined) {
+      if (isUsingComposerInput) {
         setInputText("");
         setCitations([]);
         setCitesExpanded(false);
@@ -1013,6 +1033,8 @@ function InspectorSidechatPaneInner({
         }
 
         const sid = targetSidechat.id;
+        targetSid = sid;
+        prevSidechatStatus = targetSidechat.status;
         // Unlock reading lock & pin cleanly to bottom on explicit user send
         pinSidechatToBottom("instant");
         setOptimisticUserText({ sidechatId: sid, text: composedPrompt });
@@ -1035,6 +1057,18 @@ function InspectorSidechatPaneInner({
         void loadSidechats();
       } catch (err) {
         setOptimisticUserText(null);
+        if (targetSid) {
+          const revertSid = targetSid;
+          const revertStatus = prevSidechatStatus ?? "idle";
+          setSidechats((prev) =>
+            prev.map((s) => (s.id === revertSid ? { ...s, status: revertStatus } : s)),
+          );
+        }
+        if (isUsingComposerInput) {
+          setInputText(snapshotInputText);
+          setCitations(snapshotCitations);
+          setCitesExpanded(snapshotCitesExpanded);
+        }
         toast.error(err instanceof Error ? err.message : "旁聊发送失败");
       } finally {
         setSending(false);
@@ -1043,6 +1077,7 @@ function InspectorSidechatPaneInner({
     [
       activeSidechat,
       citations,
+      citesExpanded,
       draftCanRun,
       draftEffort,
       draftModel,
@@ -1365,14 +1400,14 @@ function InspectorSidechatPaneInner({
   const handleComposerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (imeGuard.isImeEnterOrComposing(e)) return;
-      if (shouldTriggerComposerSend(e, "enter")) {
+      if (shouldTriggerComposerSend(e, sendShortcut)) {
         e.preventDefault();
         if (!sending && !isActiveSidechatStreaming) {
           void sendQuestion();
         }
       }
     },
-    [imeGuard, isActiveSidechatStreaming, sendQuestion, sending],
+    [imeGuard, isActiveSidechatStreaming, sendQuestion, sendShortcut, sending],
   );
 
   // Filter provider catalog to models available on parent's node (falling back to full catalog if none reported)
@@ -2063,9 +2098,10 @@ function InspectorSidechatPaneInner({
           <textarea
             ref={textareaRef}
             data-testid="sidechat-composer-input"
+            data-send-shortcut={sendShortcut}
             className="sidechat-textarea"
             rows={1}
-            placeholder="在旁聊中提问…"
+            placeholder={`在旁聊中提问…（${sendShortcutLabels.hintText}）`}
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
             {...imeGuard.compositionProps}

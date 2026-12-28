@@ -1056,7 +1056,11 @@ function ConversationStreamListInner({
           window.dispatchEvent(
             new CustomEvent("nous:open-inspector-tab", {
               cancelable: true,
-              detail: { tab: "sidechat", toggle: false },
+              detail: {
+                tab: "sidechat",
+                toggle: false,
+                ctx: { sessionId: activeStreamSessionId },
+              },
             }),
           );
         }}

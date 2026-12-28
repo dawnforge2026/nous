@@ -303,6 +303,7 @@ export function useHubWebSocket({
   );
 
   const triggerSessionReload = useCallback((sessionId: string) => {
+    liveStreamStore.bumpDurableEventTick(sessionId);
     setLastEventSessionId(sessionId);
     setEventTick((t) => t + 1);
   }, []);
@@ -414,6 +415,11 @@ export function useHubWebSocket({
           : childHit
             ? activeInspectedChildId
             : latestEventSessionIdInBatch;
+        // Notify every session that received durable events in this batch independently
+        // so Split View & Race Arena panes never starve each other during concurrent activity.
+        if (pendingEventSessionIds.size > 0) {
+          liveStreamStore.bumpDurableEventTicks(pendingEventSessionIds);
+        }
         pendingEventSessionIds.clear();
         latestEventSessionIdInBatch = null;
         hasSessionEventTickInBatch = false;

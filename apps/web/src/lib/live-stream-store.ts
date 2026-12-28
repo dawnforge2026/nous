@@ -9,6 +9,7 @@ export interface SessionLiveStreamSnapshot {
   readonly liveStepUsage: LiveStepUsage | null;
   readonly liveStreamRate: LiveStreamRateSnapshot | null;
   readonly liveDurableEvents: readonly DurableEventRecord[] | undefined;
+  readonly durableEventTick: number;
 }
 
 export const EMPTY_SESSION_LIVE_SNAPSHOT: SessionLiveStreamSnapshot = Object.freeze({
@@ -17,6 +18,7 @@ export const EMPTY_SESSION_LIVE_SNAPSHOT: SessionLiveStreamSnapshot = Object.fre
   liveStepUsage: null,
   liveStreamRate: null,
   liveDurableEvents: undefined,
+  durableEventTick: 0,
 });
 
 export const EMPTY_STEP_USAGE_MAP: Readonly<Record<string, LiveStepUsage>> = Object.freeze({});
@@ -64,6 +66,7 @@ export class LiveStreamStore {
   private readonly stepUsageBySession = new Map<string, LiveStepUsage>();
   private readonly streamRateBySession = new Map<string, LiveStreamRateSnapshot>();
   private readonly durableEventsBySession = new Map<string, DurableEventRecord[]>();
+  private readonly durableEventTickBySession = new Map<string, number>();
   private readonly snapshotCache = new Map<string, SessionLiveStreamSnapshot>();
   private readonly sessionListeners = new Map<string, Set<() => void>>();
   private readonly stepUsageListeners = new Set<(changedIds: ReadonlySet<string>) => void>();
@@ -76,13 +79,15 @@ export class LiveStreamStore {
     const liveStepUsage = this.stepUsageBySession.get(sid) ?? null;
     const liveStreamRate = this.streamRateBySession.get(sid) ?? null;
     const liveDurableEvents = this.durableEventsBySession.get(sid);
+    const durableEventTick = this.durableEventTickBySession.get(sid) ?? 0;
 
     if (
       !liveText &&
       !liveThinking &&
       !liveStepUsage &&
       !liveStreamRate &&
-      (!liveDurableEvents || liveDurableEvents.length === 0)
+      (!liveDurableEvents || liveDurableEvents.length === 0) &&
+      durableEventTick === 0
     ) {
       this.snapshotCache.delete(sid);
     } else {
@@ -94,6 +99,7 @@ export class LiveStreamStore {
           liveStepUsage,
           liveStreamRate,
           liveDurableEvents,
+          durableEventTick,
         }),
       );
     }
@@ -261,6 +267,29 @@ export class LiveStreamStore {
     this.rebuildSessionSnapshot(sessionId);
   }
 
+  bumpDurableEventTick(sessionId: string): void {
+    if (!sessionId) return;
+    this.durableEventTickBySession.set(
+      sessionId,
+      (this.durableEventTickBySession.get(sessionId) ?? 0) + 1,
+    );
+    this.rebuildSessionSnapshot(sessionId);
+  }
+
+  bumpDurableEventTicks(sessionIds: Iterable<string>): void {
+    const unique = new Set<string>();
+    for (const sid of sessionIds) {
+      if (sid) unique.add(sid);
+    }
+    for (const sid of unique) {
+      this.durableEventTickBySession.set(
+        sid,
+        (this.durableEventTickBySession.get(sid) ?? 0) + 1,
+      );
+      this.rebuildSessionSnapshot(sid);
+    }
+  }
+
   pruneForSessions(nextSessions: readonly SessionSummary[]): void {
     const activeIds = new Set<string>();
     const knownIds = new Set<string>();
@@ -305,6 +334,12 @@ export class LiveStreamStore {
         touched.add(sid);
       }
     }
+    for (const sid of [...this.durableEventTickBySession.keys()]) {
+      if (!knownIds.has(sid)) {
+        this.durableEventTickBySession.delete(sid);
+        touched.add(sid);
+      }
+    }
 
     if (changedStepUsage.size > 0) {
       this.rebuildStepUsageMap(changedStepUsage);
@@ -321,6 +356,7 @@ export class LiveStreamStore {
       ...this.stepUsageBySession.keys(),
       ...this.streamRateBySession.keys(),
       ...this.durableEventsBySession.keys(),
+      ...this.durableEventTickBySession.keys(),
       ...this.snapshotCache.keys(),
     ]);
     const changedStepUsage = new Set<string>(this.stepUsageBySession.keys());
@@ -330,6 +366,7 @@ export class LiveStreamStore {
     this.stepUsageBySession.clear();
     this.streamRateBySession.clear();
     this.durableEventsBySession.clear();
+    this.durableEventTickBySession.clear();
     this.snapshotCache.clear();
 
     if (changedStepUsage.size > 0) {

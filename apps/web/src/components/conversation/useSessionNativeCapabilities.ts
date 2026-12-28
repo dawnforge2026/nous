@@ -239,12 +239,28 @@ export function resolveEffortChoices(
   return ["low", "medium", "high", "xhigh", "max"] as const;
 }
 
+export function shouldClearCompactingOnLifecycleChange(params: {
+  compacting: boolean;
+  prevRunning: boolean;
+  isRunning: boolean;
+  reconnectTickChanged: boolean;
+}): boolean {
+  if (!params.compacting) return false;
+  // Unconditionally clear compacting when an active turn terminates (normal end, error, or cancel)
+  // even if the provider did not emit a terminal compaction_update(completed) frame.
+  if (params.prevRunning && !params.isRunning) return true;
+  // Clear stale compacting banner after WebSocket reconnect when the session is no longer running.
+  if (params.reconnectTickChanged && !params.isRunning) return true;
+  return false;
+}
+
 export interface UseSessionNativeCapabilitiesParams {
   hubUrl: string;
   session: SessionSummary;
   activeStreamSessionId: string;
   effectiveCwd?: string;
   isRunning: boolean;
+  reconnectTick?: number;
   onRefresh: () => void;
 }
 
@@ -254,6 +270,7 @@ export function useSessionNativeCapabilities({
   activeStreamSessionId,
   effectiveCwd,
   isRunning,
+  reconnectTick,
   onRefresh,
 }: UseSessionNativeCapabilitiesParams) {
   const [snapshot, setSnapshot] = useState<ProviderNativeCapabilitiesSnapshot | null>(null);
@@ -333,14 +350,27 @@ export function useSessionNativeCapabilities({
     };
   }, [onRefresh]);
 
-  // Reset optimistic compacting flag if turn finishes cleanly without explicit compaction_update(completed)
+  // Reset compacting state when turn finishes without explicit compaction_update(completed)
+  // or after WS reconnect when the session is no longer running.
   const prevRunningRef = useRef(isRunning);
+  const prevReconnectTickRef = useRef<number | undefined>(reconnectTick);
   useEffect(() => {
-    if (prevRunningRef.current && !isRunning && compacting && compactionStatus !== "in_progress") {
+    const reconnectTickChanged =
+      reconnectTick !== undefined && prevReconnectTickRef.current !== reconnectTick;
+    if (
+      shouldClearCompactingOnLifecycleChange({
+        compacting,
+        prevRunning: prevRunningRef.current,
+        isRunning,
+        reconnectTickChanged,
+      })
+    ) {
       setCompacting(false);
+      setCompactionStatus(null);
     }
     prevRunningRef.current = isRunning;
-  }, [isRunning, compacting, compactionStatus]);
+    prevReconnectTickRef.current = reconnectTick;
+  }, [isRunning, compacting, reconnectTick]);
 
   // Merge persisted session.currentModeId / session.extraConfigOptions overrides into snapshot view
   const effectiveCapabilities = useMemo<ProviderNativeCapabilitiesSnapshot | null>(() => {
@@ -444,7 +474,7 @@ export function useSessionNativeCapabilities({
   const handleTriggerCompact = useCallback(async () => {
     if (compacting || isRunning) return;
     setCompacting(true);
-    setCompactionStatus("in_progress");
+    setCompactionStatus("requested");
     try {
       await triggerSessionCompact(hubUrl, activeSessionRef.current, {
         ...(effectiveCwd ? { cwd: effectiveCwd } : {}),

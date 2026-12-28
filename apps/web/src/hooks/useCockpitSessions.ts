@@ -1339,41 +1339,58 @@ export function useCockpitSessions({
     ],
   );
 
-  const toggleInspectorSmart = useCallback(() => {
-    if (inspectorOpen) {
-      closeInspectorPanel();
-      return;
-    }
-    if (route.kind === "project") {
-      setInspectorTab("diff");
-      setInspectorDiffMode("working_tree");
-      setInspectorWorktreePath(activeProject?.repoPath ?? null);
-    } else if (route.kind === "session") {
-      const hasExplicitOrSavedTab =
-        hasSavedInspectorTab() || Boolean(getInspectorPaneState(activeSession?.id));
-      setInspectorTab((prev) =>
-        resolveInspectorTabOnSmartToggle({
-          routeKind: route.kind,
-          hasWorktree: Boolean(activeSession?.worktreePath),
-          currentTab: prev,
-          hasExplicitOrSavedTab,
-        }),
-      );
-    } else {
-      setInspectorTab("info");
-    }
-    openInspectorPanel();
-  }, [
-    inspectorOpen,
-    closeInspectorPanel,
-    openInspectorPanel,
-    route.kind,
-    activeProject,
-    activeSession,
-    setInspectorTab,
-    setInspectorDiffMode,
-    setInspectorWorktreePath,
-  ]);
+  const toggleInspectorSmart = useCallback(
+    (targetSessionId?: string) => {
+      const normalizedTargetId = targetSessionId?.trim() || null;
+      if (inspectorOpen) {
+        if (normalizedTargetId && inspectedSession?.id && normalizedTargetId !== inspectedSession.id) {
+          setInspectedSessionId?.(normalizedTargetId);
+          return;
+        }
+        closeInspectorPanel();
+        return;
+      }
+      if (normalizedTargetId) {
+        setInspectedSessionId?.(normalizedTargetId);
+      }
+      if (route.kind === "project") {
+        setInspectorTab("diff");
+        setInspectorDiffMode("working_tree");
+        setInspectorWorktreePath(activeProject?.repoPath ?? null);
+      } else if (route.kind === "session") {
+        const targetSess = normalizedTargetId
+          ? (sessions.find((s) => s.id === normalizedTargetId) ?? activeSession)
+          : activeSession;
+        const hasExplicitOrSavedTab =
+          hasSavedInspectorTab() || Boolean(getInspectorPaneState(targetSess?.id));
+        setInspectorTab((prev) =>
+          resolveInspectorTabOnSmartToggle({
+            routeKind: route.kind,
+            hasWorktree: Boolean(targetSess?.worktreePath),
+            currentTab: prev,
+            hasExplicitOrSavedTab,
+          }),
+        );
+      } else {
+        setInspectorTab("info");
+      }
+      openInspectorPanel();
+    },
+    [
+      inspectorOpen,
+      inspectedSession?.id,
+      closeInspectorPanel,
+      openInspectorPanel,
+      route.kind,
+      activeProject,
+      activeSession,
+      sessions,
+      setInspectedSessionId,
+      setInspectorTab,
+      setInspectorDiffMode,
+      setInspectorWorktreePath,
+    ],
+  );
 
   const handleTogglePinSession = useCallback(
     async (sess: SessionSummary) => {
