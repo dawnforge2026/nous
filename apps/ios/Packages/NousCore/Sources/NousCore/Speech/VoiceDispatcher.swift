@@ -116,6 +116,7 @@ public final class VoiceDispatcher {
     public private(set) var partialTranscript: String = ""
     public private(set) var routedResult: VoiceRoutingResult?
     public private(set) var usingOnDeviceRecognition: Bool = false
+    public private(set) var audioLevel: Float = 0
     public private(set) var errorMessage: String?
 
     private let audioEngine = AVAudioEngine()
@@ -123,8 +124,31 @@ public final class VoiceDispatcher {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var activeBots: [BotSummary] = []
     private var preferredBot: BotSummary?
+    /// Monotonic generation token preventing Hold-to-Speak quick-release races.
+    public private(set) var listenGeneration: UInt64 = 0
+    private var pendingFinalizeTask: Task<Void, Never>?
 
     public init() {}
+
+    /// Guard helper preventing `AVAudioEngine.installTap` ObjC exceptions when no audio input device exists (e.g. Simulator).
+    public nonisolated static func isValidAudioInputFormat(channelCount: UInt32, sampleRate: Double) -> Bool {
+        channelCount > 0 && sampleRate > 0 && sampleRate.isFinite
+    }
+
+    /// Computes a normalized `[0, 1]` perceptual audio level from a PCM buffer for waveform rendering.
+    public nonisolated static func computeNormalizedLevel(from samples: UnsafeBufferPointer<Float>) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sumSquares: Float = 0
+        for sample in samples {
+            sumSquares += sample * sample
+        }
+        let rms = sqrt(sumSquares / Float(samples.count))
+        guard rms.isFinite && rms > 0 else { return 0 }
+        // Map roughly -52 dBFS .. -6 dBFS into 0.0 ... 1.0
+        let db = 20 * log10(max(rms, 1e-6))
+        let normalized = (db + 52) / 46
+        return min(1, max(0, normalized))
+    }
 
     public func startListening(
         bots: [BotSummary],
@@ -132,18 +156,32 @@ public final class VoiceDispatcher {
         preferredBot: BotSummary? = nil,
         locale: Locale = .current
     ) async {
-        stopListening()
+        // Tear down any previous session and advance generation token
+        teardownRecognitionImmediate()
+        listenGeneration &+= 1
+        let myGen = listenGeneration
+
         self.activeBots = bots
         self.preferredBot = preferredBot
         self.partialTranscript = ""
         self.routedResult = nil
+        self.audioLevel = 0
         self.errorMessage = nil
+
+        // 1. Request Microphone permission alongside Speech Recognition authorization
+        let micGranted = await AVAudioApplication.requestRecordPermission()
+        guard myGen == listenGeneration else { return }
+        guard micGranted else {
+            self.errorMessage = "Microphone permission is required for voice dispatch."
+            return
+        }
 
         let authStatus = await withCheckedContinuation { cont in
             SFSpeechRecognizer.requestAuthorization { status in
                 cont.resume(returning: status)
             }
         }
+        guard myGen == listenGeneration else { return }
         guard authStatus == .authorized else {
             self.errorMessage = "Speech recognition permission is required."
             return
@@ -165,6 +203,8 @@ public final class VoiceDispatcher {
         }
         #endif
 
+        guard myGen == listenGeneration else { return }
+
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.contextualStrings = VoiceHotwordRouter.buildContextualHotwords(bots: bots, projects: projects)
@@ -178,16 +218,36 @@ public final class VoiceDispatcher {
 
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
+        guard Self.isValidAudioInputFormat(channelCount: format.channelCount, sampleRate: format.sampleRate) else {
+            self.recognitionRequest = nil
+            self.errorMessage = "Audio input device is unavailable in this environment."
+            return
+        }
+
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             request.append(buffer)
+            if let channelData = buffer.floatChannelData?[0] {
+                let frameLength = Int(buffer.frameLength)
+                let level = Self.computeNormalizedLevel(from: UnsafeBufferPointer(start: channelData, count: frameLength))
+                Task { @MainActor [weak self] in
+                    guard let self, self.isListening else { return }
+                    self.audioLevel = self.audioLevel * 0.45 + level * 0.55
+                }
+            }
         }
 
         audioEngine.prepare()
         do {
             try audioEngine.start()
+            guard myGen == listenGeneration else {
+                teardownRecognitionImmediate()
+                return
+            }
             self.isListening = true
         } catch {
+            inputNode.removeTap(onBus: 0)
+            self.recognitionRequest = nil
             self.errorMessage = "Could not start microphone: \(error.localizedDescription)"
             return
         }
@@ -206,28 +266,77 @@ public final class VoiceDispatcher {
                 }
                 if let error, self.isListening {
                     self.errorMessage = error.localizedDescription
-                    self.stopListening()
+                    _ = self.stopListening()
                 }
             }
         }
     }
 
+    /// Stops audio capture immediately and allows a brief (~300ms) recognition finalization window
+    /// before tearing down `recognitionTask` so trailing spoken words are never clipped.
     @discardableResult
-    public func stopListening() -> VoiceRoutingResult? {
-        if audioEngine.isRunning {
-            audioEngine.stop()
-            audioEngine.inputNode.removeTap(onBus: 0)
-        }
+    public func stopListening(finalizationGraceMs: UInt64 = 300) -> VoiceRoutingResult? {
+        listenGeneration &+= 1
+        let stopGen = listenGeneration
+        stopAudioEngineOnly()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
+        isListening = false
+        audioLevel = 0
+
+        let taskToFinalize = recognitionTask
+        pendingFinalizeTask?.cancel()
+        if let taskToFinalize, finalizationGraceMs > 0 {
+            pendingFinalizeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: finalizationGraceMs * 1_000_000)
+                guard let self, self.listenGeneration == stopGen else { return }
+                taskToFinalize.cancel()
+                if self.recognitionTask === taskToFinalize {
+                    self.recognitionTask = nil
+                }
+                self.deactivateAudioSession()
+            }
+        } else {
+            taskToFinalize?.cancel()
+            recognitionTask = nil
+            deactivateAudioSession()
+        }
+
+        return currentRoutedResult()
+    }
+
+    /// Async stop variant awaiting brief trailing-word finalization before returning final routed result.
+    public func stopListeningAndFinalize(finalizationGraceMs: UInt64 = 300) async -> VoiceRoutingResult? {
+        listenGeneration &+= 1
+        let stopGen = listenGeneration
+        stopAudioEngineOnly()
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        isListening = false
+        audioLevel = 0
+
+        if recognitionTask != nil && finalizationGraceMs > 0 {
+            try? await Task.sleep(nanoseconds: finalizationGraceMs * 1_000_000)
+        }
+        guard stopGen == listenGeneration else {
+            return currentRoutedResult()
+        }
         recognitionTask?.cancel()
         recognitionTask = nil
-        isListening = false
+        deactivateAudioSession()
+        return currentRoutedResult()
+    }
 
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+    public func cancel() {
+        listenGeneration &+= 1
+        teardownRecognitionImmediate()
+        partialTranscript = ""
+        routedResult = nil
+        audioLevel = 0
+        errorMessage = nil
+    }
 
+    private func currentRoutedResult() -> VoiceRoutingResult? {
         if !partialTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let final = VoiceHotwordRouter.route(
                 transcript: partialTranscript,
@@ -240,10 +349,29 @@ public final class VoiceDispatcher {
         return routedResult
     }
 
-    public func cancel() {
-        _ = stopListening()
-        partialTranscript = ""
-        routedResult = nil
-        errorMessage = nil
+    private func stopAudioEngineOnly() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+    }
+
+    private func deactivateAudioSession() {
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
+    }
+
+    private func teardownRecognitionImmediate() {
+        pendingFinalizeTask?.cancel()
+        pendingFinalizeTask = nil
+        stopAudioEngineOnly()
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        isListening = false
+        audioLevel = 0
+        deactivateAudioSession()
     }
 }

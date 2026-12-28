@@ -137,7 +137,8 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
             throw HubTransportError.disconnected("Non-HTTP response")
         }
 
-        if httpRes.statusCode == 401 {
+        // Distinguish post-auth revocation (401 with an active deviceToken) from pre-auth pairing 401 (expired/invalid ticket).
+        if httpRes.statusCode == 401 && !deviceToken.isEmpty {
             onRevoked?("HTTP_401_UNAUTHORIZED")
             throw HubTransportError.unauthorized
         }

@@ -3,15 +3,68 @@ import SwiftUI
 
 @main
 struct NousApp: App {
-    @State private var store = MultiHubStore()
+    @State private var store: MultiHubStore
     @Environment(\.scenePhase) private var scenePhase
+
+    private let forcedThemeOverride: ColorScheme?
+    private let initialModalRoute: String?
+    private let startConversationAtTop: Bool
+
+    init() {
+        let args = ProcessInfo.processInfo.arguments
+        L10n.current = AppLocale.resolve(arguments: args)
+
+        #if DEBUG
+        let showcaseConfig = DebugLaunchConfig.parse(arguments: args)
+        self.forcedThemeOverride = showcaseConfig.forcedTheme
+        self.initialModalRoute = showcaseConfig.modalRoute
+        self.startConversationAtTop = showcaseConfig.startConversationAtTop
+
+        if showcaseConfig.isShowcaseEnabled {
+            let ephemeralKeychain = KeychainStore(backing: InMemoryKeychainBacking())
+            let suiteName = "org.nous.ios.showcase.\(UUID().uuidString)"
+            let ephemeralDefaults = UserDefaults(suiteName: suiteName) ?? .standard
+            let demoStore = MultiHubStore(
+                keychain: ephemeralKeychain,
+                cacheStore: EncryptedCacheStore(keychain: ephemeralKeychain),
+                userDefaults: ephemeralDefaults
+            )
+            DemoShowcaseFixtures.hydrate(store: demoStore, route: showcaseConfig.route)
+            _store = State(initialValue: demoStore)
+            return
+        }
+        #else
+        self.forcedThemeOverride = nil
+        self.initialModalRoute = nil
+        self.startConversationAtTop = false
+        #endif
+
+        _store = State(initialValue: MultiHubStore())
+    }
+
+    private var effectiveColorScheme: ColorScheme? {
+        if let forced = forcedThemeOverride {
+            return forced
+        }
+        switch store.appearanceMode {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
             ZStack {
-                RootCockpitView(store: store)
+                RootCockpitView(
+                    store: store,
+                    initialModalRoute: initialModalRoute,
+                    startConversationAtTop: startConversationAtTop
+                )
                     .task {
-                        await store.connectActiveHub()
+                        if !store.isShowcaseMode {
+                            await store.connectActiveHub()
+                        }
                     }
                     .onOpenURL { url in
                         Task {
@@ -19,13 +72,15 @@ struct NousApp: App {
                         }
                     }
 
-                // Privacy Shield: blur sensitive agent conversations in iOS app switcher
-                if scenePhase != .active {
+                // Privacy Shield: restrict strictly to `.background` so Face ID Hard L2 prompts,
+                // system permission sheets, and Control Center (`.inactive`) are NEVER obscured!
+                if scenePhase == .background {
                     PrivacyShieldView()
                         .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.15), value: scenePhase)
+            .preferredColorScheme(effectiveColorScheme)
+            .animation(.easeInOut(duration: 0.16), value: scenePhase)
             .onChange(of: scenePhase) { _, nextPhase in
                 store.handleScenePhaseChanged(isActive: nextPhase == .active)
             }
@@ -39,16 +94,16 @@ private struct PrivacyShieldView: View {
             Rectangle()
                 .fill(.ultraThinMaterial)
                 .ignoresSafeArea()
-            VStack(spacing: 12) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 44))
-                    .foregroundStyle(.secondary)
+            VStack(spacing: 14) {
+                PrismFacetMark(size: 72, showTileBackground: true)
                 Text("Nous")
-                    .font(.title2.weight(.semibold))
-                Text("Protected while inactive")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Text(L10n.t("Protected in background", "后台隐私保护已开启"))
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(NousTheme.inkSecondary)
             }
         }
+        .accessibilityIdentifier("privacy-shield-view")
     }
 }
