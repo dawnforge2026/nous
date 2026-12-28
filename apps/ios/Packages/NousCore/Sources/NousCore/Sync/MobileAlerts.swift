@@ -38,7 +38,10 @@ public struct MobileAlertItem: Sendable, Equatable, Identifiable {
     }
 
     public var prefersNeedsYouTab: Bool {
-        kind == .approvalReq || kind == .decisionRequested
+        kind == .approvalReq
+            || kind == .decisionRequested
+            || kind == .browserTakeoverReq
+            || kind == .terminalAttentionOpened
     }
 
     public static func buildDeepLink(
@@ -100,11 +103,21 @@ public struct MobileAlertTracker: Sendable {
             for dec in snapshot.inbox.pendingDecisions {
                 _ = markSeen("decision:\(dec.id)")
             }
+            for takeover in snapshot.inbox.pendingTakeovers {
+                _ = markSeen("takeover:\(takeover.id)")
+            }
+            for term in snapshot.inbox.pendingTerminalAttention {
+                _ = markSeen("terminal:\(term.id)")
+            }
+            for job in snapshot.inbox.failedJobs {
+                _ = markSeen("failed_job:\(job.jobId)")
+            }
             return []
         }
 
         var emitted: [MobileAlertItem] = []
         let botsById = Dictionary(snapshot.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let nodesById = Dictionary(snapshot.nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
 
         for appr in snapshot.inbox.pendingApprovals {
             let key = "approval:\(appr.approvalId)"
@@ -143,6 +156,68 @@ public struct MobileAlertTracker: Sendable {
                 isUrgent: true,
                 deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: dec.sessionId, kind: .decisionRequested),
                 timestampMs: dec.createdAt
+            ))
+        }
+
+        for takeover in snapshot.inbox.pendingTakeovers {
+            let key = "takeover:\(takeover.id)"
+            guard markSeen(key) else { continue }
+            let botName = takeover.botName ?? takeover.botId.flatMap { botsById[$0]?.name } ?? "Nous"
+            let bodySource = takeover.reason.isEmpty
+                ? (takeover.tabLabel ?? takeover.hintUrl ?? "Manual browser takeover requested.")
+                : takeover.reason
+            emitted.append(MobileAlertItem(
+                dedupeKey: key,
+                kind: .browserTakeoverReq,
+                hubId: hubId,
+                sessionId: takeover.sessionId,
+                title: sanitizePreview("Browser Takeover · \(botName)", maxLength: 90),
+                body: sanitizePreview(bodySource),
+                isUrgent: true,
+                deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: takeover.sessionId, kind: .browserTakeoverReq),
+                timestampMs: takeover.createdAt ?? Int64(Date().timeIntervalSince1970 * 1000)
+            ))
+        }
+
+        for term in snapshot.inbox.pendingTerminalAttention {
+            let key = "terminal:\(term.id)"
+            guard markSeen(key) else { continue }
+            let nodeLabel = term.nodeName ?? nodesById[term.nodeId]?.name ?? term.nodeId
+            let termLabel = term.terminalName ?? term.terminalAddress
+            let bodyText = (term.snippet?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? term.snippet!
+                : "\(termLabel) needs attention (\(term.state))."
+            emitted.append(MobileAlertItem(
+                dedupeKey: key,
+                kind: .terminalAttentionOpened,
+                hubId: hubId,
+                sessionId: "",
+                title: sanitizePreview("Terminal Attention · \(nodeLabel)", maxLength: 90),
+                body: sanitizePreview(bodyText),
+                isUrgent: true,
+                deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: "", kind: .terminalAttentionOpened),
+                timestampMs: term.lastSeenAt
+            ))
+        }
+
+        for job in snapshot.inbox.failedJobs {
+            let key = "failed_job:\(job.jobId)"
+            guard markSeen(key) else { continue }
+            let botName = botsById[job.botId]?.name ?? "Nous"
+            let label = job.sessionTitle.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : "\(botName) · \($0)" } ?? botName
+            let bodyText = (job.errorText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? job.errorText!
+                : "Job failed."
+            emitted.append(MobileAlertItem(
+                dedupeKey: key,
+                kind: .turnFailed,
+                hubId: hubId,
+                sessionId: job.sessionId,
+                title: sanitizePreview("\(label) (Failed)", maxLength: 90),
+                body: sanitizePreview(bodyText),
+                isUrgent: true,
+                deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: job.sessionId, kind: .turnFailed),
+                timestampMs: job.finishedAt ?? job.createdAt
             ))
         }
 
@@ -214,6 +289,59 @@ public struct MobileAlertTracker: Sendable {
                 body: sanitizePreview(rawText),
                 isUrgent: false,
                 deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: event.sessionId, kind: .turnCompleted),
+                timestampMs: event.createdAt
+            )
+
+        case "browser_takeover_req":
+            let takeoverId = event.payload["takeoverId"]?.stringValue ?? event.payload["id"]?.stringValue
+            let key = takeoverId.map { "takeover:\($0)" } ?? "event:\(event.id)"
+            guard markSeen(key) else { return nil }
+            let reason = event.payload["reason"]?.stringValue
+                ?? event.payload["tabLabel"]?.stringValue
+                ?? event.payload["hintUrl"]?.stringValue
+                ?? "Browser takeover requested."
+            return MobileAlertItem(
+                dedupeKey: key,
+                kind: .browserTakeoverReq,
+                hubId: hubId,
+                sessionId: event.sessionId,
+                title: sanitizePreview("Browser Takeover · \(botName)", maxLength: 90),
+                body: sanitizePreview(reason),
+                isUrgent: true,
+                deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: event.sessionId, kind: .browserTakeoverReq),
+                timestampMs: event.createdAt
+            )
+
+        case "terminal_attention_opened", "terminal_attention_updated":
+            let openedItem: JSONValue?
+            if event.kind == "terminal_attention_updated" {
+                openedItem = event.payload["opened"]?.arrayValue?.first
+            } else {
+                openedItem = event.payload
+            }
+            guard let item = openedItem else { return nil }
+            let attentionId = item["id"]?.stringValue ?? item["attentionId"]?.stringValue
+            let key = attentionId.map { "terminal:\($0)" } ?? "event:\(event.id)"
+            guard markSeen(key) else { return nil }
+            let nodeLabel = item["nodeName"]?.stringValue
+                ?? event.payload["nodeName"]?.stringValue
+                ?? item["nodeId"]?.stringValue
+                ?? event.payload["nodeId"]?.stringValue
+                ?? "Node"
+            let termLabel = item["terminalName"]?.stringValue
+                ?? item["terminalAddress"]?.stringValue
+                ?? "Terminal"
+            let snippet = item["snippet"]?.stringValue
+                ?? "\(termLabel) needs attention."
+            return MobileAlertItem(
+                dedupeKey: key,
+                kind: .terminalAttentionOpened,
+                hubId: hubId,
+                sessionId: event.sessionId,
+                title: sanitizePreview("Terminal Attention · \(nodeLabel)", maxLength: 90),
+                body: sanitizePreview(snippet),
+                isUrgent: true,
+                deepLinkUrl: MobileAlertItem.buildDeepLink(hubId: hubId, sessionId: event.sessionId, kind: .terminalAttentionOpened),
                 timestampMs: event.createdAt
             )
 

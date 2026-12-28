@@ -33,6 +33,7 @@
 		A100001A2C00000100000001 /* WorkstreamDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001B2C00000100000001 /* WorkstreamDetailView.swift */; };
 		A100001B2C00000100000001 /* CronEditorSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C2C00000100000001 /* CronEditorSheetView.swift */; };
 		A100001C2C00000100000001 /* MobileNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001D2C00000100000001 /* MobileNotificationManager.swift */; };
+		A100001D2C00000100000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -75,6 +76,7 @@
 		A200001B2C00000100000001 /* WorkstreamDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkstreamDetailView.swift; sourceTree = "<group>"; };
 		A200001C2C00000100000001 /* CronEditorSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CronEditorSheetView.swift; sourceTree = "<group>"; };
 		A200001D2C00000100000001 /* MobileNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileNotificationManager.swift; sourceTree = "<group>"; };
+		A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -111,6 +113,7 @@
 			children = (
 				A20000012C00000100000001 /* NousApp.swift */,
 				A200000D2C00000100000001 /* Info.plist */,
+				A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */,
 				A200000C2C00000100000001 /* Assets.xcassets */,
 				A40000032C00000100000001 /* Components */,
 				A40000072C00000100000001 /* Intents */,
@@ -271,6 +274,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A100000C2C00000100000001 /* Assets.xcassets in Resources */,
+				A100001D2C00000100000001 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

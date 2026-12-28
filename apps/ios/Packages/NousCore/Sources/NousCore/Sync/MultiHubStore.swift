@@ -10,12 +10,27 @@ public enum CockpitTab: Int, CaseIterable, Sendable {
 public struct LoadedRolloverChapter: Sendable, Equatable, Identifiable {
     public var id: String { generation.sessionId }
     public let generation: RolloverChainGeneration
-    public let events: [SessionEvent]
+    public var events: [SessionEvent]
+    public var hasMore: Bool
+    public var earliestSeq: Int?
 
-    public init(generation: RolloverChainGeneration, events: [SessionEvent]) {
+    public init(
+        generation: RolloverChainGeneration,
+        events: [SessionEvent],
+        hasMore: Bool = false,
+        earliestSeq: Int? = nil
+    ) {
         self.generation = generation
         self.events = events
+        self.hasMore = hasMore
+        self.earliestSeq = earliestSeq ?? events.filter { $0.seq > 0 }.map(\.seq).min()
     }
+}
+
+public enum AppScenePhase: Sendable, Equatable {
+    case active
+    case inactive
+    case background
 }
 
 public enum AppAppearanceMode: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -78,6 +93,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var activeRolloverChain: RolloverChainResponse? = nil
     public private(set) var priorChapters: [LoadedRolloverChapter] = []
     public private(set) var isLoadingPreviousChapter: Bool = false
+    public private(set) var isLoadingEarlierChapterEvents: Bool = false
     public private(set) var streamingText: String = ""
     public private(set) var streamingThinking: String = ""
     public private(set) var activeTurnStartedAtMs: Int64?
@@ -88,6 +104,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
+    /// Reusable Bark push template stored securely in Keychain across Hubs.
+    public private(set) var savedBarkTemplate: SavedBarkTemplate?
+    /// Queued cold-launch deep link route replayed once `connectActiveHub()` finishes.
+    public private(set) var pendingDeepLinkRoute: DeepLinkRoute?
     /// Populated when a `nous://pair?v=1&data=...` deep link opens the app (e.g. from native iOS Camera).
     public var pendingPairingUri: String?
     /// Populated when `nous://voice` or `OpenNousVoiceDispatchIntent` triggers Voice Dispatch.
@@ -149,6 +169,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         artifactCache.countLimit = 48
         artifactCache.totalCostLimit = 48 * 1024 * 1024
+        self.savedBarkTemplate = try? keychain.loadBarkTemplate()
         loadPersistedHubs()
     }
 
@@ -190,21 +211,27 @@ public final class MultiHubStore: SyncEngineDelegate {
             positiveBySeq[ev.seq] = ev
         }
 
-        let durableUserSignatures: Set<String> = Set(
-            positiveBySeq.values.compactMap { ev -> String? in
-                guard ev.kind == "user_msg" || ev.kind == "user_steer",
-                      let text = ev.textContent else { return nil }
-                return "\(ev.kind)::\(text)"
-            }
-        )
+        let durableUserEvents: [SessionEvent] = positiveBySeq.values.filter {
+            $0.kind == "user_msg" || $0.kind == "user_steer"
+        }
 
         var ephemeralById: [String: SessionEvent] = [:]
         for ev in existing + incoming {
             let isOptimistic = ev.eventId?.hasPrefix("optimistic-") == true
             guard ev.seq <= 0 || isOptimistic else { continue }
-            if isOptimistic, let text = ev.textContent,
-               durableUserSignatures.contains("\(ev.kind)::\(text)") {
-                continue
+            if isOptimistic, let text = ev.textContent {
+                // Only deduplicate an optimistic bubble against a durable user event within a close
+                // timestamp or turn window so repeated short prompts ("continue", "yes") never vanish.
+                let matchedDurable = durableUserEvents.contains { durable in
+                    guard durable.kind == ev.kind, durable.textContent == text else { return false }
+                    let withinTimeWindow = ev.createdAt > 0 && durable.createdAt > 0
+                        && abs(durable.createdAt - ev.createdAt) <= 120_000
+                    let withinTurnWindow = ev.turnIndex > 0 && durable.turnIndex >= ev.turnIndex - 1
+                    return withinTimeWindow || withinTurnWindow
+                }
+                if matchedDurable {
+                    continue
+                }
             }
             ephemeralById[ev.id] = ev
         }
@@ -393,15 +420,29 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         let hubId = (response.hubFingerprint?.prefix(16)).map(String.init)
             ?? (payload.relay?.hubFingerprint.prefix(16)).map(String.init)
+            ?? response.hubInstanceId
             ?? "hub_\(UUID().uuidString.prefix(12))"
 
         let allowInsecureWs = payload.relay?.url.hasPrefix("ws://127.0.0.1") == true
             || payload.relay?.url.hasPrefix("ws://localhost") == true
 
+        let resolvedHubName: String = {
+            if let serverName = response.hubName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !serverName.isEmpty,
+               !HubProfile.isRawHostPortName(serverName) {
+                return serverName
+            }
+            if !HubProfile.isRawHostPortName(payload.hubName) {
+                return payload.hubName
+            }
+            let prof = response.profileName ?? payload.profile
+            return prof.isEmpty ? "Nous Hub" : "Nous (\(prof))"
+        }()
+
         let profile = HubProfile(
             id: hubId,
-            name: payload.hubName,
-            profileName: payload.profile,
+            name: resolvedHubName,
+            profileName: response.profileName ?? payload.profile,
             networkBoundary: payload.networkBoundary,
             directUrls: orderedUrls,
             relay: payload.networkBoundary == .intranetOnly ? nil : payload.relay,
@@ -434,6 +475,10 @@ public final class MultiHubStore: SyncEngineDelegate {
         loadedSessionId = nil
         earliestLoadedSeq = nil
         selectedWorkstreamId = nil
+        snapshot = CachedHubSnapshot()
+        cronJobs = []
+        providerCatalog = []
+        pairedDevices = []
         activeSessionEvents = []
         activeRolloverChain = nil
         priorChapters = []
@@ -446,6 +491,37 @@ public final class MultiHubStore: SyncEngineDelegate {
         savePersistedHubs()
         guard !isShowcaseMode else { return }
         await connectActiveHub(force: true)
+    }
+
+    public func renameHub(_ hubId: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = hubs.firstIndex(where: { $0.id == hubId }) else { return }
+        hubs[idx].name = trimmed
+        savePersistedHubs()
+    }
+
+    public func updateDirectUrls(_ urls: [String], for hubId: String) async {
+        guard let idx = hubs.firstIndex(where: { $0.id == hubId }) else { return }
+        var seen = Set<String>()
+        let cleaned = urls
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !cleaned.isEmpty else { return }
+        hubs[idx].directUrls = cleaned
+        savePersistedHubs()
+        if activeHubId == hubId && !isShowcaseMode {
+            await connectActiveHub(force: true)
+        }
+    }
+
+    public func saveBarkTemplate(_ template: SavedBarkTemplate) {
+        try? keychain.saveBarkTemplate(template)
+        self.savedBarkTemplate = template
+    }
+
+    public func clearBarkTemplate() {
+        try? keychain.deleteBarkTemplate()
+        self.savedBarkTemplate = nil
     }
 
     /// Serialized active-Hub connection entrypoint.
@@ -531,6 +607,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 return
             }
             Task { await self.refreshAuxiliaryData() }
+            await replayPendingDeepLinkIfNeeded()
         } catch {
             guard connectEpoch == epoch else {
                 await engine.stop()
@@ -626,19 +703,27 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    /// Invoked when app transitions to background/inactive or returns to active.
-    /// No-ops on initial launch (`backgroundEnteredAt == nil`) or while already connecting/syncing
-    /// so cold launch never triggers duplicate concurrent transport creation.
-    public func handleScenePhaseChanged(isActive: Bool) {
-        self.isAppActive = isActive
-        guard !isShowcaseMode else { return }
-        if !isActive {
+    /// Invoked when app transitions between `.active`, `.inactive`, and `.background`.
+    /// `.inactive` (e.g. Face ID prompt, permission alert, Control Center) does NOT mark
+    /// `backgroundEnteredAt`, avoiding spurious reconnects or `memoryOnly` wipes.
+    public func handleScenePhaseChanged(_ phase: AppScenePhase) {
+        switch phase {
+        case .inactive:
+            self.isAppActive = false
+            return
+
+        case .background:
+            self.isAppActive = false
+            guard !isShowcaseMode else { return }
             if backgroundEnteredAt == nil {
                 backgroundEnteredAt = Date()
             }
-        } else {
+
+        case .active:
+            self.isAppActive = true
+            guard !isShowcaseMode else { return }
             guard let enteredAt = backgroundEnteredAt else {
-                // Initial cold-launch `.active` transition; `.task` handles initial connection.
+                // Initial cold-launch `.active` or return from `.inactive` (Face ID / alert) -> no-op
                 return
             }
             let elapsed = Date().timeIntervalSince(enteredAt)
@@ -664,6 +749,11 @@ public final class MultiHubStore: SyncEngineDelegate {
                 }
             }
         }
+    }
+
+    /// Legacy Bool convenience overload forwarding to `handleScenePhaseChanged(_ phase: AppScenePhase)`.
+    public func handleScenePhaseChanged(isActive: Bool) {
+        handleScenePhaseChanged(isActive ? .active : .background)
     }
 
     // MARK: - Deep Link Routing (`nous://open`, `nous://pair`, `nous://voice`, `nous://dispatch`)
@@ -700,13 +790,27 @@ public final class MultiHubStore: SyncEngineDelegate {
             return
 
         case .open(let route):
-            await switchHubIfMatched(route.hubId)
-            if route.prefersNeedsYouTab {
-                selectedTab = .needsYou
-            } else if let sid = route.sessionId {
-                selectedTab = .sessions
-                await openSession(sid)
+            if !isShowcaseMode && !hubs.isEmpty && (connectTask != nil || activeEngine == nil) {
+                self.pendingDeepLinkRoute = route
+                return
             }
+            await applyOpenDeepLinkRoute(route)
+        }
+    }
+
+    private func replayPendingDeepLinkIfNeeded() async {
+        guard let queued = pendingDeepLinkRoute else { return }
+        pendingDeepLinkRoute = nil
+        await applyOpenDeepLinkRoute(queued)
+    }
+
+    private func applyOpenDeepLinkRoute(_ route: DeepLinkRoute) async {
+        await switchHubIfMatched(route.hubId)
+        if route.prefersNeedsYouTab {
+            selectedTab = .needsYou
+        } else if let sid = route.sessionId {
+            selectedTab = .sessions
+            await openSession(sid)
         }
     }
 
@@ -828,7 +932,24 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     // MARK: - Session & Inbox Actions
 
-    public static let maxAutoSkipToolOnlyPages = 3
+    public static let maxAutoSkipToolOnlyPages = 6
+    public static let minInitialVisibleTurns = 8
+    public static let minLoadEarlierVisibleItems = 12
+    public static let minMessagesBeforeAutoPreloadChapter = 6
+
+    private static func countConversationalVisible(_ events: [SessionEvent]) -> Int {
+        events.reduce(into: 0) { count, ev in
+            if ev.isConversationalVisible { count += 1 }
+        }
+    }
+
+    private static func countDistinctVisibleTurns(_ events: [SessionEvent]) -> Int {
+        var turns = Set<Int>()
+        for ev in events where ev.isConversationalVisible {
+            turns.insert(ev.turnIndex)
+        }
+        return turns.count
+    }
 
     public func openSession(_ sessionId: String, forceFullReload: Bool = false) async {
         let isSwitchingSession = (loadedSessionId != sessionId)
@@ -878,7 +999,13 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         do {
             let afterSeq = forceFullReload ? nil : activeSessionEvents.filter { $0.seq > 0 }.map(\.seq).max()
-            let res = try await engine.fetchSessionEvents(sessionId: sessionId, afterSeq: afterSeq)
+            let res = try await engine.fetchSessionEvents(
+                sessionId: sessionId,
+                afterSeq: afterSeq,
+                tail: 250,
+                limit: 250,
+                turnsLimit: 10
+            )
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
 
             if afterSeq != nil {
@@ -901,16 +1028,21 @@ public final class MultiHubStore: SyncEngineDelegate {
                 streamingThinking = thinking
             }
 
-            // Auto-skip tool-only tail pages (bounded to max 3 consecutive pages) so users don't hit an empty viewport
+            // Backfill earlier turns when cached/initial visible turns < 8 & hasMore (bounded to 6 pages)
             var autoPages = 0
-            while !activeSessionEvents.contains(where: { $0.isConversationalVisible })
+            while Self.countDistinctVisibleTurns(activeSessionEvents) < Self.minInitialVisibleTurns
                     && hasMoreSessionEvents
                     && autoPages < Self.maxAutoSkipToolOnlyPages {
                 guard let earliest = earliestLoadedSeq, earliest > 1 else {
                     hasMoreSessionEvents = false
                     break
                 }
-                let olderRes = try await engine.fetchSessionEvents(sessionId: sessionId, beforeSeq: earliest, limit: 60)
+                let olderRes = try await engine.fetchSessionEvents(
+                    sessionId: sessionId,
+                    beforeSeq: earliest,
+                    limit: 250,
+                    turnsLimit: 10
+                )
                 guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
                 activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: olderRes.events)
@@ -922,11 +1054,16 @@ public final class MultiHubStore: SyncEngineDelegate {
                 }
             }
 
-            // Fetch rollover chain in the background so prior chapters can be loaded seamlessly
+            // Fetch rollover chain in the background and auto-preload adjacent prior chapter
+            // when the active rolled-over session has < 6 conversational messages.
             Task { [weak self] in
                 guard let self, let chain = try? await engine.fetchRolloverChain(sessionId: sessionId) else { return }
                 guard self.openSessionEpoch == myEpoch && self.selectedSessionId == sessionId else { return }
                 self.activeRolloverChain = chain
+                if Self.countConversationalVisible(self.activeSessionEvents) < Self.minMessagesBeforeAutoPreloadChapter,
+                   self.nextPreviousChapterGeneration != nil {
+                    await self.loadPreviousRolloverChapter(for: sessionId)
+                }
             }
         } catch {
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
@@ -974,11 +1111,17 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         isLoadingEarlierEvents = true
         defer { isLoadingEarlierEvents = false }
+        let initialVisibleCount = Self.countConversationalVisible(activeSessionEvents)
         do {
             var cursor = startEarliest
             var pagesLoaded = 0
             while pagesLoaded < Self.maxAutoSkipToolOnlyPages {
-                let res = try await engine.fetchSessionEvents(sessionId: sessionId, beforeSeq: cursor, limit: 60)
+                let res = try await engine.fetchSessionEvents(
+                    sessionId: sessionId,
+                    beforeSeq: cursor,
+                    limit: 250,
+                    turnsLimit: 10
+                )
                 guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
                 let prevEarliest = earliestLoadedSeq
                 activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: res.events)
@@ -986,8 +1129,11 @@ public final class MultiHubStore: SyncEngineDelegate {
                 hasMoreSessionEvents = res.hasMore
                 pagesLoaded += 1
 
-                let pageHadVisible = res.events.contains(where: { $0.isConversationalVisible })
-                if pageHadVisible || !hasMoreSessionEvents || res.events.isEmpty || earliestLoadedSeq == prevEarliest {
+                let addedVisible = Self.countConversationalVisible(activeSessionEvents) - initialVisibleCount
+                if addedVisible >= Self.minLoadEarlierVisibleItems
+                    || !hasMoreSessionEvents
+                    || res.events.isEmpty
+                    || earliestLoadedSeq == prevEarliest {
                     break
                 }
                 guard let nextCursor = earliestLoadedSeq, nextCursor > 1 else {
@@ -1010,10 +1156,21 @@ public final class MultiHubStore: SyncEngineDelegate {
         isLoadingPreviousChapter = true
         defer { isLoadingPreviousChapter = false }
         do {
-            let res = try await engine.fetchSessionEvents(sessionId: prevGen.sessionId, tail: 100)
+            let res = try await engine.fetchSessionEvents(
+                sessionId: prevGen.sessionId,
+                tail: 250,
+                limit: 250,
+                turnsLimit: 10
+            )
             guard openSessionEpoch == myEpoch && selectedSessionId == sessionId else { return }
             let chapterEvents = Self.mergeSessionEvents(existing: [], incoming: res.events)
-            let chapter = LoadedRolloverChapter(generation: prevGen, events: chapterEvents)
+            let earliest = chapterEvents.filter { $0.seq > 0 }.map(\.seq).min()
+            let chapter = LoadedRolloverChapter(
+                generation: prevGen,
+                events: chapterEvents,
+                hasMore: res.hasMore,
+                earliestSeq: earliest
+            )
             if !priorChapters.contains(where: { $0.id == chapter.id }) {
                 priorChapters.insert(chapter, at: 0)
             }
@@ -1023,6 +1180,60 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    public func loadEarlierChapterEvents(chapterSessionId: String) async {
+        guard !isLoadingEarlierChapterEvents,
+              let chapterIdx = priorChapters.firstIndex(where: { $0.id == chapterSessionId }),
+              priorChapters[chapterIdx].hasMore,
+              let engine = activeEngine else { return }
+        guard let startEarliest = priorChapters[chapterIdx].earliestSeq, startEarliest > 1 else {
+            priorChapters[chapterIdx].hasMore = false
+            return
+        }
+        let myEpoch = openSessionEpoch
+        let targetSessionId = selectedSessionId
+        isLoadingEarlierChapterEvents = true
+        defer { isLoadingEarlierChapterEvents = false }
+        let initialVisibleCount = Self.countConversationalVisible(priorChapters[chapterIdx].events)
+        do {
+            var cursor = startEarliest
+            var pagesLoaded = 0
+            while pagesLoaded < Self.maxAutoSkipToolOnlyPages {
+                let res = try await engine.fetchSessionEvents(
+                    sessionId: chapterSessionId,
+                    beforeSeq: cursor,
+                    limit: 250,
+                    turnsLimit: 10
+                )
+                guard openSessionEpoch == myEpoch && selectedSessionId == targetSessionId,
+                      let idx = priorChapters.firstIndex(where: { $0.id == chapterSessionId }) else { return }
+                let prevEarliest = priorChapters[idx].earliestSeq
+                let merged = Self.mergeSessionEvents(existing: priorChapters[idx].events, incoming: res.events)
+                let nextEarliest = merged.filter { $0.seq > 0 }.map(\.seq).min()
+                priorChapters[idx].events = merged
+                priorChapters[idx].earliestSeq = nextEarliest
+                priorChapters[idx].hasMore = res.hasMore
+                pagesLoaded += 1
+
+                let addedVisible = Self.countConversationalVisible(merged) - initialVisibleCount
+                if addedVisible >= Self.minLoadEarlierVisibleItems
+                    || !res.hasMore
+                    || res.events.isEmpty
+                    || nextEarliest == prevEarliest {
+                    break
+                }
+                guard let nextCursor = nextEarliest, nextCursor > 1 else {
+                    priorChapters[idx].hasMore = false
+                    break
+                }
+                cursor = nextCursor
+            }
+        } catch {
+            guard openSessionEpoch == myEpoch && selectedSessionId == targetSessionId else { return }
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
     public func startNewSession(
         botId: String,
         title: String? = nil,
@@ -1030,7 +1241,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         model: String? = nil,
         effort: String? = nil,
         initialPrompt: String? = nil
-    ) async {
+    ) async -> Bool {
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let newId = "sess_demo_\(Int.random(in: 100...999))"
@@ -1066,25 +1277,37 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             selectedTab = .sessions
             await openSession(newId)
-            return
+            return true
         }
 
-        guard let engine = activeEngine else { return }
+        guard let engine = activeEngine else { return false }
         do {
-            let created = try await engine.createSession(
-                botId: botId,
-                title: title,
-                projectId: projectId,
-                model: model,
-                effort: effort
-            )
+            let created: SessionSummary
+            if let projectId, !projectId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                created = try await engine.createProjectSession(
+                    projectId: projectId,
+                    mode: "new_worktree",
+                    botId: botId,
+                    title: title
+                )
+            } else {
+                created = try await engine.createSession(
+                    botId: botId,
+                    title: title,
+                    projectId: nil,
+                    model: model,
+                    effort: effort
+                )
+            }
             selectedTab = .sessions
             await openSession(created.id)
             if let prompt = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-                await sendTurnOrSteer(sessionId: created.id, text: prompt)
+                return await sendTurnOrSteer(sessionId: created.id, text: prompt)
             }
+            return true
         } catch {
             lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -1093,7 +1316,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         title: String? = nil,
         pinned: Bool? = nil,
         archived: Bool? = nil,
-        includeSubtree: Bool? = nil
+        includeSubtree: Bool? = nil,
+        cancelPendingWakeups: Bool? = nil
     ) async {
         if isShowcaseMode {
             if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
@@ -1110,12 +1334,21 @@ public final class MultiHubStore: SyncEngineDelegate {
                 title: title,
                 pinned: pinned,
                 archived: archived,
-                includeSubtree: includeSubtree
+                includeSubtree: includeSubtree,
+                cancelPendingWakeups: cancelPendingWakeups
             )
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
+    }
+
+    public func archiveSession(sessionId: String, cancelPendingWakeups: Bool = true) async {
+        await updateSession(
+            sessionId: sessionId,
+            archived: true,
+            cancelPendingWakeups: cancelPendingWakeups
+        )
     }
 
     public func deleteSession(sessionId: String) async {
@@ -1177,7 +1410,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    public func sendTurnOrSteer(sessionId: String, text: String, artifacts: [ArtifactRef] = []) async {
+    @discardableResult
+    public func sendTurnOrSteer(sessionId: String, text: String, artifacts: [ArtifactRef] = []) async -> Bool {
         let isRunning = snapshot.sessions.first(where: { $0.id == sessionId })?.isActiveTurn ?? false
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
@@ -1214,13 +1448,25 @@ public final class MultiHubStore: SyncEngineDelegate {
 
         if isShowcaseMode {
             showcaseEventsBySessionId[sessionId, default: []].append(optimisticEvent)
-            return
+            return true
         }
 
-        guard let engine = activeEngine else { return }
+        guard let engine = activeEngine else {
+            activeSessionEvents.removeAll(where: { $0.eventId == optimisticId })
+            return false
+        }
         do {
             if isRunning {
-                try await engine.steerSession(sessionId: sessionId, text: text, artifacts: artifacts)
+                do {
+                    try await engine.steerSession(sessionId: sessionId, text: text, artifacts: artifacts)
+                } catch HubTransportError.httpError(let status, let body)
+                    where status == 409 && body.localizedCaseInsensitiveContains("not_running") {
+                    // Turn completed just before steer arrived -> seamlessly fall back to submitTurn
+                    streamingText = ""
+                    streamingThinking = ""
+                    activeTurnStartedAtMs = nowMs
+                    _ = try await engine.submitTurn(sessionId: sessionId, prompt: text, artifacts: artifacts)
+                }
             } else {
                 streamingText = ""
                 streamingThinking = ""
@@ -1229,10 +1475,13 @@ public final class MultiHubStore: SyncEngineDelegate {
             }
             // Do NOT call openSession() here — it would wipe early streamingText arriving over WS!
             try? await engine.refreshDelta()
+            lastErrorMessage = nil
+            return true
         } catch {
-            // Roll back optimistic bubble on failure
+            // Roll back optimistic bubble on failure so composer can restore draft
             activeSessionEvents.removeAll(where: { $0.eventId == optimisticId })
             lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -1374,8 +1623,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    /// Retries the latest failed job for `sessionId`, or cleanly re-submits the last user prompt
-    /// in the session timeline if no failed job record exists.
+    /// Retries the latest failed job for `sessionId`, or calls Hub's native
+    /// `POST /api/v1/sessions/:id/retry` endpoint (falling back to prompt re-submission in showcase mode).
     @discardableResult
     public func retryFailedTurn(sessionId: String, errorTurnIndex: Int? = nil) async -> Bool {
         if let failedJob = snapshot.inbox.failedJobs
@@ -1384,6 +1633,21 @@ public final class MultiHubStore: SyncEngineDelegate {
             .first {
             await retryFailedJob(failedJob)
             return true
+        }
+
+        if !isShowcaseMode, let engine = activeEngine {
+            do {
+                streamingText = ""
+                streamingThinking = ""
+                activeTurnStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                _ = try await engine.retrySessionTurn(sessionId: sessionId)
+                try? await engine.refreshDelta()
+                lastErrorMessage = nil
+                return true
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                return false
+            }
         }
 
         let userEvents = activeSessionEvents.filter {
@@ -1403,8 +1667,154 @@ public final class MultiHubStore: SyncEngineDelegate {
               !prompt.isEmpty else {
             return false
         }
-        await sendTurnOrSteer(sessionId: sessionId, text: prompt, artifacts: promptEvent.artifacts)
-        return true
+        return await sendTurnOrSteer(sessionId: sessionId, text: prompt, artifacts: promptEvent.artifacts)
+    }
+
+    public func reviewDraft(_ draft: SkillDraftSummary, approve: Bool, scope: String? = nil) async {
+        if isShowcaseMode {
+            let remaining = snapshot.inbox.pendingDrafts.filter { $0.id != draft.id }
+            snapshot.inbox = InboxPayload(
+                generatedAt: snapshot.inbox.generatedAt,
+                pendingApprovals: snapshot.inbox.pendingApprovals,
+                pendingDecisions: snapshot.inbox.pendingDecisions,
+                pendingDrafts: remaining,
+                pendingTakeovers: snapshot.inbox.pendingTakeovers,
+                pendingTerminalAttention: snapshot.inbox.pendingTerminalAttention,
+                offlineNodes: snapshot.inbox.offlineNodes,
+                failedJobs: snapshot.inbox.failedJobs
+            )
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            try await engine.reviewDraft(id: draft.id, approve: approve, scope: scope)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func replyTerminalAttention(_ item: TerminalAttention, text: String) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.replyTerminalAttention(id: item.id, text: text)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func dismissTerminalAttention(_ item: TerminalAttention) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.dismissTerminalAttention(id: item.id)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func completeBrowserTakeover(_ takeover: BrowserTakeover, note: String? = nil) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.completeBrowserTakeover(id: takeover.id, note: note)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func cancelBrowserTakeover(_ takeover: BrowserTakeover, reason: String? = nil) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.cancelBrowserTakeover(id: takeover.id, reason: reason)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func dismissOfflineNode(_ node: NodeSummary) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.dismissOfflineNode(nodeId: node.id)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func dismissAllFailedJobs() async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            try await engine.dismissAllFailedJobs()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func forkSession(sessionId: String, atTurn: Int? = nil, title: String? = nil) async -> SessionSummary? {
+        guard !isShowcaseMode, let engine = activeEngine else { return nil }
+        do {
+            let res = try await engine.forkSession(sessionId: sessionId, atTurn: atTurn, title: title)
+            lastErrorMessage = nil
+            selectedTab = .sessions
+            await openSession(res.session.id)
+            return res.session
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func exportSessionMarkdown(sessionId: String, includeRolloverChain: Bool = true) async throws -> String {
+        guard let engine = activeEngine else { throw HubTransportError.disconnected("Offline") }
+        return try await engine.exportSessionMarkdown(sessionId: sessionId, includeRolloverChain: includeRolloverChain)
+    }
+
+    public func muteSessionPush(sessionId: String, muted: Bool) async throws -> DevicePushChannelSummary {
+        guard let engine = activeEngine else { throw HubTransportError.disconnected("Offline") }
+        return try await engine.muteSessionPush(sessionId: sessionId, muted: muted)
+    }
+
+    public func previewCron(expr: String, timezone: String? = nil) async throws -> CronPreviewResponse {
+        guard let engine = activeEngine else { throw HubTransportError.disconnected("Offline") }
+        return try await engine.previewCron(expr: expr, timezone: timezone)
+    }
+
+    public func fetchCronRuns(id: String) async throws -> [CronRunHistoryItem] {
+        guard let engine = activeEngine else { throw HubTransportError.disconnected("Offline") }
+        return try await engine.fetchCronRuns(id: id)
+    }
+
+    public func updateDeviceLabel(deviceId: String, label: String) async {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        do {
+            let updated = try await engine.updateDeviceLabel(deviceId: deviceId, label: label)
+            if let idx = pairedDevices.firstIndex(where: { $0.id == updated.id }) {
+                pairedDevices[idx] = updated
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func rotateDeviceToken(deviceId: String) async -> Bool {
+        guard !isShowcaseMode, let engine = activeEngine, let hub = activeHub else { return false }
+        do {
+            let res = try await engine.rotateDeviceToken(deviceId: deviceId)
+            if deviceId == hub.deviceId {
+                try keychain.saveDeviceToken(res.deviceToken, hubId: hub.id)
+                await connectActiveHub(force: true)
+            }
+            lastErrorMessage = nil
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
     }
 
     public func dismissFailedJob(_ job: FailedJob) async {
@@ -1721,9 +2131,60 @@ public final class MultiHubStore: SyncEngineDelegate {
             Task { await self.openSession(event.sessionId, forceFullReload: true) }
             return
         }
-        activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: [event])
-        if let minSeq = activeSessionEvents.filter({ $0.seq > 0 }).map(\.seq).min() {
-            earliestLoadedSeq = min(earliestLoadedSeq ?? minSeq, minSeq)
+        // Fast-path O(1) append when incoming event has strictly monotonic seq and no optimistic reconciliation is needed
+        let isUserLike = (event.kind == "user_msg" || event.kind == "user_steer")
+        if event.seq > 0,
+           !isUserLike,
+           let last = activeSessionEvents.last,
+           last.seq > 0,
+           last.eventId?.hasPrefix("optimistic-") != true,
+           event.seq > last.seq {
+            activeSessionEvents.append(event)
+            if earliestLoadedSeq == nil {
+                earliestLoadedSeq = event.seq
+            }
+        } else {
+            activeSessionEvents = Self.mergeSessionEvents(existing: activeSessionEvents, incoming: [event])
+            if let minSeq = activeSessionEvents.filter({ $0.seq > 0 }).map(\.seq).min() {
+                earliestLoadedSeq = min(earliestLoadedSeq ?? minSeq, minSeq)
+            }
+        }
+    }
+
+    public func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata) {
+        guard let activeId = activeHubId,
+              let idx = hubs.firstIndex(where: { $0.id == activeId }) else { return }
+        var changed = false
+        if let serverName = metadata.hubName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !serverName.isEmpty,
+           !HubProfile.isRawHostPortName(serverName),
+           (hubs[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+               || HubProfile.isRawHostPortName(hubs[idx].name)) {
+            hubs[idx].name = serverName
+            changed = true
+        }
+        if let prof = metadata.profileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !prof.isEmpty,
+           hubs[idx].profileName != prof {
+            hubs[idx].profileName = prof
+            changed = true
+        }
+        if let fp = metadata.hubFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fp.isEmpty,
+           hubs[idx].hubFingerprint != fp {
+            hubs[idx].hubFingerprint = fp
+            changed = true
+        }
+        if changed {
+            savePersistedHubs()
+        }
+    }
+
+    public func syncEngineDidReceiveCronUpdated() {
+        guard !isShowcaseMode, let engine = activeEngine else { return }
+        Task { [weak self] in
+            guard let self, let jobs = try? await engine.fetchCronJobs() else { return }
+            self.cronJobs = jobs
         }
     }
 

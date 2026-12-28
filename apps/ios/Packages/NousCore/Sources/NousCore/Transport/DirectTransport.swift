@@ -87,6 +87,10 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
         self.session = URLSession(configuration: config)
     }
 
+    deinit {
+        session.invalidateAndCancel()
+    }
+
     public var isTransportClosed: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -189,9 +193,9 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
             throw HubTransportError.disconnected("Non-HTTP response")
         }
 
-        // Distinguish post-auth revocation (401 with an active deviceToken) from pre-auth pairing 401 (expired/invalid ticket).
+        // Throw `.unauthorized` for post-auth HTTP 401 so SyncEngine can verify revocation against
+        // `GET /api/v1/devices/me` before wiping credentials (transient 401s never self-destruct).
         if httpRes.statusCode == 401 && !deviceToken.isEmpty {
-            onRevoked?("HTTP_401_UNAUTHORIZED")
             throw HubTransportError.unauthorized
         }
 
@@ -306,10 +310,34 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
 
         task.resume()
 
+        // If caller was cancelled while opening, clean up immediately so wsSession/tasks never leak
+        if Task.isCancelled {
+            heartbeatTask.cancel()
+            receiveTask.cancel()
+            task.cancel(with: .normalClosure, reason: Data("CLIENT_CANCELLED".utf8))
+            wsSession.invalidateAndCancel()
+            throw CancellationError()
+        }
+
         // Send initial selective subscription frame
         let subMsg = UiWsSubscribeMessage(activeSessionId: activeSessionId, ephemeralMode: ephemeralMode)
         if let encoded = try? JSONEncoder().encode(subMsg), let subText = String(data: encoded, encoding: .utf8) {
-            try? await task.send(.string(subText))
+            try? await withTaskCancellationHandler {
+                try await task.send(.string(subText))
+            } onCancel: {
+                heartbeatTask.cancel()
+                receiveTask.cancel()
+                task.cancel(with: .normalClosure, reason: Data("CLIENT_CANCELLED".utf8))
+                wsSession.invalidateAndCancel()
+            }
+        }
+
+        if Task.isCancelled {
+            heartbeatTask.cancel()
+            receiveTask.cancel()
+            task.cancel(with: .normalClosure, reason: Data("CLIENT_CANCELLED".utf8))
+            wsSession.invalidateAndCancel()
+            throw CancellationError()
         }
 
         return UiEventStreamHandle(

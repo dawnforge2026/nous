@@ -119,9 +119,9 @@ final class StorageAndCacheTests: XCTestCase {
         XCTAssertEqual(loaded.sessions.first?.id, "sess_45")
         XCTAssertEqual(loaded.sessions.last?.id, "sess_16")
 
-        // 2. Save 150 events across 5 sessions -> MUST retain only 3 most recently opened sessions x last 100 events
+        // 2. Save 350 events across 5 sessions -> MUST retain only 3 most recently opened sessions x last 300 events
         for sIdx in 1...5 {
-            let events = (1...150).map { seq in
+            let events = (1...350).map { seq in
                 SessionEvent(
                     seq: seq,
                     eventId: "ev_\(sIdx)_\(seq)",
@@ -147,9 +147,9 @@ final class StorageAndCacheTests: XCTestCase {
 
         await store.clearMemoryCache(hubId: hubId)
         let loadedEvents = try await store.loadSessionEvents(sessionId: "sess_5", hubId: hubId, policy: .ephemeralEncrypted, ttlDays: 7, nowMs: baseNow + 100_000)
-        XCTAssertEqual(loadedEvents.count, 100)
+        XCTAssertEqual(loadedEvents.count, 300)
         XCTAssertEqual(loadedEvents.first?.seq, 51)
-        XCTAssertEqual(loadedEvents.last?.seq, 150)
+        XCTAssertEqual(loadedEvents.last?.seq, 350)
 
         let evictedEvents = try await store.loadSessionEvents(sessionId: "sess_1", hubId: hubId, policy: .ephemeralEncrypted, ttlDays: 7, nowMs: baseNow + 100_000)
         XCTAssertTrue(evictedEvents.isEmpty)

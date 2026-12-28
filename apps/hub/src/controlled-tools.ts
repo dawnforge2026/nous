@@ -513,6 +513,7 @@ export class ControlledToolGateway {
             timer,
           });
 
+          const createdAt = Date.now();
           this.orchestrator.recordApprovalRequest({
             approvalId: approvalId!,
             sessionId,
@@ -529,7 +530,8 @@ export class ControlledToolGateway {
             riskTier,
             grantScopeHint,
             rawInput: safeRawInput,
-            createdAt: Date.now(),
+            createdAt,
+            expiresAt: createdAt + this.approvalTimeoutMs,
           });
         });
 

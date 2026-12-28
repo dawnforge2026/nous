@@ -92,6 +92,7 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
         ? resolve(profileCfg.hub.webDistDir)
         : undefined,
     profileName: profileCfg?.profile ?? opts.profile ?? "default",
+    hubDisplayName: profileCfg?.displayName,
     profileLogsDir: profileCfg?.paths.logsDir,
     networkBoundary: profileCfg?.networkBoundary,
     relay: profileCfg?.hub.relay,

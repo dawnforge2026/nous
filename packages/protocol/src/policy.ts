@@ -274,6 +274,7 @@ export const ApprovalRequestSchema = z.object({
   grantScopeHint: z.string().min(1).optional(),
   rawInput: z.unknown().optional(),
   createdAt: z.number().int().positive(),
+  expiresAt: z.number().int().positive().optional(),
 });
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>;
 
@@ -295,6 +296,7 @@ export const ApprovalRecordSchema = z.object({
   source: z.string().optional(),
   rawInput: z.unknown().optional(),
   createdAt: z.number().int().positive(),
+  expiresAt: z.number().int().positive().optional(),
 });
 export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
 

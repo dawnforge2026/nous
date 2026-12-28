@@ -51,6 +51,8 @@ export interface ListSessionEventsOptions {
   afterSeq?: number;
   beforeSeq?: number;
   tail?: number;
+  turnsLimit?: number;
+  maxEvents?: number;
   includeSuperseded?: boolean;
 }
 
@@ -199,6 +201,7 @@ export interface PendingApprovalSummary {
   source?: string;
   rawInput?: unknown;
   createdAt: number;
+  expiresAt?: number;
 }
 
 export interface FailedJobSummary {

@@ -102,7 +102,7 @@ private final class SQLiteConnectionHandle: @unchecked Sendable {
 public actor EncryptedCacheStore {
     public static let maxCachedSessions = 30
     public static let maxCachedEventSessions = 3
-    public static let maxEventsPerSession = 100
+    public static let maxEventsPerSession = 300
     public static let defaultTtlDays = 7
 
     private let baseDirectory: URL
@@ -461,6 +461,7 @@ public actor EncryptedCacheStore {
         }
         try excludeFromBackup(url: dbURL)
         try execute(db: opened, sql: """
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             CREATE TABLE IF NOT EXISTS encrypted_kv (
                 key TEXT PRIMARY KEY NOT NULL,

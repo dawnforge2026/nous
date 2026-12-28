@@ -130,19 +130,41 @@ public actor RelayTransport: HubTransport {
         var chunked: Bool = false
         var chunks: [Int: Data] = [:]
         let continuation: CheckedContinuation<HubHttpResponse, Error>
+        var timeoutTask: Task<Void, Never>?
     }
 
     private struct VirtualWsState {
         let onFrame: @Sendable (UiWsFrame) -> Void
         let onClose: @Sendable (Int, String) -> Void
         var openContinuation: CheckedContinuation<Void, Error>?
+        var openTimeoutTask: Task<Void, Never>?
+        var pingTask: Task<Void, Never>?
         var closed: Bool = false
+    }
+
+    private struct PendingBlob {
+        let continuation: CheckedContinuation<ArtifactUploadResponse, Error>
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private struct PendingPing {
+        let sentAt: Date
+        let continuation: CheckedContinuation<Int, Error>
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private struct RelayForwardFrame: Encodable {
+        let type: String = "forward"
+        let to: String
+        let data: EncryptedRelayFrame
     }
 
     private var pendingHttp: [String: PendingHttp] = [:]
     private var virtualWs: [String: VirtualWsState] = [:]
-    private var pendingBlobs: [String: CheckedContinuation<ArtifactUploadResponse, Error>] = [:]
-    private var pendingPings: [String: (sentAt: Date, continuation: CheckedContinuation<Int, Error>)] = [:]
+    private var pendingBlobs: [String: PendingBlob] = [:]
+    private var pendingPings: [String: PendingPing] = [:]
+    private var handshakeTimeoutTask: Task<Void, Never>?
+    private let virtualWsPingIntervalSeconds: TimeInterval
 
     public init(
         relayUrl: String,
@@ -152,6 +174,7 @@ public actor RelayTransport: HubTransport {
         allowLocalInsecureWs: Bool = false,
         keepaliveIntervalSeconds: TimeInterval = 25,
         pingTimeoutSeconds: TimeInterval = 5,
+        virtualWsPingIntervalSeconds: TimeInterval = 60,
         onRevoked: (@Sendable (String) -> Void)? = nil
     ) throws {
         guard let parsed = URL(string: relayUrl), let scheme = parsed.scheme?.lowercased() else {
@@ -172,11 +195,14 @@ public actor RelayTransport: HubTransport {
         self.peerIdentity = peerIdentity
         self.hubPublicKeyPem = hubPublicKeyPem
         self.hubFingerprint = try NousIdentity.computePublicKeyFingerprint(publicKeyPem: hubPublicKeyPem)
-        self.roomId = (roomId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? roomId!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : self.hubFingerprint
+        if let trimmedRoom = roomId?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedRoom.isEmpty {
+            self.roomId = trimmedRoom
+        } else {
+            self.roomId = self.hubFingerprint
+        }
         self.keepaliveIntervalSeconds = keepaliveIntervalSeconds
         self.pingTimeoutSeconds = pingTimeoutSeconds
+        self.virtualWsPingIntervalSeconds = virtualWsPingIntervalSeconds
         self.onRevoked = onRevoked
     }
 
@@ -185,7 +211,11 @@ public actor RelayTransport: HubTransport {
             return existing.sessionId
         }
         if let inFlight = connectTask {
-            return try await inFlight.value
+            return try await withTaskCancellationHandler {
+                try await inFlight.value
+            } onCancel: {
+                inFlight.cancel()
+            }
         }
 
         let task = Task<String, Error> { [weak self] in
@@ -196,7 +226,12 @@ public actor RelayTransport: HubTransport {
         }
         self.connectTask = task
         do {
-            let sid = try await task.value
+            let sid = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+                Task { await self.failHandshakeIfPending(CancellationError()) }
+            }
             self.connectTask = nil
             return sid
         } catch {
@@ -205,10 +240,28 @@ public actor RelayTransport: HubTransport {
         }
     }
 
+    private func cleanupConnectionResources() {
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        wsTask?.cancel(with: .goingAway, reason: Data("CONNECT_CLEANUP".utf8))
+        wsTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+        outboundQueue.reset()
+        pendingHandshake = nil
+    }
+
     private func performConnect(timeoutSeconds: TimeInterval) async throws -> String {
         if let existing = cipher {
             return existing.sessionId
         }
+        try Task.checkCancellation()
+
+        cleanupConnectionResources()
 
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
@@ -217,24 +270,37 @@ public actor RelayTransport: HubTransport {
         self.urlSession = session
         self.wsTask = task
 
-        let sessionId: String = try await withCheckedThrowingContinuation { cont in
-            self.handshakeContinuation = cont
+        do {
+            let sessionId: String = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { cont in
+                    self.handshakeContinuation = cont
 
-            let timeoutTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.failHandshakeIfPending(HubTransportError.timeout("E2EE_HANDSHAKE_TIMEOUT"))
+                    let timeoutTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        await self?.failHandshakeIfPending(HubTransportError.timeout("E2EE_HANDSHAKE_TIMEOUT"))
+                    }
+                    self.handshakeTimeoutTask = timeoutTask
+
+                    self.receiveTask = Task { [weak self] in
+                        await self?.runReceiveLoop(task: task)
+                        timeoutTask.cancel()
+                    }
+
+                    task.resume()
+                }
+            } onCancel: {
+                Task { await self.failHandshakeIfPending(CancellationError()) }
             }
 
-            self.receiveTask = Task { [weak self] in
-                await self?.runReceiveLoop(task: task)
-                timeoutTask.cancel()
-            }
-
-            task.resume()
+            handshakeTimeoutTask?.cancel()
+            handshakeTimeoutTask = nil
+            startKeepaliveLoop()
+            return sessionId
+        } catch {
+            cleanupConnectionResources()
+            throw error
         }
-
-        startKeepaliveLoop()
-        return sessionId
     }
 
     private func startKeepaliveLoop() {
@@ -307,18 +373,10 @@ public actor RelayTransport: HubTransport {
         guard let cipher, wsTask != nil else {
             throw HubTransportError.disconnected("E2EE_PEER_NOT_CONNECTED")
         }
-        let encoded = try JSONEncoder().encode(envelope)
+        let encoder = JSONEncoder()
+        let encoded = try encoder.encode(envelope)
         let frame = try cipher.encrypt(encoded)
-        let frameData = try JSONEncoder().encode(frame)
-        guard let frameObj = try JSONSerialization.jsonObject(with: frameData) as? [String: Any] else {
-            throw HubTransportError.disconnected("FRAME_SERIALIZATION_FAILED")
-        }
-        let wrapper: [String: Any] = [
-            "type": "forward",
-            "to": hubFingerprint,
-            "data": frameObj,
-        ]
-        let wire = try JSONSerialization.data(withJSONObject: wrapper)
+        let wire = try encoder.encode(RelayForwardFrame(to: hubFingerprint, data: frame))
         guard let wireStr = String(data: wire, encoding: .utf8) else {
             throw HubTransportError.disconnected("WIRE_ENCODING_FAILED")
         }
@@ -434,6 +492,8 @@ public actor RelayTransport: HubTransport {
                 self.pendingHandshake = nil
                 self.cipher?.destroy()
                 self.cipher = newCipher
+                self.handshakeTimeoutTask?.cancel()
+                self.handshakeTimeoutTask = nil
                 if let cont = handshakeContinuation {
                     handshakeContinuation = nil
                     cont.resume(returning: newCipher.sessionId)
@@ -462,6 +522,7 @@ public actor RelayTransport: HubTransport {
         switch envelope.type {
         case "tunnel_pong":
             if let entry = pendingPings.removeValue(forKey: id) {
+                entry.timeoutTask?.cancel()
                 let rtt = max(1, Int(Date().timeIntervalSince(entry.sentAt) * 1000))
                 entry.continuation.resume(returning: rtt)
             }
@@ -478,9 +539,9 @@ public actor RelayTransport: HubTransport {
             let chunked = envelope.payload["chunked"]?.boolValue ?? false
             if !chunked {
                 pendingHttp.removeValue(forKey: id)
+                entry.timeoutTask?.cancel()
                 let body = envelope.payload["bodyB64"]?.stringValue.flatMap { Data(base64Encoded: $0) } ?? Data()
                 if status == 401 {
-                    onRevoked?("HTTP_401_UNAUTHORIZED")
                     entry.continuation.resume(throwing: HubTransportError.unauthorized)
                 } else {
                     entry.continuation.resume(returning: HubHttpResponse(status: status, headers: headers, body: body))
@@ -500,12 +561,12 @@ public actor RelayTransport: HubTransport {
             let isFinal = envelope.payload["final"]?.boolValue ?? false
             if isFinal {
                 pendingHttp.removeValue(forKey: id)
+                entry.timeoutTask?.cancel()
                 var body = Data()
                 for key in entry.chunks.keys.sorted() {
                     if let part = entry.chunks[key] { body.append(part) }
                 }
                 if entry.status == 401 {
-                    onRevoked?("HTTP_401_UNAUTHORIZED")
                     entry.continuation.resume(throwing: HubTransportError.unauthorized)
                 } else {
                     entry.continuation.resume(returning: HubHttpResponse(status: entry.status, headers: entry.headers, body: body))
@@ -517,6 +578,8 @@ public actor RelayTransport: HubTransport {
         case "ws_opened":
             if var state = virtualWs[id], let cont = state.openContinuation {
                 state.openContinuation = nil
+                state.openTimeoutTask?.cancel()
+                state.openTimeoutTask = nil
                 virtualWs[id] = state
                 cont.resume(returning: ())
             }
@@ -535,6 +598,8 @@ public actor RelayTransport: HubTransport {
             let reason = envelope.payload["reason"]?.stringValue ?? ""
             if var state = virtualWs.removeValue(forKey: id) {
                 state.closed = true
+                state.openTimeoutTask?.cancel()
+                state.pingTask?.cancel()
                 if let cont = state.openContinuation {
                     state.openContinuation = nil
                     cont.resume(throwing: HubTransportError.disconnected("VIRTUAL_WS_REJECTED:\(reason)"))
@@ -547,25 +612,27 @@ public actor RelayTransport: HubTransport {
 
         case "blob_result":
             let uploadId = envelope.payload["uploadId"]?.stringValue ?? id
-            guard let cont = pendingBlobs.removeValue(forKey: uploadId) else { return }
+            guard let pending = pendingBlobs.removeValue(forKey: uploadId) else { return }
+            pending.timeoutTask?.cancel()
             do {
                 let raw = try JSONEncoder().encode(envelope.payload)
                 let parsed = try JSONDecoder().decode(RelayTunnelBlobResultPayload.self, from: raw)
-                cont.resume(returning: ArtifactUploadResponse(
+                pending.continuation.resume(returning: ArtifactUploadResponse(
                     artifact: parsed.artifact,
                     token: parsed.token,
                     downloadUrl: parsed.downloadUrl
                 ))
             } catch {
-                cont.resume(throwing: HubTransportError.uploadFailed(error.localizedDescription))
+                pending.continuation.resume(throwing: HubTransportError.uploadFailed(error.localizedDescription))
             }
 
         case "blob_error":
             let uploadId = envelope.payload["uploadId"]?.stringValue ?? id
-            if let cont = pendingBlobs.removeValue(forKey: uploadId) {
+            if let pending = pendingBlobs.removeValue(forKey: uploadId) {
+                pending.timeoutTask?.cancel()
                 let errCode = envelope.payload["error"]?.stringValue ?? "BLOB_ERROR"
                 let message = envelope.payload["message"]?.stringValue ?? ""
-                cont.resume(throwing: HubTransportError.uploadFailed("\(errCode): \(message)"))
+                pending.continuation.resume(throwing: HubTransportError.uploadFailed("\(errCode): \(message)"))
             }
 
         default:
@@ -574,6 +641,8 @@ public actor RelayTransport: HubTransport {
     }
 
     private func failHandshakeIfPending(_ error: Error) {
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
         if let cont = handshakeContinuation {
             handshakeContinuation = nil
             cont.resume(throwing: error)
@@ -581,6 +650,8 @@ public actor RelayTransport: HubTransport {
     }
 
     private func handleDisconnect(reason: String, revoked: Bool) async {
+        handshakeTimeoutTask?.cancel()
+        handshakeTimeoutTask = nil
         keepaliveTask?.cancel()
         keepaliveTask = nil
         outboundQueue.reset()
@@ -594,18 +665,29 @@ public actor RelayTransport: HubTransport {
 
         failHandshakeIfPending(err)
 
-        for (_, p) in pendingHttp { p.continuation.resume(throwing: err) }
+        for (_, p) in pendingHttp {
+            p.timeoutTask?.cancel()
+            p.continuation.resume(throwing: err)
+        }
         pendingHttp.removeAll()
 
-        for (_, cont) in pendingBlobs { cont.resume(throwing: err) }
+        for (_, b) in pendingBlobs {
+            b.timeoutTask?.cancel()
+            b.continuation.resume(throwing: err)
+        }
         pendingBlobs.removeAll()
 
-        for (_, p) in pendingPings { p.continuation.resume(throwing: err) }
+        for (_, p) in pendingPings {
+            p.timeoutTask?.cancel()
+            p.continuation.resume(throwing: err)
+        }
         pendingPings.removeAll()
 
         let activeWs = virtualWs
         virtualWs.removeAll()
         for (_, state) in activeWs {
+            state.openTimeoutTask?.cancel()
+            state.pingTask?.cancel()
             if let cont = state.openContinuation {
                 cont.resume(throwing: err)
             }
@@ -643,25 +725,39 @@ public actor RelayTransport: HubTransport {
             payloadMap["bodyB64"] = .string(body.base64EncodedString())
         }
 
-        return try await withCheckedThrowingContinuation { cont in
-            pendingHttp[reqId] = PendingHttp(continuation: cont)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.timeoutHttp(reqId: reqId, label: "\(method) \(path)")
-            }
-            do {
-                try sendEncryptedEnvelope(CloudPortEnvelope(type: "http_req", id: reqId, payload: .object(payloadMap)))
-            } catch {
-                if let removed = pendingHttp.removeValue(forKey: reqId) {
-                    removed.continuation.resume(throwing: error)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let timeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await self?.timeoutHttp(reqId: reqId, label: "\(method) \(path)")
+                }
+                pendingHttp[reqId] = PendingHttp(continuation: cont, timeoutTask: timeout)
+                do {
+                    try sendEncryptedEnvelope(CloudPortEnvelope(type: "http_req", id: reqId, payload: .object(payloadMap)))
+                } catch {
+                    if let removed = pendingHttp.removeValue(forKey: reqId) {
+                        removed.timeoutTask?.cancel()
+                        removed.continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelHttp(reqId: reqId) }
         }
     }
 
     private func timeoutHttp(reqId: String, label: String) {
         if let removed = pendingHttp.removeValue(forKey: reqId) {
+            removed.timeoutTask?.cancel()
             removed.continuation.resume(throwing: HubTransportError.timeout("TUNNEL_HTTP_TIMEOUT: \(label)"))
+        }
+    }
+
+    private func cancelHttp(reqId: String) {
+        if let removed = pendingHttp.removeValue(forKey: reqId) {
+            removed.timeoutTask?.cancel()
+            removed.continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -675,24 +771,36 @@ public actor RelayTransport: HubTransport {
             _ = try await connect()
         }
         let channelId = "vws_\(UUID().uuidString.prefix(12))"
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            virtualWs[channelId] = VirtualWsState(onFrame: onFrame, onClose: onClose, openContinuation: cont)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                await self?.timeoutWsOpen(channelId: channelId)
-            }
-            do {
-                try sendEncryptedEnvelope(
-                    CloudPortEnvelope(type: "ws_open", id: channelId, payload: .object(["path": .string("/ws/ui")]))
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let openTimeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self?.timeoutWsOpen(channelId: channelId)
+                }
+                virtualWs[channelId] = VirtualWsState(
+                    onFrame: onFrame,
+                    onClose: onClose,
+                    openContinuation: cont,
+                    openTimeoutTask: openTimeout
                 )
-            } catch {
-                if let removed = virtualWs.removeValue(forKey: channelId) {
-                    removed.openContinuation?.resume(throwing: error)
+                do {
+                    try sendEncryptedEnvelope(
+                        CloudPortEnvelope(type: "ws_open", id: channelId, payload: .object(["path": .string("/ws/ui")]))
+                    )
+                } catch {
+                    if let removed = virtualWs.removeValue(forKey: channelId) {
+                        removed.openTimeoutTask?.cancel()
+                        removed.openContinuation?.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelWsOpen(channelId: channelId) }
         }
 
         try sendVirtualWsSubscribe(channelId: channelId, activeSessionId: activeSessionId, ephemeralMode: ephemeralMode)
+        startVirtualWsPingLoop(channelId: channelId)
 
         return UiEventStreamHandle(
             updateSubscription: { [weak self] nextSid, nextMode in
@@ -704,9 +812,45 @@ public actor RelayTransport: HubTransport {
         )
     }
 
+    private func startVirtualWsPingLoop(channelId: String) {
+        let interval = virtualWsPingIntervalSeconds
+        guard interval > 0, var state = virtualWs[channelId], !state.closed else { return }
+        state.pingTask?.cancel()
+        state.pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                if Task.isCancelled { break }
+                guard let self else { break }
+                await self.sendVirtualWsPingIfOpen(channelId: channelId)
+            }
+        }
+        virtualWs[channelId] = state
+    }
+
+    private func sendVirtualWsPingIfOpen(channelId: String) {
+        guard let state = virtualWs[channelId], !state.closed else { return }
+        try? sendEncryptedEnvelope(
+            CloudPortEnvelope(
+                type: "ws_frame",
+                id: channelId,
+                payload: .object(["data": .string(#"{"type":"ping"}"#)])
+            )
+        )
+    }
+
     private func timeoutWsOpen(channelId: String) {
-        if let removed = virtualWs.removeValue(forKey: channelId), let cont = removed.openContinuation {
-            cont.resume(throwing: HubTransportError.timeout("VIRTUAL_WS_OPEN_TIMEOUT"))
+        if let removed = virtualWs.removeValue(forKey: channelId) {
+            removed.openTimeoutTask?.cancel()
+            removed.pingTask?.cancel()
+            removed.openContinuation?.resume(throwing: HubTransportError.timeout("VIRTUAL_WS_OPEN_TIMEOUT"))
+        }
+    }
+
+    private func cancelWsOpen(channelId: String) {
+        if let removed = virtualWs.removeValue(forKey: channelId) {
+            removed.openTimeoutTask?.cancel()
+            removed.pingTask?.cancel()
+            removed.openContinuation?.resume(throwing: CancellationError())
         }
     }
 
@@ -724,7 +868,9 @@ public actor RelayTransport: HubTransport {
     }
 
     private func closeVirtualWs(channelId: String) {
-        guard virtualWs.removeValue(forKey: channelId) != nil else { return }
+        guard let removed = virtualWs.removeValue(forKey: channelId) else { return }
+        removed.openTimeoutTask?.cancel()
+        removed.pingTask?.cancel()
         try? sendEncryptedEnvelope(
             CloudPortEnvelope(
                 type: "ws_close",
@@ -747,67 +893,81 @@ public actor RelayTransport: HubTransport {
         let sha256 = NousIdentity.sha256Hex(data)
         let chunkSize = Self.blobChunkSizeBytes
 
-        return try await withCheckedThrowingContinuation { cont in
-            pendingBlobs[uploadId] = cont
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                await self?.timeoutBlob(uploadId: uploadId)
-            }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let timeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await self?.timeoutBlob(uploadId: uploadId)
+                }
+                pendingBlobs[uploadId] = PendingBlob(continuation: cont, timeoutTask: timeout)
 
-            do {
-                var initPayload: [String: JSONValue] = [
-                    "uploadId": .string(uploadId),
-                    "mimeType": .string(mimeType),
-                    "totalBytes": .number(Double(data.count)),
-                    "sha256": .string(sha256),
-                ]
-                if let sessionId { initPayload["sessionId"] = .string(sessionId) }
-                if let filename { initPayload["filename"] = .string(filename) }
+                do {
+                    var initPayload: [String: JSONValue] = [
+                        "uploadId": .string(uploadId),
+                        "mimeType": .string(mimeType),
+                        "totalBytes": .number(Double(data.count)),
+                        "sha256": .string(sha256),
+                    ]
+                    if let sessionId { initPayload["sessionId"] = .string(sessionId) }
+                    if let filename { initPayload["filename"] = .string(filename) }
 
-                try sendEncryptedEnvelope(CloudPortEnvelope(type: "blob_init", id: uploadId, payload: .object(initPayload)))
+                    try sendEncryptedEnvelope(CloudPortEnvelope(type: "blob_init", id: uploadId, payload: .object(initPayload)))
 
-                var seq = 0
-                var offset = 0
-                while offset < data.count {
-                    let end = min(data.count, offset + chunkSize)
-                    let slice = data.subdata(in: offset..<end)
+                    var seq = 0
+                    var offset = 0
+                    while offset < data.count {
+                        let end = min(data.count, offset + chunkSize)
+                        let slice = data.subdata(in: offset..<end)
+                        try sendEncryptedEnvelope(
+                            CloudPortEnvelope(
+                                type: "blob_chunk",
+                                id: uploadId,
+                                payload: .object([
+                                    "uploadId": .string(uploadId),
+                                    "seq": .number(Double(seq)),
+                                    "dataB64": .string(slice.base64EncodedString()),
+                                ])
+                            )
+                        )
+                        seq += 1
+                        offset = end
+                    }
+
                     try sendEncryptedEnvelope(
                         CloudPortEnvelope(
-                            type: "blob_chunk",
+                            type: "blob_done",
                             id: uploadId,
                             payload: .object([
                                 "uploadId": .string(uploadId),
-                                "seq": .number(Double(seq)),
-                                "dataB64": .string(slice.base64EncodedString()),
+                                "totalChunks": .number(Double(seq)),
+                                "sha256": .string(sha256),
                             ])
                         )
                     )
-                    seq += 1
-                    offset = end
-                }
-
-                try sendEncryptedEnvelope(
-                    CloudPortEnvelope(
-                        type: "blob_done",
-                        id: uploadId,
-                        payload: .object([
-                            "uploadId": .string(uploadId),
-                            "totalChunks": .number(Double(seq)),
-                            "sha256": .string(sha256),
-                        ])
-                    )
-                )
-            } catch {
-                if let removed = pendingBlobs.removeValue(forKey: uploadId) {
-                    removed.resume(throwing: error)
+                } catch {
+                    if let removed = pendingBlobs.removeValue(forKey: uploadId) {
+                        removed.timeoutTask?.cancel()
+                        removed.continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelBlob(uploadId: uploadId) }
         }
     }
 
     private func timeoutBlob(uploadId: String) {
         if let removed = pendingBlobs.removeValue(forKey: uploadId) {
-            removed.resume(throwing: HubTransportError.timeout("BLOB_UPLOAD_TIMEOUT"))
+            removed.timeoutTask?.cancel()
+            removed.continuation.resume(throwing: HubTransportError.timeout("BLOB_UPLOAD_TIMEOUT"))
+        }
+    }
+
+    private func cancelBlob(uploadId: String) {
+        if let removed = pendingBlobs.removeValue(forKey: uploadId) {
+            removed.timeoutTask?.cancel()
+            removed.continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -819,32 +979,46 @@ public actor RelayTransport: HubTransport {
         let sentAt = Date()
         let tsMs = Int64(sentAt.timeIntervalSince1970 * 1000)
 
-        return try await withCheckedThrowingContinuation { cont in
-            pendingPings[pingId] = (sentAt, cont)
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                await self?.timeoutPing(pingId: pingId)
-            }
-            do {
-                try sendEncryptedEnvelope(
-                    CloudPortEnvelope(
-                        type: "tunnel_ping",
-                        id: pingId,
-                        payload: .object(["timestamp": .number(Double(tsMs))]),
-                        timestamp: tsMs
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let timeout = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await self?.timeoutPing(pingId: pingId)
+                }
+                pendingPings[pingId] = PendingPing(sentAt: sentAt, continuation: cont, timeoutTask: timeout)
+                do {
+                    try sendEncryptedEnvelope(
+                        CloudPortEnvelope(
+                            type: "tunnel_ping",
+                            id: pingId,
+                            payload: .object(["timestamp": .number(Double(tsMs))]),
+                            timestamp: tsMs
+                        )
                     )
-                )
-            } catch {
-                if let removed = pendingPings.removeValue(forKey: pingId) {
-                    removed.continuation.resume(throwing: error)
+                } catch {
+                    if let removed = pendingPings.removeValue(forKey: pingId) {
+                        removed.timeoutTask?.cancel()
+                        removed.continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.cancelPing(pingId: pingId) }
         }
     }
 
     private func timeoutPing(pingId: String) {
         if let removed = pendingPings.removeValue(forKey: pingId) {
+            removed.timeoutTask?.cancel()
             removed.continuation.resume(throwing: HubTransportError.timeout("TUNNEL_PING_TIMEOUT"))
+        }
+    }
+
+    private func cancelPing(pingId: String) {
+        if let removed = pendingPings.removeValue(forKey: pingId) {
+            removed.timeoutTask?.cancel()
+            removed.continuation.resume(throwing: CancellationError())
         }
     }
 
