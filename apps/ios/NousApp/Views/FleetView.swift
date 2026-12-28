@@ -33,6 +33,7 @@ struct FleetView: View {
     @State private var runningCronJobId: String? = nil
     @State private var cronFeedbackMessage: String? = nil
     @State private var cronFeedbackTask: Task<Void, Never>? = nil
+    @State private var quotaRefreshToken: Int = 0
 
     private var activeWorkstreams: [WorkstreamSummary] {
         store.snapshot.workstreams.filter { $0.status != "archived" }
@@ -72,6 +73,9 @@ struct FleetView: View {
                 Text(L10n.t("Bots (\(store.snapshot.bots.count))", "智能体 (\(store.snapshot.bots.count))"))
                     .font(.caption.weight(.semibold))
             }
+
+            // 1b. Provider Plan Quota, Cost Budgets & Outdated CLI Glance
+            FleetQuotaSectionView(store: store, refreshToken: quotaRefreshToken)
 
             // 2. Workstreams Section (with Archived filter toggle)
             if !store.snapshot.workstreams.isEmpty {
@@ -302,6 +306,7 @@ struct FleetView: View {
         .animation(.easeInOut(duration: 0.2), value: cronFeedbackMessage)
         .refreshable {
             await store.refreshActiveHub()
+            quotaRefreshToken &+= 1
         }
         .modifier(ConditionalWorkstreamNavigationDestination(
             enabled: useInlineWorkstreamNavigation,

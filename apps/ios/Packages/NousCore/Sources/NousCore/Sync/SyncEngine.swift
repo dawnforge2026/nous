@@ -1412,7 +1412,7 @@ public actor SyncEngine {
         }
     }
 
-    private func executeWithRevocationGuard<T: Sendable>(
+    internal func executeWithRevocationGuard<T: Sendable>(
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
         let transport = try await resolveWithRevocationGuard()
@@ -1424,7 +1424,7 @@ public actor SyncEngine {
         }
     }
 
-    private func withTransportRetry<T: Sendable>(
+    internal func withTransportRetry<T: Sendable>(
         initialTransport: (any HubTransport)? = nil,
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
@@ -1945,6 +1945,10 @@ public actor SyncEngine {
     private func notifyRollover(from oldId: String, to newId: String) async {
         let del = delegate
         await MainActor.run { del?.syncEngineDidFollowRollover(from: oldId, to: newId) }
+    }
+
+    internal func removeCachedSessionEvents(sessionId: String) async {
+        try? await cacheStore.removeSessionEvents(sessionId: sessionId, hubId: hub.id, policy: hub.storagePolicy)
     }
 
     private func urlEscape(_ value: String) -> String {

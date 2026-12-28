@@ -1,0 +1,881 @@
+import Foundation
+
+// MARK: - SyncEngine Power-User Parity REST Extensions
+//
+// CRITICAL: Every request below strictly reuses `SyncEngine`'s shared `withTransportRetry`
+// (for idempotent reads) or `executeWithRevocationGuard` (for mutations) — NEVER creates
+// a throwaway `SmartRouter`. HTTP 404 responses on older Hubs degrade gracefully to `nil`
+// or empty collections without alarming error toasts.
+
+public extension SyncEngine {
+    // MARK: 1. Session Diff & Checkpoints
+
+    func fetchSessionDiff(
+        sessionId: String,
+        mode: SessionDiffMode = .workingTree,
+        worktreePath: String? = nil,
+        baseRef: String? = nil
+    ) async throws -> SessionDiffResponse? {
+        let escapedId = Self.escapePathSegment(sessionId)
+        var queryItems = [
+            URLQueryItem(name: "mode", value: mode == .unknown ? SessionDiffMode.workingTree.rawValue : mode.rawValue),
+        ]
+        if let wt = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wt.isEmpty {
+            queryItems.append(URLQueryItem(name: "worktreePath", value: wt))
+        }
+        if let base = baseRef?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
+            queryItems.append(URLQueryItem(name: "base", value: base))
+        }
+        let path = Self.buildPath("/api/v1/sessions/\(escapedId)/diff", queryItems: queryItems)
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 20)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return nil
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(SessionDiffResponse.self)
+        }
+    }
+
+    func fetchSessionCheckpoints(
+        sessionId: String,
+        worktreePath: String? = nil
+    ) async throws -> [SessionCheckpointRecord] {
+        let escapedId = Self.escapePathSegment(sessionId)
+        var queryItems: [URLQueryItem] = []
+        if let wt = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wt.isEmpty {
+            queryItems.append(URLQueryItem(name: "worktreePath", value: wt))
+        }
+        let path = Self.buildPath("/api/v1/sessions/\(escapedId)/checkpoints", queryItems: queryItems)
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 15)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return []
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(SessionCheckpointsResponse.self).checkpoints
+        }
+    }
+
+    func restoreSessionCheckpoint(
+        sessionId: String,
+        targetTurnIndex: Int,
+        refName: String,
+        worktreePath: String? = nil
+    ) async throws -> SessionRollbackResult {
+        struct Body: Encodable {
+            let targetTurnIndex: Int
+            let refName: String
+            let worktreePath: String?
+            let chatOnly: Bool
+        }
+        let escapedId = Self.escapePathSegment(sessionId)
+        let result = try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/sessions/\(escapedId)/rollback",
+                body: Body(
+                    targetTurnIndex: targetTurnIndex,
+                    refName: refName,
+                    worktreePath: worktreePath,
+                    chatOnly: false
+                ),
+                idempotencyKey: UUID().uuidString,
+                as: SessionRollbackResult.self,
+                timeoutSeconds: 20
+            )
+        }
+        await removeCachedSessionEvents(sessionId: sessionId)
+        return result
+    }
+
+    // MARK: 2. Fleet Provider Quota, Cost Budgets & CLI Versions
+
+    func fetchProviderQuota(
+        nodeId: String? = nil,
+        provider: String? = nil
+    ) async throws -> ProviderQuotaResponse? {
+        var queryItems: [URLQueryItem] = []
+        if let nodeId, !nodeId.isEmpty {
+            queryItems.append(URLQueryItem(name: "nodeId", value: nodeId))
+        }
+        if let provider, !provider.isEmpty {
+            queryItems.append(URLQueryItem(name: "provider", value: provider))
+        }
+        let path = Self.buildPath("/api/v1/providers/quota", queryItems: queryItems)
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 15)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return nil
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(ProviderQuotaResponse.self)
+        }
+    }
+
+    func refreshProviderQuota(
+        nodeId: String? = nil,
+        provider: String? = nil,
+        force: Bool = true
+    ) async throws -> ProviderQuotaResponse? {
+        struct Body: Encodable {
+            let nodeId: String?
+            let provider: String?
+            let force: Bool
+        }
+        return try await executeWithRevocationGuard { transport in
+            let encoded = try JSONEncoder().encode(Body(nodeId: nodeId, provider: provider, force: force))
+            let res = try await transport.request(
+                method: "POST",
+                path: "/api/v1/providers/quota/refresh",
+                headers: ["content-type": "application/json"],
+                body: encoded,
+                timeoutSeconds: 20
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return nil
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(ProviderQuotaResponse.self)
+        }
+    }
+
+    func fetchCostBudgetsStatus() async throws -> CostBudgetStatusResponse? {
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(
+                method: "GET",
+                path: "/api/v1/budgets/status",
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 15
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return nil
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(CostBudgetStatusResponse.self)
+        }
+    }
+
+    func fetchFleetCliVersions(
+        refresh: Bool = false,
+        nodeId: String? = nil
+    ) async throws -> FleetCliVersionsResponse? {
+        var queryItems: [URLQueryItem] = []
+        if refresh {
+            queryItems.append(URLQueryItem(name: "refresh", value: "1"))
+        }
+        if let nodeId, !nodeId.isEmpty {
+            queryItems.append(URLQueryItem(name: "nodeId", value: nodeId))
+        }
+        let path = Self.buildPath("/api/v1/fleet/cli-versions", queryItems: queryItems)
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 20)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return nil
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(FleetCliVersionsResponse.self)
+        }
+    }
+
+    // MARK: 3. Contextual Side Chats
+
+    func fetchSidechats(parentSessionId: String) async throws -> [SidechatSummary] {
+        let escapedId = Self.escapePathSegment(parentSessionId)
+        let path = "/api/v1/sessions/\(escapedId)/sidechats"
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 15)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return []
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(SidechatListResponse.self).sidechats
+        }
+    }
+
+    func createSidechat(
+        parentSessionId: String,
+        input: SidechatCreateInput
+    ) async throws -> SidechatDetailResponse {
+        let escapedId = Self.escapePathSegment(parentSessionId)
+        return try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/sessions/\(escapedId)/sidechats",
+                body: input,
+                idempotencyKey: UUID().uuidString,
+                as: SidechatDetailResponse.self
+            )
+        }
+    }
+
+    func updateSidechat(
+        sidechatId: String,
+        input: SidechatUpdateInput
+    ) async throws -> SidechatDetailResponse {
+        let escapedId = Self.escapePathSegment(sidechatId)
+        return try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "PATCH",
+                path: "/api/v1/sessions/\(escapedId)/sidechat",
+                body: input,
+                as: SidechatDetailResponse.self
+            )
+        }
+    }
+
+    func fetchSidechatEvents(
+        sidechatId: String,
+        tail: Int = 120
+    ) async throws -> SessionEventsResponse {
+        let escapedId = Self.escapePathSegment(sidechatId)
+        let path = Self.buildPath(
+            "/api/v1/sessions/\(escapedId)/events",
+            queryItems: [URLQueryItem(name: "tail", value: "\(max(20, tail))")]
+        )
+        return try await withTransportRetry { transport in
+            try await transport.getJSON(path: path, as: SessionEventsResponse.self)
+        }
+    }
+
+    func sendSidechatTurn(
+        sidechatId: String,
+        prompt: String
+    ) async throws -> SubmitTurnResponse {
+        struct Body: Encodable {
+            let userPrompt: String
+        }
+        let escapedId = Self.escapePathSegment(sidechatId)
+        return try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/sessions/\(escapedId)/turns",
+                body: Body(userPrompt: prompt),
+                idempotencyKey: UUID().uuidString,
+                as: SubmitTurnResponse.self
+            )
+        }
+    }
+
+    // MARK: 4. Unified Global Search (with graceful 404 fallback to /api/v1/sessions/search)
+
+    func searchGlobal(
+        query: String,
+        limit: Int = 30,
+        types: [GlobalSearchHitKind]? = nil
+    ) async throws -> [GlobalSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        var queryItems = [
+            URLQueryItem(name: "q", value: trimmed),
+            URLQueryItem(name: "limit", value: "\(max(1, min(100, limit)))"),
+        ]
+        if let types, !types.isEmpty {
+            let mapped = types.compactMap { kind -> String? in
+                switch kind {
+                case .session: return "sessions"
+                case .message: return "messages"
+                case .workstream: return "workstreams"
+                case .doc: return "docs"
+                case .unknown: return nil
+                }
+            }
+            if !mapped.isEmpty {
+                queryItems.append(URLQueryItem(name: "types", value: mapped.joined(separator: ",")))
+            }
+        }
+
+        let path = Self.buildPath("/api/v1/search/global", queryItems: queryItems)
+        let globalResult: [GlobalSearchHit]? = try await withTransportRetry { transport in
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 15)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            if res.status == 404 {
+                return nil
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return try res.decode(GlobalSearchResponse.self).hits
+        }
+
+        if let hits = globalResult {
+            return hits
+        }
+
+        // Older Hub fallback: /api/v1/sessions/search
+        let legacyHits = try await searchSessions(query: trimmed, limit: limit)
+        return legacyHits.enumerated().map { idx, hit in
+            GlobalSearchHit.fromLegacySessionHit(hit, index: idx)
+        }
+    }
+}
+
+// MARK: - MultiHubStore Power-User Parity Convenience Wrappers
+
+public extension MultiHubStore {
+    // MARK: 1. Diff & Checkpoints
+
+    func fetchSessionDiff(
+        sessionId: String,
+        mode: SessionDiffMode = .workingTree,
+        worktreePath: String? = nil,
+        baseRef: String? = nil
+    ) async throws -> SessionDiffResponse? {
+        if isShowcaseMode {
+            return Self.showcaseDiff(mode: mode, worktreePath: worktreePath)
+        }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        return try await engine.fetchSessionDiff(
+            sessionId: sessionId,
+            mode: mode,
+            worktreePath: worktreePath,
+            baseRef: baseRef
+        )
+    }
+
+    func fetchSessionCheckpoints(
+        sessionId: String,
+        worktreePath: String? = nil
+    ) async throws -> [SessionCheckpointRecord] {
+        if isShowcaseMode {
+            return Self.showcaseCheckpoints(sessionId: sessionId)
+        }
+        guard let engine = sharedEngine else {
+            return []
+        }
+        return try await engine.fetchSessionCheckpoints(
+            sessionId: sessionId,
+            worktreePath: worktreePath
+        )
+    }
+
+    func restoreSessionCheckpoint(
+        sessionId: String,
+        checkpoint: SessionCheckpointRecord,
+        worktreePath: String? = nil
+    ) async -> Bool {
+        if requireFaceIdForHardL2 {
+            let auth = await sharedBiometricGuard.authorizeHardL2Approval(
+                reason: "Authorize restoring workspace checkpoint for Turn \(checkpoint.turnIndex)"
+            )
+            guard auth.isAuthorized else {
+                return false
+            }
+        }
+        if isShowcaseMode {
+            return true
+        }
+        guard let engine = sharedEngine else { return false }
+        do {
+            _ = try await engine.restoreSessionCheckpoint(
+                sessionId: sessionId,
+                targetTurnIndex: checkpoint.turnIndex,
+                refName: checkpoint.refName,
+                worktreePath: worktreePath
+            )
+            await openSession(sessionId, forceFullReload: true)
+            return true
+        } catch {
+            setLastErrorMessage(error.localizedDescription)
+            return false
+        }
+    }
+
+    // MARK: 2. Fleet Provider Quota, Cost Budgets & CLI Versions
+
+    func fetchFleetQuotaGlance(refreshCli: Bool = false) async -> FleetQuotaGlanceSnapshot {
+        if isShowcaseMode {
+            return Self.showcaseFleetQuotaGlance()
+        }
+        guard let engine = sharedEngine else {
+            return FleetQuotaGlanceSnapshot()
+        }
+        async let quotaTask: ProviderQuotaResponse? = try? await engine.fetchProviderQuota()
+        async let budgetsTask: CostBudgetStatusResponse? = try? await engine.fetchCostBudgetsStatus()
+        async let cliTask: FleetCliVersionsResponse? = try? await engine.fetchFleetCliVersions(refresh: refreshCli)
+        return await FleetQuotaGlanceSnapshot(
+            quota: quotaTask,
+            budgets: budgetsTask,
+            cliVersions: cliTask
+        )
+    }
+
+    func refreshFleetProviderQuota() async -> ProviderQuotaResponse? {
+        if isShowcaseMode {
+            return Self.showcaseFleetQuotaGlance().quota
+        }
+        guard let engine = sharedEngine else { return nil }
+        return try? await engine.refreshProviderQuota(force: true)
+    }
+
+    // MARK: 3. Contextual Side Chats
+
+    func fetchSidechats(parentSessionId: String) async throws -> [SidechatSummary] {
+        if isShowcaseMode {
+            return Self.showcaseSidechats(parentSessionId: parentSessionId)
+        }
+        guard let engine = sharedEngine else { return [] }
+        return try await engine.fetchSidechats(parentSessionId: parentSessionId)
+    }
+
+    func createSidechat(
+        parentSessionId: String,
+        firstQuestion: String,
+        title: String? = nil,
+        canRun: Bool = false
+    ) async throws -> SidechatDetailResponse {
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let created = SidechatSummary(
+                id: "sidechat_demo_\(UUID().uuidString.prefix(6))",
+                parentSessionId: parentSessionId,
+                botId: "bot_dev",
+                nodeId: "node_mac_studio",
+                title: title ?? String(firstQuestion.prefix(44)),
+                provider: "claude",
+                model: "claude-sonnet-4-5",
+                effort: "medium",
+                canRun: canRun,
+                closed: false,
+                status: "idle",
+                turnCount: 1,
+                firstUserPreview: firstQuestion,
+                lastMessagePreview: "Analyzed the question without interrupting the main session.",
+                createdAt: nowMs,
+                updatedAt: nowMs
+            )
+            return SidechatDetailResponse(sidechat: created, session: nil)
+        }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        return try await engine.createSidechat(
+            parentSessionId: parentSessionId,
+            input: SidechatCreateInput(
+                title: title,
+                firstQuestion: firstQuestion,
+                canRun: canRun
+            )
+        )
+    }
+
+    func fetchSidechatEvents(sidechatId: String, tail: Int = 120) async throws -> SessionEventsResponse {
+        if isShowcaseMode {
+            return Self.showcaseSidechatEvents(sidechatId: sidechatId)
+        }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        return try await engine.fetchSidechatEvents(sidechatId: sidechatId, tail: tail)
+    }
+
+    func sendSidechatTurn(sidechatId: String, prompt: String) async throws -> SubmitTurnResponse {
+        if isShowcaseMode {
+            return SubmitTurnResponse(
+                deduplicated: false,
+                sessionId: sidechatId,
+                rolledOverFrom: nil,
+                runId: "run_showcase_sidechat",
+                jobId: "job_showcase_sidechat",
+                turnIndex: 2,
+                generation: 1
+            )
+        }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        return try await engine.sendSidechatTurn(sidechatId: sidechatId, prompt: prompt)
+    }
+
+    func closeSidechat(sidechatId: String) async throws -> SidechatDetailResponse {
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            return SidechatDetailResponse(
+                sidechat: SidechatSummary(
+                    id: sidechatId,
+                    parentSessionId: selectedSessionId ?? "",
+                    botId: "bot_dev",
+                    nodeId: "node_mac_studio",
+                    title: "Closed Side Chat",
+                    closed: true,
+                    status: "idle",
+                    createdAt: nowMs,
+                    updatedAt: nowMs
+                )
+            )
+        }
+        guard let engine = sharedEngine else {
+            throw HubTransportError.disconnected("Hub is not connected")
+        }
+        return try await engine.updateSidechat(
+            sidechatId: sidechatId,
+            input: SidechatUpdateInput(closed: true)
+        )
+    }
+
+    // MARK: 4. Unified Global Search
+
+    func searchGlobal(query: String, limit: Int = 30) async -> [GlobalSearchHit] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        if isShowcaseMode {
+            return showcaseGlobalSearch(query: q)
+        }
+        guard let engine = sharedEngine else { return [] }
+        do {
+            return try await engine.searchGlobal(query: q, limit: limit)
+        } catch {
+            // Gracefully return empty instead of popping an alarming toast during incremental typing
+            return []
+        }
+    }
+
+    // MARK: - Deterministic Showcase Fixtures (100% Generic)
+
+    private static func showcaseDiff(mode: SessionDiffMode, worktreePath: String?) -> SessionDiffResponse {
+        let rawDiff: String
+        if mode == .vsBase {
+            rawDiff = """
+            diff --git a/Sources/NousCore/Sync/SyncEngine.swift b/Sources/NousCore/Sync/SyncEngine.swift
+            index 1a2b3c4..5d6e7f8 100644
+            --- a/Sources/NousCore/Sync/SyncEngine.swift
+            +++ b/Sources/NousCore/Sync/SyncEngine.swift
+            @@ -1410,6 +1410,12 @@ public actor SyncEngine {
+            -    private func withTransportRetry<T: Sendable>(
+            +    internal func withTransportRetry<T: Sendable>(
+                     initialTransport: (any HubTransport)? = nil,
+                     _ operation: (any HubTransport) async throws -> T
+                 ) async throws -> T {
+            +        // Shared retry + revocation guard across all REST extensions
+            diff --git a/Sources/NousCore/Protocol/PowerUserParityModels.swift b/Sources/NousCore/Protocol/PowerUserParityModels.swift
+            new file mode 100644
+            --- /dev/null
+            +++ b/Sources/NousCore/Protocol/PowerUserParityModels.swift
+            @@ -0,0 +1,5 @@
+            +import Foundation
+            +
+            +public enum SessionDiffMode: String, Codable, Sendable {
+            +    case workingTree = "working_tree"
+            +    case vsBase = "vs_base"
+            +}
+            """
+        } else {
+            rawDiff = """
+            diff --git a/apps/ios/NousApp/Views/FleetView.swift b/apps/ios/NousApp/Views/FleetView.swift
+            index 9f8e7d6..3c2b1a0 100644
+            --- a/apps/ios/NousApp/Views/FleetView.swift
+            +++ b/apps/ios/NousApp/Views/FleetView.swift
+            @@ -44,6 +44,8 @@ struct FleetView: View {
+                 var body: some View {
+                     List {
+            +            // Provider Quota, Cost Budgets & CLI Versions Glance
+            +            FleetQuotaSectionView(store: store)
+                         // 1. Bots Section
+                         Section {
+            """
+        }
+        return SessionDiffResponse(
+            diff: rawDiff,
+            mode: mode,
+            baseRef: mode == .vsBase ? "origin/main" : nil,
+            mergeBaseOid: mode == .vsBase ? "68a2f6d9a1b2" : nil,
+            truncated: false,
+            worktreePath: worktreePath ?? "/workspace/nous/.worktrees/feat-power-user-parity",
+            nodeId: "node_mac_studio"
+        )
+    }
+
+    private static func showcaseCheckpoints(sessionId: String) -> [SessionCheckpointRecord] {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return [
+            SessionCheckpointRecord(
+                turnIndex: 1,
+                refName: "refs/agentos/checkpoints/\(sessionId)/turn/1",
+                commitOid: "a1b2c3d4e5f60123",
+                createdAt: nowMs - 1_800_000,
+                summary: "Add forward-compatible DTOs and UnifiedDiffParser"
+            ),
+            SessionCheckpointRecord(
+                turnIndex: 2,
+                refName: "refs/agentos/checkpoints/\(sessionId)/turn/2",
+                commitOid: "f6e5d4c3b2a19876",
+                createdAt: nowMs - 600_000,
+                summary: "Wire Fleet Quota glance and Side Chat toolbar entry"
+            ),
+        ]
+    }
+
+    private static func showcaseFleetQuotaGlance() -> FleetQuotaGlanceSnapshot {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let quota = ProviderQuotaResponse(
+            generatedAt: nowMs,
+            policy: ProviderQuotaPolicy(claudeOAuthManualCheckEnabled: false),
+            readings: [
+                ProviderQuotaReading(
+                    nodeId: "node_mac_studio",
+                    nodeName: "Mac Studio",
+                    scope: "node",
+                    provider: "codex",
+                    displayName: "Codex CLI",
+                    status: .ok,
+                    source: .officialCli,
+                    planType: "Pro",
+                    windows: [
+                        ProviderQuotaWindow(
+                            id: "5h",
+                            label: "5h Rolling",
+                            windowMinutes: 300,
+                            usedPercent: 42,
+                            remainingPercent: 58,
+                            resetsAtMs: nowMs + 7_200_000
+                        ),
+                        ProviderQuotaWindow(
+                            id: "weekly",
+                            label: "Weekly",
+                            windowMinutes: 10080,
+                            usedPercent: 78,
+                            remainingPercent: 22,
+                            resetsAtMs: nowMs + 259_200_000
+                        ),
+                    ],
+                    fetchedAt: nowMs
+                ),
+                ProviderQuotaReading(
+                    nodeId: "hub",
+                    nodeName: "Hub",
+                    scope: "hub",
+                    provider: "openrouter-team",
+                    displayName: "OpenRouter Credits",
+                    status: .ok,
+                    source: .customApi,
+                    planType: "Custom API",
+                    windows: [
+                        ProviderQuotaWindow(
+                            id: "monthly",
+                            label: "Monthly Pool",
+                            usedPercent: 92,
+                            remainingPercent: 8,
+                            remainingAmount: 8.0,
+                            limitAmount: 100.0,
+                            unit: "USD",
+                            resetsAtMs: nowMs + 432_000_000
+                        ),
+                    ],
+                    fetchedAt: nowMs
+                ),
+            ]
+        )
+        let budgets = CostBudgetStatusResponse(
+            generatedAt: nowMs,
+            totalDailySpendUsd: 6.42,
+            totalMonthlySpendUsd: 84.15,
+            budgets: [
+                CostBudgetStatusItem(
+                    id: "budget_global_daily",
+                    scopeType: .global,
+                    scopeLabel: "Global",
+                    window: .daily,
+                    softWarnUsd: 8.0,
+                    hardLimitUsd: 12.0,
+                    action: .warn,
+                    enabled: true,
+                    currentSpendUsd: 6.42,
+                    softWarnReached: false,
+                    hardLimitReached: false,
+                    utilizationPct: 53.5
+                ),
+                CostBudgetStatusItem(
+                    id: "budget_bot_monthly",
+                    scopeType: .bot,
+                    scopeId: "bot_dev",
+                    scopeLabel: "Coder Bot",
+                    window: .monthly,
+                    softWarnUsd: 80.0,
+                    hardLimitUsd: 100.0,
+                    action: .escalateL2,
+                    enabled: true,
+                    currentSpendUsd: 84.15,
+                    softWarnReached: true,
+                    hardLimitReached: false,
+                    utilizationPct: 84.15
+                ),
+            ]
+        )
+        let cli = FleetCliVersionsResponse(
+            generatedAt: nowMs,
+            totalOutdated: 1,
+            nodes: [
+                NodeCliVersionsReport(
+                    nodeId: "node_mac_studio",
+                    nodeName: "Mac Studio",
+                    platform: "darwin",
+                    arch: "arm64",
+                    status: "ok",
+                    checkedAt: nowMs,
+                    entries: [
+                        CliVersionEntry(
+                            id: "codex",
+                            displayName: "Codex CLI",
+                            category: "agent_cli",
+                            installed: true,
+                            installedVersion: "0.42.0",
+                            latestVersion: "0.44.1",
+                            status: .outdated
+                        ),
+                    ],
+                    outdatedCount: 1
+                ),
+            ]
+        )
+        return FleetQuotaGlanceSnapshot(quota: quota, budgets: budgets, cliVersions: cli)
+    }
+
+    private static func showcaseSidechats(parentSessionId: String) -> [SidechatSummary] {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return [
+            SidechatSummary(
+                id: "sidechat_demo_1",
+                parentSessionId: parentSessionId,
+                botId: "bot_dev",
+                nodeId: "node_mac_studio",
+                title: "Verify 404 fallback behavior",
+                provider: "claude",
+                model: "claude-sonnet-4-5",
+                effort: "medium",
+                canRun: false,
+                closed: false,
+                status: "idle",
+                turnCount: 1,
+                firstUserPreview: "How should older Hubs behave when /api/v1/search/global returns 404?",
+                lastMessagePreview: "Fall back automatically to /api/v1/sessions/search without showing an error banner.",
+                createdAt: nowMs - 300_000,
+                updatedAt: nowMs - 120_000
+            ),
+        ]
+    }
+
+    private static func showcaseSidechatEvents(sidechatId: String) -> SessionEventsResponse {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        return SessionEventsResponse(
+            events: [
+                SessionEvent(
+                    seq: 1,
+                    sessionId: sidechatId,
+                    turnIndex: 1,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("How should older Hubs behave when /api/v1/search/global returns 404?")]),
+                    createdAt: nowMs - 300_000
+                ),
+                SessionEvent(
+                    seq: 2,
+                    sessionId: sidechatId,
+                    turnIndex: 1,
+                    generation: 1,
+                    kind: "assistant_msg",
+                    payload: .object([
+                        "text": .string("When `/api/v1/search/global` returns HTTP 404, `SyncEngine.searchGlobal` transparently falls back to `/api/v1/sessions/search` and maps legacy hits into the Messages section with zero error banners."),
+                    ]),
+                    createdAt: nowMs - 240_000
+                ),
+            ]
+        )
+    }
+
+    private func showcaseGlobalSearch(query: String) -> [GlobalSearchHit] {
+        var hits: [GlobalSearchHit] = []
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        for s in snapshot.sessions {
+            let preview = s.lastMessagePreview ?? s.firstUserPreview ?? ""
+            if s.displayTitle.localizedCaseInsensitiveContains(query) || preview.localizedCaseInsensitiveContains(query) {
+                hits.append(GlobalSearchHit(
+                    type: .session,
+                    rawId: s.id,
+                    title: s.displayTitle,
+                    snippet: preview.isEmpty ? s.displayTitle : preview,
+                    score: 10,
+                    updatedAt: s.updatedAt,
+                    sessionId: s.id,
+                    botId: s.botId
+                ))
+                hits.append(GlobalSearchHit(
+                    type: .message,
+                    rawId: "\(s.id)-t\(max(1, s.turnCount))",
+                    title: s.displayTitle,
+                    snippet: preview.isEmpty ? s.displayTitle : preview,
+                    score: 8,
+                    updatedAt: s.updatedAt,
+                    sessionId: s.id,
+                    botId: s.botId,
+                    turnIndex: max(1, s.turnCount),
+                    role: "assistant"
+                ))
+            }
+        }
+        for ws in snapshot.workstreams {
+            if ws.title.localizedCaseInsensitiveContains(query) || ws.briefMd.localizedCaseInsensitiveContains(query) {
+                hits.append(GlobalSearchHit(
+                    type: .workstream,
+                    rawId: ws.id,
+                    title: ws.title,
+                    snippet: ws.briefMd,
+                    score: 9,
+                    updatedAt: ws.updatedAt,
+                    workstreamId: ws.id
+                ))
+                hits.append(GlobalSearchHit(
+                    type: .doc,
+                    rawId: "\(ws.id):design.md",
+                    title: "design.md",
+                    snippet: "\(ws.title) — Architecture & verification spec",
+                    score: 7,
+                    updatedAt: nowMs,
+                    workstreamId: ws.id,
+                    slug: "design"
+                ))
+            }
+        }
+        return hits
+    }
+}
