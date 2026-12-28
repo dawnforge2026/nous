@@ -125,6 +125,11 @@ nous session update --session <sessionId> --title "Release readiness review" --p
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
+# Unified ACP Native Slash Commands, Modes, Extra ConfigOptions & Compact–Rollover Synergy
+nous session commands <sessionId> --json                          # GET /api/v1/sessions/:id/native-capabilities
+nous session mode <sessionId> <modeId> --json                     # POST /api/v1/sessions/:id/mode (403 on L0 write modes)
+nous session config-option <sessionId> <configId> <value> --json  # POST /api/v1/sessions/:id/config-option
+nous session compact <sessionId> --json                           # POST /api/v1/sessions/:id/compact (202; syncs occupancy with rollover)
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
 nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
 nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json

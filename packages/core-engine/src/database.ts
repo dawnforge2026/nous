@@ -21,8 +21,9 @@ import { applyMigrationV30 } from "./migrations/v30-subagent-event-index.js";
 import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
 import { applyMigrationV32 } from "./migrations/v32-wakeup-cancel-audit.js";
 import { applyMigrationV33 } from "./migrations/v33-session-races.js";
+import { applyMigrationV34 } from "./migrations/v34-session-native-mode-config.js";
 
-export const SCHEMA_VERSION = 33;
+export const SCHEMA_VERSION = 34;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -105,6 +106,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   rolled_over_to           TEXT,
   latest_plan_json         TEXT,
   effective_tool_groups_json TEXT,
+  current_mode_id          TEXT,
+  extra_config_options_json TEXT,
   forked_from_session_id   TEXT,
   forked_at_turn           INTEGER,
   archived                 INTEGER NOT NULL DEFAULT 0,
@@ -906,6 +909,8 @@ export class CoreDatabase {
     applyMigrationV32(this.db);
     // Idempotent v33 migration: session_races, session_race_lanes, and sessions.{race_id,race_lane_id}
     applyMigrationV33(this.db);
+    // Idempotent v34 migration: sessions.{current_mode_id,extra_config_options_json}
+    applyMigrationV34(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

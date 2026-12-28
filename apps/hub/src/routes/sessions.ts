@@ -10,17 +10,24 @@ import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
+  detectBlockedNativeSlashPrompt,
+  isWriteCapableModeId,
   RollbackSessionRequestSchema,
   SessionBroadcastRequestSchema,
   SessionCompletionCallbackInputSchema,
+  SessionSetConfigOptionRequestSchema,
+  SessionSetModeRequestSchema,
   SessionUpdateInputSchema,
   SidechatCreateInputSchema,
   SidechatUpdateInputSchema,
   WorktreeLiveDiffModeSchema,
+  type EffortLevel,
   type RollbackRestoreSummary,
   type SessionBroadcastCreatedItem,
   type SessionBroadcastErrorItem,
   type SessionBroadcastResponse,
+  type SessionSetConfigOptionResult,
+  type SessionSetModeResult,
   type SubagentSummaryRecord,
   type WorktreeLiveDiffResult,
   type WorktreeStatus,
@@ -1079,6 +1086,23 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         );
       }
       const body = parsed.data;
+      const targetSession = ctx.orchestrator.getSession(sessionId);
+      const cachedNativeCommands = targetSession
+        ? ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands
+        : undefined;
+      const blockedSlash = detectBlockedNativeSlashPrompt(body.userPrompt, cachedNativeCommands);
+      if (blockedSlash.blocked) {
+        return c.json(
+          {
+            error: "NATIVE_SLASH_BLOCKED",
+            command: blockedSlash.command,
+            message:
+              blockedSlash.message ??
+              `Native slash command "${blockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+          },
+          400,
+        );
+      }
       const callerId = c.req.header("x-caller-id") ?? "http";
       const requestId = c.req.header("idempotency-key") ?? randomUUID();
       const reqBaseUrl = ctx.resolveRequestBaseUrl({
@@ -1327,11 +1351,280 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const body = (await c.req.json()) as {
       provider?: string;
       model: string;
-      effort?: "low" | "medium" | "high" | "xhigh";
+      effort?: EffortLevel;
       contextWindowTokens?: number;
     };
     const session = ctx.orchestrator.switchModel({ sessionId, ...body });
     return c.json({ session });
+  });
+
+  app.get("/api/v1/sessions/:id/native-capabilities", (c) => {
+    const sessionId = c.req.param("id");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const snapshot = ctx.services.nativeCapabilities.getSessionSnapshot(session);
+    return c.json(snapshot);
+  });
+
+  app.post("/api/v1/sessions/:id/mode", async (c) => {
+    const sessionId = c.req.param("id");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    if (session.status === "closed") {
+      return c.json({ error: "SESSION_CLOSED", message: `Session "${sessionId}" is closed` }, 400);
+    }
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = SessionSetModeRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "INVALID_REQUEST",
+          message: parsed.error.issues
+            .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const modeId = parsed.data.modeId;
+    const currentSnapshot = ctx.services.nativeCapabilities.getSessionSnapshot(session);
+    if (
+      currentSnapshot.availableModes.length > 0 &&
+      !currentSnapshot.availableModes.some((m) => m.id === modeId)
+    ) {
+      return c.json(
+        {
+          error: "INVALID_MODE",
+          message: `Mode "${modeId}" is not available for provider "${session.provider}". Available modes: ${currentSnapshot.availableModes.map((m) => m.id).join(", ")}`,
+          availableModes: currentSnapshot.availableModes.map((m) => m.id),
+        },
+        400,
+      );
+    }
+
+    // L0 Mode Guard: hard-reject any write-capable mode on read-only / non-owner L0 sessions
+    const isReadOnly = ctx.orchestrator.isReadOnlyOrNonOwnerSession(sessionId);
+    if (isReadOnly && isWriteCapableModeId(modeId, currentSnapshot.availableModes)) {
+      return c.json(
+        {
+          error: "L0_MODE_FORBIDDEN",
+          message: `Mode "${modeId}" requires write permissions and is forbidden on L0 read-only session "${sessionId}".`,
+        },
+        403,
+      );
+    }
+
+    const updatedSession = ctx.orchestrator.setSessionMode(sessionId, modeId);
+    if (!updatedSession) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+
+    let appliedLive = false;
+    let liveReason: string | undefined;
+    let liveSnapshot = currentSnapshot;
+    const effectivePermission = ctx.orchestrator.getSessionEffectivePermission(sessionId);
+    if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
+      try {
+        const rpcRes = await ctx.nodeBridge.callNodeRpc<SessionSetModeResult>(
+          updatedSession.nodeId,
+          "session.set_mode",
+          {
+            sessionId: updatedSession.id,
+            provider: updatedSession.provider,
+            nativeSessionRef: updatedSession.nativeSessionRef,
+            modeId,
+            permissionLevel: effectivePermission,
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        appliedLive = Boolean(rpcRes?.applied);
+        liveReason = rpcRes?.reason;
+        if (rpcRes?.snapshot) {
+          liveSnapshot = rpcRes.snapshot;
+        }
+      } catch (err) {
+        liveReason = err instanceof Error ? err.message : "rpc_failed";
+      }
+    }
+
+    const broadcasted = ctx.services.nativeCapabilities.recordSnapshot({
+      nodeId: updatedSession.nodeId,
+      sessionId: updatedSession.id,
+      nativeSessionRef: updatedSession.nativeSessionRef ?? undefined,
+      snapshot: {
+        ...liveSnapshot,
+        provider: updatedSession.provider,
+        currentModeId: modeId,
+        updatedAt: Date.now(),
+      },
+    });
+
+    return c.json({
+      ok: true,
+      session: updatedSession,
+      currentModeId: modeId,
+      appliedLive,
+      ...(liveReason ? { reason: liveReason } : {}),
+      snapshot: broadcasted,
+    });
+  });
+
+  app.post("/api/v1/sessions/:id/config-option", async (c) => {
+    const sessionId = c.req.param("id");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    if (session.status === "closed") {
+      return c.json({ error: "SESSION_CLOSED", message: `Session "${sessionId}" is closed` }, 400);
+    }
+    const rawBody = await c.req.json().catch(() => null);
+    const parsed = SessionSetConfigOptionRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "INVALID_REQUEST",
+          message: parsed.error.issues
+            .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const { configId, value } = parsed.data;
+    const currentSnapshot = ctx.services.nativeCapabilities.getSessionSnapshot(session);
+    const matchedOpt = currentSnapshot.extraConfigOptions.find((o) => o.id === configId);
+    if (
+      matchedOpt &&
+      matchedOpt.options.length > 0 &&
+      !matchedOpt.options.some((o) => o.value === value)
+    ) {
+      return c.json(
+        {
+          error: "INVALID_CONFIG_OPTION_VALUE",
+          message: `Value "${value}" is not valid for config option "${configId}". Allowed values: ${matchedOpt.options.map((o) => o.value).join(", ")}`,
+          allowedValues: matchedOpt.options.map((o) => o.value),
+        },
+        400,
+      );
+    }
+
+    const updatedSession = ctx.orchestrator.setSessionConfigOption(sessionId, configId, value);
+    if (!updatedSession) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+
+    let appliedLive = false;
+    let liveReason: string | undefined;
+    let liveSnapshot = currentSnapshot;
+    if (updatedSession.nativeSessionRef && ctx.nodeBridge.isNodeConnected(updatedSession.nodeId)) {
+      try {
+        const rpcRes = await ctx.nodeBridge.callNodeRpc<SessionSetConfigOptionResult>(
+          updatedSession.nodeId,
+          "session.set_config_option",
+          {
+            sessionId: updatedSession.id,
+            provider: updatedSession.provider,
+            nativeSessionRef: updatedSession.nativeSessionRef,
+            configId,
+            value,
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        appliedLive = Boolean(rpcRes?.applied);
+        liveReason = rpcRes?.reason;
+        if (rpcRes?.snapshot) {
+          liveSnapshot = rpcRes.snapshot;
+        }
+      } catch (err) {
+        liveReason = err instanceof Error ? err.message : "rpc_failed";
+      }
+    }
+
+    const updatedExtraOptions = liveSnapshot.extraConfigOptions.map((opt) =>
+      opt.id === configId ? { ...opt, currentValue: value } : opt,
+    );
+    const broadcasted = ctx.services.nativeCapabilities.recordSnapshot({
+      nodeId: updatedSession.nodeId,
+      sessionId: updatedSession.id,
+      nativeSessionRef: updatedSession.nativeSessionRef ?? undefined,
+      snapshot: {
+        ...liveSnapshot,
+        provider: updatedSession.provider,
+        extraConfigOptions: updatedExtraOptions,
+        updatedAt: Date.now(),
+      },
+    });
+
+    return c.json({
+      ok: true,
+      session: updatedSession,
+      configId,
+      value,
+      appliedLive,
+      ...(liveReason ? { reason: liveReason } : {}),
+      snapshot: broadcasted,
+    });
+  });
+
+  app.post("/api/v1/sessions/:id/compact", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const session = ctx.orchestrator.getSession(sessionId);
+      if (!session) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      if (session.status === "closed" || session.rolledOverTo !== null) {
+        return c.json({ error: "SESSION_CLOSED", message: `Session "${sessionId}" is closed` }, 400);
+      }
+      if (isActiveTurnStatus(session.status) || ctx.orchestrator.isSessionBusy(sessionId)) {
+        return c.json(
+          { error: "SESSION_BUSY", message: `Session "${sessionId}" already has an active turn` },
+          409,
+        );
+      }
+      const body = (await c.req.json().catch(() => ({}))) as {
+        cwd?: string;
+        useSandbox?: boolean;
+      };
+      const bot = ctx.orchestrator.getBot(session.botId);
+      const cwd =
+        (typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined) ??
+        ctx.sessionLastCwd.get(sessionId) ??
+        (session.worktreePath?.trim() || undefined) ??
+        (bot?.homeDir?.trim() || undefined) ??
+        ctx.defaultCwd ??
+        process.cwd();
+      const callerId = c.req.header("x-caller-id") ?? "http:compact";
+      const requestId = c.req.header("idempotency-key") ?? `compact_${randomUUID()}`;
+      const receipt = await ctx.services.turnLifecycle.submitTurnWithBriefRefreshAsync({
+        callerId,
+        requestId,
+        sessionId,
+        userPrompt: "/compact",
+        cwd,
+        useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
+      });
+      const safeReceipt = receipt.continuityBrief
+        ? { ...receipt, continuityBrief: redactSecrets(receipt.continuityBrief) }
+        : receipt;
+      return c.json(safeReceipt, 202);
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json(
+          { error: err.code, message: err.message },
+          err.code === "SESSION_BUSY" ? 409 : 400,
+        );
+      }
+      throw err;
+    }
   });
 
   app.post("/api/v1/sessions/:id/fork", async (c) => {

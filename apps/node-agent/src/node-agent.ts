@@ -104,6 +104,8 @@ import {
   RunTurnParamsSchema,
   SessionCancelParamsSchema,
   SessionForkRpcParamsSchema,
+  SessionSetConfigOptionParamsSchema,
+  SessionSetModeParamsSchema,
   SessionSteerParamsSchema,
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
@@ -221,6 +223,10 @@ export interface NodeAgentOptions {
   cliVersionsOptions?: Partial<ProbeLocalCliVersionsOptions>;
   cliUpdateOptions?: Partial<RunLocalCliUpdateOptions>;
   providerQuotaOptions?: Partial<ProbeNodeProviderQuotaOptions>;
+  /** Enable zero-token background native capabilities probing after Hub registration (default true). */
+  probeProvidersOnStartup?: boolean;
+  /** Per-provider timeout in ms for background native capabilities probing (default 12_000). */
+  providerProbeTimeoutMs?: number;
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
@@ -493,6 +499,15 @@ export class NodeAgent {
   >();
   private readonly adapters = new Map<string, AcpProviderAdapter>();
   private readonly activeRuns = new Map<string, ActiveRunState>();
+  /** Maps native ACP session IDs back to Hub session IDs for out-of-band `session.native_meta` forwarding. */
+  private readonly nativeRefToSessionId = new Map<string, string>();
+  /** Providers that have already reported live native capabilities in this NodeAgent lifetime. */
+  private readonly probedNativeProviders = new Set<string>();
+  private readonly probeProvidersOnStartup: boolean;
+  private readonly providerProbeTimeoutMs: number;
+  private probeInFlight = false;
+  private probeAbortController: AbortController | null = null;
+  private probePromise: Promise<void> | null = null;
   /** Bounded offline durable event buffer per run, surviving temporary Hub WS disconnects & restarts. */
   private readonly bufferedRuns = new Map<string, PendingFlushRunState>();
   private nextBufferId = 1;
@@ -566,6 +581,11 @@ export class NodeAgent {
     this.cliVersionsOptions = opts.cliVersionsOptions;
     this.cliUpdateOptions = opts.cliUpdateOptions;
     this.providerQuotaOptions = opts.providerQuotaOptions;
+    this.probeProvidersOnStartup = opts.probeProvidersOnStartup ?? true;
+    this.providerProbeTimeoutMs = Math.max(
+      500,
+      Math.trunc(opts.providerProbeTimeoutMs ?? 12_000),
+    );
     this.browser = opts.browserBridge ?? new BrowserBridge(opts.browserOptions);
     this.desktopCua =
       opts.desktopCuaBridge ??
@@ -647,12 +667,124 @@ export class NodeAgent {
           }));
 
     for (const cfg of opts.providers ?? []) {
-      this.adapters.set(cfg.id, new AcpProviderAdapter(cfg));
+      this.registerProvider(cfg);
     }
   }
 
   public registerProvider(cfg: AcpServerLaunchConfig): void {
-    this.adapters.set(cfg.id, new AcpProviderAdapter(cfg));
+    const adapter = new AcpProviderAdapter(cfg);
+    adapter.setNativeMetaListener(({ nativeSessionRef, snapshot }) => {
+      if (
+        snapshot.availableCommands.length > 0 ||
+        snapshot.availableModes.length > 0 ||
+        snapshot.extraConfigOptions.length > 0
+      ) {
+        this.probedNativeProviders.add(cfg.id);
+      }
+      if (!this.isConnected) return;
+      const mappedSessionId = this.nativeRefToSessionId.get(nativeSessionRef);
+      this.sendJson({
+        jsonrpc: "2.0",
+        priority: "normal",
+        method: "session.native_meta",
+        params: {
+          nodeId: this.identity.nodeId,
+          ...(mappedSessionId ? { sessionId: mappedSessionId } : {}),
+          nativeSessionRef,
+          snapshot,
+        },
+      });
+    });
+    this.adapters.set(cfg.id, adapter);
+  }
+
+  /**
+   * Non-blocking zero-token background probe of registered ACP providers after Hub registration.
+   * Skips providers already probed successfully in this NodeAgent lifetime and aborts cleanly on `stop()`.
+   */
+  public probeProvidersNativeCapabilitiesInBackground(): Promise<void> {
+    if (this.probeInFlight || this.stopped || !this.isConnected) {
+      return this.probePromise ?? Promise.resolve();
+    }
+    const probeAc = new AbortController();
+    this.probeAbortController = probeAc;
+    this.probeInFlight = true;
+
+    const run = (async () => {
+      const probeCwd = this.allowedRoots[0] ?? process.cwd();
+      for (const [providerId, adapter] of [...this.adapters.entries()]) {
+        if (this.stopped || probeAc.signal.aborted || !this.isConnected) {
+          break;
+        }
+        if (this.probedNativeProviders.has(providerId)) {
+          continue;
+        }
+        if (typeof adapter.probeNativeCapabilities !== "function") {
+          continue;
+        }
+        const existingCached =
+          typeof adapter.getCachedNativeCapabilities === "function"
+            ? adapter.getCachedNativeCapabilities()
+            : null;
+        if (
+          existingCached &&
+          (existingCached.availableCommands.length > 0 ||
+            existingCached.availableModes.length > 0 ||
+            existingCached.extraConfigOptions.length > 0)
+        ) {
+          this.probedNativeProviders.add(providerId);
+          continue;
+        }
+
+        const providerAc = new AbortController();
+        const onParentAbort = () => providerAc.abort();
+        probeAc.signal.addEventListener("abort", onParentAbort, { once: true });
+        const timeoutTimer = setTimeout(() => providerAc.abort(), this.providerProbeTimeoutMs);
+        timeoutTimer.unref?.();
+
+        try {
+          const snapshot = await adapter.probeNativeCapabilities({
+            cwd: probeCwd,
+            signal: providerAc.signal,
+          });
+          if (
+            snapshot &&
+            (snapshot.availableCommands.length > 0 ||
+              snapshot.availableModes.length > 0 ||
+              snapshot.extraConfigOptions.length > 0)
+          ) {
+            this.probedNativeProviders.add(providerId);
+            if (this.isConnected && !this.stopped && !probeAc.signal.aborted) {
+              this.sendJson({
+                jsonrpc: "2.0",
+                priority: "normal",
+                method: "session.native_meta",
+                params: {
+                  nodeId: this.identity.nodeId,
+                  snapshot,
+                },
+              });
+            }
+          }
+        } catch {
+          // Non-fatal: unauthenticated or unavailable CLIs fall back cleanly
+        } finally {
+          clearTimeout(timeoutTimer);
+          probeAc.signal.removeEventListener("abort", onParentAbort);
+        }
+      }
+    })().finally(() => {
+      this.probeInFlight = false;
+      if (this.probeAbortController === probeAc) {
+        this.probeAbortController = null;
+      }
+      if (this.probePromise === run) {
+        this.probePromise = null;
+      }
+    });
+
+    this.probePromise = run;
+    return run;
   }
 
   public listProviders(): string[] {
@@ -784,6 +916,7 @@ export class NodeAgent {
 
   public async stop(): Promise<void> {
     this.stopped = true;
+    this.probeAbortController?.abort();
     for (const waiter of this.readyWaiters.splice(0)) {
       waiter.reject(new Error(`NodeAgent ${this.identity.nodeId} stopped before connecting`));
     }
@@ -816,6 +949,9 @@ export class NodeAgent {
       closing.close();
     }
     this.registered = false;
+    if (this.probePromise) {
+      await Promise.race([this.probePromise, new Promise((r) => setTimeout(r, 3000))]);
+    }
     if (completions.length > 0) {
       await Promise.race([
         Promise.allSettled(completions),
@@ -869,6 +1005,26 @@ export class NodeAgent {
       if (msg.id === "register-handshake" && "result" in msg) {
         this.registered = true;
         this.reconnectAttempt = 0;
+        for (const adapter of this.adapters.values()) {
+          const cached =
+            typeof adapter.getCachedNativeCapabilities === "function"
+              ? adapter.getCachedNativeCapabilities()
+              : null;
+          if (cached) {
+            this.sendJson({
+              jsonrpc: "2.0",
+              priority: "normal",
+              method: "session.native_meta",
+              params: {
+                nodeId: this.identity.nodeId,
+                snapshot: cached,
+              },
+            });
+          }
+        }
+        if (this.probeProvidersOnStartup) {
+          void this.probeProvidersNativeCapabilitiesInBackground();
+        }
         // Hub has already processed all buffered events embedded in `node.register` before
         // running `reconcileNodeRuns()`, so remove those acknowledged entries from the buffer.
         this.ackInflightRegisterBufferedEvents();
@@ -1192,6 +1348,7 @@ export class NodeAgent {
       event.type === "text_delta" ||
       event.type === "thinking_delta" ||
       event.type === "step_usage" ||
+      event.type === "native_meta" ||
       (event.type === "acp_extension" && event.ephemeral === true)
     );
   }
@@ -1506,21 +1663,25 @@ export class NodeAgent {
               outboundEvent.type === "text_delta" ||
               outboundEvent.type === "thinking_delta" ||
               outboundEvent.type === "step_usage" ||
+              outboundEvent.type === "native_meta" ||
               (outboundEvent.type === "acp_extension" && outboundEvent.ephemeral === true);
-            const wirePriority: WirePriority = isEphemeralEvent
-              ? "stream"
-              : outboundEvent.type === "done" ||
-                  outboundEvent.type === "error" ||
-                  outboundEvent.type === "plan_update" ||
-                  outboundEvent.type === "subagent_spawn" ||
-                  outboundEvent.type === "subagent_progress" ||
-                  outboundEvent.type === "subagent_done" ||
-                  outboundEvent.type === "subagent_thought" ||
-                  outboundEvent.type === "subagent_message" ||
-                  outboundEvent.type === "acp_extension" ||
-                  outboundEvent.type === "provider_failover"
+            const wirePriority: WirePriority =
+              outboundEvent.type === "native_meta"
                 ? "normal"
-                : "stream";
+                : isEphemeralEvent
+                  ? "stream"
+                  : outboundEvent.type === "done" ||
+                      outboundEvent.type === "error" ||
+                      outboundEvent.type === "plan_update" ||
+                      outboundEvent.type === "subagent_spawn" ||
+                      outboundEvent.type === "subagent_progress" ||
+                      outboundEvent.type === "subagent_done" ||
+                      outboundEvent.type === "subagent_thought" ||
+                      outboundEvent.type === "subagent_message" ||
+                      outboundEvent.type === "acp_extension" ||
+                      outboundEvent.type === "provider_failover"
+                    ? "normal"
+                    : "stream";
             this.emitSessionEvent(
               {
                 sessionId: parsed.sessionId,
@@ -1752,6 +1913,9 @@ export class NodeAgent {
             });
           };
 
+          if (parsed.nativeSessionRef) {
+            this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
+          }
           let initialUsageEvent: UsageEvent | null = null;
           let heldDoneEvent: DoneEvent | null = null;
 
@@ -1765,6 +1929,8 @@ export class NodeAgent {
               ephemeralContext: parsed.ephemeralContext,
               model: parsed.model,
               effort: parsed.effort,
+              ...(parsed.modeId ? { modeId: parsed.modeId } : {}),
+              ...(parsed.extraConfigOptions ? { extraConfigOptions: parsed.extraConfigOptions } : {}),
               nativeSessionRef: parsed.nativeSessionRef,
               permissionLevel: parsed.permissionLevel,
               acpPermissionPolicy: effectiveAcpPolicy,
@@ -1776,7 +1942,9 @@ export class NodeAgent {
               mcpServers: mergedMcpServers,
               signal: abort.signal,
               onEvent: (event) => {
-                if (event.type === "tool_start") {
+                if (event.type === "native_meta" && event.nativeSessionRef) {
+                  this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                } else if (event.type === "tool_start") {
                   thinkingTimer.closeSegment();
                   if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
                     mutatingToolCallIds.add(event.callId);
@@ -1789,6 +1957,9 @@ export class NodeAgent {
                   initialUsageEvent = event;
                   return;
                 } else if (event.type === "done") {
+                  if (event.nativeSessionRef) {
+                    this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                  }
                   const shouldAttemptRecovery =
                     !abort.signal.aborted &&
                     event.finalText.trim().length === 0 &&
@@ -2041,6 +2212,50 @@ export class NodeAgent {
             mcpServers: mergedMcpServers,
           });
           replyOk(forked);
+          return;
+        }
+
+        case "session.set_mode": {
+          const parsed = SessionSetModeParamsSchema.parse(params);
+          this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
+          const adapter = this.adapters.get(parsed.provider);
+          if (!adapter || typeof adapter.setSessionMode !== "function") {
+            replyOk({
+              applied: false,
+              warm: false,
+              reason: `provider_not_configured:${parsed.provider}`,
+            });
+            return;
+          }
+          const result = await adapter.setSessionMode({
+            nativeSessionRef: parsed.nativeSessionRef,
+            modeId: parsed.modeId,
+            permissionLevel: parsed.permissionLevel,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "session.set_config_option": {
+          const parsed = SessionSetConfigOptionParamsSchema.parse(params);
+          this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
+          const adapter = this.adapters.get(parsed.provider);
+          if (!adapter || typeof adapter.setSessionConfigOption !== "function") {
+            replyOk({
+              applied: false,
+              warm: false,
+              configId: parsed.configId,
+              value: parsed.value,
+              reason: `provider_not_configured:${parsed.provider}`,
+            });
+            return;
+          }
+          const result = await adapter.setSessionConfigOption({
+            nativeSessionRef: parsed.nativeSessionRef,
+            configId: parsed.configId,
+            value: parsed.value,
+          });
+          replyOk(result);
           return;
         }
 

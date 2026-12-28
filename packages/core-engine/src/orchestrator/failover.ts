@@ -1284,9 +1284,58 @@ export class FailoverService {
     }
 
     let published: DurableEventBroadcast | null = null;
+    let compactedSessionMetrics: {
+      sessionId: string;
+      rootSessionId: string;
+      runId: string;
+      totalInputTokens: number;
+      totalCachedTokens: number;
+      totalOutputTokens: number;
+      lastTurnInputTokens: number;
+      lastTurnContextTokens: number;
+      peakContextTokens: number;
+      stepCount: number;
+      timestamp: number;
+    } | null = null;
+    const compactedTokensAfter =
+      sanitized.kind === "compaction_update" &&
+      sanitized.status === "completed" &&
+      typeof sanitized.tokensAfter === "number" &&
+      Number.isFinite(sanitized.tokensAfter) &&
+      sanitized.tokensAfter >= 0
+        ? Math.trunc(sanitized.tokensAfter)
+        : null;
+
     this.ctx.coreDb.transaction(() => {
       const locked = this.deps.getSession(params.sessionId);
       if (!locked || params.generation < locked.generation) return;
+      if (compactedTokensAfter !== null) {
+        this.ctx.coreDb.db
+          .prepare(
+            `UPDATE sessions
+             SET last_turn_context_tokens = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(compactedTokensAfter, now, locked.id);
+        const live = this.ctx.liveStepUsageBySession.get(locked.id);
+        if (live) {
+          live.currentContextTokens = compactedTokensAfter;
+          live.updatedAt = now;
+        }
+        compactedSessionMetrics = {
+          sessionId: locked.id,
+          rootSessionId: locked.rootSessionId,
+          runId: params.runId,
+          totalInputTokens: locked.totalInputTokens,
+          totalCachedTokens: locked.totalCachedTokens,
+          totalOutputTokens: locked.totalOutputTokens,
+          lastTurnInputTokens: locked.lastTurnInputTokens,
+          lastTurnContextTokens: compactedTokensAfter,
+          peakContextTokens: locked.peakContextTokens,
+          stepCount: locked.stepCount,
+          timestamp: now,
+        };
+      }
       published = this.ctx.appendEventInTx(
         locked.id,
         locked.turnCount,
@@ -1304,6 +1353,9 @@ export class FailoverService {
       return { accepted: false, persisted: false, ephemeral: false, reason: "stale_generation" };
     }
 
+    if (compactedSessionMetrics) {
+      this.ctx.emitSessionMetricsUpdated(compactedSessionMetrics);
+    }
     this.ctx.eventBus.emitDurable(published);
     return {
       accepted: true,

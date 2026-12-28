@@ -91,6 +91,7 @@ import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js"
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
 import type { HubCliQuotaService } from "./services/cli-quota-service.js";
+import type { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import type {
   EnrichedMemoryConsolidationRun,
   MemoryConsolidationsListResponse,
@@ -1017,6 +1018,7 @@ export interface HubServices {
   mobilePush: MobilePushService;
   relayTunnel: RelayTunnelService;
   cliQuota: HubCliQuotaService;
+  nativeCapabilities: HubNativeCapabilitiesService;
 }
 
 /**

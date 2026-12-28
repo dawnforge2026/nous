@@ -164,6 +164,7 @@ export class TurnService {
    * hook outside the SQLite transaction whenever a rollover is about to occur.
    */
   public async submitTurnAsync(params: SubmitTurnParams): Promise<SubmitTurnResult> {
+    const isNativeCompactTurn = /^\/compact(?:\s|$)/i.test(params.userPrompt.trimStart());
     let precomputedContinuityBrief = params.precomputedContinuityBrief;
     if (!precomputedContinuityBrief && this.ctx.options.generateContinuityBrief) {
       const initialSess = this.deps.getSession(params.sessionId);
@@ -181,7 +182,7 @@ export class TurnService {
           precomputedContinuityBrief = await this.deps.prepareContinuityBrief(initialSess.id, {
             reason: "budget_new_root",
           });
-        } else if (!budgetExceeded) {
+        } else if (!budgetExceeded && !isNativeCompactTurn) {
           const rollover = this.deps.assessRollover(initialSess.id);
           if (rollover.level === "hard_rollover") {
             precomputedContinuityBrief = await this.deps.prepareContinuityBrief(initialSess.id, {
@@ -373,7 +374,7 @@ export class TurnService {
           nextUserPrompt: params.userPrompt,
         });
         handoffInjected = true;
-      } else {
+      } else if (!/^\/compact(?:\s|$)/i.test(params.userPrompt.trimStart())) {
         const rollover = this.deps.assessRollover(initialSess.id);
         if (rollover.level === "soft_warn" && !hasActiveRun) {
           published.push(

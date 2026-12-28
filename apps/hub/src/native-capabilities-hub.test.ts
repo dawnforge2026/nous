@@ -1,0 +1,469 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import { classifyNativeSlashCommand, type ProviderNativeCapabilitiesSnapshot } from "@nous/protocol";
+import { generateEd25519KeyPair, signChallenge } from "./auth.js";
+import { HubServer } from "./hub-server.js";
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+});
+
+async function connectMockNode(opts: {
+  wsUrl: string;
+  nodeId: string;
+  keyPair?: { publicKeyPem: string; privateKeyPem: string };
+  onRpc: (method: string, params: unknown) => unknown | Promise<unknown>;
+}): Promise<{ ws: WebSocket; sendNotification: (method: string, params: unknown) => void; close: () => Promise<void> }> {
+  const { publicKeyPem, privateKeyPem } = opts.keyPair ?? generateEd25519KeyPair();
+
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(opts.wsUrl);
+    let registered = false;
+
+    ws.on("message", async (raw) => {
+      const frame = JSON.parse(raw.toString()) as {
+        id?: string | number;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+
+      if (frame.method === "node.challenge") {
+        const nonce = String(frame.params?.nonce ?? "");
+        const sig = signChallenge(nonce, opts.nodeId, privateKeyPem);
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: "reg-1",
+            method: "node.register",
+            params: {
+              nodeId: opts.nodeId,
+              name: opts.nodeId,
+              platform: "linux",
+              arch: "x64",
+              publicKey: publicKeyPem,
+              capabilities: {
+                acpProviders: ["agy-acp", "claude-acp"],
+                osSandbox: "none",
+                cow: "none",
+                herdrCore: false,
+                agentBrowser: false,
+              },
+              allowedRoots: ["/tmp"],
+              readOnlyRoots: [],
+              activeRuns: [],
+              challengeSignature: sig,
+            },
+          }),
+        );
+        return;
+      }
+
+      if (frame.id === "reg-1" && !registered) {
+        registered = true;
+        resolve({
+          ws,
+          sendNotification: (method: string, params: unknown) => {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", priority: "normal", method, params }));
+          },
+          close: () =>
+            new Promise<void>((r) => {
+              if (ws.readyState === WebSocket.CLOSED) return r();
+              ws.once("close", () => r());
+              ws.terminate();
+            }),
+        });
+        return;
+      }
+
+      if (frame.method && frame.id !== undefined) {
+        try {
+          const result = await opts.onRpc(frame.method, frame.params);
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }));
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+            }),
+          );
+        }
+      }
+    });
+
+    ws.on("error", reject);
+  });
+}
+
+describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash Block & Compact", () => {
+  it("serves native capabilities, enforces L0 mode guard, blocks Tier 4 slash commands, forwards RPCs & triggers /compact", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-hub-native-cap-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "test-hub-token",
+      outboxPollMs: 50,
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const node = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-native",
+      onRpc: (method, params) => {
+        const p = (params ?? {}) as Record<string, unknown>;
+        rpcCalls.push({ method, params: p });
+        if (method === "session.set_mode") {
+          return { applied: true, warm: true, currentModeId: p.modeId };
+        }
+        if (method === "session.set_config_option") {
+          return { applied: true, warm: true, configId: p.configId, value: p.value };
+        }
+        if (method === "session.run_turn") {
+          return { accepted: true, runId: p.runId };
+        }
+        return {};
+      },
+    });
+    cleanups.push(async () => {
+      await node.close();
+    });
+
+    // Create an L1 bot + session and an L0 bot + session
+    const l1Bot = hub.orchestrator.createBot({
+      name: "l1-dev",
+      defaultNodeId: "node-native",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-2.5-pro",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const l0Bot = hub.orchestrator.createBot({
+      name: "l0-reader",
+      defaultNodeId: "node-native",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-2.5-pro",
+      permissionPolicy: "L0",
+      homeDir: dir,
+    });
+    const l1Sess = hub.orchestrator.createSession({ botId: l1Bot.id });
+    const l0Sess = hub.orchestrator.createSession({ botId: l0Bot.id });
+    // Bind nativeSessionRef so Hub attempts live RPC on mode/config change
+    hub.coreDb.db
+      .prepare("UPDATE sessions SET native_session_ref = ? WHERE id = ?")
+      .run("native_l1_ref", l1Sess.id);
+
+    // Subscribe to /ws/ui before node pushes native_meta
+    const uiEvents: Array<{ kind?: string; sessionId?: string; payload?: Record<string, unknown> }> = [];
+    const uiWs = new WebSocket(`${hub.baseUrl.replace("http://", "ws://")}/ws/ui?token=test-hub-token`);
+    uiWs.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString()) as { scope?: string; event?: { kind?: string; sessionId?: string; payload?: Record<string, unknown> } };
+      if (msg.event) uiEvents.push(msg.event);
+    });
+    await new Promise<void>((r) => uiWs.once("open", () => r()));
+    cleanups.push(
+      () =>
+        new Promise<void>((r) => {
+          if (uiWs.readyState === WebSocket.CLOSED) return r();
+          uiWs.once("close", () => r());
+          uiWs.terminate();
+        }),
+    );
+
+    const snapshot: ProviderNativeCapabilitiesSnapshot = {
+      provider: "agy-acp",
+      source: "live",
+      availableCommands: [
+        classifyNativeSlashCommand({ name: "compact", description: "Compact context" }),
+        classifyNativeSlashCommand({ name: "plan", description: "Plan mode" }),
+        classifyNativeSlashCommand({ name: "goal", description: "Goal loop", inputHint: "<obj>" }),
+        classifyNativeSlashCommand({ name: "logout", description: "Sign out" }),
+      ],
+      availableModes: [
+        { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+        { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+        { id: "accept-edits", name: "Accept Edits", semantic: "accept_edits", requiresWritePermission: true },
+        { id: "auto", name: "Auto", semantic: "auto", requiresWritePermission: true },
+        { id: "bypassPermissions", name: "Bypass", semantic: "bypass", requiresWritePermission: true },
+      ],
+      currentModeId: "default",
+      extraConfigOptions: [
+        {
+          id: "fast",
+          name: "Fast Mode",
+          type: "select",
+          currentValue: "off",
+          options: [
+            { value: "off", name: "Off" },
+            { value: "on", name: "On" },
+          ],
+        },
+      ],
+      supportsCompact: true,
+      updatedAt: Date.now(),
+    };
+
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-native",
+      sessionId: l1Sess.id,
+      nativeSessionRef: "native_l1_ref",
+      snapshot,
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    const headers = {
+      authorization: "Bearer test-hub-token",
+      "content-type": "application/json",
+    };
+
+    // 1. GET /api/v1/sessions/:id/native-capabilities works for both l1Sess and provider-cached l0Sess
+    const capRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l1Sess.id}/native-capabilities`, { headers });
+    expect(capRes.status).toBe(200);
+    const capBody = (await capRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(capBody.supportsCompact).toBe(true);
+    expect(capBody.availableCommands.map((c) => c.name)).toContain("compact");
+    expect(capBody.availableModes.map((m) => m.id)).toContain("accept-edits");
+
+    const l0CapRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l0Sess.id}/native-capabilities`, { headers });
+    expect(l0CapRes.status).toBe(200);
+    const l0CapBody = (await l0CapRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(l0CapBody.availableCommands.map((c) => c.name)).toContain("compact");
+
+    // 2. L0 Mode Guard rejects accept-edits / auto / bypassPermissions with 403, allows plan
+    for (const forbiddenMode of ["accept-edits", "auto", "bypassPermissions"]) {
+      const res = await fetch(`${hub.baseUrl}/api/v1/sessions/${l0Sess.id}/mode`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ modeId: forbiddenMode }),
+      });
+      expect(res.status).toBe(403);
+      const errBody = (await res.json()) as { error: string };
+      expect(errBody.error).toBe("L0_MODE_FORBIDDEN");
+    }
+    const l0PlanRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l0Sess.id}/mode`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ modeId: "plan" }),
+    });
+    expect(l0PlanRes.status).toBe(200);
+
+    // 3. L1 mode switch persists & calls session.set_mode RPC
+    const modeRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l1Sess.id}/mode`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ modeId: "accept-edits" }),
+    });
+    expect(modeRes.status).toBe(200);
+    const modeBody = (await modeRes.json()) as { ok: boolean; appliedLive: boolean; currentModeId: string };
+    expect(modeBody.ok).toBe(true);
+    expect(modeBody.appliedLive).toBe(true);
+    expect(modeBody.currentModeId).toBe("accept-edits");
+    expect(rpcCalls.some((c) => c.method === "session.set_mode" && c.params.modeId === "accept-edits")).toBe(true);
+
+    // 4. Config option switch persists & calls session.set_config_option RPC
+    const cfgRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l1Sess.id}/config-option`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ configId: "fast", value: "on" }),
+    });
+    expect(cfgRes.status).toBe(200);
+    const cfgBody = (await cfgRes.json()) as { ok: boolean; appliedLive: boolean };
+    expect(cfgBody.ok).toBe(true);
+    expect(cfgBody.appliedLive).toBe(true);
+    expect(
+      rpcCalls.some(
+        (c) =>
+          c.method === "session.set_config_option" &&
+          c.params.configId === "fast" &&
+          c.params.value === "on",
+      ),
+    ).toBe(true);
+
+    // 5. Tier 4 Blocked Slash Guard blocks /logout and /remote-control with 400 NATIVE_SLASH_BLOCKED
+    for (const blockedPrompt of ["/logout", "/remote-control enable", "/plugin list"]) {
+      const turnRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l1Sess.id}/turns`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ userPrompt: blockedPrompt, cwd: dir }),
+      });
+      expect(turnRes.status).toBe(400);
+      const errBody = (await turnRes.json()) as { error: string };
+      expect(errBody.error).toBe("NATIVE_SLASH_BLOCKED");
+    }
+
+    // 6. POST /api/v1/sessions/:id/compact dispatches `/compact` turn (202) and propagates modeId + extraConfigOptions
+    const compactRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l1Sess.id}/compact`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cwd: dir }),
+    });
+    expect(compactRes.status).toBe(202);
+
+    // Wait briefly for outbox worker to dispatch `session.run_turn`
+    await new Promise((r) => setTimeout(r, 200));
+    const runTurnCall = rpcCalls.find((c) => c.method === "session.run_turn");
+    expect(runTurnCall).toBeDefined();
+    expect(runTurnCall?.params.userPrompt).toBe("/compact");
+    expect(runTurnCall?.params.modeId).toBe("accept-edits");
+    expect(runTurnCall?.params.extraConfigOptions).toEqual({ fast: "on" });
+
+    // Second /compact while session is running returns 409 SESSION_BUSY
+    const compactBusyRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${l1Sess.id}/compact`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ cwd: dir }),
+    });
+    expect(compactBusyRes.status).toBe(409);
+
+    // Verify UI WS received session_native_meta broadcasts
+    expect(uiEvents.some((e) => e.kind === "session_native_meta")).toBe(true);
+  });
+
+  it("serves static fallback catalog (source: 'fallback') for cold standard providers and immediately supersedes with live data (source: 'live')", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-hub-native-fallback-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "fallback-token",
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const coldKeyPair = generateEd25519KeyPair();
+    hub.orchestrator.upsertNode({
+      id: "node-cold",
+      name: "Cold Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: coldKeyPair.publicKeyPem,
+      capabilities: {
+        acpProviders: ["claude-acp", "codex-acp", "custom-acp"],
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      allowedRoots: [dir],
+    });
+
+    const claudeBot = hub.orchestrator.createBot({
+      name: "claude-cold-bot",
+      defaultNodeId: "node-cold",
+      defaultProvider: "claude-acp",
+      defaultModel: "claude-opus-4-6",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const customBot = hub.orchestrator.createBot({
+      name: "custom-cold-bot",
+      defaultNodeId: "node-cold",
+      defaultProvider: "custom-acp",
+      defaultModel: "custom-1",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const claudeSess = hub.orchestrator.createSession({ botId: claudeBot.id });
+    const customSess = hub.orchestrator.createSession({ botId: customBot.id });
+
+    // Persist session-level overrides before live data arrives
+    hub.orchestrator.setSessionMode(claudeSess.id, "plan");
+    hub.orchestrator.setSessionConfigOption(claudeSess.id, "fast", "on");
+
+    const headers = {
+      authorization: "Bearer fallback-token",
+      "content-type": "application/json",
+    };
+
+    // Cold claude-acp session receives source="fallback" with built-in commands/modes/extraConfigOptions + persisted overrides
+    const coldRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${claudeSess.id}/native-capabilities`,
+      { headers },
+    );
+    expect(coldRes.status).toBe(200);
+    const coldSnap = (await coldRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(coldSnap.source).toBe("fallback");
+    expect(coldSnap.supportsCompact).toBe(true);
+    expect(coldSnap.currentModeId).toBe("plan");
+    expect(coldSnap.availableCommands.map((c) => c.name)).toContain("code-review");
+    expect(coldSnap.availableCommands.map((c) => c.name)).toContain("recap");
+    expect(coldSnap.extraConfigOptions.find((o) => o.id === "fast")?.currentValue).toBe("on");
+    expect(coldSnap.extraConfigOptions.find((o) => o.id === "ultracode")?.currentValue).toBe("off");
+
+    // Cold unknown custom provider returns empty fallback cleanly
+    const customRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${customSess.id}/native-capabilities`,
+      { headers },
+    );
+    expect(customRes.status).toBe(200);
+    const customSnap = (await customRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(customSnap.source).toBe("fallback");
+    expect(customSnap.availableCommands).toEqual([]);
+    expect(customSnap.availableModes).toEqual([]);
+
+    // Connect node and push live snapshot -> completely supersedes fallback with source="live"
+    const node = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-cold",
+      keyPair: coldKeyPair,
+      onRpc: () => ({}),
+    });
+    cleanups.push(async () => {
+      await node.close();
+    });
+
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-cold",
+      snapshot: {
+        provider: "claude-acp",
+        source: "live",
+        availableCommands: [
+          classifyNativeSlashCommand({ name: "compact", description: "Live compact" }),
+          classifyNativeSlashCommand({ name: "custom-live-cmd", description: "Live user cmd (user)" }),
+        ],
+        availableModes: [
+          { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+          { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+        ],
+        currentModeId: "default",
+        extraConfigOptions: [],
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    const liveRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${claudeSess.id}/native-capabilities`,
+      { headers },
+    );
+    expect(liveRes.status).toBe(200);
+    const liveSnap = (await liveRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(liveSnap.source).toBe("live");
+    expect(liveSnap.availableCommands.map((c) => c.name)).toEqual(["compact", "custom-live-cmd"]);
+    // Persisted session mode still reflected cleanly
+    expect(liveSnap.currentModeId).toBe("plan");
+  });
+});

@@ -15,6 +15,7 @@ import {
   isNativeSubagentSpawnTool,
   isNousHubMcpServerName,
   isToolCallMutating,
+  isWriteCapableModeId,
   normalizeSubagentErrorToolName,
   parseSubagentCallId,
   type AcpExtensionEventPayload,
@@ -24,12 +25,17 @@ import {
   type CanonicalTurnEvent,
   type EffortLevel,
   type McpServerConfig,
+  type NativeMetaEvent,
   type PermissionLevel,
   type PlanEntry,
   type PlanEntryPriority,
   type PlanEntryStatus,
   type PlanUpdateEvent,
   type ProviderCapabilities,
+  type ProviderMode,
+  type ProviderNativeCapabilitiesSnapshot,
+  type ProviderSlashCommand,
+  type SessionNativeGoalState,
   type StepUsageEvent,
   type SubagentErrorGroup,
   type SubagentUsageMetrics,
@@ -41,6 +47,15 @@ import {
   extractAcpExtensionNotification,
   redactExtensionString,
 } from "./acp-extensions.js";
+import {
+  assemblePromptTextBlocks,
+  buildNativeCapabilitiesSnapshot,
+  extractAvailableCommandsFromAcp,
+  extractExtraConfigOptionsFromAcp,
+  extractGoalStateFromUpdate,
+  extractModesFromAcp,
+  isModeConfigOption,
+} from "./native-capabilities.js";
 import {
   canUseNativeAcpFork,
   executeAcpNativeFork,
@@ -113,6 +128,10 @@ export interface AcpRunTurnOptions {
   ephemeralContext?: string;
   model?: string;
   effort?: EffortLevel;
+  /** Optional persisted native ACP mode ID to apply on turn start (guarded against write modes on L0). */
+  modeId?: string;
+  /** Optional persisted extra ACP config options (e.g. `{ fast: "on" }`) to apply on turn start. */
+  extraConfigOptions?: Record<string, string>;
   nativeSessionRef?: string;
   /** Turn permission level (`L0` | `L1` | `L2`) used to isolate warm ACP pools and hard-block CLI bypass for `L0`. */
   permissionLevel?: PermissionLevel;
@@ -155,6 +174,8 @@ export interface AcpTurnResult {
   usage?: AcpUsageMetrics;
   /** Number of conservatively mutating tool calls observed during this turn (Zero-Mutation Gate). */
   mutatingToolCalls?: number;
+  /** Latest normalized provider native capabilities snapshot (commands, modes, extraConfigOptions, goalState). */
+  nativeCapabilities?: ProviderNativeCapabilitiesSnapshot;
 }
 
 export interface AcpSteerResult {
@@ -266,6 +287,7 @@ interface WarmProcessEntry {
   conn: acp.ClientConnection;
   capabilities: ProviderCapabilities;
   supportsNativeSystemPrompt: boolean;
+  supportsAgyMetaSystemPrompt: boolean;
   supportsSessionResumeMethod: boolean;
   supportsSessionLoadMethod: boolean;
   supportsSessionForkMethod: boolean;
@@ -274,7 +296,20 @@ interface WarmProcessEntry {
   knownSessions: Set<string>;
   sessionHubMcpUrls: Map<string, string>;
   sessionConfigOptions: Map<string, acp.SessionConfigOption[]>;
+  sessionModes: Map<
+    string,
+    {
+      availableModes: ProviderMode[];
+      currentModeId: string | null;
+      modeConfigOptionId: string | null;
+      hasExplicitModes: boolean;
+    }
+  >;
+  sessionAvailableCommands: Map<string, ProviderSlashCommand[]>;
+  sessionGoalState: Map<string, SessionNativeGoalState | null>;
   appliedOptions: Map<string, { model?: string; effort?: string }>;
+  appliedModes: Map<string, string>;
+  appliedExtraConfigOptions: Map<string, Record<string, string>>;
   systemPromptAppliedSessions: Set<string>;
   activeTurnsBySession: Map<string, ActiveTurnContext>;
   inFlightCount: number;
@@ -2850,11 +2885,12 @@ export function extractPlanUpdateFromToolCall(tool: {
  * `resource_link` blocks for non-image files or non-image-capable agents.
  */
 async function buildPromptContentBlocks(
-  effectivePrompt: string,
+  textBlocks: string | readonly string[],
   artifacts: ArtifactRef[] | undefined,
   supportsImagePrompt: boolean,
 ): Promise<acp.ContentBlock[]> {
-  const blocks: acp.ContentBlock[] = [{ type: "text", text: effectivePrompt }];
+  const texts = typeof textBlocks === "string" ? [textBlocks] : [...textBlocks];
+  const blocks: acp.ContentBlock[] = texts.map((text) => ({ type: "text", text }));
   if (!artifacts || artifacts.length === 0) return blocks;
 
   for (const art of artifacts) {
@@ -2945,6 +2981,13 @@ export class AcpProviderAdapter {
     string,
     { entry: WarmProcessEntry; sessionId: string; turn: ActiveTurnContext }
   >();
+  private readonly activeProbes = new Set<AbortController>();
+  private nativeMetaListener?: (info: {
+    provider: string;
+    nativeSessionRef: string;
+    snapshot: ProviderNativeCapabilitiesSnapshot;
+  }) => void;
+  private latestProviderSnapshot: ProviderNativeCapabilitiesSnapshot | null = null;
 
   constructor(private readonly config: AcpServerLaunchConfig) {
     this.initTimeoutMs = config.initializeTimeoutMs ?? 35_000;
@@ -2974,6 +3017,453 @@ export class AcpProviderAdapter {
 
   public get warmProcessCount(): number {
     return this.pool.size;
+  }
+
+  public setNativeMetaListener(
+    listener:
+      | ((info: {
+          provider: string;
+          nativeSessionRef: string;
+          snapshot: ProviderNativeCapabilitiesSnapshot;
+        }) => void)
+      | undefined,
+  ): void {
+    this.nativeMetaListener = listener;
+  }
+
+  public getCachedNativeCapabilities(): ProviderNativeCapabilitiesSnapshot | null {
+    return this.latestProviderSnapshot ? { ...this.latestProviderSnapshot } : null;
+  }
+
+  public getSessionNativeCapabilities(
+    nativeSessionRef: string,
+  ): ProviderNativeCapabilitiesSnapshot | null {
+    const entry = this.findWarmEntryForSession(nativeSessionRef);
+    if (!entry) return null;
+    return this.buildSessionNativeSnapshot(entry, nativeSessionRef);
+  }
+
+  /**
+   * Zero-token, non-destructive read-only background probe that runs `initialize` + `session/new`
+   * (with `mcpServers: []` and NEVER sends `session/prompt`) in an isolated ephemeral ACP subprocess
+   * to capture `availableCommands`, `availableModes`, `currentModeId`, and `extraConfigOptions`.
+   *
+   * On any error, timeout, auth failure, or abort, returns `null` without poisoning the warm pool
+   * or leaking child processes.
+   */
+  public async probeNativeCapabilities(opts?: {
+    cwd?: string;
+    waitForCommandsMs?: number;
+    signal?: AbortSignal;
+  }): Promise<ProviderNativeCapabilitiesSnapshot | null> {
+    if (opts?.signal?.aborted) return null;
+
+    const probeCwd = resolve(opts?.cwd ?? process.cwd());
+    const waitForCommandsMs = Math.max(
+      0,
+      Math.min(10_000, Math.trunc(opts?.waitForCommandsMs ?? 1_500)),
+    );
+    const probeAc = new AbortController();
+    this.activeProbes.add(probeAc);
+
+    const onExternalAbort = () => probeAc.abort();
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        this.activeProbes.delete(probeAc);
+        return null;
+      }
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const spawnArgs = resolveEffectiveSpawnArgs(this.config, "L0", "strict_ask", undefined, {
+      ignoreMissingReadDirs: true,
+    });
+    const cleanEnv = sanitizeAgentEnv(process.env, {
+      allowlistKeys: this.config.allowlistEnvKeys,
+      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+    });
+
+    let child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+    let conn: acp.ClientConnection | null = null;
+    let childClosed: Promise<void> = Promise.resolve();
+
+    try {
+      child = spawn(this.config.command, spawnArgs, {
+        cwd: probeCwd,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+        env: cleanEnv,
+      });
+
+      let spawnError: Error | null = null;
+      let rejectOnSpawnError: ((err: Error) => void) | undefined;
+      const spawnErrorPromise = new Promise<never>((_, reject) => {
+        rejectOnSpawnError = reject;
+      });
+      spawnErrorPromise.catch(() => undefined);
+
+      childClosed = new Promise<void>((resolveClosed) => {
+        if (!child || child.exitCode !== null || child.signalCode !== null) {
+          resolveClosed();
+        } else {
+          child.once("close", () => resolveClosed());
+        }
+      });
+
+      child.on("error", (err) => {
+        spawnError = err instanceof Error ? err : new Error(String(err));
+        rejectOnSpawnError?.(spawnError);
+      });
+      child.stdin.on("error", () => undefined);
+      child.stdout.on("error", () => undefined);
+      child.stderr.on("error", () => undefined);
+      child.stderr.resume();
+
+      const stream = acp.ndJsonStream(
+        Writable.toWeb(child.stdin),
+        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+      );
+
+      let probeSessionId: string | null = null;
+      let capturedCommands: ProviderSlashCommand[] = [];
+      let capturedConfigOptions: acp.SessionConfigOption[] = [];
+      let capturedModes: ProviderMode[] = [];
+      let capturedCurrentModeId: string | null = null;
+      let capturedGoalState: SessionNativeGoalState | null | undefined;
+      let commandsArrived = false;
+      let resolveCommandsArrived: (() => void) | undefined;
+      const commandsArrivedPromise = new Promise<void>((resolveWait) => {
+        resolveCommandsArrived = resolveWait;
+      });
+
+      const clientApp = acp
+        .client({ name: "nous-node-agent-probe" })
+        .onRequest(acp.methods.client.session.requestPermission, async () => ({
+          outcome: { outcome: "cancelled" as const },
+        }))
+        .onNotification(acp.methods.client.session.update, async (ctx) => {
+          const { sessionId, update: u } = ctx.params;
+          if (probeSessionId && sessionId !== probeSessionId) return;
+          const rawUpdate = u as unknown as Record<string, unknown>;
+          if (u.sessionUpdate === "available_commands_update") {
+            const extracted = extractAvailableCommandsFromAcp(rawUpdate.availableCommands);
+            capturedCommands = extracted;
+            commandsArrived = true;
+            resolveCommandsArrived?.();
+            return;
+          }
+          if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
+            capturedConfigOptions = u.configOptions;
+            const extractedModes = extractModesFromAcp({ configOptions: u.configOptions });
+            if (extractedModes.availableModes.length > 0 && capturedModes.length === 0) {
+              capturedModes = extractedModes.availableModes;
+            }
+            if (extractedModes.currentModeId) {
+              capturedCurrentModeId = extractedModes.currentModeId;
+            }
+            return;
+          }
+          if (u.sessionUpdate === "current_mode_update") {
+            if (typeof rawUpdate.currentModeId === "string" && rawUpdate.currentModeId.trim()) {
+              capturedCurrentModeId = rawUpdate.currentModeId.trim();
+            }
+            return;
+          }
+          const goalState = extractGoalStateFromUpdate(rawUpdate);
+          if (goalState) {
+            capturedGoalState = goalState;
+          }
+        });
+
+      conn = clientApp.connect(stream);
+
+      if (spawnError || probeAc.signal.aborted) {
+        return null;
+      }
+
+      const initPromise = this.requestWithTimeoutAndAbort(
+        conn.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            plan: {},
+          },
+          clientInfo: { name: "nous-node-agent", version: "0.9.0" },
+        }),
+        {
+          label: "probe/initialize",
+          timeoutMs: Math.min(this.initTimeoutMs, 15_000),
+          signal: probeAc.signal,
+        },
+      );
+      initPromise.catch(() => undefined);
+      const init = await Promise.race([initPromise, spawnErrorPromise]);
+
+      if (probeAc.signal.aborted) return null;
+
+      const caps = init.agentCapabilities as Record<string, unknown> | undefined;
+      const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
+      const supportsSessionClose = Boolean(sessCaps?.close);
+
+      const newSessionPromise = this.requestWithTimeoutAndAbort(
+        conn.agent.request(acp.methods.agent.session.new, {
+          cwd: probeCwd,
+          mcpServers: [],
+        } as acp.NewSessionRequest),
+        {
+          label: "probe/session/new",
+          timeoutMs: Math.min(this.setupRpcTimeoutMs, 15_000),
+          signal: probeAc.signal,
+        },
+      );
+      newSessionPromise.catch(() => undefined);
+      const created = await Promise.race([newSessionPromise, spawnErrorPromise]);
+      probeSessionId = created.sessionId;
+
+      const createdRec = created as unknown as Record<string, unknown>;
+      if (Array.isArray(createdRec.configOptions)) {
+        capturedConfigOptions = createdRec.configOptions as acp.SessionConfigOption[];
+      }
+      const extractedFromNew = extractModesFromAcp({
+        modes: createdRec.modes,
+        configOptions: capturedConfigOptions,
+      });
+      if (extractedFromNew.availableModes.length > 0) {
+        capturedModes = extractedFromNew.availableModes;
+      }
+      if (extractedFromNew.currentModeId) {
+        capturedCurrentModeId = extractedFromNew.currentModeId;
+      }
+      if (Array.isArray(createdRec.availableCommands) && createdRec.availableCommands.length > 0) {
+        capturedCommands = extractAvailableCommandsFromAcp(createdRec.availableCommands);
+        commandsArrived = true;
+      }
+
+      if (!commandsArrived && waitForCommandsMs > 0 && !probeAc.signal.aborted) {
+        let waitTimer: NodeJS.Timeout | undefined;
+        let onWaitAbort: (() => void) | undefined;
+        try {
+          await Promise.race([
+            commandsArrivedPromise,
+            new Promise<void>((r) => {
+              waitTimer = setTimeout(r, waitForCommandsMs);
+              waitTimer.unref?.();
+            }),
+            new Promise<void>((r) => {
+              onWaitAbort = () => r();
+              probeAc.signal.addEventListener("abort", onWaitAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          if (waitTimer) clearTimeout(waitTimer);
+          if (onWaitAbort) probeAc.signal.removeEventListener("abort", onWaitAbort);
+        }
+      }
+
+      if (probeAc.signal.aborted) return null;
+
+      if (supportsSessionClose && probeSessionId) {
+        try {
+          await this.requestWithTimeoutAndAbort(
+            conn.agent.request(acp.methods.agent.session.close, {
+              sessionId: probeSessionId,
+            }),
+            { label: "probe/session/close", timeoutMs: 2_000, signal: probeAc.signal },
+          );
+        } catch {
+          // Best-effort close; ignore errors
+        }
+      }
+
+      const extraConfigOptions = extractExtraConfigOptionsFromAcp(capturedConfigOptions);
+      const snapshot = buildNativeCapabilitiesSnapshot({
+        provider: this.config.id,
+        source: "live",
+        availableCommands: capturedCommands,
+        availableModes: capturedModes,
+        currentModeId: capturedCurrentModeId,
+        extraConfigOptions,
+        ...(capturedGoalState !== undefined ? { goalState: capturedGoalState } : {}),
+      });
+
+      if (
+        snapshot.availableCommands.length > 0 ||
+        snapshot.availableModes.length > 0 ||
+        snapshot.extraConfigOptions.length > 0
+      ) {
+        this.latestProviderSnapshot = snapshot;
+      }
+
+      return snapshot;
+    } catch {
+      return null;
+    } finally {
+      this.activeProbes.delete(probeAc);
+      if (opts?.signal) {
+        opts.signal.removeEventListener("abort", onExternalAbort);
+      }
+      try {
+        conn?.close();
+      } catch {
+        // ignore
+      }
+      if (child) {
+        try {
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+        } catch {
+          // ignore
+        }
+        if (child.pid) {
+          await killProcessTree(child.pid, 500).catch(() => undefined);
+        }
+        await Promise.race([childClosed, new Promise<void>((r) => setTimeout(r, 2_000))]);
+      }
+    }
+  }
+
+  private findWarmEntryForSession(nativeSessionRef: string): WarmProcessEntry | null {
+    const trimmed = nativeSessionRef.trim();
+    if (!trimmed) return null;
+    for (const entry of this.pool.values()) {
+      if (entry.alive && entry.knownSessions.has(trimmed)) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Applies a native ACP mode switch on a live warm session (`session/set_mode` with graceful
+   * fallback to `session/setConfigOption` when the provider exposes mode via `configOptions`).
+   */
+  public async setSessionMode(opts: {
+    nativeSessionRef: string;
+    modeId: string;
+    permissionLevel?: PermissionLevel;
+    signal?: AbortSignal;
+  }): Promise<{
+    applied: boolean;
+    warm: boolean;
+    currentModeId?: string | null;
+    snapshot?: ProviderNativeCapabilitiesSnapshot;
+    reason?: string;
+  }> {
+    const entry = this.findWarmEntryForSession(opts.nativeSessionRef);
+    if (!entry) {
+      return { applied: false, warm: false, reason: "session_not_warm" };
+    }
+    const modeInfo = entry.sessionModes.get(opts.nativeSessionRef);
+    if (
+      opts.permissionLevel === "L0" &&
+      isWriteCapableModeId(opts.modeId, modeInfo?.availableModes)
+    ) {
+      return {
+        applied: false,
+        warm: true,
+        currentModeId: modeInfo?.currentModeId ?? null,
+        snapshot: this.buildSessionNativeSnapshot(entry, opts.nativeSessionRef),
+        reason: "l0_write_mode_forbidden",
+      };
+    }
+
+    const applied = await this.applyModeOnEntry(
+      entry,
+      opts.nativeSessionRef,
+      opts.modeId,
+      opts.signal,
+    );
+    const snapshot = this.buildSessionNativeSnapshot(entry, opts.nativeSessionRef);
+    if (applied) {
+      this.emitNativeMetaSnapshot(entry, opts.nativeSessionRef, snapshot);
+    }
+    return {
+      applied,
+      warm: true,
+      currentModeId: snapshot.currentModeId ?? null,
+      snapshot,
+      ...(applied ? {} : { reason: "mode_switch_rejected" }),
+    };
+  }
+
+  /**
+   * Applies a provider-specific ACP config option override on a live warm session.
+   */
+  public async setSessionConfigOption(opts: {
+    nativeSessionRef: string;
+    configId: string;
+    value: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    applied: boolean;
+    warm: boolean;
+    configId: string;
+    value: string;
+    snapshot?: ProviderNativeCapabilitiesSnapshot;
+    reason?: string;
+  }> {
+    const entry = this.findWarmEntryForSession(opts.nativeSessionRef);
+    if (!entry) {
+      return {
+        applied: false,
+        warm: false,
+        configId: opts.configId,
+        value: opts.value,
+        reason: "session_not_warm",
+      };
+    }
+    const options = entry.sessionConfigOptions.get(opts.nativeSessionRef) ?? [];
+    const targetOpt = options.find((o) => String(o.id ?? "") === opts.configId);
+    const mappedVal = this.resolveSelectOptionValue(targetOpt, opts.value);
+
+    try {
+      const resp = await this.requestWithTimeoutAndAbort(
+        entry.conn.agent.request(acp.methods.agent.session.setConfigOption, {
+          sessionId: opts.nativeSessionRef,
+          configId: opts.configId,
+          value: mappedVal,
+        }),
+        { label: "session/setConfigOption", signal: opts.signal },
+      );
+      if (resp?.configOptions) {
+        this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp.configOptions);
+      } else {
+        // Optimistically update recorded extra option currentValue if server returns empty response
+        const updated = options.map((o) =>
+          String(o.id ?? "") === opts.configId && o.type === "select"
+            ? ({ ...o, currentValue: mappedVal } as acp.SessionConfigOption)
+            : o,
+        );
+        if (updated.length > 0) {
+          this.recordSessionConfigOptions(entry, opts.nativeSessionRef, updated);
+        }
+      }
+      const prevExtra = entry.appliedExtraConfigOptions.get(opts.nativeSessionRef) ?? {};
+      entry.appliedExtraConfigOptions.set(opts.nativeSessionRef, {
+        ...prevExtra,
+        [opts.configId]: mappedVal,
+      });
+      const snapshot = this.buildSessionNativeSnapshot(entry, opts.nativeSessionRef);
+      this.emitNativeMetaSnapshot(entry, opts.nativeSessionRef, snapshot);
+      return {
+        applied: true,
+        warm: true,
+        configId: opts.configId,
+        value: mappedVal,
+        snapshot,
+      };
+    } catch {
+      return {
+        applied: false,
+        warm: true,
+        configId: opts.configId,
+        value: opts.value,
+        snapshot: this.buildSessionNativeSnapshot(entry, opts.nativeSessionRef),
+        reason: "config_option_rejected",
+      };
+    }
   }
 
   /**
@@ -3156,6 +3646,10 @@ export class AcpProviderAdapter {
    * (prevents Windows `EBUSY` directory locks on teardown).
    */
   public async dispose(): Promise<void> {
+    for (const probeAc of this.activeProbes) {
+      probeAc.abort();
+    }
+    this.activeProbes.clear();
     for (const pending of this.pendingSpawns.values()) {
       pending.waiters.clear();
       pending.abortController.abort();
@@ -3333,12 +3827,17 @@ export class AcpProviderAdapter {
             };
           }
 
-          // Apply model & effort config options if requested and changed
+          // Apply model, effort, mode & extra config options if requested and changed
           await this.applySessionConfigOptions(
             entry,
             sessionId,
-            opts.model,
-            opts.effort,
+            {
+              model: opts.model,
+              effort: opts.effort,
+              modeId: opts.modeId,
+              extraConfigOptions: opts.extraConfigOptions,
+              permissionLevel: opts.permissionLevel,
+            },
             opts.signal,
           );
 
@@ -3395,26 +3894,33 @@ export class AcpProviderAdapter {
 
       const activeEntry = entry!;
 
-      // Prepare prompt text:
-      // - On a fresh session lacking native systemPrompt support, prepend `<system_instructions>` once.
-      // - On a resumed warm session (`nativeSessionRef` present & resumed) with `systemContextUpdate`,
-      //   prepend a compact `[SYSTEM_CONTEXT_UPDATE]` block so updated Workstream briefMd reaches Turn 2+.
-      // - If `ephemeralContext` is provided (e.g. Side Chat live parent snapshot), prepend it on every turn
-      //   right before the user's question (never persisted into SQLite `session_events`).
-      const promptWithEphemeral = opts.ephemeralContext?.trim()
-        ? `${opts.ephemeralContext.trim()}\n\n${opts.prompt}`
-        : opts.prompt;
-      let effectivePrompt = promptWithEphemeral;
-      if (
+      // Prepare prompt text blocks with Two-Block Slash Protection Invariant:
+      // - When `opts.prompt.trimStart().startsWith("/")`, block 0 is ALWAYS strictly `opts.prompt.trimStart()`
+      //   so ACP servers' native slash command detection triggers, and any required system/context/ephemeral
+      //   blocks are placed in block 1.
+      // - For normal non-slash prompts, existing single-block prepending behavior is preserved verbatim.
+      const injectSystemPrompt = Boolean(
         opts.systemPrompt?.trim() &&
-        !resumed &&
-        !activeEntry.systemPromptAppliedSessions.has(sessionId)
-      ) {
-        effectivePrompt = `<system_instructions>\n${opts.systemPrompt.trim()}\n</system_instructions>\n\n${promptWithEphemeral}`;
+          !resumed &&
+          !activeEntry.systemPromptAppliedSessions.has(sessionId),
+      );
+      if (injectSystemPrompt) {
         activeEntry.systemPromptAppliedSessions.add(sessionId);
-      } else if (resumed && opts.nativeSessionRef && opts.systemContextUpdate?.trim()) {
-        effectivePrompt = `[SYSTEM_CONTEXT_UPDATE]\n${opts.systemContextUpdate.trim()}\n[/SYSTEM_CONTEXT_UPDATE]\n\n${promptWithEphemeral}`;
       }
+      const injectSystemContextUpdate = Boolean(
+        !injectSystemPrompt &&
+          resumed &&
+          opts.nativeSessionRef &&
+          opts.systemContextUpdate?.trim(),
+      );
+      const promptTextBlocks = assemblePromptTextBlocks({
+        prompt: opts.prompt,
+        systemPrompt: opts.systemPrompt,
+        systemContextUpdate: opts.systemContextUpdate,
+        ephemeralContext: opts.ephemeralContext,
+        injectSystemPrompt,
+        injectSystemContextUpdate,
+      });
 
       const turnCtx: ActiveTurnContext = {
         runId,
@@ -3451,6 +3957,17 @@ export class AcpProviderAdapter {
 
       activeEntry.activeTurnsBySession.set(sessionId, turnCtx);
       this.activeRuns.set(runId, { entry: activeEntry, sessionId, turn: turnCtx });
+
+      // Emit any native capabilities already captured during session/new|resume|load before turnCtx attached
+      const initialNativeSnapshot = this.buildSessionNativeSnapshot(activeEntry, sessionId);
+      if (
+        initialNativeSnapshot.availableCommands.length > 0 ||
+        initialNativeSnapshot.availableModes.length > 0 ||
+        initialNativeSnapshot.extraConfigOptions.length > 0 ||
+        initialNativeSnapshot.currentModeId
+      ) {
+        turnCtx.onEvent(this.toNativeMetaEvent(sessionId, initialNativeSnapshot));
+      }
 
       let cancelGraceTimer: NodeJS.Timeout | null = null;
       let cancelForceReject: ((err: Error) => void) | null = null;
@@ -3608,7 +4125,7 @@ export class AcpProviderAdapter {
 
       try {
         const promptBlocks = await buildPromptContentBlocks(
-          effectivePrompt,
+          promptTextBlocks,
           opts.artifacts,
           activeEntry.supportsImagePrompt,
         );
@@ -3751,6 +4268,7 @@ export class AcpProviderAdapter {
           resumed,
           usage,
           mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
+          nativeCapabilities: this.buildSessionNativeSnapshot(activeEntry, sessionId),
         };
       } catch (err) {
         closeDanglingToolCalls(turnCtx, true);
@@ -4130,6 +4648,7 @@ export class AcpProviderAdapter {
       conn: null as unknown as acp.ClientConnection,
       capabilities: { ...DEFAULT_CAPABILITIES },
       supportsNativeSystemPrompt: false,
+      supportsAgyMetaSystemPrompt: false,
       supportsSessionResumeMethod: false,
       supportsSessionLoadMethod: false,
       supportsSessionForkMethod: false,
@@ -4138,7 +4657,12 @@ export class AcpProviderAdapter {
       knownSessions: new Set(),
       sessionHubMcpUrls: new Map(),
       sessionConfigOptions: new Map(),
+      sessionModes: new Map(),
+      sessionAvailableCommands: new Map(),
+      sessionGoalState: new Map(),
       appliedOptions: new Map(),
+      appliedModes: new Map(),
+      appliedExtraConfigOptions: new Map(),
       systemPromptAppliedSessions: new Set(),
       activeTurnsBySession: new Map(),
       inFlightCount: 0,
@@ -4217,8 +4741,26 @@ export class AcpProviderAdapter {
         const { sessionId, update: u } = ctx.params;
         const activeTurn = entry.activeTurnsBySession.get(sessionId);
         activeTurn?.onActivity?.();
+        const rawUpdate = u as unknown as Record<string, unknown>;
         if (u.sessionUpdate === "config_option_update") {
           this.recordSessionConfigOptions(entry, sessionId, u.configOptions);
+          return;
+        }
+        if (u.sessionUpdate === "available_commands_update") {
+          this.recordSessionAvailableCommands(entry, sessionId, rawUpdate.availableCommands);
+          return;
+        }
+        if (u.sessionUpdate === "current_mode_update") {
+          this.recordSessionCurrentMode(
+            entry,
+            sessionId,
+            typeof rawUpdate.currentModeId === "string" ? rawUpdate.currentModeId : null,
+          );
+          return;
+        }
+        const goalState = extractGoalStateFromUpdate(rawUpdate);
+        if (goalState) {
+          this.recordSessionGoalState(entry, sessionId, goalState);
           return;
         }
         const turn = activeTurn;
@@ -5248,6 +5790,17 @@ export class AcpProviderAdapter {
         },
       )
       .onNotification("*", async (ctx) => {
+        const rawParams = ctx.params as Record<string, unknown> | undefined;
+        const goalState = extractGoalStateFromUpdate({ method: ctx.method, ...(rawParams ?? {}) });
+        if (goalState) {
+          const sid =
+            typeof rawParams?.sessionId === "string" && rawParams.sessionId.trim()
+              ? rawParams.sessionId.trim()
+              : undefined;
+          if (sid) {
+            this.recordSessionGoalState(entry, sid, goalState);
+          }
+        }
         const extracted = extractAcpExtensionNotification(ctx.method, ctx.params, this.config.id);
         if (extracted) {
           emitExtensionToTurns(extracted.sessionId, extracted.payload);
@@ -5316,10 +5869,14 @@ export class AcpProviderAdapter {
       });
 
       const caps = init.agentCapabilities as Record<string, unknown> | undefined;
+      const capsMeta = caps?._meta as Record<string, unknown> | undefined;
+      const agyMeta = capsMeta?.antigravity as Record<string, unknown> | undefined;
+      const agySysPrompt = agyMeta?.systemPrompt as Record<string, unknown> | undefined;
       const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
       const promptCaps = caps?.promptCapabilities as Record<string, unknown> | undefined;
       entry.capabilities = extractHonestCapabilities(init);
       entry.supportsNativeSystemPrompt = Boolean(sessCaps?.systemPrompt);
+      entry.supportsAgyMetaSystemPrompt = agySysPrompt?.append === true;
       entry.supportsSessionResumeMethod = Boolean(sessCaps?.resume);
       entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
       entry.supportsSessionForkMethod = Boolean(sessCaps?.fork);
@@ -5334,10 +5891,147 @@ export class AcpProviderAdapter {
     }
   }
 
+  private buildSessionNativeSnapshot(
+    entry: WarmProcessEntry,
+    sessionId: string,
+  ): ProviderNativeCapabilitiesSnapshot {
+    const commands = entry.sessionAvailableCommands.get(sessionId) ?? [];
+    const modesState = entry.sessionModes.get(sessionId);
+    const configOptions = entry.sessionConfigOptions.get(sessionId);
+    const extraConfigOptions = extractExtraConfigOptionsFromAcp(configOptions);
+    const goalState = entry.sessionGoalState.get(sessionId);
+    return buildNativeCapabilitiesSnapshot({
+      provider: this.config.id,
+      availableCommands: commands,
+      availableModes: modesState?.availableModes ?? [],
+      currentModeId: modesState?.currentModeId ?? null,
+      extraConfigOptions,
+      ...(goalState !== undefined ? { goalState } : {}),
+    });
+  }
+
+  private toNativeMetaEvent(
+    sessionId: string,
+    snapshot: ProviderNativeCapabilitiesSnapshot,
+  ): NativeMetaEvent {
+    return {
+      type: "native_meta",
+      provider: snapshot.provider,
+      nativeSessionRef: sessionId,
+      availableCommands: snapshot.availableCommands,
+      availableModes: snapshot.availableModes,
+      currentModeId: snapshot.currentModeId ?? null,
+      extraConfigOptions: snapshot.extraConfigOptions,
+      supportsCompact: snapshot.supportsCompact,
+      ...(snapshot.goalState !== undefined ? { goalState: snapshot.goalState } : {}),
+      updatedAt: snapshot.updatedAt,
+    };
+  }
+
+  private emitNativeMetaSnapshot(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    snapshot?: ProviderNativeCapabilitiesSnapshot,
+  ): void {
+    const resolved = snapshot ?? this.buildSessionNativeSnapshot(entry, sessionId);
+    this.latestProviderSnapshot = resolved;
+    const activeTurn = entry.activeTurnsBySession.get(sessionId);
+    if (activeTurn) {
+      activeTurn.onEvent(this.toNativeMetaEvent(sessionId, resolved));
+    }
+    if (this.nativeMetaListener) {
+      try {
+        this.nativeMetaListener({
+          provider: this.config.id,
+          nativeSessionRef: sessionId,
+          snapshot: resolved,
+        });
+      } catch {
+        // Isolate external listener errors
+      }
+    }
+  }
+
+  private recordSessionModes(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    modes: unknown,
+    configOptions?: acp.SessionConfigOption[] | null,
+    opts?: { emit?: boolean },
+  ): void {
+    const extracted = extractModesFromAcp({
+      modes,
+      configOptions: configOptions ?? entry.sessionConfigOptions.get(sessionId),
+    });
+    const hasExplicitModes = Boolean(
+      modes &&
+        typeof modes === "object" &&
+        Array.isArray((modes as { availableModes?: unknown }).availableModes) &&
+        (modes as { availableModes: unknown[] }).availableModes.length > 0,
+    );
+    if (extracted.availableModes.length === 0 && !extracted.currentModeId) {
+      return;
+    }
+    const existing = entry.sessionModes.get(sessionId);
+    entry.sessionModes.set(sessionId, {
+      availableModes:
+        extracted.availableModes.length > 0
+          ? extracted.availableModes
+          : (existing?.availableModes ?? []),
+      currentModeId: extracted.currentModeId ?? existing?.currentModeId ?? null,
+      modeConfigOptionId: extracted.modeConfigOptionId ?? existing?.modeConfigOptionId ?? null,
+      hasExplicitModes: hasExplicitModes || Boolean(existing?.hasExplicitModes),
+    });
+    if (opts?.emit !== false) {
+      this.emitNativeMetaSnapshot(entry, sessionId);
+    }
+  }
+
+  private recordSessionAvailableCommands(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    rawCommands: unknown,
+    opts?: { emit?: boolean },
+  ): void {
+    if (!Array.isArray(rawCommands)) return;
+    const classified = extractAvailableCommandsFromAcp(rawCommands);
+    entry.sessionAvailableCommands.set(sessionId, classified);
+    if (opts?.emit !== false) {
+      this.emitNativeMetaSnapshot(entry, sessionId);
+    }
+  }
+
+  private recordSessionCurrentMode(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    currentModeId: string | null,
+  ): void {
+    if (!currentModeId) return;
+    const existing = entry.sessionModes.get(sessionId);
+    entry.sessionModes.set(sessionId, {
+      availableModes: existing?.availableModes ?? [],
+      currentModeId,
+      modeConfigOptionId: existing?.modeConfigOptionId ?? null,
+      hasExplicitModes: Boolean(existing?.hasExplicitModes),
+    });
+    entry.appliedModes.set(sessionId, currentModeId);
+    this.emitNativeMetaSnapshot(entry, sessionId);
+  }
+
+  private recordSessionGoalState(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    goalState: SessionNativeGoalState | null,
+  ): void {
+    entry.sessionGoalState.set(sessionId, goalState);
+    this.emitNativeMetaSnapshot(entry, sessionId);
+  }
+
   private recordSessionConfigOptions(
     entry: WarmProcessEntry,
     sessionId: string,
     configOptions: acp.SessionConfigOption[] | null | undefined,
+    opts?: { emit?: boolean },
   ): void {
     if (!configOptions || configOptions.length === 0) return;
     entry.sessionConfigOptions.set(sessionId, configOptions);
@@ -5353,6 +6047,124 @@ export class AcpProviderAdapter {
     });
     if (hasEffortOption && !entry.capabilities.supportsEffort) {
       entry.capabilities = { ...entry.capabilities, supportsEffort: true };
+    }
+
+    const modeOpt = configOptions.find((o) => o.type === "select" && isModeConfigOption(o));
+    if (modeOpt) {
+      const existingModes = entry.sessionModes.get(sessionId);
+      if (!existingModes || !existingModes.hasExplicitModes) {
+        this.recordSessionModes(entry, sessionId, undefined, configOptions, { emit: false });
+      } else {
+        const nextCurrent =
+          modeOpt.type === "select" && typeof modeOpt.currentValue === "string"
+            ? modeOpt.currentValue
+            : existingModes.currentModeId;
+        entry.sessionModes.set(sessionId, {
+          ...existingModes,
+          currentModeId: nextCurrent ?? existingModes.currentModeId,
+          modeConfigOptionId: String(modeOpt.id),
+        });
+      }
+    }
+
+    if (opts?.emit !== false) {
+      this.emitNativeMetaSnapshot(entry, sessionId);
+    }
+  }
+
+  private recordSessionResponseMetadata(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    resp: unknown,
+  ): void {
+    if (!resp || typeof resp !== "object") return;
+    const rec = resp as Record<string, unknown>;
+    const configOptions = Array.isArray(rec.configOptions)
+      ? (rec.configOptions as acp.SessionConfigOption[])
+      : undefined;
+    if (configOptions) {
+      this.recordSessionConfigOptions(entry, sessionId, configOptions, { emit: false });
+    }
+    if (rec.modes !== undefined) {
+      this.recordSessionModes(entry, sessionId, rec.modes, configOptions, { emit: false });
+    }
+    if (Array.isArray(rec.availableCommands)) {
+      this.recordSessionAvailableCommands(entry, sessionId, rec.availableCommands, { emit: false });
+    }
+    if (configOptions || rec.modes !== undefined || Array.isArray(rec.availableCommands)) {
+      this.emitNativeMetaSnapshot(entry, sessionId);
+    }
+  }
+
+  private async applyModeOnEntry(
+    entry: WarmProcessEntry,
+    sessionId: string,
+    modeId: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const modeInfo = entry.sessionModes.get(sessionId);
+    const options = entry.sessionConfigOptions.get(sessionId) ?? [];
+    const modeConfigOpt =
+      (modeInfo?.modeConfigOptionId
+        ? options.find((o) => String(o.id ?? "") === modeInfo.modeConfigOptionId)
+        : undefined) ?? options.find((o) => o.type === "select" && isModeConfigOption(o));
+
+    const trySetModeRpc = async (): Promise<boolean> => {
+      await this.requestWithTimeoutAndAbort(
+        entry.conn.agent.request(acp.methods.agent.session.setMode, {
+          sessionId,
+          modeId,
+        }),
+        { label: "session/set_mode", signal },
+      );
+      const prev = entry.sessionModes.get(sessionId);
+      entry.sessionModes.set(sessionId, {
+        availableModes: prev?.availableModes ?? [],
+        currentModeId: modeId,
+        modeConfigOptionId: prev?.modeConfigOptionId ?? (modeConfigOpt ? String(modeConfigOpt.id) : null),
+        hasExplicitModes: Boolean(prev?.hasExplicitModes),
+      });
+      entry.appliedModes.set(sessionId, modeId);
+      return true;
+    };
+
+    const tryModeConfigOption = async (): Promise<boolean> => {
+      if (!modeConfigOpt) return false;
+      const mapped = this.resolveSelectOptionValue(modeConfigOpt, modeId);
+      const resp = await this.requestWithTimeoutAndAbort(
+        entry.conn.agent.request(acp.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: String(modeConfigOpt.id),
+          value: mapped,
+        }),
+        { label: "session/setConfigOption", signal },
+      );
+      if (resp?.configOptions) {
+        this.recordSessionConfigOptions(entry, sessionId, resp.configOptions, { emit: false });
+      }
+      const prev = entry.sessionModes.get(sessionId);
+      entry.sessionModes.set(sessionId, {
+        availableModes: prev?.availableModes ?? [],
+        currentModeId: mapped,
+        modeConfigOptionId: String(modeConfigOpt.id),
+        hasExplicitModes: Boolean(prev?.hasExplicitModes),
+      });
+      entry.appliedModes.set(sessionId, mapped);
+      return true;
+    };
+
+    // Prefer direct `session/set_mode`, falling back to `session/setConfigOption` when mode is exposed via configOptions
+    try {
+      return await trySetModeRpc();
+    } catch (err) {
+      if (err instanceof AcpSetupTimeoutError) throw err;
+      if (signal?.aborted) return false;
+      try {
+        return await tryModeConfigOption();
+      } catch (fallbackErr) {
+        if (fallbackErr instanceof AcpSetupTimeoutError) throw fallbackErr;
+        return false;
+      }
     }
   }
 
@@ -5386,12 +6198,18 @@ export class AcpProviderAdapter {
       (v) => v.value.toLowerCase() === lower || v.name?.toLowerCase() === lower,
     );
     if (ci) return ci.value;
-    // Map xhigh -> max/extra_high when agent uses alternate naming
+    // Map xhigh / max when agent uses alternate naming
     if (lower === "xhigh") {
       const xhighAlias = flatValues.find((v) =>
-        /^(max|extra[_-]?high|highest|very[_-]?high)$/i.test(v.value),
+        /^(xhigh|max|extra[_-]?high|highest|very[_-]?high)$/i.test(v.value),
       );
       if (xhighAlias) return xhighAlias.value;
+    }
+    if (lower === "max") {
+      const maxAlias = flatValues.find((v) =>
+        /^(max|highest|extra[_-]?high|xhigh|very[_-]?high)$/i.test(v.value),
+      );
+      if (maxAlias) return maxAlias.value;
     }
     return desired;
   }
@@ -5447,11 +6265,22 @@ export class AcpProviderAdapter {
     opts: AcpRunTurnOptions,
     mcpServers: acp.McpServer[],
   ): Promise<{ sessionId: string; resumed: boolean; attachedMcpInThisProcess: boolean }> {
+    const trimmedSystemPrompt = opts.systemPrompt?.trim() || "";
     const nativeSystemPrompt =
-      entry.supportsNativeSystemPrompt && opts.systemPrompt?.trim()
+      entry.supportsNativeSystemPrompt && trimmedSystemPrompt
         ? {
             mode: "append" as const,
-            content: [{ type: "text" as const, text: opts.systemPrompt.trim() }],
+            content: [{ type: "text" as const, text: trimmedSystemPrompt }],
+          }
+        : undefined;
+    const agySystemPromptMeta =
+      !nativeSystemPrompt && entry.supportsAgyMetaSystemPrompt && trimmedSystemPrompt
+        ? {
+            antigravity: {
+              systemPrompt: {
+                append: trimmedSystemPrompt,
+              },
+            },
           }
         : undefined;
 
@@ -5477,6 +6306,7 @@ export class AcpProviderAdapter {
             cwd: opts.cwd,
             mcpServers,
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
+            ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
           };
           const resp = (await this.requestWithTimeoutAndAbort(
             entry.conn.agent.request(
@@ -5489,8 +6319,8 @@ export class AcpProviderAdapter {
           if (requestedHubMcpUrl) {
             entry.sessionHubMcpUrls.set(opts.nativeSessionRef, requestedHubMcpUrl);
           }
-          this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp?.configOptions);
-          if (nativeSystemPrompt) {
+          this.recordSessionResponseMetadata(entry, opts.nativeSessionRef, resp);
+          if (nativeSystemPrompt || agySystemPromptMeta) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
           }
           return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: true };
@@ -5509,6 +6339,7 @@ export class AcpProviderAdapter {
             cwd: opts.cwd,
             mcpServers,
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
+            ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
           };
           const resp = (await this.requestWithTimeoutAndAbort(
             entry.conn.agent.request(
@@ -5521,8 +6352,8 @@ export class AcpProviderAdapter {
           if (requestedHubMcpUrl) {
             entry.sessionHubMcpUrls.set(opts.nativeSessionRef, requestedHubMcpUrl);
           }
-          this.recordSessionConfigOptions(entry, opts.nativeSessionRef, resp?.configOptions);
-          if (nativeSystemPrompt) {
+          this.recordSessionResponseMetadata(entry, opts.nativeSessionRef, resp);
+          if (nativeSystemPrompt || agySystemPromptMeta) {
             entry.systemPromptAppliedSessions.add(opts.nativeSessionRef);
           }
           return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: true };
@@ -5535,25 +6366,43 @@ export class AcpProviderAdapter {
       }
     }
 
-    // 3. Create fresh ACP session
+    // 3. Create fresh ACP session (with graceful fallback if AGY `_meta` systemPrompt is rejected)
+    let created: acp.NewSessionResponse;
+    let appliedNativeSysPrompt = Boolean(nativeSystemPrompt || agySystemPromptMeta);
     const newReq: Record<string, unknown> = {
       cwd: opts.cwd,
       mcpServers,
       ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
+      ...(agySystemPromptMeta ? { _meta: agySystemPromptMeta } : {}),
     };
-    const created = await this.requestWithTimeoutAndAbort(
-      entry.conn.agent.request(
-        acp.methods.agent.session.new,
-        newReq as acp.NewSessionRequest,
-      ),
-      { label: "session/new", signal: opts.signal },
-    );
+    try {
+      created = await this.requestWithTimeoutAndAbort(
+        entry.conn.agent.request(
+          acp.methods.agent.session.new,
+          newReq as acp.NewSessionRequest,
+        ),
+        { label: "session/new", signal: opts.signal },
+      );
+    } catch (err) {
+      if (!agySystemPromptMeta || err instanceof AcpSetupTimeoutError || opts.signal?.aborted) {
+        throw err;
+      }
+      // Graceful fallback: retry session/new without AGY `_meta` so prompt fallback injects systemPrompt safely
+      appliedNativeSysPrompt = false;
+      created = await this.requestWithTimeoutAndAbort(
+        entry.conn.agent.request(
+          acp.methods.agent.session.new,
+          { cwd: opts.cwd, mcpServers } as acp.NewSessionRequest,
+        ),
+        { label: "session/new", signal: opts.signal },
+      );
+    }
     entry.knownSessions.add(created.sessionId);
     if (requestedHubMcpUrl) {
       entry.sessionHubMcpUrls.set(created.sessionId, requestedHubMcpUrl);
     }
-    this.recordSessionConfigOptions(entry, created.sessionId, created.configOptions);
-    if (nativeSystemPrompt) {
+    this.recordSessionResponseMetadata(entry, created.sessionId, created);
+    if (appliedNativeSysPrompt) {
       entry.systemPromptAppliedSessions.add(created.sessionId);
     }
     return { sessionId: created.sessionId, resumed: false, attachedMcpInThisProcess: true };
@@ -5562,11 +6411,18 @@ export class AcpProviderAdapter {
   private async applySessionConfigOptions(
     entry: WarmProcessEntry,
     sessionId: string,
-    model: string | undefined,
-    effort: EffortLevel | undefined,
+    desired: {
+      model?: string;
+      effort?: EffortLevel;
+      modeId?: string;
+      extraConfigOptions?: Record<string, string>;
+      permissionLevel?: PermissionLevel;
+    },
     signal?: AbortSignal,
   ): Promise<void> {
-    if ((!model && !effort) || signal?.aborted) return;
+    const { model, effort, modeId, extraConfigOptions, permissionLevel } = desired;
+    const hasExtra = Boolean(extraConfigOptions && Object.keys(extraConfigOptions).length > 0);
+    if ((!model && !effort && !modeId && !hasExtra) || signal?.aborted) return;
     const options = entry.sessionConfigOptions.get(sessionId) ?? [];
     const applied = entry.appliedOptions.get(sessionId) ?? {};
     const allowFallbackIds = entry.capabilities.supportsEffort || options.length > 0;
@@ -5640,6 +6496,58 @@ export class AcpProviderAdapter {
     }
 
     entry.appliedOptions.set(sessionId, applied);
+
+    // Apply persisted native modeId (strictly enforcing L0 write-mode safety guard)
+    if (modeId && !signal?.aborted) {
+      const modeInfo = entry.sessionModes.get(sessionId);
+      const isForbiddenOnL0 =
+        permissionLevel === "L0" && isWriteCapableModeId(modeId, modeInfo?.availableModes);
+      const alreadyApplied =
+        entry.appliedModes.get(sessionId) === modeId || modeInfo?.currentModeId === modeId;
+      if (!isForbiddenOnL0 && !alreadyApplied) {
+        const ok = await this.applyModeOnEntry(entry, sessionId, modeId, signal);
+        if (ok) {
+          this.emitNativeMetaSnapshot(entry, sessionId);
+        }
+      }
+    }
+
+    // Apply persisted extra provider-specific configOptions (e.g. fast, ultracode)
+    if (extraConfigOptions && !signal?.aborted) {
+      const appliedExtra = { ...(entry.appliedExtraConfigOptions.get(sessionId) ?? {}) };
+      let extraChanged = false;
+      for (const [configId, rawVal] of Object.entries(extraConfigOptions)) {
+        if (signal?.aborted) break;
+        if (!configId || typeof rawVal !== "string") continue;
+        if (appliedExtra[configId] === rawVal) continue;
+        const latestOptions = entry.sessionConfigOptions.get(sessionId) ?? options;
+        const opt = latestOptions.find((o) => String(o.id ?? "") === configId);
+        const mappedVal = this.resolveSelectOptionValue(opt, rawVal);
+        try {
+          const resp = await this.requestWithTimeoutAndAbort(
+            entry.conn.agent.request(acp.methods.agent.session.setConfigOption, {
+              sessionId,
+              configId,
+              value: mappedVal,
+            }),
+            { label: "session/setConfigOption", signal },
+          );
+          if (resp?.configOptions) {
+            this.recordSessionConfigOptions(entry, sessionId, resp.configOptions, { emit: false });
+          }
+          appliedExtra[configId] = rawVal;
+          extraChanged = true;
+        } catch (err) {
+          if (err instanceof AcpSetupTimeoutError) throw err;
+          if (signal?.aborted) return;
+          // Ignore unsupported extra config option gracefully
+        }
+      }
+      entry.appliedExtraConfigOptions.set(sessionId, appliedExtra);
+      if (extraChanged) {
+        this.emitNativeMetaSnapshot(entry, sessionId);
+      }
+    }
   }
 
   private async evictProcess(poolKey: string, entry: WarmProcessEntry): Promise<void> {

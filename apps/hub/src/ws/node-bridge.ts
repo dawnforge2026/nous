@@ -19,6 +19,7 @@ import {
   PtyStatusSnapshotParamsSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
+  SessionNativeMetaPushSchema,
   type ApprovalRequest,
   type ApprovalRulesConfig,
   type BrowserStreamEventRpc,
@@ -27,6 +28,7 @@ import {
   type CanonicalTurnEvent,
   type NodeCapabilities,
   type SessionEventPush,
+  type SessionNativeMetaPush,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -175,6 +177,7 @@ export interface NodeWsBridgeCallbacks {
     worktreePath?: string;
     nodeSeq?: number;
   }) => { accepted: boolean; reason?: string };
+  onSessionNativeMeta?: (nodeId: string, push: SessionNativeMetaPush) => void;
   sanitizeApprovalRequestForPersistence: (req: ApprovalRequest) => ApprovalRequest;
   reconcileNodeBrowserLeases: (nodeId: string, activeBrowserLeases: BrowserTabLease[]) => void;
   onBrowserStreamFrame: (nodeId: string, frame: BrowserStreamFrame) => void;
@@ -794,6 +797,13 @@ export class NodeWsBridge implements NodeTransportBridge {
               push.data.worktreePath ??
               (frame.params as { worktreePath?: string } | undefined)?.worktreePath;
             this.dispatchIncomingSessionEvent(push.data, worktreePath);
+          }
+          break;
+        }
+        case "session.native_meta": {
+          const parsed = SessionNativeMetaPushSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.opts.callbacks.onSessionNativeMeta?.(authedNodeId, parsed.data);
           }
           break;
         }

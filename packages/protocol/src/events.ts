@@ -11,6 +11,12 @@ import {
   FailoverErrorClassSchema,
   ProviderFailoverEventPayloadSchema,
 } from "./failover.js";
+import {
+  ProviderExtraConfigOptionSchema,
+  ProviderModeSchema,
+  ProviderSlashCommandSchema,
+  SessionNativeGoalStateSchema,
+} from "./native-capabilities.js";
 
 /**
  * Ephemeral live mid-turn step usage update (EventBus / WS only — NEVER persisted per-step in SQLite).
@@ -44,6 +50,20 @@ export const EphemeralAcpExtensionTurnEventSchema = AcpExtensionEventPayloadSche
   ephemeral: z.literal(true),
 });
 
+export const NativeMetaEventSchema = z.object({
+  type: z.literal("native_meta"),
+  provider: z.string().min(1),
+  nativeSessionRef: z.string().optional(),
+  availableCommands: z.array(ProviderSlashCommandSchema).optional(),
+  availableModes: z.array(ProviderModeSchema).optional(),
+  currentModeId: z.string().nullable().optional(),
+  extraConfigOptions: z.array(ProviderExtraConfigOptionSchema).optional(),
+  supportsCompact: z.boolean().optional(),
+  goalState: SessionNativeGoalStateSchema.nullable().optional(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type NativeMetaEvent = z.infer<typeof NativeMetaEventSchema>;
+
 /**
  * Ephemeral high-frequency streaming deltas & live step usage (EventBus / WS only — NEVER persisted per-chunk in SQLite).
  */
@@ -52,6 +72,7 @@ export const EphemeralDeltaEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thinking_delta"), text: z.string() }),
   StepUsageEventSchema,
   EphemeralAcpExtensionTurnEventSchema,
+  NativeMetaEventSchema,
 ]);
 export type EphemeralDeltaEvent = z.infer<typeof EphemeralDeltaEventSchema>;
 
@@ -280,6 +301,7 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   PlanUpdateEventSchema,
   AcpExtensionTurnEventSchema,
   ProviderFailoverTurnEventSchema,
+  NativeMetaEventSchema,
   z.object({
     type: z.literal("model_switch"),
     fromProvider: z.string(),

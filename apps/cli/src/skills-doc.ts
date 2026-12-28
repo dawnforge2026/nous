@@ -60,7 +60,11 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous sidechat list <parentSessionId> --json\` / \`nous sidechat create <parentSessionId> [--title "<title>"] [--provider <id>] [--model <id>] [--effort low|medium|high|xhigh] [--can-run] --json\` / \`nous sidechat update <sidechatId> [--title "<title>"] [--can-run|--read-only] [--close|--reopen] --json\` / \`nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--can-run] [--wait] --json\` — Non-intrusive contextual Side Chat (旁聊) attached to a parent session (unlisted by default; read-only L0 unless \`--can-run\`).
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--before-seq <n>] [--limit <n>] [--include-superseded] --json\`
-- \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
+- \`nous session commands <sessionId> --json\` — Inspect provider-native ACP slash commands (4-tier classified), available modes, current mode, extra config options, and goal state (\`GET /api/v1/sessions/:id/native-capabilities\`).
+- \`nous session mode <sessionId> <modeId> --json\` — Switch native ACP mode (\`POST /api/v1/sessions/:id/mode\`; persisted + applied live when warm; write-capable modes blocked on \`L0\`).
+- \`nous session config-option <sessionId> <configId> <value> --json\` — Set provider-specific ACP config option (\`POST /api/v1/sessions/:id/config-option\`; e.g. \`fast\`, \`ultracode\`).
+- \`nous session compact <sessionId> [--cwd <absPath>] --json\` — Trigger a clean native \`/compact\` turn on an idle session (\`POST /api/v1/sessions/:id/compact\`) synced with rollover occupancy.
+- \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh|max] --json\`
 - \`nous session cancel --session <sessionId> --json\`
 - \`nous approve --approval <approvalId> --session <sessionId> --decision allow_once|allow_session|allow_tree|reject --json\`
 - \`nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind lane|tree|bot] --json\`

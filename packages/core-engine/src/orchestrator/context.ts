@@ -331,6 +331,26 @@ export class OrchestratorContext {
         effectiveToolGroups = null;
       }
     }
+    let extraConfigOptions: Record<string, string> = {};
+    if (
+      typeof row.extra_config_options_json === "string" &&
+      row.extra_config_options_json.trim().length > 0
+    ) {
+      try {
+        const parsed = JSON.parse(row.extra_config_options_json) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const valid: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            if (typeof k === "string" && k.trim() && typeof v === "string") {
+              valid[k.trim()] = v;
+            }
+          }
+          extraConfigOptions = valid;
+        }
+      } catch {
+        extraConfigOptions = {};
+      }
+    }
     return {
       id: String(row.id),
       botId: String(row.bot_id),
@@ -388,6 +408,8 @@ export class OrchestratorContext {
       raceLaneId: (row.race_lane_id as string | null) ?? null,
       latestPlan,
       effectiveToolGroups,
+      currentModeId: (row.current_mode_id as string | null) ?? null,
+      extraConfigOptions,
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
       sidechatCanRun: Boolean(row.sidechat_can_run),
