@@ -10,6 +10,9 @@ import type {
   FailoverErrorClass,
   ProviderFailoverMode,
   SessionSummary,
+  SubagentErrorGroup,
+  SubagentSummaryRecord,
+  SubagentUsageMetrics,
   UploadedArtifactRef,
 } from "./api.js";
 import { formatDurationHuman } from "./rollover-chains.js";
@@ -573,7 +576,16 @@ export interface ToolExecutionStep {
   name: string;
   label: string;
   detail: string;
-  category: "read" | "edit" | "exec" | "delegate" | "browser" | "computer" | "knowledge" | "other";
+  category:
+    | "read"
+    | "edit"
+    | "exec"
+    | "delegate"
+    | "subagent"
+    | "browser"
+    | "computer"
+    | "knowledge"
+    | "other";
   input: unknown;
   output?: string;
   isError?: boolean;
@@ -593,15 +605,30 @@ export interface ToolExecutionStep {
 
 export interface NativeSubagentLane {
   subagentId: string;
+  turnIndex?: number;
   role: string;
   agentType?: string;
+  model?: string;
   promptPreview?: string;
+  prompt?: string;
   parentCallId?: string;
   status: "running" | "done" | "error" | "cancelled";
   startedAt: number;
   finishedAt?: number;
+  completedAt?: number;
   durationMs?: number;
+  stepCount?: number;
+  successCount?: number;
+  errorCount?: number;
+  highErrorRate?: boolean;
+  errorGroups?: SubagentErrorGroup[];
+  currentAction?: string;
+  thinkingPreview?: string;
   summaryPreview?: string;
+  finalReport?: string;
+  workspaceUris?: string[];
+  usage?: SubagentUsageMetrics;
+  errorMessage?: string;
   tools: ToolExecutionStep[];
 }
 
@@ -894,6 +921,12 @@ export function formatToolPayload(value: unknown): string {
 const FILE_EXT_RE = /\.[a-z0-9]{1,8}(?:[\s"'`)\]]|$)/i;
 const PLAN_UPDATE_TOOL_RE =
   /^(?:run\s+)?(?:update_steps|todo_write|todowrite|update_plan|set_plan|write_todos)$/i;
+const SUBAGENT_EXPLICIT_TOOL_RE =
+  /^(?:run\s+)?(?:mcp__.+?__|nous[_:])?(?:invoke_subagent|spawn_subagent|launch_subagent|manage_subagents|define_subagent|swarm)$/i;
+const SUBAGENT_CLAUDE_TOOL_RE = /^(?:run\s+)?(?:agent|task)$/i;
+const SUBAGENT_MANAGE_TOOL_RE = /^(?:run\s+)?(?:mcp__.+?__|nous[_:])?manage_subagents$/i;
+const SUBAGENT_DEFINE_TOOL_RE = /^(?:run\s+)?(?:mcp__.+?__|nous[_:])?define_subagent$/i;
+const SUBAGENT_SWARM_TOOL_RE = /^(?:run\s+)?(?:mcp__.+?__|nous[_:])?swarm$/i;
 const FILE_PREFIX_READ_RE = /^file(?:\s*[:：]|\s+)\S+/i;
 const SHELL_SCRIPT_CMD_RE =
   /^(?:\/bin\/(?:ba|z)?sh|bash|sh|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?|python3?|node|cd|git|pnpm|npm|yarn|npx|cargo|curl|wget|docker|kubectl|make|cmake|go|pytest|vitest|jest)\s+/i;
@@ -913,6 +946,33 @@ const COMPUTER_RPC_RE =
 const COMPUTER_MCP_RE =
   /^mcp(?:__[^_]+__|:[^:]+:)(?:.*nous_computer_.*|.*desktop_cua.*)$/i;
 
+function pickCaseInsensitiveString(obj: Record<string, unknown>, ...keys: string[]): string {
+  for (const k of keys) {
+    const direct = obj[k];
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+  }
+  const lowerMap = new Map<string, string>();
+  for (const [key, val] of Object.entries(obj)) {
+    if (typeof val === "string" && val.trim()) {
+      const lowerKey = key.toLowerCase();
+      if (!lowerMap.has(lowerKey)) lowerMap.set(lowerKey, val.trim());
+    }
+  }
+  for (const k of keys) {
+    const found = lowerMap.get(k.toLowerCase());
+    if (found) return found;
+  }
+  return "";
+}
+
+function hasAnyCaseInsensitiveKey(obj: Record<string, unknown>, keys: readonly string[]): boolean {
+  const wanted = new Set(keys.map((k) => k.toLowerCase()));
+  for (const key of Object.keys(obj)) {
+    if (wanted.has(key.toLowerCase())) return true;
+  }
+  return false;
+}
+
 export function describeToolCall(
   name: string,
   input: unknown,
@@ -922,13 +982,7 @@ export function describeToolCall(
   const firstLine = cleanName.split(/\r?\n/, 1)[0]?.trim() || cleanName;
   const lower = cleanName.toLowerCase();
   const obj = unwrapToolInput(input);
-  const pick = (...keys: string[]) => {
-    for (const k of keys) {
-      const v = obj[k];
-      if (typeof v === "string" && v.trim()) return v.trim();
-    }
-    return "";
-  };
+  const pick = (...keys: string[]) => pickCaseInsensitiveString(obj, ...keys);
 
   // 0. Plan / task-checklist update tools (`update_steps`, `Run update_steps`, `todo_write`, `update_plan`)
   // must NEVER render as `执行命令` (`exec`) even on legacy events with `toolCategory: "shell"`.
@@ -940,10 +994,77 @@ export function describeToolCall(
     };
   }
 
+  // 0b. Native subagent orchestration tools (`invoke_subagent`, `spawn_subagent`, `launch_subagent`,
+  // `manage_subagents`, `define_subagent`, `swarm`, and Claude `Agent`/`Task` with subagent fields)
+  // MUST classify as `"subagent"` — NEVER `"delegate"` (cross-bot) and NEVER `"exec"` (`Run ...`).
+  const isExplicitSubagentTool = SUBAGENT_EXPLICIT_TOOL_RE.test(cleanName);
+  const isClaudeSubagentTool =
+    SUBAGENT_CLAUDE_TOOL_RE.test(cleanName) &&
+    hasAnyCaseInsensitiveKey(obj, [
+      "subagent_type",
+      "typeName",
+      "role",
+      "prompt",
+      "description",
+      "brief",
+      "model",
+    ]);
+  if (isExplicitSubagentTool || isClaudeSubagentTool) {
+    if (SUBAGENT_MANAGE_TOOL_RE.test(cleanName)) {
+      const action = pick("action", "op");
+      return {
+        label: "管理子代理",
+        detail: action ? `${action}` : cleanName,
+        category: "subagent",
+      };
+    }
+    if (SUBAGENT_DEFINE_TOOL_RE.test(cleanName)) {
+      const defName = pick("name", "role", "description");
+      return {
+        label: defName ? `管理子代理 · ${defName}` : "管理子代理",
+        detail: pick("description", "prompt").replace(/\s+/g, " ").slice(0, 96),
+        category: "subagent",
+      };
+    }
+    if (SUBAGENT_SWARM_TOOL_RE.test(cleanName)) {
+      const action = pick("action").toLowerCase();
+      const workerName = pick("name", "role");
+      const brief = pick("brief", "prompt", "title");
+      const isManage = action === "status" || action === "models" || action === "kill" || action === "model";
+      return {
+        label: isManage
+          ? workerName
+            ? `管理子代理 · ${workerName}`
+            : "管理子代理"
+          : workerName
+            ? `启动子代理 · ${workerName}`
+            : "启动子代理",
+        detail: (brief || action).replace(/\s+/g, " ").slice(0, 96),
+        category: "subagent",
+      };
+    }
+    const role = pick("role", "name", "description", "subagent_type", "typeName");
+    const prompt = pick("prompt", "brief", "task", "instruction", "description");
+    return {
+      label: role ? `启动子代理 · ${role}` : "启动子代理",
+      detail: prompt.replace(/\s+/g, " ").slice(0, 96),
+      category: "subagent",
+    };
+  }
+
   // 1. Honor authoritative backend `toolCategory` when provided so shell script body keywords
   //    (e.g. `list`/`read`/`stat` inside `python3 - <<'PY'`) never override shell classification,
   //    and ACP file-read titles (`File <path>`) render accurately as `读取与检索`.
   const normalizedCategory = typeof toolCategory === "string" ? toolCategory.trim().toLowerCase() : "";
+  if (normalizedCategory === "subagent") {
+    const role = pick("role", "name", "subagent_type", "typeName");
+    const prompt = pick("prompt", "brief", "action", "task");
+    return {
+      label: role ? `启动子代理 · ${role}` : "启动子代理",
+      detail: prompt.replace(/\s+/g, " ").slice(0, 96),
+      category: "subagent",
+    };
+  }
   if (normalizedCategory === "shell") {
     const cmd = pick("command", "CommandLine", "commandLine", "cmd", "script");
     return {
@@ -1130,36 +1251,646 @@ function formatFallbackSubagentRole(subagentId: string): string {
   return `Subagent ${clean.slice(0, 8)}`;
 }
 
+export function isHighErrorRate(
+  stepCount: number,
+  errorCount: number,
+  maxConsecutiveErrors = 0,
+): boolean {
+  if (errorCount <= 0) return false;
+  if (maxConsecutiveErrors >= 5) return true;
+  if (stepCount > 0 && errorCount / stepCount >= 0.3) return true;
+  return false;
+}
+
+export function extractNormalizedToolErrorMessage(step: ToolExecutionStep): {
+  toolName: string;
+  sampleMessage: string;
+  normalizedKey: string;
+} {
+  let raw = "";
+  if (typeof step.output === "string" && step.output.trim()) {
+    const trimmed = step.output.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        const candidate =
+          parsed.error ?? parsed.message ?? parsed.stderr ?? parsed.detail ?? parsed.reason;
+        if (typeof candidate === "string" && candidate.trim()) {
+          raw = candidate.trim();
+        }
+      } catch {
+        raw = trimmed;
+      }
+    }
+    if (!raw) raw = trimmed;
+  }
+
+  const firstLine =
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+  const sampleMessage = firstLine
+    .replace(/^error\s*[:：]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .slice(0, 120);
+
+  const lower = sampleMessage.toLowerCase();
+  let normalized = lower;
+  if (
+    /enoent|no such file or directory|file does not exist|path does not exist|cannot find (?:the )?(?:file|path)/i.test(
+      lower,
+    )
+  ) {
+    normalized = "file does not exist";
+  } else if (/eacces|eperm|permission denied/i.test(lower)) {
+    normalized = "permission denied";
+  } else if (/timed?\s*out|etimedout/i.test(lower)) {
+    normalized = "timeout";
+  } else {
+    normalized = lower
+      .replace(/['"`][^'"`\n]{2,180}['"`]/g, "<arg>")
+      .replace(/(?:\/[a-z0-9._-]+){2,}/gi, "<path>")
+      .replace(/[a-z]:\\[^\s'"]+/gi, "<path>")
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>")
+      .replace(/\b\d+\b/g, "<n>")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80);
+  }
+
+  const toolName = normalizeSubagentErrorToolName(step.name || step.label || "tool");
+  const normalizedKey = normalized ? `${toolName}: ${normalized}` : `${toolName}: error`;
+  return {
+    toolName,
+    sampleMessage:
+      normalized === "file does not exist" && !sampleMessage
+        ? "file does not exist"
+        : sampleMessage || "执行失败",
+    normalizedKey,
+  };
+}
+
+/**
+ * Normalizes verbose provider-formatted tool titles (`"File ../../../Foo.swift"`,
+ * `"Edit src/bar.ts"`, `"Run bash ..."`) into canonical tool names for error clustering.
+ */
+export function normalizeSubagentErrorToolName(rawToolName: string | undefined): string {
+  const trimmed = (rawToolName ?? "").trim();
+  if (!trimmed) return "tool";
+  const hasNewline = /[\r\n]/.test(trimmed);
+  const singleLine = trimmed.replace(/\s+/g, " ").trim();
+  const lower = singleLine.toLowerCase();
+
+  if (
+    /^(?:file|read)\s+\S+/i.test(singleLine) ||
+    /^(?:read_file|view_file|view_file_outline|view_code_item|file_read|readfile)$/i.test(singleLine)
+  ) {
+    return "read_file";
+  }
+
+  if (
+    /^(?:edit|write)\s+\S+/i.test(singleLine) ||
+    /^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|create_file|apply_patch|editfile|writefile)$/i.test(
+      singleLine,
+    )
+  ) {
+    return "write_file";
+  }
+
+  if (
+    hasNewline ||
+    /^run\s+(?:command|bash|shell)\b/i.test(singleLine) ||
+    /^(?:run_command|run_shell_command|bash|shell|sh|zsh|exec|execute|terminal)$/i.test(singleLine) ||
+    /^(?:cd|git|pnpm|npm|yarn|npx|python3?|node|cargo|ls|cat|rg|grep|find|curl|wget|mkdir|rm|cp|mv|sed|awk)\s+/i.test(
+      singleLine,
+    ) ||
+    /(?:&&|\|\||;\s*\w|\|\s*\w)/.test(singleLine) ||
+    (/^run\s+\S+\s+\S+/i.test(singleLine) &&
+      !lower.startsWith("run invoke_subagent") &&
+      !lower.startsWith("run manage_subagents"))
+  ) {
+    return "run_command";
+  }
+
+  return singleLine.slice(0, 64);
+}
+
+export type ClusteredToolTraceItem =
+  | { kind: "step"; key: string; step: ToolExecutionStep; index: number }
+  | {
+      kind: "error_cluster";
+      key: string;
+      signature: string;
+      toolName: string;
+      sampleMessage: string;
+      count: number;
+      steps: ToolExecutionStep[];
+      firstIndex: number;
+      lastIndex: number;
+    };
+
+/**
+ * Collapses consecutive (or, when `collapseNonAdjacent` is enabled, repeated) identical tool
+ * errors into compact expandable clusters (e.g. `read_file 失败 × 38 · file does not exist`)
+ * while preserving normal chronological steps intact.
+ */
+export function clusterRepeatedToolErrors(
+  steps: readonly ToolExecutionStep[],
+  opts?: { collapseNonAdjacent?: boolean },
+): ClusteredToolTraceItem[] {
+  const items: ClusteredToolTraceItem[] = [];
+  if (steps.length === 0) return items;
+
+  if (opts?.collapseNonAdjacent) {
+    const clusterBySig = new Map<
+      string,
+      {
+        signature: string;
+        toolName: string;
+        sampleMessage: string;
+        steps: ToolExecutionStep[];
+        firstIndex: number;
+        lastIndex: number;
+      }
+    >();
+    const order: Array<{ kind: "step"; index: number; step: ToolExecutionStep } | { kind: "sig"; sig: string }> = [];
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]!;
+      const isErr = step.status === "error" || Boolean(step.isError);
+      if (!isErr) {
+        order.push({ kind: "step", index: i, step });
+        continue;
+      }
+      const { toolName, sampleMessage, normalizedKey } = extractNormalizedToolErrorMessage(step);
+      const existing = clusterBySig.get(normalizedKey);
+      if (existing) {
+        existing.steps.push(step);
+        existing.lastIndex = i;
+      } else {
+        clusterBySig.set(normalizedKey, {
+          signature: normalizedKey,
+          toolName,
+          sampleMessage,
+          steps: [step],
+          firstIndex: i,
+          lastIndex: i,
+        });
+        order.push({ kind: "sig", sig: normalizedKey });
+      }
+    }
+    for (const entry of order) {
+      if (entry.kind === "step") {
+        items.push({ kind: "step", key: entry.step.id, step: entry.step, index: entry.index });
+      } else {
+        const group = clusterBySig.get(entry.sig)!;
+        if (group.steps.length === 1) {
+          const single = group.steps[0]!;
+          items.push({ kind: "step", key: single.id, step: single, index: group.firstIndex });
+        } else {
+          items.push({
+            kind: "error_cluster",
+            key: `cluster_${group.firstIndex}_${group.signature}`,
+            signature: group.signature,
+            toolName: group.toolName,
+            sampleMessage: group.sampleMessage,
+            count: group.steps.length,
+            steps: group.steps,
+            firstIndex: group.firstIndex,
+            lastIndex: group.lastIndex,
+          });
+        }
+      }
+    }
+    return items;
+  }
+
+  let i = 0;
+  while (i < steps.length) {
+    const step = steps[i]!;
+    const isErr = step.status === "error" || Boolean(step.isError);
+    if (!isErr) {
+      items.push({ kind: "step", key: step.id, step, index: i });
+      i += 1;
+      continue;
+    }
+    const { toolName, sampleMessage, normalizedKey } = extractNormalizedToolErrorMessage(step);
+    const run: ToolExecutionStep[] = [step];
+    let j = i + 1;
+    while (j < steps.length) {
+      const next = steps[j]!;
+      const nextErr = next.status === "error" || Boolean(next.isError);
+      if (!nextErr) break;
+      const nextInfo = extractNormalizedToolErrorMessage(next);
+      if (nextInfo.normalizedKey !== normalizedKey) break;
+      run.push(next);
+      j += 1;
+    }
+    if (run.length >= 2) {
+      items.push({
+        kind: "error_cluster",
+        key: `cluster_${i}_${normalizedKey}`,
+        signature: normalizedKey,
+        toolName,
+        sampleMessage,
+        count: run.length,
+        steps: run,
+        firstIndex: i,
+        lastIndex: j - 1,
+      });
+    } else {
+      items.push({ kind: "step", key: step.id, step, index: i });
+    }
+    i = j;
+  }
+  return items;
+}
+
+export type SubagentStreamItem =
+  | {
+      kind: "thought";
+      key: string;
+      seq: number;
+      text: string;
+      stepIndex?: number;
+      createdAt: number;
+    }
+  | {
+      kind: "message";
+      key: string;
+      seq: number;
+      text: string;
+      isFinalReport: boolean;
+      stepIndex?: number;
+      createdAt: number;
+    }
+  | { kind: "step"; key: string; seq: number; step: ToolExecutionStep }
+  | {
+      kind: "error_cluster";
+      key: string;
+      seq: number;
+      signature: string;
+      toolName: string;
+      sampleMessage: string;
+      count: number;
+      steps: ToolExecutionStep[];
+    };
+
+/**
+ * Builds an interleaved chronological subagent conversation + tool stream combining
+ * `subagent_thought`, `subagent_message`, and paired `tool_call`/`tool_result` bursts
+ * (collapsing repeated tool errors within each burst, or across the whole trace when `onlyErrors` is true).
+ */
+export function buildSubagentConversationStream(
+  events: readonly DurableEventRecord[],
+  opts?: { onlyErrors?: boolean; searchQuery?: string },
+): { items: SubagentStreamItem[]; toolStepCount: number; errorStepCount: number } {
+  if (events.length === 0) {
+    return { items: [], toolStepCount: 0, errorStepCount: 0 };
+  }
+  const onlyErrors = Boolean(opts?.onlyErrors);
+  const q = (opts?.searchQuery ?? "").trim().toLowerCase();
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+
+  const matchesToolQuery = (step: ToolExecutionStep): boolean => {
+    if (!q) return true;
+    const hay = `${step.name} ${step.label} ${step.detail} ${formatToolPayload(step.input)} ${step.output ?? ""}`.toLowerCase();
+    return hay.includes(q);
+  };
+
+  if (onlyErrors) {
+    const toolEvents = sorted.filter((e) => e.kind === "tool_call" || e.kind === "tool_result");
+    const turns = buildConversationTimeline(toolEvents);
+    const allSteps = turns.flatMap((t) => t.tools);
+    const errorSteps = allSteps.filter((s) => (s.status === "error" || Boolean(s.isError)) && matchesToolQuery(s));
+    const clustered = clusterRepeatedToolErrors(errorSteps, { collapseNonAdjacent: true });
+    const items: SubagentStreamItem[] = clustered.map((c, idx) =>
+      c.kind === "step"
+        ? { kind: "step", key: c.key, seq: idx, step: c.step }
+        : {
+            kind: "error_cluster",
+            key: c.key,
+            seq: idx,
+            signature: c.signature,
+            toolName: c.toolName,
+            sampleMessage: c.sampleMessage,
+            count: c.count,
+            steps: c.steps,
+          },
+    );
+    return {
+      items,
+      toolStepCount: allSteps.length,
+      errorStepCount: allSteps.filter((s) => s.status === "error" || Boolean(s.isError)).length,
+    };
+  }
+
+  const items: SubagentStreamItem[] = [];
+  let pendingToolEvents: DurableEventRecord[] = [];
+  let toolStepCount = 0;
+  let errorStepCount = 0;
+  let burstSeq = 0;
+
+  const flushToolBurst = () => {
+    if (pendingToolEvents.length === 0) return;
+    const baseSeq = pendingToolEvents[0]!.seq;
+    const turns = buildConversationTimeline(pendingToolEvents);
+    const burstSteps = turns.flatMap((t) => t.tools);
+    toolStepCount += burstSteps.length;
+    errorStepCount += burstSteps.filter((s) => s.status === "error" || Boolean(s.isError)).length;
+    const filteredSteps = q ? burstSteps.filter(matchesToolQuery) : burstSteps;
+    const clustered = clusterRepeatedToolErrors(filteredSteps, { collapseNonAdjacent: false });
+    const bIdx = burstSeq++;
+    for (const c of clustered) {
+      if (c.kind === "step") {
+        items.push({ kind: "step", key: `${bIdx}_${c.key}`, seq: baseSeq, step: c.step });
+      } else {
+        items.push({
+          kind: "error_cluster",
+          key: `${bIdx}_${c.key}`,
+          seq: baseSeq,
+          signature: c.signature,
+          toolName: c.toolName,
+          sampleMessage: c.sampleMessage,
+          count: c.count,
+          steps: c.steps,
+        });
+      }
+    }
+    pendingToolEvents = [];
+  };
+
+  for (const ev of sorted) {
+    if (ev.kind === "subagent_thought") {
+      flushToolBurst();
+      const p = (ev.payload ?? {}) as Record<string, unknown>;
+      const text = typeof p.text === "string" ? p.text.trim() : "";
+      if (!text) continue;
+      if (q && !text.toLowerCase().includes(q)) continue;
+      items.push({
+        kind: "thought",
+        key: ev.eventId || `thought_${ev.seq}`,
+        seq: ev.seq,
+        text,
+        ...(typeof p.stepIndex === "number" ? { stepIndex: p.stepIndex } : {}),
+        createdAt: ev.createdAt,
+      });
+    } else if (ev.kind === "subagent_message") {
+      flushToolBurst();
+      const p = (ev.payload ?? {}) as Record<string, unknown>;
+      const text = typeof p.text === "string" ? p.text.trim() : "";
+      if (!text) continue;
+      if (q && !text.toLowerCase().includes(q)) continue;
+      items.push({
+        kind: "message",
+        key: ev.eventId || `message_${ev.seq}`,
+        seq: ev.seq,
+        text,
+        isFinalReport: p.isFinalReport === true,
+        ...(typeof p.stepIndex === "number" ? { stepIndex: p.stepIndex } : {}),
+        createdAt: ev.createdAt,
+      });
+    } else if (ev.kind === "tool_call" || ev.kind === "tool_result") {
+      pendingToolEvents.push(ev);
+    }
+  }
+  flushToolBurst();
+
+  return { items, toolStepCount, errorStepCount };
+}
+
+function parseErrorGroupsPayload(raw: unknown): SubagentErrorGroup[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const groups: SubagentErrorGroup[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const key = typeof obj.key === "string" ? obj.key.trim() : "";
+    const count = typeof obj.count === "number" && Number.isFinite(obj.count) ? Math.max(0, Math.trunc(obj.count)) : 0;
+    if (!key || count <= 0) continue;
+    groups.push({
+      key,
+      count,
+      ...(typeof obj.toolName === "string" && obj.toolName.trim() ? { toolName: obj.toolName.trim() } : {}),
+      ...(typeof obj.sampleMessage === "string" && obj.sampleMessage.trim()
+        ? { sampleMessage: obj.sampleMessage.trim() }
+        : {}),
+    });
+  }
+  return groups;
+}
+
+function parseSubagentUsagePayload(raw: unknown): SubagentUsageMetrics | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const inputTokens =
+    typeof obj.inputTokens === "number" && Number.isFinite(obj.inputTokens) ? obj.inputTokens : undefined;
+  const outputTokens =
+    typeof obj.outputTokens === "number" && Number.isFinite(obj.outputTokens) ? obj.outputTokens : undefined;
+  const cachedTokens =
+    typeof obj.cachedTokens === "number" && Number.isFinite(obj.cachedTokens) ? obj.cachedTokens : undefined;
+  if (inputTokens === undefined && outputTokens === undefined && cachedTokens === undefined) return undefined;
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+  };
+}
+
+function parseStringArrayPayload(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const vals = raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
+  return vals.length > 0 ? vals : undefined;
+}
+
+function mapSummaryStatusToLaneStatus(status: SubagentSummaryRecord["status"] | string): NativeSubagentLane["status"] {
+  const s = String(status || "").trim().toLowerCase();
+  if (s === "running") return "running";
+  if (s === "error" || s === "failed") return "error";
+  if (s === "cancelled" || s === "canceled") return "cancelled";
+  return "done";
+}
+
+function computeLocalToolStats(tools: readonly ToolExecutionStep[]): {
+  stepCount: number;
+  successCount: number;
+  errorCount: number;
+  maxConsecutiveErrors: number;
+  errorGroups: SubagentErrorGroup[];
+} {
+  let successCount = 0;
+  let errorCount = 0;
+  let curConsec = 0;
+  let maxConsecutiveErrors = 0;
+  const groupMap = new Map<string, SubagentErrorGroup>();
+
+  for (const step of tools) {
+    const isErr = step.status === "error" || Boolean(step.isError);
+    if (isErr) {
+      errorCount += 1;
+      curConsec += 1;
+      if (curConsec > maxConsecutiveErrors) maxConsecutiveErrors = curConsec;
+      const { normalizedKey, sampleMessage } = extractNormalizedToolErrorMessage(step);
+      const existing = groupMap.get(normalizedKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        groupMap.set(normalizedKey, {
+          key: normalizedKey,
+          toolName: (step.name || step.label || "tool").trim(),
+          count: 1,
+          sampleMessage,
+        });
+      }
+    } else {
+      curConsec = 0;
+      if (step.status === "done") successCount += 1;
+    }
+  }
+  const errorGroups = [...groupMap.values()].sort((a, b) => b.count - a.count);
+  return {
+    stepCount: tools.length,
+    successCount,
+    errorCount,
+    maxConsecutiveErrors,
+    errorGroups,
+  };
+}
+
+function mergeLaneFields(
+  target: NativeSubagentLane,
+  seed?: Partial<Omit<NativeSubagentLane, "subagentId" | "tools">>,
+): void {
+  if (!seed) return;
+  if (seed.turnIndex !== undefined && target.turnIndex === undefined) target.turnIndex = seed.turnIndex;
+  if (seed.role && (!target.role || target.role === formatFallbackSubagentRole(target.subagentId))) {
+    target.role = seed.role.trim();
+  }
+  if (seed.agentType && !target.agentType) target.agentType = seed.agentType;
+  if (seed.model && !target.model) target.model = seed.model;
+  if (seed.promptPreview && !target.promptPreview) target.promptPreview = seed.promptPreview;
+  if (seed.prompt && (!target.prompt || seed.prompt.length > target.prompt.length)) {
+    target.prompt = seed.prompt;
+  }
+  if (seed.parentCallId && !target.parentCallId) target.parentCallId = seed.parentCallId;
+  if (seed.summaryPreview && !target.summaryPreview) target.summaryPreview = seed.summaryPreview;
+  if (seed.finalReport && (!target.finalReport || seed.finalReport.length > target.finalReport.length)) {
+    target.finalReport = seed.finalReport;
+  }
+  if (seed.workspaceUris && seed.workspaceUris.length > 0 && (!target.workspaceUris || target.workspaceUris.length === 0)) {
+    target.workspaceUris = [...seed.workspaceUris];
+  }
+  if (seed.startedAt && (!target.startedAt || seed.startedAt < target.startedAt)) {
+    target.startedAt = seed.startedAt;
+  }
+  const finished = seed.completedAt ?? seed.finishedAt;
+  if (finished && (!target.finishedAt || finished > target.finishedAt)) {
+    target.finishedAt = finished;
+    target.completedAt = finished;
+  }
+  if (seed.durationMs !== undefined && (target.durationMs === undefined || seed.durationMs > target.durationMs)) {
+    target.durationMs = seed.durationMs;
+  }
+  if (seed.stepCount !== undefined && (target.stepCount === undefined || seed.stepCount > target.stepCount)) {
+    target.stepCount = seed.stepCount;
+  }
+  if (seed.successCount !== undefined && (target.successCount === undefined || seed.successCount > target.successCount)) {
+    target.successCount = seed.successCount;
+  }
+  if (seed.errorCount !== undefined && (target.errorCount === undefined || seed.errorCount > target.errorCount)) {
+    target.errorCount = seed.errorCount;
+  }
+  if (seed.highErrorRate === true) {
+    target.highErrorRate = true;
+  }
+  if (seed.errorGroups && seed.errorGroups.length > 0) {
+    if (!target.errorGroups || seed.errorGroups.length >= target.errorGroups.length) {
+      target.errorGroups = seed.errorGroups.map((g) => ({ ...g }));
+    }
+  }
+  if (seed.currentAction !== undefined) {
+    target.currentAction = seed.currentAction;
+  }
+  if (seed.thinkingPreview !== undefined) {
+    target.thinkingPreview = seed.thinkingPreview;
+  }
+  if (seed.usage) {
+    target.usage = { ...target.usage, ...seed.usage };
+  }
+  if (seed.errorMessage && !target.errorMessage) {
+    target.errorMessage = seed.errorMessage;
+  }
+  if (seed.status && target.status === "running" && seed.status !== "running") {
+    target.status = seed.status;
+  }
+}
+
+export function subagentSummaryToLane(summary: SubagentSummaryRecord): NativeSubagentLane {
+  const mappedStatus = mapSummaryStatusToLaneStatus(summary.status);
+  return {
+    subagentId: summary.subagentId,
+    turnIndex: summary.turnIndex,
+    role: summary.role?.trim() || formatFallbackSubagentRole(summary.subagentId),
+    ...(summary.agentType ? { agentType: summary.agentType } : {}),
+    ...(summary.model ? { model: summary.model } : {}),
+    ...(summary.promptPreview ? { promptPreview: summary.promptPreview } : {}),
+    ...(summary.prompt ? { prompt: summary.prompt } : {}),
+    ...(summary.parentCallId ? { parentCallId: summary.parentCallId } : {}),
+    status: mappedStatus,
+    startedAt: summary.startedAt,
+    ...(summary.completedAt !== undefined ? { finishedAt: summary.completedAt, completedAt: summary.completedAt } : {}),
+    ...(summary.durationMs !== undefined ? { durationMs: summary.durationMs } : {}),
+    stepCount: summary.stepCount,
+    successCount: summary.successCount,
+    errorCount: summary.errorCount,
+    highErrorRate: summary.highErrorRate,
+    errorGroups: summary.errorGroups.map((g) => ({ ...g })),
+    ...(summary.currentAction ? { currentAction: summary.currentAction } : {}),
+    ...(summary.thinkingPreview ? { thinkingPreview: summary.thinkingPreview } : {}),
+    ...(summary.summaryPreview ? { summaryPreview: summary.summaryPreview } : {}),
+    ...(summary.finalReport ? { finalReport: summary.finalReport } : {}),
+    ...(summary.workspaceUris && summary.workspaceUris.length > 0
+      ? { workspaceUris: [...summary.workspaceUris] }
+      : {}),
+    ...(summary.usage ? { usage: { ...summary.usage } } : {}),
+    tools: [],
+  };
+}
+
 function extractSpawnToolSubagentInfo(step: ToolExecutionStep): {
   subagentId?: string;
   role?: string;
+  agentType?: string;
+  model?: string;
+  prompt?: string;
   promptPreview?: string;
 } | null {
   if (!NATIVE_SUBAGENT_SPAWN_TOOL_RE.test(step.name.trim())) return null;
   const unwrapped = unwrapToolInput(step.input);
   const pick = (...keys: string[]): string | undefined => {
-    for (const k of keys) {
-      const v = unwrapped[k];
-      if (typeof v === "string" && v.trim()) return v.trim();
-    }
-    return undefined;
+    const val = pickCaseInsensitiveString(unwrapped, ...keys);
+    return val || undefined;
   };
   const role =
     step.subagentRole ||
     pick("Role", "role", "name", "Name", "description", "subagent_type", "TypeName", "type");
+  const agentType = pick("TypeName", "typeName", "subagent_type", "agentType", "type");
+  const model = pick("Model", "model");
+  const fullPrompt = pick("Prompt", "prompt", "brief", "Brief", "task", "Task");
   const promptPreview =
-    step.subagentPromptPreview ||
-    pick("Prompt", "prompt", "brief", "Brief", "task", "Task")?.replace(/\s+/g, " ").slice(0, 220);
+    step.subagentPromptPreview || fullPrompt?.replace(/\s+/g, " ").slice(0, 220);
   let subagentId = step.subagentId || pick("subagentId", "conversationId", "agentId");
   if (!subagentId && step.output) {
     const outObj = unwrapToolInput(step.output);
-    for (const k of ["subagentId", "conversationId", "conversation_id", "agentId", "workerId"]) {
-      const v = outObj[k];
-      if (typeof v === "string" && v.trim()) {
-        subagentId = v.trim();
-        break;
-      }
-    }
+    const outId = pickCaseInsensitiveString(
+      outObj,
+      "subagentId",
+      "conversationId",
+      "conversation_id",
+      "agentId",
+      "workerId",
+    );
+    if (outId) subagentId = outId;
     if (!subagentId) {
       const m = SUBAGENT_OUTPUT_UUID_RE.exec(step.output);
       if (m?.[1]) subagentId = m[1];
@@ -1168,6 +1899,9 @@ function extractSpawnToolSubagentInfo(step: ToolExecutionStep): {
   return {
     ...(subagentId ? { subagentId } : {}),
     ...(role ? { role } : {}),
+    ...(agentType ? { agentType } : {}),
+    ...(model ? { model } : {}),
+    ...(fullPrompt ? { prompt: fullPrompt } : {}),
     ...(promptPreview ? { promptPreview } : {}),
   };
 }
@@ -1193,40 +1927,38 @@ export function groupSubagentToolSteps(
     if (!lane) {
       lane = {
         subagentId,
+        ...(seed?.turnIndex !== undefined ? { turnIndex: seed.turnIndex } : {}),
         role: seed?.role?.trim() || formatFallbackSubagentRole(subagentId),
         ...(seed?.agentType ? { agentType: seed.agentType } : {}),
+        ...(seed?.model ? { model: seed.model } : {}),
         ...(seed?.promptPreview ? { promptPreview: seed.promptPreview } : {}),
+        ...(seed?.prompt ? { prompt: seed.prompt } : {}),
         ...(seed?.parentCallId ? { parentCallId: seed.parentCallId } : {}),
         status: seed?.status ?? "running",
         startedAt: seed?.startedAt ?? 0,
-        ...(seed?.finishedAt ? { finishedAt: seed.finishedAt } : {}),
+        ...(seed?.completedAt ?? seed?.finishedAt
+          ? { finishedAt: seed?.completedAt ?? seed?.finishedAt, completedAt: seed?.completedAt ?? seed?.finishedAt }
+          : {}),
         ...(seed?.durationMs !== undefined ? { durationMs: seed.durationMs } : {}),
+        ...(seed?.stepCount !== undefined ? { stepCount: seed.stepCount } : {}),
+        ...(seed?.successCount !== undefined ? { successCount: seed.successCount } : {}),
+        ...(seed?.errorCount !== undefined ? { errorCount: seed.errorCount } : {}),
+        ...(seed?.highErrorRate !== undefined ? { highErrorRate: seed.highErrorRate } : {}),
+        ...(seed?.errorGroups ? { errorGroups: seed.errorGroups.map((g) => ({ ...g })) } : {}),
+        ...(seed?.currentAction ? { currentAction: seed.currentAction } : {}),
+        ...(seed?.thinkingPreview ? { thinkingPreview: seed.thinkingPreview } : {}),
         ...(seed?.summaryPreview ? { summaryPreview: seed.summaryPreview } : {}),
+        ...(seed?.finalReport ? { finalReport: seed.finalReport } : {}),
+        ...(seed?.workspaceUris ? { workspaceUris: [...seed.workspaceUris] } : {}),
+        ...(seed?.usage ? { usage: { ...seed.usage } } : {}),
+        ...(seed?.errorMessage ? { errorMessage: seed.errorMessage } : {}),
         tools: [],
       };
       lanesById.set(subagentId, lane);
       laneOrder.push(subagentId);
       return lane;
     }
-    if (seed?.role && (!lane.role || lane.role === formatFallbackSubagentRole(subagentId))) {
-      lane.role = seed.role.trim();
-    }
-    if (seed?.agentType && !lane.agentType) lane.agentType = seed.agentType;
-    if (seed?.promptPreview && !lane.promptPreview) lane.promptPreview = seed.promptPreview;
-    if (seed?.parentCallId && !lane.parentCallId) lane.parentCallId = seed.parentCallId;
-    if (seed?.summaryPreview && !lane.summaryPreview) lane.summaryPreview = seed.summaryPreview;
-    if (seed?.startedAt && (!lane.startedAt || seed.startedAt < lane.startedAt)) {
-      lane.startedAt = seed.startedAt;
-    }
-    if (seed?.finishedAt && (!lane.finishedAt || seed.finishedAt > lane.finishedAt)) {
-      lane.finishedAt = seed.finishedAt;
-    }
-    if (seed?.durationMs !== undefined && lane.durationMs === undefined) {
-      lane.durationMs = seed.durationMs;
-    }
-    if (seed?.status && lane.status === "running" && seed.status !== "running") {
-      lane.status = seed.status;
-    }
+    mergeLaneFields(lane, seed);
     return lane;
   };
 
@@ -1243,11 +1975,14 @@ export function groupSubagentToolSteps(
     }
   }
 
-  // First pass: capture spawn tool metadata so child steps inherit role & promptPreview
+  // First pass: capture spawn tool metadata so child steps inherit role, agentType, model & prompt
   const spawnMetaBySubagentId = new Map<
     string,
     {
       role?: string;
+      agentType?: string;
+      model?: string;
+      prompt?: string;
       promptPreview?: string;
       parentCallId: string;
       startedAt?: number;
@@ -1264,6 +1999,9 @@ export function groupSubagentToolSteps(
     if (spawnInfo?.subagentId) {
       spawnMetaBySubagentId.set(spawnInfo.subagentId, {
         ...(spawnInfo.role ? { role: spawnInfo.role } : {}),
+        ...(spawnInfo.agentType ? { agentType: spawnInfo.agentType } : {}),
+        ...(spawnInfo.model ? { model: spawnInfo.model } : {}),
+        ...(spawnInfo.prompt ? { prompt: spawnInfo.prompt } : {}),
         ...(spawnInfo.promptPreview ? { promptPreview: spawnInfo.promptPreview } : {}),
         parentCallId: step.callId,
         ...(step.subagentStartedAt ?? step.createdAt
@@ -1285,6 +2023,9 @@ export function groupSubagentToolSteps(
       const spawnMeta = spawnMetaBySubagentId.get(subId);
       const lane = ensureLane(subId, {
         role: step.subagentRole || spawnMeta?.role,
+        agentType: spawnMeta?.agentType,
+        model: spawnMeta?.model,
+        prompt: spawnMeta?.prompt,
         promptPreview: step.subagentPromptPreview || spawnMeta?.promptPreview,
         parentCallId: spawnMeta?.parentCallId,
         startedAt: step.subagentStartedAt ?? spawnMeta?.startedAt ?? step.createdAt ?? 0,
@@ -1306,6 +2047,9 @@ export function groupSubagentToolSteps(
     if (lanesById.has(subId) || meta.status) {
       ensureLane(subId, {
         role: meta.role,
+        agentType: meta.agentType,
+        model: meta.model,
+        prompt: meta.prompt,
         promptPreview: meta.promptPreview,
         parentCallId: meta.parentCallId,
         startedAt: meta.startedAt ?? 0,
@@ -1318,7 +2062,7 @@ export function groupSubagentToolSteps(
 
   const lanes = laneOrder.map((id) => {
     const lane = lanesById.get(id)!;
-    // Derive lane status & duration from tools when not explicitly finalized
+    // Derive lane status, error stats & duration from tools when not explicitly finalized
     const hasRunning = lane.tools.some((t) => t.status === "running");
     const hasCancelled = lane.tools.some((t) => t.status === "cancelled");
     const allErrored = lane.tools.length > 0 && lane.tools.every((t) => t.status === "error");
@@ -1327,9 +2071,33 @@ export function groupSubagentToolSteps(
     } else if (lane.status === "running" && lane.tools.length > 0) {
       lane.status = hasCancelled ? "cancelled" : allErrored ? "error" : "done";
     }
+    if (lane.tools.length > 0) {
+      const localStats = computeLocalToolStats(lane.tools);
+      lane.stepCount = Math.max(lane.stepCount ?? 0, localStats.stepCount);
+      lane.successCount = Math.max(lane.successCount ?? 0, localStats.successCount);
+      lane.errorCount = Math.max(lane.errorCount ?? 0, localStats.errorCount);
+      if (
+        lane.highErrorRate !== true &&
+        isHighErrorRate(lane.stepCount, lane.errorCount, localStats.maxConsecutiveErrors)
+      ) {
+        lane.highErrorRate = true;
+      }
+      if (!lane.errorGroups || lane.errorGroups.length === 0) {
+        if (localStats.errorGroups.length > 0) {
+          lane.errorGroups = localStats.errorGroups;
+        }
+      }
+    } else {
+      const effectiveSteps = lane.stepCount ?? 0;
+      const effectiveErrors = lane.errorCount ?? 0;
+      if (lane.highErrorRate === undefined) {
+        lane.highErrorRate = isHighErrorRate(effectiveSteps, effectiveErrors);
+      }
+    }
     if (lane.durationMs === undefined) {
-      if (lane.startedAt > 0 && lane.finishedAt && lane.finishedAt >= lane.startedAt) {
-        lane.durationMs = lane.finishedAt - lane.startedAt;
+      const endTs = lane.completedAt ?? lane.finishedAt;
+      if (lane.startedAt > 0 && endTs && endTs >= lane.startedAt) {
+        lane.durationMs = endTs - lane.startedAt;
       } else {
         const summed = lane.tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0);
         if (summed > 0) lane.durationMs = summed;
@@ -1365,13 +2133,7 @@ export function extractNativeSubagentLanesFromTurns(
             seen.add(t.id);
           }
         }
-        if (lane.role && existing.role === formatFallbackSubagentRole(lane.subagentId)) {
-          existing.role = lane.role;
-        }
-        if (lane.promptPreview && !existing.promptPreview) existing.promptPreview = lane.promptPreview;
-        if (lane.summaryPreview && !existing.summaryPreview) existing.summaryPreview = lane.summaryPreview;
-        if (lane.status !== "running") existing.status = lane.status;
-        if (lane.durationMs !== undefined) existing.durationMs = lane.durationMs;
+        mergeLaneFields(existing, lane);
       }
     }
   }
@@ -1463,6 +2225,7 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
 export function buildConversationTimeline(
   events: DurableEventRecord[],
   childSessions: SessionSummary[] = [],
+  subagentSummaries?: readonly SubagentSummaryRecord[],
 ): ConversationTurn[] {
   const turns = new Map<number, ConversationTurn>();
   const getTurn = (turnIndex: number, generation?: number): ConversationTurn => {
@@ -1773,26 +2536,44 @@ export function buildConversationTimeline(
             ? p.role.trim()
             : formatFallbackSubagentRole(subagentId);
         const agentType = typeof p.agentType === "string" && p.agentType.trim() ? p.agentType.trim() : undefined;
+        const model = typeof p.model === "string" && p.model.trim() ? p.model.trim() : undefined;
         const promptPreview =
           typeof p.promptPreview === "string" && p.promptPreview.trim() ? p.promptPreview.trim() : undefined;
+        const prompt = typeof p.prompt === "string" && p.prompt.trim() ? p.prompt.trim() : undefined;
+        const workspaceUris = parseStringArrayPayload(p.workspaceUris);
         const parentCallId =
           typeof p.parentCallId === "string" && p.parentCallId.trim() ? p.parentCallId.trim() : undefined;
+        const startedAt =
+          typeof p.startedAt === "number" && Number.isFinite(p.startedAt) && p.startedAt > 0
+            ? p.startedAt
+            : evt.createdAt;
         turn.subagents = turn.subagents ?? [];
         const existing = turn.subagents.find((s) => s.subagentId === subagentId);
         if (existing) {
-          if (role && existing.role === formatFallbackSubagentRole(subagentId)) existing.role = role;
-          if (agentType && !existing.agentType) existing.agentType = agentType;
-          if (promptPreview && !existing.promptPreview) existing.promptPreview = promptPreview;
-          if (parentCallId && !existing.parentCallId) existing.parentCallId = parentCallId;
+          mergeLaneFields(existing, {
+            turnIndex: turn.turnIndex,
+            role,
+            agentType,
+            model,
+            promptPreview,
+            prompt,
+            workspaceUris,
+            parentCallId,
+            startedAt,
+          });
         } else {
           turn.subagents.push({
             subagentId,
+            turnIndex: turn.turnIndex,
             role,
             ...(agentType ? { agentType } : {}),
+            ...(model ? { model } : {}),
             ...(promptPreview ? { promptPreview } : {}),
+            ...(prompt ? { prompt } : {}),
+            ...(workspaceUris ? { workspaceUris } : {}),
             ...(parentCallId ? { parentCallId } : {}),
             status: "running",
-            startedAt: evt.createdAt,
+            startedAt,
             tools: [],
           });
         }
@@ -1802,10 +2583,73 @@ export function buildConversationTimeline(
             step.subagentId = subagentId;
             if (role && !step.subagentRole) step.subagentRole = role;
             if (promptPreview && !step.subagentPromptPreview) step.subagentPromptPreview = promptPreview;
-            if (!step.subagentStartedAt) step.subagentStartedAt = evt.createdAt;
+            if (!step.subagentStartedAt) step.subagentStartedAt = startedAt;
             if (!step.subagentStatus) step.subagentStatus = "running";
           }
         }
+        break;
+      }
+      case "subagent_progress": {
+        const subagentId = typeof p.subagentId === "string" ? p.subagentId.trim() : "";
+        if (!subagentId) break;
+        const stepCount =
+          typeof p.stepCount === "number" && Number.isFinite(p.stepCount)
+            ? Math.max(0, Math.trunc(p.stepCount))
+            : undefined;
+        const successCount =
+          typeof p.successCount === "number" && Number.isFinite(p.successCount)
+            ? Math.max(0, Math.trunc(p.successCount))
+            : undefined;
+        const errorCount =
+          typeof p.errorCount === "number" && Number.isFinite(p.errorCount)
+            ? Math.max(0, Math.trunc(p.errorCount))
+            : undefined;
+        const consecutiveErrorCount =
+          typeof p.consecutiveErrorCount === "number" && Number.isFinite(p.consecutiveErrorCount)
+            ? Math.max(0, Math.trunc(p.consecutiveErrorCount))
+            : 0;
+        const currentAction =
+          typeof p.currentAction === "string" && p.currentAction.trim()
+            ? p.currentAction.trim()
+            : undefined;
+        const thinkingPreview =
+          typeof p.thinkingPreview === "string" && p.thinkingPreview.trim()
+            ? p.thinkingPreview.trim()
+            : undefined;
+        const errorGroups = parseErrorGroupsPayload(p.errorGroups);
+        const usage = parseSubagentUsagePayload(p.usage);
+        const highErrorRate =
+          typeof p.highErrorRate === "boolean"
+            ? p.highErrorRate
+            : isHighErrorRate(stepCount ?? 0, errorCount ?? 0, consecutiveErrorCount);
+
+        turn.subagents = turn.subagents ?? [];
+        let existing = turn.subagents.find((s) => s.subagentId === subagentId);
+        if (!existing) {
+          existing = {
+            subagentId,
+            turnIndex: turn.turnIndex,
+            role:
+              typeof p.role === "string" && p.role.trim()
+                ? p.role.trim()
+                : formatFallbackSubagentRole(subagentId),
+            status: "running",
+            startedAt: evt.createdAt,
+            tools: [],
+          };
+          turn.subagents.push(existing);
+        }
+        mergeLaneFields(existing, {
+          turnIndex: turn.turnIndex,
+          stepCount,
+          successCount,
+          errorCount,
+          highErrorRate,
+          errorGroups,
+          currentAction,
+          thinkingPreview,
+          usage,
+        });
         break;
       }
       case "subagent_done": {
@@ -1819,42 +2663,110 @@ export function buildConversationTimeline(
               ? "cancelled"
               : "done";
         const durationMs = typeof p.durationMs === "number" && Number.isFinite(p.durationMs) ? p.durationMs : undefined;
+        const startedAt =
+          typeof p.startedAt === "number" && Number.isFinite(p.startedAt) && p.startedAt > 0
+            ? p.startedAt
+            : durationMs !== undefined
+              ? Math.max(0, evt.createdAt - durationMs)
+              : evt.createdAt;
+        const completedAt =
+          typeof p.completedAt === "number" && Number.isFinite(p.completedAt) && p.completedAt > 0
+            ? p.completedAt
+            : evt.createdAt;
         const summaryPreview =
           typeof p.summaryPreview === "string" && p.summaryPreview.trim()
             ? p.summaryPreview.trim()
             : undefined;
+        const finalReport =
+          typeof p.finalReport === "string" && p.finalReport.trim()
+            ? p.finalReport.trim()
+            : undefined;
         const parentCallId =
           typeof p.parentCallId === "string" && p.parentCallId.trim() ? p.parentCallId.trim() : undefined;
+        const agentType = typeof p.agentType === "string" && p.agentType.trim() ? p.agentType.trim() : undefined;
+        const model = typeof p.model === "string" && p.model.trim() ? p.model.trim() : undefined;
+        const stepCount =
+          typeof p.stepCount === "number" && Number.isFinite(p.stepCount)
+            ? Math.max(0, Math.trunc(p.stepCount))
+            : undefined;
+        const successCount =
+          typeof p.successCount === "number" && Number.isFinite(p.successCount)
+            ? Math.max(0, Math.trunc(p.successCount))
+            : undefined;
+        const errorCount =
+          typeof p.errorCount === "number" && Number.isFinite(p.errorCount)
+            ? Math.max(0, Math.trunc(p.errorCount))
+            : undefined;
+        const highErrorRate =
+          typeof p.highErrorRate === "boolean"
+            ? p.highErrorRate
+            : stepCount !== undefined || errorCount !== undefined
+              ? isHighErrorRate(stepCount ?? 0, errorCount ?? 0)
+              : undefined;
+        const errorGroups = parseErrorGroupsPayload(p.errorGroups);
+        const usage = parseSubagentUsagePayload(p.usage);
+        const errorMessage =
+          typeof p.errorMessage === "string" && p.errorMessage.trim()
+            ? p.errorMessage.trim()
+            : undefined;
+
         turn.subagents = turn.subagents ?? [];
         const existing = turn.subagents.find((s) => s.subagentId === subagentId);
         if (existing) {
           existing.status = mappedStatus;
-          existing.finishedAt = evt.createdAt;
-          if (durationMs !== undefined) existing.durationMs = durationMs;
-          if (summaryPreview) existing.summaryPreview = summaryPreview;
-          if (typeof p.role === "string" && p.role.trim() && existing.role === formatFallbackSubagentRole(subagentId)) {
-            existing.role = p.role.trim();
-          }
+          existing.finishedAt = completedAt;
+          existing.completedAt = completedAt;
+          mergeLaneFields(existing, {
+            turnIndex: turn.turnIndex,
+            role: typeof p.role === "string" && p.role.trim() ? p.role.trim() : undefined,
+            agentType,
+            model,
+            parentCallId,
+            startedAt,
+            completedAt,
+            durationMs,
+            stepCount,
+            successCount,
+            errorCount,
+            highErrorRate,
+            errorGroups,
+            summaryPreview,
+            finalReport,
+            usage,
+            errorMessage,
+          });
         } else {
           turn.subagents.push({
             subagentId,
+            turnIndex: turn.turnIndex,
             role:
               typeof p.role === "string" && p.role.trim()
                 ? p.role.trim()
                 : formatFallbackSubagentRole(subagentId),
+            ...(agentType ? { agentType } : {}),
+            ...(model ? { model } : {}),
             ...(parentCallId ? { parentCallId } : {}),
             status: mappedStatus,
-            startedAt: durationMs !== undefined ? Math.max(0, evt.createdAt - durationMs) : evt.createdAt,
-            finishedAt: evt.createdAt,
+            startedAt,
+            finishedAt: completedAt,
+            completedAt,
             ...(durationMs !== undefined ? { durationMs } : {}),
+            ...(stepCount !== undefined ? { stepCount } : {}),
+            ...(successCount !== undefined ? { successCount } : {}),
+            ...(errorCount !== undefined ? { errorCount } : {}),
+            ...(highErrorRate !== undefined ? { highErrorRate } : {}),
+            ...(errorGroups ? { errorGroups } : {}),
             ...(summaryPreview ? { summaryPreview } : {}),
+            ...(finalReport ? { finalReport } : {}),
+            ...(usage ? { usage } : {}),
+            ...(errorMessage ? { errorMessage } : {}),
             tools: [],
           });
         }
         for (const step of turn.tools) {
           if (step.subagentId === subagentId || (parentCallId && step.callId === parentCallId)) {
             step.subagentStatus = mappedStatus;
-            step.subagentFinishedAt = evt.createdAt;
+            step.subagentFinishedAt = completedAt;
             if (summaryPreview) step.subagentSummaryPreview = summaryPreview;
           }
         }
@@ -1956,14 +2868,27 @@ export function buildConversationTimeline(
             }
           }
         } else {
+          const orphanName =
+            typeof p.name === "string" && p.name.trim()
+              ? p.name.trim()
+              : typeof p.toolName === "string" && p.toolName.trim()
+                ? p.toolName.trim()
+                : "";
+          const orphanDesc = orphanName
+            ? describeToolCall(
+                orphanName,
+                p.input,
+                typeof p.toolCategory === "string" ? p.toolCategory : undefined,
+              )
+            : null;
           turn.tools.push({
             id: evt.eventId,
             callId: callId || evt.eventId,
-            name: "tool_result",
-            label: "工具返回",
-            detail: output.slice(0, 80),
-            category: "other",
-            input: undefined,
+            name: orphanName || "tool_result",
+            label: orphanDesc?.label ?? "工具返回",
+            detail: orphanDesc?.detail || output.slice(0, 80),
+            category: orphanDesc?.category ?? "other",
+            input: p.input,
             output,
             isError,
             durationMs,
@@ -2331,6 +3256,42 @@ export function buildConversationTimeline(
       }
       default:
         break;
+    }
+  }
+
+  // Merge backend `subagentSummaries` (from `/events` response) into each turn cleanly without duplicates,
+  // while preserving newer live `subagent_progress` / `subagent_done` fields already folded from `events`.
+  if (subagentSummaries && subagentSummaries.length > 0) {
+    for (const summary of subagentSummaries) {
+      if (!summary?.subagentId?.trim()) continue;
+      const turn = getTurn(summary.turnIndex);
+      turn.subagents = turn.subagents ?? [];
+      const converted = subagentSummaryToLane(summary);
+      const existing = turn.subagents.find((s) => s.subagentId === converted.subagentId);
+      if (existing) {
+        const liveStepAhead =
+          existing.stepCount !== undefined &&
+          converted.stepCount !== undefined &&
+          existing.stepCount > converted.stepCount;
+        mergeLaneFields(existing, {
+          ...converted,
+          ...(liveStepAhead && existing.currentAction ? { currentAction: existing.currentAction } : {}),
+          ...(liveStepAhead && existing.thinkingPreview
+            ? { thinkingPreview: existing.thinkingPreview }
+            : {}),
+        });
+      } else {
+        turn.subagents.push(converted);
+      }
+    }
+    for (const turn of turns.values()) {
+      if (turn.subagents && turn.subagents.length > 1) {
+        turn.subagents.sort((a, b) => {
+          const sa = a.startedAt > 0 ? a.startedAt : Number.MAX_SAFE_INTEGER;
+          const sb = b.startedAt > 0 ? b.startedAt : Number.MAX_SAFE_INTEGER;
+          return sa - sb;
+        });
+      }
     }
   }
 

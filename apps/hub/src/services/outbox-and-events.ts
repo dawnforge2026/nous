@@ -1568,6 +1568,17 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (bot?.approvalRules) {
           payload.approvalRules = bot.approvalRules;
         }
+        if (bot?.additionalReadDirs && bot.additionalReadDirs.length > 0) {
+          const existingDirs = Array.isArray(payload.additionalReadDirs)
+            ? (payload.additionalReadDirs as unknown[]).filter(
+                (d): d is string => typeof d === "string" && d.trim().length > 0,
+              )
+            : [];
+          const mergedDirs = [...new Set([...bot.additionalReadDirs, ...existingDirs].map((d) => d.trim()))];
+          if (mergedDirs.length > 0) {
+            payload.additionalReadDirs = mergedDirs;
+          }
+        }
         const compiledGuards = this.ctx.knowledge.readInvariantGuards(botTarget);
         if (compiledGuards.length > 0) {
           payload.invariantGuards = compiledGuards;

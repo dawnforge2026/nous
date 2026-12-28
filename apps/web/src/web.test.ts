@@ -1873,6 +1873,7 @@ describe("@nous/web cockpit utilities", () => {
       "mcp",
       "other",
       "shell",
+      "subagent",
     ]);
     expect(OBSERVATORY_CATEGORY_META.computer).toEqual({
       code: "computer",

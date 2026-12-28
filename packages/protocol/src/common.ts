@@ -444,6 +444,7 @@ export const ToolCategorySchema = z.enum([
   "file_edit",
   "mcp",
   "delegate",
+  "subagent",
   "browser",
   "computer",
   "other",
@@ -456,6 +457,7 @@ export const ObservatoryLatencyCategorySchema = z.enum([
   "file_edit",
   "mcp",
   "delegate",
+  "subagent",
   "browser",
   "computer",
   "approval_wait",
@@ -510,7 +512,7 @@ export function isGenuineDelegationToolName(
     .map((v) => v.replace(/\s+/g, " ").trim());
   for (const c of candidates) {
     if (
-      /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i.test(
+      /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|nous_federation_delegate|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i.test(
         c,
       )
     ) {
@@ -569,11 +571,56 @@ export function isNativeSubagentSpawnTool(
 }
 
 /**
+ * Normalizes verbose provider-formatted tool titles (e.g. AGY's `"File ../../../Foo.swift"`,
+ * `"Edit src/bar.ts"`, `"Run bash ls -la"`) into concise canonical tool identifiers for
+ * subagent error-group clustering across ACP, CoreEngine, Web, and iOS.
+ */
+export function normalizeSubagentErrorToolName(toolName: string | undefined): string | undefined {
+  if (!toolName) return undefined;
+  const trimmed = toolName.trim();
+  if (!trimmed) return undefined;
+  const hasNewline = /[\r\n]/.test(trimmed);
+  const singleLine = trimmed.replace(/\s+/g, " ").trim();
+  const lower = singleLine.toLowerCase();
+
+  if (
+    /^(?:file|read)\s+\S+/i.test(singleLine) ||
+    /^(?:read_file|view_file|view_file_outline|view_code_item|file_read|readfile)$/i.test(singleLine)
+  ) {
+    return "read_file";
+  }
+
+  if (
+    /^(?:edit|write)\s+\S+/i.test(singleLine) ||
+    /^(?:write_file|edit_file|replace_file_content|multi_replace_file_content|write_to_file|create_file|apply_patch|editfile|writefile)$/i.test(
+      singleLine,
+    )
+  ) {
+    return "write_file";
+  }
+
+  if (
+    hasNewline ||
+    /^run\s+(?:command|bash|shell)\b/i.test(singleLine) ||
+    /^(?:run_command|run_shell_command|bash|shell|sh|zsh|exec|execute|terminal)$/i.test(singleLine) ||
+    /^(?:cd|git|pnpm|npm|yarn|npx|python3?|node|cargo|ls|cat|rg|grep|find|curl|wget|mkdir|rm|cp|mv|sed|awk)\s+/i.test(
+      singleLine,
+    ) ||
+    /(?:&&|\|\||;\s*\w|\|\s*\w)/.test(singleLine) ||
+    (/^run\s+\S+\s+\S+/i.test(singleLine) && !lower.startsWith("run invoke_subagent") && !lower.startsWith("run manage_subagents"))
+  ) {
+    return "run_command";
+  }
+
+  return singleLine.slice(0, 64);
+}
+
+/**
  * Pure, zero-dependency generic protocol classifier mapping raw tool identifiers or command previews
- * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | browser | computer | other`).
+ * into normalized protocol categories (`shell | file_read | file_edit | mcp | delegate | subagent | browser | computer | other`).
  * Strictly business-agnostic — never embeds application or domain-specific tool names.
  */
-export function classifyToolCategory(toolName: string): ToolCategory {
+export function classifyToolCategory(toolName: string, rawInput?: unknown): ToolCategory {
   const trimmed = toolName.trim();
   if (!trimmed) return "other";
 
@@ -581,15 +628,33 @@ export function classifyToolCategory(toolName: string): ToolCategory {
   const singleLine = trimmed.replace(/\s+/g, " ").trim();
   const lower = singleLine.toLowerCase();
 
-  // 1. Cross-bot / subagent delegation tools (check before generic MCP so hub delegate tools map here)
+  // 1. Cross-bot delegation tools (check before generic MCP so hub delegate tools map here;
+  //    never match provider-native subagent tools here!)
   if (
-    /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|bot_delegate|delegate_task|delegate|spawn_subagent|invoke_subagent|subagent)$/i.test(
+    /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|nous_federation_delegate|bot_delegate|delegate_task|delegate_to_bot|delegate)$/i.test(
       singleLine,
     ) ||
-    /^mcp__(?:[^_]|_(?!_))+__(?:.*delegate.*|.*subagent.*)$/i.test(singleLine) ||
-    /^mcp:(?:[^:]+):(?:.*delegate.*|.*subagent.*)$/i.test(singleLine)
+    /^mcp__(?:[^_]|_(?!_))+__(?:.*delegate.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*delegate.*)$/i.test(singleLine)
   ) {
     return "delegate";
+  }
+
+  // 1b. Provider-native subagent orchestration tools (MUST check before `^run\s+` shell prefix
+  //     so `Run manage_subagents` / `Run invoke_subagent` never misclassify as `shell` or `delegate`!)
+  if (
+    /^(?:run\s+)?(?:(?:[^\s:/]+[:/])*)?(?:invoke_subagent|spawn_subagent|launch_subagent|manage_subagents|define_subagent|subagent|swarm)(?:\s*\(.*\)|\s*[:：].*)?$/i.test(
+      singleLine,
+    ) ||
+    /^mcp__(?:[^_]|_(?!_))+__(?:.*subagent.*)$/i.test(singleLine) ||
+    /^mcp:(?:[^:]+):(?:.*subagent.*)$/i.test(singleLine) ||
+    /^(?:run\s+)?(?:Agent|Task)$/.test(singleLine) ||
+    /(?:^|[:/__])(?:claude_agent|agent_task)$/i.test(singleLine) ||
+    (/^(?:run\s+)?(?:agent|task)$/i.test(singleLine) &&
+      rawInput !== undefined &&
+      isNativeSubagentSpawnTool(singleLine.replace(/^run\s+/i, ""), undefined, rawInput))
+  ) {
+    return "subagent";
   }
 
   // 2. Browser automation tools (check before generic MCP so hub browser tools map here)

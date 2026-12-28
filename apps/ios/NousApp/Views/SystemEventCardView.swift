@@ -415,30 +415,23 @@ private struct DecisionAnsweredCardBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.ok)
-                SystemCardMetaPill(
-                    text: L10n.t("Decision Confirmed", "已完成决策"),
-                    tint: NousTheme.ok,
-                    background: NousTheme.ok.opacity(0.14)
-                )
-                .fixedSize()
-                Spacer(minLength: 4)
-                if let by = env.answeredBy, !by.isEmpty {
-                    SystemCardMetaPill(text: L10n.t("By \(by)", "决策人: \(by)"))
-                        .fixedSize()
+            FlowPillLayout(spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.ok)
+                    SystemCardMetaPill(
+                        text: L10n.t("Decision Confirmed", "已完成决策"),
+                        tint: NousTheme.ok,
+                        background: NousTheme.ok.opacity(0.14)
+                    )
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if !env.title.isEmpty {
                 Text(env.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(NousTheme.inkPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let by = env.answeredBy, !by.isEmpty {
+                    SystemCardMetaPill(text: L10n.t("By \(by)", "决策人: \(by)"))
+                }
             }
 
             if !env.question.isEmpty {
@@ -571,67 +564,45 @@ struct ExternalDelegationCardBody: View {
         env.batchItems.first
     }
 
-    private var singlePrURL: URL? {
-        guard let pr = env.prUrl, let url = URL(string: pr),
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            return nil
-        }
-        return url
-    }
-
-    private var hasSingleMetaPills: Bool {
-        (env.targetHub?.isEmpty == false)
-            || ((env.stepCount ?? 0) > 0)
-            || (env.branch?.isEmpty == false)
-            || (singlePrURL != nil)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 6) {
-                Image(systemName: "globe.americas.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.accent)
-                Text(headerTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(env.mode == .batch ? 2 : 1)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
+            FlowPillLayout(spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe.americas.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                    Text(headerTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                }
+
+                if env.mode != .batch, let hub = env.targetHub, !hub.isEmpty {
+                    SystemCardMetaPill(text: hub)
+                }
+
                 if env.mode != .batch, let status = env.status ?? primaryItem?.status {
                     let badge = ChildReportStatusBadgeMeta.resolve(status)
-                    SystemCardMetaPill(
-                        text: badge.label,
-                        tint: badge.color,
-                        background: badge.color.opacity(0.14)
-                    )
-                    .fixedSize()
+                    SystemCardMetaPill(text: badge.label, tint: badge.color, background: badge.color.opacity(0.14))
+                }
+
+                if env.mode != .batch, let steps = env.stepCount, steps > 0 {
+                    SystemCardMetaPill(text: L10n.t("\(steps) steps", "\(steps) 步"), isMonospaced: true)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
             if env.mode == .single {
-                if let title = env.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-                    Text(title)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                if hasSingleMetaPills {
+                if env.title != nil || env.branch != nil || env.prUrl != nil {
                     FlowPillLayout(spacing: 6) {
-                        if let hub = env.targetHub, !hub.isEmpty {
-                            SystemCardMetaPill(text: hub)
-                        }
-                        if let steps = env.stepCount, steps > 0 {
-                            SystemCardMetaPill(text: L10n.t("\(steps) steps", "\(steps) 步"), isMonospaced: true)
+                        if let title = env.title, !title.isEmpty {
+                            Text(title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
                         }
                         if let branch = env.branch, !branch.isEmpty {
                             SystemCardMetaPill(text: branch, icon: "arrow.triangle.branch", isMonospaced: true)
                         }
-                        if let url = singlePrURL {
+                        if let pr = env.prUrl, let url = URL(string: pr),
+                           let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                             Button {
                                 Haptics.light()
                                 openURL(url)
@@ -675,74 +646,44 @@ struct ExternalDelegationCardBody: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(env.batchItems) { item in
                         let st = ChildReportStatusBadgeMeta.resolve(item.status)
-                        let itemPrUrl: URL? = {
-                            guard let pr = item.prUrl, let url = URL(string: pr),
-                                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-                                return nil
-                            }
-                            return url
-                        }()
-                        let hasItemPills = ((item.stepCount ?? 0) > 0)
-                            || (item.branch?.isEmpty == false)
-                            || (itemPrUrl != nil)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .center, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            FlowPillLayout(spacing: 6) {
+                                SystemCardMetaPill(text: st.label, tint: st.color, background: st.color.opacity(0.14))
                                 Text(item.targetBot ?? L10n.t("Remote Bot", "远端 Bot"))
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(NousTheme.inkPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                if let hub = item.targetHub, !hub.isEmpty {
+                                if let hub = item.targetHub {
                                     Text("@\(hub)")
                                         .font(.caption2)
                                         .foregroundStyle(NousTheme.inkTertiary)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
                                 }
-                                Spacer(minLength: 4)
-                                SystemCardMetaPill(
-                                    text: st.label,
-                                    tint: st.color,
-                                    background: st.color.opacity(0.14)
-                                )
-                                .fixedSize()
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            if let title = item.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-                                Text(title)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-
-                            if hasItemPills {
-                                FlowPillLayout(spacing: 6) {
-                                    if let steps = item.stepCount, steps > 0 {
-                                        SystemCardMetaPill(text: L10n.t("\(steps) steps", "\(steps) 步"), isMonospaced: true)
+                                if let title = item.title {
+                                    Text("· \(title)")
+                                        .font(.caption)
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                }
+                                if let steps = item.stepCount, steps > 0 {
+                                    SystemCardMetaPill(text: L10n.t("\(steps) steps", "\(steps) 步"), isMonospaced: true)
+                                }
+                                if let branch = item.branch {
+                                    SystemCardMetaPill(text: branch, icon: "arrow.triangle.branch", isMonospaced: true)
+                                }
+                                if let pr = item.prUrl, let url = URL(string: pr),
+                                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                                    Button {
+                                        Haptics.light()
+                                        openURL(url)
+                                    } label: {
+                                        SystemCardMetaPill(
+                                            text: "PR",
+                                            icon: "arrow.up.right.square",
+                                            tint: NousTheme.accent,
+                                            background: NousTheme.accentSoft
+                                        )
                                     }
-                                    if let branch = item.branch, !branch.isEmpty {
-                                        SystemCardMetaPill(text: branch, icon: "arrow.triangle.branch", isMonospaced: true)
-                                    }
-                                    if let url = itemPrUrl {
-                                        Button {
-                                            Haptics.light()
-                                            openURL(url)
-                                        } label: {
-                                            SystemCardMetaPill(
-                                                text: "PR",
-                                                icon: "arrow.up.right.square",
-                                                tint: NousTheme.accent,
-                                                background: NousTheme.accentSoft
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
-
                             if let summary = item.summary, !summary.isEmpty {
                                 Text(summary)
                                     .font(.caption)
@@ -867,106 +808,43 @@ private struct GenericSystemCardBody: View {
 struct FlowPillLayout: Layout {
     var spacing: CGFloat = 6
 
-    private struct PlacedItem {
-        let index: Int
-        let x: CGFloat
-        let width: CGFloat
-        let height: CGFloat
-    }
-
-    private struct Row {
-        var items: [PlacedItem]
-        var y: CGFloat
-        var height: CGFloat
-    }
-
-    private func computeRows(
-        subviews: Subviews,
-        maxWidth: CGFloat,
-        proposedWidth: CGFloat?
-    ) -> (rows: [Row], maxRowWidth: CGFloat, totalHeight: CGFloat) {
-        guard !subviews.isEmpty else {
-            return ([], 0, 0)
-        }
-
-        var rows: [Row] = []
-        var currentItems: [PlacedItem] = []
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
-        var maxRowWidth: CGFloat = 0
 
-        for (idx, subview) in subviews.enumerated() {
-            let measured = subview.sizeThatFits(
-                ProposedViewSize(width: proposedWidth, height: nil)
-            )
-            let w = min(measured.width, maxWidth)
-            let h = measured.height
-
-            if x > 0 && x + w > maxWidth + 0.5 {
-                let finishedWidth = max(x - spacing, 0)
-                maxRowWidth = max(maxRowWidth, finishedWidth)
-                rows.append(Row(items: currentItems, y: y, height: rowHeight))
-                currentItems = []
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if x > 0 && x + size.width > maxWidth {
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
             }
-
-            currentItems.append(PlacedItem(index: idx, x: x, width: w, height: h))
-            rowHeight = max(rowHeight, h)
-            x += w + spacing
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
         }
-
-        if !currentItems.isEmpty {
-            let finishedWidth = max(x - spacing, 0)
-            maxRowWidth = max(maxRowWidth, finishedWidth)
-            rows.append(Row(items: currentItems, y: y, height: rowHeight))
-        }
-
-        let totalHeight = rows.last.map { $0.y + $0.height } ?? 0
-        return (rows, min(maxWidth, maxRowWidth), totalHeight)
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let proposedFiniteWidth: CGFloat? = {
-            guard let w = proposal.width, w.isFinite, w > 0 else { return nil }
-            return w
-        }()
-        let maxWidth = proposedFiniteWidth ?? .infinity
-
-        guard !subviews.isEmpty else {
-            return CGSize(width: proposedFiniteWidth ?? 0, height: 0)
-        }
-
-        let layout = computeRows(
-            subviews: subviews,
-            maxWidth: maxWidth,
-            proposedWidth: proposedFiniteWidth
-        )
-        return CGSize(width: proposedFiniteWidth ?? layout.maxRowWidth, height: layout.totalHeight)
+        return CGSize(width: min(maxWidth, max(x - spacing, 0)), height: y + rowHeight)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard !subviews.isEmpty else { return }
-        let proposedFiniteWidth: CGFloat? = bounds.width.isFinite && bounds.width > 0 ? bounds.width : nil
-        let maxWidth = proposedFiniteWidth ?? .infinity
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
 
-        let layout = computeRows(
-            subviews: subviews,
-            maxWidth: maxWidth,
-            proposedWidth: proposedFiniteWidth
-        )
-
-        for row in layout.rows {
-            for item in row.items {
-                let yOffset = (row.height - item.height) / 2
-                subviews[item.index].place(
-                    at: CGPoint(x: bounds.minX + item.x, y: bounds.minY + row.y + yOffset),
-                    anchor: .topLeading,
-                    proposal: ProposedViewSize(width: item.width, height: item.height)
-                )
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
             }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height)
+            )
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
         }
     }
 }

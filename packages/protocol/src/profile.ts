@@ -56,6 +56,8 @@ export const ProfileProviderConfigSchema = z.object({
   /** Optional isolated data directories (used by agy-acp launcher). */
   appDataDir: z.string().min(1).optional(),
   geminiDir: z.string().min(1).optional(),
+  /** Optional extra read-only workspace directories mounted via `--add-dir` (e.g. `agy acp --add-dir`). */
+  additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
   /** Optional per-provider override for ACP permission handling (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
 });

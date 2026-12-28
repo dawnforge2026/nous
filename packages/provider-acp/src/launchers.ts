@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, posix, resolve, win32 } from "node:path";
 import { findExecutableOnPath, unwrapWindowsCommandShim } from "@nous/node-runtimes";
@@ -18,6 +19,9 @@ export interface AgyAcpLauncherOptions {
   executable?: string;
   appDataDir?: string;
   geminiDir?: string;
+  additionalReadDirs?: string[];
+  /** When true, drops non-existent directories from `additionalReadDirs` instead of passing them. */
+  ignoreMissingReadDirs?: boolean;
   acpPermissionPolicy?: AcpPermissionPolicy;
   permissionArgs?: string[];
   extraArgs?: string[];
@@ -42,10 +46,40 @@ export interface DiscoverAcpProvidersOptions {
   extraBinDirs?: string[];
   appDataDir?: string;
   geminiDir?: string;
+  additionalReadDirs?: string[];
   acpPermissionPolicy?: AcpPermissionPolicy;
   customProviders?: Array<AcpServerLaunchConfig | ProfileProviderConfig>;
   /** Override PATH lookup for deterministic unit testing. */
   lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+}
+
+/**
+ * Validates, resolves, and deduplicates optional extra read-only workspace directories
+ * for ACP sandboxes (e.g. `agy acp --add-dir`). Empty/whitespace entries are ignored.
+ * When `onlyExisting` is true, non-existent filesystem paths are skipped gracefully.
+ */
+export function normalizeAdditionalReadDirs(
+  dirs?: readonly string[],
+  opts: { onlyExisting?: boolean } = {},
+): string[] {
+  if (!Array.isArray(dirs) || dirs.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of dirs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const normalized = resolve(trimmed);
+    const dedupKey =
+      process.platform === "win32" || process.platform === "darwin"
+        ? normalized.toLowerCase()
+        : normalized;
+    if (seen.has(dedupKey)) continue;
+    if (opts.onlyExisting && !existsSync(normalized)) continue;
+    seen.add(dedupKey);
+    out.push(normalized);
+  }
+  return out;
 }
 
 const DEFAULT_AGY_ENV_ALLOWLIST = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"];
@@ -144,6 +178,12 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
   if (opts.geminiDir) {
     rawArgs.push("--gemini-dir", resolve(opts.geminiDir));
   }
+  const additionalReadDirs = normalizeAdditionalReadDirs(opts.additionalReadDirs, {
+    onlyExisting: opts.ignoreMissingReadDirs === true,
+  });
+  for (const dir of additionalReadDirs) {
+    rawArgs.push("--add-dir", dir);
+  }
   if (opts.permissionArgs?.length) {
     rawArgs.push(...opts.permissionArgs);
   }
@@ -166,12 +206,16 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_AGY_ENV_ALLOWLIST,
     extraEnv: opts.extraEnv,
     sandboxAllowWriteDirs: providerWriteDirs,
+    ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     cliBypassArgs,
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
     idleTimeoutMs: opts.idleTimeoutMs,
   };
 }
+
+/** Alias for `buildAgyAcpLaunchConfig` supporting repeatable `--add-dir` mounting. */
+export const createAgyAcpLauncherConfig = buildAgyAcpLaunchConfig;
 
 /**
  * Builds an ACP launch config for Codex (`codex-acp`).
@@ -254,10 +298,32 @@ function normalizeCustomProvider(
       sandboxAllowWriteDirs.push(absGemini);
     }
   }
-  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
   const isAgyProvider =
     cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
+  const additionalReadDirs = normalizeAdditionalReadDirs(
+    maybeAgy.additionalReadDirs ?? (cfg as AcpServerLaunchConfig).additionalReadDirs,
+  );
+  if (isAgyProvider && additionalReadDirs.length > 0) {
+    const existingAddDirs = new Set<string>();
+    for (let i = 0; i < rawArgs.length; i++) {
+      const arg = rawArgs[i]!;
+      if (arg === "--add-dir" && i + 1 < rawArgs.length) {
+        existingAddDirs.add(resolve(rawArgs[i + 1]!));
+        i += 1;
+      } else if (arg.startsWith("--add-dir=")) {
+        const val = arg.slice("--add-dir=".length).trim();
+        if (val) existingAddDirs.add(resolve(val));
+      }
+    }
+    for (const dir of additionalReadDirs) {
+      if (!existingAddDirs.has(dir)) {
+        rawArgs.push("--add-dir", dir);
+        existingAddDirs.add(dir);
+      }
+    }
+  }
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
   const existingCliBypass = (cfg as AcpServerLaunchConfig).cliBypassArgs ?? [];
   const mergedCliBypass = mergeCliBypassArgs(
     existingCliBypass,
@@ -272,6 +338,7 @@ function normalizeCustomProvider(
     allowlistEnvKeys: cfg.allowlistEnvKeys,
     extraEnv: cfg.extraEnv,
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
+    ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
@@ -297,6 +364,7 @@ export function discoverInstalledAcpProviders(
         executable: agyBin,
         appDataDir: opts.appDataDir,
         geminiDir: opts.geminiDir,
+        additionalReadDirs: opts.additionalReadDirs,
         acpPermissionPolicy: opts.acpPermissionPolicy,
       }),
     );

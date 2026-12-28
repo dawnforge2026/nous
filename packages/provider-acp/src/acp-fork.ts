@@ -17,6 +17,7 @@ export interface AcpForkSessionOptions {
   systemPrompt?: string;
   permissionLevel?: PermissionLevel;
   acpPermissionPolicy?: AcpPermissionPolicy;
+  additionalReadDirs?: string[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];
   signal?: AbortSignal;

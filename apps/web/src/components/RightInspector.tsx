@@ -381,6 +381,7 @@ function RightInspectorInner({
             ) : collab.liveTrace ? (
               <Suspense fallback={<InspectorLazySkeleton />}>
                 <LazyInspectorCollaborationPanel
+                  hubUrl={hubUrl}
                   trace={collab.liveTrace} maximized={maximized} theme={theme} activeSessionId={session.id}
                   metric={collab.traceMetric} onChangeMetric={collab.setTraceMetric}
                   selectedBot={collab.selectedTraceBot} selectedBotIndex={collab.selectedTraceBotIndex}

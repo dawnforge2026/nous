@@ -17,8 +17,9 @@ import { applyMigrationV26 } from "./migrations/v26-agentops-budgets-and-batch-m
 import { applyMigrationV27 } from "./migrations/v27-push-preferences.js";
 import { applyMigrationV28 } from "./migrations/v28-bounded-memory.js";
 import { applyMigrationV29 } from "./migrations/v29-anomaly-alerted-at.js";
+import { applyMigrationV30 } from "./migrations/v30-subagent-event-index.js";
 
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 30;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -887,6 +888,8 @@ export class CoreDatabase {
     applyMigrationV28(this.db);
     // Idempotent v29 migration: agent_anomalies.alerted_at for durable cross-restart alert deduplication
     applyMigrationV29(this.db);
+    // Idempotent v30 migration: session_events.subagent_id column, composite index & legacy backfill
+    applyMigrationV30(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

@@ -162,6 +162,17 @@ export function normalizeObservatoryToolName(rawName: string): string {
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
 
+  // Provider-native subagent orchestration tools (check before `^run\s+` shell prefix)
+  if (
+    /^(?:run\s+)?(?:(?:[^\s:/]+[:/])*)?(?:invoke_subagent|spawn_subagent|launch_subagent|manage_subagents|define_subagent|subagent|swarm)(?:\s*\(.*\)|\s*[:：].*)?$/i.test(
+      singleLine,
+    ) ||
+    /^(?:run\s+)?(?:Agent|Task)$/.test(singleLine) ||
+    /(?:^|[:/__])(?:claude_agent|agent_task)$/i.test(singleLine)
+  ) {
+    return "Subagent";
+  }
+
   // Raw multi-line scripts or shell invocations
   if (
     hasNewline ||
@@ -217,6 +228,7 @@ export function normalizeObservatoryToolName(rawName: string): string {
 
 export function classifyObservatoryToolCategory(normalizedName: string): string {
   if (normalizedName === "Shell") return "Shell";
+  if (normalizedName === "Subagent") return "Subagent";
   if (normalizedName === "File" || normalizedName === "Read File" || normalizedName === "Edit File") {
     return "File";
   }

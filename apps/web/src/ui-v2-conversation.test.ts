@@ -302,20 +302,24 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
       "读取 7 个文件 · 编辑 3 处 · 执行 2 条命令 · 10 次扩展调用",
     );
 
-    // Recovered intermediate error: step 1 errored, step 2 succeeded -> calm amber, NO danger badge
+    // Low-rate transient error: 1 of 4 steps errored (25% < 30%, 1 consecutive < 5) and later succeeded -> calm recovered
     const recoveredSteps: ToolExecutionStep[] = [
       makeTool({ id: "s1", category: "exec", name: "run_command", status: "error", isError: true }),
       makeTool({ id: "s2", category: "exec", name: "run_command", status: "done", isError: false }),
+      makeTool({ id: "s3", category: "exec", name: "run_command", status: "done", isError: false }),
+      makeTool({ id: "s4", category: "exec", name: "run_command", status: "done", isError: false }),
     ];
     expect(classifyToolTimelineErrors(recoveredSteps)).toEqual({
       severity: "recovered",
       errorCount: 1,
       recoveredCount: 1,
+      errorRate: 0.25,
+      maxConsecutiveErrors: 1,
     });
     const recoveredHtml = renderToStaticMarkup(
       createElement(ToolTimelineGroup, { tools: recoveredSteps }),
     );
-    expect(recoveredHtml).toContain("执行 2 条命令");
+    expect(recoveredHtml).toContain("执行 3 条命令 · 1 次失败");
     expect(recoveredHtml).toContain('data-error-severity="recovered"');
     expect(recoveredHtml).toContain('data-testid="tool-recovered-note"');
     expect(recoveredHtml).not.toContain('data-testid="tool-fatal-badge"');
@@ -330,6 +334,8 @@ describe("@nous/web UI v2: Core Conversation, Markdown 2.0, Timelines, Plan Tray
       severity: "fatal",
       errorCount: 1,
       recoveredCount: 0,
+      errorRate: 0.5,
+      maxConsecutiveErrors: 1,
     });
     const fatalHtml = renderToStaticMarkup(createElement(ToolTimelineGroup, { tools: fatalSteps }));
     expect(fatalHtml).toContain('data-error-severity="fatal"');

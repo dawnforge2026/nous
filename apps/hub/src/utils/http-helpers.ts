@@ -114,6 +114,7 @@ export const SubmitTurnRequestSchema = z.object({
   acpPermissionPolicy: AcpPermissionPolicySchema.optional(),
   artifacts: z.array(z.unknown()).optional(),
   mcpServers: z.array(McpServerConfigSchema).optional(),
+  additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
   useSandbox: z.boolean().optional(),
   completionCallback: SessionCompletionCallbackInputSchema.optional(),
 });

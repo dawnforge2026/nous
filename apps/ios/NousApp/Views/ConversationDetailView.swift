@@ -23,11 +23,13 @@ private struct PairedToolCall: Identifiable, Equatable {
 private enum ConversationTimelineItem: Identifiable {
     case event(SessionEvent)
     case toolGroup(id: String, calls: [PairedToolCall])
+    case subagentOverview(id: String, lanes: [SubagentLaneViewModel])
 
     var id: String {
         switch self {
         case .event(let ev): return "ev-\(ev.id)"
         case .toolGroup(let id, _): return id
+        case .subagentOverview(let id, _): return id
         }
     }
 }
@@ -97,6 +99,8 @@ struct ConversationDetailView: View {
 
     // Unified floating tray (Action Dock + Session Plan Bar)
     @State private var showPlanExpanded = false
+    @State private var inspectedSubagent: SubagentLaneViewModel? = nil
+    @State private var fetchedSubagentSummaries: [SubagentSummaryRecord] = []
     @State private var isActionDockExpanded = false
     @State private var actionDockIndex = 0
     @State private var knownDockItemIds: Set<String> = []
@@ -289,13 +293,15 @@ struct ConversationDetailView: View {
                                                             inspectedToolCall = tapped
                                                         }
                                                         .id(item.id)
+                                                    case .subagentOverview(_, let lanes):
+                                                        SubagentOverviewCardView(lanes: lanes) { tapped in
+                                                            Haptics.light()
+                                                            inspectedSubagent = tapped
+                                                        }
+                                                        .id(item.id)
                                                     }
                                                 }
                                             }
-                                        }
-
-                                        if !cachedTimeline.subagents.isEmpty {
-                                            subagentParallelCard
                                         }
 
                                         ForEach(cachedTimeline.items) { item in
@@ -307,6 +313,12 @@ struct ConversationDetailView: View {
                                                 GroupedToolTimelineCard(calls: calls, initiallyExpanded: startAtTop) { tapped in
                                                     Haptics.light()
                                                     inspectedToolCall = tapped
+                                                }
+                                                .id(item.id)
+                                            case .subagentOverview(_, let lanes):
+                                                SubagentOverviewCardView(lanes: lanes) { tapped in
+                                                    Haptics.light()
+                                                    inspectedSubagent = tapped
                                                 }
                                                 .id(item.id)
                                             }
@@ -487,9 +499,16 @@ struct ConversationDetailView: View {
             hasSettledInitialScroll = false
             didScrollToHighlightTurn = false
             didSeedDockItems = false
+            fetchedSubagentSummaries = []
             await store.openSession(sessionId)
+            if let res = try? await store.fetchSessionSubagents(sessionId: sessionId) {
+                fetchedSubagentSummaries = res.subagents
+            }
             rebuildTimelineCache()
             rebuildFindMatchCache()
+        }
+        .onChange(of: fetchedSubagentSummaries) { _, _ in
+            rebuildTimelineCache()
         }
         .onChange(of: isComposerFocused) { _, focused in
             if focused && (isActionDockExpanded || showPlanExpanded) {
@@ -536,6 +555,15 @@ struct ConversationDetailView: View {
                 await uploadPickedPhoto(item)
                 selectedPhotoItem = nil
             }
+        }
+        .sheet(item: $inspectedSubagent) { lane in
+            SubagentDetailSheetView(
+                store: store,
+                sessionId: sessionId,
+                lane: lane,
+                localEvents: store.activeSessionEvents
+            )
+            .environment(\.nousFilePreviewContext, filePreviewContext)
         }
         .sheet(item: $inspectedToolCall) { call in
             ToolCallDetailSheet(call: call)
@@ -627,6 +655,7 @@ struct ConversationDetailView: View {
 
         let mainItems = buildTimelineItems(
             from: events,
+            summaries: fetchedSubagentSummaries,
             idPrefix: "",
             approvalResolutions: approvalResById,
             decisionResolutions: decisionResById
@@ -636,6 +665,7 @@ struct ConversationDetailView: View {
         for ch in chapters {
             chapterItemsMap[ch.id] = buildTimelineItems(
                 from: ch.events,
+                summaries: [],
                 idPrefix: "ch-\(ch.id)-",
                 approvalResolutions: approvalResById,
                 decisionResolutions: decisionResById
@@ -660,6 +690,7 @@ struct ConversationDetailView: View {
 
     private func buildTimelineItems(
         from events: [SessionEvent],
+        summaries: [SubagentSummaryRecord] = [],
         idPrefix: String,
         approvalResolutions: [String: SessionEvent],
         decisionResolutions: [String: SessionEvent]
@@ -680,6 +711,10 @@ struct ConversationDetailView: View {
             }
         }
 
+        let lanesByTurn = SubagentTimelineParser.buildLanesByTurn(events: events, summaries: summaries)
+        var emittedSubagentTurns: Set<Int> = []
+        var currentTurnIndex: Int? = nil
+
         var result: [ConversationTimelineItem] = []
         var activeToolOrder: [String] = []
         var activeToolMap: [String: PairedToolCall] = [:]
@@ -695,8 +730,26 @@ struct ConversationDetailView: View {
             groupLastSeq = nil
         }
 
+        func emitSubagentsIfNeeded(for turnIndex: Int) {
+            guard !emittedSubagentTurns.contains(turnIndex),
+                  let lanes = lanesByTurn[turnIndex],
+                  !lanes.isEmpty else { return }
+            emittedSubagentTurns.insert(turnIndex)
+            result.append(.subagentOverview(id: "\(idPrefix)subagents-turn-\(turnIndex)", lanes: lanes))
+        }
+
         for ev in events {
             if ev.payload["superseded"]?.boolValue == true {
+                continue
+            }
+
+            if let prevTurn = currentTurnIndex, ev.turnIndex != prevTurn {
+                flushToolGroup()
+                emitSubagentsIfNeeded(for: prevTurn)
+            }
+            currentTurnIndex = ev.turnIndex
+
+            if SubagentTimelineParser.isSubagentInternalEvent(ev) {
                 continue
             }
 
@@ -774,10 +827,19 @@ struct ConversationDetailView: View {
                 }
 
                 flushToolGroup()
+                if ev.kind == "assistant_final" {
+                    emitSubagentsIfNeeded(for: ev.turnIndex)
+                }
                 result.append(.event(ev))
             }
         }
         flushToolGroup()
+        if let lastTurn = currentTurnIndex {
+            emitSubagentsIfNeeded(for: lastTurn)
+        }
+        for turnIdx in lanesByTurn.keys.sorted() where !emittedSubagentTurns.contains(turnIdx) {
+            emitSubagentsIfNeeded(for: turnIdx)
+        }
         return result
     }
 
@@ -1444,46 +1506,6 @@ struct ConversationDetailView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-plan-bar")
-    }
-
-    // MARK: - Collapsible Subagent Parallel Card (Localized Statuses)
-
-    private var subagentParallelCard: some View {
-        DisclosureGroup(isExpanded: $showSubagentsExpanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(cachedTimeline.subagents) { item in
-                    HStack(spacing: 8) {
-                        Image(systemName: item.status == "running" ? "circle.dotted" : (item.status == "completed" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"))
-                            .font(.caption)
-                            .foregroundStyle(item.status == "running" ? NousTheme.delegation : (item.status == "completed" ? NousTheme.ok : NousTheme.danger))
-                        Text(item.role)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(NousTheme.inkPrimary)
-                        Spacer()
-                        Text(L10n.subagentStatus(item.status))
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(NousTheme.inkSecondary)
-                    }
-                }
-            }
-            .padding(.top, 8)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.delegation)
-                Text(L10n.t(
-                    "Parallel Subagents (\(cachedTimeline.subagents.count))",
-                    "并行子智能体 (\(cachedTimeline.subagents.count))"
-                ))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.inkPrimary)
-            }
-        }
-        .tint(NousTheme.inkSecondary)
-        .padding(12)
-        .calmCard(cornerRadius: 14, fill: NousTheme.delegation.opacity(0.06), border: NousTheme.delegation.opacity(0.22))
-        .accessibilityIdentifier("conversation-subagent-card")
     }
 
     // MARK: - Event Row Renderer
