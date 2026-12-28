@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { GitBranch, GitPullRequest } from "lucide-react";
 import {
   fetchWorktreePrStatusApi,
-  fetchWorktreeStatusApi,
+  hubFetch,
   WORKTREE_GIT_CHANGED_EVENT,
+  type SessionWorkspaceLiveGit,
+  type SessionWorkspacesResponse,
   type WorktreeGitChangedDetail,
   type WorktreePrStatusResult,
-  type WorktreeStatus,
 } from "../../lib/api.js";
 
 export interface ConversationHeaderGitPillProps {
@@ -65,6 +66,8 @@ export function formatHeaderPrBadgeMeta(pr: WorktreePrStatusResult | null): {
 
 /**
  * Compact live Git branch / dirty / ahead-behind / PR status pill for ConversationHeader.
+ * Uses `/api/v1/sessions/:id/workspaces` (gracefully degrades to `liveGit: null` on non-git dirs
+ * or legacy nodes with zero HTTP 4xx/5xx console noise) and probes `pr-status` only when live Git exists.
  * Refreshes strictly on session switch, turn completion, or Git mutation events — zero polling storm.
  */
 export function ConversationHeaderGitPill({
@@ -77,29 +80,48 @@ export function ConversationHeaderGitPill({
   turnCount,
   onOpenDiff,
 }: ConversationHeaderGitPillProps) {
-  const [status, setStatus] = useState<WorktreeStatus | null>(null);
+  const [liveGit, setLiveGit] = useState<SessionWorkspaceLiveGit | null>(null);
   const [prStatus, setPrStatus] = useState<WorktreePrStatusResult | null>(null);
   const reqSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
-    if (!hubUrl || !worktreePath || !nodeId || nodeOnline === false) return;
+    if (!hubUrl || !worktreePath || !nodeId || !sessionId || nodeOnline === false) return;
     const seq = ++reqSeqRef.current;
-    const [statusRes, prRes] = await Promise.allSettled([
-      fetchWorktreeStatusApi(hubUrl, nodeId, worktreePath),
-      fetchWorktreePrStatusApi(hubUrl, nodeId, worktreePath),
-    ]);
-    if (seq !== reqSeqRef.current) return;
-    if (statusRes.status === "fulfilled") {
-      setStatus(statusRes.value);
+    try {
+      const wsRes = await hubFetch<SessionWorkspacesResponse>(
+        hubUrl,
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/workspaces?includeRelated=false&live=true`,
+      );
+      if (seq !== reqSeqRef.current) return;
+      const list = Array.isArray(wsRes.workspaces) ? wsRes.workspaces : [];
+      const matched =
+        list.find((w) => w.worktreePath === worktreePath && w.nodeId === nodeId) ??
+        list.find((w) => w.isPrimary) ??
+        list[0] ??
+        null;
+      const nextLive = matched?.liveGit ?? null;
+      setLiveGit(nextLive);
+
+      if (nextLive?.exists) {
+        const prRes = await fetchWorktreePrStatusApi(
+          hubUrl,
+          matched?.nodeId ?? nodeId,
+          matched?.worktreePath ?? worktreePath,
+        ).catch(() => null);
+        if (seq !== reqSeqRef.current) return;
+        setPrStatus(prRes);
+      } else {
+        setPrStatus(null);
+      }
+    } catch {
+      if (seq !== reqSeqRef.current) return;
+      // Non-fatal: keep fallbackBranchName cleanly
     }
-    if (prRes.status === "fulfilled") {
-      setPrStatus(prRes.value);
-    }
-  }, [hubUrl, nodeId, nodeOnline, worktreePath]);
+  }, [hubUrl, nodeId, nodeOnline, sessionId, worktreePath]);
 
   // Reset cached live status on session/worktree switch, then probe once
   useEffect(() => {
-    setStatus(null);
+    setLiveGit(null);
     setPrStatus(null);
     void refresh();
   }, [sessionId, nodeId, worktreePath, refresh]);
@@ -126,16 +148,12 @@ export function ConversationHeaderGitPill({
     return () => window.removeEventListener(WORKTREE_GIT_CHANGED_EVENT, handler);
   }, [nodeId, worktreePath, refresh]);
 
-  const branchLabel = status?.branch || fallbackBranchName || (worktreePath ? "HEAD" : null);
+  const branchLabel = liveGit?.currentBranch || fallbackBranchName || (worktreePath ? "HEAD" : null);
   if (!branchLabel) return null;
 
-  const dirtyCount = status
-    ? Array.isArray(status.files)
-      ? status.files.length
-      : (status.stagedCount ?? 0) + (status.unstagedCount ?? 0) + (status.untrackedCount ?? 0)
-    : 0;
-  const ahead = status?.ahead ?? 0;
-  const behind = status?.behind ?? 0;
+  const dirtyCount = liveGit ? liveGit.dirtyCount : 0;
+  const ahead = liveGit ? liveGit.ahead : 0;
+  const behind = liveGit ? liveGit.behind : 0;
   const prMeta = formatHeaderPrBadgeMeta(prStatus);
 
   const branchTooltipParts = [`当前分支: ${branchLabel}`];

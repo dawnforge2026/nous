@@ -188,6 +188,9 @@ describe("@nous/hub Git Ship Studio proxy routes (commit, discard, checkout, pus
           };
         }
         if (method === "worktree.pr_status") {
+          if (params.worktreePath === `${allowedRoot}/legacy-err`) {
+            throw new Error("Method not found: worktree.pr_status");
+          }
           return {
             available: true,
             number: 88,
@@ -243,6 +246,14 @@ describe("@nous/hub Git Ship Studio proxy routes (commit, discard, checkout, pus
     );
     expect(prRes.status).toBe(200);
     expect(((await prRes.json()) as { number: number }).number).toBe(88);
+
+    // Graceful degradation on legacy/mock node RPC failure (200 { available: false }, never 500)
+    const legacyPrRes = await fetch(
+      `${info.baseUrl}/api/v1/nodes/node-ship-1/worktrees/pr-status?worktreePath=${encodeURIComponent(`${allowedRoot}/legacy-err`)}`,
+      { headers },
+    );
+    expect(legacyPrRes.status).toBe(200);
+    expect(await legacyPrRes.json()).toEqual({ available: false, reason: "unavailable" });
 
     // 2. Security & hygiene rejections at Hub edge
     // Outside allowedRoots
