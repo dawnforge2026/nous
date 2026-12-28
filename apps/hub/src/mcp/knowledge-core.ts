@@ -17,7 +17,7 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
     {
       name: "nous_knowledge_search",
       description:
-        "Search historical session_fts (Chinese/English/code) scoped to `bot` (default), `workstream`, or `all`, plus bilingual ranked search across the Bot's enabled L3 skills (name, description, headings, references, body) and L2 invariants.",
+        "Search historical session_fts (Chinese/English/code) scoped to `bot` (default), `workstream`, or `all`, plus bilingual ranked search across L2 invariants, the Bot's enabled L3 skills (name, description, headings, references, body), and L4 bounded state memory cards (Bot + Project + Global).",
       level: "L0",
       group: "core",
       inputSchema: {
@@ -59,8 +59,12 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
           ? args.workstreamId.trim()
           : undefined;
 
+      const isL0 =
+        toolCtx.permissionLevel === "L0" ||
+        ctx.orchestrator.isReadOnlyOrNonOwnerSession(toolCtx.sessionId);
+
       // [BE-P0-5] Strict L0 / non-owner isolation: block scope="all" and any cross-bot / cross-workstream queries
-      if (toolCtx.permissionLevel === "L0") {
+      if (isL0) {
         if (scope === "all") {
           throw new Error(
             'FORBIDDEN_BY_L0_POLICY: nous_knowledge_search with scope="all" is blocked in L0 read-only sessions.',
@@ -85,19 +89,17 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         }
       }
 
-      const skillBotTarget =
-        toolCtx.permissionLevel === "L0"
-          ? ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId)
-          : explicitBotRecord
-            ? ctx.services.knowledge.botKnowledgeTarget(explicitBotRecord)
-            : ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId);
+      const skillBotTarget = isL0
+        ? ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId)
+        : explicitBotRecord && explicitBotRecord.id !== callerSess.botId
+          ? ctx.services.knowledge.botKnowledgeTarget(explicitBotRecord)
+          : ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId);
 
       let hits;
       if (scope === "workstream") {
-        const targetWsId =
-          toolCtx.permissionLevel === "L0"
-            ? callerSess.workstreamId ?? undefined
-            : explicitWorkstreamId ?? callerSess.workstreamId ?? undefined;
+        const targetWsId = isL0
+          ? callerSess.workstreamId ?? undefined
+          : explicitWorkstreamId ?? callerSess.workstreamId ?? undefined;
         hits = targetWsId
           ? ctx.orchestrator.searchHistory(query, limit, {
               workstreamId: targetWsId,
@@ -111,7 +113,7 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
           ...(explicitWorkstreamId ? { workstreamId: explicitWorkstreamId } : {}),
           includeArchived,
         });
-      } else if (toolCtx.permissionLevel === "L0") {
+      } else if (isL0) {
         // [BE-NEW-P0-1] Strict L0 scope="bot" containment:
         // - Unbound L0 sessions may ONLY search their own non-archived root session tree (never owner DMs / workstreams / archived history)
         // - Workstream-bound L0 sessions are strictly locked to their own Bot + bound workstream

@@ -603,4 +603,477 @@ describe("Knowledge P0 Fixes: Allowlist, Bilingual Search, Skill Alias, Turn 2+ 
       ),
     ).toBe(false);
   });
+
+  it("Wave 1 integration: prevents rejected trajectory draft resurrection, scopes post-turn distillation to current turnIndex, aligns combinedInvariantsWarnings + memoryDiagnostics, and unifies L2/L3/L4 search with L0 isolation", async () => {
+    const dir = makeDir("nous-wave1-align");
+    const knowledgeDir = join(dir, "knowledge");
+    const token = "wave1-align-token";
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir,
+      apiToken: token,
+      port: 0,
+      outboxPollMs: 30,
+      cronTickMs: 60_000,
+      nodePingIntervalMs: 0,
+      uiPingIntervalMs: 0,
+      artifactPruneIntervalMs: 0,
+      browserLeaseSweepIntervalMs: 0,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+    const authHeaders = {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    };
+
+    const dispatchedRunTurns: Array<Record<string, unknown>> = [];
+    await connectMockNode({
+      wsUrl: info.localWsNodeUrl,
+      nodeId: "node-w1",
+      allowedRoots: [dir],
+      onRpc: (method, params) => {
+        if (method === "session.run_turn") {
+          dispatchedRunTurns.push(params);
+          return { accepted: true };
+        }
+        return { ok: true };
+      },
+    });
+
+    const projectA = hub.orchestrator.createProject({
+      name: "Project Alpha",
+      nodeId: "node-w1",
+      repoPath: join(dir, "repo-alpha"),
+      defaultBranch: "main",
+    });
+    const projectB = hub.orchestrator.createProject({
+      name: "Project Beta",
+      nodeId: "node-w1",
+      repoPath: join(dir, "repo-beta"),
+      defaultBranch: "main",
+    });
+
+    const botA = hub.orchestrator.createBot({
+      name: "Bot Alpha",
+      slug: "bot-alpha",
+      defaultNodeId: "node-w1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      defaultProjectId: projectA.id,
+      homeDir: dir,
+    });
+    const botB = hub.orchestrator.createBot({
+      name: "Bot Beta",
+      slug: "bot-beta",
+      defaultNodeId: "node-w1",
+      defaultProvider: "mock-acp",
+      defaultModel: "mock-v1",
+      defaultProjectId: projectB.id,
+      homeDir: dir,
+    });
+
+    // --- 1. Rejected trajectory draft anti-resurrection + Turn 2 turnIndex scoping ---
+    const sess = hub.orchestrator.createSession({
+      botId: botA.id,
+      projectId: projectA.id,
+    });
+
+    // Turn 1: real Error -> Recovery arc triggers automatic post-turn distillation -> 1 draft
+    const t1Res = await fetch(`${info.baseUrl}/api/v1/sessions/${sess.id}/turns`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ userPrompt: "Run build on turn 1", cwd: dir }),
+    });
+    expect(t1Res.status).toBe(202);
+    const t1Receipt = (await t1Res.json()) as { runId: string; generation: number };
+    const dl1 = Date.now() + 2_000;
+    while (dispatchedRunTurns.length < 1 && Date.now() < dl1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1Receipt.runId,
+      generation: t1Receipt.generation,
+      event: {
+        type: "tool_start",
+        callId: "t1-c1",
+        name: "bash",
+        input: { command: "git worktree add /tmp/wt origin/local-only-branch" },
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1Receipt.runId,
+      generation: t1Receipt.generation,
+      event: {
+        type: "tool_end",
+        callId: "t1-c1",
+        output: "fatal: invalid reference: origin/local-only-branch",
+        isError: true,
+        durationMs: 90,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1Receipt.runId,
+      generation: t1Receipt.generation,
+      event: {
+        type: "tool_start",
+        callId: "t1-c2",
+        name: "bash",
+        input: { command: "git worktree add /tmp/wt local-only-branch" },
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1Receipt.runId,
+      generation: t1Receipt.generation,
+      event: {
+        type: "tool_end",
+        callId: "t1-c2",
+        output: "Preparing worktree (checking out local-only-branch)",
+        isError: false,
+        durationMs: 110,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1Receipt.runId,
+      generation: t1Receipt.generation,
+      event: { type: "done", finalText: "Worktree created cleanly.", nativeSessionRef: "ref-w1" },
+    });
+
+    // Wait for setImmediate post-turn distillation
+    const dlDraft = Date.now() + 2_000;
+    while (hub.orchestrator.listSkillDrafts().length < 1 && Date.now() < dlDraft) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const draftsAfterT1 = hub.orchestrator.listSkillDrafts();
+    expect(draftsAfterT1).toHaveLength(1);
+    const t1Draft = draftsAfterT1[0]!;
+    expect(t1Draft.status).toBe("proposed");
+
+    // Owner REJECTS the distilled draft
+    const rejRes = await fetch(`${info.baseUrl}/api/v1/drafts/${t1Draft.id}/review`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ approve: false }),
+    });
+    expect(rejRes.status).toBe(200);
+    expect(hub.orchestrator.getSkillDraft(t1Draft.id)?.status).toBe("rejected");
+
+    // Manual re-run of POST /api/v1/sessions/:id/distill-trajectory MUST NOT resurrect the rejected draft!
+    const manualRetry = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sess.id)}/distill-trajectory`,
+      { method: "POST", headers: authHeaders, body: JSON.stringify({}) },
+    );
+    expect(manualRetry.status).toBe(200);
+    const manualRetryJson = (await manualRetry.json()) as {
+      createdDrafts: unknown[];
+      skipped: Array<{ reason: string; detail?: string }>;
+    };
+    expect(manualRetryJson.createdDrafts).toHaveLength(0);
+    expect(manualRetryJson.skipped[0]?.reason).toBe("duplicate_pending_draft");
+    expect(hub.orchestrator.listSkillDrafts()).toHaveLength(1);
+
+    // Turn 2: Even if we create a SECOND session where Turn 1 had an error arc that was NEVER drafted
+    // (e.g., Turn 1 events exist, and Turn 2 has a single non-recovered tool error), post-turn distillation
+    // at Turn 2 MUST be scoped strictly to turnIndex=2 and MUST NOT re-distill Turn 1's error arc!
+    const sessScoped = hub.orchestrator.createSession({
+      botId: botA.id,
+      projectId: projectA.id,
+    });
+    // Manually seed a Turn 1 error->recovery arc directly in SQLite (simulating prior turn without triggering Turn 1 hook)
+    const t1ScopedRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessScoped.id}/turns`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ userPrompt: "Turn 1 silent", cwd: dir }),
+    });
+    const t1ScopedReceipt = (await t1ScopedRes.json()) as { runId: string; generation: number };
+    const dlScoped1 = Date.now() + 2_000;
+    while (dispatchedRunTurns.length < 2 && Date.now() < dlScoped1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t1ScopedReceipt.runId,
+      generation: t1ScopedReceipt.generation,
+      event: {
+        type: "tool_start",
+        callId: "sc1-a",
+        name: "bash",
+        input: { command: "pnpm --filter @nous/web build --mode legacy" },
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t1ScopedReceipt.runId,
+      generation: t1ScopedReceipt.generation,
+      event: {
+        type: "tool_end",
+        callId: "sc1-a",
+        output: "Error: unknown vite mode legacy",
+        isError: true,
+        durationMs: 40,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t1ScopedReceipt.runId,
+      generation: t1ScopedReceipt.generation,
+      event: {
+        type: "tool_start",
+        callId: "sc1-b",
+        name: "bash",
+        input: { command: "pnpm --filter @nous/web build" },
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t1ScopedReceipt.runId,
+      generation: t1ScopedReceipt.generation,
+      event: {
+        type: "tool_end",
+        callId: "sc1-b",
+        output: "dist/index.html built successfully",
+        isError: false,
+        durationMs: 80,
+      },
+    });
+    // End Turn 1 with NO_REPLY so Turn 1 auto-distill did not run
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t1ScopedReceipt.runId,
+      generation: t1ScopedReceipt.generation,
+      event: { type: "done", finalText: "NO_REPLY", nativeSessionRef: "ref-scoped" },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(hub.orchestrator.listSkillDrafts().filter((d) => d.sourceSession === sessScoped.id)).toHaveLength(0);
+
+    // Turn 2 has a single non-recovered tool error (not a recovery arc on Turn 2), so post-turn hook fires
+    // with turnIndex = 2 -> MUST NOT distill Turn 1's recovery arc!
+    const t2ScopedRes = await fetch(`${info.baseUrl}/api/v1/sessions/${sessScoped.id}/turns`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ userPrompt: "Turn 2 probe", cwd: dir }),
+    });
+    const t2ScopedReceipt = (await t2ScopedRes.json()) as { runId: string; generation: number };
+    const dlScoped2 = Date.now() + 2_000;
+    while (dispatchedRunTurns.length < 3 && Date.now() < dlScoped2) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t2ScopedReceipt.runId,
+      generation: t2ScopedReceipt.generation,
+      event: {
+        type: "tool_start",
+        callId: "sc2-a",
+        name: "bash",
+        input: { command: "ls /nonexistent-probe" },
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t2ScopedReceipt.runId,
+      generation: t2ScopedReceipt.generation,
+      event: {
+        type: "tool_end",
+        callId: "sc2-a",
+        output: "ls: cannot access '/nonexistent-probe': No such file or directory",
+        isError: true,
+        durationMs: 10,
+      },
+    });
+    hub.orchestrator.ingestTurnEvent({
+      sessionId: sessScoped.id,
+      runId: t2ScopedReceipt.runId,
+      generation: t2ScopedReceipt.generation,
+      event: { type: "done", finalText: "Probe path does not exist.", nativeSessionRef: "ref-scoped" },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(hub.orchestrator.listSkillDrafts().filter((d) => d.sourceSession === sessScoped.id)).toHaveLength(0);
+
+    // Meanwhile, manual POST /api/v1/sessions/:id/distill-trajectory (without turnIndex) STILL scans full session and finds Turn 1's arc!
+    const manualFull = await fetch(
+      `${info.baseUrl}/api/v1/sessions/${encodeURIComponent(sessScoped.id)}/distill-trajectory`,
+      { method: "POST", headers: authHeaders, body: JSON.stringify({}) },
+    );
+    expect(manualFull.status).toBe(200);
+    const manualFullJson = (await manualFull.json()) as {
+      arcsDetected: number;
+      createdDrafts: Array<{ id: string }>;
+    };
+    expect(manualFullJson.arcsDetected).toBe(1);
+    expect(manualFullJson.createdDrafts).toHaveLength(1);
+
+    // --- 2. Diagnostics returns BOTH memoryDiagnostics AND combinedInvariantsWarnings ---
+    const globalLines = Array.from(
+      { length: 18 },
+      (_, i) =>
+        `- [global-align-${i}] (verified_at: 2026-12-28) Global alignment invariant ${i} ensuring clean deterministic reproducible builds across every platform.`,
+    );
+    await hub.knowledge.writeKnowledgeFile(
+      "global/INVARIANTS.md",
+      `# INVARIANTS\n\n${globalLines.join("\n")}\n`,
+      { confirmGlobal: true },
+    );
+    const botLines = Array.from(
+      { length: 16 },
+      (_, i) =>
+        `- [bot-align-${i}] (verified_at: 2026-12-28) Bot alignment invariant ${i} ensuring clean isolated worktree branches and verified commits.`,
+    );
+    await hub.knowledge.writeKnowledgeFile(
+      "bots/bot-alpha/INVARIANTS.md",
+      `# INVARIANTS\n\n${botLines.join("\n")}\n`,
+      { target: { slug: "bot-alpha" } },
+    );
+
+    // Seed memory cards across global, projectA, projectB, botA, botB
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        scope: "global",
+        category: "preference",
+        key: "bilingual-memory-card",
+        summary: "Global deployment checklist 灰度发布规范",
+        content: "Always check canary error rates before full rollout 灰度发布规范.",
+      }),
+    });
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        scope: "project",
+        projectId: projectA.id,
+        category: "map",
+        key: "alpha-topology",
+        summary: "Project Alpha microservices topology quantum-bridge",
+        content: "Quantum bridge connects gateway to alpha worker.",
+      }),
+    });
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        scope: "project",
+        projectId: projectB.id,
+        category: "map",
+        key: "beta-secret-topology",
+        summary: "Project Beta confidential quantum-bridge",
+        content: "Confidential beta quantum bridge internals.",
+      }),
+    });
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        scope: "bot",
+        botId: botA.id,
+        category: "pitfall",
+        key: "alpha-pitfall",
+        summary: "Bot Alpha quantum-bridge retry note",
+        content: "Retry alpha quantum bridge with exponential backoff.",
+      }),
+    });
+    await hub.app.request("/api/v1/knowledge/memory/card", {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({
+        scope: "bot",
+        botId: botB.id,
+        category: "pitfall",
+        key: "beta-private-pitfall",
+        summary: "Bot Beta private quantum-bridge secret",
+        content: "Beta-only quantum bridge private note.",
+      }),
+    });
+
+    const diagRes = await fetch(`${info.baseUrl}/api/v1/knowledge/diagnostics`, {
+      headers: authHeaders,
+    });
+    expect(diagRes.status).toBe(200);
+    const diagJson = (await diagRes.json()) as {
+      combinedInvariantsWarnings?: Array<{
+        scope: string;
+        byteSize: number;
+        maxBytes: number;
+        count: number;
+        maxCount: number;
+      }>;
+      memoryDiagnostics?: { totalCards: number };
+    };
+    expect(diagJson.combinedInvariantsWarnings).toHaveLength(1);
+    expect(diagJson.combinedInvariantsWarnings![0]).toMatchObject({
+      scope: "bot:bot-alpha",
+      count: 34,
+      maxCount: 30,
+      maxBytes: 4096,
+    });
+    expect(diagJson.combinedInvariantsWarnings![0]!.byteSize).toBeGreaterThan(4096);
+    expect(diagJson.memoryDiagnostics?.totalCards).toBe(5);
+
+    // --- 3. Unified Search (L2 Invariants + L3 Skills + L4 Memory cards) + L0 Isolation + hitCount ---
+    const l0Sess = hub.orchestrator.createSession({
+      botId: botA.id,
+      projectId: projectA.id,
+      source: "channel:feishu:non_owner",
+    });
+    hub.orchestrator.submitTurn({
+      callerId: "channel:guest",
+      requestId: "w1-l0-turn-1",
+      sessionId: l0Sess.id,
+      cwd: dir,
+      userPrompt: "Guest search",
+      permissionLevel: "L0",
+    });
+
+    // Search hits Bot Alpha + Project Alpha + Global memory cards, NEVER leaks Bot Beta or Project Beta!
+    const unifiedSearch = await callMcpTool(
+      info.baseUrl,
+      hub,
+      l0Sess.id,
+      "nous_knowledge_search",
+      { query: "quantum-bridge" },
+    );
+    expect(unifiedSearch.isError).toBe(false);
+    const unifiedHits = (
+      unifiedSearch.data as {
+        knowledgeHits: Array<{ kind: string; name: string; source?: string }>;
+      }
+    ).knowledgeHits;
+    const memHitNames = unifiedHits.filter((h) => h.kind === "memory").map((h) => h.name);
+    expect(memHitNames).toContain("map/alpha-topology");
+    expect(memHitNames).toContain("pitfall/alpha-pitfall");
+    expect(memHitNames).not.toContain("map/beta-secret-topology");
+    expect(memHitNames).not.toContain("pitfall/beta-private-pitfall");
+
+    // Bilingual search hits Global memory card + L2 Invariant
+    const zhSearch = await callMcpTool(
+      info.baseUrl,
+      hub,
+      sess.id,
+      "nous_knowledge_search",
+      { query: "灰度发布规范" },
+    );
+    expect(zhSearch.isError).toBe(false);
+    const zhHits = (
+      zhSearch.data as { knowledgeHits: Array<{ kind: string; name: string }> }
+    ).knowledgeHits;
+    expect(zhHits.some((h) => h.kind === "memory" && h.name === "preference/bilingual-memory-card")).toBe(
+      true,
+    );
+
+    // Loading memory card via nous_memory_read records hitCount in SQLite
+    const memRead = await callMcpTool(info.baseUrl, hub, l0Sess.id, "nous_memory_read", {
+      scope: "project",
+      category: "map",
+      key: "alpha-topology",
+    });
+    expect(memRead.isError).toBe(false);
+    expect((memRead.data as { found: boolean; card: { hitCount: number } }).card.hitCount).toBe(1);
+  });
 });

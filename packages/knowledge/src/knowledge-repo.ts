@@ -20,6 +20,7 @@ import {
   type EffortLevel,
   type InvariantEntry,
   type InvariantsBudget,
+  type KnowledgeCombinedInvariantsWarning,
   type KnowledgeCommitDiff,
   type KnowledgeCommitSummary,
   type KnowledgeDiagnosticsResponse,
@@ -235,10 +236,7 @@ export interface ContextBudgetDiagnostic {
   invariantCount: number;
 }
 
-export interface CombinedInvariantsBudgetWarning {
-  scope: string;
-  byteSize: number;
-  maxBytes: number;
+export interface CombinedInvariantsBudgetWarning extends KnowledgeCombinedInvariantsWarning {
   entryCount: number;
   maxEntries: number;
   message: string;
@@ -249,11 +247,13 @@ export interface KnowledgeDiagnosticReport {
   shadowedSkills: ShadowedSkillDiagnostic[];
   staleInvariants: StaleInvariantDiagnostic[];
   contextBudget: ContextBudgetDiagnostic;
+  combinedInvariantsWarnings: KnowledgeCombinedInvariantsWarning[];
   invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[];
 }
 
 export type KnowledgeRepoDiagnosticReport = KnowledgeDiagnosticsResult & {
   warnings: string[];
+  combinedInvariantsWarnings: KnowledgeCombinedInvariantsWarning[];
   invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[];
 };
 
@@ -1140,6 +1140,8 @@ export class KnowledgeRegistry {
       scope,
       byteSize,
       maxBytes: MAX_INVARIANTS_BYTES,
+      count: entryCount,
+      maxCount: MAX_INVARIANTS_COUNT,
       entryCount,
       maxEntries: MAX_INVARIANTS_COUNT,
       message: `Combined global + bot INVARIANTS.md for ${scope} exceeds soft budget (${reasons.join("; ")}).`,
@@ -1270,6 +1272,16 @@ export class KnowledgeRegistry {
       shadowedSkills,
       staleInvariants,
       contextBudget,
+      combinedInvariantsWarnings: invariantsBudgetWarnings.map(
+        ({ scope, byteSize: bytes, maxBytes: mb, count, maxCount, message }) => ({
+          scope,
+          byteSize: bytes,
+          maxBytes: mb,
+          count,
+          maxCount,
+          message,
+        }),
+      ),
       invariantsBudgetWarnings,
     };
   }
@@ -1931,6 +1943,16 @@ export class KnowledgeRegistry {
         staleInvariantsCount: staleInvariants.length,
       },
       warnings,
+      combinedInvariantsWarnings: invariantsBudgetWarnings.map(
+        ({ scope, byteSize, maxBytes, count, maxCount, message }) => ({
+          scope,
+          byteSize,
+          maxBytes,
+          count,
+          maxCount,
+          message,
+        }),
+      ),
       invariantsBudgetWarnings,
       memoryDiagnostics,
     };

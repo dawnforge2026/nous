@@ -105,6 +105,7 @@ export const TrajectoryDistillInputSchema = z.object({
   anomalyId: z.string().trim().min(1).optional(),
   maxDrafts: z.number().int().min(1).max(10).optional(),
   dedupThreshold: z.number().min(0.1).max(1).optional(),
+  turnIndex: z.number().int().nonnegative().optional(),
 });
 export type TrajectoryDistillInput = z.infer<typeof TrajectoryDistillInputSchema>;
 

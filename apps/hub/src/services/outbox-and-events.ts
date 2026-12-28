@@ -1113,17 +1113,17 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
           const existingSkills = this.ctx.knowledge.listSkillIndex(target);
-          const pendingDrafts = this.ctx.orchestrator.listSkillDrafts("proposed");
+          const existingDrafts = this.ctx.orchestrator.listSkillDrafts();
           for (const entry of frictions) {
-            const match = findSimilarSkillOrDraft(entry, existingSkills, pendingDrafts);
+            const match = findSimilarSkillOrDraft(entry, existingSkills, existingDrafts);
             if (match?.kind === "pending_draft") {
-              continue; // Avoid duplicate draft spam
+              continue; // Avoid duplicate draft spam or resurrecting rejected drafts
             }
             const proposal = distillSkillDraftFromFriction(entry, {
               updateSkillName: match?.kind === "existing_skill" ? match.name : undefined,
             });
             const draft = this.ctx.orchestrator.createSkillDraft(proposal);
-            pendingDrafts.push(draft);
+            existingDrafts.push(draft);
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
           }
         } else if (
@@ -1163,12 +1163,14 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           }
           if (hadActionableToolError) {
             const sid = evt.sessionId;
+            const targetTurnIndex = evt.turnIndex;
             setImmediate(() => {
               try {
                 if (!this.ctx.orchestrator.getSession(sid)) return;
                 getAnomalyService(this.ctx).distillSessionTrajectory(sid, {
                   maxDrafts: 1,
                   skipOnL0: true,
+                  turnIndex: targetTurnIndex,
                 });
               } catch {
                 // Best-effort post-turn trajectory distillation must never disrupt Hub

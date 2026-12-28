@@ -203,12 +203,23 @@ describe("@nous/knowledge diagnostics & bilingual token-scored search", () => {
     expect(merged.entries).toHaveLength(34);
     expect(merged.byteSize).toBeGreaterThan(4096);
 
-    // Repo-level diagnose() reports non-blocking combined budget warning
+    // Repo-level diagnose() reports non-blocking combined budget warning under both canonical
+    // `combinedInvariantsWarnings` (Web Doctor / protocol) and backward-compatible `invariantsBudgetWarnings`
     const repoDiag = reg.diagnose({ now: new Date("2026-12-28T00:00:00Z") });
     expect(repoDiag.ok).toBe(true);
+    expect(repoDiag.combinedInvariantsWarnings).toHaveLength(1);
+    expect(repoDiag.combinedInvariantsWarnings[0]).toMatchObject({
+      scope: "bot:dev-bot",
+      count: 34,
+      maxCount: 30,
+      maxBytes: 4096,
+    });
+    expect(repoDiag.combinedInvariantsWarnings[0]!.byteSize).toBeGreaterThan(4096);
     expect(repoDiag.invariantsBudgetWarnings).toHaveLength(1);
     expect(repoDiag.invariantsBudgetWarnings[0]).toMatchObject({
       scope: "bot:dev-bot",
+      count: 34,
+      maxCount: 30,
       entryCount: 34,
       maxEntries: 30,
       maxBytes: 4096,
@@ -223,6 +234,13 @@ describe("@nous/knowledge diagnostics & bilingual token-scored search", () => {
       { slug: "dev-bot" },
       { nowMs: Date.parse("2026-12-28T00:00:00Z") },
     );
+    expect(layerDiag.combinedInvariantsWarnings).toHaveLength(1);
+    expect(layerDiag.combinedInvariantsWarnings[0]).toMatchObject({
+      scope: "bot:dev-bot",
+      count: 34,
+      maxCount: 30,
+      maxBytes: 4096,
+    });
     expect(layerDiag.invariantsBudgetWarnings).toHaveLength(1);
     expect(
       layerDiag.contextBudget.warnings.some(

@@ -906,11 +906,12 @@ export function distillTrajectoryFriction(opts: DistillTrajectoryOptions): Disti
     );
 
     if (match?.kind === "pending_draft") {
+      const statusLabel = match.draftStatus ?? "pending";
       skipped.push({
         reason: "duplicate_pending_draft",
         matchedName: match.name,
         similarity: Number(match.similarity.toFixed(3)),
-        detail: `Skipped duplicate trajectory draft matching pending draft "${match.name}" (Jaccard ${match.similarity.toFixed(2)} >= ${dedupThreshold}).`,
+        detail: `Skipped duplicate trajectory draft matching ${statusLabel} draft "${match.name}" (Jaccard ${match.similarity.toFixed(2)} >= ${dedupThreshold}).`,
       });
       continue;
     }

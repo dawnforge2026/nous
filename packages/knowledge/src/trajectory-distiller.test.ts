@@ -652,4 +652,82 @@ describe("@nous/knowledge Wave 2C: Trajectory Friction Distiller", () => {
     expect(cfArcs[0]!.remediationSteps[0]!.inputPreview).toContain("rustup");
     expect(cfArcs[0]!.recoveryStep.inputPreview).toContain("cargo test");
   });
+
+  it("never resurrects owner-rejected drafts or re-distills same-session applied drafts", () => {
+    const first = distillTrajectoryFriction({
+      sessionId: "sess_reject_1",
+      events: sampleRecoveryTrajectory,
+      permissionLevel: "L1",
+    });
+    expect(first.proposals).toHaveLength(1);
+    const prop = first.proposals[0]!;
+
+    // 1. Owner-rejected draft (same session) blocks resurrection
+    const rejectedSameSession: SkillDraft[] = [
+      {
+        id: "draft_rej_1",
+        kind: "skill",
+        sourceSession: "sess_reject_1",
+        title: prop.title,
+        contentMd: prop.contentMd,
+        status: "rejected",
+        sourceKind: "trajectory_distill",
+        createdAt: 10_000,
+      },
+    ];
+    const retrySame = distillTrajectoryFriction({
+      sessionId: "sess_reject_1",
+      events: sampleRecoveryTrajectory,
+      permissionLevel: "L1",
+      pendingDrafts: rejectedSameSession,
+    });
+    expect(retrySame.proposals).toHaveLength(0);
+    expect(retrySame.skipped[0]?.reason).toBe("duplicate_pending_draft");
+    expect(retrySame.skipped[0]?.detail).toContain("rejected");
+
+    // 2. Owner-rejected draft with slightly different title but high Jaccard similarity (even from another session) also blocks resurrection
+    const rejectedSimilar: SkillDraft[] = [
+      {
+        id: "draft_rej_2",
+        kind: "skill",
+        sourceSession: "sess_other",
+        title: "different-slug-name",
+        contentMd: prop.contentMd,
+        status: "rejected",
+        sourceKind: "trajectory_distill",
+        createdAt: 10_100,
+      },
+    ];
+    const retryCross = distillTrajectoryFriction({
+      sessionId: "sess_reject_2",
+      events: sampleRecoveryTrajectory,
+      permissionLevel: "L1",
+      pendingDrafts: rejectedSimilar,
+    });
+    expect(retryCross.proposals).toHaveLength(0);
+    expect(retryCross.skipped[0]?.reason).toBe("duplicate_pending_draft");
+
+    // 3. Already-applied draft from the SAME session is deduplicated on re-run
+    const appliedSameSession: SkillDraft[] = [
+      {
+        id: "draft_app_1",
+        kind: "skill",
+        sourceSession: "sess_reject_1",
+        title: prop.title,
+        contentMd: prop.contentMd,
+        status: "applied",
+        sourceKind: "trajectory_distill",
+        createdAt: 10_200,
+      },
+    ];
+    const retryAppliedSame = distillTrajectoryFriction({
+      sessionId: "sess_reject_1",
+      events: sampleRecoveryTrajectory,
+      permissionLevel: "L1",
+      pendingDrafts: appliedSameSession,
+    });
+    expect(retryAppliedSame.proposals).toHaveLength(0);
+    expect(retryAppliedSame.skipped[0]?.reason).toBe("duplicate_pending_draft");
+    expect(retryAppliedSame.skipped[0]?.detail).toContain("applied");
+  });
 });
