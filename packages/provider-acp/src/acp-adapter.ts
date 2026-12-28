@@ -279,9 +279,9 @@ function mapDecisionToAcpOption(
 function toAcpMcpServers(mcpServers: McpServerConfig[] | undefined): acp.McpServer[] {
   const out: acp.McpServer[] = [];
   for (const srv of mcpServers ?? []) {
-    if (srv.type === "http") {
+    if (srv.type === "http" || srv.type === "sse") {
       out.push({
-        type: "http",
+        type: srv.type,
         name: srv.name,
         url: srv.url,
         headers: srv.headers.map((h) => ({ name: h.name, value: h.value })),

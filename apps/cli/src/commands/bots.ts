@@ -4,11 +4,15 @@ import {
   DEFAULT_PROTECTED_BRANCH_PATTERNS,
   FailoverErrorClassSchema,
   FallbackProviderTargetSchema,
+  McpServerConfigSchema,
   resolveToolGroupsInput,
   type ApprovalRuleOverride,
   type EffortLevel,
   type FailoverErrorClass,
   type FallbackProviderTarget,
+  type McpHttpHeader,
+  type McpServerConfig,
+  type McpServerProbeResult,
 } from "@nous/protocol";
 import {
   parseTokenBudgetOption,
@@ -51,6 +55,101 @@ export function parseFallbackProvidersOption(raw: string): FallbackProviderTarge
       priority: idx + 1,
     });
   });
+}
+
+function collectKeyValueOption(raw: string, previous: McpHttpHeader[] = []): McpHttpHeader[] {
+  const eqIdx = raw.indexOf("=");
+  if (eqIdx <= 0) {
+    throw new Error(`Invalid KEY=VALUE entry "${raw}": expected format NAME=VALUE`);
+  }
+  const name = raw.slice(0, eqIdx).trim();
+  const value = raw.slice(eqIdx + 1);
+  if (!name) {
+    throw new Error(`Invalid KEY=VALUE entry "${raw}": key must not be empty`);
+  }
+  return [...previous, { name, value }];
+}
+
+function parseStdioArgsOption(raw?: string): string[] {
+  if (!raw) return [];
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+      throw new Error("--args JSON must be an array of strings");
+    }
+    return parsed;
+  }
+  return trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+interface CliBotMcpListEntry {
+  id: string;
+  name: string;
+  slug?: string;
+  mcpServers?: Array<
+    McpServerConfig & {
+      maskedEnvKeys?: string[];
+      maskedHeaderKeys?: string[];
+    }
+  >;
+}
+
+async function resolveBotByRef(
+  hubApi: CliContext["hubApi"],
+  botRef: string,
+): Promise<CliBotMcpListEntry> {
+  const res = (await hubApi("/api/v1/bots")) as { bots?: CliBotMcpListEntry[] };
+  const match = (res.bots ?? []).find(
+    (b) => b.id === botRef || b.name === botRef || b.slug === botRef,
+  );
+  if (!match) {
+    throw new Error(`Unknown bot: ${botRef}`);
+  }
+  return match;
+}
+
+function formatMcpServersHuman(bot: CliBotMcpListEntry): string {
+  const servers = bot.mcpServers ?? [];
+  if (servers.length === 0) {
+    return `No external MCP servers configured for bot "${bot.name}" (${bot.id}).`;
+  }
+  const lines = [`External MCP servers for "${bot.name}" (${bot.id}):`];
+  for (const srv of servers) {
+    if (srv.type === "http" || srv.type === "sse") {
+      const headerCount = srv.headers?.length ?? 0;
+      const maskedCount = srv.maskedHeaderKeys?.length ?? 0;
+      const suffix =
+        headerCount > 0
+          ? ` (headers: ${headerCount}${maskedCount > 0 ? `, masked: ${maskedCount}` : ""})`
+          : "";
+      lines.push(`  - ${srv.name} [${srv.type.toUpperCase()}] ${srv.url}${suffix}`);
+    } else {
+      const cmdLine = [srv.command, ...(srv.args ?? [])].join(" ");
+      const envCount = srv.env?.length ?? 0;
+      const maskedCount = srv.maskedEnvKeys?.length ?? 0;
+      const suffix =
+        envCount > 0
+          ? ` (env: ${envCount}${maskedCount > 0 ? `, masked: ${maskedCount}` : ""})`
+          : "";
+      lines.push(`  - ${srv.name} [STDIO] ${cmdLine}${suffix}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatProbeResultHuman(res: McpServerProbeResult): string {
+  const status = res.ok ? "OK" : "FAIL";
+  const extras = [
+    `${res.latencyMs}ms`,
+    ...(res.statusCode !== undefined ? [`HTTP ${res.statusCode}`] : []),
+    ...(res.resolvedPath ? [`path=${res.resolvedPath}`] : []),
+  ].join(" · ");
+  return `[${status}] ${res.name} (${res.type.toUpperCase()}) · ${extras} — ${res.message}`;
 }
 
 export function registerBotsCommands(ctx: CliContext): void {
@@ -403,6 +502,207 @@ export function registerBotsCommands(ctx: CliContext): void {
         g.json,
       );
     });
+  const mcpCmd = botsCmd
+    .command("mcp")
+    .description("Manage and probe per-Bot external MCP servers (http, sse, stdio)");
+  mcpCmd
+    .command("list")
+    .description("List external MCP servers configured on a Bot (with masked secrets)")
+    .requiredOption("--bot <idOrName>", "Bot ID, name, or slug")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const bot = await resolveBotByRef(hubApi, String(opts.bot));
+      const payload = {
+        botId: bot.id,
+        name: bot.name,
+        mcpServers: bot.mcpServers ?? [],
+      };
+      if (g.json) {
+        printOut(payload, true);
+      } else {
+        printOut(formatMcpServersHuman(bot), false);
+      }
+    });
+  mcpCmd
+    .command("add")
+    .description("Attach or update an external MCP server on a Bot")
+    .requiredOption("--bot <idOrName>", "Bot ID, name, or slug")
+    .requiredOption("--name <name>", "Unique server name (cannot be reserved 'nous-hub')")
+    .requiredOption("--type <type>", "Transport type: http|sse|stdio")
+    .option("--url <url>", "Endpoint URL (required for http|sse)")
+    .option("--header <name=value>", "HTTP/SSE header (repeatable)", collectKeyValueOption, [])
+    .option("--command <cmd>", "Executable command (required for stdio)")
+    .option("--args <csvOrJson>", "Stdio args as comma-separated list or JSON string array")
+    .option("--env <name=value>", "Stdio environment variable (repeatable)", collectKeyValueOption, [])
+    .option("--probe", "Immediately probe the MCP server after saving", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const bot = await resolveBotByRef(hubApi, String(opts.bot));
+      const transport = String(opts.type).trim().toLowerCase();
+      let candidate: McpServerConfig;
+      if (transport === "http" || transport === "sse") {
+        if (!opts.url) {
+          throw new Error(`--url is required for MCP transport "${transport}"`);
+        }
+        candidate = McpServerConfigSchema.parse({
+          type: transport,
+          name: String(opts.name).trim(),
+          url: String(opts.url).trim(),
+          headers: (opts.header as McpHttpHeader[]) ?? [],
+        });
+      } else if (transport === "stdio") {
+        if (!opts.command) {
+          throw new Error('--command is required for MCP transport "stdio"');
+        }
+        candidate = McpServerConfigSchema.parse({
+          type: "stdio",
+          name: String(opts.name).trim(),
+          command: String(opts.command).trim(),
+          args: parseStdioArgsOption(opts.args ? String(opts.args) : undefined),
+          env: (opts.env as McpHttpHeader[]) ?? [],
+        });
+      } else {
+        throw new Error(`Unsupported MCP transport "${opts.type}": expected http, sse, or stdio`);
+      }
+
+      const existingServers = (bot.mcpServers ?? []).filter(
+        (s) => s.name.trim().toLowerCase() !== candidate.name.trim().toLowerCase(),
+      );
+      const nextServers = [...existingServers, candidate];
+      const updated = (await hubApi(`/api/v1/bots/${encodeURIComponent(bot.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ mcpServers: nextServers }),
+      })) as { bot: CliBotMcpListEntry };
+
+      let probeResult: McpServerProbeResult | undefined;
+      if (opts.probe) {
+        probeResult = (await hubApi(
+          `/api/v1/bots/${encodeURIComponent(bot.id)}/mcp-servers/probe`,
+          {
+            method: "POST",
+            body: JSON.stringify({ serverName: candidate.name }),
+          },
+        )) as McpServerProbeResult;
+      }
+
+      if (g.json) {
+        printOut(
+          {
+            botId: updated.bot.id,
+            mcpServers: updated.bot.mcpServers ?? [],
+            ...(probeResult ? { probe: probeResult } : {}),
+          },
+          true,
+        );
+      } else {
+        const lines = [
+          `Saved external MCP server "${candidate.name}" (${candidate.type.toUpperCase()}) on bot "${updated.bot.name}".`,
+        ];
+        if (probeResult) {
+          lines.push(formatProbeResultHuman(probeResult));
+        }
+        printOut(lines.join("\n"), false);
+      }
+    });
+  mcpCmd
+    .command("remove")
+    .description("Remove an external MCP server from a Bot")
+    .requiredOption("--bot <idOrName>", "Bot ID, name, or slug")
+    .requiredOption("--name <name>", "External MCP server name to remove")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const bot = await resolveBotByRef(hubApi, String(opts.bot));
+      const targetName = String(opts.name).trim();
+      const current = bot.mcpServers ?? [];
+      const nextServers = current.filter(
+        (s) => s.name.trim().toLowerCase() !== targetName.toLowerCase(),
+      );
+      if (nextServers.length === current.length) {
+        throw new Error(`External MCP server "${targetName}" not found on bot "${bot.name}"`);
+      }
+      const updated = (await hubApi(`/api/v1/bots/${encodeURIComponent(bot.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ mcpServers: nextServers }),
+      })) as { bot: CliBotMcpListEntry };
+      if (g.json) {
+        printOut(
+          {
+            removed: true,
+            botId: updated.bot.id,
+            serverName: targetName,
+            mcpServers: updated.bot.mcpServers ?? [],
+          },
+          true,
+        );
+      } else {
+        printOut(`Removed external MCP server "${targetName}" from bot "${updated.bot.name}".`, false);
+      }
+    });
+  mcpCmd
+    .command("probe")
+    .description("Probe an attached external MCP server (or inline server config) for connectivity")
+    .requiredOption("--bot <idOrName>", "Bot ID, name, or slug")
+    .option("--name <name>", "Attached external MCP server name to probe")
+    .option("--type <type>", "Inline transport type: http|sse|stdio")
+    .option("--url <url>", "Inline HTTP/SSE URL")
+    .option("--header <name=value>", "Inline HTTP/SSE header (repeatable)", collectKeyValueOption, [])
+    .option("--command <cmd>", "Inline stdio command")
+    .option("--args <csvOrJson>", "Inline stdio args")
+    .option("--env <name=value>", "Inline stdio env var (repeatable)", collectKeyValueOption, [])
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const bot = await resolveBotByRef(hubApi, String(opts.bot));
+      let body: Record<string, unknown>;
+      if (opts.type) {
+        const transport = String(opts.type).trim().toLowerCase();
+        const serverName = String(opts.name ?? "probe-check").trim();
+        if (transport === "http" || transport === "sse") {
+          if (!opts.url) {
+            throw new Error(`--url is required when probing inline "${transport}" MCP server`);
+          }
+          body = {
+            server: McpServerConfigSchema.parse({
+              type: transport,
+              name: serverName,
+              url: String(opts.url).trim(),
+              headers: (opts.header as McpHttpHeader[]) ?? [],
+            }),
+          };
+        } else if (transport === "stdio") {
+          if (!opts.command) {
+            throw new Error('--command is required when probing inline "stdio" MCP server');
+          }
+          body = {
+            server: McpServerConfigSchema.parse({
+              type: "stdio",
+              name: serverName,
+              command: String(opts.command).trim(),
+              args: parseStdioArgsOption(opts.args ? String(opts.args) : undefined),
+              env: (opts.env as McpHttpHeader[]) ?? [],
+            }),
+          };
+        } else {
+          throw new Error(`Unsupported MCP transport "${opts.type}": expected http, sse, or stdio`);
+        }
+      } else {
+        if (!opts.name) {
+          throw new Error("Specify --name <serverName> (or pass --type with inline config) to probe");
+        }
+        body = { serverName: String(opts.name).trim() };
+      }
+
+      const res = (await hubApi(`/api/v1/bots/${encodeURIComponent(bot.id)}/mcp-servers/probe`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      })) as McpServerProbeResult;
+
+      if (g.json) {
+        printOut(res, true);
+      } else {
+        printOut(formatProbeResultHuman(res), false);
+      }
+    });
+
   botsCmd
     .command("delete <idOrName>")
     .description("Delete a Bot and clean up its sessions/bindings")
