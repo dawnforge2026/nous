@@ -11,6 +11,12 @@ import {
   invokeOpenRouteWindow,
   isValidPopoutHashRoute,
 } from "../lib/tauri-bridge.js";
+import {
+  readSavedInspectorOpen,
+  readSavedInspectorTab,
+  saveInspectorOpen,
+  saveInspectorTab,
+} from "../lib/ui-prefs.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
@@ -260,10 +266,24 @@ export function useCockpitNavigation(params: {
     section: SidebarSection;
   } | null>(null);
 
-  // Right Inspector drawer state
-  const [inspectorOpen, setInspectorOpen] = useState(false);
+  // Right Inspector drawer state (persisted across reloads via non-secret UI prefs)
+  const savedInspectorOpenPref = readSavedInspectorOpen();
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
+    Boolean(
+      savedInspectorOpenPref &&
+        initialHashRouteRef.current?.kind === "session" &&
+        (typeof window === "undefined" || window.innerWidth >= 900),
+    ),
+  );
   const [inspectorMaximized, setInspectorMaximized] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("info");
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>(() => readSavedInspectorTab());
+  const prevPersistedInspectorTabRef = useRef<InspectorTab>(inspectorTab);
+  useEffect(() => {
+    if (prevPersistedInspectorTabRef.current !== inspectorTab) {
+      prevPersistedInspectorTabRef.current = inspectorTab;
+      saveInspectorTab(inspectorTab);
+    }
+  }, [inspectorTab]);
   const [inspectorDiffRange, setInspectorDiffRange] = useState<{
     fromRef?: string;
     toRef?: string;
@@ -298,7 +318,7 @@ export function useCockpitNavigation(params: {
   const workstreamDirtyRef = useRef(false);
   const routeRef = useRef(route);
   routeRef.current = route;
-  const sessionInspectorOpenPrefRef = useRef(false);
+  const sessionInspectorOpenPrefRef = useRef(savedInspectorOpenPref);
   const inspectorOpenRef = useRef(inspectorOpen);
   inspectorOpenRef.current = inspectorOpen;
   const inspectorChildSessionIdRef = useRef(inspectorChildSessionId);
@@ -432,6 +452,7 @@ export function useCockpitNavigation(params: {
   const openInspectorPanel = useCallback(() => {
     if (routeRef.current.kind === "session") {
       sessionInspectorOpenPrefRef.current = true;
+      saveInspectorOpen(true);
     }
     if (typeof window !== "undefined" && window.innerWidth >= 900 && window.innerWidth < 1320) {
       setSidebarHidden(true);
@@ -442,6 +463,7 @@ export function useCockpitNavigation(params: {
   const closeInspectorPanel = useCallback(() => {
     if (routeRef.current.kind === "session") {
       sessionInspectorOpenPrefRef.current = false;
+      saveInspectorOpen(false);
     }
     setInspectorOpen(false);
     setInspectorMaximized(false);

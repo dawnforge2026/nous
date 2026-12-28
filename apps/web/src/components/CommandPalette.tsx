@@ -92,13 +92,45 @@ export function parseCommandPaletteScope(rawQuery: string): ParsedCommandPalette
   };
 }
 
+export const FTS_ITEM_VALUE_PREFIX = "__nous_fts__";
+
+/**
+ * Builds a stable, query-independent `cmdk` item `value` for Workstream FTS5 hits.
+ * Avoiding query interpolation prevents `cmdk@1.1.1`'s `sort()` from crashing when
+ * conditional `<Command.Group>` unmounts during query shortening / IME cancel.
+ */
+export function buildWorkstreamFtsItemValue(
+  hit: Pick<WorkstreamSearchHit, "workstreamId" | "title" | "matchDocTitle" | "matchDocSlug">,
+): string {
+  return `${FTS_ITEM_VALUE_PREFIX} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Builds a stable, query-independent `cmdk` item `value` for Session FTS5 hits.
+ */
+export function buildSessionFtsItemValue(
+  hit: Pick<SessionSearchHit, "sessionId" | "turnIndex">,
+  title: string,
+): string {
+  return `${FTS_ITEM_VALUE_PREFIX} fts ${title} ${hit.sessionId} ${hit.turnIndex ?? 0}`
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Custom cmdk filter that strips leading `>` / `@` / `#` scope prefixes so typing bare
  * prefixes lists every item in the active scope immediately and scoped terms match cleanly.
+ * Backend FTS5 hits carry `FTS_ITEM_VALUE_PREFIX` and pass through cleanly for >=2-char queries
+ * without requiring unstable query interpolation into `<Command.Item value=...>`.
  */
 export function commandPaletteFilter(value: string, search: string): number {
   const { cleanQuery } = parseCommandPaletteScope(search);
   const needle = cleanQuery.trim().toLowerCase();
+  if (value.startsWith(FTS_ITEM_VALUE_PREFIX)) {
+    return needle.length >= 2 ? 0.95 : 0;
+  }
   if (!needle) return 1;
   const hay = value.toLowerCase();
   if (hay.includes(needle)) {
@@ -309,6 +341,7 @@ export function CommandPalette({
   const [ftsHits, setFtsHits] = useState<SessionSearchHit[]>([]);
   const [wsHits, setWsHits] = useState<WorkstreamSearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [isComposing, setIsComposing] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -350,6 +383,7 @@ export function CommandPalette({
     setFtsHits([]);
     setWsHits([]);
     setSearching(false);
+    setIsComposing(false);
     userNavigatedRef.current = false;
     if (!closedBySelectionRef.current && previousFocusRef.current) {
       const el = previousFocusRef.current;
@@ -365,7 +399,7 @@ export function CommandPalette({
     userNavigatedRef.current = false;
   }, [query]);
 
-  // Live debounced Hub FTS5 search scoped cleanly to active prefix
+  // Live debounced Hub FTS5 search scoped cleanly to active prefix (waits for IME compositionend)
   useEffect(() => {
     const trimmed = cleanQuery.trim();
     const shouldFetchSessions = scope === "all";
@@ -373,6 +407,10 @@ export function CommandPalette({
     if (!open || trimmed.length < 2 || (!shouldFetchSessions && !shouldFetchWorkstreams)) {
       setFtsHits([]);
       setWsHits([]);
+      setSearching(false);
+      return;
+    }
+    if (isComposing) {
       setSearching(false);
       return;
     }
@@ -428,7 +466,7 @@ export function CommandPalette({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [open, cleanQuery, scope, hubUrl]);
+  }, [open, cleanQuery, scope, hubUrl, isComposing]);
 
   const botNameById = useMemo(() => new Map(bots.map((b) => [b.id, b.name])), [bots]);
   const sessionById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
@@ -445,7 +483,18 @@ export function CommandPalette({
       .slice(0, 10);
   }, [sessions]);
 
-  const wsHitIds = useMemo(() => new Set(wsHits.map((h) => h.workstreamId)), [wsHits]);
+  const showWorkstreamsAndProjects = scope === "all" || scope === "workstreams_projects";
+  const showSessions = scope === "all";
+  const showBots = scope === "all" || scope === "bots";
+  const showCommands = scope === "all" || scope === "commands";
+
+  // Synchronously gate FTS hits by current query length & scope during render so shortening
+  // (e.g. "5h" -> "5" or IME cancel) never renders stale FTS groups for even one frame.
+  const ftsQueryEligible = cleanQuery.trim().length >= 2;
+  const visibleWsHits = showWorkstreamsAndProjects && ftsQueryEligible ? wsHits : [];
+  const visibleFtsHits = showSessions && ftsQueryEligible ? ftsHits : [];
+
+  const wsHitIds = useMemo(() => new Set(visibleWsHits.map((h) => h.workstreamId)), [visibleWsHits]);
   const sortedWorkstreams = useMemo(
     () =>
       [...workstreams]
@@ -457,12 +506,9 @@ export function CommandPalette({
     [workstreams, wsHitIds],
   );
 
-  const wsItemValue = (hit: WorkstreamSearchHit) =>
-    `${cleanQuery.trim()} wsfts ${hit.title} ${hit.matchDocTitle ?? ""} ${hit.matchDocSlug ?? ""} ${hit.workstreamId}`
-      .replace(/\s+/g, " ")
-      .trim();
+  const wsItemValue = (hit: WorkstreamSearchHit) => buildWorkstreamFtsItemValue(hit);
 
-  const ftsItemValue = (hit: SessionSearchHit, idx: number) => {
+  const ftsItemValue = (hit: SessionSearchHit) => {
     const matchedSess = sessionById.get(hit.sessionId);
     const botName = hit.botId
       ? botNameById.get(hit.botId)
@@ -472,7 +518,7 @@ export function CommandPalette({
     const title =
       hit.sessionTitle ||
       (matchedSess ? getSessionDisplayTitle(matchedSess, botName) : hit.sessionId);
-    return `${cleanQuery.trim()} fts ${title} ${hit.sessionId} ${idx}`.replace(/\s+/g, " ").trim();
+    return buildSessionFtsItemValue(hit, title);
   };
 
   useEffect(() => {
@@ -486,15 +532,15 @@ export function CommandPalette({
       if (firstVal) {
         setSelectedValue(firstVal);
         firstItem?.scrollIntoView({ block: "nearest" });
-      } else if (wsHits.length > 0 && onSelectWorkstream) {
-        setSelectedValue(wsItemValue(wsHits[0]!));
-      } else if (ftsHits.length > 0) {
-        setSelectedValue(ftsItemValue(ftsHits[0]!, 0));
+      } else if (visibleWsHits.length > 0 && onSelectWorkstream) {
+        setSelectedValue(wsItemValue(visibleWsHits[0]!));
+      } else if (visibleFtsHits.length > 0) {
+        setSelectedValue(ftsItemValue(visibleFtsHits[0]!));
       }
     });
     return () => window.cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, query, wsHits, ftsHits, onSelectWorkstream]);
+  }, [open, query, visibleWsHits, visibleFtsHits, onSelectWorkstream]);
 
   const closeAfter = (fn: () => void) => {
     closedBySelectionRef.current = true;
@@ -514,6 +560,15 @@ export function CommandPalette({
 
   const applyScopePrefix = (prefix: ">" | "@" | "#") => {
     const next = `${prefix} ${cleanQuery}`.trimStart();
+    const nextParsed = parseCommandPaletteScope(next);
+    if (nextParsed.cleanQuery.trim().length < 2) {
+      setFtsHits([]);
+      setWsHits([]);
+      setSearching(false);
+    } else {
+      if (nextParsed.scope !== "all") setFtsHits([]);
+      if (nextParsed.scope !== "all" && nextParsed.scope !== "workstreams_projects") setWsHits([]);
+    }
     setQuery(next);
     window.requestAnimationFrame(() => inputRef.current?.focus());
   };
@@ -555,11 +610,6 @@ export function CommandPalette({
       }
     }
   };
-
-  const showWorkstreamsAndProjects = scope === "all" || scope === "workstreams_projects";
-  const showSessions = scope === "all";
-  const showBots = scope === "all" || scope === "bots";
-  const showCommands = scope === "all" || scope === "commands";
 
   return (
     <>
@@ -606,9 +656,30 @@ export function CommandPalette({
                   value={query}
                   onValueChange={(next) => {
                     userNavigatedRef.current = false;
+                    const nextParsed = parseCommandPaletteScope(next);
+                    if (nextParsed.cleanQuery.trim().length < 2) {
+                      setFtsHits([]);
+                      setWsHits([]);
+                      setSearching(false);
+                    } else {
+                      if (nextParsed.scope !== "all") setFtsHits([]);
+                      if (
+                        nextParsed.scope !== "all" &&
+                        nextParsed.scope !== "workstreams_projects"
+                      ) {
+                        setWsHits([]);
+                      }
+                    }
                     setQuery(next);
                   }}
-                  {...paletteIme.compositionProps}
+                  onCompositionStart={() => {
+                    paletteIme.compositionProps.onCompositionStart();
+                    setIsComposing(true);
+                  }}
+                  onCompositionEnd={() => {
+                    paletteIme.compositionProps.onCompositionEnd();
+                    setIsComposing(false);
+                  }}
                   onKeyDownCapture={(e) => {
                     if (e.key === "Enter" && paletteIme.isImeEnterOrComposing(e)) {
                       e.stopPropagation();
@@ -634,9 +705,12 @@ export function CommandPalette({
                 </Command.Empty>
 
                 {/* 0. Workstream FTS5 Cold/Active Search Hits */}
-                {showWorkstreamsAndProjects && wsHits.length > 0 && onSelectWorkstream && (
-                  <Command.Group heading={`需求全文命中 (${wsHits.length})`}>
-                    {wsHits.map((hit) => {
+                {showWorkstreamsAndProjects && visibleWsHits.length > 0 && onSelectWorkstream && (
+                  <Command.Group
+                    value="cmdk-group-ws-fts"
+                    heading={`需求全文命中 (${visibleWsHits.length})`}
+                  >
+                    {visibleWsHits.map((hit) => {
                       const preview =
                         hit.snippet ||
                         (hit.closureSummary || hit.briefMd || "").replace(/\s+/g, " ").slice(0, 140);
@@ -710,9 +784,12 @@ export function CommandPalette({
                 )}
 
                 {/* 1. FTS5 Full-Text Hits */}
-                {showSessions && ftsHits.length > 0 && (
-                  <Command.Group heading={`历史消息全文命中 (${ftsHits.length})`}>
-                    {ftsHits.map((hit, idx) => {
+                {showSessions && visibleFtsHits.length > 0 && (
+                  <Command.Group
+                    value="cmdk-group-sess-fts"
+                    heading={`历史消息全文命中 (${visibleFtsHits.length})`}
+                  >
+                    {visibleFtsHits.map((hit, idx) => {
                       const matchedSess = sessionById.get(hit.sessionId);
                       const botName = hit.botId
                         ? botNameById.get(hit.botId)
@@ -727,7 +804,7 @@ export function CommandPalette({
                       return (
                         <Command.Item
                           key={`${hit.sessionId}_${hit.turnIndex ?? idx}`}
-                          value={ftsItemValue(hit, idx)}
+                          value={ftsItemValue(hit)}
                           data-session-id={hit.sessionId}
                           onSelect={() => closeAfter(() => onSelectSession(hit.sessionId, hit.turnIndex))}
                         >
@@ -803,7 +880,7 @@ export function CommandPalette({
 
                 {/* 2. Workstreams */}
                 {showWorkstreamsAndProjects && sortedWorkstreams.length > 0 && onSelectWorkstream && (
-                  <Command.Group heading="需求 / 工作流 (Workstreams)">
+                  <Command.Group value="cmdk-group-workstreams" heading="需求 / 工作流 (Workstreams)">
                     {sortedWorkstreams.slice(0, 12).map((ws) => (
                       <Command.Item
                         key={ws.id}
@@ -839,7 +916,7 @@ export function CommandPalette({
 
                 {/* 3. Recent Sessions */}
                 {showSessions && recentSessions.length > 0 && (
-                  <Command.Group heading="最近会话">
+                  <Command.Group value="cmdk-group-recent-sessions" heading="最近会话">
                     {recentSessions.map((chain) => {
                       const sess = chain.latest;
                       const botName = botNameById.get(sess.botId);
@@ -902,7 +979,7 @@ export function CommandPalette({
 
                 {/* 4. Bots */}
                 {showBots && bots.length > 0 && (
-                  <Command.Group heading="Bots 军团">
+                  <Command.Group value="cmdk-group-bots" heading="Bots 军团">
                     {bots.map((bot) => (
                       <Command.Item
                         key={bot.id}
@@ -923,7 +1000,7 @@ export function CommandPalette({
 
                 {/* 5. Projects */}
                 {showWorkstreamsAndProjects && projects.length > 0 && (
-                  <Command.Group heading="Projects 项目仓库">
+                  <Command.Group value="cmdk-group-projects" heading="Projects 项目仓库">
                     {projects.map((proj) => (
                       <Command.Item
                         key={proj.id}
@@ -944,7 +1021,7 @@ export function CommandPalette({
 
                 {/* 6. Built-in Quick Actions with right-aligned <kbd> shortcut hints */}
                 {showCommands && (
-                  <Command.Group heading="系统命令">
+                  <Command.Group value="cmdk-group-commands" heading="系统命令">
                     <Command.Item
                       value="action new chat session 新建对话 开始新会话"
                       onSelect={() =>

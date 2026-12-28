@@ -30,6 +30,7 @@ import {
   webPreviewSetBounds,
   type WebPreviewBounds,
 } from "../../lib/tauri-bridge.js";
+import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 
 /**
  * Sandboxed iframe attribute for human-facing built-in webpage previews (Web & fallback mode).
@@ -222,6 +223,7 @@ export function currentWebPreviewUrl(state: WebPreviewHistoryState): string | nu
 
 export interface InspectorWebPreviewPaneProps {
   active: boolean;
+  sessionId?: string | null;
   requestedUrl: string | null;
   onConsumedRequestedUrl: () => void;
   /** Optional explicit occlusion signal from parent overlays. */
@@ -238,6 +240,7 @@ export interface InspectorWebPreviewPaneProps {
 
 export function InspectorWebPreviewPane({
   active,
+  sessionId = null,
   requestedUrl,
   onConsumedRequestedUrl,
   overlayOpen = false,
@@ -246,8 +249,23 @@ export function InspectorWebPreviewPane({
   nodes = [],
   isLocalNode = true,
 }: InspectorWebPreviewPaneProps) {
-  const [history, setHistory] = useState<WebPreviewHistoryState>(() => createWebPreviewHistory());
-  const [addressInput, setAddressInput] = useState("");
+  const [history, setHistory] = useState<WebPreviewHistoryState>(() => {
+    const saved = getInspectorPaneState(sessionId)?.webPreviewHistory;
+    if (saved && Array.isArray(saved.entries) && saved.entries.length > 0) {
+      return {
+        entries: [...saved.entries],
+        index: Math.max(0, Math.min(saved.index, saved.entries.length - 1)),
+      };
+    }
+    return createWebPreviewHistory();
+  });
+  const [addressInput, setAddressInput] = useState(() => currentWebPreviewUrl(history) ?? "");
+
+  useEffect(() => {
+    if (history.entries.length > 0) {
+      patchInspectorPaneState(sessionId, { webPreviewHistory: history });
+    }
+  }, [sessionId, history]);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loading, setLoading] = useState(false);

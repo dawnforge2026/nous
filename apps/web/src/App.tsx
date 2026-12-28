@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster } from "sonner";
 import { RefreshCw } from "lucide-react";
@@ -29,6 +29,7 @@ import {
 } from "./lib/app-routing.js";
 import { macDragRegionProps } from "./lib/platform.js";
 import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri-bridge.js";
+import { readSavedSidebarHidden, saveSidebarHidden } from "./lib/ui-prefs.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
 import { RightInspector } from "./components/RightInspector.js";
@@ -50,21 +51,11 @@ import { useMacFullscreen, useThemeAndViewport } from "./hooks/useThemeAndViewpo
 
 export type { InspectorOpenContext } from "./components/ConversationStage.js";
 export {
-  classifyDurableWsEvent,
-  hashToRoute,
-  isEditableOrTerminalElement,
-  nextWsReconnectDelayMs,
-  resolveLogicalLaneKey,
-  retainLiveRolloverOnRouteChange,
-  routesEqual,
-  routeToHash,
-  WS_BACKOFF_BASE_MS,
-  WS_BACKOFF_MAX_MS,
-  type LiveRolloverEvent,
-  type MainRoute,
-  type Route,
-  type UiWsDurableEventClassification,
-  type UiWsRefreshScope,
+  classifyDurableWsEvent, hashToRoute, isEditableOrTerminalElement, nextWsReconnectDelayMs,
+  resolveLogicalLaneKey, retainLiveRolloverOnRouteChange, routesEqual, routeToHash,
+  WS_BACKOFF_BASE_MS, WS_BACKOFF_MAX_MS,
+  type LiveRolloverEvent, type MainRoute, type Route,
+  type UiWsDurableEventClassification, type UiWsRefreshScope,
 };
 
 export function App() {
@@ -85,7 +76,8 @@ function AppShell() {
     isNarrowDesktop,
   } = useThemeAndViewport();
 
-  const [sidebarHidden, setSidebarHidden] = useState(false);
+  const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => readSavedSidebarHidden());
+  useEffect(() => { saveSidebarHidden(sidebarHidden); }, [sidebarHidden]);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [needsYouDrawerOpen, setNeedsYouDrawerOpen] = useState(false);
   const [hubSwitcherOpen, setHubSwitcherOpen] = useState(false);

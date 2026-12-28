@@ -1003,6 +1003,7 @@ export function CenterStage({
                           workstreams={workstreams}
                           childSessions={childSessionsForActive}
                           isFocusedPane={!isSplitActive || activeSplitPane === "primary"}
+                          isMobileViewport={isMobileViewport}
                           liveText={liveTextBySession ? (liveTextBySession[activeSession.id] ?? "") : undefined}
                           liveThinking={liveThinkingBySession ? (liveThinkingBySession[activeSession.id] ?? "") : undefined}
                           liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[activeSession.id] : undefined}

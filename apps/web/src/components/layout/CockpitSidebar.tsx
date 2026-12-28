@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
@@ -58,6 +58,18 @@ import {
   type FoldedSessionChain,
 } from "../../lib/rollover-chains.js";
 import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
+import {
+  getSavedSidebarScrollTop,
+  readSavedExpandedBotIds,
+  readSavedExpandedProjectIds,
+  readSavedExpandedWorkstreamIds,
+  readSavedWorkstreamsExpanded,
+  saveExpandedBotIds,
+  saveExpandedProjectIds,
+  saveExpandedWorkstreamIds,
+  saveSidebarScrollTop,
+  saveWorkstreamsExpanded,
+} from "../../lib/ui-prefs.js";
 import "../../styles/desktop-chrome-v2.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
@@ -98,6 +110,57 @@ export function saveSidebarTab(tab: SidebarTabId): void {
   } catch {
     // Ignore restricted storage environments
   }
+}
+
+/**
+ * Pure smart-default expansion resolver for Bot groups in the "军团" sidebar tab.
+ * Respects any explicit saved user toggle first; otherwise defaults to expanded when
+ * the bot owns the active session (regardless of `effectiveHighlightedSection`), matches
+ * `route.kind === "bot"`, or has running / needs-you sessions.
+ */
+export function resolveBotGroupExpanded(params: {
+  botId: string;
+  savedExpanded?: boolean;
+  route: MainRoute;
+  activeSession: Pick<SessionSummary, "botId"> | null;
+  runningCount: number;
+  waitingCount: number;
+}): boolean {
+  if (typeof params.savedExpanded === "boolean") {
+    return params.savedExpanded;
+  }
+  if (params.route.kind === "bot" && params.route.botId === params.botId) {
+    return true;
+  }
+  if (params.route.kind === "session" && params.activeSession?.botId === params.botId) {
+    return true;
+  }
+  if (params.runningCount > 0 || params.waitingCount > 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Slices a sidebar session chain list while guaranteeing that the currently active session's
+ * chain is always revealed even when it sits past the default collapsed cap.
+ */
+export function sliceChainsRevealingActive(
+  chains: readonly FoldedSessionChain<SessionSummary>[],
+  defaultCap: number,
+  showAll: boolean,
+  activeSessionId: string | null | undefined,
+): FoldedSessionChain<SessionSummary>[] {
+  if (showAll || chains.length <= defaultCap) {
+    return [...chains];
+  }
+  if (activeSessionId) {
+    const activeIdx = chains.findIndex((c) => c.allIds.includes(activeSessionId));
+    if (activeIdx >= defaultCap) {
+      return chains.slice(0, activeIdx + 1);
+    }
+  }
+  return chains.slice(0, defaultCap);
 }
 
 /**
@@ -276,16 +339,74 @@ function CockpitSidebarInner({
   const [activeTab, setActiveTab] = useState<SidebarTabId>(
     () => initialTab ?? readSavedSidebarTab(),
   );
-  const [workstreamsExpanded, setWorkstreamsExpanded] = useState(true);
+  const [workstreamsExpanded, setWorkstreamsExpanded] = useState<boolean>(() =>
+    readSavedWorkstreamsExpanded(),
+  );
   const [showArchivedWorkstreams, setShowArchivedWorkstreams] = useState(false);
   const [showAllRecentSessions, setShowAllRecentSessions] = useState(false);
-  const [expandedWorkstreamIds, setExpandedWorkstreamIds] = useState<Record<string, boolean>>({});
-  const [expandedBotIds, setExpandedBotIds] = useState<Record<string, boolean>>({});
+  const [expandedWorkstreamIds, setExpandedWorkstreamIds] = useState<Record<string, boolean>>(() =>
+    readSavedExpandedWorkstreamIds(),
+  );
+  const [expandedBotIds, setExpandedBotIds] = useState<Record<string, boolean>>(() =>
+    readSavedExpandedBotIds(),
+  );
   const [expandedAllBotSessionIds, setExpandedAllBotSessionIds] = useState<Record<string, boolean>>(
     {},
   );
-  const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
+  const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>(() =>
+    readSavedExpandedProjectIds(),
+  );
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
+  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    saveWorkstreamsExpanded(workstreamsExpanded);
+  }, [workstreamsExpanded]);
+
+  useEffect(() => {
+    saveExpandedWorkstreamIds(expandedWorkstreamIds);
+  }, [expandedWorkstreamIds]);
+
+  useEffect(() => {
+    saveExpandedBotIds(expandedBotIds);
+  }, [expandedBotIds]);
+
+  useEffect(() => {
+    saveExpandedProjectIds(expandedProjectIds);
+  }, [expandedProjectIds]);
+
+  // Preserve & restore sidebar scroll position across Cmd+B toggle and tab switches
+  useLayoutEffect(() => {
+    const el = sidebarScrollRef.current;
+    if (!el) return;
+    const savedTop = getSavedSidebarScrollTop(activeTab);
+    if (savedTop > 0) {
+      el.scrollTop = savedTop;
+    }
+    const tabKey = activeTab;
+    return () => {
+      if (el) {
+        saveSidebarScrollTop(tabKey, el.scrollTop);
+      }
+    };
+  }, [activeTab]);
+
+  // Auto-scroll active session row into view when navigating via Cmd+K, Needs You, workstreams, or history
+  const activeRouteSessionId = route.kind === "session" ? route.sessionId : null;
+  useEffect(() => {
+    if (!activeRouteSessionId || typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(() => {
+      const container = sidebarScrollRef.current;
+      if (!container) return;
+      const activeRow =
+        container.querySelector<HTMLElement>('[data-session-id][data-active="true"]') ??
+        container.querySelector<HTMLElement>('[data-testid="sidebar-session-row"][data-active="true"]');
+      if (activeRow && typeof activeRow.scrollIntoView === "function") {
+        activeRow.scrollIntoView({ block: "nearest" });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeRouteSessionId, activeTab]);
 
   const raceIdsSignature = useMemo(() => {
     const ids = new Set<string>();
@@ -305,6 +426,9 @@ function CockpitSidebarInner({
   };
 
   const handleSelectTab = (tab: SidebarTabId) => {
+    if (sidebarScrollRef.current) {
+      saveSidebarScrollTop(activeTab, sidebarScrollRef.current.scrollTop);
+    }
     setActiveTab(tab);
     saveSidebarTab(tab);
   };
@@ -346,9 +470,7 @@ function CockpitSidebarInner({
     if (!workstreamsExpanded) return set;
     for (const ws of activeWorkstreams) {
       const isActiveSessionWs =
-        route.kind === "session" &&
-        activeSession?.workstreamId === ws.id &&
-        effectiveHighlightedSection === "workstream";
+        route.kind === "session" && activeSession?.workstreamId === ws.id;
       const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
       if (isExpanded) {
         for (const chain of workstreamChainsById.get(ws.id) ?? []) {
@@ -362,7 +484,6 @@ function CockpitSidebarInner({
     activeWorkstreams,
     route.kind,
     activeSession?.workstreamId,
-    effectiveHighlightedSection,
     expandedWorkstreamIds,
     workstreamChainsById,
   ]);
@@ -377,7 +498,10 @@ function CockpitSidebarInner({
     [foldedNonArchivedChains, tempSessionChains, expandedWorkstreamLaneIds],
   );
 
-  const visibleRecentChains = showAllRecentSessions ? recentChains : recentChains.slice(0, 12);
+  const visibleRecentChains = useMemo(
+    () => sliceChainsRevealingActive(recentChains, 12, showAllRecentSessions, activeRouteSessionId),
+    [recentChains, showAllRecentSessions, activeRouteSessionId],
+  );
   const workstreamBadgeCount = totalWorkstreamAttention ?? totalWorkstreamPendingApprovals;
 
   const renderWorkstreamItem = (ws: WorkstreamSummary) => {
@@ -386,10 +510,9 @@ function CockpitSidebarInner({
     const wsPendingApprovals = pendingApprovalsByWorkstreamId.get(ws.id) ?? 0;
     const isWsActive = route.kind === "workstream" && route.workstreamId === ws.id;
     const isActiveSessionWs =
-      route.kind === "session" &&
-      activeSession?.workstreamId === ws.id &&
-      effectiveHighlightedSection === "workstream";
+      route.kind === "session" && activeSession?.workstreamId === ws.id;
     const isExpanded = expandedWorkstreamIds[ws.id] ?? isActiveSessionWs;
+    const displayedWsChains = sliceChainsRevealingActive(wsChains, 8, false, activeRouteSessionId);
     const activeLogicalCount =
       wsChains.filter((c) => c.latest.status !== "closed").length ||
       wsChains.length ||
@@ -514,11 +637,11 @@ function CockpitSidebarInner({
               marginTop: 1,
             }}
           >
-            {wsChains.slice(0, 8).map((chain) => {
+            {displayedWsChains.map((chain) => {
               const ss = chain.latest;
               const active =
                 route.kind === "session" &&
-                effectiveHighlightedSection === "workstream" &&
+                (effectiveHighlightedSection === "workstream" || activeTab === "workstreams") &&
                 chain.allIds.includes(route.sessionId);
               const chainAttention = resolveChainAttention(chain.allIds, attentionBySessionId);
               const hasChainAttention = Boolean(chainAttention && chainAttention.total > 0);
@@ -548,6 +671,7 @@ function CockpitSidebarInner({
                   type="button"
                   className="sidebar-nav-item"
                   data-active={active}
+                  data-session-id={ss.id}
                   style={{
                     padding: "5px 8px",
                     flexDirection: "column",
@@ -666,7 +790,7 @@ function CockpitSidebarInner({
                 </button>
               );
             })}
-            {wsChains.length > 8 && (
+            {wsChains.length > displayedWsChains.length && (
               <button
                 type="button"
                 className="ui-btn ui-btn-ghost ui-btn-xs"
@@ -1017,7 +1141,9 @@ function CockpitSidebarInner({
 
       {/* Scrollable Tab Content Area */}
       <div
+        ref={sidebarScrollRef}
         className="nous-sidebar-scroll-fade"
+        onScroll={(e) => saveSidebarScrollTop(activeTab, e.currentTarget.scrollTop)}
         style={{
           flex: 1,
           overflowY: "auto",
@@ -1374,7 +1500,37 @@ function CockpitSidebarInner({
         )}
 
         {/* TAB 3: 军团 (Bots List + Quick New Chat + Expandable Bot Sessions) */}
-        {activeTab === "bots" && (
+        {activeTab === "bots" && (() => {
+          const botEntries = bots.map((bot) => {
+            const botChains = foldedNonArchivedChains.filter((c) => c.latest.botId === bot.id);
+            const runningCount = botChains.filter(
+              (c) => c.latest.status === "running" || c.latest.status === "checkpointing",
+            ).length;
+            let waitingCount = 0;
+            for (const chain of botChains) {
+              const chainAttn = resolveChainAttention(chain.allIds, attentionBySessionId);
+              if (
+                (chainAttn && chainAttn.total > 0) ||
+                resolveEffectiveDerivedState(chain.latest) === "needs_you"
+              ) {
+                waitingCount += 1;
+              }
+            }
+            const isExpanded = resolveBotGroupExpanded({
+              botId: bot.id,
+              savedExpanded: expandedBotIds[bot.id],
+              route,
+              activeSession,
+              runningCount,
+              waitingCount,
+            });
+            return { bot, botChains, runningCount, waitingCount, isExpanded };
+          });
+          const expandableBotEntries = botEntries.filter((e) => e.botChains.length > 0);
+          const allBotsExpanded =
+            expandableBotEntries.length > 0 && expandableBotEntries.every((e) => e.isExpanded);
+
+          return (
           <div data-testid="sidebar-bots-panel" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div
               style={{
@@ -1388,47 +1544,58 @@ function CockpitSidebarInner({
               }}
             >
               <span>BOTS 军团 ({bots.length})</span>
-              <button
-                type="button"
-                className="ui-btn ui-btn-ghost ui-btn-xs"
-                style={{ height: 22, padding: "0 5px", fontSize: 11 }}
-                onClick={onOpenCreateBot}
-                title="新建 Bot"
-              >
-                <Plus size={12} /> 新建
-              </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                {expandableBotEntries.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="sidebar-bots-toggle-all-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    style={{ height: 22, padding: "0 5px", fontSize: 10.5, color: "var(--text-muted)" }}
+                    onClick={() => {
+                      const nextExpanded = !allBotsExpanded;
+                      setExpandedBotIds((prev) => {
+                        const next = { ...prev };
+                        for (const entry of expandableBotEntries) {
+                          next[entry.bot.id] = nextExpanded;
+                        }
+                        return next;
+                      });
+                    }}
+                    title={allBotsExpanded ? "折叠全部 Bot 会话列表" : "展开全部 Bot 会话列表"}
+                  >
+                    {allBotsExpanded ? "全部折叠" : "全部展开"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ height: 22, padding: "0 5px", fontSize: 11 }}
+                  onClick={onOpenCreateBot}
+                  title="新建 Bot"
+                >
+                  <Plus size={12} /> 新建
+                </button>
+              </div>
             </div>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              {bots.map((bot) => {
+              {botEntries.map(({ bot, botChains, runningCount, waitingCount, isExpanded }) => {
                 const bNode = nodeById.get(bot.defaultNodeId);
-                const botChains = foldedNonArchivedChains.filter((c) => c.latest.botId === bot.id);
-                const runningCount = botChains.filter(
-                  (c) => c.latest.status === "running" || c.latest.status === "checkpointing",
-                ).length;
                 const botAllIds = botChains.flatMap((c) => c.allIds);
                 const botAttention = resolveChainAttention(botAllIds, attentionBySessionId);
-                let waitingCount = 0;
-                for (const chain of botChains) {
-                  const chainAttn = resolveChainAttention(chain.allIds, attentionBySessionId);
-                  if (
-                    (chainAttn && chainAttn.total > 0) ||
-                    resolveEffectiveDerivedState(chain.latest) === "needs_you"
-                  ) {
-                    waitingCount += 1;
-                  }
-                }
                 const interruptedCount = botChains.filter(
                   (c) => c.latest.status === "interrupted_unknown",
                 ).length;
                 const isBotRoute = route.kind === "bot" && route.botId === bot.id;
                 const isActiveSessionBot =
-                  route.kind === "session" &&
-                  activeSession?.botId === bot.id &&
-                  effectiveHighlightedSection === "bot";
-                const isExpanded = expandedBotIds[bot.id] ?? isActiveSessionBot;
+                  route.kind === "session" && activeSession?.botId === bot.id;
                 const showAllForBot = Boolean(expandedAllBotSessionIds[bot.id]);
-                const displayedBotChains = showAllForBot ? botChains : botChains.slice(0, 6);
+                const displayedBotChains = sliceChainsRevealingActive(
+                  botChains,
+                  6,
+                  showAllForBot,
+                  activeRouteSessionId,
+                );
                 const dotClass =
                   waitingCount > 0
                     ? "warn"
@@ -1441,7 +1608,7 @@ function CockpitSidebarInner({
                           : "offline";
 
                 return (
-                  <div key={bot.id}>
+                  <div key={bot.id} data-testid={`sidebar-bot-group-${bot.id}`} data-expanded={isExpanded ? "true" : "false"}>
                     <div
                       className="sidebar-session-row"
                       data-active={isBotRoute}
@@ -1450,6 +1617,7 @@ function CockpitSidebarInner({
                       {botChains.length > 0 ? (
                         <button
                           type="button"
+                          data-testid={`sidebar-bot-toggle-${bot.id}`}
                           onClick={() =>
                             setExpandedBotIds((prev) => ({ ...prev, [bot.id]: !isExpanded }))
                           }
@@ -1569,7 +1737,6 @@ function CockpitSidebarInner({
                               section="bot"
                               active={
                                 route.kind === "session" &&
-                                effectiveHighlightedSection === "bot" &&
                                 chain.allIds.includes(route.sessionId)
                               }
                               activePrimarySessionId={activeSession?.id ?? null}
@@ -1630,7 +1797,8 @@ function CockpitSidebarInner({
               )}
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {/* TAB 4: 项目 (Git Repositories + Expandable Project Sessions) */}
         {activeTab === "projects" && (
@@ -1668,7 +1836,15 @@ function CockpitSidebarInner({
                   attentionBySessionId,
                 );
                 const isProjActive = route.kind === "project" && route.projectId === proj.id;
-                const isExpanded = expandedProjectIds[proj.id] ?? false;
+                const isActiveSessionProj =
+                  route.kind === "session" && activeSession?.projectId === proj.id;
+                const isExpanded = expandedProjectIds[proj.id] ?? isActiveSessionProj;
+                const displayedProjChains = sliceChainsRevealingActive(
+                  projChains,
+                  6,
+                  false,
+                  activeRouteSessionId,
+                );
                 const pNode = nodeById.get(proj.nodeId);
                 const nodeOnline = proj.nodeOnline ?? pNode?.status === "online";
                 const sessionCount = projChains.length || (proj.activeSessionCount ?? 0);
@@ -1774,11 +1950,10 @@ function CockpitSidebarInner({
                           marginTop: 1,
                         }}
                       >
-                        {projChains.slice(0, 6).map((chain) => {
+                        {displayedProjChains.map((chain) => {
                           const ps = chain.latest;
                           const active =
                             route.kind === "session" &&
-                            effectiveHighlightedSection === "project" &&
                             chain.allIds.includes(route.sessionId);
                           const chainAttention = resolveChainAttention(
                             chain.allIds,
@@ -1807,6 +1982,7 @@ function CockpitSidebarInner({
                               type="button"
                               className="sidebar-nav-item"
                               data-active={active}
+                              data-session-id={ps.id}
                               style={{
                                 padding: "5px 8px",
                                 fontSize: 12,

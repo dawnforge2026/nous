@@ -11,6 +11,9 @@ import {
 } from "../lib/api.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import { foldRolloverChains } from "../lib/rollover-chains.js";
+import {
+  readSavedWorkstreamSubTab, resolveWorkstreamSubTabForSwitch, saveWorkstreamSubTab,
+} from "../lib/ui-prefs.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
 import type { InspectorTab } from "../components/RightInspector.js";
@@ -29,38 +32,21 @@ import { WorkstreamArchiveTab } from "./workstream/WorkstreamArchiveTab.js";
 export type { WorkstreamSubTab } from "./workstream/helpers.js";
 export { WorkstreamListView, type WorkstreamListViewProps } from "./workstream/WorkstreamListView.js";
 export {
-  WorkstreamBlueprintPicker,
-  applyWorkstreamBlueprintSelection,
-  buildCreateWorkstreamRequestBody,
-  type CreateWorkstreamSubmissionInput,
-  type WorkstreamBlueprintPickerProps,
-  type WorkstreamDraftFormState,
+  WorkstreamBlueprintPicker, applyWorkstreamBlueprintSelection, buildCreateWorkstreamRequestBody,
+  type CreateWorkstreamSubmissionInput, type WorkstreamBlueprintPickerProps, type WorkstreamDraftFormState,
 } from "./workstream/WorkstreamBlueprintPicker.js";
 
 export interface WorkstreamViewProps {
-  hubUrl: string;
-  workstreamId: string;
-  workstreamSummary?: WorkstreamSummary | null;
-  bots: BotSummary[];
-  nodes: NodeSummary[];
-  projects: ProjectSummary[];
-  theme: "light" | "dark";
-  topBarLeftInset?: number;
-  eventTick?: number;
-  workstreamEventTick?: number;
-  lastEventWorkstreamId?: string | null;
-  reconnectTick?: number;
-  isMacOverlay?: boolean;
+  hubUrl: string; workstreamId: string; workstreamSummary?: WorkstreamSummary | null;
+  bots: BotSummary[]; nodes: NodeSummary[]; projects: ProjectSummary[]; theme: "light" | "dark";
+  topBarLeftInset?: number; eventTick?: number; workstreamEventTick?: number;
+  lastEventWorkstreamId?: string | null; reconnectTick?: number; isMacOverlay?: boolean;
   pendingApprovals?: PendingApprovalRecord[];
-  onNavigateNeedsYou?: () => void;
-  onBackToList?: () => void;
-  onDirtyChange?: (dirty: boolean) => void;
-  onOpenSession: (sessionId: string) => void;
-  onOpenBot: (botId: string) => void;
+  onNavigateNeedsYou?: () => void; onBackToList?: () => void; onDirtyChange?: (dirty: boolean) => void;
+  onOpenSession: (sessionId: string) => void; onOpenBot: (botId: string) => void;
   onOpenProject: (projectId: string) => void;
   onOpenInspector?: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
-  onDeleted: () => void;
-  onRefresh: () => void;
+  onDeleted: () => void; onRefresh: () => void;
 }
 
 export function WorkstreamView({
@@ -70,7 +56,10 @@ export function WorkstreamView({
   onOpenSession, onOpenBot, onOpenProject, onOpenInspector, onDeleted, onRefresh,
 }: WorkstreamViewProps) {
   const confirm = useConfirm();
-  const [subTab, setSubTab] = useState<WorkstreamSubTab>("brief");
+  const [subTab, setSubTab] = useState<WorkstreamSubTab>(() =>
+    resolveWorkstreamSubTabForSwitch(readSavedWorkstreamSubTab(), workstreamSummary?.status),
+  );
+  const userExplicitlySelectedTabRef = useRef(false);
   const [pendingOpenComposer, setPendingOpenComposer] = useState(false);
   const [pendingReuseIntent, setPendingReuseIntent] = useState<WorkstreamReuseWorktreeIntent | null>(null);
   const [briefDirty, setBriefDirty] = useState(false);
@@ -84,6 +73,8 @@ export function WorkstreamView({
   docDirtyRef.current = docDirty;
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
+  const workstreamStatusRef = useRef(workstreamSummary?.status);
+  workstreamStatusRef.current = workstreamSummary?.status;
 
   useEffect(() => { onDirtyChangeRef.current?.(briefDirty || docDirty); }, [briefDirty, docDirty]);
   useEffect(() => () => { onDirtyChangeRef.current?.(false); }, []);
@@ -93,7 +84,8 @@ export function WorkstreamView({
     docDirtyRef.current = false;
     setBriefDirty(false);
     setDocDirty(false);
-    setSubTab("brief");
+    userExplicitlySelectedTabRef.current = false;
+    setSubTab(resolveWorkstreamSubTabForSwitch(readSavedWorkstreamSubTab(), workstreamStatusRef.current));
     setPendingOpenComposer(false);
     setPendingReuseIntent(null);
   }, []);
@@ -110,6 +102,10 @@ export function WorkstreamView({
 
   const ws: WorkstreamRecord | null = data.detail?.workstream ?? workstreamSummary ?? null;
   const isArchived = ws?.status === "archived";
+  useEffect(() => {
+    if (!ws || userExplicitlySelectedTabRef.current) return;
+    if (subTab === "archive" && ws.status !== "archived") setSubTab("brief");
+  }, [ws?.id, ws?.status, subTab]);
   const currentPhase: WorkstreamPhase = ws?.phase ?? "in_progress";
   const coordinatorBot = ws?.coordinatorBotId ? botById.get(ws.coordinatorBotId) ?? null : null;
   const docs = data.detail?.docs ?? [];
@@ -160,7 +156,9 @@ export function WorkstreamView({
           confirmingRef.current = false;
         }
       }
+      userExplicitlySelectedTabRef.current = true;
       setSubTab(nextTab);
+      saveWorkstreamSubTab(nextTab);
       return true;
     },
     [subTab, confirm],
@@ -174,7 +172,9 @@ export function WorkstreamView({
         null;
       const botId = selectBotForWorktreeReuse({ worktree: wt, matchedProject: matchedProj, bots, coordinatorBotId: ws?.coordinatorBotId ?? null });
       setPendingReuseIntent({ nonce: ++reuseNonceRef.current, worktree: wt, projectId: matchedProj?.id ?? "", botId });
+      userExplicitlySelectedTabRef.current = true;
       setSubTab("sessions");
+      saveWorkstreamSubTab("sessions");
     },
     [projectById, projects, bots, ws?.coordinatorBotId],
   );

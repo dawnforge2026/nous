@@ -352,6 +352,7 @@ function SplitSessionPaneInner({
           workstreams={workstreams}
           childSessions={splitChildSessions}
           isFocusedPane={focused}
+          isMobileViewport={false}
           liveText={liveTextBySession ? (liveTextBySession[session.id] ?? "") : undefined}
           liveThinking={liveThinkingBySession ? (liveThinkingBySession[session.id] ?? "") : undefined}
           liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[session.id] : undefined}

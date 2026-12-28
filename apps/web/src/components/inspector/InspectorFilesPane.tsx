@@ -68,6 +68,7 @@ import {
   saveAndOpenRemotePreviewFile,
   type DesktopRuntimeInfo,
 } from "../../lib/tauri-bridge.js";
+import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 import {
   formatClickableFileRef,
   MarkdownRenderer,
@@ -351,15 +352,22 @@ export function InspectorFilesPane({
   onOpenWebPreview,
   onQuoteToChat,
 }: InspectorFilesPaneProps) {
+  const savedFilesState = getInspectorPaneState(sessionId);
   const [dirEntries, setDirEntries] = useState<Record<string, RepoFileEntry[]>>({});
   const [dirTruncated, setDirTruncated] = useState<Record<string, boolean>>({});
   const [dirLoading, setDirLoading] = useState<Record<string, boolean>>({});
   const [dirErrors, setDirErrors] = useState<Record<string, string>>({});
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>(
+    () => savedFilesState?.filesExpandedDirs ?? {},
+  );
   const [activeDirPath, setActiveDirPath] = useState<string>("");
   const [treeCollapsed, setTreeCollapsed] = useState<boolean>(() =>
-    resolveTreeCollapsedForFileLink(Boolean(requestedFilePath?.trim())),
+    requestedFilePath?.trim()
+      ? resolveTreeCollapsedForFileLink(true)
+      : (savedFilesState?.filesTreeCollapsed ?? false),
   );
+  const restoredOpenFileForKeyRef = useRef<string | null>(null);
+  const mountedFilesStateRef = useRef(false);
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const sshAliases = useNodeSshHostAliases();
 
@@ -475,13 +483,19 @@ export function InspectorFilesPane({
     abortAllRequests();
     clearRawBlob();
     fileReqSeqRef.current += 1;
+    const saved = getInspectorPaneState(sessionId);
+    restoredOpenFileForKeyRef.current = null;
     setDirEntries({});
     setDirTruncated({});
     setDirLoading({});
     setDirErrors({});
-    setExpandedDirs({});
+    setExpandedDirs(saved?.filesExpandedDirs ?? {});
     setActiveDirPath("");
-    setTreeCollapsed(false);
+    setTreeCollapsed(
+      requestedFilePath?.trim()
+        ? resolveTreeCollapsedForFileLink(true)
+        : (saved?.filesTreeCollapsed ?? false),
+    );
     setSelectedFilePath(null);
     setPreview(null);
     setFileLoading(false);
@@ -491,7 +505,7 @@ export function InspectorFilesPane({
       abortAllRequests();
       clearRawBlob();
     };
-  }, [targetKey, abortAllRequests, clearRawBlob]);
+  }, [targetKey, sessionId, abortAllRequests, clearRawBlob]);
 
   const loadDirectory = useCallback(
     async (dirPath: string, opts?: { force?: boolean }) => {
@@ -798,9 +812,34 @@ export function InspectorFilesPane({
     const raw = requestedFilePath.trim();
     onConsumedRequestedFilePath();
     if (!raw) return;
+    restoredOpenFileForKeyRef.current = targetKey;
     setTreeCollapsed(resolveTreeCollapsedForFileLink(true));
     void openFilePreview(raw, { expandAncestors: false });
-  }, [active, requestedFilePath, hasNodeTarget, onConsumedRequestedFilePath, openFilePreview]);
+  }, [active, requestedFilePath, hasNodeTarget, targetKey, onConsumedRequestedFilePath, openFilePreview]);
+
+  // Restore last opened file path when re-opening RightInspector via Cmd+. within the same session
+  useEffect(() => {
+    if (!active || requestedFilePath?.trim() || !hasNodeTarget) return;
+    if (restoredOpenFileForKeyRef.current === targetKey) return;
+    restoredOpenFileForKeyRef.current = targetKey;
+    const saved = getInspectorPaneState(sessionId);
+    if (saved?.openFilePath && !selectedFilePathRef.current) {
+      void openFilePreview(saved.openFilePath, { expandAncestors: true });
+    }
+  }, [active, requestedFilePath, hasNodeTarget, targetKey, sessionId, openFilePreview]);
+
+  // Persist open file path & tree prefs for Cmd+. toggle retention within the same session
+  useEffect(() => {
+    if (!mountedFilesStateRef.current) {
+      mountedFilesStateRef.current = true;
+      return;
+    }
+    patchInspectorPaneState(sessionId, {
+      ...(selectedFilePath ? { openFilePath: selectedFilePath } : {}),
+      filesTreeCollapsed: treeCollapsed,
+      filesExpandedDirs: expandedDirs,
+    });
+  }, [sessionId, selectedFilePath, treeCollapsed, expandedDirs]);
 
   const isSvgFile = useMemo(
     () => Boolean(preview && isSvgFilePreview(preview)),

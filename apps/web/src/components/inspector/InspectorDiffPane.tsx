@@ -29,6 +29,7 @@ import { resolveCheckpointDiffRefs } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
+import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 import { DiffViewerPanel } from "../DiffViewerPanel.js";
 import {
   DiffAskBotPrepMenu,
@@ -266,9 +267,12 @@ export function InspectorDiffPane({
   onSendReviewComments,
   onRefresh,
 }: InspectorDiffPaneProps) {
+  const savedDiffState = getInspectorPaneState(session?.id);
   const [workspaces, setWorkspaces] = useState<SessionWorkspaceSummary[]>([]);
   const [workspacesLoading, setWorkspacesLoading] = useState(false);
-  const [selectedWorkspaceKey, setSelectedWorkspaceKey] = useState<string | null>(null);
+  const [selectedWorkspaceKey, setSelectedWorkspaceKey] = useState<string | null>(() =>
+    initialWorktreePath ? null : (savedDiffState?.diffSelectedWorkspaceKey ?? null),
+  );
   const [baseRefOverrides, setBaseRefOverrides] = useState<Record<string, string>>({});
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [bindPanelOpen, setBindPanelOpen] = useState(false);
@@ -360,6 +364,12 @@ export function InspectorDiffPane({
     if (initialDiffRange?.toRef && hasSessionCheckpointsSupport) {
       return "checkpoint";
     }
+    if (
+      savedDiffState?.diffMode &&
+      (hasSessionCheckpointsSupport || savedDiffState.diffMode !== "checkpoint")
+    ) {
+      return savedDiffState.diffMode;
+    }
     return "working_tree";
   });
   const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>([]);
@@ -378,7 +388,9 @@ export function InspectorDiffPane({
   const [commitsBaseRef, setCommitsBaseRef] = useState<string | undefined>(undefined);
   const [commitsLoading, setCommitsLoading] = useState(false);
   const [commitsError, setCommitsError] = useState<string | null>(null);
-  const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(null);
+  const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(
+    () => savedDiffState?.diffSelectedCommitSha ?? null,
+  );
   const [selectedCommitMeta, setSelectedCommitMeta] = useState<{
     commitSha: string;
     subject: string;
@@ -399,16 +411,33 @@ export function InspectorDiffPane({
   toRefRef.current = toRef;
   const prevInitialDiffRangeRef = useRef(initialDiffRange);
 
-  // Reset per-session workspace switcher & baseRef overrides when switching sessions
+  // Sync per-session workspace switcher & baseRef overrides when switching sessions
+  const prevDiffSessionIdRef = useRef<string | null>(session?.id ?? null);
   useEffect(() => {
+    if (prevDiffSessionIdRef.current === (session?.id ?? null)) return;
+    prevDiffSessionIdRef.current = session?.id ?? null;
+    const saved = getInspectorPaneState(session?.id);
     setWorkspaces([]);
-    setSelectedWorkspaceKey(null);
+    setSelectedWorkspaceKey(initialWorktreePath ? null : (saved?.diffSelectedWorkspaceKey ?? null));
+    setSelectedCommitSha(saved?.diffSelectedCommitSha ?? null);
+    if (!initialDiffMode && !initialDiffRange?.toRef && saved?.diffMode) {
+      setDiffMode(saved.diffMode);
+    }
     setBaseRefOverrides({});
     setBindPanelOpen(false);
     setSwitcherOpen(false);
     setCustomRefOpen(false);
     setCustomRefDraft("");
-  }, [session?.id]);
+  }, [session?.id, initialWorktreePath, initialDiffMode, initialDiffRange?.toRef]);
+
+  // Persist diff mode / workspace / commit selection across Cmd+. toggles within the same session
+  useEffect(() => {
+    patchInspectorPaneState(session?.id, {
+      diffMode,
+      diffSelectedWorkspaceKey: selectedWorkspaceKey,
+      diffSelectedCommitSha: selectedCommitSha,
+    });
+  }, [session?.id, diffMode, selectedWorkspaceKey, selectedCommitSha]);
 
   // Reset selectedWorkspaceKey if caller opens a specific initialWorktreePath
   useEffect(() => {

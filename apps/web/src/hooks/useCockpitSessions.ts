@@ -34,6 +34,7 @@ import {
   setWindowTitle,
   type TrayLampStatus,
 } from "../lib/tauri-bridge.js";
+import { getInspectorPaneState, hasSavedInspectorTab } from "../lib/ui-prefs.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
 
@@ -607,6 +608,32 @@ export function syncPrimaryWindowTrayStatus(params: {
     params.connState === "connected" && params.inboxBadgeCount > 0 ? params.inboxBadgeCount : 0;
   void setTrayStatus(status, tooltip, pendingCount);
   return true;
+}
+
+/**
+ * Resolves which RightInspector tab to display when reopening via smart toggle (`Cmd+.` / `Ctrl+\`).
+ * - On `project` routes: defaults to `"diff"`.
+ * - On `session` routes: preserves the user's current/saved tab (e.g. `"files"`, `"web"`, `"sidechat"`,
+ *   `"diff"`, `"child"`, `"schedule"`, `"info"`) across `Cmd+.` close/reopen toggles, only falling back
+ *   to the initial smart default (`"diff"` when worktree exists, else `"info"`) if no tab has ever been
+ *   selected or visited yet.
+ */
+export function resolveInspectorTabOnSmartToggle(params: {
+  routeKind: MainRoute["kind"];
+  hasWorktree: boolean;
+  currentTab: InspectorTab;
+  hasExplicitOrSavedTab: boolean;
+}): InspectorTab {
+  if (params.routeKind === "project") {
+    return "diff";
+  }
+  if (params.routeKind === "session") {
+    if (params.hasExplicitOrSavedTab) {
+      return params.currentTab === "terminal" ? "info" : params.currentTab;
+    }
+    return params.hasWorktree ? "diff" : "info";
+  }
+  return "info";
 }
 
 export interface UseCockpitSessionsParams {
@@ -1322,7 +1349,16 @@ export function useCockpitSessions({
       setInspectorDiffMode("working_tree");
       setInspectorWorktreePath(activeProject?.repoPath ?? null);
     } else if (route.kind === "session") {
-      setInspectorTab(activeSession?.worktreePath ? "diff" : "info");
+      const hasExplicitOrSavedTab =
+        hasSavedInspectorTab() || Boolean(getInspectorPaneState(activeSession?.id));
+      setInspectorTab((prev) =>
+        resolveInspectorTabOnSmartToggle({
+          routeKind: route.kind,
+          hasWorktree: Boolean(activeSession?.worktreePath),
+          currentTab: prev,
+          hasExplicitOrSavedTab,
+        }),
+      );
     } else {
       setInspectorTab("info");
     }

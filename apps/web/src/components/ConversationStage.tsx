@@ -61,6 +61,7 @@ function ConversationStageInner({
   liveThinking,
   liveDurableEvents,
   isFocusedPane = true,
+  isMobileViewport,
   eventTick,
   lastEventSessionId,
   reconnectTick,
@@ -99,7 +100,8 @@ function ConversationStageInner({
   });
 
   const actions = useConversationActions({
-    hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane,
+    hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane, isMobileViewport,
+    isViewingOlderSegment: stream.rolloverChainInfo.isViewingOlderSegment,
     isRunning: stream.isRunning, turns: stream.turns,
     activeStreamSessionId: stream.activeStreamSessionId,
     activeStreamSessionIdRef: stream.activeStreamSessionIdRef,
@@ -364,7 +366,9 @@ function ConversationStageInner({
         liveStreamRate={stream.effectiveLiveStreamRate} runningElapsedMs={stream.runningElapsedMs}
         isFocusedPane={isFocusedPane} onOpenFile={handleOpenFile} linkContext={sessionLinkContext}
         sharedTurnProps={sharedTurnProps} outlineJumpTarget={stream.outlineJumpTarget}
-        bookmarkedTurns={stream.bookmarkedTurns}
+        bookmarkedTurns={stream.bookmarkedTurns} visibleTurnCount={stream.visibleTurnCount}
+        onVisibleTurnCountChange={stream.setVisibleTurnCount} isStreaming={stream.hasLiveStream}
+        hasUnseenNewContent={stream.hasUnseenNewContent}
       />
 
       {/* Sticky Micro-Level SessionPlanBar, Active Collaboration & Wakeup Banner directly above Composer */}

@@ -229,6 +229,14 @@
 }
 
 /* 3. Isolated Message Stream & Empty State */
+.sidechat-stream-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .sidechat-stream {
   flex: 1 1 auto;
   min-height: 0;
@@ -238,6 +246,40 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.sidechat-scroll-bottom-float {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 10px;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.sidechat-scroll-bottom-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.sidechat-scroll-bottom-btn:hover {
+  border-color: var(--accent-primary);
+  background: var(--bg-surface);
 }
 
 .sidechat-empty-state {

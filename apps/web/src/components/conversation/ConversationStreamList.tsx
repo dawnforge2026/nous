@@ -19,6 +19,7 @@ import {
   type SessionSummary,
 } from "../../lib/api.js";
 import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
+import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import {
@@ -279,6 +280,13 @@ export interface ConversationStreamListProps {
   outlineJumpTarget?: { turnIndex: number; seq: number } | null;
   /** Set of bookmarked turn indices for the active session (per-turn O(1) lookup). */
   bookmarkedTurns?: ReadonlySet<number>;
+  /** Optional controlled visible turn count synced with per-session reading position memory. */
+  visibleTurnCount?: number;
+  onVisibleTurnCountChange?: (next: number) => void;
+  /** True while the session has active live generation or streaming deltas. */
+  isStreaming?: boolean;
+  /** True when new durable content arrived while the user was scrolled up reading history. */
+  hasUnseenNewContent?: boolean;
 }
 
 function ConversationStreamListInner({
@@ -327,9 +335,30 @@ function ConversationStreamListInner({
   initialFindQuery = "",
   outlineJumpTarget = null,
   bookmarkedTurns,
+  visibleTurnCount: controlledVisibleTurnCount,
+  onVisibleTurnCountChange,
+  isStreaming = false,
+  hasUnseenNewContent = false,
 }: ConversationStreamListProps) {
   // Progressive turn windowing for long sessions (>24 turns -> render latest 20 initially)
-  const [visibleTurnCount, setVisibleTurnCount] = useState<number>(TURN_WINDOW_INITIAL_COUNT);
+  const [internalVisibleTurnCount, setInternalVisibleTurnCount] = useState<number>(
+    TURN_WINDOW_INITIAL_COUNT,
+  );
+  const visibleTurnCount = controlledVisibleTurnCount ?? internalVisibleTurnCount;
+  const visibleTurnCountRef = useRef<number>(visibleTurnCount);
+  visibleTurnCountRef.current = visibleTurnCount;
+  const setVisibleTurnCount = useCallback(
+    (updater: number | ((prev: number) => number)) => {
+      const next =
+        typeof updater === "function" ? updater(visibleTurnCountRef.current) : updater;
+      if (onVisibleTurnCountChange) {
+        onVisibleTurnCountChange(next);
+      } else {
+        setInternalVisibleTurnCount(next);
+      }
+    },
+    [onVisibleTurnCountChange],
+  );
   const windowPrependAnchorRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(
     null,
   );
@@ -339,11 +368,13 @@ function ConversationStreamListInner({
   const scrollbarDraggingRef = useRef<boolean>(false);
 
   useEffect(() => {
-    setVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
+    if (controlledVisibleTurnCount === undefined) {
+      setInternalVisibleTurnCount(TURN_WINDOW_INITIAL_COUNT);
+    }
     windowPrependAnchorRef.current = null;
     prevScrollTopRef.current = 0;
     hasScrolledAwayFromTopRef.current = false;
-  }, [activeStreamSessionId]);
+  }, [activeStreamSessionId, controlledVisibleTurnCount === undefined]);
 
   const windowed = useMemo(
     () => computeWindowedTurnSlice(turns, visibleTurnCount),
@@ -1031,25 +1062,44 @@ function ConversationStreamListInner({
         }}
       />
 
-      {/* Floating Scroll-to-Bottom Button with comfortable clearance above SessionPlanBar / bottom dock */}
-      {showScrollBottomBtn && (
-        <div className="nous-scroll-bottom-float" data-testid="scroll-to-bottom-wrap">
-          <button
-            type="button"
-            data-testid="scroll-to-bottom-btn"
-            className="ui-btn ui-btn-sm"
-            onClick={() => onScrollToBottom("smooth")}
-            style={{
-              pointerEvents: "auto",
-              boxShadow: "var(--shadow-sm)",
-              borderRadius: 999,
-            }}
-          >
-            <ArrowDown size={13} />
-            <span>回到底部</span>
-          </button>
-        </div>
-      )}
+      {/* Floating Scroll-to-Bottom Button with dynamic streaming / new-reply indicator */}
+      {showScrollBottomBtn && (() => {
+        const pillState = resolveScrollBottomPillState({
+          isStreaming,
+          hasUnseenNewContent,
+        });
+        return (
+          <div className="nous-scroll-bottom-float" data-testid="scroll-to-bottom-wrap">
+            <button
+              type="button"
+              data-testid="scroll-to-bottom-btn"
+              data-pill-mode={pillState.mode}
+              className="ui-btn ui-btn-sm"
+              onClick={() => onScrollToBottom("smooth")}
+              style={{
+                pointerEvents: "auto",
+                boxShadow: "var(--shadow-sm)",
+                borderRadius: 999,
+                ...(pillState.showPulseDot
+                  ? {
+                      borderColor: "color-mix(in srgb, var(--accent-primary) 42%, var(--border-strong))",
+                    }
+                  : {}),
+              }}
+            >
+              {pillState.showPulseDot && (
+                <span
+                  className="nous-scroll-pill-dot"
+                  data-testid="scroll-to-bottom-pulse-dot"
+                  aria-hidden="true"
+                />
+              )}
+              <ArrowDown size={13} />
+              <span>{pillState.label}</span>
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }
