@@ -235,6 +235,57 @@ export function registerSystemCommands(ctx: CliContext): void {
       });
       printOut(res, g.json);
     });
+  lifecycleCmd
+    .command("drain")
+    .description("Enter Hub graceful drain mode (pauses new turn dispatches without dropping queued turns)")
+    .option("--wait <sec>", "Wait up to N seconds (0..300) for in-flight jobs to drain", "0")
+    .option("--auto-undrain <sec>", "Safety TTL in seconds (5..3600) before Hub auto-resumes turns", "600")
+    .option("--reason <text>", "Optional drain reason recorded in drain status")
+    .option("--exclude-session <id>", "Exclude a specific session ID when checking active in-flight jobs")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const waitSec = parseBoundedIntOption(opts.wait, "--wait", 0, 300);
+      const autoUndrainSec = parseBoundedIntOption(opts.autoUndrain, "--auto-undrain", 5, 3600);
+      const waitMs = waitSec * 1000;
+      const autoUndrainMs = autoUndrainSec * 1000;
+      const body: Record<string, unknown> = {
+        waitMs,
+        autoUndrainMs,
+        ...(opts.reason ? { reason: String(opts.reason) } : {}),
+        ...(opts.excludeSession ? { excludeSessionId: String(opts.excludeSession).trim() } : {}),
+      };
+      const res = (await hubApi("/api/v1/lifecycle/drain", {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...(waitMs > 0 ? { signal: AbortSignal.timeout(Math.max(30_000, waitMs + 15_000)) } : {}),
+      })) as { drained?: boolean };
+      printOut(res, g.json);
+      if (waitMs > 0 && res?.drained === false) {
+        process.exitCode = 2;
+      }
+    });
+  lifecycleCmd
+    .command("undrain")
+    .description("Exit Hub graceful drain mode and immediately resume queued turns")
+    .action(async () => {
+      const g = program.opts<{ json: boolean }>();
+      const res = await hubApi("/api/v1/lifecycle/undrain", {
+        method: "POST",
+      });
+      printOut(res, g.json);
+    });
+  lifecycleCmd
+    .command("drain-status")
+    .description("Inspect Hub graceful drain status, active in-flight jobs, and queued turns")
+    .option("--exclude-session <id>", "Exclude a specific session ID when checking active in-flight jobs")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const qs = new URLSearchParams();
+      if (opts.excludeSession) qs.set("excludeSessionId", String(opts.excludeSession).trim());
+      const path = qs.toString() ? `/api/v1/lifecycle/drain?${qs.toString()}` : "/api/v1/lifecycle/drain";
+      const res = await hubApi(path);
+      printOut(res, g.json);
+    });
   const skillsCmd = program.command("skills").description("Version-bound AI agent skill discovery & installer (agentskills.io)");
   skillsCmd
     .command("list")

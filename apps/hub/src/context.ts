@@ -35,9 +35,12 @@ import type {
   HubRelayConfigInput,
   KnowledgeMemoryDiagnostics,
   LifecycleAction,
+  LifecycleDrainRequest,
+  LifecycleDrainStatusResponse,
   LifecycleSourceKind,
   LifecycleStatusFile,
   LifecycleTarget,
+  LifecycleUndrainResponse,
   McpServerConfig,
   McpToolGroup,
   MemoryCardCategory,
@@ -337,6 +340,7 @@ export interface HealthSnapshot {
   uptimeMs: number;
   timestamp: number;
   profile: string;
+  draining?: boolean;
   nodes: {
     total: number;
     online: number;
@@ -691,6 +695,13 @@ export interface MemoryConsolidatorServiceFacade {
 
 export interface LifecycleServiceFacade {
   buildHealthSnapshot(): HealthSnapshot;
+  isDraining(): boolean;
+  getDrainStatus(opts?: {
+    excludeSessionId?: string;
+    waitedMs?: number;
+  }): LifecycleDrainStatusResponse;
+  enterDrainMode(opts?: Partial<LifecycleDrainRequest>): Promise<LifecycleDrainStatusResponse>;
+  exitDrainMode(): LifecycleUndrainResponse;
   buildLifecycleStatusPayload(
     operationId?: string,
     limit?: number,
@@ -727,6 +738,7 @@ export interface LifecycleServiceFacade {
     noRollback: boolean;
     detached: boolean;
     force?: boolean;
+    drainWaitMs?: number;
     reportSessionId?: string | null;
     reportBotId?: string | null;
   }): Promise<{

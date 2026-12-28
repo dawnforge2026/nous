@@ -55,6 +55,7 @@ import {
 } from "@nous/node-runtimes";
 import {
   ApprovalResolutionSchema,
+  type CanonicalTurnEvent,
   BrowserActionParamsSchema,
   BrowserCloseTabParamsSchema,
   BrowserFocusTabParamsSchema,
@@ -1490,9 +1491,272 @@ export class NodeAgent {
           const thinkingTimer = new ThinkingTimer();
           const mutatingToolCallIds = new Set<string>();
           const policyRejections: PolicyRejectionRecord[] = [];
+          const sandboxSpec = parsed.useSandbox
+            ? buildTurnSandboxSpec({
+                cwd: parsed.cwd,
+                requestedAllowedDomains: parsed.allowedDomains,
+                providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
+                nodeSandbox: this.sandboxPolicy,
+              })
+            : null;
 
-          runState.completion = adapter
-            .runTurn({
+          const forwardTurnEvent = (outboundEvent: CanonicalTurnEvent) => {
+            runState.lastEventSeq++;
+            const isEphemeralEvent =
+              outboundEvent.type === "text_delta" ||
+              outboundEvent.type === "thinking_delta" ||
+              outboundEvent.type === "step_usage" ||
+              (outboundEvent.type === "acp_extension" && outboundEvent.ephemeral === true);
+            const wirePriority: WirePriority = isEphemeralEvent
+              ? "stream"
+              : outboundEvent.type === "done" ||
+                  outboundEvent.type === "error" ||
+                  outboundEvent.type === "plan_update" ||
+                  outboundEvent.type === "subagent_spawn" ||
+                  outboundEvent.type === "subagent_progress" ||
+                  outboundEvent.type === "subagent_done" ||
+                  outboundEvent.type === "subagent_thought" ||
+                  outboundEvent.type === "subagent_message" ||
+                  outboundEvent.type === "acp_extension" ||
+                  outboundEvent.type === "provider_failover"
+                ? "normal"
+                : "stream";
+            this.emitSessionEvent(
+              {
+                sessionId: parsed.sessionId,
+                runId: parsed.runId,
+                generation: parsed.generation,
+                seq: runState.lastEventSeq,
+                event: outboundEvent,
+                ...(outboundEvent.type === "done" && isManagedWorktree ? { worktreePath: parsed.cwd } : {}),
+              },
+              wirePriority,
+            );
+          };
+
+          const buildFinalDoneEvent = (
+            doneEvent: Extract<CanonicalTurnEvent, { type: "done" }>,
+            fallbackNativeSessionRef?: string,
+          ): Extract<CanonicalTurnEvent, { type: "done" }> => {
+            const finalized = thinkingTimer.finalize();
+            const mergedRejections =
+              policyRejections.length > 0
+                ? [...(doneEvent.policyRejections ?? []), ...policyRejections].slice(0, 10)
+                : doneEvent.policyRejections;
+            const resolvedNativeRef = doneEvent.nativeSessionRef ?? fallbackNativeSessionRef;
+            return {
+              ...doneEvent,
+              ...(resolvedNativeRef ? { nativeSessionRef: resolvedNativeRef } : {}),
+              ...(finalized && doneEvent.thinkingText === undefined
+                ? {
+                    thinkingText: finalized.thinkingText,
+                    thinkingDurationMs: finalized.thinkingDurationMs,
+                  }
+                : {}),
+              ...(mergedRejections && mergedRejections.length > 0
+                ? { policyRejections: mergedRejections }
+                : {}),
+            };
+          };
+
+          type UsageEvent = Extract<CanonicalTurnEvent, { type: "usage" }>;
+          type DoneEvent = Extract<CanonicalTurnEvent, { type: "done" }>;
+
+          const mergeUsageEvents = (
+            first: UsageEvent | null,
+            second: UsageEvent | null,
+          ): UsageEvent | null => {
+            if (!first) return second;
+            if (!second) return first;
+            const inputTokens = first.inputTokens + second.inputTokens;
+            const cachedTokens = first.cachedTokens + second.cachedTokens;
+            const outputTokens = first.outputTokens + second.outputTokens;
+            const uncachedInputTokens =
+              first.uncachedInputTokens !== undefined || second.uncachedInputTokens !== undefined
+                ? (first.uncachedInputTokens ?? Math.max(0, first.inputTokens - first.cachedTokens)) +
+                  (second.uncachedInputTokens ?? Math.max(0, second.inputTokens - second.cachedTokens))
+                : undefined;
+            const peakCandidates = [first.peakContextTokens, second.peakContextTokens].filter(
+              (v): v is number => typeof v === "number",
+            );
+            const peakContextTokens =
+              peakCandidates.length > 0 ? Math.max(...peakCandidates) : undefined;
+            const generationMs =
+              first.generationMs !== undefined || second.generationMs !== undefined
+                ? (first.generationMs ?? 0) + (second.generationMs ?? 0)
+                : undefined;
+            const ttftMs = first.ttftMs ?? second.ttftMs;
+            return {
+              type: "usage",
+              inputTokens,
+              ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
+              cachedTokens,
+              outputTokens,
+              ...(peakContextTokens !== undefined ? { peakContextTokens } : {}),
+              ...(generationMs !== undefined ? { generationMs } : {}),
+              ...(ttftMs !== undefined ? { ttftMs } : {}),
+            };
+          };
+
+          const buildPolicyRejectionRecoveryPrompt = (
+            rejections: readonly PolicyRejectionRecord[],
+          ): string => {
+            const lines = [
+              "[SYSTEM_POLICY_RECOVERY]",
+              "Your previous tool call was blocked by a local safety policy and the turn ended early without a response.",
+              "Blocked action(s):",
+            ];
+            for (const rej of rejections.slice(0, 5)) {
+              const parts = [`reason=${rej.reason}`];
+              if (rej.toolName) parts.push(`tool=${rej.toolName}`);
+              if (rej.summary) parts.push(`summary=${redactPolicySnippet(rej.summary)}`);
+              if (rej.matchedPath) parts.push(`path=${redactPolicySnippet(rej.matchedPath)}`);
+              lines.push(`- ${parts.join(" | ")}`);
+            }
+            lines.push(
+              "Do NOT retry the blocked operation. Either complete the user's request using allowed read-only/alternative approaches, or clearly explain the policy limitation and next steps to the user.",
+              "[/SYSTEM_POLICY_RECOVERY]",
+            );
+            return lines.join("\n");
+          };
+
+          const handleApprovalRequest = async (req: {
+            toolCallId: string;
+            title: string;
+            kind?: string;
+            rawInput?: unknown;
+            options: Array<{ optionId: string; name: string; kind: string }>;
+          }): Promise<ApprovalDecision> => {
+            const verdict = evaluateAcpPermissionRequest({
+              permissionLevel: parsed.permissionLevel,
+              policy: effectiveAcpPolicy,
+              req,
+              cwd: parsed.cwd,
+              readOnlyRoots: this.readOnlyRoots,
+              customL2Patterns: this.l2CommandPatterns,
+              approvalRules: mergedApprovalRules,
+              invariantGuards: parsed.invariantGuards,
+              currentBranch: parsed.currentBranch,
+              isSoftGrantActive: (matchedRule, targetScope) =>
+                this.approvalGrants.hasMatchingGrant({
+                  sessionId: parsed.sessionId,
+                  logicalLaneId: parsed.logicalLaneId,
+                  rootSessionId: parsed.rootSessionId,
+                  workstreamId: parsed.workstreamId,
+                  matchedRule,
+                  targetScope,
+                }),
+            });
+            if (verdict.action === "allow") {
+              return verdict.decision;
+            }
+            if (verdict.action === "reject") {
+              if (policyRejections.length < 10) {
+                const rawSummary =
+                  verdict.reason === "invariant_guard_denied" && verdict.detail
+                    ? verdict.detail
+                    : verdict.commandPreview || req.title || "";
+                const redactedSummary = redactPolicySnippet(rawSummary).trim().slice(0, 200);
+                const redactedMatchedPath = verdict.matchedPath
+                  ? redactPolicySnippet(verdict.matchedPath).trim().slice(0, 512)
+                  : undefined;
+                policyRejections.push({
+                  reason: verdict.reason.slice(0, 128),
+                  toolName: (req.kind?.trim() || "execute").slice(0, 128),
+                  ...(redactedSummary ? { summary: redactedSummary } : {}),
+                  ...(redactedMatchedPath ? { matchedPath: redactedMatchedPath } : {}),
+                  timestamp: Date.now(),
+                });
+              }
+              return "reject";
+            }
+
+            const approvalId = `appr_${randomUUID().slice(0, 12)}`;
+            const targetScope = parseApprovalTargetScope(
+              verdict.matchedRule,
+              verdict.grantScopeHint,
+            );
+            return new Promise<ApprovalDecision>((resolveDecision) => {
+              let settled = false;
+              const settle = (decision: ApprovalDecision) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                abort.signal.removeEventListener("abort", onAbort);
+                resolveDecision(decision);
+              };
+              const onAbort = () => {
+                if (this.pendingApprovals.delete(approvalId)) {
+                  settle("reject");
+                }
+              };
+              const timer = setTimeout(() => {
+                if (this.pendingApprovals.delete(approvalId)) {
+                  settle("reject");
+                }
+              }, this.approvalTimeoutMs);
+              timer.unref?.();
+
+              const baseSanitizedSummary =
+                redactPolicySnippet(req.title).trim() || (req.kind?.trim() || "execute");
+              const sanitizedSummary = verdict.matchedInvariantGuard
+                ? `[Invariant Guard: ${verdict.matchedInvariantGuard.invariantId}] ${redactPolicySnippet(verdict.matchedInvariantGuard.rule)} — ${baseSanitizedSummary}`
+                : baseSanitizedSummary;
+              const approvalRequest: ApprovalRequest = {
+                approvalId,
+                sessionId: parsed.sessionId,
+                runId: parsed.runId,
+                generation: parsed.generation,
+                source: "acp_permission_request",
+                level: "L2",
+                toolName: req.kind ?? "execute",
+                summary: sanitizedSummary,
+                ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
+                ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
+                ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
+                ...(verdict.denyAllowSession !== undefined
+                  ? { denyAllowSession: verdict.denyAllowSession }
+                  : {}),
+                ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
+                ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
+                ...(verdict.matchedInvariantGuard
+                  ? { matchedInvariantGuard: verdict.matchedInvariantGuard }
+                  : {}),
+                rawInput: req.rawInput,
+                createdAt: Date.now(),
+              };
+
+              this.pendingApprovals.set(approvalId, {
+                runId: parsed.runId,
+                sessionId: parsed.sessionId,
+                logicalLaneId: parsed.logicalLaneId,
+                rootSessionId: parsed.rootSessionId,
+                matchedRule: verdict.matchedRule,
+                targetScope,
+                denyAllowSession: Boolean(verdict.denyAllowSession),
+                riskTier: verdict.riskTier,
+                request: approvalRequest,
+                settle,
+                timer,
+              });
+              abort.signal.addEventListener("abort", onAbort, { once: true });
+
+              if (this.isConnected) {
+                this.sendJson({
+                  jsonrpc: "2.0",
+                  priority: "control",
+                  method: "policy.approval_request",
+                  params: approvalRequest,
+                });
+              }
+            });
+          };
+
+          let initialUsageEvent: UsageEvent | null = null;
+          let heldDoneEvent: DoneEvent | null = null;
+
+          runState.completion = (async () => {
+            await adapter.runTurn({
               runId: parsed.runId,
               cwd: parsed.cwd,
               prompt: parsed.userPrompt,
@@ -1508,19 +1772,10 @@ export class NodeAgent {
                 ? { additionalReadDirs: parsed.additionalReadDirs }
                 : {}),
               artifacts: parsed.artifacts,
-              sandbox: parsed.useSandbox
-                ? buildTurnSandboxSpec({
-                    cwd: parsed.cwd,
-                    requestedAllowedDomains: parsed.allowedDomains,
-                    providerAllowWriteDirs: adapter.sandboxAllowWriteDirs,
-                    nodeSandbox: this.sandboxPolicy,
-                  })
-                : null,
+              sandbox: sandboxSpec,
               mcpServers: mergedMcpServers,
               signal: abort.signal,
               onEvent: (event) => {
-                runState.lastEventSeq++;
-                let outboundEvent = event;
                 if (event.type === "tool_start") {
                   thinkingTimer.closeSegment();
                   if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
@@ -1530,187 +1785,99 @@ export class NodeAgent {
                   thinkingTimer.closeSegment();
                 } else if (event.type === "thinking_delta" && event.text) {
                   thinkingTimer.onThinkingDelta(event.text);
+                } else if (event.type === "usage") {
+                  initialUsageEvent = event;
+                  return;
                 } else if (event.type === "done") {
-                  const finalized = thinkingTimer.finalize();
-                  const mergedRejections =
-                    policyRejections.length > 0
-                      ? [...(event.policyRejections ?? []), ...policyRejections].slice(0, 10)
-                      : event.policyRejections;
-                  if (
-                    (finalized && event.thinkingText === undefined) ||
-                    (mergedRejections && mergedRejections.length > 0)
-                  ) {
-                    outboundEvent = {
-                      ...event,
-                      ...(finalized && event.thinkingText === undefined
-                        ? {
-                            thinkingText: finalized.thinkingText,
-                            thinkingDurationMs: finalized.thinkingDurationMs,
-                          }
-                        : {}),
-                      ...(mergedRejections && mergedRejections.length > 0
-                        ? { policyRejections: mergedRejections }
-                        : {}),
-                    };
+                  const shouldAttemptRecovery =
+                    !abort.signal.aborted &&
+                    event.finalText.trim().length === 0 &&
+                    policyRejections.length > 0 &&
+                    typeof event.nativeSessionRef === "string" &&
+                    event.nativeSessionRef.trim().length > 0;
+                  if (shouldAttemptRecovery) {
+                    heldDoneEvent = event;
+                    return;
                   }
+                  if (initialUsageEvent) {
+                    forwardTurnEvent(initialUsageEvent);
+                    initialUsageEvent = null;
+                  }
+                  forwardTurnEvent(buildFinalDoneEvent(event));
+                  return;
                 }
-                const isEphemeralEvent =
-                  outboundEvent.type === "text_delta" ||
-                  outboundEvent.type === "thinking_delta" ||
-                  outboundEvent.type === "step_usage" ||
-                  (outboundEvent.type === "acp_extension" && outboundEvent.ephemeral === true);
-                const wirePriority: WirePriority = isEphemeralEvent
-                  ? "stream"
-                  : outboundEvent.type === "done" ||
-                      outboundEvent.type === "error" ||
-                      outboundEvent.type === "plan_update" ||
-                      outboundEvent.type === "subagent_spawn" ||
-                      outboundEvent.type === "subagent_progress" ||
-                      outboundEvent.type === "subagent_done" ||
-                      outboundEvent.type === "subagent_thought" ||
-                      outboundEvent.type === "subagent_message" ||
-                      outboundEvent.type === "acp_extension" ||
-                      outboundEvent.type === "provider_failover"
-                    ? "normal"
-                    : "stream";
-                this.emitSessionEvent(
-                  {
-                    sessionId: parsed.sessionId,
-                    runId: parsed.runId,
-                    generation: parsed.generation,
-                    seq: runState.lastEventSeq,
-                    event: outboundEvent,
-                    ...(outboundEvent.type === "done" && isManagedWorktree ? { worktreePath: parsed.cwd } : {}),
-                  },
-                  wirePriority,
-                );
+                forwardTurnEvent(event);
               },
-              onApprovalRequest: async (req) => {
-                const verdict = evaluateAcpPermissionRequest({
-                  permissionLevel: parsed.permissionLevel,
-                  policy: effectiveAcpPolicy,
-                  req,
+              onApprovalRequest: handleApprovalRequest,
+            });
+
+            // Bounded max-1 non-recursive same-turn recovery when an ACP provider aborts early
+            // with empty finalText after a hard policy rejection.
+            if (heldDoneEvent && !abort.signal.aborted) {
+              const initialDone: DoneEvent = heldDoneEvent;
+              heldDoneEvent = null;
+              let recoveryUsageEvent: UsageEvent | null = null;
+              let recoveryDoneEvent: DoneEvent | null = null;
+              const recoveryPrompt = buildPolicyRejectionRecoveryPrompt(policyRejections);
+
+              try {
+                await adapter.runTurn({
+                  runId: parsed.runId,
                   cwd: parsed.cwd,
-                  readOnlyRoots: this.readOnlyRoots,
-                  customL2Patterns: this.l2CommandPatterns,
-                  approvalRules: mergedApprovalRules,
-                  invariantGuards: parsed.invariantGuards,
-                  currentBranch: parsed.currentBranch,
-                  isSoftGrantActive: (matchedRule, targetScope) =>
-                    this.approvalGrants.hasMatchingGrant({
-                      sessionId: parsed.sessionId,
-                      logicalLaneId: parsed.logicalLaneId,
-                      rootSessionId: parsed.rootSessionId,
-                      workstreamId: parsed.workstreamId,
-                      matchedRule,
-                      targetScope,
-                    }),
-                });
-                if (verdict.action === "allow") {
-                  return verdict.decision;
-                }
-                if (verdict.action === "reject") {
-                  if (policyRejections.length < 10) {
-                    const rawSummary =
-                      verdict.reason === "invariant_guard_denied" && verdict.detail
-                        ? verdict.detail
-                        : verdict.commandPreview || req.title || "";
-                    const redactedSummary = redactPolicySnippet(rawSummary).trim().slice(0, 200);
-                    const redactedMatchedPath = verdict.matchedPath
-                      ? redactPolicySnippet(verdict.matchedPath).trim().slice(0, 512)
-                      : undefined;
-                    policyRejections.push({
-                      reason: verdict.reason.slice(0, 128),
-                      toolName: (req.kind?.trim() || "execute").slice(0, 128),
-                      ...(redactedSummary ? { summary: redactedSummary } : {}),
-                      ...(redactedMatchedPath ? { matchedPath: redactedMatchedPath } : {}),
-                      timestamp: Date.now(),
-                    });
-                  }
-                  return "reject";
-                }
-
-                const approvalId = `appr_${randomUUID().slice(0, 12)}`;
-                const targetScope = parseApprovalTargetScope(
-                  verdict.matchedRule,
-                  verdict.grantScopeHint,
-                );
-                return new Promise<ApprovalDecision>((resolveDecision) => {
-                  let settled = false;
-                  const settle = (decision: ApprovalDecision) => {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timer);
-                    abort.signal.removeEventListener("abort", onAbort);
-                    resolveDecision(decision);
-                  };
-                  const onAbort = () => {
-                    if (this.pendingApprovals.delete(approvalId)) {
-                      settle("reject");
+                  prompt: recoveryPrompt,
+                  model: parsed.model,
+                  effort: parsed.effort,
+                  nativeSessionRef: initialDone.nativeSessionRef,
+                  permissionLevel: parsed.permissionLevel,
+                  acpPermissionPolicy: effectiveAcpPolicy,
+                  ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
+                    ? { additionalReadDirs: parsed.additionalReadDirs }
+                    : {}),
+                  sandbox: sandboxSpec,
+                  mcpServers: mergedMcpServers,
+                  signal: abort.signal,
+                  onEvent: (event) => {
+                    if (event.type === "tool_start") {
+                      thinkingTimer.closeSegment();
+                      if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
+                        mutatingToolCallIds.add(event.callId);
+                      }
+                    } else if (event.type === "text_delta") {
+                      thinkingTimer.closeSegment();
+                    } else if (event.type === "thinking_delta" && event.text) {
+                      thinkingTimer.onThinkingDelta(event.text);
+                    } else if (event.type === "usage") {
+                      recoveryUsageEvent = event;
+                      return;
+                    } else if (event.type === "done") {
+                      recoveryDoneEvent = event;
+                      return;
                     }
-                  };
-                  const timer = setTimeout(() => {
-                    if (this.pendingApprovals.delete(approvalId)) {
-                      settle("reject");
-                    }
-                  }, this.approvalTimeoutMs);
-                  timer.unref?.();
-
-                  const baseSanitizedSummary =
-                    redactPolicySnippet(req.title).trim() || (req.kind?.trim() || "execute");
-                  const sanitizedSummary = verdict.matchedInvariantGuard
-                    ? `[Invariant Guard: ${verdict.matchedInvariantGuard.invariantId}] ${redactPolicySnippet(verdict.matchedInvariantGuard.rule)} — ${baseSanitizedSummary}`
-                    : baseSanitizedSummary;
-                  const approvalRequest: ApprovalRequest = {
-                    approvalId,
-                    sessionId: parsed.sessionId,
-                    runId: parsed.runId,
-                    generation: parsed.generation,
-                    source: "acp_permission_request",
-                    level: "L2",
-                    toolName: req.kind ?? "execute",
-                    summary: sanitizedSummary,
-                    ...(verdict.commandPreview ? { commandPreview: verdict.commandPreview } : {}),
-                    ...(verdict.matchedRule ? { matchedRule: verdict.matchedRule } : {}),
-                    ...(verdict.matchedSnippet ? { matchedSnippet: verdict.matchedSnippet } : {}),
-                    ...(verdict.denyAllowSession !== undefined
-                      ? { denyAllowSession: verdict.denyAllowSession }
-                      : {}),
-                    ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
-                    ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
-                    ...(verdict.matchedInvariantGuard
-                      ? { matchedInvariantGuard: verdict.matchedInvariantGuard }
-                      : {}),
-                    rawInput: req.rawInput,
-                    createdAt: Date.now(),
-                  };
-
-                  this.pendingApprovals.set(approvalId, {
-                    runId: parsed.runId,
-                    sessionId: parsed.sessionId,
-                    logicalLaneId: parsed.logicalLaneId,
-                    rootSessionId: parsed.rootSessionId,
-                    matchedRule: verdict.matchedRule,
-                    targetScope,
-                    denyAllowSession: Boolean(verdict.denyAllowSession),
-                    riskTier: verdict.riskTier,
-                    request: approvalRequest,
-                    settle,
-                    timer,
-                  });
-                  abort.signal.addEventListener("abort", onAbort, { once: true });
-
-                  if (this.isConnected) {
-                    this.sendJson({
-                      jsonrpc: "2.0",
-                      priority: "control",
-                      method: "policy.approval_request",
-                      params: approvalRequest,
-                    });
-                  }
+                    forwardTurnEvent(event);
+                  },
+                  onApprovalRequest: handleApprovalRequest,
                 });
-              },
-            })
+              } catch (recoveryErr) {
+                if (abort.signal.aborted) {
+                  throw recoveryErr;
+                }
+                // Non-abort recovery failure: gracefully fall back to emitting the held initial empty done + rejections
+              }
+
+              const mergedUsage = mergeUsageEvents(initialUsageEvent, recoveryUsageEvent);
+              if (mergedUsage) {
+                forwardTurnEvent(mergedUsage);
+              }
+              const finalDone = recoveryDoneEvent ?? initialDone;
+              forwardTurnEvent(buildFinalDoneEvent(finalDone, initialDone.nativeSessionRef));
+            } else if (heldDoneEvent) {
+              // Aborted right after initial done was held: flush held usage + done cleanly
+              if (initialUsageEvent) {
+                forwardTurnEvent(initialUsageEvent);
+              }
+              forwardTurnEvent(buildFinalDoneEvent(heldDoneEvent));
+            }
+          })()
             .catch((err) => {
               const classified =
                 err instanceof AcpTurnError

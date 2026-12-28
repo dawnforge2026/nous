@@ -491,7 +491,7 @@ export class AgentAnomalyEngine {
       const eventRows = this.ctx.coreDb.db
         .prepare(
           `SELECT seq, session_id, turn_index, kind,
-                  CASE WHEN kind IN ('tool_call', 'tool_result', 'usage', 'approval_req', 'approval_res', 'provider_failover', 'turn_error', 'error', 'session_rolled_over')
+                  CASE WHEN kind IN ('tool_call', 'tool_result', 'usage', 'approval_req', 'approval_res', 'provider_failover', 'turn_error', 'error', 'job_state', 'session_rolled_over')
                        THEN payload_json ELSE '{}' END AS payload_json,
                   duration_ms, created_at
            FROM session_events
@@ -546,7 +546,7 @@ export class AgentAnomalyEngine {
         const sessEvents = eventsBySession.get(sess.id) ?? [];
 
         // Detectors 1, 2, 7: Tool trajectories (TOOL_ERROR_LOOP, TOOL_THRASHING, LONG_TOOL_RUN)
-        this.detectToolAnomalies(sess, sessEvents, thresholds, now, candidates);
+        this.detectToolAnomalies(sess, sessEvents, thresholds, now, candidates, activeTransientKeys);
 
         // Detectors 3 & 4: Token & KV cache efficiency (CACHE_COLLAPSE, TOKEN_BURN_SPIKE)
         this.detectUsageAnomalies(
@@ -717,10 +717,11 @@ export class AgentAnomalyEngine {
         if (inserted) created.push(inserted);
       }
 
-      // Auto-resolve transient wait/stall anomalies (`L2_APPROVAL_WAIT`, `STALLED_RUN`) once recovered
+      // Auto-resolve transient wait/stall/in-flight tool anomalies (`L2_APPROVAL_WAIT`, `STALLED_RUN`,
+      // and `LONG_TOOL_RUN` where `evidence.inFlight === true`) once recovered.
       const openTransientConditions = [
         "status = 'open'",
-        "kind IN ('L2_APPROVAL_WAIT', 'STALLED_RUN')",
+        "kind IN ('L2_APPROVAL_WAIT', 'STALLED_RUN', 'LONG_TOOL_RUN')",
       ];
       const openTransientArgs: Array<string | number> = [];
       if (opts.sessionId?.trim()) {
@@ -739,6 +740,9 @@ export class AgentAnomalyEngine {
 
       for (const row of openTransientRows) {
         const anom = this.mapAnomalyRow(row);
+        if (anom.kind === "LONG_TOOL_RUN" && anom.evidence.inFlight !== true) {
+          continue;
+        }
         const key = `${anom.sessionId}::${anom.kind}::${anom.fingerprint}`;
         if (activeTransientKeys.has(key)) continue;
 
@@ -831,7 +835,93 @@ export class AgentAnomalyEngine {
       return sess.status !== "awaiting_approval";
     }
 
+    if (anom.kind === "LONG_TOOL_RUN") {
+      if (anom.evidence.inFlight !== true) return false;
+      if (sess.status !== "running" && sess.status !== "checkpointing") {
+        return true;
+      }
+
+      const callId =
+        typeof anom.evidence.callId === "string" && anom.evidence.callId.trim().length > 0
+          ? anom.evidence.callId.trim()
+          : anom.fingerprint.startsWith("long_tool_run:")
+            ? anom.fingerprint.slice("long_tool_run:".length)
+            : "";
+
+      if (callId) {
+        const resultRows = this.ctx.coreDb.db
+          .prepare(
+            `SELECT seq, payload_json FROM session_events
+             WHERE session_id = ? AND kind = 'tool_result' AND superseded = 0`,
+          )
+          .all(anom.sessionId) as Array<{ seq: number; payload_json: string }>;
+        for (const r of resultRows) {
+          const p = safeParseObject(r.payload_json);
+          const resCallId =
+            typeof p.callId === "string" && p.callId.trim().length > 0
+              ? p.callId.trim()
+              : `seq_${r.seq}`;
+          if (resCallId === callId) {
+            return true;
+          }
+        }
+      }
+
+      const turnIndex =
+        typeof anom.evidence.turnIndex === "number" && Number.isFinite(anom.evidence.turnIndex)
+          ? Math.trunc(anom.evidence.turnIndex)
+          : null;
+      if (turnIndex !== null) {
+        const maxTurnRow = this.ctx.coreDb.db
+          .prepare(
+            `SELECT MAX(turn_index) AS max_turn
+             FROM session_events
+             WHERE session_id = ? AND superseded = 0`,
+          )
+          .get(anom.sessionId) as { max_turn: number | null } | undefined;
+        if (
+          maxTurnRow?.max_turn !== null &&
+          maxTurnRow?.max_turn !== undefined &&
+          Number(maxTurnRow.max_turn) > turnIndex
+        ) {
+          return true;
+        }
+        const termRows = this.ctx.coreDb.db
+          .prepare(
+            `SELECT kind, payload_json FROM session_events
+             WHERE session_id = ? AND turn_index = ? AND superseded = 0
+               AND kind IN ('assistant_final', 'error', 'turn_error', 'job_state')`,
+          )
+          .all(anom.sessionId, turnIndex) as Array<{ kind: string; payload_json: string }>;
+        for (const tr of termRows) {
+          if (
+            tr.kind === "assistant_final" ||
+            tr.kind === "error" ||
+            tr.kind === "turn_error" ||
+            (tr.kind === "job_state" && this.isTerminalJobStateEvent(tr.payload_json))
+          ) {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
     return false;
+  }
+
+  private isTerminalJobStateEvent(payloadJson: string): boolean {
+    const p = safeParseObject(payloadJson);
+    const state = typeof p.state === "string" ? p.state.trim().toLowerCase() : "";
+    if (!state) return true;
+    return (
+      state !== "queued" &&
+      state !== "running" &&
+      state !== "waiting_approval" &&
+      state !== "checkpointing" &&
+      state !== "stalled"
+    );
   }
 
   private computeBot7dBurnMedians(
@@ -886,6 +976,7 @@ export class AgentAnomalyEngine {
     thresholds: AgentAnomalyThresholds,
     now: number,
     out: DetectedCandidate[],
+    activeTransientKeys: Set<string>,
   ): void {
     const callById = new Map<
       string,
@@ -903,6 +994,8 @@ export class AgentAnomalyEngine {
       number,
       Array<{ normalizedName: string; signature: string; createdAt: number }>
     >();
+    let latestTurnIndex = -1;
+    const terminatedTurns = new Set<number>();
 
     const results: Array<{
       seq: number;
@@ -916,6 +1009,18 @@ export class AgentAnomalyEngine {
     }> = [];
 
     for (const ev of events) {
+      const evTurn = Number(ev.turn_index);
+      if (evTurn > latestTurnIndex) {
+        latestTurnIndex = evTurn;
+      }
+      if (
+        ev.kind === "assistant_final" ||
+        ev.kind === "error" ||
+        ev.kind === "turn_error" ||
+        (ev.kind === "job_state" && this.isTerminalJobStateEvent(ev.payload_json))
+      ) {
+        terminatedTurns.add(evTurn);
+      }
       if (ev.kind === "tool_call") {
         const p = safeParseObject(ev.payload_json);
         const callId =
@@ -993,18 +1098,26 @@ export class AgentAnomalyEngine {
     }
 
     // Detector 7 (in-flight): LONG_TOOL_RUN for still-running uncompleted tool_call
-    if (sess.status === "running" || sess.status === "checkpointing") {
+    // Scoped strictly to the current active (non-terminated) turn so historical unmatched tool calls
+    // from completed turns never raise false in-flight alarms.
+    if (
+      (sess.status === "running" || sess.status === "checkpointing") &&
+      latestTurnIndex >= 0 &&
+      !terminatedTurns.has(latestTurnIndex)
+    ) {
       for (const [callId, call] of callById) {
-        if (call.completed) continue;
+        if (call.completed || call.turnIndex !== latestTurnIndex) continue;
         const elapsedMs = Math.max(0, Math.round(now - call.createdAt));
         if (elapsedMs >= thresholds.longToolRunMs) {
+          const fp = `long_tool_run:${callId}`;
+          activeTransientKeys.add(`${sess.id}::LONG_TOOL_RUN::${fp}`);
           out.push({
             kind: "LONG_TOOL_RUN",
             severity: elapsedMs >= thresholds.longToolRunMs * 3 ? "critical" : "warning",
             sessionId: sess.id,
             botId: sess.botId,
             rootSessionId: sess.rootSessionId,
-            fingerprint: `long_tool_run:${callId}`,
+            fingerprint: fp,
             title: `In-flight long tool call: ${call.normalizedName} (${Math.round(elapsedMs / 1000)}s)`,
             summary: `Tool "${call.normalizedName}" has been running for ${Math.round(elapsedMs / 1000)}s without completion.`,
             evidence: {

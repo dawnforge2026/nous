@@ -97,6 +97,7 @@ export const LifecycleRestartRequestSchema = z.object({
   target: LifecycleTargetSchema.default("all"),
   detached: z.boolean().default(true),
   force: z.boolean().default(false),
+  drainWaitMs: z.number().int().min(0).max(300_000).default(0),
   reportSessionId: z.string().trim().min(1).optional(),
   reportBotId: z.string().trim().min(1).optional(),
   healthTimeoutSec: z.number().int().min(1).max(600).default(30),
@@ -114,6 +115,7 @@ export const LifecycleUpgradeRequestSchema = z
     detached: z.boolean().default(true),
     noRollback: z.boolean().default(false),
     force: z.boolean().default(false),
+    drainWaitMs: z.number().int().min(0).max(300_000).default(0),
     reportSessionId: z.string().trim().min(1).optional(),
     reportBotId: z.string().trim().min(1).optional(),
     healthTimeoutSec: z.number().int().min(1).max(600).default(30),
@@ -122,6 +124,46 @@ export const LifecycleUpgradeRequestSchema = z
     message: "Exactly one of fromRelease or fromLocal must be provided",
   });
 export type LifecycleUpgradeRequest = z.infer<typeof LifecycleUpgradeRequestSchema>;
+
+export const LifecycleDrainRequestSchema = z.object({
+  reason: z.string().trim().max(256).optional(),
+  waitMs: z.number().int().min(0).max(300_000).default(0),
+  pollIntervalMs: z.number().int().min(50).max(5_000).default(250),
+  autoUndrainMs: z.number().int().min(5_000).max(3_600_000).default(600_000),
+  excludeSessionId: z.string().trim().min(1).optional(),
+});
+export type LifecycleDrainRequest = z.infer<typeof LifecycleDrainRequestSchema>;
+
+export const LifecycleDrainActiveJobSchema = z.object({
+  jobId: z.string().min(1),
+  runId: z.string().min(1),
+  sessionId: z.string().min(1),
+  botId: z.string().min(1),
+  nodeId: z.string().min(1),
+  state: z.string().min(1),
+  sessionTitle: z.string().nullable(),
+});
+export type LifecycleDrainActiveJob = z.infer<typeof LifecycleDrainActiveJobSchema>;
+
+export const LifecycleDrainStatusResponseSchema = z.object({
+  ok: z.literal(true),
+  draining: z.boolean(),
+  drained: z.boolean(),
+  reason: z.string().nullable(),
+  startedAt: z.number().int().positive().nullable(),
+  autoUndrainAt: z.number().int().positive().nullable(),
+  activeJobs: z.array(LifecycleDrainActiveJobSchema),
+  queuedTurns: z.number().int().nonnegative(),
+  waitedMs: z.number().int().nonnegative().optional(),
+});
+export type LifecycleDrainStatusResponse = z.infer<typeof LifecycleDrainStatusResponseSchema>;
+
+export const LifecycleUndrainResponseSchema = z.object({
+  ok: z.literal(true),
+  draining: z.literal(false),
+  resumedQueuedTurns: z.number().int().nonnegative(),
+});
+export type LifecycleUndrainResponse = z.infer<typeof LifecycleUndrainResponseSchema>;
 
 export const LifecycleManageToolInputSchema = z
   .object({
@@ -160,6 +202,7 @@ export const HubHealthResponseSchema = z.object({
   uptimeMs: z.number().int().nonnegative(),
   timestamp: z.number().int().positive(),
   profile: z.string().nullable().optional(),
+  draining: z.boolean().optional(),
   nodes: z.object({
     total: z.number().int().nonnegative(),
     online: z.number().int().nonnegative(),
