@@ -82,6 +82,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var selectedTab: CockpitTab = .sessions
     public var selectedSessionId: String?
     public var selectedWorkstreamId: String?
+    public var pendingHighlightTurnIndex: Int? = nil
 
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     public private(set) var connectionStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
@@ -186,6 +187,10 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var activeHub: HubProfile? {
         guard let id = activeHubId else { return hubs.first }
         return hubs.first(where: { $0.id == id }) ?? hubs.first
+    }
+
+    public func showError(_ message: String) {
+        lastErrorMessage = message
     }
 
     public func clearError() {
@@ -873,6 +878,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             prompt: cleanPrompt,
             bots: snapshot.bots
         )
+        if let unmatchedQuery = resolution.unmatchedBotQuery {
+            let message = "No Bot matching \"\(unmatchedQuery)\" was found on \(hub.name)."
+            lastErrorMessage = message
+            return .failed(hubName: hub.name, message: message)
+        }
         guard let bot = resolution.targetBot else {
             return .noBotAvailable(hubName: hub.name)
         }

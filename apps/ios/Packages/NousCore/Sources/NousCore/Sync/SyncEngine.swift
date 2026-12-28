@@ -589,8 +589,17 @@ public actor SyncEngine {
             let auth = await biometricGuard.authorizeHardL2Approval(
                 reason: "Authorize Hard L2 action: \(approval.matchedRule ?? approval.toolName)"
             )
-            guard auth.isAuthorized else {
+            switch auth {
+            case .authenticated, .unavailableFallbackAllowed:
+                break
+            case .cancelled:
                 throw HubTransportError.httpError(status: 403, body: "Biometric authorization cancelled")
+            case .failed(let detail):
+                let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                let message = clean.isEmpty
+                    ? "Biometric verification failed"
+                    : "Biometric verification failed: \(clean)"
+                throw HubTransportError.httpError(status: 403, body: message)
             }
         }
 

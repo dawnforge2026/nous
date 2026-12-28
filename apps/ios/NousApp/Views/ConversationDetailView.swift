@@ -500,6 +500,7 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel(L10n.t("Find in Conversation", "搜索当前对话"))
                 .accessibilityIdentifier("conversation-find-button")
+                .keyboardShortcut("f", modifiers: .command)
 
                 Button {
                     Haptics.light()
@@ -511,6 +512,7 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel(L10n.t("Session Inspector", "会话详情"))
                 .accessibilityIdentifier("conversation-inspector-button")
+                .keyboardShortcut("i", modifiers: .command)
             }
         }
         .task(id: sessionId) {
@@ -1419,6 +1421,7 @@ struct ConversationDetailView: View {
                                 approval: approval,
                                 bot: resolvedBot,
                                 requireFaceId: store.requireFaceIdForHardL2,
+                                store: store,
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }
@@ -1801,7 +1804,7 @@ struct ConversationDetailView: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            isActiveFindMatch ? NousTheme.accent : NousTheme.warn.opacity(0.15),
+                            isActiveFindMatch ? NousTheme.primaryButtonBg : NousTheme.warn.opacity(0.15),
                             in: Capsule()
                         )
                 }
@@ -2782,6 +2785,7 @@ struct ConversationDetailView: View {
                     .buttonStyle(CalmPressButtonStyle())
                     .accessibilityLabel(L10n.t("Cancel Turn", "中止当前任务"))
                     .accessibilityIdentifier("conversation-cancel-button")
+                    .keyboardShortcut(".", modifiers: .command)
                 }
 
                 // Single morphing trailing 36x36pt (44x44pt hit area) slot:
@@ -2831,7 +2835,19 @@ struct ConversationDetailView: View {
                                     handleVoiceDragEnded()
                                 }
                         )
-                        .accessibilityLabel(L10n.t("Hold to speak", "按住说话"))
+                        .accessibilityLabel(
+                            isHoldingVoice
+                                ? L10n.t("Stop speaking", "结束语音输入")
+                                : L10n.t("Hold to speak", "按住说话")
+                        )
+                        .accessibilityHint(L10n.t(
+                            "Hold to speak, or activate with VoiceOver to toggle dictation",
+                            "按住说话，旁白用户可直接双击开始或结束语音输入"
+                        ))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            toggleVoiceHoldForAccessibility()
+                        }
                         .accessibilityIdentifier("conversation-voice-hold-button")
                 }
             }
@@ -3011,6 +3027,27 @@ struct ConversationDetailView: View {
             isCancellingVoiceDrag = false
             voiceHoldStartedAt = nil
             voiceDispatcher.cancel()
+        }
+    }
+
+    /// VoiceOver-accessible toggle fallback for the Hold-to-Speak mic button.
+    private func toggleVoiceHoldForAccessibility() {
+        if isHoldingVoice || voiceDispatcher.isListening {
+            isCancellingVoiceDrag = false
+            handleVoiceDragEnded()
+            return
+        }
+        voiceErrorToast = nil
+        Haptics.medium()
+        isHoldingVoice = true
+        isCancellingVoiceDrag = false
+        voiceHoldStartedAt = Date()
+        Task {
+            await voiceDispatcher.startListening(
+                bots: store.snapshot.bots,
+                projects: store.snapshot.projects,
+                preferredBot: bot
+            )
         }
     }
 
