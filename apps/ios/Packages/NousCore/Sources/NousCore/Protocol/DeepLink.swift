@@ -43,16 +43,93 @@ public struct DeepLinkRoute: Sendable, Equatable {
     }
 }
 
+/// Deep link route parsed from `nous://voice` or `nous://voice?bot=<slug>&hub=<id>`.
+public struct VoiceDeepLinkRoute: Sendable, Equatable {
+    public let botQuery: String?
+    public let hubId: String?
+
+    public init(botQuery: String? = nil, hubId: String? = nil) {
+        self.botQuery = botQuery
+        self.hubId = hubId
+    }
+
+    public static func parse(_ url: URL) -> VoiceDeepLinkRoute? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "nous" else {
+            return nil
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = (components.host ?? "").lowercased()
+        let path = components.path.lowercased()
+        guard host == "voice" || path == "/voice" else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? {
+            let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (v?.isEmpty == false) ? v : nil
+        }
+        return VoiceDeepLinkRoute(botQuery: value("bot"), hubId: value("hub"))
+    }
+}
+
+/// Deep link route parsed from `nous://dispatch?bot=<slug>&prompt=<encoded>&hub=<id>`.
+public struct DispatchDeepLinkRoute: Sendable, Equatable {
+    public let prompt: String
+    public let botQuery: String?
+    public let hubId: String?
+
+    public init(prompt: String, botQuery: String? = nil, hubId: String? = nil) {
+        self.prompt = prompt
+        self.botQuery = botQuery
+        self.hubId = hubId
+    }
+
+    public static func parse(_ url: URL) -> DispatchDeepLinkRoute? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "nous" else {
+            return nil
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let host = (components.host ?? "").lowercased()
+        let path = components.path.lowercased()
+        guard host == "dispatch" || path == "/dispatch" else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? {
+            let v = items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (v?.isEmpty == false) ? v : nil
+        }
+        guard let prompt = value("prompt") else {
+            return nil
+        }
+        return DispatchDeepLinkRoute(prompt: prompt, botQuery: value("bot"), hubId: value("hub"))
+    }
+}
+
 /// Unified deep link parser for all `nous://` URLs:
 /// - `nous://open?hub=<id>&session=<sid>&kind=<kind>` (push / session navigation)
 /// - `nous://pair?v=1&data=<base64url>` (native iOS Camera QR pairing handoff)
+/// - `nous://voice` / `nous://voice?bot=<slug>` (Action Button / Siri Voice Dispatch)
+/// - `nous://dispatch?bot=<slug>&prompt=<encoded>` (Shortcuts / Siri task dispatch)
 public enum NousDeepLink: Sendable, Equatable {
     case open(DeepLinkRoute)
     case pair(uri: String, payload: PairingQrPayload)
+    case voice(VoiceDeepLinkRoute)
+    case dispatch(DispatchDeepLinkRoute)
 
     public static func parse(_ url: URL) -> NousDeepLink? {
         if let openRoute = DeepLinkRoute.parse(url) {
             return .open(openRoute)
+        }
+        if let voiceRoute = VoiceDeepLinkRoute.parse(url) {
+            return .voice(voiceRoute)
+        }
+        if let dispatchRoute = DispatchDeepLinkRoute.parse(url) {
+            return .dispatch(dispatchRoute)
         }
         let raw = url.absoluteString
         if raw.lowercased().hasPrefix("nous://"),
@@ -60,5 +137,213 @@ public enum NousDeepLink: Sendable, Equatable {
             return .pair(uri: raw, payload: payload)
         }
         return nil
+    }
+
+    public static func voiceURL(bot: String? = nil, hubId: String? = nil) -> URL {
+        var components = URLComponents()
+        components.scheme = "nous"
+        components.host = "voice"
+        var items: [URLQueryItem] = []
+        if let bot = bot?.trimmingCharacters(in: .whitespacesAndNewlines), !bot.isEmpty {
+            items.append(URLQueryItem(name: "bot", value: bot))
+        }
+        if let hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines), !hubId.isEmpty {
+            items.append(URLQueryItem(name: "hub", value: hubId))
+        }
+        if !items.isEmpty {
+            components.queryItems = items
+        }
+        return components.url ?? URL(string: "nous://voice")!
+    }
+
+    public static func dispatchURL(prompt: String, bot: String? = nil, hubId: String? = nil) -> URL? {
+        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrompt.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "nous"
+        components.host = "dispatch"
+        var items: [URLQueryItem] = []
+        if let bot = bot?.trimmingCharacters(in: .whitespacesAndNewlines), !bot.isEmpty {
+            items.append(URLQueryItem(name: "bot", value: bot))
+        }
+        items.append(URLQueryItem(name: "prompt", value: cleanPrompt))
+        if let hubId = hubId?.trimmingCharacters(in: .whitespacesAndNewlines), !hubId.isEmpty {
+            items.append(URLQueryItem(name: "hub", value: hubId))
+        }
+        components.queryItems = items
+        return components.url
+    }
+}
+
+// MARK: - AppIntents Routing & Privacy-Safe Inbox Summary Helpers
+
+public struct IntentBotResolution: Sendable, Equatable {
+    public let targetBot: BotSummary?
+    public let effectivePrompt: String
+    public let matchedExplicitBot: Bool
+
+    public init(targetBot: BotSummary?, effectivePrompt: String, matchedExplicitBot: Bool) {
+        self.targetBot = targetBot
+        self.effectivePrompt = effectivePrompt
+        self.matchedExplicitBot = matchedExplicitBot
+    }
+}
+
+/// Deterministic Bot resolution for Siri / Shortcuts / DeepLink dispatches.
+/// Matches explicit `botName` (slug or name, case-insensitive) or routes via `VoiceHotwordRouter`
+/// before falling back to the active Hub's default Bot.
+public enum NousIntentBotResolver {
+    public static func matchBot(query: String?, in bots: [BotSummary]) -> BotSummary? {
+        guard let raw = query?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let clean = raw.hasPrefix("@") ? String(raw.dropFirst()).trimmingCharacters(in: .whitespaces) : raw
+        guard !clean.isEmpty else { return nil }
+        let lower = clean.lowercased()
+
+        // 1. Exact slug or display name match (case-insensitive)
+        if let exact = bots.first(where: {
+            $0.slug.lowercased() == lower || $0.name.lowercased() == lower || $0.id.lowercased() == lower
+        }) {
+            return exact
+        }
+
+        // 2. Prefix match via VoiceHotwordRouter
+        let routed = VoiceHotwordRouter.route(transcript: clean, bots: bots)
+        if routed.matchedPrefix, let bot = routed.targetBot {
+            return bot
+        }
+
+        // 3. Substring containment fallback (e.g. "Ops" -> "Ops Pilot")
+        return bots.first(where: {
+            $0.name.lowercased().contains(lower) || $0.slug.lowercased().contains(lower)
+        })
+    }
+
+    public static func resolve(
+        botName: String?,
+        prompt: String,
+        bots: [BotSummary],
+        defaultBot: BotSummary? = nil
+    ) -> IntentBotResolution {
+        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let explicitBot = matchBot(query: botName, in: bots) {
+            return IntentBotResolution(
+                targetBot: explicitBot,
+                effectivePrompt: cleanPrompt,
+                matchedExplicitBot: true
+            )
+        }
+
+        let routed = VoiceHotwordRouter.route(
+            transcript: cleanPrompt,
+            bots: bots,
+            defaultBot: defaultBot ?? bots.first
+        )
+        let finalPrompt = routed.prompt.isEmpty ? cleanPrompt : routed.prompt
+        return IntentBotResolution(
+            targetBot: routed.targetBot ?? defaultBot ?? bots.first,
+            effectivePrompt: finalPrompt,
+            matchedExplicitBot: routed.matchedPrefix
+        )
+    }
+}
+
+/// Formats privacy-safe spoken/text inbox summaries for Siri & Shortcuts.
+/// Strictly reports ONLY aggregate counts and Hub name — NEVER leaks command previews,
+/// matched snippets, file paths, tokens, or error details.
+public enum NousInboxSummaryFormatter {
+    public struct Counts: Sendable, Equatable {
+        public let totalApprovals: Int
+        public let hardL2Count: Int
+        public let decisionCount: Int
+        public let failedJobCount: Int
+        public let offlineNodeCount: Int
+
+        public init(inbox: InboxPayload) {
+            self.totalApprovals = inbox.pendingApprovals.count
+            self.hardL2Count = inbox.pendingApprovals.filter { $0.isHardL2 }.count
+            self.decisionCount = inbox.pendingDecisions.count
+            self.failedJobCount = inbox.failedJobs.count
+            self.offlineNodeCount = inbox.offlineNodes.count
+        }
+
+        public var actionableTotal: Int {
+            totalApprovals + decisionCount + failedJobCount
+        }
+    }
+
+    public static func format(
+        hubName: String,
+        inbox: InboxPayload,
+        isChinese: Bool = false,
+        fromCache: Bool = false
+    ) -> String {
+        let counts = Counts(inbox: inbox)
+        let cacheNote = fromCache
+            ? (isChinese ? "（来自离线缓存）" : " (from cached snapshot)")
+            : ""
+
+        if counts.actionableTotal == 0 {
+            if counts.offlineNodeCount > 0 {
+                if isChinese {
+                    return "\(hubName) 当前无待审批或决策项，但有 \(counts.offlineNodeCount) 个节点离线\(cacheNote)。"
+                }
+                let nodeWord = counts.offlineNodeCount == 1 ? "offline node" : "offline nodes"
+                return "No pending approvals or decisions on \(hubName), with \(counts.offlineNodeCount) \(nodeWord)\(cacheNote)."
+            }
+            if isChinese {
+                return "\(hubName) 当前全部清空，没有待处理的审批、决策或失败任务\(cacheNote)。"
+            }
+            return "All clear on \(hubName). No pending approvals, decisions, or failed jobs\(cacheNote)."
+        }
+
+        if isChinese {
+            var parts: [String] = []
+            if counts.totalApprovals > 0 {
+                if counts.hardL2Count > 0 {
+                    parts.append("\(counts.totalApprovals) 项待审批（含 \(counts.hardL2Count) 项高危 L2）")
+                } else {
+                    parts.append("\(counts.totalApprovals) 项待审批")
+                }
+            }
+            if counts.decisionCount > 0 {
+                parts.append("\(counts.decisionCount) 张决策卡片")
+            }
+            if counts.failedJobCount > 0 {
+                parts.append("\(counts.failedJobCount) 个失败任务")
+            }
+            return "\(hubName) 当前有 " + parts.joined(separator: "、") + "\(cacheNote)。"
+        }
+
+        var parts: [String] = []
+        if counts.totalApprovals > 0 {
+            let word = counts.totalApprovals == 1 ? "pending approval" : "pending approvals"
+            if counts.hardL2Count > 0 {
+                parts.append("\(counts.totalApprovals) \(word) (\(counts.hardL2Count) Hard L2)")
+            } else {
+                parts.append("\(counts.totalApprovals) \(word)")
+            }
+        }
+        if counts.decisionCount > 0 {
+            let word = counts.decisionCount == 1 ? "decision card" : "decision cards"
+            parts.append("\(counts.decisionCount) \(word)")
+        }
+        if counts.failedJobCount > 0 {
+            let word = counts.failedJobCount == 1 ? "failed job" : "failed jobs"
+            parts.append("\(counts.failedJobCount) \(word)")
+        }
+
+        let joined: String
+        switch parts.count {
+        case 1:
+            joined = parts[0]
+        case 2:
+            joined = "\(parts[0]) and \(parts[1])"
+        default:
+            joined = parts.dropLast().joined(separator: ", ") + ", and " + (parts.last ?? "")
+        }
+        return "You have \(joined) on \(hubName)\(cacheNote)."
     }
 }

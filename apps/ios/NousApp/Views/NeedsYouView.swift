@@ -6,6 +6,7 @@ import UIKit
 
 struct NeedsYouView: View {
     @Bindable var store: MultiHubStore
+    var onSelectSession: ((String) -> Void)? = nil
 
     private var hardApprovals: [ApprovalRequest] {
         store.snapshot.inbox.pendingApprovals.filter { $0.isHardL2 }
@@ -305,8 +306,12 @@ struct NeedsYouView: View {
 
     private func jumpToSession(_ sessionId: String) {
         Haptics.light()
-        store.selectedTab = .sessions
-        store.selectedSessionId = sessionId
+        if let onSelectSession {
+            onSelectSession(sessionId)
+        } else {
+            store.selectedTab = .sessions
+            store.selectedSessionId = sessionId
+        }
     }
 }
 
@@ -429,6 +434,7 @@ struct ApprovalCardView: View {
                                 .foregroundStyle(NousTheme.accent)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier("approval-view-session-\(approval.approvalId)")
                         }
                     }
                 }
@@ -550,6 +556,7 @@ struct ApprovalCardView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isSubmitting || isExpired)
+                            .accessibilityIdentifier("approval-allow-session-\(approval.approvalId)")
 
                             Button {
                                 submit(.allowTree)
@@ -568,6 +575,7 @@ struct ApprovalCardView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(isSubmitting || isExpired)
+                            .accessibilityIdentifier("approval-allow-tree-\(approval.approvalId)")
                         }
 
                         if let scopeHint = approval.grantScopeHint, !scopeHint.isEmpty {
@@ -580,6 +588,7 @@ struct ApprovalCardView: View {
                 }
             }
             .padding(.vertical, 6)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("approval-card-\(approval.approvalId)")
         }
     }
@@ -680,6 +689,8 @@ struct ApprovalCardView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(approval.isHardL2 ? NousTheme.danger.opacity(0.35) : NousTheme.hairline, lineWidth: 1)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("approval-command-preview-\(approval.approvalId)")
     }
 
     private func submit(_ decision: ApprovalDecision) {
@@ -809,6 +820,7 @@ struct DecisionCardView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("decision-option-\(opt.id)")
                 }
             }
 
@@ -840,6 +852,7 @@ struct DecisionCardView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(isSubmitting)
+                    .accessibilityIdentifier("decision-dismiss-\(decision.id)")
                 }
 
                 Button {
@@ -865,9 +878,11 @@ struct DecisionCardView: View {
                 .tint(NousTheme.primaryButtonBg)
                 .controlSize(.small)
                 .disabled(isSubmitting || (selectedIds.isEmpty && customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .accessibilityIdentifier("decision-submit-\(decision.id)")
             }
         }
         .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("decision-card-\(decision.id)")
     }
 

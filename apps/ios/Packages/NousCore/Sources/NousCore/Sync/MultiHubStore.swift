@@ -15,6 +15,31 @@ public enum AppAppearanceMode: String, Codable, Sendable, CaseIterable, Identifi
     public var id: String { rawValue }
 }
 
+public struct VoiceSheetRequest: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let botQuery: String?
+
+    public init(id: UUID = UUID(), botQuery: String? = nil) {
+        self.id = id
+        self.botQuery = botQuery
+    }
+}
+
+public enum IntentDispatchOutcome: Sendable, Equatable {
+    case noHubPaired
+    case emptyPrompt
+    case hubOffline(hubName: String)
+    case noBotAvailable(hubName: String)
+    case dispatched(hubName: String, botName: String, sessionId: String, prompt: String)
+    case failed(hubName: String, message: String)
+}
+
+public enum IntentInboxOutcome: Sendable, Equatable {
+    case noHubPaired
+    case ready(hubName: String, inbox: InboxPayload, fromCache: Bool)
+    case offlineNoCache(hubName: String)
+}
+
 /// Top-level `@MainActor @Observable` store managing multiple paired Hubs, active Hub sync state,
 /// QR device pairing, deep-link navigation, privacy shield / memoryOnly purge, artifact fetching, and preferences.
 @MainActor
@@ -47,6 +72,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
     /// Populated when a `nous://pair?v=1&data=...` deep link opens the app (e.g. from native iOS Camera).
     public var pendingPairingUri: String?
+    /// Populated when `nous://voice` or `OpenNousVoiceDispatchIntent` triggers Voice Dispatch.
+    public var pendingVoiceSheetRequest: VoiceSheetRequest?
     /// True when booted via `#if DEBUG -nous-showcase` so connectActiveHub() does not overwrite fixture state.
     public private(set) var isShowcaseMode: Bool = false
 
@@ -107,6 +134,17 @@ public final class MultiHubStore: SyncEngineDelegate {
 
     public func clearRevokedNotice() {
         revokedNotice = nil
+    }
+
+    public func disconnectActiveHub() async {
+        if let engine = activeEngine {
+            activeEngine = nil
+            await engine.stop()
+        }
+    }
+
+    public func resolveBot(matching query: String?) -> BotSummary? {
+        NousIntentBotResolver.matchBot(query: query, in: snapshot.bots)
     }
 
     // MARK: - Deterministic Showcase Hydration (`#if DEBUG -nous-showcase`)
@@ -452,7 +490,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
-    // MARK: - Deep Link Routing (`nous://open?...` & `nous://pair?v=1&data=...`)
+    // MARK: - Deep Link Routing (`nous://open`, `nous://pair`, `nous://voice`, `nous://dispatch`)
 
     public func handleDeepLink(_ url: URL) async {
         guard let link = NousDeepLink.parse(url) else { return }
@@ -461,18 +499,32 @@ public final class MultiHubStore: SyncEngineDelegate {
             self.pendingPairingUri = uri
             return
 
-        case .open(let route):
-            if let targetHub = route.hubId {
-                if let match = hubs.first(where: {
-                    $0.id == targetHub ||
-                    $0.profileName == targetHub ||
-                    ($0.hubFingerprint?.hasPrefix(targetHub) == true)
-                }) {
-                    if match.id != activeHubId {
-                        await switchHub(to: match.id)
-                    }
-                }
+        case .voice(let route):
+            await switchHubIfMatched(route.hubId)
+            self.pendingVoiceSheetRequest = VoiceSheetRequest(botQuery: route.botQuery)
+            return
+
+        case .dispatch(let route):
+            await switchHubIfMatched(route.hubId)
+            let outcome = await dispatchFromIntent(prompt: route.prompt, botName: route.botQuery)
+            switch outcome {
+            case .dispatched:
+                break
+            case .noHubPaired:
+                lastErrorMessage = "Pair a Nous Hub first to dispatch tasks."
+            case .hubOffline(let hubName):
+                lastErrorMessage = "\(hubName) is currently unreachable."
+            case .noBotAvailable(let hubName):
+                lastErrorMessage = "No Bot is available on \(hubName)."
+            case .failed(_, let message):
+                lastErrorMessage = message
+            case .emptyPrompt:
+                break
             }
+            return
+
+        case .open(let route):
+            await switchHubIfMatched(route.hubId)
             if route.prefersNeedsYouTab {
                 selectedTab = .needsYou
             } else if let sid = route.sessionId {
@@ -480,6 +532,122 @@ public final class MultiHubStore: SyncEngineDelegate {
                 await openSession(sid)
             }
         }
+    }
+
+    private func switchHubIfMatched(_ targetHub: String?) async {
+        guard let targetHub, !targetHub.isEmpty else { return }
+        if let match = hubs.first(where: {
+            $0.id == targetHub ||
+            $0.profileName == targetHub ||
+            ($0.hubFingerprint?.hasPrefix(targetHub) == true)
+        }) {
+            if match.id != activeHubId {
+                await switchHub(to: match.id)
+            }
+        }
+    }
+
+    // MARK: - AppIntents Direct Execution Helpers
+
+    public func dispatchFromIntent(prompt: String, botName: String?) async -> IntentDispatchOutcome {
+        let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPrompt.isEmpty else {
+            return .emptyPrompt
+        }
+        guard let hub = activeHub else {
+            return .noHubPaired
+        }
+
+        if !isShowcaseMode {
+            if activeEngine == nil || connectionStatus.badge == .offline {
+                await connectActiveHub()
+            } else if snapshot.bots.isEmpty {
+                await refreshActiveHub()
+            }
+            guard activeEngine != nil, connectionStatus.badge != .offline else {
+                return .hubOffline(hubName: hub.name)
+            }
+        }
+
+        let resolution = NousIntentBotResolver.resolve(
+            botName: botName,
+            prompt: cleanPrompt,
+            bots: snapshot.bots
+        )
+        guard let bot = resolution.targetBot else {
+            return .noBotAvailable(hubName: hub.name)
+        }
+
+        let effectivePrompt = resolution.effectivePrompt.isEmpty ? cleanPrompt : resolution.effectivePrompt
+
+        if isShowcaseMode {
+            await startNewSession(
+                botId: bot.id,
+                title: String(effectivePrompt.prefix(48)),
+                initialPrompt: effectivePrompt
+            )
+            return .dispatched(
+                hubName: hub.name,
+                botName: bot.name,
+                sessionId: selectedSessionId ?? "sess_intent",
+                prompt: effectivePrompt
+            )
+        }
+
+        guard let engine = activeEngine else {
+            return .hubOffline(hubName: hub.name)
+        }
+        do {
+            let created = try await engine.createSession(
+                botId: bot.id,
+                title: String(effectivePrompt.prefix(48)),
+                projectId: bot.defaultProjectId,
+                model: nil,
+                effort: nil
+            )
+            selectedTab = .sessions
+            selectedSessionId = created.id
+            _ = try await engine.submitTurn(sessionId: created.id, prompt: effectivePrompt, artifacts: [])
+            try? await engine.refreshDelta()
+            return .dispatched(
+                hubName: hub.name,
+                botName: bot.name,
+                sessionId: created.id,
+                prompt: effectivePrompt
+            )
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return .failed(hubName: hub.name, message: error.localizedDescription)
+        }
+    }
+
+    public func fetchInboxForIntent() async -> IntentInboxOutcome {
+        guard let hub = activeHub else {
+            return .noHubPaired
+        }
+        if isShowcaseMode {
+            return .ready(hubName: hub.name, inbox: snapshot.inbox, fromCache: false)
+        }
+        if activeEngine == nil || connectionStatus.badge == .offline {
+            await connectActiveHub()
+        } else {
+            await refreshActiveHub()
+        }
+        if connectionStatus.badge != .offline {
+            return .ready(hubName: hub.name, inbox: snapshot.inbox, fromCache: false)
+        }
+        if let cached = try? await cacheStore.loadSnapshot(
+            hubId: hub.id,
+            policy: hub.storagePolicy,
+            ttlDays: hub.cacheTtlDays
+        ) {
+            self.snapshot = cached
+            return .ready(hubName: hub.name, inbox: cached.inbox, fromCache: true)
+        }
+        if snapshot.savedAtMs > 0 {
+            return .ready(hubName: hub.name, inbox: snapshot.inbox, fromCache: true)
+        }
+        return .offlineNoCache(hubName: hub.name)
     }
 
     // MARK: - Session & Inbox Actions

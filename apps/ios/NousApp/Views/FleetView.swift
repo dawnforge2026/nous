@@ -5,6 +5,7 @@ struct FleetView: View {
     @Bindable var store: MultiHubStore
     let onOpenSettings: () -> Void
     let onVoiceForBot: (BotSummary) -> Void
+    var onSelectSession: ((String) -> Void)? = nil
 
     private func latestSession(for bot: BotSummary) -> SessionSummary? {
         store.snapshot.sessions
@@ -164,8 +165,12 @@ struct FleetView: View {
                 if let existing = active {
                     Button {
                         Haptics.light()
-                        store.selectedTab = .sessions
-                        store.selectedSessionId = existing.id
+                        if let onSelectSession {
+                            onSelectSession(existing.id)
+                        } else {
+                            store.selectedTab = .sessions
+                            store.selectedSessionId = existing.id
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "arrow.uturn.forward")
@@ -199,6 +204,8 @@ struct FleetView: View {
             }
         }
         .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fleet-bot-card-\(bot.slug)")
     }
 
     // MARK: - Workstream Row
@@ -356,18 +363,20 @@ struct FleetView: View {
             }
 
             if let caps = node.capabilities {
-                HStack(spacing: 6) {
-                    if caps.desktopCua?.available == true {
-                        capabilityPill("CUA", icon: "cursorarrow.click.2", color: NousTheme.accent)
-                    }
-                    if caps.agentBrowser {
-                        capabilityPill("Browser", icon: "safari", color: NousTheme.ok)
-                    }
-                    if caps.herdrCore {
-                        capabilityPill("PTY", icon: "terminal", color: NousTheme.delegation)
-                    }
-                    if let sandbox = caps.osSandbox, sandbox != "none" {
-                        capabilityPill(sandbox, icon: "lock.shield", color: NousTheme.inkSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if caps.desktopCua?.available == true {
+                            capabilityPill("CUA", icon: "cursorarrow.click.2", color: NousTheme.accent)
+                        }
+                        if caps.agentBrowser {
+                            capabilityPill("Browser", icon: "safari", color: NousTheme.ok)
+                        }
+                        if caps.herdrCore {
+                            capabilityPill("PTY", icon: "terminal", color: NousTheme.delegation)
+                        }
+                        if let sandbox = caps.osSandbox, sandbox != "none" {
+                            capabilityPill(sandbox, icon: "lock.shield", color: NousTheme.inkSecondary)
+                        }
                     }
                 }
             }
@@ -386,9 +395,11 @@ struct FleetView: View {
     private func capabilityPill(_ label: String, icon: String, color: Color) -> some View {
         Label(label, systemImage: icon)
             .font(.system(size: 10, weight: .semibold))
+            .lineLimit(1)
             .foregroundStyle(color)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(color.opacity(0.11), in: Capsule())
+            .fixedSize()
     }
 }

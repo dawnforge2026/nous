@@ -177,7 +177,6 @@ struct VoiceDispatchOverlay: View {
                 }
             }
         }
-        .accessibilityIdentifier("voice-dispatch-overlay")
     }
 
     private func toggleListening() {

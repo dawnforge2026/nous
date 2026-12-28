@@ -132,8 +132,8 @@ struct OnboardingView: View {
                 .padding(.horizontal, 22)
                 .padding(.bottom, 24)
             }
+            .frame(maxWidth: 520)
         }
-        .accessibilityIdentifier("onboarding-view")
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheetView(
                 store: store,
