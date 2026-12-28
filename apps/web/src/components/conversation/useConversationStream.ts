@@ -36,6 +36,11 @@ import {
 import { useSessionLiveStream } from "../../lib/live-stream-store.js";
 import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import { toggleTurnBookmark, useSessionBookmarks } from "../../lib/turn-bookmarks.js";
+import {
+  JUMP_TO_SESSION_TURN_EVENT,
+  publishSessionTimelineEvents,
+  type JumpToSessionTurnDetail,
+} from "../inspector/deliverables-extractor.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
 import { TURN_WINDOW_INITIAL_COUNT } from "./ConversationStreamList.js";
 import {
@@ -2169,6 +2174,49 @@ export function useConversationStream({
     },
     [scrollToBottom, turns, jumpToTurn],
   );
+
+  useEffect(() => {
+    const combinedEvents =
+      loadedPriorSegments.length > 0
+        ? [...loadedPriorSegments.flatMap((seg) => seg.events), ...effectiveEvents]
+        : effectiveEvents;
+    publishSessionTimelineEvents(activeStreamSessionId, combinedEvents);
+    if (session.id !== activeStreamSessionId) {
+      publishSessionTimelineEvents(session.id, combinedEvents);
+    }
+  }, [activeStreamSessionId, session.id, loadedPriorSegments, effectiveEvents]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onJumpEvent = (evt: Event) => {
+      const detail = (evt as CustomEvent<JumpToSessionTurnDetail>).detail;
+      if (!detail) return;
+      const matchesSession =
+        detail.sessionId === activeStreamSessionId ||
+        detail.sessionId === session.id ||
+        detail.targetSessionId === activeStreamSessionId;
+      if (!matchesSession) return;
+      if (!detail.targetSessionId || detail.targetSessionId === activeStreamSessionId) {
+        jumpToTurn(detail.turnIndex);
+        return;
+      }
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const targetKey = `${detail.targetSessionId}:${detail.turnIndex}`;
+      const nodes = container.querySelectorAll<HTMLElement>("[data-turn-key]");
+      for (const el of Array.from(nodes)) {
+        if (el.getAttribute("data-turn-key") === targetKey) {
+          userAtBottomRef.current = false;
+          userLockedReadingRef.current = true;
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          return;
+        }
+      }
+      jumpToTurn(detail.turnIndex);
+    };
+    window.addEventListener(JUMP_TO_SESSION_TURN_EVENT, onJumpEvent);
+    return () => window.removeEventListener(JUMP_TO_SESSION_TURN_EVENT, onJumpEvent);
+  }, [activeStreamSessionId, session.id, jumpToTurn]);
 
   useEffect(() => {
     setOutlineJumpTarget(null);

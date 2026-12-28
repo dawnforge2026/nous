@@ -618,6 +618,7 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         headers: {
           "content-type": exported.contentType,
           "content-disposition": `attachment; filename="${exported.filename}"`,
+          "x-content-type-options": "nosniff",
         },
       });
     } catch (err) {

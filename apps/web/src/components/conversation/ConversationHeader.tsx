@@ -20,6 +20,7 @@ import {
   Layers,
   MessagesSquare,
   MoreHorizontal,
+  Package,
   PanelRight,
   Pencil,
   Plus,
@@ -1023,6 +1024,15 @@ export function ConversationHeader({
 
                 <DropdownMenu.Item
                   className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("deliverables")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Package size={13} /> 会话产物画布
+                  </span>
+                </DropdownMenu.Item>
+
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
                   onSelect={() => onOpenInspector("schedule")}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
@@ -1062,6 +1072,15 @@ export function ConversationHeader({
                       >
                         <Download size={11} /> 导出会话（脱敏）
                       </div>
+                      <DropdownMenu.Item
+                        data-testid="export-html-report-btn"
+                        className="radix-menu-item nous-touch-target"
+                        onSelect={() => void onExportSession("html_report")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                          <FileText size={12} /> 交互式 HTML 报告 (.html)
+                        </span>
+                      </DropdownMenu.Item>
                       <DropdownMenu.Item
                         data-testid="session-export-markdown"
                         className="radix-menu-item nous-touch-target"

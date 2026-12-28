@@ -47,6 +47,7 @@ export function resolveDesktopNavigateRouteAction(
 
 const VALID_INSPECTOR_TABS: ReadonlySet<InspectorTab> = new Set([
   "sidechat",
+  "deliverables",
   "diff",
   "child",
   "files",

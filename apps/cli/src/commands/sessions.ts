@@ -612,16 +612,23 @@ export function registerSessionCommands(ctx: CliContext): void {
       printOut(result, g.json);
     });
   sessCmd
-    .command("export")
-    .description("Export a secret-redacted session transcript (Markdown, JSONL, or Trace JSON bundle)")
-    .requiredOption("--session <sessionId>", "Session ID to export")
-    .option("--format <format>", "Export format: markdown|jsonl|trace_bundle", "markdown")
+    .command("export [sessionId]")
+    .description(
+      "Export a secret-redacted session transcript (Markdown, JSONL, Trace JSON bundle, or interactive HTML replay)",
+    )
+    .option("--session <sessionId>", "Session ID to export (alternative to positional <sessionId>)")
+    .option("--format <format>", "Export format: markdown|jsonl|trace_bundle|html_report", "markdown")
     .option("--chain", "Include the full ordered rollover chain (default true)", true)
     .option("--no-chain", "Export only the single specified session without rollover chain")
     .option("--out <file>", "Write exported output to a local file instead of stdout")
-    .action(async (opts) => {
+    .action(async (positionalSessionId: string | undefined, opts) => {
       const g = program.opts<{ hub: string; token?: string; json: boolean }>();
-      const sessionId = String(opts.session).trim();
+      const sessionId = String(positionalSessionId ?? opts.session ?? "").trim();
+      if (!sessionId) {
+        throw new Error(
+          "sessionId is required (pass `nous session export <sessionId>` or `--session <sessionId>`)",
+        );
+      }
       const format = String(opts.format ?? "markdown").trim();
       const includeChain = opts.chain !== false;
       const qs = new URLSearchParams({
