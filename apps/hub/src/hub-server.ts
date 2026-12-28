@@ -334,6 +334,7 @@ export class HubServer {
   private readonly uiClients: Set<WebSocket>;
   private readonly sessionLastCwd = new Map<string, string>();
   private readonly sessionBriefHashes = new Map<string, string>();
+  private readonly sessionKnowledgeHashes = new Map<string, string>();
   private readonly toolCallCategoriesBySession = new Map<string, Map<string, ToolCategory>>();
   private readonly childReportFlushInFlight = new Set<string>();
   private readonly doctorSyncInFlight = new Set<string>();
@@ -801,6 +802,7 @@ export class HubServer {
         broadcastNodeStatus(broadcastUi, nodeId, status, extra),
       sessionLastCwd: this.sessionLastCwd,
       sessionBriefHashes: this.sessionBriefHashes,
+      sessionKnowledgeHashes: this.sessionKnowledgeHashes,
       toolCallCategoriesBySession: this.toolCallCategoriesBySession,
       childReportFlushInFlight: this.childReportFlushInFlight,
       doctorSyncInFlight: this.doctorSyncInFlight,
@@ -827,6 +829,8 @@ export class HubServer {
       enrichIncomingTurnEvent: (sid, e) => rawTurnLifecycle.enrichIncomingTurnEvent(sid, e),
       computeWorkstreamBriefRefresh: (s, u, o) =>
         rawTurnLifecycle.computeWorkstreamBriefRefresh(s, u, o),
+      computeKnowledgeContextRefresh: (s, k, u, o) =>
+        rawTurnLifecycle.computeKnowledgeContextRefresh(s, k, u, o),
       submitTurnWithBriefRefresh: (params) => rawTurnLifecycle.submitTurnWithBriefRefresh(params),
       submitTurnWithBriefRefreshAsync: async (params) => {
         const sess = this.orchestrator.getSession(params.sessionId);
@@ -1410,6 +1414,7 @@ export class HubServer {
     this.browserLeases.clear();
     this.sessionLastCwd.clear();
     this.sessionBriefHashes.clear();
+    this.sessionKnowledgeHashes.clear();
 
     for (const e of this.ephemeralRunResolvers.values()) {
       clearTimeout(e.timer);
