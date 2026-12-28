@@ -26,6 +26,7 @@ import {
 } from "./conversation/helpers.js";
 import { useConversationActions } from "./conversation/useConversationActions.js";
 import { useConversationStream } from "./conversation/useConversationStream.js";
+import { useSessionNativeCapabilities } from "./conversation/useSessionNativeCapabilities.js";
 
 export * from "../lib/rollback-ux.js";
 export {
@@ -111,6 +112,15 @@ function ConversationStageInner({
     setOptimisticMsg: stream.setOptimisticMsg, onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
     onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
+  });
+
+  const nativeCaps = useSessionNativeCapabilities({
+    hubUrl,
+    session,
+    activeStreamSessionId: stream.activeStreamSessionId,
+    effectiveCwd,
+    isRunning: stream.isRunning,
+    onRefresh,
   });
 
   onCleanSessionResetRef.current = () => {
@@ -343,6 +353,8 @@ function ConversationStageInner({
         onPromoteToWorkstream={onPromoteToWorkstream} onOpenInspector={onOpenInspector}
         onExportSession={actions.handleExportSession}
         raceContext={raceContext} compactRacePane={compactRacePane}
+        supportsCompact={nativeCaps.supportsCompact} compacting={nativeCaps.compacting}
+        isRunning={stream.isRunning} onTriggerCompact={nativeCaps.handleTriggerCompact}
       />
 
       <ConversationStreamList
@@ -415,6 +427,19 @@ function ConversationStageInner({
           sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
           mentionItems={composerMentionItems} onQuickEditLastTurn={actions.handleQuickEditLastTurn}
           blindRaceAlias={raceContext?.blindHidden ? raceContext.lane.blindAlias : null}
+          nativeCapabilities={nativeCaps.capabilities}
+          activeNativeCommand={actions.activeNativeCommand}
+          onChangeActiveNativeCommand={actions.setActiveNativeCommand}
+          compacting={nativeCaps.compacting}
+          goalState={nativeCaps.goalState}
+          switchingMode={nativeCaps.switchingMode}
+          switchingConfigId={nativeCaps.switchingConfigId}
+          onSetMode={nativeCaps.handleSetMode}
+          onTogglePlanMode={nativeCaps.handleTogglePlanMode}
+          onSetConfigOption={nativeCaps.handleSetConfigOption}
+          onTriggerCompact={nativeCaps.handleTriggerCompact}
+          onSendImmediateCommand={actions.handleSendImmediateCommand}
+          onOpenRenameTitle={() => actions.setEditingTitle(true)}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}

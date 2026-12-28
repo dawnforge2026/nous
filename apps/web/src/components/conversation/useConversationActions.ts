@@ -26,6 +26,7 @@ import {
   type NodeSummary,
   type PermissionCapability,
   type ProviderCatalogEntry,
+  type ProviderSlashCommand,
   type RolloverChainResponse,
   type SessionContextMode,
   type SessionExportFormat,
@@ -336,6 +337,9 @@ export function useConversationActions({
   const [rollingBackTurn, setRollingBackTurn] = useState<number | null>(null);
   const [dragHoverActive, setDragHoverActive] = useState(false);
   const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [activeNativeCommand, setActiveNativeCommand] = useState<ProviderSlashCommand | null>(null);
+  const activeNativeCommandRef = useRef<ProviderSlashCommand | null>(null);
+  activeNativeCommandRef.current = activeNativeCommand;
 
   // Workstream attachment dialog state (controlled Radix Dialog working cleanly on desktop & 390x844 mobile — FE-P1-2)
   const [workstreamModalOpen, setWorkstreamModalOpen] = useState(false);
@@ -477,6 +481,7 @@ export function useConversationActions({
     });
     setPromptProgrammatically(saved?.text ?? "");
     setAttachments(saved?.attachments ?? []);
+    setActiveNativeCommand(null);
   }, [activeStreamSessionId, hubUrl, setPromptProgrammatically]);
 
   // Keep per-session draft store synced whenever prompt or attachments change (skip during rollback-edit or session switch commit)
@@ -1363,13 +1368,33 @@ export function useConversationActions({
     }
   }
 
+  async function handleSendImmediateCommand(rawCommand: string) {
+    const clean = rawCommand.trim();
+    if (!clean || sending || isRunning) return;
+    setSending(true);
+    try {
+      await sendTurnPrompt(clean);
+    } catch (err) {
+      setOptimisticMsg(null);
+      toast.error(err instanceof Error ? err.message : `执行 ${clean} 失败`);
+    } finally {
+      setSending(false);
+    }
+  }
+
   async function handleSendOrSteer() {
     const rawText = prompt.trim();
+    const pendingNativeCmd = activeNativeCommandRef.current;
+    const effectivePromptText = pendingNativeCmd
+      ? rawText
+        ? `/${pendingNativeCmd.name.trim().replace(/^\//, "")} ${rawText}`
+        : `/${pendingNativeCmd.name.trim().replace(/^\//, "")}`
+      : rawText;
     const targetSessionId = activeStreamSessionIdRef.current;
     let currentAttachments = attachmentsRef.current;
 
-    if (!rawText && currentAttachments.length === 0) return;
-    if (executeSlashCommand(rawText)) return;
+    if (!effectivePromptText && currentAttachments.length === 0) return;
+    if (!pendingNativeCmd && executeSlashCommand(rawText)) return;
 
     // Seamlessly await any in-flight optimistic attachment uploads before submitting the turn
     const uploadingIds = currentAttachments
@@ -1407,12 +1432,12 @@ export function useConversationActions({
       .filter((a) => a.kind === "artifact" && a.artifact)
       .map((a) => a.artifact!);
 
-    if (!rawText && localPaths.length === 0 && artifactRefs.length === 0) return;
+    if (!effectivePromptText && localPaths.length === 0 && artifactRefs.length === 0) return;
 
     const composedText =
       localPaths.length > 0
-        ? [rawText, ...localPaths.map((p) => `[本地文件] ${p}`)].filter(Boolean).join("\n")
-        : rawText || "请查看附加的文件/截图。";
+        ? [effectivePromptText, ...localPaths.map((p) => `[本地文件] ${p}`)].filter(Boolean).join("\n")
+        : effectivePromptText || "请查看附加的文件/截图。";
 
     if (rollbackEditRef.current) {
       await handleRollbackAndResend(
@@ -1441,6 +1466,7 @@ export function useConversationActions({
         );
         if (res.ok) {
           setPromptProgrammatically("");
+          setActiveNativeCommand(null);
           clearAllAttachments({ revokeUrls: true });
           clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
           onUserSubmittedMessage();
@@ -1455,12 +1481,14 @@ export function useConversationActions({
       }
 
       setPromptProgrammatically("");
+      setActiveNativeCommand(null);
       clearAllAttachments({ revokeUrls: true });
       clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
       await sendTurnPrompt(composedText, artifactRefs);
     } catch (err) {
       setOptimisticMsg(null);
       setPromptProgrammatically(rawText);
+      if (pendingNativeCmd) setActiveNativeCommand(pendingNativeCmd);
       toast.error(err instanceof Error ? err.message : "发送失败");
     } finally {
       setSending(false);
@@ -2058,7 +2086,10 @@ export function useConversationActions({
     handleSwitchModel,
     executeSlashCommand,
     handleQuickReply: stableTurnActions.handleQuickReply,
+    handleSendImmediateCommand,
     handleSendOrSteer,
+    activeNativeCommand,
+    setActiveNativeCommand,
     handleCancel,
     handleResolveApproval: stableTurnActions.handleResolveApproval,
     handleCancelTakeover: stableTurnActions.handleCancelTakeover,

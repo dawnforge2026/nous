@@ -3,12 +3,18 @@ import * as Dialog from "@radix-ui/react-dialog";
 import {
   Bookmark,
   Check,
+  Compass,
+  Puzzle,
   Search,
   Settings2,
   Sparkles,
-  Terminal,
   X,
+  Zap,
 } from "lucide-react";
+import type {
+  ProviderNativeCapabilitiesSource,
+  ProviderSlashCommand,
+} from "../../lib/api.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import {
   fetchPromptTemplates,
@@ -54,35 +60,138 @@ export function usePromptTemplates(hubUrl: string, botId?: string | null): Promp
 }
 
 export type SlashPickerEntry =
+  | { kind: "native"; id: string; command: ProviderSlashCommand }
+  | { kind: "command"; id: string; cmd: string; desc: string }
   | { kind: "template"; id: string; template: PromptTemplateRecord }
-  | { kind: "command"; id: string; cmd: string; desc: string };
+  | { kind: "native_skill"; id: string; command: ProviderSlashCommand };
+
+function scoreNativeSlashCommand(cmd: ProviderSlashCommand, qLower: string): number {
+  if (!qLower) return 10;
+  const nameLower = cmd.name.replace(/^\//, "").toLowerCase();
+  const descLower = (cmd.description ?? "").toLowerCase();
+  const tags = (cmd.semanticTags ?? []).map((t) => t.toLowerCase());
+
+  if (nameLower === qLower) return 100;
+  if (nameLower.startsWith(qLower)) return 90;
+  if (tags.some((t) => t === qLower)) return 85;
+  if (tags.some((t) => t.startsWith(qLower) || qLower.startsWith(t))) return 78;
+  if (nameLower.includes(qLower)) return 70;
+  if (tags.some((t) => t.includes(qLower))) return 65;
+  if (descLower.includes(qLower)) return 55;
+  return 0;
+}
 
 /**
- * Combines matched prompt templates and built-in slash commands into a single
- * keyboard-navigable list for the composer `/` popover.
+ * Filters provider-advertised ACP slash commands into primary (`workflow` / `info`, plus searched `nous_remap`)
+ * and search-only Tier 3 (`skill`) lists. Strictly excludes `action === "blocked"` commands and hides
+ * Tier 3 skills when `query` is empty to prevent menu flooding.
+ */
+export function filterNativeSlashCommands(
+  commands: readonly ProviderSlashCommand[],
+  query: string,
+): {
+  primary: ProviderSlashCommand[];
+  skills: ProviderSlashCommand[];
+} {
+  const qLower = query.trim().replace(/^\//, "").toLowerCase();
+  const primaryScored: Array<{ cmd: ProviderSlashCommand; score: number; idx: number }> = [];
+  const skillScored: Array<{ cmd: ProviderSlashCommand; score: number; idx: number }> = [];
+
+  for (let idx = 0; idx < commands.length; idx++) {
+    const cmd = commands[idx]!;
+    if (cmd.action === "blocked") continue;
+
+    if (cmd.action === "nous_remap") {
+      // Surface remapped commands (e.g. /clear -> /new) when the user explicitly searches for them
+      if (!qLower) continue;
+      const score = scoreNativeSlashCommand(cmd, qLower);
+      if (score > 0) {
+        primaryScored.push({ cmd, score, idx });
+      }
+      continue;
+    }
+
+    if (cmd.tier === "skill") {
+      // Tier 3 skill folding: NEVER show when query is empty
+      if (!qLower) continue;
+      const score = scoreNativeSlashCommand(cmd, qLower);
+      if (score > 0) {
+        skillScored.push({ cmd, score, idx });
+      }
+      continue;
+    }
+
+    if (cmd.tier === "workflow" || cmd.tier === "info") {
+      const score = scoreNativeSlashCommand(cmd, qLower);
+      if (score > 0) {
+        primaryScored.push({ cmd, score, idx });
+      }
+    }
+  }
+
+  const tierWeight = (t: ProviderSlashCommand["tier"]) => (t === "workflow" ? 2 : t === "info" ? 1 : 0);
+  primaryScored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      tierWeight(b.cmd.tier) - tierWeight(a.cmd.tier) ||
+      a.idx - b.idx,
+  );
+  skillScored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+
+  return {
+    primary: primaryScored.map((x) => x.cmd),
+    skills: skillScored.map((x) => x.cmd),
+  };
+}
+
+export function formatNativeCommandActionBadge(cmd: ProviderSlashCommand): string {
+  switch (cmd.action) {
+    case "mode_toggle":
+      return "切模式";
+    case "immediate":
+      return "立即执行";
+    case "nous_remap":
+      return cmd.remapTarget ? `→ ${cmd.remapTarget}` : "Nous 快捷";
+    case "prompt_prefix":
+    default:
+      return "<参数>";
+  }
+}
+
+/**
+ * Combines provider-native ACP slash commands, built-in Nous slash commands, and Git-backed
+ * prompt templates into a single keyboard-navigable list for the composer `/` popover.
+ *
+ * When `nativeCommands` is provided, orders sections as:
+ * 1. `⚡ 原生指令` (`native`: Tier 1 workflow + Tier 2 info + searched remaps)
+ * 2. `🧭 Nous 快捷动作` (`command`)
+ * 3. `📄 提示词模板` (`template`)
+ * 4. `🧩 CLI 技能` (`native_skill`: Tier 3 skills, search-only)
  */
 export function buildSlashPickerEntries(params: {
   templates: readonly PromptTemplateRecord[];
   commands: ReadonlyArray<{ readonly cmd: string; readonly desc: string }>;
+  nativeCommands?: readonly ProviderSlashCommand[];
   query: string;
   includeCommands?: boolean;
 }): SlashPickerEntry[] {
   const matchedTemplates = filterPromptTemplates(params.templates, params.query);
-  const out: SlashPickerEntry[] = matchedTemplates.map((template) => ({
+  const templateEntries: SlashPickerEntry[] = matchedTemplates.map((template) => ({
     kind: "template",
     id: `tpl:${template.name}`,
     template,
   }));
 
+  const commandEntries: SlashPickerEntry[] = [];
   if (params.includeCommands !== false) {
-    const qLower = params.query.trim().toLowerCase();
+    const qLower = params.query.trim().replace(/^\//, "").toLowerCase();
     const matchedCmds = params.commands.filter((c) => {
       if (!qLower) return true;
       const slug = c.cmd.replace(/^\//, "").toLowerCase();
-      return slug.startsWith(qLower) || c.desc.toLowerCase().includes(qLower);
+      return slug.startsWith(qLower) || slug.includes(qLower) || c.desc.toLowerCase().includes(qLower);
     });
     for (const item of matchedCmds) {
-      out.push({
+      commandEntries.push({
         kind: "command",
         id: `cmd:${item.cmd}`,
         cmd: item.cmd,
@@ -90,7 +199,25 @@ export function buildSlashPickerEntries(params: {
       });
     }
   }
-  return out;
+
+  // Backward-compatible ordering when caller does not supply nativeCommands
+  if (params.nativeCommands === undefined) {
+    return [...templateEntries, ...commandEntries];
+  }
+
+  const { primary, skills } = filterNativeSlashCommands(params.nativeCommands, params.query);
+  const nativeEntries: SlashPickerEntry[] = primary.map((command) => ({
+    kind: "native",
+    id: `native:${command.name}`,
+    command,
+  }));
+  const skillEntries: SlashPickerEntry[] = skills.map((command) => ({
+    kind: "native_skill",
+    id: `skill:${command.name}`,
+    command,
+  }));
+
+  return [...nativeEntries, ...commandEntries, ...templateEntries, ...skillEntries];
 }
 
 export interface PromptTemplatePickerProps {
@@ -100,6 +227,8 @@ export interface PromptTemplatePickerProps {
   entries: readonly SlashPickerEntry[];
   activeIdx: number;
   onChangeActiveIdx: (idx: number) => void;
+  providerBadge?: string | null;
+  capabilitiesSource?: ProviderNativeCapabilitiesSource | null;
   searchQuery?: string;
   onSearchQueryChange?: (q: string) => void;
   onSelectEntry: (entry: SlashPickerEntry) => void;
@@ -113,6 +242,8 @@ export function PromptTemplatePicker({
   entries,
   activeIdx,
   onChangeActiveIdx,
+  providerBadge = null,
+  capabilitiesSource = null,
   searchQuery = "",
   onSearchQueryChange,
   onSelectEntry,
@@ -130,11 +261,11 @@ export function PromptTemplatePicker({
 
   if (!open) return null;
 
-  const templateEntries = entries
+  const nativeEntries = entries
     .map((entry, idx) => ({ entry, idx }))
     .filter(
-      (x): x is { entry: Extract<SlashPickerEntry, { kind: "template" }>; idx: number } =>
-        x.entry.kind === "template",
+      (x): x is { entry: Extract<SlashPickerEntry, { kind: "native" }>; idx: number } =>
+        x.entry.kind === "native",
     );
   const commandEntries = entries
     .map((entry, idx) => ({ entry, idx }))
@@ -142,6 +273,26 @@ export function PromptTemplatePicker({
       (x): x is { entry: Extract<SlashPickerEntry, { kind: "command" }>; idx: number } =>
         x.entry.kind === "command",
     );
+  const templateEntries = entries
+    .map((entry, idx) => ({ entry, idx }))
+    .filter(
+      (x): x is { entry: Extract<SlashPickerEntry, { kind: "template" }>; idx: number } =>
+        x.entry.kind === "template",
+    );
+  const skillEntries = entries
+    .map((entry, idx) => ({ entry, idx }))
+    .filter(
+      (x): x is { entry: Extract<SlashPickerEntry, { kind: "native_skill" }>; idx: number } =>
+        x.entry.kind === "native_skill",
+    );
+
+  // Preserve exact visual section order matching `entries` array so ArrowUp/ArrowDown never jumps
+  const sectionOrder: Array<"native" | "command" | "template" | "native_skill"> = [];
+  for (const entry of entries) {
+    if (!sectionOrder.includes(entry.kind)) {
+      sectionOrder.push(entry.kind);
+    }
+  }
 
   return (
     <div
@@ -149,13 +300,13 @@ export function PromptTemplatePicker({
       data-testid="prompt-template-picker"
       data-picker-mode={mode}
       role="listbox"
-      aria-label="提示词模板与快捷命令"
+      aria-label="原生指令、快捷动作与提示词模板"
       style={{
         position: "absolute",
         bottom: "calc(100% + 6px)",
         left: 0,
-        width: "min(440px, 100%)",
-        maxHeight: 360,
+        width: "min(460px, 100%)",
+        maxHeight: 390,
         display: "flex",
         flexDirection: "column",
         padding: 0,
@@ -229,172 +380,383 @@ export function PromptTemplatePicker({
             data-testid="prompt-template-picker-empty"
             style={{ padding: "14px 10px", textAlign: "center", fontSize: 12, color: "var(--text-muted)" }}
           >
-            未找到匹配的提示词模板
+            未找到匹配的指令或提示词模板
           </div>
         ) : (
-          <>
-            {templateEntries.length > 0 && (
-              <>
-                <div
-                  style={{
-                    padding: "3px 8px 2px",
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 5,
-                  }}
-                >
-                  <Bookmark size={11} />
-                  <span>提示词模板</span>
-                </div>
-                {templateEntries.map(({ entry, idx }) => {
-                  const tpl = entry.template;
-                  const selected = idx === activeIdx;
-                  const catLabel = PROMPT_TEMPLATE_CATEGORY_LABELS[tpl.category] ?? tpl.category;
-                  const sourceLabel = PROMPT_TEMPLATE_SOURCE_LABELS[tpl.source] ?? tpl.source;
-                  return (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      data-testid={`prompt-template-option-${tpl.name}`}
-                      className="radix-menu-item"
-                      style={{
-                        width: "100%",
-                        border: "none",
-                        background: selected ? "var(--bg-active)" : "transparent",
-                        color: selected ? "var(--accent-primary)" : "var(--text-primary)",
-                        flexDirection: "column",
-                        alignItems: "stretch",
-                        gap: 2,
-                        padding: "6px 8px",
-                        textAlign: "left",
-                      }}
-                      onMouseEnter={() => onChangeActiveIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        onSelectEntry(entry);
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <span className="mono" style={{ fontWeight: 650, fontSize: 12 }}>
-                            /{tpl.name}
-                          </span>
-                          <span
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 500,
-                              color: "var(--text-primary)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {tpl.title}
-                          </span>
-                        </span>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                          <span className="ui-badge" style={{ fontSize: 10, padding: "0 5px" }}>
-                            {catLabel}
-                          </span>
-                          <span
-                            className={`ui-badge ${tpl.source === "builtin" ? "" : "ui-badge-accent"}`}
-                            style={{ fontSize: 10, padding: "0 5px" }}
-                          >
-                            {sourceLabel}
-                          </span>
-                        </span>
-                      </div>
-                      {(tpl.description || tpl.variables.length > 0) && (
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            fontSize: 11,
-                            color: "var(--text-muted)",
-                          }}
+          sectionOrder.map((sectionKind, sectionIdx) => {
+            const hasBorderTop = sectionIdx > 0;
+            if (sectionKind === "native" && nativeEntries.length > 0) {
+              return (
+                <div key="section-native" data-testid="slash-section-native">
+                  <div
+                    style={{
+                      padding: hasBorderTop ? "5px 8px 2px" : "3px 8px 2px",
+                      marginTop: hasBorderTop ? 3 : 0,
+                      borderTop: hasBorderTop ? "1px solid var(--border-hairline)" : undefined,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 5,
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                      <Zap size={11} style={{ color: "var(--accent-primary)" }} />
+                      <span>⚡ 原生指令</span>
+                    </span>
+                    {providerBadge && (
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <span
+                          className="ui-badge mono"
+                          data-testid="slash-picker-provider-badge"
+                          style={{ fontSize: 9.5, padding: "0 5px", lineHeight: "16px" }}
                         >
+                          {providerBadge}
+                        </span>
+                        {capabilitiesSource === "fallback" && (
                           <span
+                            className="ui-badge"
+                            data-testid="slash-picker-fallback-badge"
+                            title="内置基线能力目录，节点实时探测到达后将自动刷新"
                             style={{
+                              fontSize: 9.5,
+                              padding: "0 5px",
+                              lineHeight: "16px",
+                              color: "var(--text-faint)",
+                              opacity: 0.85,
+                            }}
+                          >
+                            基线
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                  {nativeEntries.map(({ entry, idx }) => {
+                    const cmd = entry.command;
+                    const selected = idx === activeIdx;
+                    const actionBadge = formatNativeCommandActionBadge(cmd);
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-testid={`native-slash-option-${cmd.name}`}
+                        data-native-action={cmd.action}
+                        className="radix-menu-item"
+                        style={{
+                          width: "100%",
+                          border: "none",
+                          background: selected ? "var(--bg-active)" : "transparent",
+                          color: selected ? "var(--accent-primary)" : "var(--text-primary)",
+                          flexDirection: "column",
+                          alignItems: "stretch",
+                          gap: 2,
+                          padding: "6px 8px",
+                          textAlign: "left",
+                        }}
+                        onMouseEnter={() => onChangeActiveIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          onSelectEntry(entry);
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span className="mono" style={{ fontWeight: 650, fontSize: 12 }}>
+                              /{cmd.name}
+                            </span>
+                            {cmd.inputHint && (
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 10.5,
+                                  color: "var(--text-faint)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {cmd.inputHint}
+                              </span>
+                            )}
+                          </span>
+                          <span
+                            className={`ui-badge ${cmd.action === "mode_toggle" || cmd.action === "immediate" ? "ui-badge-accent" : ""}`}
+                            style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}
+                          >
+                            {actionBadge}
+                          </span>
+                        </div>
+                        {cmd.description && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
                               overflow: "hidden",
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
-                              flex: 1,
-                              minWidth: 0,
                             }}
                           >
-                            {tpl.description}
-                          </span>
-                          {tpl.variables.length > 0 && (
-                            <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>
-                              {tpl.variables.length} 变量
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </>
-            )}
-
-            {commandEntries.length > 0 && (
-              <>
-                <div
-                  style={{
-                    padding: "5px 8px 2px",
-                    marginTop: templateEntries.length > 0 ? 3 : 0,
-                    borderTop: templateEntries.length > 0 ? "1px solid var(--border-hairline)" : undefined,
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    color: "var(--text-muted)",
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 5,
-                  }}
-                >
-                  <Terminal size={11} />
-                  <span>快捷命令</span>
+                            {cmd.description}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
-                {commandEntries.map(({ entry, idx }) => {
-                  const selected = idx === activeIdx;
-                  return (
-                    <button
-                      key={entry.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      className="radix-menu-item"
-                      style={{
-                        width: "100%",
-                        border: "none",
-                        background: selected ? "var(--bg-active)" : "transparent",
-                        color: selected ? "var(--accent-primary)" : "var(--text-primary)",
-                      }}
-                      onMouseEnter={() => onChangeActiveIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        onSelectEntry(entry);
-                      }}
-                    >
-                      <span className="mono" style={{ fontWeight: 600 }}>
-                        {entry.cmd}
-                      </span>
-                      <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                        {entry.desc}
-                      </span>
-                    </button>
-                  );
-                })}
-              </>
-            )}
-          </>
+              );
+            }
+
+            if (sectionKind === "command" && commandEntries.length > 0) {
+              return (
+                <div key="section-command" data-testid="slash-section-nous">
+                  <div
+                    style={{
+                      padding: hasBorderTop ? "5px 8px 2px" : "3px 8px 2px",
+                      marginTop: hasBorderTop ? 3 : 0,
+                      borderTop: hasBorderTop ? "1px solid var(--border-hairline)" : undefined,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <Compass size={11} />
+                    <span>🧭 Nous 快捷动作</span>
+                  </div>
+                  {commandEntries.map(({ entry, idx }) => {
+                    const selected = idx === activeIdx;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-testid={`nous-slash-option-${entry.cmd.replace(/^\//, "")}`}
+                        className="radix-menu-item"
+                        style={{
+                          width: "100%",
+                          border: "none",
+                          background: selected ? "var(--bg-active)" : "transparent",
+                          color: selected ? "var(--accent-primary)" : "var(--text-primary)",
+                        }}
+                        onMouseEnter={() => onChangeActiveIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          onSelectEntry(entry);
+                        }}
+                      >
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {entry.cmd}
+                        </span>
+                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {entry.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            }
+
+            if (sectionKind === "template" && templateEntries.length > 0) {
+              return (
+                <div key="section-template" data-testid="slash-section-templates">
+                  <div
+                    style={{
+                      padding: hasBorderTop ? "5px 8px 2px" : "3px 8px 2px",
+                      marginTop: hasBorderTop ? 3 : 0,
+                      borderTop: hasBorderTop ? "1px solid var(--border-hairline)" : undefined,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <Bookmark size={11} />
+                    <span>📄 提示词模板</span>
+                  </div>
+                  {templateEntries.map(({ entry, idx }) => {
+                    const tpl = entry.template;
+                    const selected = idx === activeIdx;
+                    const catLabel = PROMPT_TEMPLATE_CATEGORY_LABELS[tpl.category] ?? tpl.category;
+                    const sourceLabel = PROMPT_TEMPLATE_SOURCE_LABELS[tpl.source] ?? tpl.source;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-testid={`prompt-template-option-${tpl.name}`}
+                        className="radix-menu-item"
+                        style={{
+                          width: "100%",
+                          border: "none",
+                          background: selected ? "var(--bg-active)" : "transparent",
+                          color: selected ? "var(--accent-primary)" : "var(--text-primary)",
+                          flexDirection: "column",
+                          alignItems: "stretch",
+                          gap: 2,
+                          padding: "6px 8px",
+                          textAlign: "left",
+                        }}
+                        onMouseEnter={() => onChangeActiveIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          onSelectEntry(entry);
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span className="mono" style={{ fontWeight: 650, fontSize: 12 }}>
+                              /{tpl.name}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 12,
+                                fontWeight: 500,
+                                color: "var(--text-primary)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {tpl.title}
+                            </span>
+                          </span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                            <span className="ui-badge" style={{ fontSize: 10, padding: "0 5px" }}>
+                              {catLabel}
+                            </span>
+                            <span
+                              className={`ui-badge ${tpl.source === "builtin" ? "" : "ui-badge-accent"}`}
+                              style={{ fontSize: 10, padding: "0 5px" }}
+                            >
+                              {sourceLabel}
+                            </span>
+                          </span>
+                        </div>
+                        {(tpl.description || tpl.variables.length > 0) && (
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                flex: 1,
+                                minWidth: 0,
+                              }}
+                            >
+                              {tpl.description}
+                            </span>
+                            {tpl.variables.length > 0 && (
+                              <span className="mono" style={{ fontSize: 10, color: "var(--text-faint)", flexShrink: 0 }}>
+                                {tpl.variables.length} 变量
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            }
+
+            if (sectionKind === "native_skill" && skillEntries.length > 0) {
+              return (
+                <div key="section-skill" data-testid="slash-section-cli-skills">
+                  <div
+                    style={{
+                      padding: hasBorderTop ? "5px 8px 2px" : "3px 8px 2px",
+                      marginTop: hasBorderTop ? 3 : 0,
+                      borderTop: hasBorderTop ? "1px solid var(--border-hairline)" : undefined,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      color: "var(--text-muted)",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <Puzzle size={11} />
+                    <span>🧩 CLI 技能</span>
+                  </div>
+                  {skillEntries.map(({ entry, idx }) => {
+                    const cmd = entry.command;
+                    const selected = idx === activeIdx;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        data-testid={`native-skill-option-${cmd.name}`}
+                        className="radix-menu-item"
+                        style={{
+                          width: "100%",
+                          border: "none",
+                          background: selected ? "var(--bg-active)" : "transparent",
+                          color: selected ? "var(--accent-primary)" : "var(--text-primary)",
+                          flexDirection: "column",
+                          alignItems: "stretch",
+                          gap: 2,
+                          padding: "6px 8px",
+                          textAlign: "left",
+                        }}
+                        onMouseEnter={() => onChangeActiveIdx(idx)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          onSelectEntry(entry);
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span className="mono" style={{ fontWeight: 650, fontSize: 12 }}>
+                            /{cmd.name}
+                          </span>
+                          <span className="ui-badge" style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}>
+                            &lt;参数&gt;
+                          </span>
+                        </div>
+                        {cmd.description && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {cmd.description}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            }
+
+            return null;
+          })
         )}
       </div>
 
@@ -411,7 +773,7 @@ export function PromptTemplatePicker({
           color: "var(--text-muted)",
         }}
       >
-        <span className="mono">↑↓ 选择 · ↵ 插入 · Esc 关闭</span>
+        <span className="mono">↑↓ 选择 · ↵ 执行/插入 · Esc 关闭</span>
         <button
           type="button"
           data-testid="open-template-manager-btn"

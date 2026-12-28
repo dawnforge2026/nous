@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Compass,
   EyeOff,
   FileCode2,
   Film,
@@ -44,9 +45,21 @@ import {
   type BotSummary,
   type NodeSummary,
   type PermissionCapability,
+  type ProviderExtraConfigOption,
+  type ProviderMode,
+  type ProviderNativeCapabilitiesSnapshot,
+  type ProviderSlashCommand,
+  type SessionNativeGoalState,
   type SessionSummary,
   type WorkstreamSummary,
 } from "../../lib/api.js";
+import {
+  formatProviderShortBadge,
+  getCustomWorkflowModes,
+  hasActiveExtraConfigOption,
+  resolveCurrentProviderMode,
+  resolveEffortChoices,
+} from "./useSessionNativeCapabilities.js";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import {
   formatSendShortcutLabels,
@@ -369,8 +382,39 @@ export interface ConversationComposerProps {
   onOpenTemplateManager?: () => void;
   /** When non-empty (unrevealed Blind Mode race), strictly masks model/effort picker with a locked blind alias badge. */
   blindRaceAlias?: string | null;
+  /** Live ACP provider-native capabilities snapshot (commands, modes, extraConfigOptions, compact, goalState). */
+  nativeCapabilities?: ProviderNativeCapabilitiesSnapshot | null;
+  /** Active highlighted native slash prefix chip (`[ ⚡ /goal ]`) prepended on submit. */
+  activeNativeCommand?: ProviderSlashCommand | null;
+  onChangeActiveNativeCommand?: (cmd: ProviderSlashCommand | null) => void;
+  /** True while native `/compact` is actively running. */
+  compacting?: boolean;
+  /** Active/paused provider-native `/goal` state banner. */
+  goalState?: SessionNativeGoalState | null;
+  switchingMode?: boolean;
+  switchingConfigId?: string | null;
+  onSetMode?: (modeId: string) => void | Promise<void>;
+  onTogglePlanMode?: (preferredTargetModeId?: string | null) => void | Promise<void>;
+  onSetConfigOption?: (configId: string, value: string) => void | Promise<void>;
+  onTriggerCompact?: () => void | Promise<void>;
+  onSendImmediateCommand?: (rawCommand: string) => void | Promise<void>;
+  onOpenRenameTitle?: () => void;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
+}
+
+/**
+ * Pure serializer prepending an active native command prefix chip (e.g. `/goal`)
+ * to composer text so the backend always receives `/cmd <args>` cleanly in `prompt[0]`.
+ */
+export function serializePromptWithNativePrefix(
+  activeNativeCommand: Pick<ProviderSlashCommand, "name"> | null | undefined,
+  rawText: string,
+): string {
+  const cleanText = rawText.trim();
+  if (!activeNativeCommand?.name?.trim()) return cleanText;
+  const cmdName = activeNativeCommand.name.trim().replace(/^\//, "");
+  return cleanText ? `/${cmdName} ${cleanText}` : `/${cmdName}`;
 }
 
 export function ConversationComposer({
@@ -417,12 +461,81 @@ export function ConversationComposer({
   promptTemplates,
   onOpenTemplateManager,
   blindRaceAlias = null,
+  nativeCapabilities = null,
+  activeNativeCommand,
+  onChangeActiveNativeCommand,
+  compacting = false,
+  goalState = null,
+  switchingMode = false,
+  switchingConfigId = null,
+  onSetMode,
+  onTogglePlanMode,
+  onSetConfigOption,
+  onTriggerCompact,
+  onSendImmediateCommand,
+  onOpenRenameTitle,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
   const composerIme = useImeCompositionGuard();
   const [localSendShortcut, setLocalSendShortcut] = useState<ComposerSendShortcut>(() =>
     loadComposerSendShortcut(),
+  );
+  const [localActiveNativeCommand, setLocalActiveNativeCommand] =
+    useState<ProviderSlashCommand | null>(null);
+  const [modelMenuOpen, setModelMenuOpen] = useState<boolean>(false);
+  const resolvedActiveNativeCommand =
+    activeNativeCommand !== undefined ? activeNativeCommand : localActiveNativeCommand;
+  const setResolvedActiveNativeCommand = (cmd: ProviderSlashCommand | null) => {
+    if (onChangeActiveNativeCommand) {
+      onChangeActiveNativeCommand(cmd);
+    } else {
+      setLocalActiveNativeCommand(cmd);
+    }
+  };
+
+  const nativeCommands = nativeCapabilities?.availableCommands ?? [];
+  const availableModes = nativeCapabilities?.availableModes ?? [];
+  const currentMode = useMemo(
+    () =>
+      resolveCurrentProviderMode(
+        availableModes,
+        session.currentModeId ?? nativeCapabilities?.currentModeId ?? null,
+      ),
+    [availableModes, session.currentModeId, nativeCapabilities?.currentModeId],
+  );
+  const isPlanMode = currentMode?.semantic === "plan";
+  const hasPlanMode = useMemo(
+    () => availableModes.some((m) => m.semantic === "plan" || m.id.toLowerCase() === "plan"),
+    [availableModes],
+  );
+  const customWorkflowModes = useMemo(
+    () => getCustomWorkflowModes(availableModes),
+    [availableModes],
+  );
+  const activeCustomMode = useMemo(
+    () => (currentMode?.semantic === "custom" ? currentMode : null),
+    [currentMode],
+  );
+  const defaultFallbackModeId = useMemo(
+    () =>
+      availableModes.find((m) => m.semantic === "default")?.id ??
+      availableModes.find((m) => !m.requiresWritePermission && m.semantic !== "plan" && m.semantic !== "custom")?.id ??
+      "default",
+    [availableModes],
+  );
+  const extraConfigOptions = nativeCapabilities?.extraConfigOptions ?? [];
+  const activeExtraConfigBadge = useMemo(
+    () => hasActiveExtraConfigOption(extraConfigOptions),
+    [extraConfigOptions],
+  );
+  const effortChoices = useMemo(
+    () => resolveEffortChoices(session.provider, session.effort),
+    [session.provider, session.effort],
+  );
+  const providerShortBadge = useMemo(
+    () => formatProviderShortBadge(nativeCapabilities?.provider || session.provider),
+    [nativeCapabilities?.provider, session.provider],
   );
   const activeSendShortcut = sendShortcut ?? localSendShortcut;
   const activeSendShortcutRef = useRef<ComposerSendShortcut>(activeSendShortcut);
@@ -533,12 +646,20 @@ export function ConversationComposer({
       return buildSlashPickerEntries({
         templates: resolvedPromptTemplates,
         commands: matchedSlashCommands,
+        nativeCommands,
         query: activeSlashQuery,
         includeCommands: true,
       });
     }
     return [] as SlashPickerEntry[];
-  }, [templatePopoverOpen, templatePopoverQuery, activeSlashQuery, resolvedPromptTemplates, matchedSlashCommands]);
+  }, [
+    templatePopoverOpen,
+    templatePopoverQuery,
+    activeSlashQuery,
+    resolvedPromptTemplates,
+    matchedSlashCommands,
+    nativeCommands,
+  ]);
 
   const showUnifiedSlashPicker =
     templatePopoverOpen || (activeSlashQuery !== null && slashPickerEntries.length > 0);
@@ -582,6 +703,45 @@ export function ConversationComposer({
     if (entry.kind === "command") {
       executeSlashCommand(entry.cmd);
       textareaRef.current?.focus();
+      return;
+    }
+    if (entry.kind === "native" || entry.kind === "native_skill") {
+      const cmd = entry.command;
+      setPromptProgrammatically("");
+      if (cmd.action === "mode_toggle") {
+        if (onTogglePlanMode) {
+          void onTogglePlanMode(cmd.targetModeId);
+        } else if (cmd.targetModeId && onSetMode) {
+          void onSetMode(cmd.targetModeId);
+        }
+        textareaRef.current?.focus();
+        return;
+      }
+      if (cmd.action === "immediate") {
+        const lowerName = cmd.name.trim().toLowerCase();
+        if (lowerName === "compact" || cmd.semanticTags.includes("compact")) {
+          void onTriggerCompact?.();
+        } else {
+          void onSendImmediateCommand?.(`/${cmd.name.trim().replace(/^\//, "")}`);
+        }
+        textareaRef.current?.focus();
+        return;
+      }
+      if (cmd.action === "nous_remap") {
+        const target = (cmd.remapTarget ?? "").trim().toLowerCase();
+        if (target === "/model" || target === "/effort") {
+          setModelMenuOpen(true);
+        } else if (target === "/rename") {
+          onOpenRenameTitle?.();
+        } else if (target) {
+          executeSlashCommand(target);
+        }
+        textareaRef.current?.focus();
+        return;
+      }
+      // action === "prompt_prefix" (and Tier 3 skills): insert highlighted removable chip, never auto-submit!
+      setResolvedActiveNativeCommand(cmd);
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
       return;
     }
     const tpl = entry.template;
@@ -769,13 +929,15 @@ export function ConversationComposer({
   return (
     <div className="nous-composer-container" style={{ padding: "6px 16px 14px", flexShrink: 0 }}>
       <div className="nous-composer-inner">
-        {/* Unified Slash Prompt Templates & Slash Commands Picker (P1-08 + Git-Backed Templates) */}
+        {/* Unified 3-Section Slash Picker: Native Commands + Nous Actions + Prompt Templates (+ Search-only CLI Skills) */}
         <PromptTemplatePicker
           open={showUnifiedSlashPicker}
           mode={templatePopoverOpen ? "popover" : "slash"}
           entries={slashPickerEntries}
           activeIdx={slashActiveIdx}
           onChangeActiveIdx={setSlashActiveIdx}
+          providerBadge={providerShortBadge}
+          capabilitiesSource={nativeCapabilities?.source ?? null}
           searchQuery={templatePopoverQuery}
           onSearchQueryChange={setTemplatePopoverQuery}
           onSelectEntry={handleSelectSlashEntry}
@@ -911,10 +1073,102 @@ export function ConversationComposer({
           </div>
         )}
 
+        {/* Plan Mode / Compaction / Active Goal Slim Status Banners directly above Composer card */}
+        {!rollbackEdit && compacting && (
+          <div
+            data-testid="composer-compacting-banner"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "6px 12px",
+              borderRadius: "14px 14px 0 0",
+              border: "1px solid color-mix(in srgb, var(--accent-primary) 42%, var(--border-strong))",
+              borderBottom: "none",
+              background: "color-mix(in srgb, var(--accent-primary) 8%, var(--bg-surface))",
+              fontSize: 12,
+              color: "var(--text-primary)",
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 550 }}>
+              <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+              <span>🗜️ 底层正在原地压缩上下文…</span>
+            </span>
+          </div>
+        )}
+
+        {!rollbackEdit && !compacting && goalState && (
+          <div
+            data-testid="composer-goal-banner"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "6px 12px",
+              borderRadius: "14px 14px 0 0",
+              border: "1px solid color-mix(in srgb, var(--accent-teal) 45%, var(--border-strong))",
+              borderBottom: "none",
+              background: "color-mix(in srgb, var(--accent-teal) 9%, var(--bg-surface))",
+              fontSize: 12,
+              color: "var(--text-primary)",
+            }}
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 550 }}>
+              🎯 Goal {goalState.status.toLowerCase() === "paused" ? "已暂停" : "运行中"}：{goalState.objective}
+            </span>
+            {typeof goalState.tokensUsed === "number" && typeof goalState.tokenBudget === "number" && goalState.tokenBudget > 0 && (
+              <span className="ui-badge mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                {Math.round(goalState.tokensUsed / 1000)}K / {Math.round(goalState.tokenBudget / 1000)}K
+              </span>
+            )}
+          </div>
+        )}
+
+        {!rollbackEdit && !compacting && !goalState && isPlanMode && (
+          <div
+            data-testid="composer-plan-mode-banner"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "6px 12px",
+              borderRadius: "14px 14px 0 0",
+              border: "1px solid color-mix(in srgb, var(--accent-primary) 58%, var(--border-strong))",
+              borderBottom: "none",
+              background: "color-mix(in srgb, var(--accent-primary) 9%, var(--bg-surface))",
+              fontSize: 12,
+              color: "var(--text-primary)",
+            }}
+          >
+            <span style={{ fontWeight: 550 }}>
+              📐 Plan 模式已开启：先输出完整方案，不直接修改文件
+            </span>
+            <button
+              type="button"
+              data-testid="composer-exit-plan-btn"
+              className="ui-btn ui-btn-xs"
+              disabled={switchingMode}
+              onClick={() => void onTogglePlanMode?.()}
+              title="退出 Plan 模式并恢复默认模式 (Shift+Tab)"
+              style={{ flexShrink: 0 }}
+            >
+              <span>退出 Plan</span>
+            </button>
+          </div>
+        )}
+
         <div
           className="nous-composer-card"
           data-testid="composer-card"
           data-rollback-edit={isRollbackEdit ? "true" : "false"}
+          data-plan-mode={isPlanMode ? "true" : "false"}
+          data-has-top-banner={
+            isRollbackEdit || compacting || Boolean(goalState) || isPlanMode ? "true" : "false"
+          }
           data-send-shortcut={activeSendShortcut}
         >
           {/* Attachment Strip: 68x68 Image Cards + 116x68 Video Preview Cards + Compact File Chips */}
@@ -1281,6 +1535,32 @@ export function ConversationComposer({
             </div>
           )}
 
+          {/* Highlighted Removable Native Command Prefix Chip + Uncontrolled Textarea */}
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 7, minWidth: 0 }}>
+            {resolvedActiveNativeCommand && (
+              <span
+                className="nous-composer-native-cmd-chip mono"
+                data-testid="composer-native-command-chip"
+                data-command-name={resolvedActiveNativeCommand.name}
+                title={resolvedActiveNativeCommand.description || `/${resolvedActiveNativeCommand.name}`}
+              >
+                <span>⚡ /{resolvedActiveNativeCommand.name}</span>
+                <button
+                  type="button"
+                  className="nous-composer-native-cmd-chip-dismiss"
+                  data-testid="composer-native-command-chip-dismiss"
+                  aria-label={`移除指令 /${resolvedActiveNativeCommand.name}`}
+                  title="移除前缀指令（空输入框按 Backspace 亦可删除）"
+                  onClick={() => {
+                    setResolvedActiveNativeCommand(null);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            )}
+
           {/* Uncontrolled textarea keeps native macOS WKWebView Cmd+Z undo stack intact (P1-02) */}
           <textarea
             ref={textareaRef}
@@ -1299,6 +1579,41 @@ export function ConversationComposer({
             {...composerIme.compositionProps}
             onKeyDown={(e) => {
               if (composerIme.isImeEnterOrComposing(e)) return;
+
+              // Shift+Tab cycles cleanly between default <-> plan mode when provider supports Plan mode
+              if (
+                e.key === "Tab" &&
+                e.shiftKey &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.altKey &&
+                !isViewingOlderSegment &&
+                hasPlanMode &&
+                onTogglePlanMode
+              ) {
+                e.preventDefault();
+                void onTogglePlanMode();
+                return;
+              }
+
+              // Single Backspace at caret 0 removes active native prefix chip cleanly
+              if (
+                e.key === "Backspace" &&
+                resolvedActiveNativeCommand &&
+                !e.metaKey &&
+                !e.ctrlKey &&
+                !e.altKey &&
+                !e.shiftKey
+              ) {
+                const el = textareaRef.current;
+                const selStart = el?.selectionStart ?? 0;
+                const selEnd = el?.selectionEnd ?? 0;
+                if (selStart === 0 && selEnd === 0) {
+                  e.preventDefault();
+                  setResolvedActiveNativeCommand(null);
+                  return;
+                }
+              }
 
               // Empty-composer ArrowUp quick-edits the latest user turn (Slack / Discord muscle memory)
               const currentValue = textareaRef.current?.value ?? prompt;
@@ -1389,16 +1704,22 @@ export function ConversationComposer({
             placeholder={
               isViewingOlderSegment
                 ? "当前为只读历史分段，请点击上方「回到最新段」继续对话..."
-                : rollbackEdit
-                  ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消）...`
-                  : session.status === "awaiting_approval"
-                    ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
-                    : isRunning
-                      ? `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 可直接中途插话纠偏 (Live Steer)...`
-                      : `输入指令、@ 引用上下文或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
+                : resolvedActiveNativeCommand
+                  ? resolvedActiveNativeCommand.inputHint
+                    ? `${resolvedActiveNativeCommand.inputHint}（${shortcutLabels.hintText}）`
+                    : `输入 /${resolvedActiveNativeCommand.name} 参数或目标说明（${shortcutLabels.hintText}）...`
+                  : rollbackEdit
+                    ? `编辑第 ${rollbackEdit.turnIndex} 轮指令 · 支持删改附件、粘贴截图或拖拽文件（${shortcutLabels.hintText}，Esc 取消）...`
+                    : session.status === "awaiting_approval"
+                      ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
+                      : isRunning
+                        ? `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 可直接中途插话纠偏 (Live Steer)...`
+                        : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
             }
             style={{
               width: "100%",
+              flex: 1,
+              minWidth: 0,
               display: "block",
               boxSizing: "border-box",
               padding: 0,
@@ -1415,6 +1736,7 @@ export function ConversationComposer({
               maxHeight: COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
             }}
           />
+          </div>
 
           {/* Decluttered 3-Group Bottom Toolbar: Left controls | Middle context chip | Right send/stop */}
           <div className="nous-composer-toolbar">
@@ -1500,20 +1822,29 @@ export function ConversationComposer({
                   <span>盲测中 · {blindRaceAlias}</span>
                 </span>
               ) : (
-              <DropdownMenu.Root>
+              <DropdownMenu.Root open={modelMenuOpen} onOpenChange={setModelMenuOpen}>
                 <DropdownMenu.Trigger asChild>
                   <button
                     type="button"
                     data-testid="composer-model-effort-trigger"
                     className="ui-btn ui-btn-ghost ui-btn-xs mono"
                     title={`热切换模型与推理强度 (${session.model} · ${session.effort})`}
-                    style={{ minWidth: 0, maxWidth: 220, gap: 4 }}
+                    style={{ minWidth: 0, maxWidth: 230, gap: 4 }}
                   >
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {session.model}
                     </span>
                     <span style={{ color: "var(--text-faint)", flexShrink: 0 }}>·</span>
                     <span style={{ color: "var(--text-muted)", flexShrink: 0 }}>{session.effort}</span>
+                    {activeExtraConfigBadge && (
+                      <span
+                        data-testid="composer-extra-config-active-badge"
+                        title="已开启 Provider 扩展配置项"
+                        style={{ color: "var(--accent-primary)", flexShrink: 0, fontSize: 10.5 }}
+                      >
+                        ⚡
+                      </span>
+                    )}
                     <ChevronDown size={11} style={{ flexShrink: 0 }} />
                   </button>
                 </DropdownMenu.Trigger>
@@ -1523,16 +1854,17 @@ export function ConversationComposer({
                     side="top"
                     align="start"
                     sideOffset={6}
-                    style={{ maxHeight: 380, overflowY: "auto", minWidth: 268 }}
+                    style={{ maxHeight: 420, overflowY: "auto", minWidth: 284 }}
                   >
                     <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
                       推理强度 (Effort)
                     </div>
                     <div className="nous-composer-effort-grid">
-                      {(["low", "medium", "high", "xhigh"] as const).map((eff) => (
+                      {effortChoices.map((eff) => (
                         <button
                           key={eff}
                           type="button"
+                          data-testid={`composer-effort-btn-${eff}`}
                           className="nous-composer-effort-btn"
                           data-active={eff === session.effort ? "true" : "false"}
                           onClick={() => void onSwitchModel(session.model, eff)}
@@ -1541,6 +1873,70 @@ export function ConversationComposer({
                         </button>
                       ))}
                     </div>
+
+                    {extraConfigOptions.length > 0 && (
+                      <div
+                        data-testid="composer-extra-config-section"
+                        style={{
+                          paddingTop: 4,
+                          borderTop: "1px solid var(--border-hairline)",
+                        }}
+                      >
+                        {extraConfigOptions.map((opt) => (
+                          <div key={opt.id} data-testid={`composer-extra-config-row-${opt.id}`}>
+                            <div
+                              style={{
+                                padding: "4px 8px 2px",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                color: "var(--text-muted)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 6,
+                              }}
+                              title={opt.description ?? undefined}
+                            >
+                              <span>{opt.name}</span>
+                              {opt.description && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 400,
+                                    color: "var(--text-faint)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    maxWidth: 160,
+                                  }}
+                                >
+                                  {opt.description}
+                                </span>
+                              )}
+                            </div>
+                            <div className="nous-composer-extra-config-grid">
+                              {opt.options.map((choice) => {
+                                const isActive = choice.value === opt.currentValue;
+                                return (
+                                  <button
+                                    key={choice.value}
+                                    type="button"
+                                    disabled={switchingConfigId === opt.id}
+                                    data-testid={`composer-extra-config-${opt.id}-${choice.value}`}
+                                    data-active={isActive ? "true" : "false"}
+                                    className="nous-composer-extra-config-btn"
+                                    title={choice.description ?? choice.name}
+                                    onClick={() => void onSetConfigOption?.(opt.id, choice.value)}
+                                  >
+                                    {choice.name}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     <div
                       style={{
@@ -1619,6 +2015,130 @@ export function ConversationComposer({
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
+              )}
+
+              {/* Group 1b-2: Pure Plan Workflow Toggle Pill (permission-shadowed CLI modes never shown alongside L0/L1/L2) */}
+              {hasPlanMode && (
+                <button
+                  type="button"
+                  data-testid="composer-plan-toggle"
+                  data-active={isPlanMode ? "true" : "false"}
+                  aria-pressed={isPlanMode}
+                  disabled={switchingMode || isViewingOlderSegment}
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  title="规划模式：先出方案不直接改文件 (Shift+Tab)"
+                  onClick={() => void onTogglePlanMode?.()}
+                  style={{
+                    flexShrink: 0,
+                    gap: 4,
+                    ...(isPlanMode
+                      ? {
+                          color: "var(--accent-primary)",
+                          background: "color-mix(in srgb, var(--accent-primary) 12%, var(--bg-subtle))",
+                          borderColor: "color-mix(in srgb, var(--accent-primary) 42%, transparent)",
+                        }
+                      : {}),
+                  }}
+                >
+                  <Compass size={12} style={{ flexShrink: 0 }} />
+                  <span>{isPlanMode ? "Plan 已开" : "Plan"}</span>
+                </button>
+              )}
+
+              {/* Optional secondary dropdown ONLY when provider advertises orthogonal custom workflow modes */}
+              {customWorkflowModes.length > 0 && (
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger asChild>
+                    <button
+                      type="button"
+                      data-testid="composer-custom-mode-trigger"
+                      data-mode-id={activeCustomMode?.id ?? ""}
+                      disabled={switchingMode || isViewingOlderSegment}
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      title={
+                        activeCustomMode
+                          ? `自定义工作流模式：${activeCustomMode.name}`
+                          : `切换 ${providerShortBadge} 自定义工作流模式`
+                      }
+                      style={{
+                        flexShrink: 0,
+                        gap: 4,
+                        ...(activeCustomMode ? { color: "var(--accent-primary)" } : {}),
+                      }}
+                    >
+                      <span>{activeCustomMode?.name ?? "工作流"}</span>
+                      <ChevronDown size={11} />
+                    </button>
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Portal>
+                    <DropdownMenu.Content
+                      className="radix-menu"
+                      data-testid="composer-custom-mode-menu"
+                      side="top"
+                      align="start"
+                      sideOffset={6}
+                      style={{ minWidth: 220 }}
+                    >
+                      <div style={{ padding: "4px 8px 2px", fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                        自定义工作流模式 ({providerShortBadge})
+                      </div>
+                      {customWorkflowModes.map((m) => {
+                        const isSelected = activeCustomMode?.id === m.id;
+                        const blockedByL0 = permissionLevel === "L0" && m.requiresWritePermission;
+                        return (
+                          <DropdownMenu.Item
+                            key={m.id}
+                            disabled={blockedByL0}
+                            data-testid={`composer-custom-mode-option-${m.id}`}
+                            data-blocked-l0={blockedByL0 ? "true" : "false"}
+                            className="radix-menu-item"
+                            style={{
+                              alignItems: "flex-start",
+                              gap: 8,
+                              ...(blockedByL0 ? { opacity: 0.45, cursor: "not-allowed" } : {}),
+                            }}
+                            onSelect={() => {
+                              if (!blockedByL0 && !isSelected) {
+                                void onSetMode?.(m.id);
+                              }
+                            }}
+                          >
+                            <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0, flex: 1 }}>
+                              <span style={{ fontWeight: isSelected ? 600 : 500, fontSize: 12 }}>
+                                {m.name}
+                              </span>
+                              {blockedByL0 ? (
+                                <span style={{ fontSize: 10.5, color: "var(--status-warn)" }}>
+                                  受 L0 只读策略限制
+                                </span>
+                              ) : m.description ? (
+                                <span style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
+                                  {m.description}
+                                </span>
+                              ) : null}
+                            </span>
+                            {isSelected && <Check size={12} color="var(--accent-primary)" style={{ marginTop: 2, flexShrink: 0 }} />}
+                          </DropdownMenu.Item>
+                        );
+                      })}
+                      {activeCustomMode && (
+                        <DropdownMenu.Item
+                          data-testid="composer-custom-mode-exit"
+                          className="radix-menu-item"
+                          style={{
+                            marginTop: 4,
+                            borderTop: "1px solid var(--border-hairline)",
+                            color: "var(--text-muted)",
+                            fontSize: 11.5,
+                          }}
+                          onSelect={() => void onSetMode?.(defaultFallbackModeId)}
+                        >
+                          <span>退出 {activeCustomMode.name} 模式</span>
+                        </DropdownMenu.Item>
+                      )}
+                    </DropdownMenu.Content>
+                  </DropdownMenu.Portal>
+                </DropdownMenu.Root>
               )}
 
               {/* Group 1c: Clear Shield Permission Pill */}
@@ -1720,7 +2240,7 @@ export function ConversationComposer({
                   isViewingOlderSegment ||
                   sending ||
                   (isRollbackEdit && (isRunning || rollingBackTurn !== null)) ||
-                  (!prompt.trim() && attachments.length === 0)
+                  (!prompt.trim() && !resolvedActiveNativeCommand && attachments.length === 0)
                 }
                 onClick={() => void onSendOrSteer()}
                 title={

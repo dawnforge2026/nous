@@ -438,7 +438,11 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
-  if (kind === "provider_health_updated" || kind === "session_metrics_updated") {
+  if (
+    kind === "provider_health_updated" ||
+    kind === "session_metrics_updated" ||
+    kind === "session_native_meta"
+  ) {
     return {
       scopes: [],
       incrementEventTick: false,

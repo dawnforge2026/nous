@@ -105,6 +105,9 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
+    public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
+    public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
+    public private(set) var compactingSessionIds: Set<String> = []
     /// Reusable Bark push template stored securely in Keychain across Hubs.
     public private(set) var savedBarkTemplate: SavedBarkTemplate?
     /// Queued cold-launch deep link route replayed once `connectActiveHub()` finishes.
@@ -2423,6 +2426,22 @@ public final class MultiHubStore: SyncEngineDelegate {
     }
 
     public func syncEngineDidReceiveDurableEvent(_ event: SessionEvent) {
+        if event.kind == "acp_extension",
+           event.payload["kind"]?.stringValue == "compaction_update" {
+            let status = (event.payload["status"]?.stringValue ?? "").lowercased()
+            if status == "in_progress" || status == "started" || status == "running" {
+                compactingSessionIds.insert(event.sessionId)
+            } else if status == "completed" || status == "done" || status == "failed" || status == "error" {
+                compactingSessionIds.remove(event.sessionId)
+                if (status == "completed" || status == "done"),
+                   let tokensAfter = event.payload["tokensAfter"]?.intValue,
+                   tokensAfter >= 0,
+                   let idx = snapshot.sessions.firstIndex(where: { $0.id == event.sessionId }) {
+                    snapshot.sessions[idx].lastTurnContextTokens = tokensAfter
+                }
+            }
+        }
+
         // Evaluate alerts across ALL sessions BEFORE filtering by `selectedSessionId`
         if let hubId = activeHub?.id, !isShowcaseMode {
             if let alert = alertTracker.ingestDurableEvent(
@@ -2499,6 +2518,172 @@ public final class MultiHubStore: SyncEngineDelegate {
         Task { [weak self] in
             guard let self, let jobs = try? await engine.fetchCronJobs() else { return }
             self.cronJobs = jobs
+        }
+    }
+
+    public func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {
+        if let nodeId = update.nodeId, !nodeId.isEmpty {
+            let pKey = Self.nativeProviderCacheKey(nodeId: nodeId, provider: update.provider)
+            if let existing = nativeCapabilitiesByProviderKey[pKey] {
+                nativeCapabilitiesByProviderKey[pKey] = existing.merged(with: update.snapshot)
+            } else {
+                nativeCapabilitiesByProviderKey[pKey] = update.snapshot
+            }
+        }
+        if let sid = update.sessionId, !sid.isEmpty {
+            if let existing = nativeCapabilitiesBySessionId[sid] {
+                nativeCapabilitiesBySessionId[sid] = existing.merged(with: update.snapshot)
+            } else {
+                nativeCapabilitiesBySessionId[sid] = update.snapshot
+            }
+            if let modeId = update.snapshot.currentModeId,
+               let idx = snapshot.sessions.firstIndex(where: { $0.id == sid }) {
+                snapshot.sessions[idx].currentModeId = modeId
+            }
+        }
+    }
+
+    // MARK: - Provider-Native Capabilities (Slash Commands, Modes, Extra ConfigOptions & Compact)
+
+    public static func nativeProviderCacheKey(nodeId: String, provider: String) -> String {
+        "\(nodeId.trimmingCharacters(in: .whitespacesAndNewlines))\u{0}\(provider.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    public func nativeCapabilities(for session: SessionSummary) -> ProviderNativeCapabilitiesSnapshot? {
+        let pKey = Self.nativeProviderCacheKey(nodeId: session.nodeId, provider: session.provider)
+        let base = nativeCapabilitiesByProviderKey[pKey]
+        let sessSnap = nativeCapabilitiesBySessionId[session.id]
+        let merged: ProviderNativeCapabilitiesSnapshot?
+        if let b = base, let s = sessSnap {
+            merged = b.merged(with: s)
+        } else {
+            merged = sessSnap ?? base
+        }
+        guard var resolved = merged else { return nil }
+        if let persistedMode = session.currentModeId, !persistedMode.isEmpty {
+            resolved.currentModeId = persistedMode
+        }
+        if let persistedExtra = session.extraConfigOptions, !persistedExtra.isEmpty {
+            resolved.extraConfigOptions = resolved.extraConfigOptions.map { opt in
+                guard let val = persistedExtra[opt.id] else { return opt }
+                var copy = opt
+                copy.currentValue = val
+                return copy
+            }
+        }
+        return resolved
+    }
+
+    @discardableResult
+    public func fetchSessionNativeCapabilities(sessionId: String) async -> ProviderNativeCapabilitiesSnapshot? {
+        if isShowcaseMode {
+            return nativeCapabilitiesBySessionId[sessionId]
+        }
+        guard let engine = activeEngine else { return nativeCapabilitiesBySessionId[sessionId] }
+        do {
+            let snap = try await engine.fetchSessionNativeCapabilities(sessionId: sessionId)
+            nativeCapabilitiesBySessionId[sessionId] = snap
+            if let sess = snapshot.sessions.first(where: { $0.id == sessionId }) {
+                let pKey = Self.nativeProviderCacheKey(nodeId: sess.nodeId, provider: snap.provider.isEmpty ? sess.provider : snap.provider)
+                nativeCapabilitiesByProviderKey[pKey] = snap
+            }
+            return snap
+        } catch {
+            return nativeCapabilitiesBySessionId[sessionId]
+        }
+    }
+
+    @discardableResult
+    public func setSessionMode(sessionId: String, modeId: String) async -> Bool {
+        if isShowcaseMode {
+            if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                snapshot.sessions[idx].currentModeId = modeId
+            }
+            if var snap = nativeCapabilitiesBySessionId[sessionId] {
+                snap.currentModeId = modeId
+                nativeCapabilitiesBySessionId[sessionId] = snap
+            }
+            return true
+        }
+        guard let engine = activeEngine else {
+            lastErrorMessage = "Hub is offline"
+            return false
+        }
+        do {
+            let res = try await engine.setSessionMode(sessionId: sessionId, modeId: modeId)
+            if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                snapshot.sessions[idx].currentModeId = res.currentModeId
+            }
+            if let snap = res.snapshot {
+                nativeCapabilitiesBySessionId[sessionId] = snap
+            }
+            lastErrorMessage = nil
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func setSessionConfigOption(sessionId: String, configId: String, value: String) async -> Bool {
+        if isShowcaseMode {
+            if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                var extra = snapshot.sessions[idx].extraConfigOptions ?? [:]
+                extra[configId] = value
+                snapshot.sessions[idx].extraConfigOptions = extra
+            }
+            if var snap = nativeCapabilitiesBySessionId[sessionId] {
+                snap.extraConfigOptions = snap.extraConfigOptions.map { opt in
+                    guard opt.id == configId else { return opt }
+                    var copy = opt
+                    copy.currentValue = value
+                    return copy
+                }
+                nativeCapabilitiesBySessionId[sessionId] = snap
+            }
+            return true
+        }
+        guard let engine = activeEngine else {
+            lastErrorMessage = "Hub is offline"
+            return false
+        }
+        do {
+            let res = try await engine.setSessionConfigOption(sessionId: sessionId, configId: configId, value: value)
+            if let idx = snapshot.sessions.firstIndex(where: { $0.id == sessionId }) {
+                var extra = snapshot.sessions[idx].extraConfigOptions ?? [:]
+                extra[res.configId] = res.value
+                snapshot.sessions[idx].extraConfigOptions = extra
+            }
+            if let snap = res.snapshot {
+                nativeCapabilitiesBySessionId[sessionId] = snap
+            }
+            lastErrorMessage = nil
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func triggerSessionCompact(sessionId: String) async -> Bool {
+        if isShowcaseMode {
+            return true
+        }
+        guard let engine = activeEngine else {
+            lastErrorMessage = "Hub is offline"
+            return false
+        }
+        compactingSessionIds.insert(sessionId)
+        do {
+            _ = try await engine.triggerSessionCompact(sessionId: sessionId)
+            lastErrorMessage = nil
+            return true
+        } catch {
+            compactingSessionIds.remove(sessionId)
+            lastErrorMessage = error.localizedDescription
+            return false
         }
     }
 

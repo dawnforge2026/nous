@@ -1323,10 +1323,14 @@ export function useConversationStream({
     );
     const liveMatches = hasLiveStep ? liveStepUsage!.currentContextTokens : undefined;
     const isSameSession = activeStreamSessionId === session.id;
+    const sessionCurrentContext =
+      typeof session.lastTurnContextTokens === "number" && session.lastTurnContextTokens > 0
+        ? session.lastTurnContextTokens
+        : (session.peakContextTokens ?? currentChainGen?.peakContextTokens ?? 0);
     const peak =
       liveMatches ??
       (isSameSession
-        ? (session.peakContextTokens ?? session.lastTurnContextTokens ?? currentChainGen?.peakContextTokens ?? 0)
+        ? sessionCurrentContext
         : (currentChainGen?.peakContextTokens ?? 0));
     const windowTokens =
       session.contextWindowTokens ?? currentChainGen?.contextWindowTokens ?? 200_000;

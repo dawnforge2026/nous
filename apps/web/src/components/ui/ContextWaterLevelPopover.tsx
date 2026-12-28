@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { Check, History } from "lucide-react";
+import { Check, History, Layers, Loader2, Minimize2 } from "lucide-react";
 import type { SessionSummary } from "../../lib/api.js";
 import { formatRelativeTime, getSessionStatusMeta } from "../../lib/chat-stream.js";
 import { formatTokenCompact, type ContextWaterLevel } from "../../lib/rollover-chains.js";
@@ -21,6 +21,14 @@ export interface ContextWaterLevelPopoverProps {
   effectiveRolloverCount: number;
   rolloverBadgeLabel: string | null;
   onOpenSession?: (sessionId: string) => void;
+  /** Whether current provider advertises native `/compact` support. */
+  supportsCompact?: boolean;
+  /** True while native compaction is actively running. */
+  compacting?: boolean;
+  /** True while session has an active running turn (disables `/compact`). */
+  isRunning?: boolean;
+  /** Triggers `POST /api/v1/sessions/:id/compact`. */
+  onTriggerCompact?: () => void | Promise<void>;
 }
 
 export function ContextWaterLevelPopover({
@@ -36,6 +44,10 @@ export function ContextWaterLevelPopover({
   effectiveRolloverCount,
   rolloverBadgeLabel,
   onOpenSession,
+  supportsCompact = false,
+  compacting = false,
+  isRunning = false,
+  onTriggerCompact,
 }: ContextWaterLevelPopoverProps) {
   const ringPct = contextWaterLevel.unknown
     ? 0
@@ -171,7 +183,7 @@ export function ContextWaterLevelPopover({
               gap: 6,
               padding: "8px 0",
               borderTop: "1px solid var(--border-hairline)",
-              borderBottom: segments.length > 1 ? "1px solid var(--border-hairline)" : undefined,
+              borderBottom: "1px solid var(--border-hairline)",
             }}
           >
             <div>
@@ -259,6 +271,75 @@ export function ContextWaterLevelPopover({
               </div>
             </div>
           )}
+
+          {/* Compact vs Rollover Synergy Section */}
+          <div
+            data-testid="context-compact-rollover-section"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 7,
+              paddingTop: segments.length > 1 ? 8 : 0,
+              borderTop: segments.length > 1 ? "1px solid var(--border-hairline)" : undefined,
+            }}
+          >
+            {supportsCompact && onTriggerCompact && (
+              <button
+                type="button"
+                data-testid="context-compact-btn"
+                className="ui-btn ui-btn-sm"
+                disabled={compacting || isRunning}
+                onClick={() => void onTriggerCompact()}
+                style={{
+                  width: "100%",
+                  height: "auto",
+                  padding: "7px 9px",
+                  display: "flex",
+                  alignItems: "flex-start",
+                  justifyContent: "flex-start",
+                  gap: 8,
+                  textAlign: "left",
+                }}
+              >
+                {compacting ? (
+                  <Loader2 size={13} className="animate-spin" style={{ flexShrink: 0, marginTop: 2, color: "var(--accent-primary)" }} />
+                ) : (
+                  <Minimize2 size={13} style={{ flexShrink: 0, marginTop: 2, color: "var(--accent-primary)" }} />
+                )}
+                <span style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                    {compacting ? "正在原地压缩 (/compact)…" : "原地压缩 (/compact)"}
+                  </span>
+                  <span style={{ fontSize: 10.5, fontWeight: 400, color: "var(--text-muted)", whiteSpace: "normal", lineHeight: 1.35 }}>
+                    就地摘要，保留当前会话与代码细节
+                  </span>
+                </span>
+              </button>
+            )}
+
+            <div
+              data-testid="context-rollover-note"
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 7,
+                padding: "6px 8px",
+                borderRadius: 8,
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border-hairline)",
+              }}
+            >
+              <Layers size={12.5} style={{ flexShrink: 0, marginTop: 2, color: "var(--text-muted)" }} />
+              <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                  换代新章 (Rollover)
+                </span>
+                <span style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.35 }}>
+                  封存旧章带交接简报开新会话，适合换模型或切大阶段
+                </span>
+              </div>
+            </div>
+          </div>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

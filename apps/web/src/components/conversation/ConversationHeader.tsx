@@ -139,6 +139,11 @@ export interface ConversationHeaderProps {
   raceContext?: RaceSessionContext | null;
   /** When true, render a compact single-row race lane header instead of full 48px duplicate header. */
   compactRacePane?: boolean;
+  /** Native `/compact` controls forwarded to ContextWaterLevelPopover. */
+  supportsCompact?: boolean;
+  compacting?: boolean;
+  isRunning?: boolean;
+  onTriggerCompact?: () => void | Promise<void>;
 }
 
 export function ConversationHeader({
@@ -209,6 +214,10 @@ export function ConversationHeader({
   onExportSession,
   raceContext = null,
   compactRacePane = false,
+  supportsCompact = false,
+  compacting = false,
+  isRunning = false,
+  onTriggerCompact,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
@@ -848,6 +857,10 @@ export function ConversationHeader({
             effectiveRolloverCount={effectiveRolloverCount}
             rolloverBadgeLabel={rolloverBadgeLabel}
             onOpenSession={onOpenSession}
+            supportsCompact={supportsCompact}
+            compacting={compacting}
+            isRunning={isRunning}
+            onTriggerCompact={onTriggerCompact}
           />
 
           {/* 1b. Quick Side Chat (旁聊) Toggle Button */}

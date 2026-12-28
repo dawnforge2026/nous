@@ -31,11 +31,13 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidSelfDestruct(hubId: String, reason: String)
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata)
     @MainActor func syncEngineDidReceiveCronUpdated()
+    @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate)
 }
 
 public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata) {}
     @MainActor func syncEngineDidReceiveCronUpdated() {}
+    @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -1747,6 +1749,30 @@ public actor SyncEngine {
                 if kind == "cron_updated" {
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveCronUpdated() }
+                }
+
+                if kind == "session_native_meta",
+                   let payload = evt["payload"],
+                   let snapVal = payload["snapshot"],
+                   let snapData = try? JSONEncoder().encode(snapVal),
+                   let parsedSnap = try? JSONDecoder().decode(ProviderNativeCapabilitiesSnapshot.self, from: snapData) {
+                    let nodeId = payload["nodeId"]?.stringValue
+                    let targetSid = evt["sessionId"]?.stringValue ?? payload["sessionId"]?.stringValue
+                    let providerName = payload["provider"]?.stringValue ?? parsedSnap.provider
+                    let update = SessionNativeMetaUpdate(
+                        nodeId: nodeId,
+                        sessionId: targetSid,
+                        provider: providerName,
+                        snapshot: parsedSnap
+                    )
+                    if let targetSid,
+                       let modeId = parsedSnap.currentModeId,
+                       let idx = snapshot.sessions.firstIndex(where: { $0.id == targetSid }) {
+                        snapshot.sessions[idx].currentModeId = modeId
+                    }
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceiveNativeMeta(update) }
+                    return
                 }
 
                 if let sid = evt["sessionId"]?.stringValue {

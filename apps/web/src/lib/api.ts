@@ -393,6 +393,8 @@ export interface SessionSummary {
   provider: string;
   model: string;
   effort: string;
+  currentModeId?: string | null;
+  extraConfigOptions?: Record<string, string>;
   contextWindowTokens?: number;
   lastTurnInputTokens?: number;
   lastTurnContextTokens?: number | null;
@@ -6294,6 +6296,176 @@ export async function testCustomQuotaProvider(
     `/api/v1/cli-quota/custom-providers/${encodeURIComponent(id)}/test`,
     {
       method: "POST",
+    },
+  );
+}
+
+// ─── ACP Provider-Native Slash Commands, Modes, Extra ConfigOptions & Compact ───────────────
+
+export type NativeSlashCommandTier = "workflow" | "info" | "skill" | "blocked";
+
+export type NativeSlashCommandAction =
+  | "mode_toggle"
+  | "immediate"
+  | "prompt_prefix"
+  | "nous_remap"
+  | "blocked";
+
+export interface ProviderSlashCommand {
+  name: string;
+  description: string;
+  inputHint?: string | null;
+  tier: NativeSlashCommandTier;
+  action: NativeSlashCommandAction;
+  semanticTags: string[];
+  remapTarget?: string | null;
+  targetModeId?: string | null;
+}
+
+export type ProviderModeSemantic =
+  | "default"
+  | "plan"
+  | "accept_edits"
+  | "auto"
+  | "bypass"
+  | "custom";
+
+export interface ProviderMode {
+  id: string;
+  name: string;
+  description?: string | null;
+  semantic: ProviderModeSemantic;
+  requiresWritePermission: boolean;
+}
+
+export interface ProviderExtraConfigOptionItem {
+  value: string;
+  name: string;
+  description?: string | null;
+}
+
+export interface ProviderExtraConfigOption {
+  id: string;
+  name: string;
+  description?: string | null;
+  category?: string | null;
+  type: "select";
+  currentValue: string;
+  options: ProviderExtraConfigOptionItem[];
+}
+
+export interface SessionNativeGoalState {
+  objective: string;
+  status: string;
+  tokenBudget?: number;
+  tokensUsed?: number;
+  timeUsedSeconds?: number;
+  updatedAt?: number;
+}
+
+export type ProviderNativeCapabilitiesSource = "live" | "fallback";
+
+export interface ProviderNativeCapabilitiesSnapshot {
+  provider: string;
+  source?: ProviderNativeCapabilitiesSource;
+  availableCommands: ProviderSlashCommand[];
+  availableModes: ProviderMode[];
+  currentModeId?: string | null;
+  extraConfigOptions: ProviderExtraConfigOption[];
+  supportsCompact: boolean;
+  goalState?: SessionNativeGoalState | null;
+  updatedAt: number;
+}
+
+export interface SessionSetModeResponse {
+  ok: true;
+  session: SessionSummary;
+  currentModeId: string;
+  appliedLive: boolean;
+  reason?: string;
+  snapshot: ProviderNativeCapabilitiesSnapshot;
+}
+
+export interface SessionSetConfigOptionResponse {
+  ok: true;
+  session: SessionSummary;
+  configId: string;
+  value: string;
+  appliedLive: boolean;
+  reason?: string;
+  snapshot: ProviderNativeCapabilitiesSnapshot;
+}
+
+export interface SessionCompactResponse {
+  sessionId?: string;
+  turnIndex?: number;
+  runId?: string;
+  rolledOverFrom?: string;
+  rolloverReason?: string | null;
+  continuityBrief?: string | null;
+}
+
+export async function fetchSessionNativeCapabilities(
+  hubUrl: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<ProviderNativeCapabilitiesSnapshot> {
+  return await hubFetch<ProviderNativeCapabilitiesSnapshot>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/native-capabilities`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function setSessionNativeMode(
+  hubUrl: string,
+  sessionId: string,
+  modeId: string,
+): Promise<SessionSetModeResponse> {
+  return await hubFetch<SessionSetModeResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/mode`,
+    {
+      method: "POST",
+      body: JSON.stringify({ modeId }),
+    },
+  );
+}
+
+export async function setSessionNativeConfigOption(
+  hubUrl: string,
+  sessionId: string,
+  configId: string,
+  value: string,
+): Promise<SessionSetConfigOptionResponse> {
+  return await hubFetch<SessionSetConfigOptionResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/config-option`,
+    {
+      method: "POST",
+      body: JSON.stringify({ configId, value }),
+    },
+  );
+}
+
+export async function triggerSessionCompact(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { cwd?: string; useSandbox?: boolean },
+): Promise<SessionCompactResponse> {
+  return await hubFetch<SessionCompactResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/compact`,
+    {
+      method: "POST",
+      headers: {
+        "x-caller-id": "nous-cockpit",
+        "idempotency-key": `compact_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      },
+      body: JSON.stringify({
+        ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+        ...(opts?.useSandbox !== undefined ? { useSandbox: opts.useSandbox } : {}),
+      }),
     },
   );
 }

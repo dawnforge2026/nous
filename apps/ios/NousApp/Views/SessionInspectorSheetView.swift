@@ -30,9 +30,24 @@ struct SessionInspectorSheetView: View {
     @State private var showDeleteConfirm = false
     @State private var isDeletingSession = false
     @State private var pendingSharePayload: LazySharePayload? = nil
+    @State private var isSwitchingMode = false
+    @State private var switchingConfigId: String? = nil
 
     private var session: SessionSummary? {
         store.snapshot.sessions.first(where: { $0.id == sessionId })
+    }
+
+    private var nativeCapabilities: ProviderNativeCapabilitiesSnapshot? {
+        guard let s = session else { return nil }
+        return store.nativeCapabilities(for: s)
+    }
+
+    private var isL0ReadOnly: Bool {
+        bot?.permissionPolicy?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "L0"
+    }
+
+    private var isCompacting: Bool {
+        store.compactingSessionIds.contains(sessionId)
     }
 
     private var bot: BotSummary? {
@@ -140,6 +155,10 @@ struct SessionInspectorSheetView: View {
                 if let s = session, let usage = metrics {
                     List {
                         contextMeterSection(session: s, usage: usage)
+                        if let caps = nativeCapabilities,
+                           (caps.hasPlanMode || !caps.customWorkflowModes.isEmpty || !caps.extraConfigOptions.isEmpty) {
+                            nativeControlsSection(session: s, caps: caps)
+                        }
                         provenanceSection(session: s)
                         quickActionsSection(session: s)
                     }
@@ -212,6 +231,7 @@ struct SessionInspectorSheetView: View {
         }
         .task(id: sessionId) {
             await loadPushMuteState()
+            _ = await store.fetchSessionNativeCapabilities(sessionId: sessionId)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session-inspector-sheet")
@@ -309,12 +329,211 @@ struct SessionInspectorSheetView: View {
                     .font(.caption)
                     .foregroundStyle(NousTheme.inkTertiary)
                 }
+
+                if nativeCapabilities?.supportsCompact == true {
+                    Divider().overlay(NousTheme.hairline)
+
+                    Button {
+                        Haptics.medium()
+                        Task {
+                            _ = await store.triggerSessionCompact(sessionId: session.id)
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            if isCompacting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(NousTheme.accent)
+                            } else {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NousTheme.accent)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(
+                                    isCompacting
+                                        ? L10n.t("Compacting (/compact)…", "正在原地压缩 (/compact)…")
+                                        : L10n.t("Compact In-Place (/compact)", "原地压缩 (/compact)")
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+
+                                Text(L10n.t(
+                                    "Summarize in-place while keeping this session & code context.",
+                                    "就地摘要，保留当前会话与代码细节。"
+                                ))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isCompacting || session.isActiveTurn || session.archived || session.status == "closed")
+                    .opacity((isCompacting || session.isActiveTurn) ? 0.55 : 1)
+                    .accessibilityIdentifier("inspector-compact-button")
+                }
             }
             .padding(.vertical, 4)
             .listRowBackground(NousTheme.cardBackground)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("inspector-context-meter")
         }
+    }
+
+    // MARK: - 1b. Native Plan Mode Toggle, Custom Workflow Modes & Extra ConfigOptions
+
+    private func nativeControlsSection(
+        session: SessionSummary,
+        caps: ProviderNativeCapabilitiesSnapshot
+    ) -> some View {
+        Section(
+            L10n.t(
+                "Workflow & Options (\(caps.providerShortBadge))",
+                "工作流与扩展配置 (\(caps.providerShortBadge))"
+            )
+        ) {
+            // Pure Plan workflow toggle (permission-shadowed CLI modes never shown alongside Nous L0/L1/L2)
+            if caps.hasPlanMode {
+                Toggle(
+                    isOn: Binding(
+                        get: { caps.isPlanMode },
+                        set: { nextOn in
+                            guard !isSwitchingMode else { return }
+                            let targetId = nextOn
+                                ? (caps.availableModes.first(where: { $0.semantic == .plan || $0.id.lowercased() == "plan" })?.id ?? "plan")
+                                : caps.defaultFallbackModeId
+                            Haptics.selection()
+                            isSwitchingMode = true
+                            Task {
+                                _ = await store.setSessionMode(sessionId: session.id, modeId: targetId)
+                                isSwitchingMode = false
+                            }
+                        }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("Plan Mode", "Plan 规划模式"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                        Text(L10n.t(
+                            "Output a complete plan before modifying files.",
+                            "先输出完整方案，不直接修改文件。"
+                        ))
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                    }
+                }
+                .tint(NousTheme.accent)
+                .disabled(isSwitchingMode || session.archived || session.status == "closed")
+                .listRowBackground(NousTheme.cardBackground)
+                .accessibilityIdentifier("inspector-plan-mode-toggle")
+            }
+
+            // Secondary list ONLY for orthogonal custom workflow modes (never Default / Accept Edits / Auto / Bypass)
+            if !caps.customWorkflowModes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.t("Custom Workflow Modes", "自定义工作流模式"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkSecondary)
+
+                    ForEach(caps.customWorkflowModes) { mode in
+                        let isSelected = caps.currentMode?.id == mode.id
+                        let blockedByL0 = isL0ReadOnly && mode.requiresWritePermission
+                        Button {
+                            guard !blockedByL0, !isSwitchingMode else { return }
+                            let nextId = isSelected ? caps.defaultFallbackModeId : mode.id
+                            Haptics.selection()
+                            isSwitchingMode = true
+                            Task {
+                                _ = await store.setSessionMode(sessionId: session.id, modeId: nextId)
+                                isSwitchingMode = false
+                            }
+                        } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(mode.name)
+                                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                        .foregroundStyle(blockedByL0 ? NousTheme.inkTertiary : NousTheme.inkPrimary)
+                                    if blockedByL0 {
+                                        Text(L10n.t("Restricted by L0 read-only policy", "受 L0 只读策略限制"))
+                                            .font(.caption2)
+                                            .foregroundStyle(NousTheme.warn)
+                                    } else if let desc = mode.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.caption2)
+                                            .foregroundStyle(NousTheme.inkSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if isSelected {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(NousTheme.accent)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(blockedByL0 || isSwitchingMode)
+                        .accessibilityIdentifier("inspector-custom-mode-option-\(mode.id)")
+                    }
+                }
+                .padding(.vertical, 2)
+                .listRowBackground(NousTheme.cardBackground)
+            }
+
+            ForEach(caps.extraConfigOptions) { option in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(option.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                        Spacer()
+                        if switchingConfigId == option.id {
+                            ProgressView().controlSize(.mini)
+                        }
+                    }
+                    if let desc = option.description, !desc.isEmpty {
+                        Text(desc)
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                    }
+                    Picker(
+                        option.name,
+                        selection: Binding(
+                            get: { option.currentValue },
+                            set: { nextVal in
+                                guard nextVal != option.currentValue, switchingConfigId == nil else { return }
+                                Haptics.selection()
+                                switchingConfigId = option.id
+                                Task {
+                                    _ = await store.setSessionConfigOption(
+                                        sessionId: session.id,
+                                        configId: option.id,
+                                        value: nextVal
+                                    )
+                                    switchingConfigId = nil
+                                }
+                            }
+                        )
+                    ) {
+                        ForEach(option.options) { choice in
+                            Text(choice.name).tag(choice.value)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(switchingConfigId == option.id)
+                    .accessibilityIdentifier("inspector-config-option-\(option.id)")
+                }
+                .padding(.vertical, 3)
+                .listRowBackground(NousTheme.cardBackground)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("inspector-native-controls-section")
     }
 
     // MARK: - 2. Workspace & Provenance Card

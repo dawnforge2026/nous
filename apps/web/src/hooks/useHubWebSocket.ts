@@ -40,6 +40,11 @@ import {
   dispatchRaceUpdatedEvent,
   type RaceUpdatedEventDetail,
 } from "../components/race/race-events.js";
+import {
+  dispatchCompactionUpdateEvent,
+  dispatchSessionNativeMetaEvent,
+} from "../components/conversation/useSessionNativeCapabilities.js";
+import type { ProviderNativeCapabilitiesSnapshot } from "../lib/api.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -636,6 +641,11 @@ export function useHubWebSocket({
                 parentDerivedState?: SessionDerivedState;
                 parentActiveDelegationsCount?: number;
                 parentActiveDelegationTargets?: string[];
+                provider?: string;
+                kind?: string;
+                tokensBefore?: number;
+                tokensAfter?: number;
+                sessionId?: string;
               };
               delta?: EphemeralInner;
               event?: EphemeralInner;
@@ -762,6 +772,71 @@ export function useHubWebSocket({
             }
             if (classification.incrementCronEventTick) {
               hasCronEventTickInBatch = true;
+            }
+
+            if (kind === "session_native_meta") {
+              const p = rawPayloadObj;
+              const snap = p?.snapshot as ProviderNativeCapabilitiesSnapshot | undefined;
+              if (snap && typeof snap.provider === "string") {
+                const targetSid =
+                  sid || (typeof p?.sessionId === "string" && p.sessionId ? p.sessionId : undefined);
+                dispatchSessionNativeMetaEvent({
+                  ...(typeof p?.nodeId === "string" ? { nodeId: p.nodeId } : {}),
+                  ...(targetSid ? { sessionId: targetSid } : {}),
+                  ...(typeof p?.provider === "string" ? { provider: p.provider } : {}),
+                  snapshot: snap,
+                });
+                if (targetSid && snap.currentModeId !== undefined) {
+                  setSessions((prev) => {
+                    let changed = false;
+                    const next = prev.map((s) => {
+                      if (s.id !== targetSid) return s;
+                      if (s.currentModeId === snap.currentModeId) return s;
+                      changed = true;
+                      return { ...s, currentModeId: snap.currentModeId };
+                    });
+                    return changed ? next : prev;
+                  });
+                }
+              }
+              return;
+            }
+
+            if (kind === "acp_extension" && sid && rawPayloadObj?.kind === "compaction_update") {
+              const status = typeof rawPayloadObj.status === "string" ? rawPayloadObj.status : "";
+              const tokensBefore =
+                typeof rawPayloadObj.tokensBefore === "number"
+                  ? rawPayloadObj.tokensBefore
+                  : undefined;
+              const tokensAfter =
+                typeof rawPayloadObj.tokensAfter === "number"
+                  ? rawPayloadObj.tokensAfter
+                  : undefined;
+              const summary =
+                typeof rawPayloadObj.summary === "string" ? rawPayloadObj.summary : undefined;
+              dispatchCompactionUpdateEvent({
+                sessionId: sid,
+                status,
+                ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+                ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+                ...(summary !== undefined ? { summary } : {}),
+              });
+              if (
+                status === "completed" &&
+                typeof tokensAfter === "number" &&
+                Number.isFinite(tokensAfter) &&
+                tokensAfter >= 0
+              ) {
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== sid) return s;
+                    changed = true;
+                    return { ...s, lastTurnContextTokens: Math.trunc(tokensAfter) };
+                  });
+                  return changed ? next : prev;
+                });
+              }
             }
 
             if (kind === "session_metrics_updated" && sid) {
