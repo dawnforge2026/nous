@@ -2430,7 +2430,7 @@
 }
 
 .nous-queue-tray {
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   border-radius: 12px;
   background: var(--bg-surface);
   box-shadow: var(--shadow-xs);
@@ -2438,7 +2438,7 @@
 }
 
 .nous-queue-tray[data-paused="true"] {
-  border-color: color-mix(in srgb, var(--status-warn) 46%, var(--border-subtle));
+  border-color: color-mix(in srgb, var(--status-warn) 46%, var(--border-hairline));
 }
 
 .nous-queue-tray-header {
@@ -2614,7 +2614,7 @@
   align-items: center;
   padding: 2px;
   border-radius: 999px;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-hairline);
   background: var(--bg-subtle);
   gap: 2px;
   flex-shrink: 0;

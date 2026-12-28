@@ -1458,28 +1458,29 @@ export function useConversationActions({
 
     setSending(true);
     try {
-      if (isRunning) {
-        if (busySendMode === "queue" && onEnqueueTurn) {
-          const queuedRes = await onEnqueueTurn(
-            composedText,
-            artifactRefs.length > 0 ? artifactRefs : undefined,
+      if (isRunning && busySendMode === "queue" && onEnqueueTurn) {
+        const queuedRes = await onEnqueueTurn(
+          composedText,
+          artifactRefs.length > 0 ? artifactRefs : undefined,
+        );
+        setPromptProgrammatically("");
+        setActiveNativeCommand(null);
+        clearAllAttachments({ revokeUrls: true });
+        clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
+        if (queuedRes.dispatched) {
+          onUserSubmittedMessage();
+          toast.success("前轮刚结束，已自动发出该条指令");
+        } else {
+          toast.success(
+            artifactRefs.length > 0
+              ? `已加入待发队列（附带 ${artifactRefs.length} 个附件，本轮完成后自动执行）`
+              : "已加入待发队列（本轮完成后自动执行）",
           );
-          setPromptProgrammatically("");
-          setActiveNativeCommand(null);
-          clearAllAttachments({ revokeUrls: true });
-          clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
-          if (queuedRes.dispatched) {
-            onUserSubmittedMessage();
-            toast.success("前轮刚结束，已自动发出该条指令");
-          } else {
-            toast.success(
-              artifactRefs.length > 0
-                ? `已加入待发队列（附带 ${artifactRefs.length} 个附件，本轮完成后自动执行）`
-                : "已加入待发队列（本轮完成后自动执行）",
-            );
-          }
-          return;
         }
+        return;
+      }
+
+      if (isRunning) {
         onUserSubmittedMessage();
         const res = await hubFetch<{ ok: boolean; mode?: string }>(
           hubUrl,
