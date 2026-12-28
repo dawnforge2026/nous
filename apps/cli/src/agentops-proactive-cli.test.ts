@@ -254,24 +254,35 @@ describe("@nous/cli Proactive AgentOps commands (budget, session export, knowled
     );
     expect(readFileSync(outFile, "utf-8")).toContain("[REDACTED]");
 
-    // 4b. session export <sessionId> --format html_report --out <file> --json (positional form)
+    // 4b. session export <sessionId> --format html_report --out <file> --json (positional form without --hub/--token, using NOUS_HUB_URL & NOUS_API_TOKEN)
     const htmlOutFile = join(tmp, "replay.html");
-    await buildCli().parseAsync([
-      "node",
-      "nous",
-      "--hub",
-      hubUrl,
-      "--token",
-      "tok",
-      "--json",
-      "session",
-      "export",
-      "sess_export_1",
-      "--format",
-      "html_report",
-      "--out",
-      htmlOutFile,
-    ]);
+    const prevHubEnv = process.env.NOUS_HUB_URL;
+    const prevTokenEnv = process.env.NOUS_API_TOKEN;
+    const prevProfileEnv = process.env.NOUS_PROFILE;
+    try {
+      process.env.NOUS_HUB_URL = hubUrl;
+      process.env.NOUS_API_TOKEN = "tok_env";
+      delete process.env.NOUS_PROFILE;
+      await buildCli().parseAsync([
+        "node",
+        "nous",
+        "--json",
+        "session",
+        "export",
+        "sess_export_1",
+        "--format",
+        "html_report",
+        "--out",
+        htmlOutFile,
+      ]);
+    } finally {
+      if (prevHubEnv === undefined) delete process.env.NOUS_HUB_URL;
+      else process.env.NOUS_HUB_URL = prevHubEnv;
+      if (prevTokenEnv === undefined) delete process.env.NOUS_API_TOKEN;
+      else process.env.NOUS_API_TOKEN = prevTokenEnv;
+      if (prevProfileEnv === undefined) delete process.env.NOUS_PROFILE;
+      else process.env.NOUS_PROFILE = prevProfileEnv;
+    }
     expect(requests[5]?.url).toBe(
       "/api/v1/sessions/sess_export_1/export?format=html_report&includeRolloverChain=true",
     );

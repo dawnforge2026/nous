@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { Command } from "commander";
 import type { SessionBroadcastResponse } from "@nous/protocol";
 import {
+  defaultHubUrl,
   parseBoundedIntOption,
   parseNonNegativeIntOption,
   printOut,
@@ -622,7 +623,13 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--no-chain", "Export only the single specified session without rollover chain")
     .option("--out <file>", "Write exported output to a local file instead of stdout")
     .action(async (positionalSessionId: string | undefined, opts) => {
-      const g = program.opts<{ hub: string; token?: string; json: boolean }>();
+      const g = program.opts<{
+        hub?: string;
+        profile?: string;
+        token?: string;
+        timeoutMs?: string;
+        json: boolean;
+      }>();
       const sessionId = String(positionalSessionId ?? opts.session ?? "").trim();
       if (!sessionId) {
         throw new Error(
@@ -635,9 +642,15 @@ export function registerSessionCommands(ctx: CliContext): void {
         format,
         includeRolloverChain: includeChain ? "true" : "false",
       });
-      const bearer = resolveCliToken(g.token);
-      const url = `${g.hub.replace(/\/$/, "")}/api/v1/sessions/${encodeURIComponent(sessionId)}/export?${qs.toString()}`;
+      const hubBaseUrl = g.hub?.trim() || defaultHubUrl(g.profile);
+      const bearer = resolveCliToken(g.token, g.profile);
+      const timeoutMs =
+        g.timeoutMs !== undefined
+          ? parseBoundedIntOption(g.timeoutMs, "--timeout-ms", 100, 600_000)
+          : 30_000;
+      const url = `${hubBaseUrl.replace(/\/$/, "")}/api/v1/sessions/${encodeURIComponent(sessionId)}/export?${qs.toString()}`;
       const res = await fetch(url, {
+        ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
         headers: bearer ? { authorization: `Bearer ${bearer}` } : undefined,
       });
       const text = await res.text();
