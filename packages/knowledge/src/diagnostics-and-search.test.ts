@@ -169,4 +169,65 @@ describe("@nous/knowledge diagnostics & bilingual token-scored search", () => {
     const hitsZh = reg.searchKnowledgeIndex("企业登录接管");
     expect(hitsZh[0]?.name).toBe("browser-sso");
   });
+
+  it("reports non-blocking combined global + bot invariants soft-budget warnings in both repo-level and layer-level diagnose()", async () => {
+    const base = join(tmpdir(), `nous-know-inv-budget-${Date.now()}`);
+    const repoDir = join(base, "knowledge");
+    tempDirs.push(base);
+
+    const reg = new KnowledgeRegistry(repoDir, { includeDefaultExternalSkills: false });
+
+    // Global: 18 valid entries (~2400 bytes, well within 30 entries & 4096 bytes)
+    const globalLines = Array.from(
+      { length: 18 },
+      (_, i) =>
+        `- [global-rule-${i}] (verified_at: 2026-12-22) Global platform rule number ${i} keeping workspace builds reproducible and deterministic across operating systems.`,
+    );
+    await reg.init({
+      invariantsMd: `# INVARIANTS\n\n${globalLines.join("\n")}\n`,
+    });
+
+    // Bot: 16 distinct valid entries (~2150 bytes, also individually valid <= 30 & <= 4096)
+    // Combined: 34 entries (> 30) and ~4550 bytes (> 4096)!
+    const botLines = Array.from(
+      { length: 16 },
+      (_, i) =>
+        `- [bot-rule-${i}] (verified_at: 2026-12-22) Bot-specific operational rule number ${i} verifying isolated worktree hygiene and clean diffs before review.`,
+    );
+    reg.ensureBotKnowledgeDir("dev-bot", {
+      invariantsMd: `# INVARIANTS\n\n${botLines.join("\n")}\n`,
+    });
+
+    // Single-file validation and readInvariants() continue to succeed without throwing
+    const merged = reg.readInvariants({ slug: "dev-bot" });
+    expect(merged.entries).toHaveLength(34);
+    expect(merged.byteSize).toBeGreaterThan(4096);
+
+    // Repo-level diagnose() reports non-blocking combined budget warning
+    const repoDiag = reg.diagnose({ now: new Date("2026-12-28T00:00:00Z") });
+    expect(repoDiag.ok).toBe(true);
+    expect(repoDiag.invariantsBudgetWarnings).toHaveLength(1);
+    expect(repoDiag.invariantsBudgetWarnings[0]).toMatchObject({
+      scope: "bot:dev-bot",
+      entryCount: 34,
+      maxEntries: 30,
+      maxBytes: 4096,
+    });
+    expect(repoDiag.invariantsBudgetWarnings[0]!.byteSize).toBeGreaterThan(4096);
+    expect(repoDiag.warnings.some((w) => w.includes("bot:dev-bot") && w.includes("soft budget"))).toBe(
+      true,
+    );
+
+    // Layer-level diagnose(target, opts) also surfaces the warning in contextBudget.warnings
+    const layerDiag = reg.diagnose(
+      { slug: "dev-bot" },
+      { nowMs: Date.parse("2026-12-28T00:00:00Z") },
+    );
+    expect(layerDiag.invariantsBudgetWarnings).toHaveLength(1);
+    expect(
+      layerDiag.contextBudget.warnings.some(
+        (w) => w.includes("bot:dev-bot") && w.includes("soft budget"),
+      ),
+    ).toBe(true);
+  });
 });

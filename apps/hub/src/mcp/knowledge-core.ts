@@ -17,7 +17,7 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
     {
       name: "nous_knowledge_search",
       description:
-        "Search historical session_fts (Chinese/English/code) scoped to `bot` (default), `workstream`, or `all`, plus the Bot's enabled L3 skill index.",
+        "Search historical session_fts (Chinese/English/code) scoped to `bot` (default), `workstream`, or `all`, plus bilingual ranked search across the Bot's enabled L3 skills (name, description, headings, references, body) and L2 invariants.",
       level: "L0",
       group: "core",
       inputSchema: {
@@ -137,14 +137,29 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         });
       }
 
-      const skills = ctx.knowledge
-        .listSkillIndex(skillBotTarget)
-        .filter(
-          (s) =>
-            s.name.toLowerCase().includes(query.toLowerCase()) ||
-            s.description.toLowerCase().includes(query.toLowerCase()),
-        );
-      return { scope, hits, skills };
+      const knowledgeHits = ctx.knowledge.searchKnowledgeIndex(query, skillBotTarget, { limit });
+      const skillIndexByName = new Map(
+        ctx.knowledge.listSkillIndex(skillBotTarget).map((entry) => [entry.name, entry]),
+      );
+      const skills = knowledgeHits
+        .filter((h) => h.kind === "skill")
+        .map((h) => {
+          const indexEntry = skillIndexByName.get(h.name);
+          const resolvedSource = indexEntry?.source ?? h.source;
+          return {
+            name: h.name,
+            description: indexEntry?.description ?? h.description ?? h.snippet,
+            path: indexEntry?.path ?? h.path ?? "",
+            ...(resolvedSource ? { source: resolvedSource } : {}),
+            ...(indexEntry?.references ? { references: indexEntry.references } : {}),
+            ...(indexEntry?.referenceCount !== undefined
+              ? { referenceCount: indexEntry.referenceCount }
+              : {}),
+            score: h.score,
+            matchedTerms: h.matchedTerms,
+          };
+        });
+      return { scope, hits, skills, knowledgeHits };
     },
   );
 
@@ -160,13 +175,17 @@ export function registerKnowledgeCoreMcpTools(ctx: HubContext): void {
         type: "object",
         properties: {
           name: { type: "string" },
+          skillName: { type: "string", description: "Optional alias for `name`." },
           reference: { type: "string" },
         },
         required: ["name"],
       },
     },
     async (args, toolCtx) => {
-      const name = String(args.name ?? "").trim();
+      const name = String(args.name ?? args.skillName ?? "").trim();
+      if (!name) {
+        throw new Error('INVALID_ARGUMENT: Parameter "name" is required.');
+      }
       const refPath = typeof args.reference === "string" ? args.reference.trim() : "";
       const target = ctx.services.knowledge.resolveSessionBotTarget(toolCtx.sessionId);
       if (!ctx.services.knowledge.isSkillAllowedForBotTarget(name, target)) {

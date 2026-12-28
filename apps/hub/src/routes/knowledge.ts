@@ -49,6 +49,28 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
     return c.json(ctx.knowledge.compileTurnContext(target));
   });
 
+  app.get("/api/v1/knowledge/search", (c) => {
+    const query = (c.req.query("q") ?? "").trim();
+    const botRef = c.req.query("botId")?.trim();
+    const rawLimit = c.req.query("limit");
+    let limit = 20;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsed = Number(rawLimit);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+          400,
+        );
+      }
+      limit = Math.min(100, Math.floor(parsed));
+    }
+    const target = botRef
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef))
+      : undefined;
+    const hits = query ? ctx.knowledge.searchKnowledgeIndex(query, target, { limit }) : [];
+    return c.json({ query, hits });
+  });
+
   app.get("/api/v1/knowledge/skills/:name", (c) => {
     const name = c.req.param("name");
     const botRef = c.req.query("botId");

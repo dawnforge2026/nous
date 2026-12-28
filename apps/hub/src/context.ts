@@ -13,7 +13,7 @@ import type {
   OutboxWorker,
   SessionRecord,
 } from "@nous/core-engine";
-import type { BotKnowledgeTarget, KnowledgeRegistry } from "@nous/knowledge";
+import type { BotKnowledgeTarget, CompiledKnowledgeContext, KnowledgeRegistry } from "@nous/knowledge";
 import type {
   ApprovalRequest,
   ArtifactRef,
@@ -322,6 +322,17 @@ export interface TurnLifecycleServiceFacade {
     explicitUpdate?: string,
     opts?: { isWarmFollowup?: boolean },
   ): { systemContextUpdate?: string; briefHash?: string };
+  computeKnowledgeContextRefresh(
+    sess: SessionRecord | null | undefined,
+    knowledge: Pick<CompiledKnowledgeContext, "soulMd" | "invariantsMd" | "invariants">,
+    explicitUpdate?: string,
+    opts?: { isWarmFollowup?: boolean; turnCount?: number },
+  ): {
+    systemContextUpdate?: string;
+    knowledgeHash?: string;
+    refreshed: boolean;
+    reminded: boolean;
+  };
   submitTurnWithBriefRefresh(
     params: Parameters<CoreOrchestrator["submitTurn"]>[0],
   ): ReturnType<CoreOrchestrator["submitTurn"]>;
@@ -898,6 +909,7 @@ export interface HubContext {
   // Shared mutable runtime state maps/sets
   readonly sessionLastCwd: Map<string, string>;
   readonly sessionBriefHashes: Map<string, string>;
+  readonly sessionKnowledgeHashes: Map<string, string>;
   readonly toolCallCategoriesBySession: Map<string, Map<string, ToolCategory>>;
   readonly childReportFlushInFlight: Set<string>;
   readonly doctorSyncInFlight: Set<string>;
