@@ -74,6 +74,7 @@ import {
   LifecycleRestartRequestSchema,
   LifecycleStatusFileSchema,
   LifecycleUpgradeRequestSchema,
+  MAX_ERROR_PARTIAL_TEXT_CHARS,
   MCP_TOOL_GROUPS,
   MCP_TOOL_GROUP_PRESETS,
   OPT_IN_MCP_TOOL_GROUPS,
@@ -3364,5 +3365,40 @@ describe("@nous/protocol schemas", () => {
         }).success,
       ).toBe(false);
     }
+  });
+
+  it("validates CanonicalTurnEventSchema error variant with optional bounded partialText", () => {
+    const baseError = {
+      type: "error" as const,
+      code: "ACP_TURN_FAILED",
+      message: "ACP turn inactivity timeout (300000ms)",
+      retryable: true,
+    };
+
+    // Backward-compatible without partialText
+    const withoutPartial = CanonicalTurnEventSchema.parse(baseError);
+    expect(withoutPartial.type).toBe("error");
+    if (withoutPartial.type === "error") {
+      expect(withoutPartial.partialText).toBeUndefined();
+    }
+
+    // Valid partialText up to MAX_ERROR_PARTIAL_TEXT_CHARS
+    const maxText = "a".repeat(MAX_ERROR_PARTIAL_TEXT_CHARS);
+    const withPartial = CanonicalTurnEventSchema.parse({
+      ...baseError,
+      partialText: maxText,
+    });
+    expect(withPartial.type).toBe("error");
+    if (withPartial.type === "error") {
+      expect(withPartial.partialText).toHaveLength(MAX_ERROR_PARTIAL_TEXT_CHARS);
+    }
+
+    // Rejects partialText exceeding MAX_ERROR_PARTIAL_TEXT_CHARS
+    expect(
+      CanonicalTurnEventSchema.safeParse({
+        ...baseError,
+        partialText: "a".repeat(MAX_ERROR_PARTIAL_TEXT_CHARS + 1),
+      }).success,
+    ).toBe(false);
   });
 });

@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Cpu,
   History,
   Info,
@@ -146,12 +147,20 @@ export function SidechatTurnItem({
   linkContext,
 }: SidechatTurnItemProps) {
   const [toolsExpanded, setToolsExpanded] = useState(false);
+  const [copiedPartial, setCopiedPartial] = useState(false);
   const rawUserText = turn.userEvent?.text ?? "";
   const parsedUser = useMemo(() => splitStoredUserCitations(rawUserText), [rawUserText]);
 
   const policyRejections = turn.assistantFinal?.policyRejections ?? [];
   const finalText = turn.assistantFinal?.finalText ?? "";
   const hasSettledFinalText = finalText.trim().length > 0;
+  const preservedPartialText =
+    !isStreaming &&
+    !turn.assistantFinal &&
+    turn.error?.partialText &&
+    turn.error.partialText.trim().length > 0
+      ? turn.error.partialText
+      : null;
   const hasSettledFinalArtifacts = Boolean(turn.assistantFinal?.artifacts?.length);
   const hasErroredTools = turn.tools.some((t) => Boolean(t.isError) || t.status === "error");
   const isEmptySettledFinal = Boolean(
@@ -461,8 +470,46 @@ export function SidechatTurnItem({
             </div>
           )}
 
+          {preservedPartialText && (
+            <div
+              className="sidechat-partial-output-box"
+              data-testid="sidechat-error-partial-text"
+            >
+              <div className="sidechat-partial-output-head">
+                <span className="sidechat-partial-output-badge">
+                  <AlertTriangle size={11} style={{ flexShrink: 0 }} />
+                  <span>异常中断前已输出内容（部分回复）</span>
+                </span>
+                <button
+                  type="button"
+                  data-testid="sidechat-copy-partial-text-btn"
+                  className="sidechat-msg-action-btn"
+                  onClick={() => {
+                    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                      void navigator.clipboard.writeText(preservedPartialText).then(() => {
+                        setCopiedPartial(true);
+                        window.setTimeout(() => setCopiedPartial(false), 1500);
+                      });
+                    }
+                  }}
+                >
+                  {copiedPartial ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copiedPartial ? "已复制" : "复制"}</span>
+                </button>
+              </div>
+              <MarkdownRenderer
+                content={preservedPartialText}
+                eventId={`sidechat_partial_${turn.turnIndex}`}
+                theme={theme}
+                onFileClick={onOpenFile}
+                onWebPreviewClick={onOpenWebPreview}
+                linkContext={linkContext}
+              />
+            </div>
+          )}
+
           {turn.error && (
-            <div className="sidechat-error-box">
+            <div className="sidechat-error-box" data-testid="sidechat-error-box">
               {turn.error.message || turn.error.code || "旁聊执行失败"}
             </div>
           )}

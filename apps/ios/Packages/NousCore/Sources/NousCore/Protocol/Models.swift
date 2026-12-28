@@ -1172,6 +1172,14 @@ public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
         return nil
     }
 
+    public var partialText: String? {
+        guard let raw = payload["partialText"]?.stringValue,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
     public var artifacts: [ArtifactRef] {
         guard case .array(let arr) = payload["artifacts"] else { return [] }
         return arr.compactMap { item -> ArtifactRef? in

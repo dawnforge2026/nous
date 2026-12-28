@@ -1939,64 +1939,106 @@ struct ConversationDetailView: View {
     }
 
     private func errorEventRow(_ event: SessionEvent, isActiveFindMatch: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(NousTheme.danger)
-                Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
-                    .font(.footnote)
-                    .foregroundStyle(NousTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+        let hasFinalForTurn = store.activeSessionEvents.contains {
+            $0.turnIndex == event.turnIndex && $0.kind == "assistant_final"
+        }
+        let preservedPartial = hasFinalForTurn ? nil : event.partialText
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if let partial = preservedPartial {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.warn)
+                        Text(L10n.t("Partial output before error", "异常中断前已输出内容（部分回复）"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.warn)
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = partial
+                            Haptics.light()
+                        } label: {
+                            Label(L10n.t("Copy", "复制"), systemImage: "doc.on.doc")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("copy-partial-text-button")
+                    }
+
+                    MarkdownContentView(text: partial, store: store, density: .compact)
+                        .equatable()
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .calmCard(
+                    cornerRadius: 12,
+                    fill: NousTheme.warn.opacity(0.06),
+                    border: NousTheme.warn.opacity(0.28)
+                )
+                .accessibilityIdentifier("error-partial-text-card")
             }
 
-            HStack {
-                Spacer()
-                Button {
-                    guard !isRetryingFailedTurn else { return }
-                    Haptics.medium()
-                    isRetryingFailedTurn = true
-                    Task {
-                        _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
-                        isRetryingFailedTurn = false
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        if isRetryingFailedTurn {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(NousTheme.danger)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(NousTheme.danger)
+                    Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
+                        .font(.footnote)
+                        .foregroundStyle(NousTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        guard !isRetryingFailedTurn else { return }
+                        Haptics.medium()
+                        isRetryingFailedTurn = true
+                        Task {
+                            _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
+                            isRetryingFailedTurn = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRetryingFailedTurn {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(NousTheme.danger)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(L10n.t("Retry Last Turn", "重试上一轮"))
                                 .font(.caption.weight(.semibold))
                         }
-                        Text(L10n.t("Retry Last Turn", "重试上一轮"))
-                            .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.danger)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
+                        )
                     }
-                    .foregroundStyle(NousTheme.danger)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 6)
-                    .background(NousTheme.danger.opacity(0.12), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(isRetryingFailedTurn || (session?.isActiveTurn ?? false))
+                    .accessibilityIdentifier(
+                        event.id == cachedTimeline.latestErrorEventId
+                            ? "retry-failed-turn-button"
+                            : "retry-failed-turn-button-\(event.seq)"
                     )
                 }
-                .buttonStyle(CalmPressButtonStyle())
-                .disabled(isRetryingFailedTurn || (session?.isActiveTurn ?? false))
-                .accessibilityIdentifier(
-                    event.id == cachedTimeline.latestErrorEventId
-                        ? "retry-failed-turn-button"
-                        : "retry-failed-turn-button-\(event.seq)"
-                )
             }
+            .padding(11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .calmCard(
+                cornerRadius: 12,
+                fill: NousTheme.danger.opacity(0.08),
+                border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
+            )
         }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .calmCard(
-            cornerRadius: 12,
-            fill: NousTheme.danger.opacity(0.08),
-            border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
-        )
     }
 
     private func pairedApprovalEventRow(_ event: SessionEvent) -> some View {

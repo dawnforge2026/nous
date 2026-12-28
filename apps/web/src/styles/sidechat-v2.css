@@ -713,6 +713,33 @@
   overflow-y: auto;
 }
 
+.sidechat-partial-output-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 32%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 5%, var(--bg-subtle));
+}
+
+.sidechat-partial-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sidechat-partial-output-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--status-warn);
+}
+
 .sidechat-error-box {
   padding: 8px 10px;
   border-radius: 8px;

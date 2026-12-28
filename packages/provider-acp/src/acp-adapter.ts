@@ -39,6 +39,7 @@ import { GenerationPhaseTimer } from "./generation-timer.js";
 import {
   extractAcpExtensionFromSessionUpdate,
   extractAcpExtensionNotification,
+  redactExtensionString,
 } from "./acp-extensions.js";
 import {
   canUseNativeAcpFork,
@@ -47,7 +48,11 @@ import {
   type AcpForkSessionResult,
 } from "./acp-fork.js";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
-import { AcpTurnError, classifyProviderError } from "./error-classifier.js";
+import {
+  AcpTurnError,
+  classifyProviderError,
+  sanitizeErrorPartialText,
+} from "./error-classifier.js";
 import {
   deriveAgySubagentLogUri,
   readSubagentInitialPromptFromTranscript,
@@ -1258,6 +1263,131 @@ export function detectClientNativeScheduleToolCall(params: {
     toolName: matchedName,
     ...(durationSeconds !== undefined ? { durationSeconds } : {}),
     ...(cronExpression ? { cronExpression } : {}),
+  };
+}
+
+export interface BlockingBackgroundCommandInfo {
+  callId: string;
+  toolName: string;
+  commandSnippet?: string;
+  waitMsBeforeAsync?: number;
+  notificationTimeoutSeconds?: number;
+  startedAt: number;
+}
+
+const MAX_BG_CMD_SNIPPET_CHARS = 72;
+
+function formatCompactElapsedMs(ms: number): string {
+  const safeMs = Math.max(0, Math.round(ms));
+  if (safeMs < 1_000) return `${safeMs}ms`;
+  return `${Math.round(safeMs / 1_000)}s`;
+}
+
+function readFiniteNonNegativeNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return undefined;
+}
+
+function extractRedactedCommandSnippet(
+  rec: Record<string, unknown> | null,
+  name?: string | null,
+  title?: string | null,
+): string | undefined {
+  const candidates: unknown[] = [
+    rec?.CommandLine,
+    rec?.commandLine,
+    rec?.command,
+    rec?.cmd,
+    rec?.script,
+    rec?.toolSummary,
+    rec?.description,
+  ];
+  let raw: string | undefined;
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) {
+      raw = c;
+      break;
+    }
+  }
+  if (!raw && typeof title === "string" && title.trim().length > 0) {
+    const normTitle = title.replace(/\s+/g, " ").trim();
+    const normName = typeof name === "string" ? name.replace(/\s+/g, " ").trim() : "";
+    if (normTitle.toLowerCase() !== normName.toLowerCase()) {
+      raw = normTitle;
+    }
+  }
+  if (!raw) return undefined;
+  const cleaned = redactExtensionString(raw).replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.length <= MAX_BG_CMD_SNIPPET_CHARS
+    ? cleaned
+    : `${cleaned.slice(0, MAX_BG_CMD_SNIPPET_CHARS - 1)}…`;
+}
+
+/**
+ * Detects whether a still-open ACP tool call corresponds to a non-daemon backgroundable
+ * shell/command execution (e.g. `run_command` with `WaitMsBeforeAsync` /
+ * `NotificationTimeoutSeconds`, or any open `shell` tool where `IsDaemon !== true`)
+ * that keeps `session/prompt` open until `turnInactivityTimeoutMs` fires.
+ *
+ * Explicitly ignores daemon launches (`IsDaemon: true`), client-native `schedule` timers,
+ * and non-shell MCP tools.
+ */
+export function detectBlockingBackgroundCommandToolCall(params: {
+  name?: string | null;
+  title?: string | null;
+  toolCategory?: ToolCategory;
+  rawInput?: unknown;
+}): Omit<BlockingBackgroundCommandInfo, "callId" | "startedAt"> | null {
+  if (
+    detectClientNativeScheduleToolCall({
+      name: params.name,
+      title: params.title,
+      rawInput: params.rawInput,
+    })
+  ) {
+    return null;
+  }
+
+  const rec = tryParseJsonRecord(params.rawInput);
+  if (rec && (rec.IsDaemon === true || rec.isDaemon === true || rec.is_daemon === true)) {
+    return null;
+  }
+
+  const waitMsBeforeAsync = readFiniteNonNegativeNumber(
+    rec?.WaitMsBeforeAsync ?? rec?.waitMsBeforeAsync ?? rec?.wait_ms_before_async,
+  );
+  const rawNotifSec = readFiniteNonNegativeNumber(
+    rec?.NotificationTimeoutSeconds ??
+      rec?.notificationTimeoutSeconds ??
+      rec?.notification_timeout_seconds,
+  );
+  const notificationTimeoutSeconds =
+    rawNotifSec !== undefined && rawNotifSec > 0 ? rawNotifSec : undefined;
+  const hasAsyncBgFields =
+    waitMsBeforeAsync !== undefined || notificationTimeoutSeconds !== undefined;
+
+  const effectiveCategory =
+    params.toolCategory ?? resolveAcpToolCategory(params.name, params.title, params.rawInput);
+  const isShellCategory = effectiveCategory === "shell";
+
+  if (!isShellCategory && !hasAsyncBgFields) {
+    return null;
+  }
+
+  const toolName =
+    (typeof params.name === "string" && params.name.trim()) ||
+    (typeof params.title === "string" && params.title.trim()) ||
+    "shell";
+  const commandSnippet = extractRedactedCommandSnippet(rec, params.name, params.title);
+
+  return {
+    toolName: toolName.replace(/\s+/g, " ").trim(),
+    ...(commandSnippet ? { commandSnippet } : {}),
+    ...(waitMsBeforeAsync !== undefined ? { waitMsBeforeAsync } : {}),
+    ...(notificationTimeoutSeconds !== undefined ? { notificationTimeoutSeconds } : {}),
   };
 }
 
@@ -3365,6 +3495,31 @@ export class AcpProviderAdapter {
             .notify(acp.methods.agent.session.cancel, { sessionId })
             .catch(() => undefined);
           const openTimers = [...turnCtx.openClientScheduleTimers.values()];
+          const openBgCommands: BlockingBackgroundCommandInfo[] = [];
+          for (const [callId, startedAt] of turnCtx.toolStartTimes.entries()) {
+            if (turnCtx.closedToolCallIds.has(callId)) continue;
+            if (turnCtx.openClientScheduleTimers.has(callId)) continue;
+            const meta = turnCtx.toolNamesByCallId.get(callId);
+            if (!meta) continue;
+            const detectedBg = detectBlockingBackgroundCommandToolCall({
+              name: meta.name,
+              title: meta.title,
+              toolCategory: meta.toolCategory,
+              rawInput: meta.rawInput,
+            });
+            if (detectedBg) {
+              openBgCommands.push({
+                callId,
+                ...detectedBg,
+                startedAt,
+              });
+            }
+          }
+          const streamedPartialText = sanitizeErrorPartialText(turnCtx.textChunks.join(""));
+          const streamedNote =
+            streamedPartialText !== undefined
+              ? " Assistant text was already streamed before the turn stalled."
+              : "";
           let timeoutMsg = `ACP turn inactivity timeout (${this.turnInactivityTimeoutMs}ms) for ${this.config.id} (session ${sessionId})`;
           if (openTimers.length > 0) {
             const timerSummary = openTimers
@@ -3378,13 +3533,24 @@ export class AcpProviderAdapter {
                 return `${t.toolName}(${detail})`;
               })
               .join(", ");
-            const streamedNote =
-              turnCtx.textChunks.join("").trim().length > 0
-                ? " Assistant text was already streamed before the turn stalled."
-                : "";
             timeoutMsg +=
               ` — blocked by unresolved client-native schedule timer [${timerSummary}].${streamedNote}` +
               ` Client-native \`schedule\` timers keep the ACP turn open and are cancelled on timeout; use Hub MCP \`nous_schedule_wakeup\` instead for non-blocking delayed wakeups.`;
+          } else if (openBgCommands.length > 0) {
+            const nowMs = Date.now();
+            const cmdSummary = openBgCommands
+              .slice(0, 2)
+              .map((c) => {
+                const elapsed = formatCompactElapsedMs(nowMs - c.startedAt);
+                const snippetPart = c.commandSnippet ? `${JSON.stringify(c.commandSnippet)}, ` : "";
+                return `${c.toolName}(${snippetPart}elapsed ${elapsed})`;
+              })
+              .join(", ");
+            const extraCount =
+              openBgCommands.length > 2 ? ` (+${openBgCommands.length - 2} more)` : "";
+            timeoutMsg +=
+              ` — blocked by unresolved non-daemon background command [${cmdSummary}${extraCount}].${streamedNote}` +
+              ` Non-daemon background commands keep the ACP turn open until timeout; use \`IsDaemon: true\` / external daemon for long-running processes or Hub MCP \`nous_schedule_wakeup\` for delayed wakeups.`;
           }
           const timeoutErr = new Error(timeoutMsg);
           const classified = classifyProviderError(timeoutErr, {
@@ -3400,6 +3566,7 @@ export class AcpProviderAdapter {
                 retryableForFailover: true,
               },
               turnCtx.mutatingToolCallIds.size,
+              streamedPartialText,
             ),
           );
         }, this.turnInactivityTimeoutMs);
@@ -3599,9 +3766,17 @@ export class AcpProviderAdapter {
             mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
           };
         }
+        const partialText = sanitizeErrorPartialText(turnCtx.textChunks.join(""));
         const turnErr =
           err instanceof AcpTurnError
-            ? err
+            ? err.partialText !== undefined || partialText === undefined
+              ? err
+              : new AcpTurnError(
+                  err.cause ?? err,
+                  err.classified,
+                  err.mutatingToolCalls,
+                  partialText,
+                )
             : new AcpTurnError(
                 err,
                 classifyProviderError(err, {
@@ -3612,6 +3787,7 @@ export class AcpProviderAdapter {
                   provider: this.config.id,
                 }),
                 turnCtx.mutatingToolCallIds.size,
+                partialText,
               );
         if (
           !activeEntry.alive ||

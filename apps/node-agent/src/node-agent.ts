@@ -1890,6 +1890,12 @@ export class NodeAgent {
                 err instanceof AcpTurnError
                   ? Math.max(mutatingToolCallIds.size, err.mutatingToolCalls)
                   : mutatingToolCallIds.size;
+              const partialText =
+                err instanceof AcpTurnError &&
+                typeof err.partialText === "string" &&
+                err.partialText.trim().length > 0
+                  ? err.partialText
+                  : undefined;
               runState.lastEventSeq++;
               this.emitSessionEvent(
                 {
@@ -1908,6 +1914,7 @@ export class NodeAgent {
                       ? { retryAfterMs: classified.retryAfterMs }
                       : {}),
                     mutatingToolCalls,
+                    ...(partialText !== undefined ? { partialText } : {}),
                   },
                 },
                 "normal",
