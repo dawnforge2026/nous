@@ -76,10 +76,19 @@ export function registerSessionCommands(ctx: CliContext): void {
     .description("List sessions with previews, pin, and archive state")
     .option("--archived", "Show only archived sessions")
     .option("--active", "Show only non-archived sessions")
+    .option("--bot <botId>", "Filter sessions owned by a specific Bot ID or name")
+    .option("--workstream <workstreamId>", "Filter sessions bound to a specific Workstream ID")
+    .option("--include-sidechats", "Include unlisted contextual sidechat sessions", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
-      const qs = opts.archived ? "?archived=true" : opts.active ? "?archived=false" : "";
-      printOut(await hubApi(`/api/v1/sessions${qs}`), g.json);
+      const qs = new URLSearchParams();
+      if (opts.archived) qs.set("archived", "true");
+      else if (opts.active) qs.set("archived", "false");
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.workstream) qs.set("workstreamId", String(opts.workstream).trim());
+      if (opts.includeSidechats) qs.set("includeSidechats", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/sessions${suffix}`), g.json);
     });
   sessCmd
     .command("create")
@@ -534,6 +543,65 @@ export function registerSessionCommands(ctx: CliContext): void {
       );
     });
   sessCmd
+    .command("retry <sessionId>")
+    .description("Retry the most recent user turn on an idle/failed session")
+    .option("--cwd <dir>", "Optional working directory override")
+    .option("--sandbox", "Enable OS sandbox for the retried turn")
+    .option("--no-sandbox", "Disable OS sandbox for the retried turn")
+    .action(async (sessionId: string, opts, cmd: Command) => {
+      const g = program.opts<{ json: boolean }>();
+      const explicitSandbox =
+        cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/retry`, {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(String(opts.cwd)) } : {}),
+            ...(explicitSandbox !== undefined ? { useSandbox: explicitSandbox } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("subagents <sessionId>")
+    .description("List subagent summaries for a session or inspect events for a specific subagent")
+    .option("--subagent <subagentId>", "Inspect persisted events for a specific subagent ID")
+    .option("--turn <n>", "Filter summaries by non-negative turn index")
+    .option("--only-errors", "When --subagent is set, return only error events", false)
+    .option("--tail <n>", "When --subagent is set, return latest N events")
+    .option("--limit <n>", "When --subagent is set, max events to return")
+    .option("--include-superseded", "When --subagent is set, include superseded events", false)
+    .action(async (sessionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const encodedSid = encodeURIComponent(sessionId.trim());
+      if (opts.subagent) {
+        const qs = new URLSearchParams();
+        if (opts.onlyErrors) qs.set("onlyErrors", "1");
+        if (opts.tail !== undefined) {
+          qs.set("tail", String(parseBoundedIntOption(String(opts.tail), "--tail", 1, 2000)));
+        }
+        if (opts.limit !== undefined) {
+          qs.set("limit", String(parseBoundedIntOption(String(opts.limit), "--limit", 1, 2000)));
+        }
+        if (opts.includeSuperseded) qs.set("includeSuperseded", "1");
+        const suffix = qs.toString() ? `?${qs.toString()}` : "";
+        printOut(
+          await hubApi(
+            `/api/v1/sessions/${encodedSid}/subagents/${encodeURIComponent(String(opts.subagent).trim())}/events${suffix}`,
+          ),
+          g.json,
+        );
+        return;
+      }
+      const qs = new URLSearchParams();
+      if (opts.turn !== undefined) {
+        qs.set("turnIndex", String(parseNonNegativeIntOption(String(opts.turn), "--turn")));
+      }
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      printOut(await hubApi(`/api/v1/sessions/${encodedSid}/subagents${suffix}`), g.json);
+    });
+  sessCmd
     .command("fork <sessionId>")
     .description("Non-destructively fork a session (optionally at an earlier turn or with a CoW cloned worktree)")
     .option("--at-turn <n>", "Turn index to fork at (defaults to latest turn)")
@@ -682,7 +750,17 @@ export function registerSessionCommands(ctx: CliContext): void {
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       printOut(await hubApi(`/api/v1/approvals${suffix}`), g.json);
     });
-  const jobsCmd = program.command("jobs").description("Dismiss acknowledged failed/stalled execution jobs");
+  const jobsCmd = program.command("jobs").description("Retry or dismiss failed/stalled execution jobs");
+  jobsCmd
+    .command("retry <jobId>")
+    .description("Retry a failed or stalled execution job")
+    .action(async (jobId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/jobs/${encodeURIComponent(jobId.trim())}/retry`, { method: "POST" }),
+        g.json,
+      );
+    });
   jobsCmd
     .command("dismiss <jobId>")
     .description("Dismiss a single failed/stalled job from Needs You")

@@ -1,14 +1,26 @@
-import { resolve } from "node:path";
+import { chmodSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { createBlindRelayServer } from "@nous/cloud-relay";
 import { resolveBundledToolBinDirs, runDoctor, syncManifestDependencies } from "@nous/node-runtimes";
-import { LifecycleTargetSchema, RpcMethodSchemas } from "@nous/protocol";
-import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
+import { LifecycleTargetSchema, NousProfileConfigSchema, RpcMethodSchemas, type NousProfileConfig } from "@nous/protocol";
+import {
+  defaultHubUrl,
+  parseBoundedIntOption,
+  parseNonNegativeIntOption,
+  printOut,
+  resolveCliToken,
+  splitCsv,
+  type CliContext,
+} from "../cli-helpers.js";
 import { runLifecycleCommand, runLifecycleStatusCommand } from "../lifecycle.js";
 import {
   defaultProfilesBaseDir,
   initProfile,
   loadProfile,
+  profileConfigPath,
+  readCurrentProfileName,
   renderDeploymentArtifact,
+  stripUtf8Bom,
   validateProfilesIsolation,
   type DeployRole,
   type DeployTargetOs,
@@ -21,23 +33,262 @@ import {
 } from "../skill-installer.js";
 import { CLI_SKILLS_MANUAL, CLI_VERSION } from "../skills-doc.js";
 
+interface DoctorProfileCheckResult {
+  checked: boolean;
+  profile: string | null;
+  configPath: string | null;
+  configValid: boolean;
+  credentialsMode: string | null;
+  credentialsPermOk: boolean;
+  keysDirMode: string | null;
+  keysDirPermOk: boolean;
+  issues: string[];
+  ok: boolean;
+  parsedConfig?: NousProfileConfig;
+}
+
+interface DoctorIsolationCheckResult {
+  checked: boolean;
+  profiles: string[];
+  isolated: boolean;
+  violations: string[];
+  warnings: string[];
+}
+
+interface DoctorHubCheckResult {
+  checked: boolean;
+  hubUrl: string;
+  reachable: boolean;
+  healthOk: boolean;
+  authenticated: boolean;
+  healthStatus?: number;
+  authStatus?: number;
+  error?: string;
+}
+
+interface DoctorFixAction {
+  action: string;
+  target: string;
+  status: "fixed" | "would_fix" | "skipped" | "failed";
+  detail?: string;
+}
+
+function inspectProfileForDoctor(
+  profileName: string | null,
+  profilesRoot: string,
+): DoctorProfileCheckResult {
+  if (!profileName) {
+    return {
+      checked: false,
+      profile: null,
+      configPath: null,
+      configValid: true,
+      credentialsMode: null,
+      credentialsPermOk: true,
+      keysDirMode: null,
+      keysDirPermOk: true,
+      issues: [],
+      ok: true,
+    };
+  }
+
+  const cfgPath = profileConfigPath(profileName, profilesRoot);
+  const issues: string[] = [];
+  let parsedConfig: NousProfileConfig | undefined;
+  let configValid = false;
+
+  if (!existsSync(cfgPath)) {
+    issues.push(`Profile config not found: ${cfgPath}`);
+  } else {
+    try {
+      parsedConfig = NousProfileConfigSchema.parse(
+        JSON.parse(stripUtf8Bom(readFileSync(cfgPath, "utf-8"))),
+      );
+      configValid = true;
+    } catch (err) {
+      issues.push(
+        `Invalid profile.json (${cfgPath}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  let credentialsMode: string | null = null;
+  let credentialsPermOk = true;
+  let keysDirMode: string | null = null;
+  let keysDirPermOk = true;
+
+  if (parsedConfig && process.platform !== "win32") {
+    if (existsSync(parsedConfig.paths.credentialsFile)) {
+      const mode = statSync(parsedConfig.paths.credentialsFile).mode & 0o777;
+      credentialsMode = `0${mode.toString(8).padStart(3, "0")}`;
+      if ((mode & 0o077) !== 0) {
+        credentialsPermOk = false;
+        issues.push(
+          `credentials.env (${parsedConfig.paths.credentialsFile}) has permissive mode ${credentialsMode}; expected 0600`,
+        );
+      }
+    }
+    if (existsSync(parsedConfig.paths.keysDir)) {
+      const mode = statSync(parsedConfig.paths.keysDir).mode & 0o777;
+      keysDirMode = `0${mode.toString(8).padStart(3, "0")}`;
+      if ((mode & 0o077) !== 0) {
+        keysDirPermOk = false;
+        issues.push(
+          `keys directory (${parsedConfig.paths.keysDir}) has permissive mode ${keysDirMode}; expected 0700`,
+        );
+      }
+    }
+  }
+
+  return {
+    checked: true,
+    profile: profileName,
+    configPath: cfgPath,
+    configValid,
+    credentialsMode,
+    credentialsPermOk,
+    keysDirMode,
+    keysDirPermOk,
+    issues,
+    ok: configValid && credentialsPermOk && keysDirPermOk,
+    parsedConfig,
+  };
+}
+
+function inspectMultiProfileIsolation(profilesRoot: string): DoctorIsolationCheckResult {
+  if (!existsSync(profilesRoot)) {
+    return { checked: false, profiles: [], isolated: true, violations: [], warnings: [] };
+  }
+  let profileNames: string[] = [];
+  try {
+    profileNames = readdirSync(profilesRoot)
+      .filter((entry) => existsSync(profileConfigPath(entry, profilesRoot)))
+      .sort();
+  } catch {
+    return { checked: false, profiles: [], isolated: true, violations: [], warnings: [] };
+  }
+  if (profileNames.length < 2) {
+    return {
+      checked: false,
+      profiles: profileNames,
+      isolated: true,
+      violations: [],
+      warnings: [],
+    };
+  }
+  try {
+    const report = validateProfilesIsolation(profileNames, profilesRoot);
+    return {
+      checked: true,
+      profiles: profileNames,
+      isolated: report.isolated,
+      violations: report.violations,
+      warnings: report.warnings,
+    };
+  } catch (err) {
+    return {
+      checked: true,
+      profiles: profileNames,
+      isolated: false,
+      violations: [err instanceof Error ? err.message : String(err)],
+      warnings: [],
+    };
+  }
+}
+
+async function probeHubForDoctor(
+  hubUrl: string,
+  token: string | undefined,
+): Promise<DoctorHubCheckResult> {
+  const base = hubUrl.replace(/\/+$/, "");
+  const headers = token ? { authorization: `Bearer ${token}` } : undefined;
+  let reachable = false;
+  let healthOk = false;
+  let authenticated = false;
+  let healthStatus: number | undefined;
+  let authStatus: number | undefined;
+  let error: string | undefined;
+
+  try {
+    const healthRes = await fetch(`${base}/api/v1/health`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(3_000),
+    });
+    reachable = true;
+    healthStatus = healthRes.status;
+    healthOk = healthRes.ok;
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+    return {
+      checked: true,
+      hubUrl: base,
+      reachable: false,
+      healthOk: false,
+      authenticated: false,
+      error,
+    };
+  }
+
+  try {
+    const authRes = await fetch(`${base}/api/v1/auth/status`, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(3_000),
+    });
+    authStatus = authRes.status;
+    if (authRes.ok) {
+      const body = (await authRes.json().catch(() => ({}))) as { authenticated?: boolean };
+      authenticated = body.authenticated === true;
+      if (!healthOk && healthStatus === 401 && authenticated) {
+        healthOk = true;
+      }
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+
+  return {
+    checked: true,
+    hubUrl: base,
+    reachable,
+    healthOk,
+    authenticated,
+    ...(healthStatus !== undefined ? { healthStatus } : {}),
+    ...(authStatus !== undefined ? { authStatus } : {}),
+    ...(error ? { error } : {}),
+  };
+}
+
 export function registerSystemCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
 
   program
     .command("doctor")
-    .description("Check or sync local node dependencies against binary-manifest.json")
+    .description("Check or repair local node dependencies, profile permissions, isolation, and Hub health")
     .option("--manifest <path>", "Path to binary-manifest.json (defaults to bundled manifest)")
     .option("--sync", "Download & SHA-256 verify pinned binaries from binary-manifest.json", false)
-    .option("--dry-run", "Show planned --sync actions without mutating disk", false)
+    .option("--fix", "Repair overly permissive profile credentials/keys permissions (and sync if --sync)", false)
+    .option("--profile <name>", "Isolated profile name to validate/repair")
+    .option("--profiles-root <dir>", "Base directory for isolated profiles", defaultProfilesBaseDir())
+    .option("--check-hub", "Explicitly probe Hub /api/v1/health and /api/v1/auth/status", false)
+    .option("--dry-run", "Show planned --sync or --fix actions without mutating disk", false)
     .option("--install-npm", "Also install pinned npm CLI packages during --sync", false)
     .option("--bin-dir <dir>", "Target install directory for standalone binaries")
     .action(async (opts) => {
-      const globalOpts = program.opts<{ json: boolean }>();
+      const globalOpts = program.opts<{
+        hub?: string;
+        profile?: string;
+        token?: string;
+        json: boolean;
+      }>();
       const extraBinDirs = resolveBundledToolBinDirs({
         extraDirs: opts.binDir ? [resolve(opts.binDir)] : undefined,
       });
-      if (opts.sync) {
+
+      const isExtendedMode = Boolean(opts.fix || opts.profile || opts.checkHub);
+
+      if (opts.sync && !opts.fix && !opts.profile && !opts.checkHub) {
         const syncReport = await syncManifestDependencies({
           manifestPath: opts.manifest,
           extraBinDirs,
@@ -49,12 +300,168 @@ export function registerSystemCommands(ctx: CliContext): void {
         if (!syncReport.allSynced || !syncReport.doctor.healthy) process.exitCode = 1;
         return;
       }
-      const report = await runDoctor({
-        manifestPath: opts.manifest,
-        extraBinDirs,
-      });
-      printOut(report, globalOpts.json);
-      if (!report.healthy) process.exitCode = 1;
+
+      if (!isExtendedMode) {
+        const report = await runDoctor({
+          manifestPath: opts.manifest,
+          extraBinDirs,
+        });
+        printOut(report, globalOpts.json);
+        if (!report.healthy) process.exitCode = 1;
+        return;
+      }
+
+      const profilesRoot = String(opts.profilesRoot || defaultProfilesBaseDir());
+      const resolvedProfileName =
+        String(
+          opts.profile ??
+            globalOpts.profile ??
+            process.env.NOUS_PROFILE ??
+            readCurrentProfileName(profilesRoot) ??
+            "",
+        ).trim() || null;
+
+      const resolveDoctorHubUrl = (cfg?: NousProfileConfig): string => {
+        if (globalOpts.hub?.trim()) return globalOpts.hub.trim();
+        if (cfg) {
+          const rawHost = cfg.hub.host.trim();
+          const host =
+            !rawHost || rawHost === "0.0.0.0" || rawHost === "::" || rawHost === "[::]"
+              ? "127.0.0.1"
+              : rawHost;
+          return `http://${host}:${cfg.hub.port}`;
+        }
+        return defaultHubUrl(resolvedProfileName ?? undefined);
+      };
+
+      const resolveDoctorToken = (cfg?: NousProfileConfig): string | undefined => {
+        if (globalOpts.token?.trim()) return globalOpts.token.trim();
+        if (cfg && existsSync(cfg.paths.credentialsFile)) {
+          try {
+            const raw = readFileSync(cfg.paths.credentialsFile, "utf-8");
+            const m = /^\s*NOUS_API_TOKEN\s*=\s*["']?([^"'\r\n]+)["']?/m.exec(raw);
+            if (m?.[1]?.trim()) return m[1].trim();
+          } catch {
+            // fallback below
+          }
+        }
+        return resolveCliToken(globalOpts.token, resolvedProfileName ?? undefined);
+      };
+
+      const captureSnapshot = async () => {
+        const doctor = await runDoctor({
+          manifestPath: opts.manifest,
+          extraBinDirs,
+        });
+        const profileRaw = inspectProfileForDoctor(resolvedProfileName, profilesRoot);
+        const isolation = inspectMultiProfileIsolation(profilesRoot);
+        const hubUrl = resolveDoctorHubUrl(profileRaw.parsedConfig);
+        const token = resolveDoctorToken(profileRaw.parsedConfig);
+        const hub = await probeHubForDoctor(hubUrl, token);
+        const { parsedConfig, ...profile } = profileRaw;
+        return {
+          snapshot: { doctor, profile, isolation, hub },
+          parsedConfig,
+        };
+      };
+
+      const beforeRes = await captureSnapshot();
+      const actionsTaken: DoctorFixAction[] = [];
+
+      if (opts.fix) {
+        const cfg = beforeRes.parsedConfig;
+        if (cfg && process.platform !== "win32") {
+          if (!beforeRes.snapshot.profile.credentialsPermOk && existsSync(cfg.paths.credentialsFile)) {
+            if (opts.dryRun) {
+              actionsTaken.push({
+                action: "chmod_credentials",
+                target: cfg.paths.credentialsFile,
+                status: "would_fix",
+                detail: `${beforeRes.snapshot.profile.credentialsMode} -> 0600`,
+              });
+            } else {
+              try {
+                chmodSync(cfg.paths.credentialsFile, 0o600);
+                actionsTaken.push({
+                  action: "chmod_credentials",
+                  target: cfg.paths.credentialsFile,
+                  status: "fixed",
+                  detail: `${beforeRes.snapshot.profile.credentialsMode} -> 0600`,
+                });
+              } catch (err) {
+                actionsTaken.push({
+                  action: "chmod_credentials",
+                  target: cfg.paths.credentialsFile,
+                  status: "failed",
+                  detail: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+          if (!beforeRes.snapshot.profile.keysDirPermOk && existsSync(cfg.paths.keysDir)) {
+            if (opts.dryRun) {
+              actionsTaken.push({
+                action: "chmod_keys_dir",
+                target: cfg.paths.keysDir,
+                status: "would_fix",
+                detail: `${beforeRes.snapshot.profile.keysDirMode} -> 0700`,
+              });
+            } else {
+              try {
+                chmodSync(cfg.paths.keysDir, 0o700);
+                actionsTaken.push({
+                  action: "chmod_keys_dir",
+                  target: cfg.paths.keysDir,
+                  status: "fixed",
+                  detail: `${beforeRes.snapshot.profile.keysDirMode} -> 0700`,
+                });
+              } catch (err) {
+                actionsTaken.push({
+                  action: "chmod_keys_dir",
+                  target: cfg.paths.keysDir,
+                  status: "failed",
+                  detail: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+        }
+
+        if (opts.sync) {
+          const syncReport = await syncManifestDependencies({
+            manifestPath: opts.manifest,
+            extraBinDirs,
+            dryRun: Boolean(opts.dryRun),
+            installNpmPackages: Boolean(opts.installNpm),
+            installBinDir: opts.binDir ? resolve(opts.binDir) : undefined,
+          });
+          actionsTaken.push({
+            action: "sync_manifest_binaries",
+            target: opts.manifest ?? "bundled-manifest",
+            status: opts.dryRun ? "would_fix" : syncReport.allSynced ? "fixed" : "failed",
+            detail: `allSynced=${String(syncReport.allSynced)}`,
+          });
+        }
+      }
+
+      const afterRes = opts.fix ? await captureSnapshot() : beforeRes;
+      const hubRequiredOk = opts.checkHub
+        ? afterRes.snapshot.hub.reachable && afterRes.snapshot.hub.healthOk
+        : true;
+      const ok =
+        afterRes.snapshot.doctor.healthy &&
+        afterRes.snapshot.profile.ok &&
+        afterRes.snapshot.isolation.isolated &&
+        hubRequiredOk;
+
+      const output = {
+        before: beforeRes.snapshot,
+        actionsTaken,
+        after: afterRes.snapshot,
+        ok,
+      };
+      printOut(output, globalOpts.json);
+      if (!ok) process.exitCode = 1;
     });
   const profileCmd = program.command("profile").description("Manage physically isolated dual-instance profiles (work / home)");
   profileCmd
@@ -367,18 +774,27 @@ export function registerSystemCommands(ctx: CliContext): void {
     .command("runs")
     .description("Query persisted Hub hook execution audit runs (hub_hook_runs)")
     .option("--event <eventName>", "Filter by hook event name (e.g. before_tool_call, after_turn)")
+    .option("--kind <kind>", "Filter by hook kind (guard|observer)")
     .option("--hook <hookId>", "Filter by hook ID")
     .option("--session <sessionId>", "Filter by session ID")
+    .option("--bot <botId>", "Filter by bot ID")
+    .option("--tool <toolName>", "Filter by tool name")
     .option("--outcome <outcome>", "Filter by outcome (allow|deny|escalate_l2|observed|timeout|error)")
     .option("--limit <n>", "Maximum audit rows to return (1..500)", "50")
+    .option("--offset <n>", "Pagination offset (non-negative integer)", "0")
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
       const limit = parseBoundedIntOption(opts.limit, "--limit", 1, 500);
+      const offset = parseNonNegativeIntOption(opts.offset, "--offset");
       const qs = new URLSearchParams();
       qs.set("limit", String(limit));
+      if (offset > 0) qs.set("offset", String(offset));
       if (opts.event) qs.set("event", String(opts.event).trim());
+      if (opts.kind) qs.set("kind", String(opts.kind).trim());
       if (opts.hook) qs.set("hookId", String(opts.hook).trim());
       if (opts.session) qs.set("sessionId", String(opts.session).trim());
+      if (opts.bot) qs.set("botId", String(opts.bot).trim());
+      if (opts.tool) qs.set("toolName", String(opts.tool).trim());
       if (opts.outcome) qs.set("outcome", String(opts.outcome).trim());
       const res = await hubApi(`/api/v1/hooks/runs?${qs.toString()}`);
       printOut(res, g.json);
@@ -418,6 +834,136 @@ export function registerSystemCommands(ctx: CliContext): void {
       const res = await hubApi("/api/v1/hooks/dry-run", {
         method: "POST",
         body: JSON.stringify(body),
+      });
+      printOut(res, g.json);
+    });
+  hooksCmd
+    .command("add")
+    .description("Register a runtime Hub lifecycle hook (declarative or webhook)")
+    .requiredOption("--name <name>", "Hook display name (also derives default ID if --id omitted)")
+    .requiredOption("--event <event>", "Comma-separated hook event name(s) (e.g. before_tool_call, after_turn)")
+    .option("--type <type>", "Handler type: declarative|webhook|local", "declarative")
+    .option("--id <hookId>", "Optional explicit hook ID")
+    .option("--kind <kind>", "Hook kind: guard|observer (inferred from --event if omitted)")
+    .option("--decision <decision>", "Guard decision for declarative hooks: allow|deny|escalate_l2")
+    .option("--url <webhookUrl>", "HTTP/HTTPS webhook URL when --type webhook")
+    .option("--bot <botId>", "Optional bot ID/slug scope filter")
+    .option("--tool <toolPattern>", "Optional tool name glob or /regex/ filter")
+    .option("--input-pattern <pattern>", "Optional substring or /regex/ filter against args/prompt")
+    .option("--reason <text>", "Optional human-readable reason recorded on hook match")
+    .option("--disabled", "Register hook in disabled state", false)
+    .option("--config <json>", "Optional JSON object of additional hook fields (decision, priority, timeoutMs, etc.)")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      let extraConfig: Record<string, unknown> = {};
+      if (opts.config !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(String(opts.config));
+        } catch (err) {
+          throw new Error(`Invalid --config JSON: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("--config must be a JSON object");
+        }
+        extraConfig = parsed as Record<string, unknown>;
+      }
+      const events = splitCsv(String(opts.event)) ?? [];
+      if (events.length === 0) {
+        throw new Error("--event must specify at least one hook event name.");
+      }
+      const isGuardEvent = events.every((e) => e === "before_tool_call" || e === "before_turn");
+      const kind = String(opts.kind ?? extraConfig.kind ?? (isGuardEvent ? "guard" : "observer")).trim();
+      const handlerType = String(opts.type ?? extraConfig.handlerType ?? "declarative").trim();
+      const rawName = String(opts.name).trim();
+      const derivedId =
+        String(opts.id ?? extraConfig.id ?? "").trim() ||
+        rawName
+          .toLowerCase()
+          .replace(/[^a-z0-9_.:-]+/g, "-")
+          .replace(/^-+|-+$/g, "") ||
+        `hook-${Date.now()}`;
+      const body: Record<string, unknown> = {
+        ...extraConfig,
+        id: derivedId,
+        name: rawName,
+        kind,
+        events,
+        handlerType,
+        ...(opts.url !== undefined ? { webhookUrl: String(opts.url).trim() } : {}),
+        ...(opts.bot !== undefined ? { botId: String(opts.bot).trim() } : {}),
+        ...(opts.tool !== undefined ? { toolPattern: String(opts.tool).trim() } : {}),
+        ...(opts.inputPattern !== undefined ? { inputPattern: String(opts.inputPattern) } : {}),
+        ...(opts.reason !== undefined ? { reason: String(opts.reason) } : {}),
+        ...(opts.decision !== undefined ? { decision: String(opts.decision).trim() } : {}),
+        ...(opts.disabled ? { enabled: false } : {}),
+      };
+      if (kind === "guard" && handlerType === "declarative" && body.decision === undefined && body.action === undefined) {
+        body.decision = "allow";
+      }
+      const res = await hubApi("/api/v1/hooks", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      printOut(res, g.json);
+    });
+  hooksCmd
+    .command("update <hookId>")
+    .description("Update an existing runtime Hub lifecycle hook")
+    .option("--enabled", "Enable the hook")
+    .option("--disabled", "Disable the hook")
+    .option("--name <name>", "Updated hook display name")
+    .option("--event <event>", "Updated comma-separated hook event name(s)")
+    .option("--decision <decision>", "Updated guard decision: allow|deny|escalate_l2")
+    .option("--url <webhookUrl>", "Updated webhook URL")
+    .option("--bot <botId>", "Updated bot ID filter (or `clear` to remove)")
+    .option("--tool <toolPattern>", "Updated tool pattern filter (or `clear` to remove)")
+    .option("--reason <text>", "Updated reason text")
+    .option("--config <json>", "Optional JSON object of additional fields to patch")
+    .action(async (hookId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      let patch: Record<string, unknown> = {};
+      if (opts.config !== undefined) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(String(opts.config));
+        } catch (err) {
+          throw new Error(`Invalid --config JSON: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("--config must be a JSON object");
+        }
+        patch = { ...(parsed as Record<string, unknown>) };
+      }
+      if (opts.enabled && opts.disabled) {
+        throw new Error("Cannot pass both --enabled and --disabled.");
+      }
+      if (opts.enabled) patch.enabled = true;
+      if (opts.disabled) patch.enabled = false;
+      if (opts.name !== undefined) patch.name = String(opts.name).trim();
+      if (opts.event !== undefined) patch.events = splitCsv(String(opts.event)) ?? [];
+      if (opts.decision !== undefined) patch.decision = String(opts.decision).trim();
+      if (opts.url !== undefined) patch.webhookUrl = String(opts.url).trim();
+      if (opts.bot !== undefined) {
+        patch.botId = opts.bot === "clear" || opts.bot === "" ? null : String(opts.bot).trim();
+      }
+      if (opts.tool !== undefined) {
+        patch.toolPattern = opts.tool === "clear" || opts.tool === "" ? null : String(opts.tool).trim();
+      }
+      if (opts.reason !== undefined) patch.reason = String(opts.reason);
+      const res = await hubApi(`/api/v1/hooks/${encodeURIComponent(hookId.trim())}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      printOut(res, g.json);
+    });
+  hooksCmd
+    .command("delete <hookId>")
+    .description("Delete a registered runtime Hub lifecycle hook")
+    .action(async (hookId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      const res = await hubApi(`/api/v1/hooks/${encodeURIComponent(hookId.trim())}`, {
+        method: "DELETE",
       });
       printOut(res, g.json);
     });

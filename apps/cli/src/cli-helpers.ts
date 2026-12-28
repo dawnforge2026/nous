@@ -1,5 +1,10 @@
 import { Command } from "commander";
-import { loadCredentialsEnvFile, loadProfile, normalizeRemotePathInput } from "./profiles.js";
+import {
+  loadCredentialsEnvFile,
+  loadProfile,
+  normalizeRemotePathInput,
+  readCurrentProfileName,
+} from "./profiles.js";
 
 export interface CliContext {
   program: Command;
@@ -7,12 +12,23 @@ export interface CliContext {
   json: () => boolean;
 }
 
+export type CliTokenSource = "flag" | "env" | "profile_credentials" | "none";
+
+export function resolveEffectiveProfileName(explicitProfile?: string): string | undefined {
+  const explicit = explicitProfile?.trim();
+  if (explicit) return explicit;
+  const envProfile = process.env.NOUS_PROFILE?.trim();
+  if (envProfile) return envProfile;
+  return readCurrentProfileName() ?? undefined;
+}
+
 export function defaultHubUrl(profileName?: string): string {
   const explicitProfile = profileName?.trim();
   if (!explicitProfile && process.env.NOUS_HUB_URL?.trim()) {
     return process.env.NOUS_HUB_URL.trim();
   }
-  const resolvedProfile = explicitProfile || process.env.NOUS_PROFILE?.trim();
+  const resolvedProfile =
+    explicitProfile || process.env.NOUS_PROFILE?.trim() || readCurrentProfileName() || undefined;
   if (resolvedProfile) {
     try {
       const cfg = loadProfile(resolvedProfile);
@@ -32,25 +48,50 @@ export function defaultHubUrl(profileName?: string): string {
   return "http://127.0.0.1:8787";
 }
 
-export function resolveCliToken(explicitToken?: string, explicitProfile?: string): string | undefined {
-  if (explicitToken?.trim()) return explicitToken.trim();
+export function resolveCliTokenWithSource(
+  explicitToken?: string,
+  explicitProfile?: string,
+): { token?: string; source: CliTokenSource; profile?: string } {
+  const activeProfile = resolveEffectiveProfileName(explicitProfile);
+  if (explicitToken?.trim()) {
+    return { token: explicitToken.trim(), source: "flag", profile: activeProfile };
+  }
   const profileArg = explicitProfile?.trim();
   if (profileArg) {
     try {
       const cfg = loadProfile(profileArg);
       const creds = loadCredentialsEnvFile(cfg.paths.credentialsFile);
-      if (creds.NOUS_API_TOKEN) return creds.NOUS_API_TOKEN;
+      if (creds.NOUS_API_TOKEN) {
+        return { token: creds.NOUS_API_TOKEN, source: "profile_credentials", profile: profileArg };
+      }
     } catch {
       // Fall back to ambient env
     }
   }
-  if (process.env.NOUS_API_TOKEN?.trim()) return process.env.NOUS_API_TOKEN.trim();
-  if (process.env.NOUS_PROFILE?.trim()) {
-    const cfg = loadProfile(process.env.NOUS_PROFILE.trim());
-    const creds = loadCredentialsEnvFile(cfg.paths.credentialsFile);
-    if (creds.NOUS_API_TOKEN) return creds.NOUS_API_TOKEN;
+  if (process.env.NOUS_API_TOKEN?.trim()) {
+    return { token: process.env.NOUS_API_TOKEN.trim(), source: "env", profile: activeProfile };
   }
-  return undefined;
+  const fallbackProfile = process.env.NOUS_PROFILE?.trim() || readCurrentProfileName() || undefined;
+  if (fallbackProfile) {
+    try {
+      const cfg = loadProfile(fallbackProfile);
+      const creds = loadCredentialsEnvFile(cfg.paths.credentialsFile);
+      if (creds.NOUS_API_TOKEN) {
+        return {
+          token: creds.NOUS_API_TOKEN,
+          source: "profile_credentials",
+          profile: fallbackProfile,
+        };
+      }
+    } catch {
+      // Ignore unreadable default profile
+    }
+  }
+  return { source: "none", profile: activeProfile };
+}
+
+export function resolveCliToken(explicitToken?: string, explicitProfile?: string): string | undefined {
+  return resolveCliTokenWithSource(explicitToken, explicitProfile).token;
 }
 
 export async function apiJson(
@@ -276,6 +317,229 @@ function formatHumanReadableOutput(data: unknown): string | null {
     }
     if (!anyItems) {
       lines.push("  All clear — no pending items.");
+    }
+    return lines.join("\n");
+  }
+
+  // 5b. `nous doctor --fix` / extended doctor report
+  if (
+    typeof obj.ok === "boolean" &&
+    typeof obj.before === "object" &&
+    obj.before !== null &&
+    typeof obj.after === "object" &&
+    obj.after !== null &&
+    Array.isArray(obj.actionsTaken)
+  ) {
+    const after = obj.after as Record<string, unknown>;
+    const actions = obj.actionsTaken as Array<Record<string, unknown>>;
+    const lines = [`Nous Doctor Repair — ${obj.ok ? "OK" : "ISSUES REMAIN"}`];
+    if (actions.length === 0) {
+      lines.push("  Actions: none needed");
+    } else {
+      lines.push(`  Actions Taken (${actions.length}):`);
+      for (const a of actions) {
+        lines.push(
+          `    - [${String(a.status ?? "ok").toUpperCase()}] ${String(a.action ?? "")} ${String(a.target ?? "")}${a.detail ? ` — ${String(a.detail)}` : ""}`,
+        );
+      }
+    }
+    const afterDoctor = after.doctor as Record<string, unknown> | undefined;
+    if (afterDoctor) {
+      const sub = formatHumanReadableOutput(afterDoctor);
+      if (sub) lines.push(sub);
+    }
+    const afterProfile = after.profile as Record<string, unknown> | undefined;
+    if (afterProfile) {
+      lines.push(
+        `  Profile (${String(afterProfile.profile ?? "-")}): ${afterProfile.ok ? "OK" : "ISSUES"}`,
+      );
+      if (Array.isArray(afterProfile.issues)) {
+        for (const issue of afterProfile.issues as string[]) {
+          lines.push(`    ! ${issue}`);
+        }
+      }
+    }
+    const afterHub = after.hub as Record<string, unknown> | undefined;
+    if (afterHub && afterHub.checked) {
+      lines.push(
+        `  Hub (${String(afterHub.hubUrl ?? "")}): ${afterHub.reachable ? "REACHABLE" : "UNREACHABLE"}, health=${String(afterHub.healthOk)}, auth=${String(afterHub.authenticated)}`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  // 5c. `nous auth status`
+  if (
+    typeof obj.authenticated === "boolean" &&
+    typeof obj.hubUrl === "string" &&
+    typeof obj.tokenSource === "string"
+  ) {
+    return [
+      `Auth Status: ${obj.authenticated ? "AUTHENTICATED" : "UNAUTHENTICATED"}`,
+      `  Hub URL:      ${obj.hubUrl}`,
+      `  Profile:      ${String(obj.profile ?? "(none)")}`,
+      `  Token Source: ${obj.tokenSource}`,
+      ...(obj.error ? [`  Error:        ${String(obj.error)}`] : []),
+    ].join("\n");
+  }
+
+  // 6. `nous search` (grouped global or history hits)
+  if (Array.isArray(obj.hits) && !("workstream" in obj)) {
+    const hits = obj.hits as Array<Record<string, unknown>>;
+    if (hits.length === 0) return "No search hits found.";
+    const grouped = new Map<string, Array<Record<string, unknown>>>();
+    for (const h of hits) {
+      const group = String(h.type ?? (h.workstreamId && !h.sessionId ? "workstream" : "result"));
+      const bucket = grouped.get(group) ?? [];
+      bucket.push(h);
+      grouped.set(group, bucket);
+    }
+    const lines = [`Search Hits (${hits.length}):`];
+    for (const [group, items] of grouped.entries()) {
+      lines.push(`  ${group} (${items.length}):`);
+      for (const item of items) {
+        const id = String(item.sessionId ?? item.workstreamId ?? item.id ?? "");
+        const title = String(item.title ?? item.slug ?? "").replace(/\s+/g, " ");
+        const snippet = String(item.snippet ?? item.content ?? "")
+          .replace(/<\/?mark>/g, "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 110);
+        lines.push(`    - ${padCol(id, 22)} ${title ? `${title.slice(0, 42)} — ` : ""}${snippet}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  // 7. `nous memory list`
+  if (Array.isArray(obj.cards) && typeof obj.quotas === "object" && obj.quotas !== null) {
+    const cards = obj.cards as Array<Record<string, unknown>>;
+    const quotas = obj.quotas as { global?: { used?: number; limit?: number } };
+    if (cards.length === 0) {
+      const gq = quotas.global ? ` (global ${quotas.global.used ?? 0}/${quotas.global.limit ?? "?"})` : "";
+      return `No memory cards found${gq}.`;
+    }
+    const lines = [`Memory Cards (${cards.length}):`];
+    lines.push(`  ${padCol("SCOPE", 18)} ${padCol("CATEGORY", 12)} ${padCol("KEY", 24)} SUMMARY`);
+    for (const c of cards) {
+      const scopeDisp =
+        c.scope === "global"
+          ? "global"
+          : `${String(c.scope ?? "")}:${String(c.scopeLabel ?? c.scopeId ?? "")}`;
+      const flags = [c.isExpired ? "expired" : "", c.isStale ? "stale" : ""].filter(Boolean).join(",");
+      const summary = String(c.summary ?? "").replace(/\s+/g, " ").slice(0, 72);
+      lines.push(
+        `  ${padCol(scopeDisp, 18)} ${padCol(String(c.category ?? ""), 12)} ${padCol(String(c.key ?? ""), 24)} ${flags ? `[${flags}] ` : ""}${summary}`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  // 8. `nous approvals list`
+  if (Array.isArray(obj.approvals) && !("counts" in obj) && Object.keys(obj).length <= 3) {
+    const approvals = obj.approvals as Array<Record<string, unknown>>;
+    if (approvals.length === 0) return "No pending approvals.";
+    const lines = [`Pending Approvals (${approvals.length}):`];
+    for (const a of approvals) {
+      const id = String(a.id ?? a.approvalId ?? "");
+      const sess = String(a.sessionId ?? "");
+      const tool = String(a.toolTitle ?? a.toolName ?? a.kind ?? "");
+      const rule = a.matchedRule ? ` [${String(a.matchedRule)}]` : "";
+      lines.push(`  ${padCol(id, 22)} ${padCol(sess, 22)} ${tool.slice(0, 56)}${rule}`);
+    }
+    return lines.join("\n");
+  }
+
+  // 9. `nous decisions list`
+  if (Array.isArray(obj.decisions) && !("counts" in obj) && Object.keys(obj).length <= 3) {
+    const decisions = obj.decisions as Array<Record<string, unknown>>;
+    if (decisions.length === 0) return "No decisions found.";
+    const lines = [`Decisions (${decisions.length}):`];
+    for (const d of decisions) {
+      const id = String(d.id ?? d.decisionId ?? "");
+      const status = String(d.status ?? "");
+      const sess = String(d.sessionId ?? "");
+      const q = String(d.question ?? d.title ?? "").replace(/\s+/g, " ").slice(0, 68);
+      const optCount = Array.isArray(d.options) ? ` (${d.options.length} opts)` : "";
+      lines.push(`  ${padCol(id, 20)} ${padCol(status, 12)} ${padCol(sess, 20)} ${q}${optCount}`);
+    }
+    return lines.join("\n");
+  }
+
+  // 10. `nous projects list`
+  if (Array.isArray(obj.projects) && Object.keys(obj).length <= 3) {
+    const projects = obj.projects as Array<Record<string, unknown>>;
+    if (projects.length === 0) return "No projects registered.";
+    const lines = [`Projects (${projects.length}):`];
+    for (const p of projects) {
+      lines.push(
+        `  ${padCol(String(p.id ?? ""), 20)} ${padCol(String(p.name ?? ""), 20)} ${padCol(String(p.nodeId ?? ""), 18)} ${padCol(String(p.defaultBranch ?? "main"), 12)} ${String(p.repoPath ?? "")}`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  // 11. `nous workstreams list`
+  if (Array.isArray(obj.workstreams) && Object.keys(obj).length <= 3) {
+    const workstreams = obj.workstreams as Array<Record<string, unknown>>;
+    if (workstreams.length === 0) return "No workstreams found.";
+    const lines = [`Workstreams (${workstreams.length}):`];
+    for (const w of workstreams) {
+      const counts = `s=${String(w.activeSessionCount ?? w.sessionCount ?? 0)} d=${String(w.docCount ?? 0)} wt=${String(w.worktreeCount ?? 0)}`;
+      lines.push(
+        `  ${padCol(String(w.id ?? ""), 20)} ${padCol(String(w.status ?? ""), 10)} ${padCol(String(w.phase ?? "-"), 16)} ${padCol(counts, 18)} ${String(w.title ?? "").slice(0, 56)}`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  // 12. `nous cron list`
+  if (Array.isArray(obj.jobs) && Object.keys(obj).length <= 3) {
+    const jobs = obj.jobs as Array<Record<string, unknown>>;
+    if (jobs.length === 0) return "No scheduled cron jobs or wakeups.";
+    const lines = [`Cron Jobs (${jobs.length}):`];
+    for (const j of jobs) {
+      const mode = String(j.scheduleMode ?? "recurring");
+      const state = j.enabled === false ? "disabled" : String(j.status ?? "enabled");
+      const sched =
+        mode === "once"
+          ? (j.runAt ? new Date(Number(j.runAt)).toISOString() : "once")
+          : `${String(j.cronExpr ?? "")}${j.timezone ? ` (${String(j.timezone)})` : ""}`;
+      lines.push(
+        `  ${padCol(String(j.id ?? ""), 20)} ${padCol(mode, 10)} ${padCol(state, 10)} ${padCol(sched, 28)} ${String(j.name ?? "").slice(0, 44)}`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  // 13. `nous providers quota`
+  if (Array.isArray(obj.readings) && Array.isArray(obj.nodeStatuses)) {
+    const readings = obj.readings as Array<Record<string, unknown>>;
+    if (readings.length === 0) return "No provider quota readings available.";
+    const lines = [`Provider Quota (${readings.length} readings):`];
+    for (const r of readings) {
+      const nodeLabel = String(r.nodeName ?? r.nodeId ?? "");
+      const provider = String(r.displayName ?? r.provider ?? "");
+      const status = String(r.status ?? "unknown");
+      const windows = Array.isArray(r.windows) ? (r.windows as Array<Record<string, unknown>>) : [];
+      const winSummary = windows
+        .slice(0, 3)
+        .map((w) => {
+          const pct =
+            typeof w.remainingPercent === "number"
+              ? `${Math.round(w.remainingPercent)}% left`
+              : typeof w.usedPercent === "number"
+                ? `${Math.round(w.usedPercent)}% used`
+                : w.limitAmount !== undefined && w.remainingAmount !== undefined
+                  ? `${String(w.remainingAmount)}/${String(w.limitAmount)}${w.unit ? ` ${String(w.unit)}` : ""}`
+                  : "";
+          return `${String(w.label ?? "win")}${pct ? `=${pct}` : ""}`;
+        })
+        .join(", ");
+      const note = r.lastError ? ` (err: ${String(r.lastError).slice(0, 40)})` : r.reason ? ` (${String(r.reason)})` : "";
+      lines.push(
+        `  ${padCol(nodeLabel, 18)} ${padCol(provider, 20)} ${padCol(status, 12)} ${winSummary || "-"}${note}`,
+      );
     }
     return lines.join("\n");
   }

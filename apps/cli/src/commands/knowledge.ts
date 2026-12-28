@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { PromptTemplate, PromptTemplateRenderResult, PromptTemplateVariable } from "@nous/protocol";
-import { printOut, type CliContext } from "../cli-helpers.js";
+import { parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
 
 const CLI_TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_-]{0,63})\s*\}\}/g;
 
@@ -73,23 +73,23 @@ function parseKeyValueVars(entries: readonly string[]): Record<string, string> {
 export function registerKnowledgeCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
 
-  program
-    .command("search <query>")
-    .description("Search bilingual Chinese + code history via FTS5 trigram")
-    .option("--bot <botId>", "Filter hits to sessions owned by a specific Bot")
-    .option("--workstream <workstreamId>", "Filter hits to sessions belonging to a specific Workstream")
-    .option("--no-archived", "Exclude archived sessions from search results")
-    .option("--limit <n>", "Max hits to return")
-    .action(async (query: string, opts) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
-      const params = new URLSearchParams({ q: query });
-      if (opts.bot) params.set("botId", opts.bot);
-      if (opts.workstream) params.set("workstreamId", opts.workstream);
-      if (opts.archived === false) params.set("includeArchived", "false");
-      if (opts.limit !== undefined) params.set("limit", String(Number(opts.limit)));
-      printOut(await hubApi(`/api/v1/search?${params.toString()}`), g.json);
-    });
   const knowledgeCmd = program.command("knowledge").description("Inspect three-layer knowledge registry");
+  knowledgeCmd
+    .command("search <query>")
+    .description("Search the Knowledge index (skills, invariants, memory, and docs)")
+    .option("--bot <botId>", "Scope knowledge search to a specific Bot")
+    .option("--project <projectId>", "Scope knowledge search to a specific Project")
+    .option("--limit <n>", "Max hits to return (1..100)")
+    .action(async (query: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const params = new URLSearchParams({ q: query });
+      if (opts.bot) params.set("botId", String(opts.bot).trim());
+      if (opts.project) params.set("projectId", String(opts.project).trim());
+      if (opts.limit !== undefined) {
+        params.set("limit", String(parseBoundedIntOption(String(opts.limit), "--limit", 1, 100)));
+      }
+      printOut(await hubApi(`/api/v1/knowledge/search?${params.toString()}`), g.json);
+    });
   knowledgeCmd
     .command("context")
     .option("--bot <botId>", "Compile per-Bot isolated SOUL/INVARIANTS/skills context")

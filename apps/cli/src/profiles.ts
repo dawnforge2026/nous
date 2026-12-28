@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,42 @@ export function defaultProfilesBaseDir(): string {
 
 export function profileConfigPath(profile: string, baseDir = defaultProfilesBaseDir()): string {
   return join(resolve(baseDir), profile, "profile.json");
+}
+
+export function currentProfileFilePath(baseDir = defaultProfilesBaseDir()): string {
+  return join(resolve(baseDir), "current-profile");
+}
+
+export function readCurrentProfileName(baseDir = defaultProfilesBaseDir()): string | null {
+  const pointerPath = currentProfileFilePath(baseDir);
+  if (!existsSync(pointerPath)) return null;
+  try {
+    const raw = stripUtf8Bom(readFileSync(pointerPath, "utf-8")).trim();
+    if (!raw || raw.includes("..") || raw.includes("/") || raw.includes("\\")) {
+      return null;
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export function writeCurrentProfileName(
+  profile: string,
+  baseDir = defaultProfilesBaseDir(),
+): string {
+  const pointerPath = currentProfileFilePath(baseDir);
+  mkdirSync(dirname(pointerPath), { recursive: true });
+  writeFileSync(pointerPath, `${profile.trim()}\n`, "utf-8");
+  safeChmod(pointerPath, 0o600);
+  return pointerPath;
+}
+
+export function clearCurrentProfileName(baseDir = defaultProfilesBaseDir()): boolean {
+  const pointerPath = currentProfileFilePath(baseDir);
+  if (!existsSync(pointerPath)) return false;
+  rmSync(pointerPath, { force: true });
+  return true;
 }
 
 /**

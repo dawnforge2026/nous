@@ -10,6 +10,8 @@ import {
   type CliContext,
 } from "./cli-helpers.js";
 import { CLI_VERSION } from "./skills-doc.js";
+import { registerArtifactsCommands } from "./commands/artifacts.js";
+import { registerAuthSearchCommands } from "./commands/auth-search.js";
 import { registerBotsCommands } from "./commands/bots.js";
 import { registerBrowserCommands } from "./commands/browser.js";
 import { registerBudgetCommands } from "./commands/budgets.js";
@@ -21,6 +23,8 @@ import { registerFederationCommands } from "./commands/federation.js";
 import { registerGitPtyCommands } from "./commands/git-pty.js";
 import { registerInboxDecisionCommands } from "./commands/inbox-decisions.js";
 import { registerDraftsCommand, registerKnowledgeCommands } from "./commands/knowledge.js";
+import { registerLogsCommand } from "./commands/logs.js";
+import { registerMemoryCommands } from "./commands/memory.js";
 import { registerExecCommand, registerNodesCommand } from "./commands/nodes.js";
 import { registerProjectWorkstreamCommands } from "./commands/projects-workstreams.js";
 import { registerRaceCommands } from "./commands/races.js";
@@ -29,6 +33,7 @@ import { registerSessionCommands } from "./commands/sessions.js";
 import { registerSidechatCommands } from "./commands/sidechat.js";
 import { registerStatusCommand } from "./commands/status.js";
 import { registerSystemCommands } from "./commands/system.js";
+import { registerTailWatchCommands } from "./commands/tail-watch.js";
 
 export {
   startHubRuntime,
@@ -208,7 +213,10 @@ export function buildCli(): Command {
   registerRaceCommands(ctx);
   registerSidechatCommands(ctx);
   registerExecCommand(ctx);
+  registerAuthSearchCommands(ctx);
   registerKnowledgeCommands(ctx);
+  registerMemoryCommands(ctx);
+  registerArtifactsCommands(ctx);
   registerInboxDecisionCommands(ctx);
   registerProjectWorkstreamCommands(ctx);
   registerDraftsCommand(ctx);
@@ -219,6 +227,8 @@ export function buildCli(): Command {
   registerComputerCommands(ctx);
   registerDevicesCommands(ctx);
   registerFederationCommands(ctx);
+  registerLogsCommand(ctx);
+  registerTailWatchCommands(ctx);
   registerStatusCommand(ctx);
   registerCompletionCommand(ctx);
 
