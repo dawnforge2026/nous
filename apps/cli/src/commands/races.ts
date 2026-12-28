@@ -7,9 +7,9 @@ import type {
   SessionRaceTarget,
   SessionRaceWinnerResponse,
 } from "@nous/protocol";
-import { printOut, type CliContext } from "../cli-helpers.js";
+import { CliError, parseBoundedIntOption, printOut, type CliContext } from "../cli-helpers.js";
 
-const VALID_EFFORTS = new Set<EffortLevel>(["low", "medium", "high", "xhigh"]);
+const VALID_EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
 
 /**
  * Parses repeatable `--target <bot>[:<provider>[:<model>[:<effort>]]]` CLI specs
@@ -19,26 +19,37 @@ const VALID_EFFORTS = new Set<EffortLevel>(["low", "medium", "high", "xhigh"]);
 export function parseRaceTargetSpec(raw: string, index = 0): SessionRaceTarget {
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new Error(`Invalid --target at position ${index + 1}: must be non-empty`);
+    throw new CliError(`Invalid --target at position ${index + 1}: must be non-empty`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
   }
   const parts = trimmed.split(":");
   const botId = parts[0]?.trim() ?? "";
   if (!botId) {
-    throw new Error(`Invalid --target "${raw}": botId segment is required`);
+    throw new CliError(`Invalid --target "${raw}": botId segment is required`, {
+      code: "CLI_USAGE_ERROR",
+      exitCode: 2,
+    });
   }
   const provider = parts[1]?.trim() || undefined;
   const model = parts[2]?.trim() || undefined;
   const rawEffort = parts[3]?.trim() || undefined;
-  if (rawEffort && !VALID_EFFORTS.has(rawEffort as EffortLevel)) {
-    throw new Error(
-      `Invalid effort "${rawEffort}" in --target "${raw}": expected low|medium|high|xhigh`,
-    );
+  let effort: EffortLevel | undefined;
+  if (rawEffort) {
+    if (!VALID_EFFORT_LEVELS.includes(rawEffort as EffortLevel)) {
+      throw new CliError(
+        `Invalid effort "${rawEffort}" in --target "${raw}": expected ${VALID_EFFORT_LEVELS.join("|")}`,
+        { code: "CLI_USAGE_ERROR", exitCode: 2 },
+      );
+    }
+    effort = rawEffort as EffortLevel;
   }
   return {
     botId,
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
-    ...(rawEffort ? { effort: rawEffort as EffortLevel } : {}),
+    ...(effort ? { effort } : {}),
   };
 }
 
@@ -144,7 +155,9 @@ export function registerRaceCommands(ctx: CliContext): void {
       if (opts.parentSession) qs.set("parentSessionId", String(opts.parentSession).trim());
       if (opts.workstream) qs.set("workstreamId", String(opts.workstream).trim());
       if (opts.status) qs.set("status", String(opts.status).trim());
-      if (opts.limit) qs.set("limit", String(opts.limit).trim());
+      if (opts.limit !== undefined) {
+        qs.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 200)));
+      }
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       const res = (await hubApi(`/api/v1/races${suffix}`)) as { races: SessionRaceRecord[] };
       if (g.json) {
