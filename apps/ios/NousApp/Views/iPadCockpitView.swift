@@ -63,6 +63,11 @@ struct iPadCockpitView: View {
         .sheet(isPresented: $showNewSessionSheet) {
             NewSessionSheetView(store: store)
         }
+        .onChange(of: store.selectedSessionId) { _, nextSessionId in
+            if nextSessionId != nil {
+                store.selectedWorkstreamId = nil
+            }
+        }
     }
 
     // MARK: - Sidebar Column
@@ -170,6 +175,7 @@ struct iPadCockpitView: View {
                         let bot = store.snapshot.bots.first(where: { $0.id == session.botId })
                         Button {
                             Haptics.selection()
+                            store.selectedWorkstreamId = nil
                             Task { await store.openSession(session.id) }
                         } label: {
                             HStack(spacing: 9) {
@@ -303,6 +309,7 @@ struct iPadCockpitView: View {
             NeedsYouView(
                 store: store,
                 onSelectSession: { sessionId in
+                    store.selectedWorkstreamId = nil
                     Task { await store.openSession(sessionId) }
                 }
             )
@@ -318,7 +325,13 @@ struct iPadCockpitView: View {
                 onOpenSettings: onOpenSettings,
                 onVoiceForBot: onOpenVoice,
                 onSelectSession: { sessionId in
+                    store.selectedWorkstreamId = nil
                     Task { await store.openSession(sessionId) }
+                },
+                useInlineWorkstreamNavigation: false,
+                onSelectWorkstream: { wsId in
+                    store.selectedSessionId = nil
+                    store.selectedWorkstreamId = wsId
                 }
             )
         }
@@ -328,7 +341,17 @@ struct iPadCockpitView: View {
 
     @ViewBuilder
     private var detailColumn: some View {
-        if let sessionId = store.selectedSessionId {
+        if let wsId = store.selectedWorkstreamId, store.selectedSessionId == nil {
+            WorkstreamDetailView(
+                store: store,
+                workstreamId: wsId,
+                onSelectSession: { sessionId in
+                    store.selectedWorkstreamId = nil
+                    Task { await store.openSession(sessionId) }
+                }
+            )
+            .id(wsId)
+        } else if let sessionId = store.selectedSessionId {
             ConversationDetailView(
                 store: store,
                 sessionId: sessionId,

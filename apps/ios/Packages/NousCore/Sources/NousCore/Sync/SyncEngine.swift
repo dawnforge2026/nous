@@ -582,11 +582,71 @@ public actor SyncEngine {
         }
     }
 
+    public func fetchWorkstreamDetail(workstreamId: String) async throws -> WorkstreamDetail {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            return try await transport.getJSON(
+                path: "/api/v1/workstreams/\(urlEscape(workstreamId))",
+                as: WorkstreamDetail.self
+            )
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchWorkstreamDoc(workstreamId: String, slug: String) async throws -> WorkstreamDoc {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.getJSON(
+                path: "/api/v1/workstreams/\(urlEscape(workstreamId))/docs/\(urlEscape(slug))",
+                as: WorkstreamDocResponse.self
+            )
+            return res.doc
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
     public func fetchCronJobs() async throws -> [CronJobRecord] {
         let transport = try await resolveWithRevocationGuard()
         do {
             let res = try await transport.getJSON(path: "/api/v1/cron", as: CronJobsResponse.self)
             return res.jobs
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func createCronJob(_ input: CreateCronJobInput) async throws -> CronJobRecord {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/cron",
+                body: input,
+                idempotencyKey: UUID().uuidString,
+                as: CronJobMutationResponse.self
+            )
+            return res.job
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func updateCronJob(id: String, patch: UpdateCronJobInput) async throws -> CronJobRecord {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "PATCH",
+                path: "/api/v1/cron/\(urlEscape(id))",
+                body: patch,
+                as: CronJobMutationResponse.self
+            )
+            return res.job
         } catch let err as HubTransportError where err.triggersSelfDestruct {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err
@@ -638,6 +698,24 @@ public actor SyncEngine {
         do {
             let res = try await transport.getJSON(path: "/api/v1/devices", as: DevicesListResponse.self)
             return res.devices
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func revokeDevice(deviceId: String) async throws -> ClientDeviceRecord {
+        struct EmptyBody: Encodable {}
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/devices/\(urlEscape(deviceId))/revoke",
+                body: EmptyBody(),
+                idempotencyKey: UUID().uuidString,
+                as: RevokeDeviceResponse.self
+            )
+            return res.device
         } catch let err as HubTransportError where err.triggersSelfDestruct {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err

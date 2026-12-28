@@ -55,6 +55,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var activeHubId: String?
     public var selectedTab: CockpitTab = .needsYou
     public var selectedSessionId: String?
+    public var selectedWorkstreamId: String?
 
     public private(set) var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     public private(set) var connectionStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
@@ -97,6 +98,8 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var backgroundEnteredAt: Date?
     private let artifactCache = NSCache<NSString, NSData>()
     private var showcaseEventsBySessionId: [String: [SessionEvent]] = [:]
+    private var showcaseWorkstreamDetailsById: [String: WorkstreamDetail] = [:]
+    private var showcaseWorkstreamDocsByKey: [String: WorkstreamDoc] = [:]
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -158,8 +161,11 @@ public final class MultiHubStore: SyncEngineDelegate {
         cronJobs: [CronJobRecord] = [],
         providerCatalog: [ProviderCatalogEntry] = [],
         pairedDevices: [ClientDeviceRecord] = [],
+        workstreamDetailsById: [String: WorkstreamDetail] = [:],
+        workstreamDocsByKey: [String: WorkstreamDoc] = [:],
         selectedTab: CockpitTab = .needsYou,
         selectedSessionId: String? = nil,
+        selectedWorkstreamId: String? = nil,
         streamingText: String = "",
         streamingThinking: String = ""
     ) {
@@ -169,11 +175,14 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.connectionStatus = connectionStatus
         self.snapshot = snapshot
         self.showcaseEventsBySessionId = eventsBySessionId
+        self.showcaseWorkstreamDetailsById = workstreamDetailsById
+        self.showcaseWorkstreamDocsByKey = workstreamDocsByKey
         self.cronJobs = cronJobs
         self.providerCatalog = providerCatalog
         self.pairedDevices = pairedDevices
         self.selectedTab = selectedTab
         self.selectedSessionId = selectedSessionId
+        self.selectedWorkstreamId = selectedWorkstreamId
         if let sid = selectedSessionId {
             self.activeSessionEvents = eventsBySessionId[sid] ?? []
             self.activeTurnStartedAtMs = snapshot.sessions.first(where: { $0.id == sid })?.activeTurnStartedAt
@@ -328,6 +337,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         guard hubs.contains(where: { $0.id == hubId }) else { return }
         activeHubId = hubId
         selectedSessionId = nil
+        selectedWorkstreamId = nil
         activeSessionEvents = []
         hasMoreSessionEvents = false
         streamingText = ""
@@ -1169,11 +1179,131 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    public func fetchWorkstreamDetail(workstreamId: String) async throws -> WorkstreamDetail {
+        if isShowcaseMode {
+            if let cached = showcaseWorkstreamDetailsById[workstreamId] {
+                return cached
+            }
+            if let ws = snapshot.workstreams.first(where: { $0.id == workstreamId }) {
+                let linkedSessions = snapshot.sessions.filter { $0.workstreamId == workstreamId }
+                return WorkstreamDetail(workstream: ws, docs: [], sessions: linkedSessions)
+            }
+            throw HubTransportError.httpError(status: 404, body: "Unknown workstream: \(workstreamId)")
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        return try await engine.fetchWorkstreamDetail(workstreamId: workstreamId)
+    }
+
+    public func fetchWorkstreamDoc(workstreamId: String, slug: String) async throws -> WorkstreamDoc {
+        if isShowcaseMode {
+            let key = "\(workstreamId):\(slug)"
+            if let doc = showcaseWorkstreamDocsByKey[key] {
+                return doc
+            }
+            throw HubTransportError.httpError(status: 404, body: "Unknown workstream doc: \(slug)")
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        return try await engine.fetchWorkstreamDoc(workstreamId: workstreamId, slug: slug)
+    }
+
+    @discardableResult
+    public func createCronJob(_ input: CreateCronJobInput) async throws -> CronJobRecord {
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let resolvedRunAt: Int64? = input.runAt ?? input.delaySeconds.map { nowMs + Int64($0) * 1000 }
+            let created = CronJobRecord(
+                id: "cron_demo_\(UUID().uuidString.prefix(8))",
+                name: input.name,
+                scheduleMode: input.scheduleMode,
+                cronExpr: input.cronExpr,
+                timezone: input.timezone,
+                runAt: resolvedRunAt,
+                autoDelete: input.autoDelete ?? (input.scheduleMode == "once"),
+                firedAt: nil,
+                kind: input.kind,
+                botId: input.botId,
+                sessionId: input.sessionId,
+                prompt: input.prompt,
+                enabled: input.enabled,
+                lastRunAt: nil,
+                createdAt: nowMs
+            )
+            cronJobs.insert(created, at: 0)
+            lastErrorMessage = nil
+            return created
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        let created = try await engine.createCronJob(input)
+        cronJobs.removeAll(where: { $0.id == created.id })
+        cronJobs.insert(created, at: 0)
+        lastErrorMessage = nil
+        return created
+    }
+
+    public func toggleCronJobEnabled(_ job: CronJobRecord) async {
+        let nextEnabled = !job.enabled
+        if isShowcaseMode {
+            if let idx = cronJobs.firstIndex(where: { $0.id == job.id }) {
+                cronJobs[idx].enabled = nextEnabled
+            }
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            let updated = try await engine.updateCronJob(
+                id: job.id,
+                patch: UpdateCronJobInput(enabled: nextEnabled)
+            )
+            if let idx = cronJobs.firstIndex(where: { $0.id == updated.id }) {
+                cronJobs[idx] = updated
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
     public func runCronJob(_ job: CronJobRecord) async {
-        guard !isShowcaseMode, let engine = activeEngine else { return }
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let idx = cronJobs.firstIndex(where: { $0.id == job.id }) {
+                cronJobs[idx].lastRunAt = nowMs
+            }
+            return
+        }
+        guard let engine = activeEngine else { return }
         do {
             try await engine.runCronJob(id: job.id)
             await refreshAuxiliaryData()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func revokeDevice(_ device: ClientDeviceRecord) async {
+        if isShowcaseMode {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let idx = pairedDevices.firstIndex(where: { $0.id == device.id }) {
+                pairedDevices[idx].status = "revoked"
+                pairedDevices[idx].revokedAt = nowMs
+            }
+            return
+        }
+        guard let engine = activeEngine else { return }
+        do {
+            let revoked = try await engine.revokeDevice(deviceId: device.deviceId)
+            if let idx = pairedDevices.firstIndex(where: { $0.id == revoked.id }) {
+                pairedDevices[idx] = revoked
+            } else {
+                await refreshAuxiliaryData()
+            }
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -1331,6 +1461,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         hubs.removeAll(where: { $0.id == hubId })
         if activeHubId == hubId {
             activeHubId = hubs.first?.id
+            selectedSessionId = nil
+            selectedWorkstreamId = nil
             snapshot = CachedHubSnapshot()
             activeSessionEvents = []
             connectionStatus = ConnectionStatus(badge: .offline)
