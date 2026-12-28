@@ -55,6 +55,7 @@ export class OutboxWorker {
   private readonly notifyTimers = new Map<OutboxLane, NodeJS.Timeout>();
   private readonly activeByLane = new Map<OutboxLane, boolean>();
   private readonly pendingNotifyByLane = new Map<OutboxLane, boolean>();
+  private readonly pausedLanes = new Set<OutboxLane>();
   private unsubscribeEnqueued: (() => void) | null = null;
   private readonly inFlightDrains = new Map<OutboxLane, Promise<number>>();
   private running = false;
@@ -79,12 +80,43 @@ export class OutboxWorker {
   }
 
   /**
+   * Pauses claiming and dispatching new effects on a single lane (e.g. `"turn"` during Hub drain mode).
+   * Already-pending effects remain untouched in SQLite (`status = 'pending'`, zero retry attempts burned)
+   * while all other lanes (`control`, `checkpoint`, `channel`) continue operating normally.
+   */
+  public pauseLane(lane: OutboxLane): void {
+    this.pausedLanes.add(lane);
+    this.pendingNotifyByLane.delete(lane);
+    const pendingTimer = this.notifyTimers.get(lane);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.notifyTimers.delete(lane);
+    }
+  }
+
+  /**
+   * Resumes a previously paused lane and immediately schedules a wakeup to drain any queued effects.
+   */
+  public resumeLane(lane: OutboxLane): void {
+    this.pausedLanes.delete(lane);
+    if (this.running && !this.stopped) {
+      this.notify(lane);
+    }
+  }
+
+  public isLanePaused(lane: OutboxLane): boolean {
+    return this.pausedLanes.has(lane);
+  }
+
+  /**
    * Event-driven wakeup called right after an outbox enqueue transaction commits
    * so active work drains within milliseconds without aggressive idle polling
    * and without starving inbound socket I/O in the current event-loop poll phase.
    */
   public notify(lane: OutboxLane): void {
-    if (!this.running || this.stopped || !this.lanes.includes(lane)) return;
+    if (!this.running || this.stopped || this.pausedLanes.has(lane) || !this.lanes.includes(lane)) {
+      return;
+    }
     if (this.activeByLane.get(lane)) {
       this.pendingNotifyByLane.set(lane, true);
       return;
@@ -115,7 +147,7 @@ export class OutboxWorker {
       const interval =
         lane === "control" ? Math.min(250, this.pollIntervalMs) : this.pollIntervalMs;
       const timer = setInterval(() => {
-        if (!this.running || this.stopped) return;
+        if (!this.running || this.stopped || this.pausedLanes.has(lane)) return;
         void this.drainLane(lane).catch((err) => {
           if (this.stopped || !this.running || isDatabaseClosedError(err)) return;
           console.error(`[OutboxWorker] Unexpected error draining lane=${lane}:`, err);
@@ -179,7 +211,7 @@ export class OutboxWorker {
    * Drain a single lane immediately (useful in deterministic tests and wakeups).
    */
   public drainLane(lane: OutboxLane): Promise<number> {
-    if (this.stopped || this.activeByLane.get(lane)) {
+    if (this.stopped || this.pausedLanes.has(lane) || this.activeByLane.get(lane)) {
       return Promise.resolve(0);
     }
     this.activeByLane.set(lane, true);
@@ -277,10 +309,15 @@ export class OutboxWorker {
       } finally {
         this.inFlightDrains.delete(lane);
         this.activeByLane.set(lane, false);
-        if (this.running && !this.stopped && this.pendingNotifyByLane.get(lane)) {
+        if (
+          this.running &&
+          !this.stopped &&
+          !this.pausedLanes.has(lane) &&
+          this.pendingNotifyByLane.get(lane)
+        ) {
           this.pendingNotifyByLane.delete(lane);
           setImmediate(() => {
-            if (this.running && !this.stopped) {
+            if (this.running && !this.stopped && !this.pausedLanes.has(lane)) {
               void this.drainLane(lane).catch((err) => {
                 if (this.stopped || !this.running || isDatabaseClosedError(err)) return;
                 console.error(`[OutboxWorker] Unexpected error draining lane=${lane}:`, err);

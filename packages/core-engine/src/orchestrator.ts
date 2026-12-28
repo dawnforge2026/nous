@@ -37,6 +37,7 @@ import type {
   HubHookRunRecord,
   HubHookSummaryStats,
   LifecycleAction,
+  LifecycleDrainActiveJob,
   LifecycleReportStatus,
   LifecycleSourceKind,
   LifecycleTerminalReportStatus,
@@ -2086,6 +2087,14 @@ export class CoreOrchestrator {
     } = {},
   ): PendingLifecycleReportRecord | null {
     return this.lifecycle.claimLifecycleReportForConsumption(id, opts);
+  }
+
+  public listInflightDrainJobs(excludeSessionId?: string): LifecycleDrainActiveJob[] {
+    return this.lifecycle.listInflightDrainJobs(excludeSessionId);
+  }
+
+  public countQueuedTurnJobs(): number {
+    return this.lifecycle.countQueuedTurnJobs();
   }
 
   public getProviderHealth(

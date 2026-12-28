@@ -66,6 +66,11 @@ nous lifecycle upgrade --from-local /path/to/built-nous --profile work --detache
 nous lifecycle status --profile work --json
 nous lifecycle status <operationId> --profile work --local --json
 
+# Graceful drain mode for zero-disruption rebuilds, restarts & upgrades (pauses new turn dispatches without dropping queued turns)
+nous lifecycle drain --wait 60 --auto-undrain 600 --reason "build-and-restart" --json
+nous lifecycle drain-status --json
+nous lifecycle undrain --json
+
 # Opt a dedicated maintenance Bot into the L2-approved `nous_lifecycle_manage` MCP tool (regular bots never see it!)
 nous bots update maintenance-bot --tool-groups all,lifecycle --json
 ```

@@ -6,6 +6,7 @@ import {
   LifecycleSourceKindSchema,
   LifecycleTerminalReportStatusSchema,
   type LifecycleAction,
+  type LifecycleDrainActiveJob,
   type LifecycleReportStatus,
   type LifecycleSourceKind,
   type LifecycleTerminalReportStatus,
@@ -318,6 +319,97 @@ export class LifecycleReportService {
       }
       return this.getPendingLifecycleReport(id);
     });
+  }
+
+  /**
+   * Lists actually in-flight jobs that would be disrupted by a Hub/Node restart:
+   * - `jobs.state IN ('running', 'waiting_approval', 'stalled', 'checkpointing')`
+   * - plus any session currently in `status = 'checkpointing'` without an active job row above.
+   * Explicitly EXCLUDES `jobs.state = 'queued'` (turns not yet dispatched to a node; safely
+   * preserved in SQLite `outbox_effects.status = 'pending'` across restarts).
+   */
+  public listInflightDrainJobs(excludeSessionId?: string): LifecycleDrainActiveJob[] {
+    const excluded = excludeSessionId?.trim() || null;
+    const jobRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT j.id AS job_id,
+                j.run_id,
+                j.session_id,
+                s.bot_id,
+                j.node_id,
+                j.state,
+                s.title AS session_title
+         FROM jobs j
+         JOIN sessions s ON s.id = j.session_id
+         WHERE j.state IN ('running', 'waiting_approval', 'stalled', 'checkpointing')
+         ORDER BY j.created_at ASC`,
+      )
+      .all() as Array<{
+      job_id: string;
+      run_id: string;
+      session_id: string;
+      bot_id: string;
+      node_id: string;
+      state: string;
+      session_title: string | null;
+    }>;
+
+    const out: LifecycleDrainActiveJob[] = [];
+    const seenSessions = new Set<string>();
+    for (const r of jobRows) {
+      if (excluded && r.session_id === excluded) continue;
+      seenSessions.add(r.session_id);
+      out.push({
+        jobId: r.job_id,
+        runId: r.run_id,
+        sessionId: r.session_id,
+        botId: r.bot_id,
+        nodeId: r.node_id,
+        state: r.state,
+        sessionTitle: r.session_title ?? null,
+      });
+    }
+
+    const checkpointRows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT s.id AS session_id,
+                s.bot_id,
+                s.node_id,
+                s.title AS session_title
+         FROM sessions s
+         WHERE s.status = 'checkpointing'
+         ORDER BY s.updated_at ASC`,
+      )
+      .all() as Array<{
+      session_id: string;
+      bot_id: string;
+      node_id: string;
+      session_title: string | null;
+    }>;
+
+    for (const r of checkpointRows) {
+      if (excluded && r.session_id === excluded) continue;
+      if (seenSessions.has(r.session_id)) continue;
+      seenSessions.add(r.session_id);
+      out.push({
+        jobId: `checkpoint:${r.session_id}`,
+        runId: `checkpoint:${r.session_id}`,
+        sessionId: r.session_id,
+        botId: r.bot_id,
+        nodeId: r.node_id,
+        state: "checkpointing",
+        sessionTitle: r.session_title ?? null,
+      });
+    }
+
+    return out;
+  }
+
+  public countQueuedTurnJobs(): number {
+    const row = this.ctx.coreDb.db
+      .prepare("SELECT COUNT(*) AS cnt FROM jobs WHERE state = 'queued'")
+      .get() as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
   }
 
   private mapLifecycleReportRow(row: Record<string, unknown>): PendingLifecycleReportRecord {

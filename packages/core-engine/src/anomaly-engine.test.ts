@@ -649,4 +649,176 @@ describe("@nous/core-engine Wave 2C: SQLite v16 Migration & Native AgentOps Anom
 
     coreDb.close();
   });
+
+  it("P1: scopes in-flight LONG_TOOL_RUN strictly to active non-terminated turn and auto-resolves stale in-flight anomalies on completion/turn-end/idle while preserving completed slow-tool anomalies", () => {
+    const { coreDb, orch, bot } = createFixture();
+    const t0 = 1_700_000_000_000;
+
+    // 1. Historical unmatched tool_call in Turn 1 (3 hours old) NEVER triggers in-flight LONG_TOOL_RUN during Turn 3
+    const sScoped = orch.createSession({ botId: bot.id, title: "Multi-turn session" });
+    coreDb.db
+      .prepare("UPDATE sessions SET status = 'running', turn_count = 3, updated_at = ? WHERE id = ?")
+      .run(t0 + 3 * 3600_000, sScoped.id);
+
+    insertRawEvent(coreDb, {
+      eventId: "sc_t1_tc",
+      sessionId: sScoped.id,
+      turnIndex: 1,
+      kind: "tool_call",
+      payload: { callId: "tc-hist-t1", name: "File", input: { path: "a.ts" } },
+      createdAt: t0,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "sc_t1_fin",
+      sessionId: sScoped.id,
+      turnIndex: 1,
+      kind: "assistant_final",
+      payload: { text: "Turn 1 complete" },
+      createdAt: t0 + 5_000,
+    });
+    // Turn 3 is active with a fresh tool_call started 10s ago (< 120s threshold)
+    const tTurn3 = t0 + 3 * 3600_000;
+    insertRawEvent(coreDb, {
+      eventId: "sc_t3_tc",
+      sessionId: sScoped.id,
+      turnIndex: 3,
+      kind: "tool_call",
+      payload: { callId: "tc-active-t3", name: "Bash", input: { command: "pnpm build" } },
+      createdAt: tTurn3,
+    });
+
+    const scanHistIgnored = orch.scanAgentAnomalies({
+      sessionId: sScoped.id,
+      now: tTurn3 + 10_000,
+      windowHours: 24,
+    });
+    expect(
+      scanHistIgnored.anomalies.filter((a) => a.kind === "LONG_TOOL_RUN"),
+    ).toHaveLength(0);
+
+    // 2. When active Turn 3 tool_call exceeds threshold (200s >= 180s), in-flight LONG_TOOL_RUN IS created for tc-active-t3 ONLY
+    const scanInFlight = orch.scanAgentAnomalies({
+      sessionId: sScoped.id,
+      now: tTurn3 + 200_000,
+      windowHours: 24,
+    });
+    const inFlightAnoms = scanInFlight.anomalies.filter((a) => a.kind === "LONG_TOOL_RUN");
+    expect(inFlightAnoms).toHaveLength(1);
+    expect(inFlightAnoms[0]!.evidence).toMatchObject({
+      callId: "tc-active-t3",
+      inFlight: true,
+      turnIndex: 3,
+    });
+
+    // 3a. Auto-resolves when Turn 3 ends (assistant_final) even if session briefly stays checkpointing
+    insertRawEvent(coreDb, {
+      eventId: "sc_t3_fin",
+      sessionId: sScoped.id,
+      turnIndex: 3,
+      kind: "assistant_final",
+      payload: { text: "Done" },
+      createdAt: tTurn3 + 205_000,
+    });
+    coreDb.db
+      .prepare("UPDATE sessions SET status = 'checkpointing', updated_at = ? WHERE id = ?")
+      .run(tTurn3 + 205_000, sScoped.id);
+    const scanAfterTurnEnd = orch.scanAgentAnomalies({
+      sessionId: sScoped.id,
+      now: tTurn3 + 210_000,
+      windowHours: 24,
+    });
+    expect(scanAfterTurnEnd.autoResolved.map((a) => a.id)).toContain(inFlightAnoms[0]!.id);
+    expect(orch.getAgentAnomaly(inFlightAnoms[0]!.id)?.status).toBe("resolved");
+
+    // 3b. Auto-resolves when matching tool_result arrives with fast duration (< threshold)
+    const sToolDone = orch.createSession({ botId: bot.id, title: "Tool finishes" });
+    coreDb.db
+      .prepare("UPDATE sessions SET status = 'running', turn_count = 1, updated_at = ? WHERE id = ?")
+      .run(tTurn3, sToolDone.id);
+    insertRawEvent(coreDb, {
+      eventId: "td_tc",
+      sessionId: sToolDone.id,
+      turnIndex: 1,
+      kind: "tool_call",
+      payload: { callId: "tc-done-1", name: "Bash", input: {} },
+      createdAt: tTurn3,
+    });
+    const scanTdOpen = orch.scanAgentAnomalies({ sessionId: sToolDone.id, now: tTurn3 + 200_000 });
+    const tdAnom = scanTdOpen.created.find((a) => a.kind === "LONG_TOOL_RUN")!;
+    expect(tdAnom).toBeDefined();
+    insertRawEvent(coreDb, {
+      eventId: "td_tr",
+      sessionId: sToolDone.id,
+      turnIndex: 1,
+      kind: "tool_result",
+      payload: { callId: "tc-done-1", output: "ok", isError: false, durationMs: 1_000 },
+      durationMs: 1_000,
+      createdAt: tTurn3 + 201_000,
+    });
+    const scanTdResolved = orch.scanAgentAnomalies({ sessionId: sToolDone.id, now: tTurn3 + 202_000 });
+    expect(scanTdResolved.autoResolved.map((a) => a.id)).toContain(tdAnom.id);
+
+    // 3c. Stale historical open `inFlight: true` LONG_TOOL_RUN on an idle session auto-resolves,
+    // while completed slow-tool `inFlight: false` LONG_TOOL_RUN stays open!
+    const sIdle = orch.createSession({ botId: bot.id, title: "Idle session with stale & completed" });
+    coreDb.db
+      .prepare("UPDATE sessions SET status = 'idle', updated_at = ? WHERE id = ?")
+      .run(tTurn3, sIdle.id);
+    insertRawEvent(coreDb, {
+      eventId: "id_slow_tc",
+      sessionId: sIdle.id,
+      turnIndex: 1,
+      kind: "tool_call",
+      payload: { callId: "tc-slow-done", name: "Bash", input: {} },
+      createdAt: tTurn3,
+    });
+    insertRawEvent(coreDb, {
+      eventId: "id_slow_tr",
+      sessionId: sIdle.id,
+      turnIndex: 1,
+      kind: "tool_result",
+      payload: { callId: "tc-slow-done", output: "slow ok", isError: false, durationMs: 200_000 },
+      durationMs: 200_000,
+      createdAt: tTurn3 + 200_000,
+    });
+    // Manually seed a stale historical open `inFlight: true` row (simulating pre-fix DB state)
+    coreDb.db
+      .prepare(
+        `INSERT INTO agent_anomalies (
+           id, kind, severity, status, session_id, bot_id, root_session_id,
+           fingerprint, title, summary, evidence_json, occurrence_count,
+           first_seen_at, last_seen_at, resolved_at
+         ) VALUES (?, 'LONG_TOOL_RUN', 'critical', 'open', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)`,
+      )
+      .run(
+        "anom_stale_inflight_1",
+        sIdle.id,
+        bot.id,
+        sIdle.rootSessionId,
+        "long_tool_run:tc-ancient-file",
+        "In-flight long tool call: File (10820s)",
+        "Stale historical in-flight tool call",
+        JSON.stringify({ callId: "tc-ancient-file", toolName: "File", inFlight: true, turnIndex: 1 }),
+        t0,
+        tTurn3,
+      );
+
+    const scanIdle = orch.scanAgentAnomalies({ sessionId: sIdle.id, now: tTurn3 + 210_000 });
+    expect(scanIdle.autoResolved.map((a) => a.id)).toContain("anom_stale_inflight_1");
+    expect(orch.getAgentAnomaly("anom_stale_inflight_1")?.status).toBe("resolved");
+
+    const completedSlow = scanIdle.anomalies.find(
+      (a) => a.kind === "LONG_TOOL_RUN" && a.fingerprint === "long_tool_run:tc-slow-done",
+    );
+    expect(completedSlow).toBeDefined();
+    expect(completedSlow?.status).toBe("open");
+    expect(completedSlow?.evidence.inFlight).toBe(false);
+
+    // Re-scanning keeps completed slow-tool anomaly open (NOT auto-resolved)
+    const scanIdleAgain = orch.scanAgentAnomalies({ sessionId: sIdle.id, now: tTurn3 + 220_000 });
+    expect(scanIdleAgain.autoResolved).toHaveLength(0);
+    expect(orch.getAgentAnomaly(completedSlow!.id)?.status).toBe("open");
+
+    coreDb.close();
+  });
 });

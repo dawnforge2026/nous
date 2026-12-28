@@ -398,4 +398,237 @@ describe("@nous/hub reliability fixes (retry tail, lifecycle active-session guar
     const mcpJson = (await mcpRes.json()) as { result?: { tools?: unknown[] } };
     expect(Array.isArray(mcpJson.result?.tools)).toBe(true);
   });
+
+  it("P0-A: supports Hub graceful drain/undrain REST API, waitMs, autoUndrainMs TTL, drainWaitMs on restart, and preserves queued turns across real Hub restart", async () => {
+    const dir = makeTempDir("nous-p0a-drain-");
+    const dbPath = join(dir, "hub.sqlite");
+    const launched: HubLifecycleLaunchRequest[] = [];
+
+    const hub1 = new HubServer({
+      dbPath,
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "nous_p0a_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 40,
+      lifecycleLauncher: async (req) => {
+        launched.push(req);
+        return { detached: true, runnerPid: 55555, strategy: "direct" };
+      },
+    });
+    cleanupHubs.push(hub1);
+    const info1 = await hub1.start();
+    const authHeaders = {
+      "content-type": "application/json",
+      authorization: `Bearer ${hub1.apiToken}`,
+    };
+
+    // Unauthenticated access to drain endpoints is rejected with 401
+    expect((await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`)).status).toBe(401);
+    expect((await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, { method: "POST" })).status).toBe(401);
+    expect((await fetch(`${info1.baseUrl}/api/v1/lifecycle/undrain`, { method: "POST" })).status).toBe(401);
+
+    hub1.orchestrator.upsertNode({
+      id: "node-p0a",
+      name: "Node P0A",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk-p0a",
+      status: "online",
+      capabilities: {
+        acpProviders: ["codex-acp"],
+        herdrCore: false,
+        agentBrowser: false,
+        osSandbox: "none",
+        cow: "none",
+      },
+      allowedRoots: [dir],
+    });
+    const bot = hub1.orchestrator.createBot({
+      name: "drain-hub-bot",
+      defaultNodeId: "node-p0a",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5",
+      homeDir: dir,
+    });
+    const sActive = hub1.orchestrator.createSession({ botId: bot.id, title: "Active Job" });
+    const sQueued = hub1.orchestrator.createSession({ botId: bot.id, title: "Queued During Drain" });
+
+    // Start one active in-flight turn (claimed -> running)
+    const activeTurn = hub1.orchestrator.submitTurn({
+      callerId: "test-p0a",
+      requestId: "req-active-1",
+      sessionId: sActive.id,
+      userPrompt: "In-flight work",
+      cwd: dir,
+    });
+    const claimedActive = hub1.orchestrator.claimPendingOutbox("turn", 10);
+    expect(claimedActive.map((e) => e.runId)).toEqual([activeTurn.runId]);
+
+    // 1. POST /api/v1/lifecycle/drain with short waitMs times out with drained=false while active job is running
+    const drainTimeoutRes = await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "upgrade-build", waitMs: 120, pollIntervalMs: 50 }),
+    });
+    expect(drainTimeoutRes.status).toBe(200);
+    const drainTimeoutJson = (await drainTimeoutRes.json()) as {
+      ok: boolean;
+      draining: boolean;
+      drained: boolean;
+      reason: string | null;
+      activeJobs: Array<{ sessionId: string; runId: string; state: string }>;
+      queuedTurns: number;
+      waitedMs?: number;
+    };
+    expect(drainTimeoutJson.ok).toBe(true);
+    expect(drainTimeoutJson.draining).toBe(true);
+    expect(drainTimeoutJson.drained).toBe(false);
+    expect(drainTimeoutJson.reason).toBe("upgrade-build");
+    expect(drainTimeoutJson.activeJobs).toHaveLength(1);
+    expect(drainTimeoutJson.activeJobs[0]?.runId).toBe(activeTurn.runId);
+    expect(drainTimeoutJson.queuedTurns).toBe(0);
+    expect(typeof drainTimeoutJson.waitedMs).toBe("number");
+
+    // Health endpoint reflects draining: true
+    const healthDuringDrain = (await (
+      await fetch(`${info1.baseUrl}/api/v1/health`, { headers: authHeaders })
+    ).json()) as { draining?: boolean };
+    expect(healthDuringDrain.draining).toBe(true);
+
+    // 2. Enqueue a new turn on sQueued while draining -> MUST stay queued (`outbox_effects.status = 'pending'`)
+    const queuedTurn = hub1.orchestrator.submitTurn({
+      callerId: "test-p0a",
+      requestId: "req-queued-1",
+      sessionId: sQueued.id,
+      userPrompt: "Arrived during build window",
+      cwd: dir,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(hub1.outbox.isLanePaused("turn")).toBe(true);
+
+    const queuedJobBeforeRestart = hub1.coreDb.db
+      .prepare("SELECT state FROM jobs WHERE run_id = ?")
+      .get(queuedTurn.runId) as { state: string };
+    expect(queuedJobBeforeRestart.state).toBe("queued");
+
+    // 3. Wait for drain while active job completes in 100ms -> resolves immediately with drained=true & queuedTurns=1
+    setTimeout(() => {
+      hub1.orchestrator.ingestTurnEvent({
+        sessionId: sActive.id,
+        runId: activeTurn.runId,
+        generation: activeTurn.generation,
+        event: {
+          type: "done",
+          finalText: "Active job finished cleanly",
+        },
+      });
+    }, 100);
+    const drainWaitRes = await fetch(`${info1.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ waitMs: 3_000, pollIntervalMs: 50 }),
+    });
+    expect(drainWaitRes.status).toBe(200);
+    const drainWaitJson = (await drainWaitRes.json()) as {
+      draining: boolean;
+      drained: boolean;
+      activeJobs: unknown[];
+      queuedTurns: number;
+    };
+    expect(drainWaitJson.draining).toBe(true);
+    expect(drainWaitJson.drained).toBe(true);
+    expect(drainWaitJson.activeJobs).toEqual([]);
+    expect(drainWaitJson.queuedTurns).toBe(1);
+
+    // 4. POST /api/v1/lifecycle/restart with drainWaitMs succeeds even though sQueued has a safely-queued turn!
+    const restartRes = await fetch(`${info1.baseUrl}/api/v1/lifecycle/restart`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ target: "hub", drainWaitMs: 500 }),
+    });
+    expect(restartRes.status).toBe(202);
+    expect(launched).toHaveLength(1);
+
+    // 5. Real Hub restart: stop Hub #1 and start Hub #2 on SAME SQLite DB
+    await hub1.stop();
+    const hub2 = new HubServer({
+      dbPath,
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "nous_p0a_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 60_000,
+    });
+    cleanupHubs.push(hub2);
+    const info2 = await hub2.start();
+
+    // Hub #2 boots with draining = false (in-memory only, never stuck drained!)
+    const drainStatusAfterRestart = (await (
+      await fetch(`${info2.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean; drained: boolean; queuedTurns: number };
+    expect(drainStatusAfterRestart.draining).toBe(false);
+    expect(drainStatusAfterRestart.drained).toBe(true);
+
+    // Reconcile node reconnect with empty activeRuns -> MUST NOT retire the queued turn!
+    const reconcile = hub2.orchestrator.reconcileNodeRuns("node-p0a", []);
+    expect(reconcile.retiredRunIds).toEqual([]);
+
+    // Register a mock handler on hub2's turn outbox or claim pending outbox directly -> executes cleanly to succeeded!
+    const postRestartClaimed = hub2.orchestrator.claimPendingOutbox("turn", 10);
+    expect(postRestartClaimed.map((e) => e.runId)).toEqual([queuedTurn.runId]);
+    hub2.orchestrator.ingestTurnEvent({
+      sessionId: sQueued.id,
+      runId: queuedTurn.runId,
+      generation: queuedTurn.generation,
+      event: {
+        type: "done",
+        finalText: "Executed cleanly after Hub restart",
+      },
+    });
+    const finalQueuedJob = hub2.coreDb.db
+      .prepare("SELECT state FROM jobs WHERE run_id = ?")
+      .get(queuedTurn.runId) as { state: string };
+    expect(finalQueuedJob.state).toBe("succeeded");
+
+    // 6. Verify undrain endpoint & autoUndrainMs safety recovery
+    const enterRes = await fetch(`${info2.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "short-ttl", autoUndrainMs: 5_000 }),
+    });
+    expect(enterRes.status).toBe(200);
+    expect(hub2.outbox.isLanePaused("turn")).toBe(true);
+
+    const undrainRes = await fetch(`${info2.baseUrl}/api/v1/lifecycle/undrain`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    expect(undrainRes.status).toBe(200);
+    const undrainJson = (await undrainRes.json()) as {
+      ok: boolean;
+      draining: boolean;
+      resumedQueuedTurns: number;
+    };
+    expect(undrainJson).toEqual({ ok: true, draining: false, resumedQueuedTurns: 0 });
+    expect(hub2.outbox.isLanePaused("turn")).toBe(false);
+
+    // 7. Verify autoUndrainMs safety TTL automatically exits drain mode & resumes turn lane
+    const autoRes = await fetch(`${info2.baseUrl}/api/v1/lifecycle/drain`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ reason: "ttl-safety-test", autoUndrainMs: 5_000 }),
+    });
+    expect(autoRes.status).toBe(200);
+    expect(hub2.outbox.isLanePaused("turn")).toBe(true);
+    const ttlDeadline = Date.now() + 7_000;
+    while (hub2.outbox.isLanePaused("turn") && Date.now() < ttlDeadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(hub2.outbox.isLanePaused("turn")).toBe(false);
+    const statusAfterTtl = (await (
+      await fetch(`${info2.baseUrl}/api/v1/lifecycle/drain`, { headers: authHeaders })
+    ).json()) as { draining: boolean };
+    expect(statusAfterTtl.draining).toBe(false);
+  }, 25_000);
 });

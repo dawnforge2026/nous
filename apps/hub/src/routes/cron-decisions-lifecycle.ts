@@ -6,6 +6,7 @@ import {
   CancelWakeupReasonSchema,
   DecisionAnswerInputSchema,
   DecisionDismissInputSchema,
+  LifecycleDrainRequestSchema,
   LifecycleRestartRequestSchema,
   LifecycleUpgradeRequestSchema,
   type CronScheduleMode,
@@ -49,6 +50,29 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
     return c.json(payload);
   });
 
+  app.get("/api/v1/lifecycle/drain", (c) => {
+    const excludeSessionId = c.req.query("excludeSessionId")?.trim() || undefined;
+    return c.json(ctx.services.lifecycle.getDrainStatus({ excludeSessionId }));
+  });
+
+  app.post("/api/v1/lifecycle/drain", async (c) => {
+    try {
+      const raw = await c.req.json().catch(() => ({}));
+      const input = LifecycleDrainRequestSchema.parse(raw ?? {});
+      const status = await ctx.services.lifecycle.enterDrainMode(input);
+      return c.json(status, 200);
+    } catch (err) {
+      if (err instanceof Error && err.name === "ZodError") {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/lifecycle/undrain", (c) => {
+    return c.json(ctx.services.lifecycle.exitDrainMode(), 200);
+  });
+
   app.post("/api/v1/lifecycle/restart", async (c) => {
     try {
       const raw = await c.req.json().catch(() => ({}));
@@ -61,6 +85,7 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
         noRollback: false,
         detached: input.detached,
         force: input.force,
+        drainWaitMs: input.drainWaitMs,
         reportSessionId: input.reportSessionId ?? null,
         reportBotId: input.reportBotId ?? null,
       });
@@ -96,6 +121,7 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
         noRollback: input.noRollback,
         detached: input.detached,
         force: input.force,
+        drainWaitMs: input.drainWaitMs,
         reportSessionId: input.reportSessionId ?? null,
         reportBotId: input.reportBotId ?? null,
       });
