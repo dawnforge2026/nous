@@ -378,7 +378,7 @@ function compareEntryNames(a: RepoDirEntry, b: RepoDirEntry): number {
   return a.name.localeCompare(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
-function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+export function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
   if (buf.length === 0) return buf;
   let i = buf.length - 1;
   let cont = 0;

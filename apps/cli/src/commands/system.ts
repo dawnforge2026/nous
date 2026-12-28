@@ -27,7 +27,7 @@ export function registerSystemCommands(ctx: CliContext): void {
   program
     .command("doctor")
     .description("Check or sync local node dependencies against binary-manifest.json")
-    .option("--manifest <path>", "Path to binary-manifest.json", resolve("binary-manifest.json"))
+    .option("--manifest <path>", "Path to binary-manifest.json (defaults to bundled manifest)")
     .option("--sync", "Download & SHA-256 verify pinned binaries from binary-manifest.json", false)
     .option("--dry-run", "Show planned --sync actions without mutating disk", false)
     .option("--install-npm", "Also install pinned npm CLI packages during --sync", false)

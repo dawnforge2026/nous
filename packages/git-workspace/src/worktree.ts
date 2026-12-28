@@ -31,7 +31,13 @@ import {
   assertSafeCheckpointRestoreRef,
   materializeTreeishIntoWorktree,
 } from "./checkpoint.js";
-import { assertSafeGitRef, runGit } from "./git-exec.js";
+import {
+  assertSafeGitRef,
+  buildGitPathspecs,
+  runGit,
+  runGitBounded,
+} from "./git-exec.js";
+import { isSensitiveRepoFile, trimIncompleteUtf8Tail } from "./repo-files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -700,11 +706,234 @@ export async function removeWorktree(params: {
   repoPath: string;
   worktreePath: string;
   force?: boolean;
+  deleteBranch?: boolean;
 }): Promise<void> {
+  const repoPath = resolve(params.repoPath);
+  const worktreePath = resolve(params.worktreePath);
+
+  let branchToDelete: string | undefined;
+  if (params.deleteBranch) {
+    const existing = await listWorktrees(repoPath).catch(() => []);
+    const targetNorm = existsSync(worktreePath)
+      ? (() => {
+          try {
+            return realpathSync(worktreePath);
+          } catch {
+            return worktreePath;
+          }
+        })()
+      : worktreePath;
+    const match = existing.find((wt) => {
+      const wtAbs = resolve(wt.path);
+      if (wtAbs === worktreePath || wtAbs === targetNorm) return true;
+      if (existsSync(wtAbs)) {
+        try {
+          return realpathSync(wtAbs) === targetNorm;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    });
+    if (match?.branch?.startsWith("refs/heads/")) {
+      branchToDelete = match.branch.slice("refs/heads/".length);
+    }
+  }
+
   const args = ["worktree", "remove"];
   if (params.force) args.push("--force");
-  args.push("--", resolve(params.worktreePath));
-  await runGit(resolve(params.repoPath), args);
+  args.push("--", worktreePath);
+  await runGit(repoPath, args);
+
+  if (params.deleteBranch && branchToDelete) {
+    const safeBranch = assertSafeGitRef(branchToDelete, "branch");
+    await runGit(repoPath, ["branch", params.force ? "-D" : "-d", safeBranch]).catch(() => undefined);
+  }
+}
+
+export interface GcOrphanWorktreesOptions {
+  repoPath: string;
+  /** Worktree paths currently bound to active sessions (preserved untouched). */
+  activeWorktreePaths?: Iterable<string>;
+  /** Preview candidates without deleting worktrees or branches. */
+  dryRun?: boolean;
+  /** Also remove dirty worktrees (default false: dirty worktrees are preserved). */
+  force?: boolean;
+  /** Also delete local branches of removed orphan worktrees (default true). */
+  deleteBranch?: boolean;
+}
+
+export interface GcOrphanWorktreeCandidate {
+  worktreePath: string;
+  branch?: string;
+  status:
+    | "removed"
+    | "would_remove"
+    | "skipped_dirty"
+    | "skipped_active"
+    | "skipped_main"
+    | "pruned_missing"
+    | "error";
+  reason?: string;
+}
+
+export interface GcOrphanWorktreesResult {
+  repoPath: string;
+  dryRun: boolean;
+  prunedMetadata: boolean;
+  removedCount: number;
+  skippedCount: number;
+  candidates: GcOrphanWorktreeCandidate[];
+}
+
+function normalizePathSet(paths: Iterable<string>): Set<string> {
+  const out = new Set<string>();
+  const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  for (const raw of paths) {
+    const trimmed = String(raw).trim();
+    if (!trimmed) continue;
+    const abs = resolve(trimmed);
+    out.add(norm(abs));
+    try {
+      if (existsSync(abs)) {
+        out.add(norm(realpathSync(abs)));
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return out;
+}
+
+/**
+ * Garbage-collects orphaned linked Git worktrees under `repoPath`:
+ * - Always preserves the primary repository worktree.
+ * - Always preserves worktrees listed in `activeWorktreePaths`.
+ * - Preserves dirty worktrees by default unless `force: true`.
+ * - Prunes stale Git worktree metadata when `dryRun` is false.
+ */
+export async function gcOrphanWorktrees(
+  opts: GcOrphanWorktreesOptions,
+): Promise<GcOrphanWorktreesResult> {
+  const repoPath = resolve(opts.repoPath);
+  const dryRun = Boolean(opts.dryRun);
+  const force = Boolean(opts.force);
+  const deleteBranch = opts.deleteBranch ?? true;
+  const activeSet = normalizePathSet(opts.activeWorktreePaths ?? []);
+  const mainSet = normalizePathSet([repoPath]);
+  const normKey = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+
+  const worktrees = await listWorktrees(repoPath);
+  const candidates: GcOrphanWorktreeCandidate[] = [];
+  let removedCount = 0;
+  let skippedCount = 0;
+
+  for (let i = 0; i < worktrees.length; i++) {
+    const wt = worktrees[i]!;
+    const wtAbs = resolve(wt.path);
+    let wtReal = wtAbs;
+    if (existsSync(wtAbs)) {
+      try {
+        wtReal = realpathSync(wtAbs);
+      } catch {
+        // keep wtAbs
+      }
+    }
+    const branchShort = wt.branch?.startsWith("refs/heads/")
+      ? wt.branch.slice("refs/heads/".length)
+      : wt.branch;
+
+    if (i === 0 || mainSet.has(normKey(wtAbs)) || mainSet.has(normKey(wtReal))) {
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: "skipped_main",
+        reason: "Primary repository worktree",
+      });
+      skippedCount += 1;
+      continue;
+    }
+
+    if (activeSet.has(normKey(wtAbs)) || activeSet.has(normKey(wtReal))) {
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: "skipped_active",
+        reason: "Referenced by active session",
+      });
+      skippedCount += 1;
+      continue;
+    }
+
+    if (!existsSync(wtAbs)) {
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: dryRun ? "would_remove" : "pruned_missing",
+        reason: "Worktree directory missing on disk",
+      });
+      if (!dryRun) removedCount += 1;
+      continue;
+    }
+
+    const status = await getWorktreeStatus(wtAbs);
+    if (!status.clean && !force) {
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: "skipped_dirty",
+        reason: `Uncommitted changes (${status.files.length} files)`,
+      });
+      skippedCount += 1;
+      continue;
+    }
+
+    if (dryRun) {
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: "would_remove",
+      });
+      continue;
+    }
+
+    try {
+      await removeWorktree({
+        repoPath,
+        worktreePath: wtAbs,
+        force,
+        deleteBranch,
+      });
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: "removed",
+      });
+      removedCount += 1;
+    } catch (err) {
+      candidates.push({
+        worktreePath: wtAbs,
+        ...(branchShort ? { branch: branchShort } : {}),
+        status: "error",
+        reason: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  let prunedMetadata = false;
+  if (!dryRun) {
+    await runGit(repoPath, ["worktree", "prune"]).catch(() => undefined);
+    prunedMetadata = true;
+  }
+
+  return {
+    repoPath,
+    dryRun,
+    prunedMetadata,
+    removedCount,
+    skippedCount,
+    candidates,
+  };
 }
 
 export async function listWorktrees(repoPath: string): Promise<Array<{ path: string; head?: string; branch?: string }>> {
@@ -1012,11 +1241,63 @@ function isBinaryBuffer(buf: Buffer): boolean {
   return false;
 }
 
-function formatUntrackedFileUnifiedDiff(relPath: string, fullPath: string, maxFileBytes: number): string {
+function formatUntrackedFileUnifiedDiff(
+  relPath: string,
+  realWorktree: string,
+  maxFileBytes: number,
+  statOnly = false,
+): string {
   try {
-    const st = statSync(fullPath);
-    if (!st.isFile()) return "";
-    if (st.size > maxFileBytes) {
+    if (
+      !relPath ||
+      relPath.includes("\0") ||
+      relPath
+        .split(/[\\/]+/)
+        .filter(Boolean)
+        .some((seg) => seg.toLowerCase() === ".git")
+    ) {
+      return "";
+    }
+    const candidatePath = resolve(realWorktree, relPath);
+    if (!isPathStrictlyInside(realWorktree, candidatePath)) {
+      return "";
+    }
+    const lstat = safeLstat(candidatePath);
+    if (!lstat) return "";
+
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(candidatePath);
+    } catch {
+      return ""; // Dangling or unreadable symlink
+    }
+    if (
+      !isPathStrictlyInside(realWorktree, realTarget) ||
+      isGitMetadataPath(realWorktree, realTarget)
+    ) {
+      return ""; // Reject escaping symlinks & .git metadata targets
+    }
+
+    const targetStat = safeLstat(realTarget);
+    if (!targetStat || !targetStat.isFile()) return "";
+
+    if (statOnly) {
+      return ` ${relPath} (untracked)\n`;
+    }
+
+    if (isSensitiveRepoFile(relPath) || isSensitiveRepoFile(realTarget)) {
+      return [
+        `diff --git a/${relPath} b/${relPath}`,
+        "new file mode 100644",
+        "--- /dev/null",
+        `+++ b/${relPath}`,
+        "@@ -0,0 +1,1 @@",
+        "+[REDACTED: sensitive file content omitted]",
+        "",
+      ].join("\n");
+    }
+
+    if (targetStat.size > maxFileBytes) {
       return [
         `diff --git a/${relPath} b/${relPath}`,
         "new file mode 100644",
@@ -1024,7 +1305,7 @@ function formatUntrackedFileUnifiedDiff(relPath: string, fullPath: string, maxFi
         "",
       ].join("\n");
     }
-    const buf = readFileSync(fullPath);
+    const buf = readFileSync(realTarget);
     if (isBinaryBuffer(buf)) {
       return [
         `diff --git a/${relPath} b/${relPath}`,
@@ -1085,12 +1366,21 @@ export async function getWorktreeLiveDiff(
     mode?: WorktreeLiveDiffMode;
     baseRef?: string;
     maxDiffBytes?: number;
+    paths?: string[];
+    statOnly?: boolean;
+    excludePatterns?: string[];
   } = {},
 ): Promise<WorktreeLiveDiffResult & { mergeBaseOid?: string }> {
   const cwd = resolve(worktreePath);
   const mode: WorktreeLiveDiffMode = opts.mode ?? "working_tree";
   const maxDiffBytes = opts.maxDiffBytes ?? 4 * 1024 * 1024;
+  const statOnly = Boolean(opts.statOnly);
+  const pathspecs = buildGitPathspecs({
+    paths: opts.paths,
+    excludePatterns: opts.excludePatterns,
+  });
   let diff = "";
+  let truncated = false;
   let resolvedBaseRef: string | undefined =
     opts.baseRef !== undefined && opts.baseRef !== ""
       ? assertSafeGitRef(opts.baseRef, "baseRef")
@@ -1098,7 +1388,12 @@ export async function getWorktreeLiveDiff(
   let mergeBaseOid: string | undefined;
 
   if (mode === "staged") {
-    diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", "--cached", "--"])).stdout;
+    const args = ["-c", "core.quotePath=false", "diff", "--cached"];
+    if (statOnly) args.push("--stat");
+    args.push("--", ...pathspecs);
+    const res = await runGitBounded(cwd, args, { maxOutputBytes: maxDiffBytes });
+    diff = res.stdout;
+    truncated = res.truncated;
   } else if (mode === "vs_base") {
     const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
     if (!resolvedBaseRef) {
@@ -1122,41 +1417,47 @@ export async function getWorktreeLiveDiff(
           // Unrelated histories — fall back cleanly to resolvedBaseRef
         }
       }
-      diff = (await runGit(cwd, ["-c", "core.quotePath=false", "diff", diffTarget, "--"])).stdout;
+      const args = ["-c", "core.quotePath=false", "diff"];
+      if (statOnly) args.push("--stat");
+      args.push(diffTarget, "--", ...pathspecs);
+      const res = await runGitBounded(cwd, args, { maxOutputBytes: maxDiffBytes });
+      diff = res.stdout;
+      truncated = res.truncated;
     }
   } else {
     const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
-    diff = (
-      await runGit(
-        cwd,
-        hasHead
-          ? ["-c", "core.quotePath=false", "diff", "HEAD", "--"]
-          : ["-c", "core.quotePath=false", "diff", "--cached", "--"],
-      )
-    ).stdout;
+    const args = ["-c", "core.quotePath=false", "diff"];
+    if (statOnly) args.push("--stat");
+    args.push(hasHead ? "HEAD" : "--cached", "--", ...pathspecs);
+    const res = await runGitBounded(cwd, args, { maxOutputBytes: maxDiffBytes });
+    diff = res.stdout;
+    truncated = res.truncated;
 
-    // Also include untracked non-ignored files in working_tree mode
-    const { stdout: untrackedRaw } = await runGit(cwd, [
-      "-c",
-      "core.quotePath=false",
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-    ]);
-    const untracked = untrackedRaw.split("\0").filter(Boolean).slice(0, 60);
-    for (const rel of untracked) {
-      if (Buffer.byteLength(diff, "utf-8") >= maxDiffBytes) break;
-      const chunk = formatUntrackedFileUnifiedDiff(rel, join(cwd, rel), 512 * 1024);
-      if (chunk) {
-        diff = diff && !diff.endsWith("\n") ? `${diff}\n${chunk}` : `${diff}${chunk}`;
+    // Also include untracked non-ignored files in working_tree mode (unless already capped)
+    if (!truncated) {
+      const lsArgs = ["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"];
+      if (pathspecs.length > 0) {
+        lsArgs.push("--", ...pathspecs);
+      }
+      const { stdout: untrackedRaw } = await runGit(cwd, lsArgs);
+      const realWorktree = realpathSync(cwd);
+      const untracked = untrackedRaw.split("\0").filter(Boolean).slice(0, 60);
+      for (const rel of untracked) {
+        if (Buffer.byteLength(diff, "utf-8") >= maxDiffBytes) {
+          truncated = true;
+          break;
+        }
+        const chunk = formatUntrackedFileUnifiedDiff(rel, realWorktree, 512 * 1024, statOnly);
+        if (chunk) {
+          diff = diff && !diff.endsWith("\n") ? `${diff}\n${chunk}` : `${diff}${chunk}`;
+        }
       }
     }
   }
 
-  let truncated = false;
-  if (Buffer.byteLength(diff, "utf-8") > maxDiffBytes) {
-    diff = Buffer.from(diff, "utf-8").subarray(0, maxDiffBytes).toString("utf-8");
+  const diffBuf = Buffer.from(diff, "utf-8");
+  if (diffBuf.byteLength > maxDiffBytes) {
+    diff = trimIncompleteUtf8Tail(diffBuf.subarray(0, maxDiffBytes)).toString("utf-8");
     truncated = true;
   }
 

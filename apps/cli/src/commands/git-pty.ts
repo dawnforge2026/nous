@@ -1,5 +1,9 @@
+import {
+  gcOrphanWorktrees,
+  pruneOrphanCheckpoints,
+} from "@nous/node-agent";
 import { RollbackSessionRequestSchema, type RollbackSessionRequest } from "@nous/protocol";
-import { parseNonNegativeIntOption, printOut, type CliContext } from "../cli-helpers.js";
+import { parseNonNegativeIntOption, printOut, splitCsv, type CliContext } from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profiles.js";
 
 export function registerGitPtyCommands(ctx: CliContext): void {
@@ -201,6 +205,37 @@ export function registerGitPtyCommands(ctx: CliContext): void {
             force: Boolean(opts.force),
           }),
         }),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("gc")
+    .description("Garbage-collect orphaned local Git worktrees (and optionally orphan checkpoint refs)")
+    .requiredOption("--repo <dir>", "Path to the base Git repository")
+    .option("--dry-run", "Preview orphan worktrees and checkpoints without deleting", false)
+    .option("--force", "Also remove dirty orphan worktrees", false)
+    .option("--keep-branches", "Keep local branches of removed orphan worktrees", false)
+    .option("--prune-checkpoints", "Also prune orphaned refs/agentos/checkpoints/* refs", false)
+    .option("--active-worktrees <csv>", "Comma-separated active worktree paths to preserve")
+    .option("--active-sessions <csv>", "Comma-separated active session IDs to preserve when pruning checkpoints")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const repoPath = normalizeRemotePathInput(opts.repo);
+      const dryRun = Boolean(opts.dryRun);
+      const worktreesResult = await gcOrphanWorktrees({
+        repoPath,
+        dryRun,
+        force: Boolean(opts.force),
+        deleteBranch: !opts.keepBranches,
+        activeWorktreePaths: splitCsv(opts.activeWorktrees) ?? [],
+      });
+      const checkpointsResult = opts.pruneCheckpoints
+        ? await pruneOrphanCheckpoints(repoPath, splitCsv(opts.activeSessions) ?? [], { dryRun })
+        : undefined;
+      printOut(
+        checkpointsResult
+          ? { worktrees: worktreesResult, checkpoints: checkpointsResult }
+          : worktreesResult,
         g.json,
       );
     });

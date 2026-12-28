@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { Bot, InlineKeyboard } from "grammy";
+import { Bot, InlineKeyboard, InputFile } from "grammy";
 import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
 import type {
   ChannelCapabilities,
@@ -19,6 +19,11 @@ export interface TelegramRawMessage {
   fileKind?: "image" | "file";
   mimeType?: string;
   filename?: string;
+  quotedMessage?: {
+    id: string;
+    senderName?: string;
+    text: string;
+  };
   timestampMs?: number;
 }
 
@@ -58,6 +63,22 @@ export interface TelegramTransport {
   }): Promise<void>;
   deleteMessage(params: { chatId: string; messageId: string }): Promise<void>;
   downloadFile?(fileId: string): Promise<{ data: Buffer; mimeType: string }>;
+  sendPhoto?(params: {
+    chatId: string;
+    threadId?: string;
+    data: Buffer;
+    mimeType: string;
+    filename?: string;
+    caption?: string;
+  }): Promise<{ messageId: string }>;
+  sendDocument?(params: {
+    chatId: string;
+    threadId?: string;
+    data: Buffer;
+    mimeType: string;
+    filename?: string;
+    caption?: string;
+  }): Promise<{ messageId: string }>;
 }
 
 export interface TelegramChannelOptions {
@@ -67,6 +88,8 @@ export interface TelegramChannelOptions {
   artifactBridge?: ArtifactBridge;
   /** Optional custom transport (for offline tests). When omitted, uses grammY Long Polling. */
   transport?: TelegramTransport;
+  /** Minimum interval (ms) between streaming message edits for the same editMessageId (default 1000ms). */
+  editThrottleMs?: number;
 }
 
 export const TELEGRAM_CAPABILITIES: ChannelCapabilities = {
@@ -239,20 +262,90 @@ export function buildInlineKeyboard(rows?: TelegramButtonSpec[][]): InlineKeyboa
   return addedAny ? kb : undefined;
 }
 
+function isTelegramMessageNotModifiedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /message is not modified/i.test(msg);
+}
+
+function isSilentNoReplyMarkdown(markdown: string): boolean {
+  const trimmed = markdown.trim();
+  return trimmed === "NO_REPLY" || trimmed === "`NO_REPLY`";
+}
+
+export interface GrammyTransportOptions {
+  /** Optional custom Bot instance (for offline testing of start crash guard / reply_to_message). */
+  bot?: Bot;
+  /** Base backoff delay (ms) before restarting crashed polling loop (default 1000ms). */
+  restartBackoffBaseMs?: number;
+  /** Optional error hook invoked when `bot.start()` rejects before backoff restart. */
+  onPollingError?: (err: unknown, attempt: number, backoffMs: number) => void;
+}
+
 /**
  * Production Telegram transport built on `grammY` Long Polling (zero public IP needed).
  */
-export function createGrammyTransport(botToken: string): TelegramTransport {
-  const bot = new Bot(botToken);
+export function createGrammyTransport(
+  botToken: string,
+  opts: GrammyTransportOptions = {},
+): TelegramTransport {
+  const bot = opts.bot ?? new Bot(botToken);
+  const restartBackoffBaseMs = Math.max(10, opts.restartBackoffBaseMs ?? 1_000);
   let started = false;
+  let stopped = false;
+  let restartTimer: NodeJS.Timeout | null = null;
+  let restartAttempt = 0;
+
+  const startPollingLoop = (): void => {
+    if (stopped) return;
+    void Promise.resolve(bot.start({ drop_pending_updates: false })).catch((err) => {
+      if (stopped) return;
+      restartAttempt += 1;
+      const backoffMs = Math.min(30_000, restartBackoffBaseMs * 2 ** Math.min(restartAttempt - 1, 5));
+      if (opts.onPollingError) {
+        opts.onPollingError(err, restartAttempt, backoffMs);
+      } else {
+        console.error(
+          `[telegram] polling crashed (attempt ${restartAttempt}); restarting in ${backoffMs}ms:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      restartTimer = setTimeout(() => {
+        restartTimer = null;
+        if (!stopped) {
+          startPollingLoop();
+        }
+      }, backoffMs);
+      restartTimer.unref?.();
+    });
+  };
 
   return {
     async start(handlers) {
+      stopped = false;
+      restartAttempt = 0;
+
       bot.on("message", async (ctx) => {
         const msg = ctx.message;
         const from = msg.from;
         const largestPhoto = msg.photo?.[msg.photo.length - 1];
         const doc = msg.document;
+        const reply = msg.reply_to_message;
+        const quotedMessage = reply
+          ? {
+              id: `tg_${msg.chat.id}_${reply.message_id}`,
+              ...(reply.from?.username || reply.from?.first_name
+                ? { senderName: reply.from.username ?? reply.from.first_name }
+                : {}),
+              text:
+                reply.text ??
+                reply.caption ??
+                (reply.photo
+                  ? "[image]"
+                  : reply.document
+                    ? `[file: ${reply.document.file_name ?? "doc"}]`
+                    : ""),
+            }
+          : undefined;
 
         await handlers.onMessage({
           messageId: `tg_${msg.chat.id}_${msg.message_id}`,
@@ -265,6 +358,7 @@ export function createGrammyTransport(botToken: string): TelegramTransport {
           fileKind: largestPhoto ? "image" : doc ? "file" : undefined,
           mimeType: largestPhoto ? "image/jpeg" : doc?.mime_type,
           filename: doc?.file_name,
+          ...(quotedMessage ? { quotedMessage } : {}),
           timestampMs: msg.date * 1000,
         });
       });
@@ -285,10 +379,15 @@ export function createGrammyTransport(botToken: string): TelegramTransport {
       });
 
       started = true;
-      void bot.start({ drop_pending_updates: false });
+      startPollingLoop();
     },
 
     async stop() {
+      stopped = true;
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = null;
+      }
       if (started) {
         await bot.stop();
         started = false;
@@ -305,9 +404,16 @@ export function createGrammyTransport(botToken: string): TelegramTransport {
 
     async editMessage({ chatId, messageId, text, buttons }) {
       const numericMsgId = Number(messageId.includes(":") ? messageId.split(":")[1] : messageId);
-      await bot.api.editMessageText(Number(chatId), numericMsgId, text, {
-        reply_markup: buildInlineKeyboard(buttons),
-      });
+      try {
+        await bot.api.editMessageText(Number(chatId), numericMsgId, text, {
+          reply_markup: buildInlineKeyboard(buttons),
+        });
+      } catch (err) {
+        if (isTelegramMessageNotModifiedError(err)) {
+          return;
+        }
+        throw err;
+      }
     },
 
     async deleteMessage({ chatId, messageId }) {
@@ -315,11 +421,35 @@ export function createGrammyTransport(botToken: string): TelegramTransport {
       await bot.api.deleteMessage(Number(chatId), numericMsgId);
     },
 
+    async sendPhoto({ chatId, threadId, data, filename, caption }) {
+      const res = await bot.api.sendPhoto(
+        Number(chatId),
+        new InputFile(data, filename ?? "image.png"),
+        {
+          message_thread_id: threadId ? Number(threadId) : undefined,
+          ...(caption ? { caption } : {}),
+        },
+      );
+      return { messageId: `${chatId}:${res.message_id}` };
+    },
+
+    async sendDocument({ chatId, threadId, data, filename, caption }) {
+      const res = await bot.api.sendDocument(
+        Number(chatId),
+        new InputFile(data, filename ?? "file.bin"),
+        {
+          message_thread_id: threadId ? Number(threadId) : undefined,
+          ...(caption ? { caption } : {}),
+        },
+      );
+      return { messageId: `${chatId}:${res.message_id}` };
+    },
+
     async downloadFile(fileId) {
       const file = await bot.api.getFile(fileId);
       if (!file.file_path) throw new Error(`Telegram file ${fileId} has no file_path`);
       const url = `https://api.telegram.org/file/bot${botToken}/${file.file_path}`;
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
       if (!res.ok) throw new Error(`Telegram file download failed (${res.status})`);
       return {
         data: Buffer.from(await res.arrayBuffer()),
@@ -342,12 +472,14 @@ interface StoredCallbackEntry {
 const APPROVAL_TO_CODE: Record<string, string> = {
   allow_once: "o",
   allow_session: "s",
+  allow_tree: "t",
   reject: "r",
 };
 
-const CODE_TO_APPROVAL: Record<string, "allow_once" | "allow_session" | "reject"> = {
+const CODE_TO_APPROVAL: Record<string, "allow_once" | "allow_session" | "allow_tree" | "reject"> = {
   o: "allow_once",
   s: "allow_session",
+  t: "allow_tree",
   r: "reject",
 };
 
@@ -427,7 +559,9 @@ export function decodeCompactTelegramCallback(
             ? "approve_once"
             : decision === "allow_session"
               ? "approve_session"
-              : "reject";
+              : decision === "allow_tree"
+                ? "approve_tree"
+                : "reject";
         return {
           actionId: `${actionPrefix}:${approvalId}`,
           payload: {
@@ -489,6 +623,15 @@ export function decodeCompactTelegramCallback(
  * - Degrades private/localhost URL buttons to plain text lines to prevent Telegram `400 BUTTON_URL_INVALID`
  * - Strict `ownerUserIds` allowlist for `sender.isOwner`
  */
+interface StreamingEditState {
+  chatId: string;
+  lastEditAt: number;
+  lastSignature: string | null;
+  pending: { text: string; buttons?: TelegramButtonSpec[][]; signature: string } | null;
+  timer: NodeJS.Timeout | null;
+  inFlight: Promise<void> | null;
+}
+
 export class TelegramChannelAdapter implements ChannelAdapter {
   public readonly id: string;
   public readonly capabilities: ChannelCapabilities = TELEGRAM_CAPABILITIES;
@@ -498,6 +641,8 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   private readonly artifactBridge?: ArtifactBridge;
   private readonly callbackPayloads = new Map<string, StoredCallbackEntry>();
   private readonly callbackTtlMs: number;
+  private readonly editThrottleMs: number;
+  private readonly streamingEdits = new Map<string, StreamingEditState>();
   private onInbound?: (env: InboundEnvelope) => Promise<void>;
 
   constructor(opts: TelegramChannelOptions & { callbackTtlMs?: number }) {
@@ -505,6 +650,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
     this.ownerSet = new Set(opts.ownerUserIds);
     this.artifactBridge = opts.artifactBridge;
     this.callbackTtlMs = opts.callbackTtlMs ?? DEFAULT_FALLBACK_CALLBACK_TTL_MS;
+    this.editThrottleMs = opts.editThrottleMs ?? 1_000;
     if (opts.transport) {
       this.transport = opts.transport;
     } else {
@@ -524,11 +670,193 @@ export class TelegramChannelAdapter implements ChannelAdapter {
   }
 
   public async stop(): Promise<void> {
+    await this.flushStreamingEdits();
     this.onInbound = undefined;
     await this.transport.stop();
   }
 
+  public async flushStreamingEdits(messageId?: string): Promise<void> {
+    const keys = messageId ? [messageId] : [...this.streamingEdits.keys()];
+    for (const key of keys) {
+      const state = this.streamingEdits.get(key);
+      if (!state) continue;
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      if (state.inFlight) {
+        await state.inFlight.catch(() => undefined);
+      }
+      if (state.pending) {
+        const pending = state.pending;
+        state.pending = null;
+        await this.dispatchEdit(key, state, pending.text, pending.buttons, pending.signature, true);
+      }
+      if (!state.timer && !state.inFlight && !state.pending) {
+        this.streamingEdits.delete(key);
+      }
+    }
+  }
+
+  private async dispatchEdit(
+    messageId: string,
+    state: StreamingEditState,
+    text: string,
+    buttons: TelegramButtonSpec[][] | undefined,
+    signature: string,
+    evictWhenIdle: boolean,
+  ): Promise<void> {
+    if (state.lastSignature === signature) {
+      if (evictWhenIdle && !state.timer && !state.pending && !state.inFlight) {
+        this.streamingEdits.delete(messageId);
+      }
+      return;
+    }
+    state.lastEditAt = Date.now();
+    const p = this.transport
+      .editMessage({
+        chatId: state.chatId,
+        messageId,
+        text,
+        buttons,
+      })
+      .then(() => {
+        state.lastSignature = signature;
+      })
+      .catch((err) => {
+        if (isTelegramMessageNotModifiedError(err)) {
+          state.lastSignature = signature;
+          return;
+        }
+        throw err;
+      });
+    state.inFlight = p;
+    try {
+      await p;
+    } finally {
+      if (state.inFlight === p) {
+        state.inFlight = null;
+      }
+      if (
+        evictWhenIdle &&
+        this.streamingEdits.get(messageId) === state &&
+        !state.timer &&
+        !state.pending &&
+        !state.inFlight
+      ) {
+        this.streamingEdits.delete(messageId);
+      }
+    }
+  }
+
+  private async sendThrottledEdit(
+    chatId: string,
+    messageId: string,
+    text: string,
+    buttons: TelegramButtonSpec[][] | undefined,
+    isTerminal: boolean,
+  ): Promise<void> {
+    const signature = JSON.stringify({ text, buttons });
+    let state = this.streamingEdits.get(messageId);
+    if (!state) {
+      state = {
+        chatId,
+        lastEditAt: 0,
+        lastSignature: null,
+        pending: null,
+        timer: null,
+        inFlight: null,
+      };
+      this.streamingEdits.set(messageId, state);
+    }
+
+    if (isTerminal || this.editThrottleMs <= 0) {
+      if (state.timer) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      state.pending = null;
+      if (state.inFlight) {
+        await state.inFlight.catch(() => undefined);
+      }
+      await this.dispatchEdit(messageId, state, text, buttons, signature, isTerminal);
+      return;
+    }
+
+    const elapsed = Date.now() - state.lastEditAt;
+    if (elapsed >= this.editThrottleMs && !state.timer) {
+      await this.dispatchEdit(messageId, state, text, buttons, signature, false);
+      return;
+    }
+
+    state.pending = { text, buttons, signature };
+    if (!state.timer) {
+      const waitMs = Math.max(1, this.editThrottleMs - elapsed);
+      state.timer = setTimeout(() => {
+        const st = this.streamingEdits.get(messageId);
+        if (!st) return;
+        st.timer = null;
+        if (st.pending) {
+          const latest = st.pending;
+          st.pending = null;
+          void this.dispatchEdit(
+            messageId,
+            st,
+            latest.text,
+            latest.buttons,
+            latest.signature,
+            false,
+          ).catch(() => undefined);
+        }
+      }, waitMs);
+      state.timer.unref?.();
+    }
+  }
+
+  private async deliverOutboundArtifacts(res: OutboundResponse): Promise<void> {
+    if (!res.artifactIds || res.artifactIds.length === 0 || !this.artifactBridge) {
+      return;
+    }
+    for (const artId of res.artifactIds) {
+      try {
+        const fetched = (await this.artifactBridge.download(artId)) as {
+          data: Buffer;
+          mimeType: string;
+          filename?: string;
+        };
+        const isImage = fetched.mimeType.toLowerCase().startsWith("image/");
+        if (isImage && this.transport.sendPhoto) {
+          await this.transport.sendPhoto({
+            chatId: res.conversationKey,
+            threadId: res.threadKey,
+            data: fetched.data,
+            mimeType: fetched.mimeType,
+            filename: fetched.filename,
+          });
+        } else if (this.transport.sendDocument) {
+          await this.transport.sendDocument({
+            chatId: res.conversationKey,
+            threadId: res.threadKey,
+            data: fetched.data,
+            mimeType: fetched.mimeType,
+            filename: fetched.filename,
+          });
+        }
+      } catch {
+        // Per-artifact isolation: failure on one artifact never blocks remaining artifacts or text
+      }
+    }
+  }
+
   public async send(res: OutboundResponse): Promise<{ externalMessageId: string }> {
+    if (
+      isSilentNoReplyMarkdown(res.markdown) &&
+      (!res.actions || res.actions.length === 0) &&
+      (!res.artifactIds || res.artifactIds.length === 0)
+    ) {
+      return { externalMessageId: "suppressed_no_reply" };
+    }
+
     const { buttons, fallbackLines } = this.encodeActionRows(res);
     const text =
       fallbackLines.length > 0
@@ -536,15 +864,15 @@ export class TelegramChannelAdapter implements ChannelAdapter {
         : res.markdown;
 
     if (res.editMessageId) {
-      await this.transport.editMessage({
-        chatId: res.conversationKey,
-        messageId: res.editMessageId,
-        text,
-        buttons,
-      });
+      const isTerminal = Boolean(res.isFinal || (res.actions && res.actions.length > 0));
+      await this.sendThrottledEdit(res.conversationKey, res.editMessageId, text, buttons, isTerminal);
+      if (isTerminal && res.artifactIds && res.artifactIds.length > 0) {
+        await this.deliverOutboundArtifacts(res);
+      }
       return { externalMessageId: res.editMessageId };
     }
 
+    await this.deliverOutboundArtifacts(res);
     const sent = await this.transport.sendMessage({
       chatId: res.conversationKey,
       threadId: res.threadKey,
@@ -654,6 +982,7 @@ export class TelegramChannelAdapter implements ChannelAdapter {
       },
       text: evt.text,
       attachments,
+      ...(evt.quotedMessage ? { quotedMessage: evt.quotedMessage } : {}),
       timestamp: evt.timestampMs ?? Date.now(),
     });
   }

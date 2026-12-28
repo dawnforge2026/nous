@@ -10,7 +10,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { assertSafeGitRef, runGit } from "./git-exec.js";
+import {
+  assertSafeGitRef,
+  buildGitPathspecs,
+  runGit,
+  runGitBounded,
+} from "./git-exec.js";
 
 const CHECKPOINT_REF_PREFIX = "refs/agentos/checkpoints";
 const SAFE_CHECKPOINT_REF_RE = /^refs\/agentos\/checkpoints\/[A-Za-z0-9._/-]+$/;
@@ -286,21 +291,31 @@ export async function listCheckpoints(
   return entries.sort((a, b) => a.turnIndex - b.turnIndex);
 }
 
+export interface DiffCheckpointsOptions {
+  paths?: string[];
+  statOnly?: boolean;
+  excludePatterns?: string[];
+  maxDiffBytes?: number;
+}
+
 export async function diffCheckpoints(
   worktreePath: string,
   fromRef: string,
   toRef: string,
+  opts?: DiffCheckpointsOptions,
 ): Promise<string> {
   const safeFrom = assertSafeGitRef(fromRef, "fromRef");
   const safeTo = assertSafeGitRef(toRef, "toRef");
-  const { stdout } = await runGit(resolve(worktreePath), [
-    "-c",
-    "core.quotePath=false",
-    "diff",
-    safeFrom,
-    safeTo,
-    "--",
-  ]);
+  const pathspecs = buildGitPathspecs({
+    paths: opts?.paths,
+    excludePatterns: opts?.excludePatterns,
+  });
+  const args = ["-c", "core.quotePath=false", "diff"];
+  if (opts?.statOnly) args.push("--stat");
+  args.push(safeFrom, safeTo, "--", ...pathspecs);
+  const { stdout } = await runGitBounded(resolve(worktreePath), args, {
+    maxOutputBytes: opts?.maxDiffBytes ?? 8 * 1024 * 1024,
+  });
   return stdout;
 }
 
@@ -422,6 +437,104 @@ export async function pruneCheckpoints(worktreePath: string, sessionId: string):
     await runGit(cwd, ["update-ref", "-d", e.refName]);
   }
   return entries.length;
+}
+
+export interface CheckpointSessionSummary {
+  sessionId: string;
+  checkpointCount: number;
+  latestTurnIndex: number;
+  refs: string[];
+}
+
+export interface PruneOrphanCheckpointsResult {
+  dryRun: boolean;
+  orphanSessions: string[];
+  prunedSessionCount: number;
+  prunedRefCount: number;
+}
+
+/**
+ * Lists all sessions that currently have Hidden Git Ref checkpoints under `refs/agentos/checkpoints/`.
+ */
+export async function listAllCheckpointSessions(
+  repoPath: string,
+): Promise<CheckpointSessionSummary[]> {
+  const cwd = resolve(repoPath);
+  const prefix = `${CHECKPOINT_REF_PREFIX}/`;
+  const { stdout } = await runGit(cwd, [
+    "for-each-ref",
+    "--format=%(refname)",
+    prefix,
+  ]);
+  const bySession = new Map<string, { refs: string[]; latestTurnIndex: number }>();
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const refName = rawLine.trim();
+    if (!refName.startsWith(prefix)) continue;
+    const rest = refName.slice(prefix.length);
+    const match = /^([A-Za-z0-9._-]+)\/turn\/(\d+)$/.exec(rest);
+    if (!match) continue;
+    const sessionId = match[1]!;
+    const turnIndex = Number(match[2]!);
+    const existing = bySession.get(sessionId);
+    if (existing) {
+      existing.refs.push(refName);
+      if (turnIndex > existing.latestTurnIndex) {
+        existing.latestTurnIndex = turnIndex;
+      }
+    } else {
+      bySession.set(sessionId, { refs: [refName], latestTurnIndex: turnIndex });
+    }
+  }
+  return [...bySession.entries()]
+    .map(([sessionId, info]) => ({
+      sessionId,
+      checkpointCount: info.refs.length,
+      latestTurnIndex: info.latestTurnIndex,
+      refs: info.refs.sort(),
+    }))
+    .sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+}
+
+/**
+ * Removes Hidden Git Ref checkpoints for sessions that are NOT in `activeSessionIds`.
+ * Preserves all active session checkpoints untouched.
+ */
+export async function pruneOrphanCheckpoints(
+  repoPath: string,
+  activeSessionIds: Iterable<string>,
+  opts: { dryRun?: boolean } = {},
+): Promise<PruneOrphanCheckpointsResult> {
+  const cwd = resolve(repoPath);
+  const dryRun = Boolean(opts.dryRun);
+  const activeSet = new Set<string>();
+  for (const id of activeSessionIds) {
+    const trimmed = String(id).trim();
+    if (trimmed) activeSet.add(trimmed);
+  }
+
+  const allSessions = await listAllCheckpointSessions(cwd);
+  const orphanSessions: string[] = [];
+  let prunedRefCount = 0;
+
+  for (const sess of allSessions) {
+    if (activeSet.has(sess.sessionId)) continue;
+    orphanSessions.push(sess.sessionId);
+    if (dryRun) {
+      prunedRefCount += sess.refs.length;
+    } else {
+      for (const refName of sess.refs) {
+        await runGit(cwd, ["update-ref", "-d", refName]);
+        prunedRefCount += 1;
+      }
+    }
+  }
+
+  return {
+    dryRun,
+    orphanSessions,
+    prunedSessionCount: orphanSessions.length,
+    prunedRefCount,
+  };
 }
 
 export async function pruneCheckpointsAfter(

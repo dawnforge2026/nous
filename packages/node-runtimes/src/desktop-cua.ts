@@ -2763,14 +2763,22 @@ export class DesktopCuaBridge {
         const entry = this.pending.get(id);
         if (!entry) return;
         this.pending.delete(id);
+        const timeoutMsg = `Desktop CUA helper request "${method}" timed out after ${timeoutMs}ms`;
         rejectRpc(
-          new DesktopCuaError(
-            "HELPER_UNAVAILABLE",
-            `Desktop CUA helper request "${method}" timed out after ${timeoutMs}ms`,
-            { method, timeoutMs, retryable: true },
-          ),
+          new DesktopCuaError("HELPER_UNAVAILABLE", timeoutMsg, {
+            method,
+            timeoutMs,
+            retryable: true,
+          }),
         );
-        if (this.pending.size === 0 && !daemon.intentionalShutdown) {
+        if (method !== "shutdown") {
+          // Recycle wedged daemon immediately (preserving crash backoff via intentional=false)
+          // so the next call spawns a fresh helper instead of hitting the same hung process.
+          if (this.daemon === daemon) {
+            this.daemon = null;
+          }
+          void this.stopDaemon(daemon, timeoutMsg, { intentional: false });
+        } else if (this.pending.size === 0 && !daemon.intentionalShutdown) {
           this.scheduleIdleEviction();
         }
       }, timeoutMs);
@@ -2799,9 +2807,14 @@ export class DesktopCuaBridge {
     });
   }
 
-  private async stopDaemon(daemon: ActiveDaemon, reason: string): Promise<void> {
+  private async stopDaemon(
+    daemon: ActiveDaemon,
+    reason: string,
+    opts?: { intentional?: boolean },
+  ): Promise<void> {
+    const intentional = opts?.intentional ?? true;
     const task = (async (): Promise<void> => {
-      daemon.intentionalShutdown = true;
+      daemon.intentionalShutdown = intentional;
       if (this.daemon === daemon) {
         this.daemon = null;
       }
@@ -2814,7 +2827,7 @@ export class DesktopCuaBridge {
         pending.reject(new DesktopCuaError("HELPER_UNAVAILABLE", reason));
       }
 
-      if (!daemon.closed && !daemon.transportClosed && daemon.writer.writable) {
+      if (intentional && !daemon.closed && !daemon.transportClosed && daemon.writer.writable) {
         try {
           const raw = await this.sendRpcOverDaemon(
             daemon,

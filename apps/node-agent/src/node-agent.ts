@@ -393,6 +393,54 @@ function formatDesktopCuaRpcError(
  *   isolated-index Git checkpoints, `herdr-core` PTY management, `agent-browser` tab leases + real-ack
  *   stream proxy, and opt-in Native Desktop CUA (`computer.*`) via persistent `DesktopCuaBridge`.
  */
+/**
+ * Computes an incremental terminal output delta between two `herdr-core` snapshots using
+ * pure line-overlap matching, falling back to a full screen redraw (`\x1b[2J\x1b[H`) ONLY
+ * when overlap is 0 (e.g. full-screen TUI redraw or terminal clear).
+ */
+export function computeTerminalSnapshotDelta(prev: string, next: string): string {
+  if (prev === next) return "";
+  if (!prev) {
+    return next.replace(/\r?\n/g, "\r\n");
+  }
+  if (next.startsWith(prev)) {
+    return next.slice(prev.length).replace(/\r?\n/g, "\r\n");
+  }
+
+  const normPrev = prev.replace(/\r\n/g, "\n");
+  const normNext = next.replace(/\r\n/g, "\n");
+  const prevLines = normPrev.split("\n");
+  const nextLines = normNext.split("\n");
+
+  const maxOverlap = Math.min(prevLines.length, nextLines.length);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matched = true;
+    for (let i = 0; i < overlap; i++) {
+      if (prevLines[prevLines.length - overlap + i] !== nextLines[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) continue;
+    // Skip degenerate overlap consisting solely of empty lines when there are non-empty lines
+    const hasNonEmptyOverlap = prevLines
+      .slice(prevLines.length - overlap)
+      .some((line) => line.length > 0);
+    if (!hasNonEmptyOverlap && prevLines.some((line) => line.length > 0)) {
+      continue;
+    }
+    const appended = nextLines.slice(overlap);
+    if (appended.length === 0) {
+      // Snapshot shrank to a suffix of prev — redraw cleanly
+      break;
+    }
+    const prefix = normPrev.endsWith("\n") ? "" : "\r\n";
+    return `${prefix}${appended.join("\r\n")}`;
+  }
+
+  return `\x1b[2J\x1b[H${normNext.replace(/\n/g, "\r\n")}`;
+}
+
 export class NodeAgent {
   public readonly identity: NodeIdentity;
   public readonly browser: BrowserBridge;
@@ -2140,16 +2188,14 @@ export class NodeAgent {
                 .read(parsed.name, 200)
                 .then((snap) => {
                   if (snap === lastSnapshot) return;
-                  const delta = snap.startsWith(lastSnapshot)
-                    ? snap.slice(lastSnapshot.length)
-                    : `\x1b[2J\x1b[H${snap.replace(/\r?\n/g, "\r\n")}`;
+                  const delta = computeTerminalSnapshotDelta(lastSnapshot, snap);
                   lastSnapshot = snap;
                   if (delta) {
                     this.sendJson({
                       jsonrpc: "2.0",
                       priority: "stream",
                       method: "pty.output",
-                      params: { name: parsed.name, data: delta.replace(/\r?\n/g, "\r\n") },
+                      params: { name: parsed.name, data: delta },
                     });
                   }
                 })

@@ -178,9 +178,20 @@ signal.signal(signal.SIGHUP, _on_shutdown_signal)
 def apply_winsize(c, r):
     try:
         fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(5, r), max(10, c), 0, 0))
-        os.killpg(pid, signal.SIGWINCH)
     except Exception:
         pass
+    pgids = {pid}
+    try:
+        fg_pgid = os.tcgetpgrp(master_fd)
+        if fg_pgid > 0 and fg_pgid != own_pgid:
+            pgids.add(fg_pgid)
+    except OSError:
+        pass
+    for pg in pgids:
+        try:
+            os.killpg(pg, signal.SIGWINCH)
+        except OSError:
+            pass
 
 apply_winsize(cols, rows)
 
