@@ -12,6 +12,7 @@ import {
   classifyToolCategory,
   isGenuineDelegationToolName,
   isNativeSubagentSpawnTool,
+  isNousHubMcpServerName,
   isToolCallMutating,
   parseSubagentCallId,
   type AcpExtensionEventPayload,
@@ -159,6 +160,14 @@ interface PendingSubagentSpawnMeta {
   subagentId?: string;
 }
 
+export interface OpenClientScheduleTimerInfo {
+  callId: string;
+  toolName: string;
+  durationSeconds?: number;
+  cronExpression?: string;
+  startedAt: number;
+}
+
 interface ActiveTurnContext {
   runId: string;
   sessionId: string;
@@ -168,6 +177,7 @@ interface ActiveTurnContext {
   textChunks: string[];
   toolStartTimes: Map<string, number>;
   toolNamesByCallId: Map<string, { name?: string; title?: string; toolCategory?: ToolCategory }>;
+  openClientScheduleTimers: Map<string, OpenClientScheduleTimerInfo>;
   toolSubagentMetaByCallId: Map<
     string,
     { isSubagentTool: boolean; subagentId: string; subagentRole?: string }
@@ -954,14 +964,15 @@ function tryParseJsonRecord(raw: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Extracts the Hub session ID embedded in the `nous-hub` HTTP MCP server URL
- * (`/mcp/v1/sessions/:sessionId`), enabling self-referential delegation guards inside ACP parsing.
+ * Extracts the Hub session ID embedded in the Hub HTTP MCP server URL
+ * (`/mcp/v1/sessions/:sessionId`), supporting both legacy `"nous-hub"` and
+ * deterministic session-scoped `"nous-hub_<hash>"` names.
  */
 export function extractHubSessionIdFromMcpServers(
   mcpServers?: readonly McpServerConfig[],
 ): string | undefined {
   for (const srv of mcpServers ?? []) {
-    if (srv.type !== "http" || srv.name !== "nous-hub") continue;
+    if (srv.type !== "http" || !isNousHubMcpServerName(srv.name)) continue;
     const m = /\/mcp\/v1\/sessions\/([^/?#]+)/.exec(srv.url);
     if (m?.[1]) {
       try {
@@ -974,6 +985,53 @@ export function extractHubSessionIdFromMcpServers(
     }
   }
   return undefined;
+}
+
+/**
+ * Detects whether an ACP tool call corresponds to a client-native blocking `schedule` timer
+ * (non-Nous tools named `schedule` / `Run schedule` carrying `DurationSeconds` or `CronExpression`),
+ * explicitly excluding Hub's non-blocking `nous_schedule_*` MCP tools.
+ */
+export function detectClientNativeScheduleToolCall(params: {
+  name?: string | null;
+  title?: string | null;
+  rawInput?: unknown;
+}): { toolName: string; durationSeconds?: number; cronExpression?: string } | null {
+  const candidates = [params.name, params.title]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.replace(/\s+/g, " ").trim());
+  if (candidates.length === 0) return null;
+
+  for (const c of candidates) {
+    if (/(?:^|[:/__\s])nous_schedule_[a-z0-9_]+(?:\s*\(.*\))?$/i.test(c)) {
+      return null;
+    }
+  }
+
+  const matchedName = candidates.find((c) => /^(?:run\s+)?schedule(?:\s*\(.*\))?$/i.test(c));
+  if (!matchedName) return null;
+
+  const rec = tryParseJsonRecord(params.rawInput);
+  const rawDuration = rec?.DurationSeconds ?? rec?.durationSeconds ?? rec?.duration_seconds;
+  const durationSeconds =
+    typeof rawDuration === "number" && Number.isFinite(rawDuration) && rawDuration > 0
+      ? rawDuration
+      : undefined;
+  const rawCron = rec?.CronExpression ?? rec?.cronExpression ?? rec?.cron_expression;
+  const cronExpression =
+    typeof rawCron === "string" && rawCron.trim().length > 0 ? rawCron.trim() : undefined;
+
+  // If structured non-empty input is present, require DurationSeconds or CronExpression
+  // so unrelated domain tools happen to be named "schedule" do not false-positive.
+  if (rec && Object.keys(rec).length > 0 && durationSeconds === undefined && !cronExpression) {
+    return null;
+  }
+
+  return {
+    toolName: matchedName,
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(cronExpression ? { cronExpression } : {}),
+  };
 }
 
 const NON_DELEGATION_SESSION_TOOLS_RE =
@@ -1273,20 +1331,19 @@ const DEFAULT_HUB_MCP_READY_TIMEOUT_MS = 3_000;
 const DEFAULT_HUB_MCP_POLL_INTERVAL_MS = 50;
 
 /**
- * Waits briefly after `session/new` for an async ACP client to complete its initial
- * `initialize` + `tools/list` HTTP MCP handshake against Hub's `nous-hub` endpoint,
- * eliminating fresh-session / post-rollover `tool <name> is not enabled for server nous-hub` races.
+ * Waits briefly after `session/new`, `session/resume`, or `session/load` for an async ACP client
+ * to complete its `initialize` + `tools/list` HTTP MCP handshake against Hub's session MCP endpoint,
+ * eliminating fresh-session / post-rollover / warm-process-respawn `tool <name> is not enabled` races.
  *
- * Returns immediately (< 2ms) when:
- * - No `nous-hub` HTTP MCP server is configured
- * - The Hub `/ready` endpoint is unsupported (older Hub / mock URL)
- * - `tools/list` has already completed during `session/new`
- * - The ACP client is lazy and does not initiate `initialize` within `initGraceMs`
+ * When `sinceMs` is supplied, requires a handshake recorded at or after `sinceMs` so stale
+ * readiness from a prior evicted ACP child process does not short-circuit the wait.
+ * Gracefully falls back when talking to an older Hub that ignores `since` or omits timestamp fields.
  */
 export async function waitForHubMcpToolsReady(
   mcpServers: readonly McpServerConfig[] | undefined,
   opts?: {
     signal?: AbortSignal;
+    sinceMs?: number;
     initGraceMs?: number;
     readyTimeoutMs?: number;
     pollIntervalMs?: number;
@@ -1296,7 +1353,7 @@ export async function waitForHubMcpToolsReady(
   const hubMcp = (mcpServers ?? []).find(
     (srv): srv is Extract<McpServerConfig, { type: "http" }> =>
       srv.type === "http" &&
-      srv.name === "nous-hub" &&
+      isNousHubMcpServerName(srv.name) &&
       /\/mcp\/v1\/sessions\/[^/?#]+$/.test(srv.url),
   );
   if (!hubMcp || opts?.signal?.aborted) {
@@ -1304,7 +1361,14 @@ export async function waitForHubMcpToolsReady(
   }
 
   const fetchFn = opts?.fetchImpl ?? fetch;
-  const readyUrl = `${hubMcp.url}/ready`;
+  const validSinceMs =
+    typeof opts?.sinceMs === "number" && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0
+      ? Math.trunc(opts.sinceMs)
+      : undefined;
+  const readyUrl =
+    validSinceMs !== undefined
+      ? `${hubMcp.url}/ready?since=${encodeURIComponent(String(validSinceMs))}`
+      : `${hubMcp.url}/ready`;
   const headers: Record<string, string> = {};
   for (const h of hubMcp.headers) {
     headers[h.name] = h.value;
@@ -1336,7 +1400,12 @@ export async function waitForHubMcpToolsReady(
     });
 
   while (!opts?.signal?.aborted) {
-    let statusObj: { initialized?: boolean; toolsListed?: boolean } | null = null;
+    let statusObj: {
+      initialized?: boolean;
+      toolsListed?: boolean;
+      initializedAt?: number | null;
+      toolsListedAt?: number | null;
+    } | null = null;
     try {
       const res = await fetchFn(readyUrl, {
         method: "GET",
@@ -1346,16 +1415,31 @@ export async function waitForHubMcpToolsReady(
       if (!res.ok) {
         return { waited, toolsListed: false, initialized: sawInitialized };
       }
-      const data = (await res.json()) as { initialized?: boolean; toolsListed?: boolean };
+      const data = (await res.json()) as {
+        initialized?: boolean;
+        toolsListed?: boolean;
+        initializedAt?: number | null;
+        toolsListedAt?: number | null;
+      };
       statusObj = data;
     } catch {
       return { waited, toolsListed: false, initialized: sawInitialized };
     }
 
-    if (statusObj.toolsListed === true) {
+    const isToolsListed =
+      statusObj.toolsListed === true &&
+      (validSinceMs === undefined ||
+        typeof statusObj.toolsListedAt !== "number" ||
+        statusObj.toolsListedAt >= validSinceMs);
+    if (isToolsListed) {
       return { waited, toolsListed: true, initialized: true };
     }
-    if (statusObj.initialized === true) {
+    const isInitialized =
+      statusObj.initialized === true &&
+      (validSinceMs === undefined ||
+        typeof statusObj.initializedAt !== "number" ||
+        statusObj.initializedAt >= validSinceMs);
+    if (isInitialized) {
       sawInitialized = true;
     }
 
@@ -2134,6 +2218,7 @@ export class AcpProviderAdapter {
 
     try {
       const mcpServers = toAcpMcpServers(opts.mcpServers);
+      const mcpAttachStartedAt = Date.now();
       const {
         sessionId: resolvedSessionId,
         resumed,
@@ -2155,7 +2240,10 @@ export class AcpProviderAdapter {
       // Wait briefly for async HTTP MCP tools/list readiness whenever MCP servers were newly attached
       // in this ACP process (`session/new`, `session/resume`, or `session/load`, skipping warm hits).
       if (attachedMcpInThisProcess && entry.capabilities.supportsMcpOverAcp && opts.mcpServers?.length) {
-        await waitForHubMcpToolsReady(opts.mcpServers, { signal: opts.signal });
+        await waitForHubMcpToolsReady(opts.mcpServers, {
+          signal: opts.signal,
+          sinceMs: mcpAttachStartedAt,
+        });
       }
 
       if (opts.signal?.aborted) {
@@ -2208,6 +2296,7 @@ export class AcpProviderAdapter {
         textChunks: [],
         toolStartTimes: new Map(),
         toolNamesByCallId: new Map(),
+        openClientScheduleTimers: new Map(),
         toolSubagentMetaByCallId: new Map(),
         subagentsById: new Map(),
         subagentSpawnByParentCallId: new Map(),
@@ -2271,9 +2360,29 @@ export class AcpProviderAdapter {
           void entry.conn.agent
             .notify(acp.methods.agent.session.cancel, { sessionId })
             .catch(() => undefined);
-          const timeoutErr = new Error(
-            `ACP turn inactivity timeout (${this.turnInactivityTimeoutMs}ms) for ${this.config.id} (session ${sessionId})`,
-          );
+          const openTimers = [...turnCtx.openClientScheduleTimers.values()];
+          let timeoutMsg = `ACP turn inactivity timeout (${this.turnInactivityTimeoutMs}ms) for ${this.config.id} (session ${sessionId})`;
+          if (openTimers.length > 0) {
+            const timerSummary = openTimers
+              .map((t) => {
+                const detail =
+                  t.durationSeconds !== undefined
+                    ? `DurationSeconds=${t.durationSeconds}`
+                    : t.cronExpression
+                      ? `CronExpression=${JSON.stringify(t.cronExpression)}`
+                      : "open timer";
+                return `${t.toolName}(${detail})`;
+              })
+              .join(", ");
+            const streamedNote =
+              turnCtx.textChunks.join("").trim().length > 0
+                ? " Assistant text was already streamed before the turn stalled."
+                : "";
+            timeoutMsg +=
+              ` — blocked by unresolved client-native schedule timer [${timerSummary}].${streamedNote}` +
+              ` Client-native \`schedule\` timers keep the ACP turn open and are cancelled on timeout; use Hub MCP \`nous_schedule_wakeup\` instead for non-blocking delayed wakeups.`;
+          }
+          const timeoutErr = new Error(timeoutMsg);
           const classified = classifyProviderError(timeoutErr, {
             stderr: entry.stderrBuf,
             provider: this.config.id,
@@ -2360,6 +2469,7 @@ export class AcpProviderAdapter {
           turnCtx.lastUsageUpdate = null;
           turnCtx.peakContextTokens = null;
           turnCtx.roundToolCallIds.clear();
+          turnCtx.openClientScheduleTimers.clear();
           turnCtx.explicitCumulative = Boolean(this.config.explicitCumulative);
 
           const nextSteer = turnCtx.queuedSteers.shift()!;
@@ -3091,6 +3201,24 @@ export class AcpProviderAdapter {
               ...(u.title ? { title: u.title } : {}),
               toolCategory,
             });
+            const detectedScheduleTimer = detectClientNativeScheduleToolCall({
+              name: u.name,
+              title: u.title,
+              rawInput: u.rawInput,
+            });
+            if (detectedScheduleTimer) {
+              turn.openClientScheduleTimers.set(u.toolCallId, {
+                callId: u.toolCallId,
+                toolName: detectedScheduleTimer.toolName,
+                ...(detectedScheduleTimer.durationSeconds !== undefined
+                  ? { durationSeconds: detectedScheduleTimer.durationSeconds }
+                  : {}),
+                ...(detectedScheduleTimer.cronExpression
+                  ? { cronExpression: detectedScheduleTimer.cronExpression }
+                  : {}),
+                startedAt: Date.now(),
+              });
+            }
             turn.onEvent({
               type: "tool_start",
               callId: u.toolCallId,
@@ -3161,7 +3289,31 @@ export class AcpProviderAdapter {
             if (!isSubagentTool) {
               emitFallbackPlanIfApplicable(u.toolCallId, effName, effTitle, u.rawInput);
             }
+            if (u.status !== "completed" && u.status !== "failed" && u.rawInput !== undefined) {
+              const updatedScheduleTimer = detectClientNativeScheduleToolCall({
+                name: effName,
+                title: effTitle,
+                rawInput: u.rawInput,
+              });
+              if (updatedScheduleTimer) {
+                const prevTimer = turn.openClientScheduleTimers.get(u.toolCallId);
+                turn.openClientScheduleTimers.set(u.toolCallId, {
+                  callId: u.toolCallId,
+                  toolName: updatedScheduleTimer.toolName,
+                  ...(updatedScheduleTimer.durationSeconds !== undefined
+                    ? { durationSeconds: updatedScheduleTimer.durationSeconds }
+                    : {}),
+                  ...(updatedScheduleTimer.cronExpression
+                    ? { cronExpression: updatedScheduleTimer.cronExpression }
+                    : {}),
+                  startedAt: prevTimer?.startedAt ?? Date.now(),
+                });
+              } else {
+                turn.openClientScheduleTimers.delete(u.toolCallId);
+              }
+            }
             if (u.status === "completed" || u.status === "failed") {
+              turn.openClientScheduleTimers.delete(u.toolCallId);
               const started = turn.toolStartTimes.get(u.toolCallId) ?? Date.now();
               const durationMs = Math.max(0, Date.now() - started);
 
@@ -3570,7 +3722,7 @@ export class AcpProviderAdapter {
 
     const requestedHubMcpUrl = (opts.mcpServers ?? []).find(
       (srv): srv is Extract<McpServerConfig, { type: "http" }> =>
-        srv.type === "http" && srv.name === "nous-hub",
+        srv.type === "http" && isNousHubMcpServerName(srv.name),
     )?.url;
 
     // 1. Already live in this warm ACP process -> direct reuse ONLY if Hub MCP session URL matches

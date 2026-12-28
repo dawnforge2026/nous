@@ -158,7 +158,7 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
     {
       name: "nous_schedule_wakeup",
       description:
-        "Schedule a one-shot delayed self-wakeup turn for the current session (or another active session in the same bot/tree) after an external async operation (CI, deploy, delayed check) without burning turns polling. Provide exactly one of delaySeconds (10..604800) or runAt (ISO-8601).",
+        "Schedule a non-blocking, Hub-persisted one-shot delayed self-wakeup turn for the current session (or another active session in the same bot/tree) after an external async operation (CI, deploy, delayed check) without burning turns polling. Always use nous_schedule_wakeup for long delayed waits rather than client-native blocking schedule/timer tools (which keep the ACP turn open until timeout). Provide exactly one of delaySeconds (10..604800) or runAt (ISO-8601).",
       level: "L1",
       group: "scheduling",
       inputSchema: {

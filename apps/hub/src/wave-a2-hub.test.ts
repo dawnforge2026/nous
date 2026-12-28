@@ -165,18 +165,74 @@ describe("Wave A2 Hub integration: wakeup delegation hygiene, rollover MCP race,
     // Immediate initialize -> tools/list -> tools/call nous_schedule_wakeup on Gen 2
     await mcpRpc(baseUrl, hub, gen2Id, "initialize");
     const listResp = await mcpRpc(baseUrl, hub, gen2Id, "tools/list");
-    const toolNames = (listResp.result?.tools ?? []).map((t) => t.name);
+    const tools = listResp.result?.tools ?? [];
+    const toolNames = tools.map((t) => t.name);
     expect(toolNames).toContain("nous_schedule_wakeup");
+    const wakeupTool = (tools as Array<{ name: string; description?: string }>).find(
+      (t) => t.name === "nous_schedule_wakeup",
+    );
+    expect(wakeupTool?.description).toContain("non-blocking");
+    expect(wakeupTool?.description).toContain("client-native");
 
     const readyAfter = await fetch(
       `${baseUrl}/mcp/v1/sessions/${encodeURIComponent(gen2Id)}/ready`,
       { headers: { authorization: `Bearer ${mcpToken}` } },
     );
-    expect(await readyAfter.json()).toMatchObject({
+    const readyAfterJson = (await readyAfter.json()) as {
+      ok: boolean;
+      initialized: boolean;
+      toolsListed: boolean;
+      initializedAt: number | null;
+      toolsListedAt: number | null;
+    };
+    expect(readyAfterJson).toMatchObject({
       ok: true,
       initialized: true,
       toolsListed: true,
     });
+    expect(typeof readyAfterJson.toolsListedAt).toBe("number");
+
+    // Verify `?since=sinceTimestampMs` rejects stale readiness from t1 until a fresh handshake arrives at t3 >= sinceTimestampMs
+    const sinceTimestampMs = (readyAfterJson.toolsListedAt ?? Date.now()) + 15;
+    const readyStale = await fetch(
+      `${baseUrl}/mcp/v1/sessions/${encodeURIComponent(gen2Id)}/ready?since=${sinceTimestampMs}`,
+      { headers: { authorization: `Bearer ${mcpToken}` } },
+    );
+    const readyStaleJson = (await readyStale.json()) as {
+      ok: boolean;
+      initialized: boolean;
+      toolsListed: boolean;
+      initializedAt: number | null;
+      toolsListedAt: number | null;
+    };
+    expect(readyStaleJson).toMatchObject({
+      ok: true,
+      initialized: false,
+      toolsListed: false,
+      initializedAt: readyAfterJson.initializedAt,
+      toolsListedAt: readyAfterJson.toolsListedAt,
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    await mcpRpc(baseUrl, hub, gen2Id, "initialize");
+    await mcpRpc(baseUrl, hub, gen2Id, "tools/list");
+
+    const readyFresh = await fetch(
+      `${baseUrl}/mcp/v1/sessions/${encodeURIComponent(gen2Id)}/ready?since=${sinceTimestampMs}`,
+      { headers: { authorization: `Bearer ${mcpToken}` } },
+    );
+    const readyFreshJson = (await readyFresh.json()) as {
+      ok: boolean;
+      initialized: boolean;
+      toolsListed: boolean;
+      toolsListedAt: number | null;
+    };
+    expect(readyFreshJson).toMatchObject({
+      ok: true,
+      initialized: true,
+      toolsListed: true,
+    });
+    expect(readyFreshJson.toolsListedAt!).toBeGreaterThanOrEqual(sinceTimestampMs);
 
     const callResp = await mcpRpc(baseUrl, hub, gen2Id, "tools/call", {
       name: "nous_schedule_wakeup",

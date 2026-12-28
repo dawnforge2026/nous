@@ -4,6 +4,7 @@ import {
   formatApprovalGrantScopeHint,
   inspectApprovalRuleOverrides,
   isHardL2Rule,
+  isNousHubMcpServerName,
   parseApprovalTargetScope,
   type AcpPermissionPolicy,
   type ApprovalDecision,
@@ -322,18 +323,18 @@ export function isNousHubMcpToolCall(req: AcpPermissionPromptInput): boolean {
   if (obj) {
     for (const serverKey of ["server", "serverName", "mcpServer", "mcp_server"]) {
       const raw = obj[serverKey];
-      if (typeof raw === "string") {
-        const norm = raw.trim().toLowerCase();
-        if (norm === "nous-hub" || norm === "nous_hub") {
-          return true;
-        }
+      if (typeof raw === "string" && isNousHubMcpServerName(raw)) {
+        return true;
       }
     }
     for (const toolKey of ["tool", "toolName", "tool_name", "name"]) {
       const raw = obj[toolKey];
       if (typeof raw === "string") {
         const norm = raw.trim();
-        if (/^(?:mcp__nous[-_]hub__)?nous_[a-z0-9_]+$/i.test(norm)) {
+        if (
+          /^(?:mcp__nous[-_]hub(?:[-_][a-z0-9]{4,24})?__)?nous_[a-z0-9_]+$/i.test(norm) ||
+          /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?\s*[:/]\s*nous_[a-z0-9_]+$/i.test(norm)
+        ) {
           return true;
         }
       }
@@ -341,13 +342,17 @@ export function isNousHubMcpToolCall(req: AcpPermissionPromptInput): boolean {
   }
 
   const title = req.title.trim();
-  if (/^(?:mcp(?:\s+tool)?\s*[:\s-]+)?(?:nous[-_]hub\s*[:/._-]+\s*)?nous_[a-z0-9_]+(?:\s*\(.*\))?$/i.test(title)) {
+  if (
+    /^(?:mcp(?:\s+tool)?\s*[:\s-]+)?(?:nous[-_]hub(?:[-_][a-z0-9]{4,24})?\s*[:/._-]+\s*)?nous_[a-z0-9_]+(?:\s*\(.*\))?$/i.test(
+      title,
+    )
+  ) {
     return true;
   }
-  if (/^mcp__nous[-_]hub__[a-z0-9_]+$/i.test(title)) {
+  if (/^mcp__nous[-_]hub(?:[-_][a-z0-9]{4,24})?__[a-z0-9_]+$/i.test(title)) {
     return true;
   }
-  if (/^nous[-_]hub\s*[:/]\s*[a-z0-9_-]+$/i.test(title)) {
+  if (/^nous[-_]hub(?:[-_][a-z0-9]{4,24})?\s*[:/]\s*[a-z0-9_-]+$/i.test(title)) {
     return true;
   }
   return false;

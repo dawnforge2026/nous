@@ -142,7 +142,7 @@ export function normalizeObservatoryToolName(rawName: string): string {
   const singleLine = trimmed.replace(/\s+/g, " ").trim();
 
   // MCP tool naming patterns: mcp__server__tool, mcp:server:tool, or nous_*
-  const mcpDouble = /^mcp__([^_]+)__(.+)$/i.exec(singleLine);
+  const mcpDouble = /^mcp__((?:[^_]|_(?!_))+)__(.+)$/i.exec(singleLine);
   if (mcpDouble?.[2]) {
     const label = `MCP: ${mcpDouble[2].trim()}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
@@ -156,7 +156,7 @@ export function normalizeObservatoryToolName(rawName: string): string {
     const label = `MCP: ${singleLine}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
-  const mcpSlash = /^(?:nous-hub|mcp)[/:](.+)$/i.exec(singleLine);
+  const mcpSlash = /^(?:nous[-_]hub(?:[-_][a-z0-9]{4,24})?|mcp)[/:](.+)$/i.exec(singleLine);
   if (mcpSlash?.[1]) {
     const label = `MCP: ${mcpSlash[1].trim()}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;

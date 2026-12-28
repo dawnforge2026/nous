@@ -4,6 +4,7 @@ import { join } from "node:path";
 import WebSocket from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ChannelAdapter } from "@nous/channel-sdk";
+import { buildNousHubMcpServerName } from "@nous/protocol";
 import { HubServer } from "./hub-server.js";
 
 describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4)", () => {
@@ -97,7 +98,10 @@ describe("PR #13 HubServer multi-machine hardening (P0-1, P0-2, P0-3, P0-4, P1-4
     expect(capturedPayload!.allowedDomains).toContain("198.51.100.10");
     expect(capturedPayload!.allowedDomains).not.toContain("0.0.0.0");
     const mcpServers = capturedPayload!.mcpServers as Array<{ name: string; url: string }>;
-    expect(mcpServers.find((m) => m.name === "nous-hub")?.url).toContain("http://198.51.100.10:8787/mcp/v1/sessions/");
+    const expectedHubMcpName = buildNousHubMcpServerName(sess.id);
+    expect(mcpServers.find((m) => m.name === expectedHubMcpName)?.url).toContain(
+      "http://198.51.100.10:8787/mcp/v1/sessions/",
+    );
 
     // 4. Without publicBaseUrl, resolveRequestBaseUrl derives Host header and baseUrl falls back to 127.0.0.1
     const hubNoPublic = new HubServer({

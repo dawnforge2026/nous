@@ -142,10 +142,15 @@ describe("@nous/web External MCP Server Manager & Visual Cron Studio", () => {
     };
     expect(validateMcpEditorDraft(baseDraft, SAMPLE_BOT.mcpServers!, null)).toBeNull();
 
-    // Reserved name blocked
+    // Reserved names blocked (legacy + session-scoped namespace)
+    for (const reservedName of ["nous-hub", "NOUS-HUB", "nous_hub", "nous-hub_deadbeef", "nous-hub-1234"]) {
+      expect(
+        validateMcpEditorDraft({ ...baseDraft, name: reservedName }, SAMPLE_BOT.mcpServers!, null),
+      ).toContain("nous-hub");
+    }
     expect(
-      validateMcpEditorDraft({ ...baseDraft, name: "nous-hub" }, SAMPLE_BOT.mcpServers!, null),
-    ).toContain("nous-hub");
+      validateMcpEditorDraft({ ...baseDraft, name: "my-nous-hub" }, SAMPLE_BOT.mcpServers!, null),
+    ).toBeNull();
 
     // Duplicate name blocked on add, allowed when editing same server
     expect(

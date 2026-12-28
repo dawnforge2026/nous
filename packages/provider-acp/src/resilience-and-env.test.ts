@@ -3,8 +3,13 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CanonicalTurnEvent } from "@nous/protocol";
-import { AcpProviderAdapter, AcpTurnError, sanitizeAgentEnv } from "./index.js";
+import { buildNousHubMcpServerName, type CanonicalTurnEvent } from "@nous/protocol";
+import {
+  AcpProviderAdapter,
+  AcpTurnError,
+  detectClientNativeScheduleToolCall,
+  sanitizeAgentEnv,
+} from "./index.js";
 
 function createCustomMockAcpScript(dir: string): string {
   const scriptPath = join(dir, "mock-resilience-acp.mjs");
@@ -18,6 +23,7 @@ function send(msg) {
 }
 
 const pendingApprovals = new Map();
+const sessionMcpNames = new Map();
 let reqSeq = 1000;
 
 rl.on("line", (line) => {
@@ -55,15 +61,24 @@ rl.on("line", (line) => {
       return; // intentionally hang
     }
     sessCounter += 1;
+    const newSid = "sess_" + process.pid + "_" + sessCounter;
+    sessionMcpNames.set(
+      newSid,
+      (msg.params?.mcpServers || []).map((s) => s.name),
+    );
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId: "sess_" + process.pid + "_" + sessCounter },
+      result: { sessionId: newSid },
     });
     return;
   }
 
   if (msg.method === "session/resume") {
+    sessionMcpNames.set(
+      msg.params.sessionId,
+      (msg.params?.mcpServers || []).map((s) => s.name),
+    );
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -91,6 +106,54 @@ rl.on("line", (line) => {
 
     if (text.includes("TRIGGER_SILENT_STALL")) {
       // Never respond and emit no updates -> triggers turnInactivityTimeoutMs watchdog
+      return;
+    }
+
+    if (text.includes("TRIGGER_BLOCKING_CLIENT_SCHEDULE")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Waiting on timer..." },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_client_sched_1",
+            name: "schedule",
+            title: "Run schedule",
+            rawInput: { DurationSeconds: 600, Prompt: "Check status later" },
+          },
+        },
+      });
+      // Leave schedule tool call unresolved and hold session/prompt open until inactivity timeout
+      return;
+    }
+
+    if (text.includes("TRIGGER_NOUS_SCHEDULE_STALL")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_nous_sched_1",
+            name: "mcp__nous-hub_deadbeef__nous_schedule_wakeup",
+            title: "nous_schedule_wakeup",
+            rawInput: { delaySeconds: 600, prompt: "Check status later" },
+          },
+        },
+      });
       return;
     }
 
@@ -126,6 +189,26 @@ rl.on("line", (line) => {
             { optionId: "reject_once", name: "Reject", kind: "reject_once" },
           ],
         },
+      });
+      return;
+    }
+
+    if (text.includes("ECHO_MCP_NAMES")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: JSON.stringify(sessionMcpNames.get(sid) || []) },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { stopReason: "end_turn" },
       });
       return;
     }
@@ -353,11 +436,22 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     const script = createCustomMockAcpScript(dir);
 
     let readyProbeHits = 0;
+    const seenSinceParams: Array<string | null> = [];
     const server = createServer((req, res) => {
-      if (req.url === "/mcp/v1/sessions/sess_mcp_1/ready") {
+      const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (parsedUrl.pathname === "/mcp/v1/sessions/sess_mcp_1/ready") {
         readyProbeHits += 1;
+        seenSinceParams.push(parsedUrl.searchParams.get("since"));
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ initialized: true, toolsListed: true }));
+        const now = Date.now();
+        res.end(
+          JSON.stringify({
+            initialized: true,
+            toolsListed: true,
+            initializedAt: now,
+            toolsListedAt: now,
+          }),
+        );
         return;
       }
       res.statusCode = 404;
@@ -367,6 +461,7 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
     const addr = server.address() as { port: number };
     const mcpUrl = `http://127.0.0.1:${addr.port}/mcp/v1/sessions/sess_mcp_1`;
+    const sessionMcpName = buildNousHubMcpServerName("sess_mcp_1");
 
     try {
       const adapter = new AcpProviderAdapter({
@@ -376,23 +471,24 @@ describe("provider-acp P0 env sanitization & resilience", () => {
       });
       adapters.push(adapter);
 
-      // 1. Cross-process resume (cold worker, nativeSessionRef not in entry.knownSessions) -> triggers session/resume + waitForHubMcpToolsReady
+      // 1. Cross-process resume (cold worker, nativeSessionRef not in entry.knownSessions) -> triggers session/resume + waitForHubMcpToolsReady with ?since=
       const resumed = await adapter.runTurn({
         cwd: dir,
         nativeSessionRef: "sess_from_previous_process",
         prompt: "continue work",
-        mcpServers: [{ type: "http", name: "nous-hub", url: mcpUrl, headers: [] }],
+        mcpServers: [{ type: "http", name: sessionMcpName, url: mcpUrl, headers: [] }],
         onEvent: () => undefined,
       });
       expect(resumed.resumed).toBe(true);
       expect(readyProbeHits).toBe(1);
+      expect(Number(seenSinceParams[0])).toBeGreaterThan(0);
 
       // 2. Warm hit on same process + same session -> skips waitForHubMcpToolsReady
       const warmHit = await adapter.runTurn({
         cwd: dir,
         nativeSessionRef: "sess_from_previous_process",
         prompt: "second turn",
-        mcpServers: [{ type: "http", name: "nous-hub", url: mcpUrl, headers: [] }],
+        mcpServers: [{ type: "http", name: sessionMcpName, url: mcpUrl, headers: [] }],
         onEvent: () => undefined,
       });
       expect(warmHit.resumed).toBe(true);
@@ -400,5 +496,148 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
+  });
+
+  it("diagnoses blocking client-native schedule timers on inactivity timeout without false-positiving on nous_schedule_wakeup", async () => {
+    // Unit checks for detector
+    expect(
+      detectClientNativeScheduleToolCall({
+        name: "schedule",
+        title: "Run schedule",
+        rawInput: { DurationSeconds: 600, Prompt: "wake up" },
+      }),
+    ).toEqual({ toolName: "schedule", durationSeconds: 600 });
+    expect(
+      detectClientNativeScheduleToolCall({
+        name: undefined,
+        title: "Run schedule",
+        rawInput: { CronExpression: "*/5 * * * *", Prompt: "poll" },
+      }),
+    ).toEqual({ toolName: "Run schedule", cronExpression: "*/5 * * * *" });
+    expect(
+      detectClientNativeScheduleToolCall({
+        name: "nous_schedule_wakeup",
+        title: "nous_schedule_wakeup",
+        rawInput: { delaySeconds: 600, prompt: "wake up" },
+      }),
+    ).toBeNull();
+    expect(
+      detectClientNativeScheduleToolCall({
+        name: "mcp__nous-hub_deadbeef__nous_schedule_wakeup",
+        title: "nous_schedule_wakeup",
+        rawInput: { delaySeconds: 600, prompt: "wake up" },
+      }),
+    ).toBeNull();
+    expect(
+      detectClientNativeScheduleToolCall({
+        name: "schedule",
+        title: "schedule",
+        rawInput: { meetingId: "mtg_123", attendees: ["a@example.com"] },
+      }),
+    ).toBeNull();
+
+    const dir = join(tmpdir(), `nous-acp-client-sched-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const script = createCustomMockAcpScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-client-schedule",
+      command: process.execPath,
+      args: [script],
+      turnInactivityTimeoutMs: 250,
+    });
+    adapters.push(adapter);
+
+    // 1. Open client-native `schedule` timer -> actionable diagnostic recommending `nous_schedule_wakeup`
+    let clientSchedErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_BLOCKING_CLIENT_SCHEDULE",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      clientSchedErr = err;
+    }
+    expect(clientSchedErr).toBeInstanceOf(AcpTurnError);
+    const schedMsg = (clientSchedErr as AcpTurnError).message;
+    expect(schedMsg).toContain("blocked by unresolved client-native schedule timer");
+    expect(schedMsg).toContain("DurationSeconds=600");
+    expect(schedMsg).toContain("Assistant text was already streamed");
+    expect(schedMsg).toContain("nous_schedule_wakeup");
+
+    // 2. Open Hub `nous_schedule_wakeup` -> standard inactivity timeout, NO client-native schedule false positive
+    let nousSchedErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_NOUS_SCHEDULE_STALL",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      nousSchedErr = err;
+    }
+    expect(nousSchedErr).toBeInstanceOf(AcpTurnError);
+    const nousMsg = (nousSchedErr as AcpTurnError).message;
+    expect(nousMsg).toContain("ACP turn inactivity timeout");
+    expect(nousMsg).not.toContain("client-native schedule timer");
+  });
+
+  it("keeps per-session Hub MCP server names collision-free inside one warm process and identical after eviction/respawn", async () => {
+    const dir = join(tmpdir(), `nous-acp-stable-mcp-name-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const script = createCustomMockAcpScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-stable-mcp",
+      command: process.execPath,
+      args: [script],
+    });
+    adapters.push(adapter);
+
+    const mcpNameA = buildNousHubMcpServerName("hub_sess_alpha");
+    const mcpNameB = buildNousHubMcpServerName("hub_sess_beta");
+    expect(mcpNameA).not.toBe(mcpNameB);
+
+    const [turnA, turnB] = await Promise.all([
+      adapter.runTurn({
+        cwd: dir,
+        prompt: "ECHO_MCP_NAMES",
+        mcpServers: [
+          { type: "http", name: mcpNameA, url: "http://127.0.0.1:1/mcp/v1/sessions/hub_sess_alpha", headers: [] },
+        ],
+        onEvent: () => undefined,
+      }),
+      adapter.runTurn({
+        cwd: dir,
+        prompt: "ECHO_MCP_NAMES",
+        mcpServers: [
+          { type: "http", name: mcpNameB, url: "http://127.0.0.1:1/mcp/v1/sessions/hub_sess_beta", headers: [] },
+        ],
+        onEvent: () => undefined,
+      }),
+    ]);
+
+    // Both concurrent sessions share one warm ACP child PID and never collide on MCP server name
+    expect(turnA.pid).toBe(turnB.pid);
+    expect(JSON.parse(turnA.finalText)).toEqual([mcpNameA]);
+    expect(JSON.parse(turnB.finalText)).toEqual([mcpNameB]);
+
+    // Evict warm process and resume session A in a fresh ACP child process -> identical MCP server name
+    await adapter.dispose();
+    const resumedA = await adapter.runTurn({
+      cwd: dir,
+      nativeSessionRef: turnA.sessionId,
+      prompt: "ECHO_MCP_NAMES",
+      mcpServers: [
+        { type: "http", name: mcpNameA, url: "http://127.0.0.1:1/mcp/v1/sessions/hub_sess_alpha", headers: [] },
+      ],
+      onEvent: () => undefined,
+    });
+    expect(resumedA.resumed).toBe(true);
+    expect(resumedA.pid).not.toBe(turnA.pid);
+    expect(JSON.parse(resumedA.finalText)).toEqual([mcpNameA]);
   });
 });

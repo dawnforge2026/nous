@@ -118,7 +118,7 @@ rl.on("line", (line) => {
     sessSeq += 1;
     const sid = "tr-acp-" + sessSeq;
     const servers = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers : [];
-    const hubSrv = servers.find((s) => s.name === "nous-hub" && s.type === "http");
+    const hubSrv = servers.find((s) => /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?$/i.test(s.name) && s.type === "http");
     if (hubSrv) sessionMcpById.set(sid, hubSrv);
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid } });
     return;

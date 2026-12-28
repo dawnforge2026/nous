@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { PermissionLevelSchema } from "./policy.js";
 
@@ -85,14 +86,45 @@ export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
 
 export const RESERVED_MCP_SERVER_NAMES = ["nous-hub"] as const;
 
+export const NOUS_HUB_MCP_SERVER_PREFIX = "nous-hub";
+
+const NOUS_HUB_MCP_SERVER_NAME_RE = /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?$/i;
+const RESERVED_NOUS_HUB_NAMESPACE_RE = /^nous[-_]hub(?:[-_].+)?$/i;
+
 export const MASKED_MCP_SECRET_VALUE = "••••••••";
 
 const SENSITIVE_MCP_KEY_REGEX =
   /token|secret|api[-_]?key|access[-_]?key|private[-_]?key|auth|password|passwd|cookie|credential|bearer|session[-_]?id|signing/i;
 
+/**
+ * Builds a deterministic, collision-free ASCII MCP server name scoped to `sessionId`
+ * (e.g. `nous-hub_a1b2c3d4`). Prevents name collisions across multiple sessions sharing
+ * a warm ACP child process and keeps the MCP server name stable across ACP restarts/evictions.
+ */
+export function buildNousHubMcpServerName(sessionId: string): string {
+  const trimmed = sessionId.trim();
+  if (!trimmed) {
+    return NOUS_HUB_MCP_SERVER_PREFIX;
+  }
+  const suffix = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+  return `${NOUS_HUB_MCP_SERVER_PREFIX}_${suffix}`;
+}
+
+/**
+ * Matches the reserved Nous Hub MCP server namespace: legacy `"nous-hub"` / `"nous_hub"`
+ * and deterministic session-scoped names (`nous-hub_<suffix>` / `nous-hub-<suffix>`).
+ */
+export function isNousHubMcpServerName(name: string): boolean {
+  return NOUS_HUB_MCP_SERVER_NAME_RE.test(name.trim());
+}
+
 export function isReservedMcpServerName(name: string): boolean {
   const normalized = name.trim().toLowerCase();
-  return (RESERVED_MCP_SERVER_NAMES as readonly string[]).includes(normalized);
+  return (
+    (RESERVED_MCP_SERVER_NAMES as readonly string[]).includes(normalized) ||
+    isNousHubMcpServerName(normalized) ||
+    RESERVED_NOUS_HUB_NAMESPACE_RE.test(normalized)
+  );
 }
 
 export function isSensitiveMcpKey(key: string): boolean {

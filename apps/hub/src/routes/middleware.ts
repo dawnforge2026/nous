@@ -198,7 +198,7 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
     return c.body(null, 204);
   });
 
-  // Lightweight session-scoped MCP readiness probe used by ACP adapter after session/new
+  // Lightweight session-scoped MCP readiness probe used by ACP adapter after session/new, session/resume, or session/load
   app.get("/mcp/v1/sessions/:sessionId/ready", (c) => {
     const sessionId = c.req.param("sessionId");
     const auth = c.req.header("authorization") ?? "";
@@ -206,7 +206,18 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
     if (!ctx.tools.verifySessionToken(sessionId, token)) {
       return c.json({ error: "UNAUTHORIZED_MCP_SESSION" }, 401);
     }
-    const readiness = ctx.tools.getMcpSessionReadiness(sessionId);
+    const rawSince = c.req.query("since");
+    let sinceMs: number | undefined;
+    if (rawSince !== undefined && rawSince.trim() !== "") {
+      const parsedSince = Number(rawSince.trim());
+      if (Number.isFinite(parsedSince) && parsedSince > 0) {
+        sinceMs = Math.trunc(parsedSince);
+      }
+    }
+    const readiness = ctx.tools.getMcpSessionReadiness(
+      sessionId,
+      sinceMs !== undefined ? { sinceMs } : undefined,
+    );
     if (!readiness.sessionExists) {
       return c.json({ ok: false, error: "SESSION_NOT_FOUND", ...readiness }, 404);
     }

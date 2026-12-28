@@ -438,7 +438,9 @@ rl.on("line", async (line) => {
       rawInput,
     });
 
-    const hubMcp = state.mcpServers.find((m) => m.type === "http" && m.name === "nous-hub");
+    const hubMcp = state.mcpServers.find(
+      (m) => m.type === "http" && /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?$/i.test(m.name),
+    );
     let outputText = "NO_HUB_MCP";
     if (hubMcp) {
       const headers = { "content-type": "application/json" };

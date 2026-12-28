@@ -64,7 +64,7 @@ function validateBotMcpServers(servers: readonly McpServerConfig[]): McpServerCo
     if (isReservedMcpServerName(cleanName)) {
       throw new GuardrailError(
         "RESERVED_MCP_SERVER_NAME",
-        `MCP server name "${cleanName}" is reserved for Nous Hub built-in tools`,
+        `MCP server name "${cleanName}" is reserved for Nous Hub built-in tools (names matching "nous-hub", "nous-hub-*", or "nous-hub_*" are reserved)`,
       );
     }
     const lowerName = cleanName.toLowerCase();

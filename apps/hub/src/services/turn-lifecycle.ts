@@ -8,6 +8,7 @@ import {
 import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   ArtifactRefSchema,
+  buildNousHubMcpServerName,
   classifyToolCategory,
   isGenuineDelegationToolName,
   parseSubagentCallId,
@@ -40,7 +41,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     const token = this.ctx.tools.signSessionToken(sessionId);
     return {
       type: "http",
-      name: "nous-hub",
+      name: buildNousHubMcpServerName(sessionId),
       url: `${this.ctx.getBaseUrl()}/mcp/v1/sessions/${encodeURIComponent(sessionId)}`,
       headers: [{ name: "authorization", value: `Bearer ${token}` }],
     };

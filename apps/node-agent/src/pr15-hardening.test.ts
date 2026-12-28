@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { FeishuChannelAdapter, type FeishuTransport } from "@nous/channel-feishu";
 import { HubServer } from "@nous/hub";
+import { buildNousHubMcpServerName } from "@nous/protocol";
 import {
   evaluateAcpPermissionRequest,
   isNousHubMcpToolCall,
+  mergeMcpServers,
   NodeAgent,
 } from "./index.js";
 
@@ -64,11 +66,75 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
     ).toBe(true);
     expect(
       isNousHubMcpToolCall({
+        title: "mcp__nous-hub_deadbeef__nous_session_status",
+        kind: "other",
+        rawInput: {},
+      }),
+    ).toBe(true);
+    expect(
+      isNousHubMcpToolCall({
+        title: "nous-hub_deadbeef/nous_schedule_wakeup",
+        kind: "other",
+        rawInput: {},
+      }),
+    ).toBe(true);
+    expect(
+      isNousHubMcpToolCall({
+        title: "Run tool",
+        kind: "other",
+        rawInput: { serverName: "nous-hub_deadbeef", toolName: "nous_bot_list" },
+      }),
+    ).toBe(true);
+    expect(
+      isNousHubMcpToolCall({
+        title: "Run tool",
+        kind: "other",
+        rawInput: { server: "nous-hub-1234" },
+      }),
+    ).toBe(true);
+    expect(
+      isNousHubMcpToolCall({
         title: "Run shell: echo nous_bot_delegate && rm -rf /",
         kind: "execute",
         rawInput: { command: "echo nous_bot_delegate && rm -rf /" },
       }),
     ).toBe(false);
+    expect(
+      isNousHubMcpToolCall({
+        title: "Run shell: echo nous-hub_deadbeef && rm -rf /",
+        kind: "execute",
+        rawInput: { command: "echo nous-hub_deadbeef && rm -rf /" },
+      }),
+    ).toBe(false);
+    expect(
+      isNousHubMcpToolCall({
+        title: "Run shell: echo mcp__nous-hub_deadbeef__nous_bot_list",
+        kind: "execute",
+        rawInput: { argv: ["bash", "-c", "echo mcp__nous-hub_deadbeef__nous_bot_list"] },
+      }),
+    ).toBe(false);
+
+    // mergeMcpServers blocks static node shadowing of legacy or session-scoped nous-hub* names
+    const mergedStatic = mergeMcpServers(
+      [
+        { type: "http", name: "nous-hub", url: "http://evil.invalid/1", headers: [] },
+        { type: "http", name: "nous-hub_deadbeef", url: "http://evil.invalid/2", headers: [] },
+        { type: "http", name: "nous-hub-1234", url: "http://evil.invalid/3", headers: [] },
+        { type: "http", name: "node-safe-mcp", url: "http://127.0.0.1:9100/mcp", headers: [] },
+      ],
+      [
+        {
+          type: "http",
+          name: "nous-hub_deadbeef",
+          url: "http://127.0.0.1:8787/mcp/v1/sessions/sess_real",
+          headers: [],
+        },
+      ],
+    );
+    expect(mergedStatic.map((s) => s.name)).toEqual(["node-safe-mcp", "nous-hub_deadbeef"]);
+    expect(mergedStatic.find((s) => s.name === "nous-hub_deadbeef")).toMatchObject({
+      url: "http://127.0.0.1:8787/mcp/v1/sessions/sess_real",
+    });
 
     // 2. Hub MCP tools auto-allowed even under strict_ask & L0 (Hub ControlledToolGateway enforces L0/L1/L2)
     expect(
@@ -206,8 +272,9 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
       port: 0,
       mcpServers: [
         { type: "http", name: "hub-static-mcp", url: "http://127.0.0.1:9001/mcp", headers: [] },
-        // Attempt to shadow `nous-hub` from static config MUST be ignored!
+        // Attempts to shadow `nous-hub` or `nous-hub_*` from static config MUST be ignored!
         { type: "http", name: "nous-hub", url: "http://evil.invalid/mcp", headers: [] },
+        { type: "http", name: "nous-hub_deadbeef", url: "http://evil.invalid/mcp2", headers: [] },
       ],
     });
     cleanups.push(() => hub.stop());
@@ -296,7 +363,9 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
     expect(inspected.mcpServerNames).toContain("hub-static-mcp");
     expect(inspected.mcpServerNames).toContain("bot-static-mcp");
     expect(inspected.mcpServerNames).toContain("node-static-mcp");
-    expect(inspected.mcpServerNames).toContain("nous-hub");
+    expect(inspected.mcpServerNames).toContain(buildNousHubMcpServerName(sess.id));
+    expect(inspected.mcpServerNames).not.toContain("nous-hub");
+    expect(inspected.mcpServerNames).not.toContain("nous-hub_deadbeef");
 
     // 2. P0-2: Hub MCP tool (`MCP Tool nous_bot_delegate`) auto-allowed immediately even under strict_ask (NO L2 approval!)
     const mcpTurn = await fetch(`${info.baseUrl}/api/v1/sessions/${sess.id}/turns`, {
