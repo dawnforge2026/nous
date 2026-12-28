@@ -40,7 +40,7 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
         var addQuery = baseQuery
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        addQuery[kSecAttrSynchronizable as String] = kCFBooleanFalse!
+        addQuery[kSecAttrSynchronizable as String] = false
 
         let status = SecItemAdd(addQuery as CFDictionary, nil)
         guard status == errSecSuccess else {
@@ -53,8 +53,8 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
-            kSecAttrSynchronizable as String: kCFBooleanFalse!,
-            kSecReturnData as String: kCFBooleanTrue!,
+            kSecAttrSynchronizable as String: false,
+            kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var result: AnyObject?
@@ -73,7 +73,7 @@ public final class SecurityKeychainBacking: KeychainBacking, Sendable {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
-            kSecAttrSynchronizable as String: kCFBooleanFalse!,
+            kSecAttrSynchronizable as String: false,
         ]
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -114,7 +114,20 @@ public final class InMemoryKeychainBacking: KeychainBacking, @unchecked Sendable
     }
 }
 
-/// Manages per-Hub secrets (Ed25519 identity private key, deviceToken, and 256-bit local cache AES-GCM key).
+public struct SavedBarkTemplate: Codable, Sendable, Equatable {
+    public var endpointUrl: String
+    public var deviceKey: String
+    public var encryptionKey: String?
+
+    public init(endpointUrl: String, deviceKey: String, encryptionKey: String? = nil) {
+        self.endpointUrl = endpointUrl
+        self.deviceKey = deviceKey
+        self.encryptionKey = encryptionKey
+    }
+}
+
+/// Manages per-Hub secrets (Ed25519 identity private key, deviceToken, and 256-bit local cache AES-GCM key)
+/// as well as reusable device-local Bark push template credentials.
 public final class KeychainStore: Sendable {
     private let backing: any KeychainBacking
 
@@ -125,6 +138,21 @@ public final class KeychainStore: Sendable {
     private func identityKey(_ hubId: String) -> String { "nous.hub.\(hubId).identity.ed25519" }
     private func tokenKey(_ hubId: String) -> String { "nous.hub.\(hubId).deviceToken" }
     private func cacheKeyName(_ hubId: String) -> String { "nous.hub.\(hubId).cacheKey.aes256" }
+    private static let savedBarkTemplateKey = "nous.ios.bark.template.v1"
+
+    public func saveBarkTemplate(_ template: SavedBarkTemplate) throws {
+        let data = try JSONEncoder().encode(template)
+        try backing.set(data, forKey: Self.savedBarkTemplateKey)
+    }
+
+    public func loadBarkTemplate() throws -> SavedBarkTemplate? {
+        guard let data = try backing.get(forKey: Self.savedBarkTemplateKey) else { return nil }
+        return try JSONDecoder().decode(SavedBarkTemplate.self, from: data)
+    }
+
+    public func deleteBarkTemplate() throws {
+        try backing.delete(forKey: Self.savedBarkTemplateKey)
+    }
 
     public func saveIdentity(_ identity: NousIdentity, hubId: String) throws {
         try backing.set(identity.rawPrivateKey, forKey: identityKey(hubId))

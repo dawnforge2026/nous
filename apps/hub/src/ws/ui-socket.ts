@@ -306,6 +306,22 @@ export class UiSocketHub {
   }
 
   /**
+   * Refreshes `lastSeenAt` for all active virtual `/ws/ui` clients belonging to `peerId`
+   * when E2EE tunnel keepalive/ping frames arrive on that peer, preventing false `1001 IDLE_TIMEOUT`
+   * disconnects during long-lived cellular relay sessions.
+   */
+  public touchPeerVirtualClients(peerId: string, now = Date.now()): number {
+    let touched = 0;
+    for (const entry of this.virtualClients.values()) {
+      if (entry.state.peerId === peerId && entry.transport.isOpen()) {
+        entry.lastSeenAt = now;
+        touched += 1;
+      }
+    }
+    return touched;
+  }
+
+  /**
    * Immediately closes all virtual relay UI clients bound to `peerId`.
    */
   public disconnectPeer(peerId: string, code = 4001, reason = "PEER_REVOKED"): number {

@@ -1247,12 +1247,16 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const rawAfterSeq = c.req.query("afterSeq");
     const rawBeforeSeq = c.req.query("beforeSeq");
     const rawTail = c.req.query("tail");
+    const rawTurnsLimit = c.req.query("turnsLimit");
+    const rawMaxEvents = c.req.query("maxEvents");
     const includeSuperseded =
       c.req.query("includeSuperseded") === "1" || c.req.query("includeSuperseded") === "true";
     const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
     const afterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : undefined;
     const beforeSeq = rawBeforeSeq !== undefined ? Number(rawBeforeSeq) : undefined;
     const tail = rawTail !== undefined ? Number(rawTail) : undefined;
+    const turnsLimit = rawTurnsLimit !== undefined ? Number(rawTurnsLimit) : undefined;
+    const maxEvents = rawMaxEvents !== undefined ? Number(rawMaxEvents) : undefined;
     if (
       rawBeforeSeq !== undefined &&
       (beforeSeq === undefined ||
@@ -1270,6 +1274,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
       ...(beforeSeq !== undefined && Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
       ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
+      ...(turnsLimit !== undefined && Number.isFinite(turnsLimit)
+        ? { turnsLimit: Math.max(1, Math.min(50, Math.trunc(turnsLimit))) }
+        : {}),
+      ...(maxEvents !== undefined && Number.isFinite(maxEvents)
+        ? { maxEvents: Math.max(1, Math.min(2000, Math.trunc(maxEvents))) }
+        : {}),
       ...(includeSuperseded ? { includeSuperseded: true } : {}),
     });
     const earliestSeq = events.length > 0 ? events[0]!.seq : undefined;
@@ -1346,7 +1356,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const limit =
       Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(200, Math.trunc(parsedLimit)) : 50;
     const sessionId = c.req.query("sessionId")?.trim() || undefined;
-    const all = ctx.orchestrator.listPendingApprovals(limit);
+    const all = ctx.orchestrator.listPendingApprovals(limit).map((a) => ({
+      ...a,
+      expiresAt: a.expiresAt ?? a.createdAt + ctx.approvalTimeoutMs,
+    }));
     const approvals = sessionId ? all.filter((a) => a.sessionId === sessionId) : all;
     return c.json({ approvals });
   });

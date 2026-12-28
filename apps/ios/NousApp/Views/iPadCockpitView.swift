@@ -96,7 +96,7 @@ struct iPadCockpitView: View {
                     } label: {
                         HStack(spacing: 8) {
                             ConnectionBadgeCapsule(
-                                hubName: store.activeHub?.name ?? L10n.t("Pair Hub", "配对 Hub"),
+                                hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
                                 status: store.connectionStatus,
                                 pendingCount: store.snapshot.inbox.actionableCount
                             )
@@ -118,7 +118,7 @@ struct iPadCockpitView: View {
                     icon: "bubble.left.and.bubble.right.fill",
                     isSelected: store.selectedTab == .sessions,
                     badgeCount: activeSessionsCount,
-                    badgeTint: NousTheme.accent,
+                    badgeTint: NousTheme.primaryButtonBg,
                     identifier: "ipad-sidebar-sessions"
                 ) {
                     store.selectedTab = .sessions
@@ -129,7 +129,7 @@ struct iPadCockpitView: View {
                     icon: "exclamationmark.bubble.fill",
                     isSelected: store.selectedTab == .needsYou,
                     badgeCount: store.snapshot.inbox.actionableCount,
-                    badgeTint: NousTheme.warn,
+                    badgeTint: NousTheme.warnButtonBg,
                     identifier: "ipad-sidebar-needs-you"
                 ) {
                     store.selectedTab = .needsYou
@@ -140,7 +140,7 @@ struct iPadCockpitView: View {
                     icon: "cpu.fill",
                     isSelected: store.selectedTab == .fleet,
                     badgeCount: 0,
-                    badgeTint: NousTheme.inkSecondary,
+                    badgeTint: NousTheme.delegationButtonBg,
                     identifier: "ipad-sidebar-fleet"
                 ) {
                     store.selectedTab = .fleet
@@ -332,7 +332,8 @@ struct iPadCockpitView: View {
                 onSelectWorkstream: { wsId in
                     store.selectedSessionId = nil
                     store.selectedWorkstreamId = wsId
-                }
+                },
+                showSettingsButton: false
             )
         }
     }
@@ -355,7 +356,8 @@ struct iPadCockpitView: View {
             ConversationDetailView(
                 store: store,
                 sessionId: sessionId,
-                startAtTop: startConversationAtTop
+                startAtTop: startConversationAtTop,
+                showInlineOfflineBanner: false
             )
             .id(sessionId)
         } else {
@@ -370,7 +372,7 @@ struct iPadCockpitView: View {
                 PrismFacetMark(size: 64, showTileBackground: true)
 
                 VStack(spacing: 6) {
-                    Text(store.activeHub?.name ?? "Nous")
+                    Text(store.activeHub?.cleanDisplayName ?? "Nous")
                         .font(.title3.weight(.bold))
                         .foregroundStyle(NousTheme.inkPrimary)
                     Text(L10n.t(

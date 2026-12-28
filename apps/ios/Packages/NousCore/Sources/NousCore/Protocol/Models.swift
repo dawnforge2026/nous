@@ -47,8 +47,23 @@ public enum JSONValue: Codable, Sendable, Equatable {
     }
 
     public var intValue: Int? {
-        if case .number(let n) = self { return Int(n) }
-        return nil
+        guard case .number(let n) = self,
+              n.isFinite,
+              n >= Double(Int.min),
+              n < Double(Int.max) else {
+            return nil
+        }
+        return Int(n)
+    }
+
+    public var int64Value: Int64? {
+        guard case .number(let n) = self,
+              n.isFinite,
+              n >= Double(Int64.min),
+              n < Double(Int64.max) else {
+            return nil
+        }
+        return Int64(n)
     }
 
     public var boolValue: Bool? {
@@ -329,6 +344,39 @@ public struct HubProfile: Codable, Sendable, Identifiable, Equatable {
         guard networkBoundary != .intranetOnly else { return nil }
         return relay
     }
+
+    /// Detects raw `IP:port`, `[IPv6]:port`, `host:port`, or URL strings that should not be shown as Hub names.
+    public static func isRawHostPortName(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return true
+        }
+        // IPv4 with optional :port
+        if trimmed.range(of: #"^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // [IPv6] with optional :port
+        if trimmed.range(of: #"^\[[0-9a-fA-F:]+\](?::\d{1,5})?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // hostname:port (e.g. localhost:8787, mac-mini.local:8787)
+        if trimmed.range(of: #"^[A-Za-z0-9.-]+:\d{1,5}$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Friendly display name falling back to `Nous (<profileName>)` when `name` is empty or raw `IP:port`.
+    public var cleanDisplayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && !Self.isRawHostPortName(trimmed) {
+            return trimmed
+        }
+        let cleanProfile = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanProfile.isEmpty ? "Nous Hub" : "Nous (\(cleanProfile))"
+    }
 }
 
 // MARK: - Device Pairing & Push Contracts
@@ -391,6 +439,9 @@ public struct PairDeviceResponse: Codable, Sendable, Equatable {
     public let device: ClientDeviceRecord
     public let deviceToken: String
     public let hubFingerprint: String?
+    public let hubName: String?
+    public let profileName: String?
+    public let hubInstanceId: String?
     public let latestSyncSeq: Int
 }
 
@@ -489,6 +540,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
     public var endpointUrl: String?
     public var deviceKeyOrToken: String?
     public var encryptionKeyB64: String?
+    public var clearEncryptionKey: Bool?
     public var events: [MobilePushEventKind]
     public var deepLinkScheme: String
     public var enabled: Bool
@@ -499,6 +551,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         endpointUrl: String? = nil,
         deviceKeyOrToken: String? = nil,
         encryptionKeyB64: String? = nil,
+        clearEncryptionKey: Bool? = nil,
         events: [MobilePushEventKind] = MobilePushEventKind.allCases,
         deepLinkScheme: String = "nous",
         enabled: Bool = true,
@@ -508,6 +561,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         self.endpointUrl = endpointUrl
         self.deviceKeyOrToken = deviceKeyOrToken
         self.encryptionKeyB64 = encryptionKeyB64
+        self.clearEncryptionKey = clearEncryptionKey
         self.events = events
         self.deepLinkScheme = deepLinkScheme
         self.enabled = enabled
@@ -515,7 +569,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case provider, endpointUrl, deviceKeyOrToken, encryptionKeyB64, events, deepLinkScheme, enabled, quietHours
+        case provider, endpointUrl, deviceKeyOrToken, encryptionKeyB64, clearEncryptionKey, events, deepLinkScheme, enabled, quietHours
     }
 
     public init(from decoder: Decoder) throws {
@@ -524,6 +578,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         endpointUrl = try c.decodeIfPresent(String.self, forKey: .endpointUrl)
         deviceKeyOrToken = try c.decodeIfPresent(String.self, forKey: .deviceKeyOrToken)
         encryptionKeyB64 = try c.decodeIfPresent(String.self, forKey: .encryptionKeyB64)
+        clearEncryptionKey = try c.decodeIfPresent(Bool.self, forKey: .clearEncryptionKey)
         if let rawEvents = try c.decodeIfPresent([String].self, forKey: .events) {
             events = MobilePushEventKind.decodeResilient(from: rawEvents).known
         } else {
@@ -540,6 +595,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         try c.encodeIfPresent(endpointUrl, forKey: .endpointUrl)
         try c.encodeIfPresent(deviceKeyOrToken, forKey: .deviceKeyOrToken)
         try c.encodeIfPresent(encryptionKeyB64, forKey: .encryptionKeyB64)
+        try c.encodeIfPresent(clearEncryptionKey, forKey: .clearEncryptionKey)
         try c.encode(events, forKey: .events)
         try c.encode(deepLinkScheme, forKey: .deepLinkScheme)
         try c.encode(enabled, forKey: .enabled)
@@ -560,6 +616,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
     public let enabled: Bool
     public let updatedAt: Int64
     public let quietHours: MobileQuietHours?
+    public let mutedSessionIds: [String]
 
     public init(
         deviceId: String,
@@ -573,7 +630,8 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         deepLinkScheme: String = "nous",
         enabled: Bool = true,
         updatedAt: Int64 = 0,
-        quietHours: MobileQuietHours? = nil
+        quietHours: MobileQuietHours? = nil,
+        mutedSessionIds: [String] = []
     ) {
         self.deviceId = deviceId
         self.provider = provider
@@ -587,10 +645,11 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         self.enabled = enabled
         self.updatedAt = updatedAt
         self.quietHours = quietHours
+        self.mutedSessionIds = mutedSessionIds
     }
 
     enum CodingKeys: String, CodingKey {
-        case deviceId, provider, endpointUrl, hasDeviceKeyOrToken, deviceKeyHint, hasEncryptionKey, events, deepLinkScheme, enabled, updatedAt, quietHours
+        case deviceId, provider, endpointUrl, hasDeviceKeyOrToken, deviceKeyHint, hasEncryptionKey, events, deepLinkScheme, enabled, updatedAt, quietHours, mutedSessionIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -613,6 +672,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
         quietHours = try c.decodeIfPresent(MobileQuietHours.self, forKey: .quietHours)
+        mutedSessionIds = try c.decodeIfPresent([String].self, forKey: .mutedSessionIds) ?? []
     }
 }
 
@@ -1019,12 +1079,14 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
 
     public var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-            return t
+            let clean = SessionTitleSanitizer.sanitize(t, maxChars: 64)
+            if !clean.isEmpty { return clean }
         }
         if let preview = firstUserPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
-            return String(preview.prefix(64))
+            let clean = SessionTitleSanitizer.sanitize(preview, maxChars: 64)
+            if !clean.isEmpty { return clean }
         }
-        return "Session \(id.prefix(8))"
+        return SessionTitleSanitizer.formatFallbackTitle(sessionId: id)
     }
 
     public var isActiveTurn: Bool {
@@ -1128,9 +1190,11 @@ public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
     }
     public var isConversationalVisible: Bool {
         switch kind {
-        case "user_msg", "user_steer", "assistant_final", "thinking", "reasoning", "error",
+        case "user_msg", "user_steer", "assistant_final", "assistant_narration", "assistant_segment",
+             "thinking", "reasoning", "error", "cancelled",
              "child_report", "approval_req", "approval_res",
-             "decision_requested", "decision_answered", "session_rolled_over":
+             "decision_requested", "decision_answered", "browser_takeover_req",
+             "provider_failover", "model_switch", "session_rolled_over":
             return true
         default:
             return false
@@ -1369,6 +1433,7 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
     public let level: String
     public let source: String?
     public let createdAt: Int64
+    public let expiresAt: Int64?
 
     public init(
         approvalId: String,
@@ -1386,7 +1451,8 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         grantScopeHint: String? = nil,
         level: String = "L2",
         source: String? = nil,
-        createdAt: Int64
+        createdAt: Int64,
+        expiresAt: Int64? = nil
     ) {
         self.approvalId = approvalId
         self.sessionId = sessionId
@@ -1404,15 +1470,16 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         self.level = level
         self.source = source
         self.createdAt = createdAt
+        self.expiresAt = expiresAt
     }
 
     public var isHardL2: Bool {
         riskTier == .hardL2 || denyAllowSession == true
     }
 
-    /// Approval wait timeout on NodeAgent is 300s (5 minutes).
+    /// Server-provided expiration timestamp, falling back to NodeAgent's 300s (5 minute) default timeout.
     public var expiresAtMs: Int64 {
-        createdAt + 300_000
+        expiresAt ?? (createdAt + 300_000)
     }
 }
 
@@ -1514,36 +1581,50 @@ public struct FailedJob: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public typealias BrowserTakeoverRecord = BrowserTakeover
+
 public struct BrowserTakeover: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let sessionId: String
     public let botId: String?
+    public let botName: String?
+    public let sessionTitle: String?
     public let nodeId: String
+    public let nodeName: String?
     public let profileId: String
     public let tabLabel: String?
     public let reason: String
     public let hintUrl: String?
+    public let screenshotUrl: String?
     public let createdAt: Int64?
 
     public init(
         id: String,
         sessionId: String,
         botId: String? = nil,
+        botName: String? = nil,
+        sessionTitle: String? = nil,
         nodeId: String,
+        nodeName: String? = nil,
         profileId: String,
         tabLabel: String? = nil,
         reason: String,
         hintUrl: String? = nil,
+        screenshotUrl: String? = nil,
         createdAt: Int64? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
         self.botId = botId
+        self.botName = botName
+        self.sessionTitle = sessionTitle
         self.nodeId = nodeId
+        self.nodeName = nodeName
         self.profileId = profileId
         self.tabLabel = tabLabel
         self.reason = reason
         self.hintUrl = hintUrl
+        self.screenshotUrl = screenshotUrl
         self.createdAt = createdAt
     }
 }
@@ -2070,6 +2151,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
     public let pendingTerminalAttention: [TerminalAttention]
     public let offlineNodes: [NodeSummary]
     public let failedJobs: [FailedJob]
+    public let serverActionableCount: Int?
     public let totalCount: Int
 
     public static let empty = InboxPayload(
@@ -2085,7 +2167,15 @@ public struct InboxPayload: Codable, Sendable, Equatable {
     )
 
     public var actionableCount: Int {
-        pendingApprovals.count + pendingDecisions.count + failedJobs.count
+        if let serverActionableCount {
+            return serverActionableCount
+        }
+        return pendingApprovals.count
+            + pendingDecisions.count
+            + pendingDrafts.count
+            + pendingTakeovers.count
+            + pendingTerminalAttention.count
+            + failedJobs.count
     }
 
     public var visibleItemCount: Int {
@@ -2107,6 +2197,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         pendingTerminalAttention: [TerminalAttention],
         offlineNodes: [NodeSummary] = [],
         failedJobs: [FailedJob],
+        actionableCount: Int? = nil,
         totalCount: Int? = nil
     ) {
         self.generatedAt = generatedAt
@@ -2117,6 +2208,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         self.pendingTerminalAttention = pendingTerminalAttention
         self.offlineNodes = offlineNodes
         self.failedJobs = failedJobs
+        self.serverActionableCount = actionableCount
         self.totalCount = totalCount ?? (
             pendingApprovals.count
                 + pendingDecisions.count
@@ -2130,6 +2222,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case generatedAt, pendingApprovals, pendingDecisions, pendingDrafts, pendingTakeovers, pendingTerminalAttention, offlineNodes, failedJobs, totalCount
+        case serverActionableCount = "actionableCount"
     }
 
     public init(from decoder: Decoder) throws {
@@ -2142,6 +2235,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         pendingTerminalAttention = try c.decodeIfPresent([TerminalAttention].self, forKey: .pendingTerminalAttention) ?? []
         offlineNodes = try c.decodeIfPresent([NodeSummary].self, forKey: .offlineNodes) ?? []
         failedJobs = try c.decodeIfPresent([FailedJob].self, forKey: .failedJobs) ?? []
+        serverActionableCount = try c.decodeIfPresent(Int.self, forKey: .serverActionableCount)
         totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? (
             pendingApprovals.count + pendingDecisions.count + pendingDrafts.count + pendingTakeovers.count + pendingTerminalAttention.count + offlineNodes.count + failedJobs.count
         )
@@ -2150,8 +2244,31 @@ public struct InboxPayload: Codable, Sendable, Equatable {
 
 // MARK: - Bootstrap & Delta Sync Responses
 
+public struct HubBootstrapMetadata: Sendable, Equatable {
+    public let hubName: String?
+    public let profileName: String?
+    public let hubInstanceId: String?
+    public let hubFingerprint: String?
+
+    public init(
+        hubName: String? = nil,
+        profileName: String? = nil,
+        hubInstanceId: String? = nil,
+        hubFingerprint: String? = nil
+    ) {
+        self.hubName = hubName
+        self.profileName = profileName
+        self.hubInstanceId = hubInstanceId
+        self.hubFingerprint = hubFingerprint
+    }
+}
+
 public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
     public let authenticated: Bool
+    public let hubName: String?
+    public let profileName: String?
+    public let hubInstanceId: String?
+    public let hubFingerprint: String?
     public let latestSyncSeq: Int
     public let networkBoundary: NetworkBoundary?
     public let nodes: [NodeSummary]
@@ -2162,12 +2279,16 @@ public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
     public let inbox: InboxPayload
 
     enum CodingKeys: String, CodingKey {
-        case authenticated, latestSyncSeq, networkBoundary, nodes, bots, sessions, projects, workstreams, inbox
+        case authenticated, hubName, profileName, hubInstanceId, hubFingerprint, latestSyncSeq, networkBoundary, nodes, bots, sessions, projects, workstreams, inbox
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         authenticated = try c.decodeIfPresent(Bool.self, forKey: .authenticated) ?? true
+        hubName = try c.decodeIfPresent(String.self, forKey: .hubName)
+        profileName = try c.decodeIfPresent(String.self, forKey: .profileName)
+        hubInstanceId = try c.decodeIfPresent(String.self, forKey: .hubInstanceId)
+        hubFingerprint = try c.decodeIfPresent(String.self, forKey: .hubFingerprint)
         latestSyncSeq = try c.decodeIfPresent(Int.self, forKey: .latestSyncSeq) ?? 0
         networkBoundary = try c.decodeIfPresent(NetworkBoundary.self, forKey: .networkBoundary)
         nodes = try c.decodeIfPresent([NodeSummary].self, forKey: .nodes) ?? []
@@ -2177,6 +2298,87 @@ public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
         workstreams = try c.decodeIfPresent([WorkstreamSummary].self, forKey: .workstreams) ?? []
         inbox = try c.decodeIfPresent(InboxPayload.self, forKey: .inbox) ?? .empty
     }
+}
+
+public struct CronPreviewResponse: Codable, Sendable, Equatable {
+    public let valid: Bool
+    public let expr: String?
+    public let timezone: String?
+    public let nextRuns: [Int64]
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case valid, expr, timezone, nextRuns, error
+    }
+
+    public init(valid: Bool, expr: String? = nil, timezone: String? = nil, nextRuns: [Int64] = [], error: String? = nil) {
+        self.valid = valid
+        self.expr = expr
+        self.timezone = timezone
+        self.nextRuns = nextRuns
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        valid = try c.decodeIfPresent(Bool.self, forKey: .valid) ?? false
+        expr = try c.decodeIfPresent(String.self, forKey: .expr)
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        nextRuns = try c.decodeIfPresent([Int64].self, forKey: .nextRuns) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct CronRunHistoryItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { jobId }
+    public let jobId: String
+    public let runId: String
+    public let sessionId: String
+    public let state: String
+    public let createdAt: Int64
+    public let startedAt: Int64?
+    public let finishedAt: Int64?
+    public let durationMs: Int?
+    public let errorText: String?
+
+    public init(
+        jobId: String,
+        runId: String,
+        sessionId: String,
+        state: String,
+        createdAt: Int64,
+        startedAt: Int64? = nil,
+        finishedAt: Int64? = nil,
+        durationMs: Int? = nil,
+        errorText: String? = nil
+    ) {
+        self.jobId = jobId
+        self.runId = runId
+        self.sessionId = sessionId
+        self.state = state
+        self.createdAt = createdAt
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.durationMs = durationMs
+        self.errorText = errorText
+    }
+}
+
+public struct CronRunsResponse: Codable, Sendable, Equatable {
+    public let cronJobId: String
+    public let runs: [CronRunHistoryItem]
+}
+
+public struct RotateDeviceTokenResponse: Codable, Sendable, Equatable {
+    public let device: ClientDeviceRecord
+    public let deviceToken: String
+}
+
+public struct SessionForkResponse: Codable, Sendable, Equatable {
+    public let session: SessionSummary
+    public let strategy: String?
+    public let copiedTurns: Int?
+    public let copiedCheckpoints: Int?
 }
 
 public struct SyncDeleteEntry: Codable, Sendable, Equatable {

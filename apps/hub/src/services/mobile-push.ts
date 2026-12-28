@@ -10,6 +10,7 @@ import {
 } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  decodeBarkAes256Key,
   isHardL2Rule,
   type ApprovalRequest,
   type MobilePushEventKind,
@@ -189,6 +190,7 @@ export function isHardL2ApprovalPayload(req: Partial<ApprovalRequest>): boolean 
 
 /**
  * Encrypts a Bark push JSON payload with AES-256-CBC (PKCS7 padding) using a 32-byte key
+ * (either official Bark iOS 32-byte UTF-8 ASCII format or 44-char Base64 encoding of 32 bytes)
  * and a 16-byte ASCII IV (`iv`), matching Bark's official `ciphertext` + `iv` E2EE protocol
  * so Apple APNs never sees plaintext notification content or deep links.
  */
@@ -197,9 +199,11 @@ export function encryptBarkPayloadAes256Cbc(
   encryptionKeyB64: string,
   fixedIvAscii16?: string,
 ): { ciphertext: string; iv: string } {
-  const keyBuf = Buffer.from(encryptionKeyB64, "base64");
-  if (keyBuf.byteLength !== 32) {
-    throw new Error("BARK_INVALID_ENCRYPTION_KEY: expected 32-byte AES-256 key");
+  const keyBuf = decodeBarkAes256Key(encryptionKeyB64);
+  if (!keyBuf || keyBuf.byteLength !== 32) {
+    throw new Error(
+      "BARK_INVALID_ENCRYPTION_KEY: expected 32-byte UTF-8 key or Base64-encoded 32-byte AES-256 key",
+    );
   }
   const iv = fixedIvAscii16 ?? randomBytes(8).toString("hex"); // 16 ASCII bytes
   const ivBuf = Buffer.from(iv, "utf8");

@@ -20,37 +20,45 @@ struct ConnectionBadgeCapsule: View {
         }
     }
 
-    var body: some View {
-        HStack(spacing: 6) {
+    private var labelContent: some View {
+        HStack(spacing: 5) {
             PulsingStatusDot(color: tintColor, isPulsing: status.badge == .connecting)
             Text(hubName)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(NousTheme.inkPrimary)
                 .lineLimit(1)
+                .truncationMode(.tail)
             if let rtt = status.rttMs, status.badge != .offline && status.badge != .connecting {
                 Text("\(rtt)ms")
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(NousTheme.inkSecondary)
-            }
-            if pendingCount > 0 {
-                Text("\(pendingCount)")
-                    .font(.caption2.monospacedDigit().weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(NousTheme.warn, in: Capsule())
+                    .fixedSize()
             }
             Image(systemName: "chevron.down")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(NousTheme.inkTertiary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(NousTheme.hairline, lineWidth: 1)
-        )
+        .frame(maxWidth: 185)
+    }
+
+    @ViewBuilder
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            // Native Liquid Glass toolbar provides the pill chrome — omit inner material + stroke
+            // so iOS 26 never renders a pill-inside-pill artifact.
+            labelContent
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+        } else {
+            labelContent
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                )
+        }
     }
 }
 
@@ -65,8 +73,8 @@ struct PulsingStatusDot: View {
             if isPulsing {
                 Circle()
                     .fill(color.opacity(0.32))
-                    .frame(width: size * 2.1, height: size * 2.1)
-                    .scaleEffect(pulse ? 1.15 : 0.72)
+                    .frame(width: size * 1.9, height: size * 1.9)
+                    .scaleEffect(pulse ? 1.12 : 0.72)
                     .opacity(pulse ? 0.15 : 0.75)
                     .animation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true), value: pulse)
             }
@@ -74,7 +82,8 @@ struct PulsingStatusDot: View {
                 .fill(color)
                 .frame(width: size, height: size)
         }
-        .frame(width: size * 1.4, height: size * 1.4)
+        .frame(width: size * 2.2, height: size * 2.2)
+        .clipped()
         .onAppear {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-nous-disable-animations") {
@@ -190,6 +199,7 @@ struct SessionStateBadge: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(color.opacity(0.13), in: Capsule())
+        .clipShape(Capsule())
         .foregroundStyle(color)
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -220,7 +230,7 @@ struct HubSwitcherSheet: View {
                                     PrismFacetMark(size: 32, showTileBackground: true)
                                     VStack(alignment: .leading, spacing: 2) {
                                         HStack(spacing: 6) {
-                                            Text(hub.name)
+                                            Text(hub.cleanDisplayName)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(NousTheme.inkPrimary)
                                             Text(hub.profileName)
@@ -245,7 +255,7 @@ struct HubSwitcherSheet: View {
                                                 .foregroundStyle(.white)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
-                                                .background(NousTheme.warn, in: Capsule())
+                                                .background(NousTheme.warnButtonBg, in: Capsule())
                                         }
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundStyle(NousTheme.accent)
@@ -268,10 +278,7 @@ struct HubSwitcherSheet: View {
                 Section {
                     Button {
                         Haptics.light()
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            onOpenPair()
-                        }
+                        onOpenPair()
                     } label: {
                         Label(L10n.t("Pair New Hub", "配对新 Hub"), systemImage: "qrcode.viewfinder")
                             .foregroundStyle(NousTheme.accent)
@@ -280,10 +287,7 @@ struct HubSwitcherSheet: View {
 
                     Button {
                         Haptics.light()
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            onOpenSettings()
-                        }
+                        onOpenSettings()
                     } label: {
                         Label(L10n.t("Hub & Security Settings", "Hub 与安全设置"), systemImage: "gearshape")
                             .foregroundStyle(NousTheme.inkPrimary)
@@ -323,8 +327,8 @@ struct OfflineReconnectBanner: View {
 
             Text(
                 (isReconnecting || store.isSyncing)
-                    ? L10n.t("Reconnecting to \(store.activeHub?.name ?? "Hub")…", "正在重连 \(store.activeHub?.name ?? "Hub")…")
-                    : L10n.t("\(store.activeHub?.name ?? "Hub") is offline", "\(store.activeHub?.name ?? "Hub") 已离线")
+                    ? L10n.t("Reconnecting to \(store.activeHub?.cleanDisplayName ?? "Hub")…", "正在重连 \(store.activeHub?.cleanDisplayName ?? "Hub")…")
+                    : L10n.t("\(store.activeHub?.cleanDisplayName ?? "Hub") is offline", "\(store.activeHub?.cleanDisplayName ?? "Hub") 已离线")
             )
             .font(.caption.weight(.medium))
             .foregroundStyle(NousTheme.inkPrimary)

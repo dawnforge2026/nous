@@ -61,8 +61,8 @@ public enum NousCryptoConstants {
     /// 12-byte ASN.1 SPKI DER prefix for 32-byte X25519 public key (44 bytes total).
     public static let x25519SpkiDerPrefixHex = "302a300506032b656e032100"
 
-    public static let ed25519SpkiDerPrefix = Data(hexString: ed25519SpkiDerPrefixHex)!
-    public static let x25519SpkiDerPrefix = Data(hexString: x25519SpkiDerPrefixHex)!
+    public static let ed25519SpkiDerPrefix = Data([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00])
+    public static let x25519SpkiDerPrefix = Data([0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00])
 }
 
 public enum RelayParticipantRole: String, Codable, Sendable {
@@ -107,7 +107,14 @@ public struct NousIdentity: Sendable {
 
     public init() {
         let priv = Curve25519.Signing.PrivateKey()
-        try! self.init(rawPrivateKey: priv.rawRepresentation)
+        let rawPriv = priv.rawRepresentation
+        let rawPub = priv.publicKey.rawRepresentation
+        let der = Self.encodeEd25519SpkiDer(rawPublicKey: rawPub)
+        self.rawPrivateKey = rawPriv
+        self.rawPublicKey = rawPub
+        self.spkiDer = der
+        self.publicKeyPem = Self.encodePublicKeyPem(spkiDer: der)
+        self.fingerprint = Self.sha256Hex(der)
     }
 
     public init(rawPrivateKey: Data) throws {

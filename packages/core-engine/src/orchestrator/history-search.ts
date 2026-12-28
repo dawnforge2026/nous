@@ -72,7 +72,83 @@ export class HistorySearchService {
     };
 
     let rows: EventRow[];
-    if (opts.beforeSeq !== undefined && Number.isFinite(opts.beforeSeq)) {
+    const useTurnsLimit =
+      opts.turnsLimit !== undefined &&
+      Number.isFinite(opts.turnsLimit) &&
+      opts.afterSeq === undefined;
+
+    if (useTurnsLimit) {
+      const clampedTurns = Math.max(1, Math.min(50, Math.trunc(opts.turnsLimit!)));
+      const maxEvents = clamp(opts.maxEvents, 1200);
+      const hasBefore = opts.beforeSeq !== undefined && Number.isFinite(opts.beforeSeq);
+      const beforeSeqVal = hasBefore ? Math.trunc(opts.beforeSeq!) : 0;
+
+      const turnRows = (
+        hasBefore
+          ? this.ctx.coreDb.db
+              .prepare(
+                `SELECT DISTINCT turn_index
+                 FROM session_events
+                 WHERE session_id = ? AND seq < ?${supersededFilter}
+                 ORDER BY turn_index DESC
+                 LIMIT ?`,
+              )
+              .all(sessionId, beforeSeqVal, clampedTurns)
+          : this.ctx.coreDb.db
+              .prepare(
+                `SELECT DISTINCT turn_index
+                 FROM session_events
+                 WHERE session_id = ?${supersededFilter}
+                 ORDER BY turn_index DESC
+                 LIMIT ?`,
+              )
+              .all(sessionId, clampedTurns)
+      ) as Array<{ turn_index: number }>;
+
+      if (turnRows.length === 0) {
+        rows = [];
+      } else {
+        const turnIndices = turnRows.map((r) => Number(r.turn_index));
+        const placeholders = turnIndices.map(() => "?").join(", ");
+        const descRows = (
+          hasBefore
+            ? this.ctx.coreDb.db
+                .prepare(
+                  `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+                   FROM session_events
+                   WHERE session_id = ? AND seq < ? AND turn_index IN (${placeholders})${supersededFilter}
+                   ORDER BY seq DESC
+                   LIMIT ?`,
+                )
+                .all(sessionId, beforeSeqVal, ...turnIndices, maxEvents + 1)
+            : this.ctx.coreDb.db
+                .prepare(
+                  `SELECT seq, event_id, session_id, turn_index, generation, kind, payload_json, created_at
+                   FROM session_events
+                   WHERE session_id = ? AND turn_index IN (${placeholders})${supersededFilter}
+                   ORDER BY seq DESC
+                   LIMIT ?`,
+                )
+                .all(sessionId, ...turnIndices, maxEvents + 1)
+        ) as EventRow[];
+
+        if (descRows.length <= maxEvents) {
+          rows = descRows.reverse();
+        } else {
+          // Exceeded maxEvents cap: drop the partially-clipped oldest turn so tool chains are never split in half
+          // (unless all maxEvents events belong to a single turn, in which case return those maxEvents events).
+          const bounded = descRows.slice(0, maxEvents);
+          const clippedTurnIndex = descRows[maxEvents]!.turn_index;
+          const newestTurnIndex = bounded[0]!.turn_index;
+          if (clippedTurnIndex !== newestTurnIndex) {
+            const aligned = bounded.filter((r) => r.turn_index !== clippedTurnIndex);
+            rows = (aligned.length > 0 ? aligned : bounded).reverse();
+          } else {
+            rows = bounded.reverse();
+          }
+        }
+      }
+    } else if (opts.beforeSeq !== undefined && Number.isFinite(opts.beforeSeq)) {
       const lim = clamp(opts.limit ?? opts.tail, 100);
       rows = (
         this.ctx.coreDb.db

@@ -4,6 +4,13 @@ import Network
 public typealias DirectTransportFactory = @Sendable (URL, String, @escaping @Sendable (String) -> Void) -> any HubTransport
 public typealias RelayTransportFactory = @Sendable (PairingQrRelayInfo, NousIdentity, Bool, @escaping @Sendable (String) -> Void) throws -> any HubTransport
 
+public enum NetworkInterfaceKind: String, Sendable, Equatable {
+    case wifi
+    case wiredEthernet
+    case cellular
+    case other
+}
+
 /// Intelligent Happy Eyeballs Transport Router with Layer 5 `intranet_only` Hard Guard:
 /// - **Layer 5 Client Hard Guard**: when `hub.networkBoundary == .intranetOnly`, NEVER instantiates,
 ///   dials, or falls back to `RelayTransport`.
@@ -22,10 +29,11 @@ public actor SmartRouter {
     private let relayFactory: RelayTransportFactory
     private let onStatusChanged: (@Sendable (ConnectionStatus) -> Void)?
     private var onTransportChanged: (@Sendable (any HubTransport, ConnectionStatus) -> Void)?
-    private let onRevoked: (@Sendable (String) -> Void)?
+    private var onRevoked: (@Sendable (String) -> Void)?
 
     private var activeTransport: (any HubTransport)?
     private var currentStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
+    private var lastInterfaceKind: NetworkInterfaceKind?
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "org.nous.ios.smartrouter.net")
     private var hasStartedResolving = false
@@ -82,6 +90,10 @@ public actor SmartRouter {
         self.onTransportChanged = callback
     }
 
+    public func setOnRevoked(_ callback: (@Sendable (String) -> Void)?) {
+        self.onRevoked = callback
+    }
+
     public var status: ConnectionStatus {
         currentStatus
     }
@@ -107,7 +119,17 @@ public actor SmartRouter {
                 Task { await self?.markOfflineIfNeeded() }
                 return
             }
-            Task { await self?.handleNetworkTransition() }
+            let kind: NetworkInterfaceKind
+            if path.usesInterfaceType(.wifi) {
+                kind = .wifi
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                kind = .wiredEthernet
+            } else if path.usesInterfaceType(.cellular) {
+                kind = .cellular
+            } else {
+                kind = .other
+            }
+            Task { await self?.handleNetworkTransition(interfaceKind: kind) }
         }
         monitor.start(queue: monitorQueue)
         self.pathMonitor = monitor
@@ -257,11 +279,55 @@ public actor SmartRouter {
         return winner.transport
     }
 
-    /// Silently probes Direct when currently connected via Relay (e.g. after returning to LAN or enabling VPN)
-    /// and hot-switches to Direct without dropping UI state.
-    public func handleNetworkTransition() async {
+    /// Handles network path transitions cleanly in BOTH directions:
+    /// - When on Direct LAN/VPN and transitioning off Wi-Fi/Ethernet -> Cellular (or interface change),
+    ///   immediately probes Direct and fails over to E2EE Relay instead of hanging 25–50s on a dead LAN socket.
+    /// - When on Relay or Offline, silently probes Direct and hot-switches back to LAN/VPN without dropping UI state.
+    public func handleNetworkTransition(interfaceKind: NetworkInterfaceKind? = nil) async {
+        let previousInterface = lastInterfaceKind
+        if let interfaceKind {
+            lastInterfaceKind = interfaceKind
+        }
         guard hasStartedResolving else { return }
         guard inFlightResolveTask == nil, !isTransitionProbing else { return }
+
+        let revokedHandler: @Sendable (String) -> Void = { [weak self] reason in
+            Task { await self?.handleRevocation(reason: reason) }
+        }
+
+        // Fast Wi-Fi/Ethernet -> Cellular failover off a dead Direct LAN socket
+        let isCurrentlyDirect = (currentStatus.badge == .directLan || currentStatus.badge == .directVpn)
+        let leftLanInterface = (previousInterface == .wifi || previousInterface == .wiredEthernet)
+            && (interfaceKind == .cellular)
+        let switchedToCellularWhileOnDirect = isCurrentlyDirect
+            && (leftLanInterface || (previousInterface == nil && interfaceKind == .cellular))
+
+        if switchedToCellularWhileOnDirect {
+            isTransitionProbing = true
+            defer { isTransitionProbing = false }
+
+            // Fast probe of current Direct transport; if still reachable (e.g. Tailscale/VPN over cellular), keep it
+            if let existing = activeTransport, (try? await existing.ping(timeoutSeconds: 1.5)) != nil {
+                return
+            }
+            // Direct is dead on Cellular — immediately fail over to E2EE Relay when permitted
+            guard isRelayPermitted, let relayInfo = hub.effectiveRelay, let identity else {
+                await markOfflineIfNeeded()
+                return
+            }
+            if let relay = try? relayFactory(relayInfo, identity, hub.allowLocalInsecureRelayWs, revokedHandler),
+               let rtt = try? await relay.ping(timeoutSeconds: 8) {
+                guard hasStartedResolving, inFlightResolveTask == nil else {
+                    await relay.close()
+                    return
+                }
+                await setActiveTransport(relay, rttMs: rtt, notifyHotSwitch: true)
+            } else {
+                await markOfflineIfNeeded()
+            }
+            return
+        }
+
         guard currentStatus.badge == .e2eeRelay || currentStatus.badge == .offline else { return }
         let directUrls = hub.directUrls.compactMap { URL(string: $0) }
         guard !directUrls.isEmpty else { return }
@@ -269,9 +335,6 @@ public actor SmartRouter {
         isTransitionProbing = true
         defer { isTransitionProbing = false }
 
-        let revokedHandler: @Sendable (String) -> Void = { [weak self] reason in
-            Task { await self?.handleRevocation(reason: reason) }
-        }
         if let (direct, rtt) = try? await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler) {
             guard hasStartedResolving,
                   inFlightResolveTask == nil,

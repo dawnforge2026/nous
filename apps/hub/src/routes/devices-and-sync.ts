@@ -118,6 +118,28 @@ export function buildPairingDirectUrls(
   return [...nonLoopback, ...loopback];
 }
 
+function isRawHostPortLabel(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?$/.test(trimmed)) return true;
+  if (/^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/.test(trimmed)) return true;
+  if (/^[a-zA-Z0-9.-]+:\d{1,5}$/.test(trimmed)) return true;
+  return false;
+}
+
+export function resolveFriendlyHubName(ctx: Pick<HubContext, "hubDisplayName" | "profileName">, requestedHubName?: string | null): string {
+  const cleanedRequested = requestedHubName?.trim();
+  if (cleanedRequested && !isRawHostPortLabel(cleanedRequested)) {
+    return cleanedRequested;
+  }
+  const configured = ctx.hubDisplayName?.trim();
+  if (configured && !isRawHostPortLabel(configured)) {
+    return configured;
+  }
+  return `Nous (${ctx.profileName})`;
+}
+
 function isAdminAuth(auth: ControlAuthResult): boolean {
   return auth.authorized && (auth.kind === "admin" || auth.scopes.includes("admin"));
 }
@@ -165,7 +187,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
     const ticket = randomBytes(32).toString("hex");
     const expiresAt = now + parsed.ttlSec * 1000;
-    const hubName = parsed.hubName?.trim() || `Nous (${ctx.profileName})`;
+    const hubName = resolveFriendlyHubName(ctx, parsed.hubName);
 
     const reqBase = ctx.resolveRequestBaseUrl({
       host: c.req.header("host"),
@@ -290,6 +312,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
     const hubFingerprint =
       ctx.cloudPortAllowed ? (ctx.cloudPort.getStatus().hubFingerprint ?? null) : null;
+    const hubName = resolveFriendlyHubName(ctx, entry.hubName);
     const { latestSyncSeq } = ctx.orchestrator.getSyncWatermarks();
 
     return c.json(
@@ -297,6 +320,9 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
         device,
         deviceToken,
         hubFingerprint,
+        hubName,
+        profileName: ctx.profileName,
+        hubInstanceId: ctx.hubInstanceId,
         latestSyncSeq,
       },
       201,

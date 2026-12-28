@@ -5,7 +5,8 @@ import UIKit
 #endif
 
 /// Calm Precision Session Inspector sheet: Context Window & Prompt Cache Meter,
-/// Workspace & Provenance details, and 1-tap session actions including native Markdown ShareLink.
+/// Workspace & Provenance details, and 1-tap session actions including Push Mute,
+/// Fork, Delete, Archive leak-guard, and Markdown Export.
 struct SessionInspectorSheetView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String
@@ -14,10 +15,20 @@ struct SessionInspectorSheetView: View {
     @State private var isEditingTitle = false
     @State private var titleDraft: String = ""
     @State private var isSavingTitle = false
+    @FocusState private var isRenameFieldFocused: Bool
 
+    @State private var isPushMuted = false
+    @State private var isUpdatingPushMute = false
+    @State private var pushMuteError: String? = nil
+
+    @State private var isForkingSession = false
+    @State private var isExportingShare = false
     @State private var copiedField: String? = nil
+
     @State private var showArchiveConfirm = false
     @State private var archivePreview: ArchiveLeakGuardSummary? = nil
+    @State private var showDeleteConfirm = false
+    @State private var isDeletingSession = false
     @State private var pendingSharePayload: LazySharePayload? = nil
 
     private var session: SessionSummary? {
@@ -50,7 +61,7 @@ struct SessionInspectorSheetView: View {
         return SessionUsageMetrics(session: s, catalogContextWindowTokens: catalogContextWindow)
     }
 
-    private func buildExportedMarkdown() -> String {
+    private func buildLocalExportedMarkdown() -> String {
         guard let s = session else { return "" }
         return TranscriptExporter.renderMarkdown(
             session: s,
@@ -58,6 +69,56 @@ struct SessionInspectorSheetView: View {
             events: store.activeSessionEvents,
             nodeName: node?.name,
             catalogContextWindowTokens: catalogContextWindow
+        )
+    }
+
+    private func archiveWarningMessage(for preview: ArchiveLeakGuardSummary?) -> String {
+        guard let preview else {
+            return L10n.t(
+                "Archived sessions move out of your active list and can be restored anytime.",
+                "归档后的会话将移出活跃列表，可随时在“已归档”筛选恢复。"
+            )
+        }
+        let hasAnyRisk = preview.hasRisks
+            || preview.pendingApprovalsCount > 0
+            || preview.pendingWakeupsCount > 0
+            || preview.activeDelegationsCount > 0
+            || preview.pendingDecisionsCount > 0
+        guard hasAnyRisk else {
+            return L10n.t(
+                "Archived sessions move out of your active list and can be restored anytime.",
+                "归档后的会话将移出活跃列表，可随时在“已归档”筛选恢复。"
+            )
+        }
+        var parts: [String] = []
+        if preview.pendingApprovalsCount > 0 {
+            parts.append(L10n.t(
+                "\(preview.pendingApprovalsCount) pending approval(s)",
+                "\(preview.pendingApprovalsCount) 个待审批项"
+            ))
+        }
+        if preview.pendingWakeupsCount > 0 {
+            parts.append(L10n.t(
+                "\(preview.pendingWakeupsCount) wakeup(s)",
+                "\(preview.pendingWakeupsCount) 个待唤醒任务"
+            ))
+        }
+        if preview.activeDelegationsCount > 0 {
+            parts.append(L10n.t(
+                "\(preview.activeDelegationsCount) active delegation(s)",
+                "\(preview.activeDelegationsCount) 个活跃委派"
+            ))
+        }
+        if preview.pendingDecisionsCount > 0 {
+            parts.append(L10n.t(
+                "\(preview.pendingDecisionsCount) pending decision(s)",
+                "\(preview.pendingDecisionsCount) 个待决策项"
+            ))
+        }
+        let joined = parts.joined(separator: L10n.t(", ", "、"))
+        return L10n.t(
+            "This session still has \(joined). Archiving will cancel pending wakeups.",
+            "该会话仍有 \(joined)。归档将同时取消待唤醒任务。"
         )
     }
 
@@ -100,22 +161,35 @@ struct SessionInspectorSheetView: View {
                     Button(L10n.t("Archive Session", "确认归档"), role: .destructive) {
                         Haptics.warning()
                         Task {
-                            await store.updateSession(sessionId: s.id, archived: true)
+                            await store.archiveSession(sessionId: s.id, cancelPendingWakeups: true)
                             dismiss()
                         }
                     }
                 }
                 Button(L10n.t("Cancel", "取消"), role: .cancel) {}
             } message: {
-                if let preview = archivePreview, preview.hasRisks {
+                Text(archiveWarningMessage(for: archivePreview))
+            }
+            .alert(
+                L10n.t("Delete Session?", "删除会话？"),
+                isPresented: $showDeleteConfirm
+            ) {
+                Button(L10n.t("Cancel", "取消"), role: .cancel) {}
+                Button(L10n.t("Delete", "确认删除"), role: .destructive) {
+                    guard let s = session, !isDeletingSession else { return }
+                    Haptics.warning()
+                    isDeletingSession = true
+                    Task {
+                        await store.deleteSession(sessionId: s.id)
+                        isDeletingSession = false
+                        dismiss()
+                    }
+                }
+            } message: {
+                if let s = session {
                     Text(L10n.t(
-                        "This session still has \(preview.pendingWakeupsCount) wakeup(s), \(preview.activeDelegationsCount) active delegation(s), and \(preview.pendingDecisionsCount) pending decision(s).",
-                        "该会话仍有 \(preview.pendingWakeupsCount) 个待唤醒任务、\(preview.activeDelegationsCount) 个活跃委派和 \(preview.pendingDecisionsCount) 个待决策项。"
-                    ))
-                } else {
-                    Text(L10n.t(
-                        "Archived sessions move out of your active list and can be restored anytime.",
-                        "归档后的会话将移出活跃列表，可随时在“已归档”筛选恢复。"
+                        "\"\(s.displayTitle)\" and its transcript will be permanently deleted from this Hub.",
+                        "“\(s.displayTitle)”及其会话记录将从 Hub 中永久删除，无法恢复。"
                     ))
                 }
             }
@@ -123,6 +197,9 @@ struct SessionInspectorSheetView: View {
         .presentationDetents([.medium, .large])
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)
+        }
+        .task(id: sessionId) {
+            await loadPushMuteState()
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session-inspector-sheet")
@@ -330,13 +407,15 @@ struct SessionInspectorSheetView: View {
                     }
                 }
 
-                // Generation / Rollover + Turn & Step counts
+                Divider().overlay(NousTheme.hairline)
+
+                // Generation Row (separate from Turns & Steps metrics)
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.caption)
                         .foregroundStyle(NousTheme.inkTertiary)
                         .frame(width: 18)
-                    Text(L10n.t("Generation", "代数 / 轮次"))
+                    Text(L10n.t("Generation", "上下文代数"))
                         .font(.caption)
                         .foregroundStyle(NousTheme.inkSecondary)
                     Spacer(minLength: 8)
@@ -344,26 +423,33 @@ struct SessionInspectorSheetView: View {
                         Text("Gen \(session.generation)")
                             .font(.caption2.monospacedDigit().weight(.semibold))
                             .foregroundStyle(NousTheme.inkPrimary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
                             .background(NousTheme.surfaceSubtle, in: Capsule())
 
                         if let rolled = session.rolledOverTo, !rolled.isEmpty {
                             Text(L10n.t("Rolled Over", "已续接"))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(NousTheme.delegation)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
                                 .background(NousTheme.delegation.opacity(0.13), in: Capsule())
                         }
-
-                        Text(L10n.t(
-                            "\(session.turnCount) turns · \(session.stepCount) steps",
-                            "\(session.turnCount) 轮 · \(session.stepCount) 步"
-                        ))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(NousTheme.inkSecondary)
                     }
+                }
+
+                // Balanced 2-column Turns & Steps metrics layout
+                HStack(spacing: 10) {
+                    sessionMetricTile(
+                        icon: "bubble.left.and.bubble.right",
+                        label: L10n.t("Turns", "对话轮次"),
+                        value: "\(session.turnCount)"
+                    )
+                    sessionMetricTile(
+                        icon: "list.number",
+                        label: L10n.t("Steps", "执行步数"),
+                        value: "\(session.stepCount)"
+                    )
                 }
             }
             .padding(.vertical, 4)
@@ -373,19 +459,46 @@ struct SessionInspectorSheetView: View {
         }
     }
 
+    private func sessionMetricTile(icon: String, label: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundStyle(NousTheme.inkTertiary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(label)
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                Text(value)
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     // MARK: - 3. Quick Session Actions
 
     private func quickActionsSection(session: SessionSummary) -> some View {
         Section(L10n.t("Session Actions", "会话操作")) {
-            // Inline Rename
+            // Inline Rename (auto-focused + onSubmit)
             if isEditingTitle {
                 VStack(alignment: .leading, spacing: 8) {
                     TextField(L10n.t("Session title", "输入会话标题"), text: $titleDraft)
                         .font(.subheadline)
                         .textFieldStyle(.roundedBorder)
+                        .focused($isRenameFieldFocused)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            commitRename(for: session)
+                        }
                         .accessibilityIdentifier("inspector-rename-field")
                     HStack(spacing: 10) {
                         Button(L10n.t("Cancel", "取消")) {
+                            isRenameFieldFocused = false
                             isEditingTitle = false
                         }
                         .font(.caption.weight(.medium))
@@ -395,15 +508,7 @@ struct SessionInspectorSheetView: View {
                         Spacer()
 
                         Button {
-                            let clean = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            Haptics.medium()
-                            isSavingTitle = true
-                            Task {
-                                await store.updateSession(sessionId: session.id, title: clean)
-                                isSavingTitle = false
-                                isEditingTitle = false
-                            }
+                            commitRename(for: session)
                         } label: {
                             Text(L10n.t("Save Title", "保存标题"))
                                 .font(.caption.weight(.semibold))
@@ -423,6 +528,9 @@ struct SessionInspectorSheetView: View {
                     Haptics.light()
                     titleDraft = session.title ?? session.displayTitle
                     isEditingTitle = true
+                    Task { @MainActor in
+                        isRenameFieldFocused = true
+                    }
                 } label: {
                     Label(L10n.t("Rename Session", "重命名会话"), systemImage: "pencil")
                         .foregroundStyle(NousTheme.inkPrimary)
@@ -443,26 +551,109 @@ struct SessionInspectorSheetView: View {
             }
             .accessibilityIdentifier("inspector-pin-button")
 
-            // Native iOS Share Sheet Markdown Export (computed lazily on tap)
-            Button {
-                Haptics.light()
-                let md = buildExportedMarkdown()
-                pendingSharePayload = LazySharePayload(
-                    subject: session.displayTitle,
-                    text: md
-                )
-            } label: {
-                Label(
-                    L10n.t("Share Transcript as Markdown", "分享 Markdown 全文"),
-                    systemImage: "square.and.arrow.up"
-                )
-                .foregroundStyle(NousTheme.accent)
+            // Per-session Push Mute Toggle
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(
+                    isOn: Binding(
+                        get: { isPushMuted },
+                        set: { next in togglePushMute(next) }
+                    )
+                ) {
+                    Label(
+                        L10n.t("Mute Push Notifications", "静音本会话推送"),
+                        systemImage: isPushMuted ? "bell.slash.fill" : "bell"
+                    )
+                    .foregroundStyle(NousTheme.inkPrimary)
+                }
+                .tint(NousTheme.warn)
+                .disabled(isUpdatingPushMute)
+                .accessibilityIdentifier("inspector-mute-push-toggle")
+
+                if let pushMuteError {
+                    Text(pushMuteError)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.danger)
+                }
             }
+
+            // Fork Session
+            Button {
+                guard !isForkingSession else { return }
+                Haptics.medium()
+                isForkingSession = true
+                Task {
+                    let forked = await store.forkSession(sessionId: session.id)
+                    isForkingSession = false
+                    if forked != nil {
+                        Haptics.success()
+                        dismiss()
+                    }
+                }
+            } label: {
+                HStack {
+                    Label(
+                        isForkingSession
+                            ? L10n.t("Forking Session…", "正在分叉会话…")
+                            : L10n.t("Fork Session", "分叉会话"),
+                        systemImage: "arrow.triangle.branch"
+                    )
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    Spacer()
+                    if isForkingSession {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(isForkingSession)
+            .accessibilityIdentifier("inspector-fork-button")
+
+            // Native iOS Share Sheet Markdown Export
+            Button {
+                guard !isExportingShare else { return }
+                Haptics.light()
+                if store.isShowcaseMode {
+                    pendingSharePayload = LazySharePayload(
+                        subject: session.displayTitle,
+                        text: buildLocalExportedMarkdown()
+                    )
+                    return
+                }
+                isExportingShare = true
+                Task {
+                    let md: String
+                    if let remote = try? await store.exportSessionMarkdown(sessionId: session.id, includeRolloverChain: true),
+                       !remote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        md = TranscriptExporter.sanitizeSecrets(remote)
+                    } else {
+                        md = buildLocalExportedMarkdown()
+                    }
+                    isExportingShare = false
+                    pendingSharePayload = LazySharePayload(
+                        subject: session.displayTitle,
+                        text: md
+                    )
+                }
+            } label: {
+                HStack {
+                    Label(
+                        L10n.t("Share Transcript as Markdown", "分享 Markdown 全文"),
+                        systemImage: "square.and.arrow.up"
+                    )
+                    .foregroundStyle(NousTheme.accent)
+                    Spacer()
+                    if isExportingShare {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(isExportingShare)
             .accessibilityIdentifier("inspector-share-markdown-button")
 
             // Copy Transcript Markdown
             Button {
-                copyToClipboard(buildExportedMarkdown(), field: "markdown")
+                copyToClipboard(buildLocalExportedMarkdown(), field: "markdown")
             } label: {
                 Label(
                     copiedField == "markdown"
@@ -494,7 +685,7 @@ struct SessionInspectorSheetView: View {
             }
             .accessibilityIdentifier("inspector-copy-id-button")
 
-            // Archive / Unarchive Session
+            // Archive / Restore Session
             Button(role: session.archived ? nil : .destructive) {
                 Haptics.light()
                 if session.archived {
@@ -513,11 +704,75 @@ struct SessionInspectorSheetView: View {
                 .foregroundStyle(session.archived ? NousTheme.accent : NousTheme.danger)
             }
             .accessibilityIdentifier("inspector-archive-button")
+
+            // Delete Session (destructive with confirmation alert)
+            Button(role: .destructive) {
+                Haptics.warning()
+                showDeleteConfirm = true
+            } label: {
+                HStack {
+                    Label(
+                        L10n.t("Delete Session", "删除会话"),
+                        systemImage: "trash"
+                    )
+                    .foregroundStyle(NousTheme.danger)
+                    Spacer()
+                    if isDeletingSession {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(isDeletingSession)
+            .accessibilityIdentifier("inspector-delete-button")
         }
         .listRowBackground(NousTheme.cardBackground)
     }
 
     // MARK: - Helpers
+
+    private func commitRename(for session: SessionSummary) {
+        let clean = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !isSavingTitle else { return }
+        Haptics.medium()
+        isSavingTitle = true
+        isRenameFieldFocused = false
+        Task {
+            await store.updateSession(sessionId: session.id, title: clean)
+            isSavingTitle = false
+            isEditingTitle = false
+        }
+    }
+
+    private func loadPushMuteState() async {
+        guard !store.isShowcaseMode else { return }
+        if let res = try? await store.fetchPushChannel(), let channel = res.channel {
+            isPushMuted = channel.mutedSessionIds.contains(sessionId)
+        }
+    }
+
+    private func togglePushMute(_ next: Bool) {
+        guard !isUpdatingPushMute else { return }
+        Haptics.selection()
+        let previous = isPushMuted
+        isPushMuted = next
+        pushMuteError = nil
+        if store.isShowcaseMode {
+            return
+        }
+        isUpdatingPushMute = true
+        Task {
+            do {
+                let updated = try await store.muteSessionPush(sessionId: sessionId, muted: next)
+                isPushMuted = updated.mutedSessionIds.contains(sessionId)
+            } catch {
+                Haptics.error()
+                isPushMuted = previous
+                pushMuteError = error.localizedDescription
+            }
+            isUpdatingPushMute = false
+        }
+    }
 
     private func provenanceRow(icon: String, label: String, value: String, monospaced: Bool) -> some View {
         HStack(spacing: 8) {

@@ -66,7 +66,10 @@ export function trimWorkstreamForMobile<T extends { briefMd: string; closureSumm
 // Unified "Needs You" Inbox (L2 approvals + pending decisions + knowledge drafts + browser takeovers + terminal attention + offline nodes + non-dismissed failed jobs)
 export function buildInboxPayload(ctx: HubContext) {
   const nodesById = new Map(ctx.orchestrator.listNodes().map((n) => [n.id, n]));
-  const pendingApprovals = ctx.orchestrator.listPendingApprovals(100);
+  const pendingApprovals = ctx.orchestrator.listPendingApprovals(100).map((a) => ({
+    ...a,
+    expiresAt: a.expiresAt ?? a.createdAt + ctx.approvalTimeoutMs,
+  }));
   const pendingDecisions = ctx.orchestrator
     .listPendingDecisions({ limit: 100 })
     .map((d) => ctx.services.decisions.enrichDecisionRequest(d));
@@ -197,8 +200,16 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
     } catch {
       webBundleId = null;
     }
+    const hubName = ctx.hubDisplayName?.trim() || `Nous (${ctx.profileName})`;
+    const hubFingerprint = ctx.cloudPortAllowed
+      ? (ctx.cloudPort.getStatus().hubFingerprint ?? null)
+      : null;
     return c.json({
       authenticated: true,
+      hubName,
+      profileName: ctx.profileName,
+      hubInstanceId: ctx.hubInstanceId,
+      hubFingerprint,
       webBundleId,
       latestSyncSeq,
       networkBoundary: ctx.networkBoundary,

@@ -6,45 +6,46 @@ import UIKit
 /// Tasteful, zero-noise haptic feedback helper for key control-plane interactions.
 @MainActor
 enum Haptics {
+    #if canImport(UIKit)
+    private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private static let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private static let selectionGenerator = UISelectionFeedbackGenerator()
+    private static let notificationGenerator = UINotificationFeedbackGenerator()
+    #endif
+
     static func light() {
         #if canImport(UIKit)
-        let gen = UIImpactFeedbackGenerator(style: .light)
-        gen.impactOccurred()
+        lightImpact.impactOccurred()
         #endif
     }
 
     static func medium() {
         #if canImport(UIKit)
-        let gen = UIImpactFeedbackGenerator(style: .medium)
-        gen.impactOccurred()
+        mediumImpact.impactOccurred()
         #endif
     }
 
     static func selection() {
         #if canImport(UIKit)
-        let gen = UISelectionFeedbackGenerator()
-        gen.selectionChanged()
+        selectionGenerator.selectionChanged()
         #endif
     }
 
     static func success() {
         #if canImport(UIKit)
-        let gen = UINotificationFeedbackGenerator()
-        gen.notificationOccurred(.success)
+        notificationGenerator.notificationOccurred(.success)
         #endif
     }
 
     static func warning() {
         #if canImport(UIKit)
-        let gen = UINotificationFeedbackGenerator()
-        gen.notificationOccurred(.warning)
+        notificationGenerator.notificationOccurred(.warning)
         #endif
     }
 
     static func error() {
         #if canImport(UIKit)
-        let gen = UINotificationFeedbackGenerator()
-        gen.notificationOccurred(.error)
+        notificationGenerator.notificationOccurred(.error)
         #endif
     }
 }

@@ -1834,6 +1834,9 @@ export class TurnService {
           ...(typeof p.source === "string" ? { source: p.source } : {}),
           ...(p.rawInput !== undefined ? { rawInput: p.rawInput } : {}),
           createdAt: Number(row.created_at),
+          ...(typeof p.expiresAt === "number" && Number.isFinite(p.expiresAt) && p.expiresAt > 0
+            ? { expiresAt: Math.trunc(p.expiresAt) }
+            : {}),
         });
       } catch {
         // ignore malformed json

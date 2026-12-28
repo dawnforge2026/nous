@@ -108,6 +108,46 @@ enum L10n {
         }
     }
 
+    static func effortLevel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "", "default", "auto": return t("Default", "默认")
+        case "minimal": return t("Minimal", "极简")
+        case "low": return t("Low", "低")
+        case "medium": return t("Medium", "中")
+        case "high": return t("High", "高")
+        case "xhigh", "max": return t("Max", "极高")
+        default: return raw
+        }
+    }
+
+    static func approvalDecision(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "allow_once": return t("Allowed Once", "已单次允许")
+        case "allow_session": return t("Allowed for Session", "已本会话允许")
+        case "allow_tree": return t("Allowed for Task Tree", "已任务树允许")
+        case "reject", "rejected", "deny", "denied": return t("Rejected", "已拒绝")
+        case "expired", "timeout": return t("Expired", "已过期")
+        default: return raw
+        }
+    }
+
+    static func subagentStatus(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "running", "working", "in_progress", "pending": return t("Running", "执行中")
+        case "completed", "succeeded", "success", "done", "ok": return t("Completed", "已完成")
+        case "failed", "error", "timeout": return t("Failed", "失败")
+        case "cancelled", "canceled": return t("Cancelled", "已中止")
+        default: return raw
+        }
+    }
+
+    private static let shortDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .short
+        fmt.timeStyle = .none
+        return fmt
+    }()
+
     static func relativeTime(fromMs epochMs: Int64, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String {
         guard epochMs > 0 else { return "" }
         let diffSec = max(0, Int((nowMs - epochMs) / 1000))
@@ -127,9 +167,6 @@ enum L10n {
             return isChinese ? "\(days)天前" : "\(days)d ago"
         }
         let date = Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000)
-        let fmt = DateFormatter()
-        fmt.dateStyle = .short
-        fmt.timeStyle = .none
-        return fmt.string(from: date)
+        return shortDateFormatter.string(from: date)
     }
 }

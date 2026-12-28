@@ -1,6 +1,24 @@
 import NousCore
 import SwiftUI
 
+private enum RootModalSheet: Identifiable {
+    case hubSwitcher
+    case settings
+    case qrScanner(initialInput: String?)
+    case voice(preferredBot: BotSummary?)
+    case sessionInspector(sessionId: String)
+
+    var id: String {
+        switch self {
+        case .hubSwitcher: return "hubSwitcher"
+        case .settings: return "settings"
+        case .qrScanner(let input): return "qrScanner:\(input ?? "")"
+        case .voice(let bot): return "voice:\(bot?.id ?? "any")"
+        case .sessionInspector(let sid): return "sessionInspector:\(sid)"
+        }
+    }
+}
+
 struct RootCockpitView: View {
     @Bindable var store: MultiHubStore
     var notificationManager: MobileNotificationManager
@@ -9,12 +27,8 @@ struct RootCockpitView: View {
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var showHubSwitcher = false
-    @State private var showSettings = false
-    @State private var showQRScanner = false
-    @State private var showVoiceSheet = false
-    @State private var showSessionInspectorRoute = false
-    @State private var voicePreferredBot: BotSummary? = nil
+    @State private var activeSheet: RootModalSheet? = nil
+    @State private var pendingSheetAfterDismiss: RootModalSheet? = nil
     @State private var didApplyInitialModal = false
 
     var body: some View {
@@ -25,11 +39,10 @@ struct RootCockpitView: View {
                 iPadCockpitView(
                     store: store,
                     startConversationAtTop: startConversationAtTop,
-                    onOpenHubSwitcher: { showHubSwitcher = true },
-                    onOpenSettings: { showSettings = true },
+                    onOpenHubSwitcher: { activeSheet = .hubSwitcher },
+                    onOpenSettings: { activeSheet = .settings },
                     onOpenVoice: { bot in
-                        voicePreferredBot = bot
-                        showVoiceSheet = true
+                        activeSheet = .voice(preferredBot: bot)
                     }
                 )
             } else {
@@ -60,10 +73,9 @@ struct RootCockpitView: View {
                     NavigationStack {
                         FleetView(
                             store: store,
-                            onOpenSettings: { showSettings = true },
+                            onOpenSettings: { activeSheet = .settings },
                             onVoiceForBot: { bot in
-                                voicePreferredBot = bot
-                                showVoiceSheet = true
+                                activeSheet = .voice(preferredBot: bot)
                             }
                         )
                         .toolbar { topCockpitToolbar }
@@ -78,73 +90,72 @@ struct RootCockpitView: View {
                 .tint(NousTheme.accent)
             }
 
-            // Global Floating Calm Precision In-App Alert Banner
-            if let alert = notificationManager.activeBanner {
-                InAppAlertBannerView(
-                    alert: alert,
-                    onOpen: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            notificationManager.openAlert(alert, store: store)
+            // Scoped banner overlay container — animations never affect the root TabView hierarchy.
+            VStack(spacing: 0) {
+                if let alert = notificationManager.activeBanner {
+                    InAppAlertBannerView(
+                        alert: alert,
+                        onOpen: {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                notificationManager.openAlert(alert, store: store)
+                            }
+                        },
+                        onDismiss: {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                notificationManager.dismissBanner()
+                            }
                         }
+                    )
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let errorMessage = store.lastErrorMessage, !errorMessage.isEmpty {
+                    ErrorToastBanner(message: errorMessage) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            store.clearError()
+                        }
+                    }
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: notificationManager.activeBanner?.id)
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.lastErrorMessage)
+            .zIndex(60)
+        }
+        .sheet(item: $activeSheet, onDismiss: {
+            if let next = pendingSheetAfterDismiss {
+                pendingSheetAfterDismiss = nil
+                activeSheet = next
+            } else if store.pendingPairingUri != nil {
+                store.pendingPairingUri = nil
+            }
+        }) { sheet in
+            switch sheet {
+            case .hubSwitcher:
+                HubSwitcherSheet(
+                    store: store,
+                    onOpenPair: {
+                        pendingSheetAfterDismiss = .qrScanner(initialInput: store.pendingPairingUri)
+                        activeSheet = nil
                     },
-                    onDismiss: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            notificationManager.dismissBanner()
-                        }
+                    onOpenSettings: {
+                        pendingSheetAfterDismiss = .settings
+                        activeSheet = nil
                     }
                 )
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(60)
-            }
-
-            // Global Floating Calm Precision Error Toast (never silently swallow store.lastErrorMessage)
-            if let errorMessage = store.lastErrorMessage, !errorMessage.isEmpty, notificationManager.activeBanner == nil {
-                ErrorToastBanner(message: errorMessage) {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        store.clearError()
-                    }
-                }
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(50)
-            }
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.lastErrorMessage)
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: notificationManager.activeBanner?.id)
-        .sheet(isPresented: $showHubSwitcher) {
-            HubSwitcherSheet(
-                store: store,
-                onOpenPair: { showQRScanner = true },
-                onOpenSettings: { showSettings = true }
-            )
-        }
-        .sheet(isPresented: $showSettings) {
-            SettingsSheetView(store: store, notificationManager: notificationManager)
-        }
-        .sheet(isPresented: $showQRScanner) {
-            QRScannerSheetView(store: store, initialInput: store.pendingPairingUri)
-        }
-        .sheet(isPresented: Binding(
-            get: { store.pendingPairingUri != nil && !store.hubs.isEmpty && !showQRScanner },
-            set: { if !$0 { store.pendingPairingUri = nil } }
-        )) {
-            QRScannerSheetView(store: store, initialInput: store.pendingPairingUri)
-        }
-        .sheet(isPresented: $showVoiceSheet) {
-            VoiceDispatchOverlay(
-                store: store,
-                preferredBot: voicePreferredBot,
-                autoStartListening: !store.isShowcaseMode,
-                onDismiss: {
-                    showVoiceSheet = false
-                    voicePreferredBot = nil
-                }
-            )
-            .presentationDetents([.medium, .large])
-        }
-        .sheet(isPresented: $showSessionInspectorRoute) {
-            if let sid = store.selectedSessionId {
+            case .settings:
+                SettingsSheetView(store: store, notificationManager: notificationManager)
+            case .qrScanner(let initialInput):
+                QRScannerSheetView(store: store, initialInput: initialInput)
+            case .voice(let preferredBot):
+                VoiceDispatchOverlay(
+                    store: store,
+                    preferredBot: preferredBot,
+                    autoStartListening: !store.isShowcaseMode,
+                    onDismiss: { activeSheet = nil }
+                )
+                .presentationDetents([.medium, .large])
+            case .sessionInspector(let sid):
                 SessionInspectorSheetView(store: store, sessionId: sid)
             }
         }
@@ -158,7 +169,7 @@ struct RootCockpitView: View {
             Button(L10n.t("OK", "确定")) {
                 store.clearRevokedNotice()
                 if !store.hubs.isEmpty {
-                    showSettings = true
+                    activeSheet = .settings
                 }
             }
         } message: {
@@ -166,18 +177,19 @@ struct RootCockpitView: View {
         }
         .onAppear {
             consumePendingVoiceRequestIfNeeded()
+            consumePendingPairingUriIfNeeded()
             guard !didApplyInitialModal, let route = initialModalRoute else { return }
             didApplyInitialModal = true
             switch route {
             case "settings":
-                showSettings = true
+                activeSheet = .settings
             case "pairing":
-                showQRScanner = true
+                activeSheet = .qrScanner(initialInput: store.pendingPairingUri)
             case "voice":
-                showVoiceSheet = true
+                activeSheet = .voice(preferredBot: nil)
             case "sessionInspector":
-                if store.selectedSessionId != nil {
-                    showSessionInspectorRoute = true
+                if let sid = store.selectedSessionId {
+                    activeSheet = .sessionInspector(sessionId: sid)
                 }
             default:
                 break
@@ -186,13 +198,31 @@ struct RootCockpitView: View {
         .onChange(of: store.pendingVoiceSheetRequest) { _, _ in
             consumePendingVoiceRequestIfNeeded()
         }
+        .onChange(of: store.pendingPairingUri) { _, _ in
+            consumePendingPairingUriIfNeeded()
+        }
+    }
+
+    private func presentSheetSafely(_ next: RootModalSheet) {
+        if activeSheet != nil {
+            pendingSheetAfterDismiss = next
+            activeSheet = nil
+        } else {
+            activeSheet = next
+        }
     }
 
     private func consumePendingVoiceRequestIfNeeded() {
         guard let request = store.pendingVoiceSheetRequest else { return }
         store.pendingVoiceSheetRequest = nil
-        voicePreferredBot = store.resolveBot(matching: request.botQuery)
-        showVoiceSheet = true
+        let bot = store.resolveBot(matching: request.botQuery)
+        presentSheetSafely(.voice(preferredBot: bot))
+    }
+
+    private func consumePendingPairingUriIfNeeded() {
+        guard let uri = store.pendingPairingUri, !store.hubs.isEmpty else { return }
+        if case .qrScanner = activeSheet { return }
+        presentSheetSafely(.qrScanner(initialInput: uri))
     }
 
     @ToolbarContentBuilder
@@ -200,12 +230,11 @@ struct RootCockpitView: View {
         ToolbarItem(placement: .principal) {
             Button {
                 Haptics.light()
-                showHubSwitcher = true
+                activeSheet = .hubSwitcher
             } label: {
                 ConnectionBadgeCapsule(
-                    hubName: store.activeHub?.name ?? L10n.t("Pair Hub", "配对 Hub"),
-                    status: store.connectionStatus,
-                    pendingCount: store.snapshot.inbox.actionableCount
+                    hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
+                    status: store.connectionStatus
                 )
             }
             .buttonStyle(.plain)
@@ -215,12 +244,10 @@ struct RootCockpitView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Button {
                 Haptics.light()
-                voicePreferredBot = nil
-                showVoiceSheet = true
+                activeSheet = .voice(preferredBot: nil)
             } label: {
-                Image(systemName: "mic.circle.fill")
-                    .font(.title3)
-                    .symbolRenderingMode(.hierarchical)
+                Image(systemName: "mic")
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(NousTheme.accent)
             }
             .accessibilityLabel(L10n.t("Voice Dispatch", "语音派单"))

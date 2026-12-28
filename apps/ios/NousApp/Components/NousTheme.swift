@@ -31,6 +31,10 @@ enum NousTheme {
     static let primaryButtonFg = Color.white
     /// High-contrast solid Teal fill for prominent confirm/dispatch buttons in BOTH Light & Dark modes.
     static let okButtonBg = adaptive(light: 0x0F766E, dark: 0x0D9488)
+    /// High-contrast solid Amber fill for prominent warning badges/CTAs with white text in BOTH Light & Dark modes.
+    static let warnButtonBg = adaptive(light: 0xB45309, dark: 0xB45309)
+    /// High-contrast solid Violet fill for prominent delegation/relay pills with white text in BOTH Light & Dark modes.
+    static let delegationButtonBg = adaptive(light: 0x7C3AED, dark: 0x6D28D9)
 
     // MARK: - Surfaces & Hairlines
 
@@ -48,8 +52,8 @@ enum NousTheme {
 
     static let inkPrimary = adaptive(light: 0x111827, dark: 0xF3F4F6)
     static let inkSecondary = adaptive(light: 0x4B5563, dark: 0x9CA3AF)
-    static let inkTertiary = adaptive(light: 0x6B7280, dark: 0x6B7280)
-    static let inkMuted = adaptive(light: 0x6B7280, dark: 0x71717A, lightAlpha: 0.78, darkAlpha: 0.85)
+    static let inkTertiary = adaptive(light: 0x6B7280, dark: 0x8B93A1)
+    static let inkMuted = adaptive(light: 0x6B7280, dark: 0x949BA8, lightAlpha: 0.78, darkAlpha: 0.85)
 
     // MARK: - Semantic Status Tokens
 
@@ -70,7 +74,7 @@ enum NousTheme {
 
     static let syntaxKeyword = adaptive(light: 0x7C3AED, dark: 0xC4B5FD)
     static let syntaxString = adaptive(light: 0x0F766E, dark: 0x5EEAD4)
-    static let syntaxComment = adaptive(light: 0x6B7280, dark: 0x6B7280)
+    static let syntaxComment = adaptive(light: 0x6B7280, dark: 0x8B949E)
     static let syntaxNumber = adaptive(light: 0xB45309, dark: 0xFBBF24)
     static let syntaxType = adaptive(light: 0x2563EB, dark: 0x60A5FA)
     static let syntaxProperty = adaptive(light: 0x0369A1, dark: 0x38BDF8)
@@ -147,5 +151,15 @@ extension View {
         border: Color = NousTheme.hairline
     ) -> some View {
         modifier(CalmCardModifier(cornerRadius: cornerRadius, fill: fill, border: border))
+    }
+}
+
+/// Tactile, subtle press feedback for custom plain buttons and interactive cards.
+struct CalmPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
