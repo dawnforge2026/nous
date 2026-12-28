@@ -61,6 +61,12 @@ nous timemachine rollback --session <sessionId> --turn 1 --chat-only --json
   - `no_checkpoint_for_turn` — Session has a worktree, `--ref` was omitted, and no non-superseded `refs/agentos/checkpoints/<sessionId>/turn/<n>` ref exists for that turn (gracefully falls back to chat-only rollback).
 - If a worktree-bound rollback fails because the worktree path is missing/invalid or the node is offline, Hub returns `400` / `503` instead of silently downgrading — retry with `--chat-only` if you only want to roll back conversation history.
 
+# Non-destructive session fork & Fork-to-Race (CoW worktree cloning per lane, zero mutation to source session/worktree)
+nous session fork <sessionId> [--at-turn <n>] [--clone-worktree] [--branch <name>] [--provider <id>] [--model <id>] [--effort low|medium|high|xhigh] --json
+nous session fork-race --session <sessionId> [--at-turn <n>] --target <bot>[:<provider>[:<model>[:<effort>]]] ... [--prompt "<text>"] [--isolation auto_isolated|cow_clone|new_worktree|shared_readonly] [--blind] --json
+nous races diffs <raceId> [--base-ref <ref>] [--mode working_tree|staged|vs_base] --json
+nous races winner <raceId> <laneId> --json
+
 ## Safety Rules
 - Always inspect `nous timemachine diff` or `nous worktree diff` before rolling back workspace files.
 - Rollback cancels active runs (`node.cancel`), retires pending/in-flight turn/approval/checkpoint outbox effects, recomputes `step_count`, increments `generation`, marks superseded post-rollback events, clears `nativeSessionRef` (preserving `continuityBrief` handoff on the next turn), and prunes later `refs/agentos/checkpoints/<sessionId>/turn/*` refs when Git restore runs.

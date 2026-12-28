@@ -7,6 +7,7 @@ import {
   QuickKnowledgeCaptureModal,
   type QuickKnowledgeCapturePrefill,
 } from "./QuickKnowledgeCaptureModal.js";
+import { useParentSessionRaces } from "./race/race-events.js";
 import { SessionPlanBar } from "./SessionPlanBar.js";
 import {
   buildComposerMentionItems,
@@ -206,8 +207,10 @@ function ConversationStageInner({
     [stream.resolveRolloverDividerMeta, stream.delegationChildSessions, segmentById, priorTimelineBySessionId, botById, onOpenInspector],
   );
 
+  const { races: parentRaces } = useParentSessionRaces(hubUrl, session.id);
+
   const sharedTurnProps = useMemo(() => ({
-    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
+    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
     activeStreamSessionId: stream.activeStreamSessionId, flashedTurn: stream.flashedTurn,
     outlineFlashedTurn: stream.outlineFlashedTurn, onToggleBookmark: stream.toggleBookmark,
     editingTurn: actions.editingTurn, setEditingTurn: actions.setEditingTurn,
@@ -229,7 +232,7 @@ function ConversationStageInner({
     onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
     onForkFromTurn: actions.openForkModal, onRollbackAndResend: actions.handleRollbackAndResend,
   }), [
-    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById,
+    hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
     stream.activeStreamSessionId, stream.flashedTurn, stream.outlineFlashedTurn, stream.toggleBookmark, stream.liveAttachesToLastTurn,
     stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
     stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, stream.effectiveLiveStreamRate, actions.editingTurn,

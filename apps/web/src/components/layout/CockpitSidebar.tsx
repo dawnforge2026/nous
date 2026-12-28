@@ -64,6 +64,7 @@ import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
 import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
+import { SidebarRaceGroup } from "../race/SidebarRaceGroup.js";
 
 export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
 
@@ -1108,34 +1109,98 @@ function CockpitSidebarInner({
 
               {visibleRecentChains.length > 0 ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  {visibleRecentChains.map((chain) => {
-                    const sess = chain.latest;
-                    return (
-                      <SidebarSessionRow
-                        key={`recent-${chain.logicalLaneId}`}
-                        chain={chain}
-                        section={sess.workstreamId ? "workstream" : "temp"}
-                        showBotBadge={true}
-                        active={
-                          route.kind === "session" && chain.allIds.includes(route.sessionId)
-                        }
-                        activePrimarySessionId={activeSession?.id ?? null}
-                        isSessionRoute={route.kind === "session"}
-                        botName={botById.get(sess.botId)?.name}
-                        attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
-                        isRenaming={renamingSessionId === sess.id}
-                        renameDraft={renameDraft}
-                        onChangeRenameDraft={onChangeRenameDraft}
-                        onStartRename={onStartRename}
-                        onCancelRename={onCancelRename}
-                        onCommitRename={onCommitRename}
-                        onNavigate={onNavigate}
-                        onTogglePin={onTogglePinSession}
-                        onArchive={onArchiveSession}
-                        onDelete={onDeleteSession}
-                      />
-                    );
-                  })}
+                  {(() => {
+                    // Group sessions sharing the same raceId (>=2 chains) into collapsible SidebarRaceGroups
+                    const chainsByRaceId = new Map<string, FoldedSessionChain<SessionSummary>[]>();
+                    for (const ch of visibleRecentChains) {
+                      const rid = ch.latest.raceId?.trim();
+                      if (rid) {
+                        const arr = chainsByRaceId.get(rid) ?? [];
+                        arr.push(ch);
+                        chainsByRaceId.set(rid, arr);
+                      }
+                    }
+                    const renderedRaceIds = new Set<string>();
+                    return visibleRecentChains.map((chain) => {
+                      const sess = chain.latest;
+                      const rid = sess.raceId?.trim();
+                      const raceGroup = rid ? chainsByRaceId.get(rid) : undefined;
+                      if (rid && raceGroup && raceGroup.length >= 2) {
+                        if (renderedRaceIds.has(rid)) return null;
+                        renderedRaceIds.add(rid);
+                        const escalatedApprovals = raceGroup.reduce((acc, member) => {
+                          const att = resolveChainAttention(member.allIds, attentionBySessionId);
+                          return acc + (att?.approvals ?? 0);
+                        }, 0);
+                        return (
+                          <SidebarRaceGroup
+                            key={`race-group-${rid}`}
+                            raceId={rid}
+                            sessions={raceGroup.map((m) => m.latest)}
+                            activeSessionId={route.kind === "session" ? route.sessionId : null}
+                            escalatedApprovalsCount={escalatedApprovals}
+                            onNavigateSession={(sid) =>
+                              onNavigate({ kind: "session", sessionId: sid }, { sidebarSection: "temp" })
+                            }
+                          >
+                            {raceGroup.map((member) => {
+                              const ms = member.latest;
+                              return (
+                                <SidebarSessionRow
+                                  key={`recent-${member.logicalLaneId}`}
+                                  chain={member}
+                                  section={ms.workstreamId ? "workstream" : "temp"}
+                                  showBotBadge={true}
+                                  active={
+                                    route.kind === "session" && member.allIds.includes(route.sessionId)
+                                  }
+                                  activePrimarySessionId={activeSession?.id ?? null}
+                                  isSessionRoute={route.kind === "session"}
+                                  botName={botById.get(ms.botId)?.name}
+                                  attention={resolveChainAttention(member.allIds, attentionBySessionId)}
+                                  isRenaming={renamingSessionId === ms.id}
+                                  renameDraft={renameDraft}
+                                  onChangeRenameDraft={onChangeRenameDraft}
+                                  onStartRename={onStartRename}
+                                  onCancelRename={onCancelRename}
+                                  onCommitRename={onCommitRename}
+                                  onNavigate={onNavigate}
+                                  onTogglePin={onTogglePinSession}
+                                  onArchive={onArchiveSession}
+                                  onDelete={onDeleteSession}
+                                />
+                              );
+                            })}
+                          </SidebarRaceGroup>
+                        );
+                      }
+                      return (
+                        <SidebarSessionRow
+                          key={`recent-${chain.logicalLaneId}`}
+                          chain={chain}
+                          section={sess.workstreamId ? "workstream" : "temp"}
+                          showBotBadge={true}
+                          active={
+                            route.kind === "session" && chain.allIds.includes(route.sessionId)
+                          }
+                          activePrimarySessionId={activeSession?.id ?? null}
+                          isSessionRoute={route.kind === "session"}
+                          botName={botById.get(sess.botId)?.name}
+                          attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
+                          isRenaming={renamingSessionId === sess.id}
+                          renameDraft={renameDraft}
+                          onChangeRenameDraft={onChangeRenameDraft}
+                          onStartRename={onStartRename}
+                          onCancelRename={onCancelRename}
+                          onCommitRename={onCommitRename}
+                          onNavigate={onNavigate}
+                          onTogglePin={onTogglePinSession}
+                          onArchive={onArchiveSession}
+                          onDelete={onDeleteSession}
+                        />
+                      );
+                    });
+                  })()}
                   {recentChains.length > 12 && (
                     <button
                       type="button"

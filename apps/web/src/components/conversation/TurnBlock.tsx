@@ -23,6 +23,7 @@ import {
   ShieldAlert,
   Sparkles,
   Star,
+  Swords,
   Zap,
 } from "lucide-react";
 import {
@@ -94,6 +95,9 @@ import {
   ToolTimelineGroup,
 } from "./ToolTimelineGroup.js";
 import { sanitizeInternalIds, SubagentSwimlanes } from "./SubagentSwimlanes.js";
+import { RaceSwimlaneCard } from "../race/RaceSwimlaneCard.js";
+import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
+import type { SessionRaceRecord } from "../../lib/api.js";
 
 export function CollapsibleUserMessageBody({
   body,
@@ -359,6 +363,7 @@ export interface ConversationTurnBlockProps {
   botById: Map<string, BotSummary>;
   nodeById: Map<string, NodeSummary>;
   childSessionById: Map<string, SessionSummary>;
+  parentRaces?: SessionRaceRecord[];
   activeStreamSessionId: string;
   flashedTurn: number | null;
   outlineFlashedTurn?: number | null;
@@ -436,6 +441,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.bots !== next.bots ||
     prev.botById !== next.botById ||
     prev.childSessionById !== next.childSessionById ||
+    prev.parentRaces !== next.parentRaces ||
     prev.activeStreamSessionId !== next.activeStreamSessionId ||
     prev.editingTurn !== next.editingTurn ||
     prev.rollbackEditTurnIndex !== next.rollbackEditTurnIndex ||
@@ -535,6 +541,7 @@ function ConversationTurnBlockInner({
   botById,
   nodeById,
   childSessionById,
+  parentRaces = [],
   activeStreamSessionId,
   flashedTurn,
   outlineFlashedTurn = null,
@@ -993,18 +1000,48 @@ function ConversationTurnBlockInner({
             {isCurrentSegment &&
               onForkFromTurn &&
               canForkSessionAtTurn({ session, turnIndex: turn.turnIndex }) && (
-                <button
-                  type="button"
-                  data-testid="fork-from-turn-btn"
-                  className="ui-btn ui-btn-ghost ui-btn-xs"
-                  disabled={forking}
-                  style={{ height: 20, padding: "0 5px", fontSize: 11, color: "#7c3aed" }}
-                  onClick={() => onForkFromTurn(turn.turnIndex)}
-                  title="从此轮无损分叉新会话 (Fork from here — 保留当前会话不变)"
-                >
-                  <GitFork size={11} />
-                  <span>从此分叉</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="fork-from-turn-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={forking}
+                    style={{ height: 20, padding: "0 5px", fontSize: 11, color: "#7c3aed" }}
+                    onClick={() => onForkFromTurn(turn.turnIndex)}
+                    title="从此轮无损分叉新会话 (Fork from here — 保留当前会话不变)"
+                  >
+                    <GitFork size={11} />
+                    <span>从此分叉</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="fork-to-race-turn-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    disabled={forking}
+                    style={{ height: 20, padding: "0 5px", fontSize: 11, color: "var(--accent-primary)" }}
+                    onClick={() =>
+                      dispatchOpenBroadcastModal({
+                        mode: "same_bot",
+                        forkSource: {
+                          sessionId: session.id,
+                          atTurn: turn.turnIndex,
+                          title: session.title,
+                          botId: session.botId,
+                          projectId: session.projectId,
+                          workstreamId: session.workstreamId,
+                          hasGitWorkspace: Boolean(session.worktreePath || session.projectId),
+                          provider: session.provider,
+                          model: session.model,
+                          effort: session.effort,
+                        },
+                      })
+                    }
+                    title="从此轮分叉为多路独立 Worktree 并发竞赛 (Fork-to-Race)"
+                  >
+                    <Swords size={11} />
+                    <span>分叉竞赛</span>
+                  </button>
+                </>
               )}
           </div>
         </div>
@@ -1340,6 +1377,39 @@ function ConversationTurnBlockInner({
               linkContext={linkContext}
             />
           )}
+
+          {/* 2c. Inline Live Multi-Lane Race Cards triggered by this turn (MCP or CLI --parent-session) */}
+          {(() => {
+            if (!isCurrentSegment || parentRaces.length === 0) return null;
+            const turnRaceIds = new Set<string>();
+            for (const ev of turnEvents) {
+              const raw = JSON.stringify(ev.payload ?? {});
+              const matches = raw.match(/\brace_[a-zA-Z0-9_-]{6,32}\b/g);
+              if (matches) {
+                for (const m of matches) turnRaceIds.add(m);
+              }
+            }
+            const isLatestTurn = lastTurnIndex !== null && turn.turnIndex === lastTurnIndex;
+            const matchedRaces = parentRaces.filter((r) => {
+              if (turnRaceIds.has(r.id)) return true;
+              if (isLatestTurn && r.createdAt >= (turn.userEvent?.createdAt ?? 0) - 5_000) {
+                return true;
+              }
+              return false;
+            });
+            if (matchedRaces.length === 0) return null;
+            return (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {matchedRaces.map((race) => (
+                  <RaceSwimlaneCard
+                    key={race.id}
+                    race={race}
+                    onOpenSession={onOpenSession}
+                  />
+                ))}
+              </div>
+            );
+          })()}
 
           {/* 3. Compact 2-Column Delegation Cards (hides raw internal IDs & 0 tokens) */}
           {turn.delegations.length > 0 && (
@@ -1917,18 +1987,48 @@ function ConversationTurnBlockInner({
                 {isCurrentSegment &&
                   onForkFromTurn &&
                   canForkSessionAtTurn({ session, turnIndex: turn.turnIndex }) && (
-                    <button
-                      type="button"
-                      data-testid="assistant-fork-from-turn-btn"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={forking}
-                      style={{ color: "#7c3aed" }}
-                      onClick={() => onForkFromTurn(turn.turnIndex)}
-                      title="从此轮无损分叉新会话 (Fork from here — 保留原会话不受影响)"
-                    >
-                      <GitFork size={11} />
-                      <span>从此分叉</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="assistant-fork-from-turn-btn"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        disabled={forking}
+                        style={{ color: "#7c3aed" }}
+                        onClick={() => onForkFromTurn(turn.turnIndex)}
+                        title="从此轮无损分叉新会话 (Fork from here — 保留原会话不受影响)"
+                      >
+                        <GitFork size={11} />
+                        <span>从此分叉</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="assistant-fork-to-race-turn-btn"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        disabled={forking}
+                        style={{ color: "var(--accent-primary)" }}
+                        onClick={() =>
+                          dispatchOpenBroadcastModal({
+                            mode: "same_bot",
+                            forkSource: {
+                              sessionId: session.id,
+                              atTurn: turn.turnIndex,
+                              title: session.title,
+                              botId: session.botId,
+                              projectId: session.projectId,
+                              workstreamId: session.workstreamId,
+                              hasGitWorkspace: Boolean(session.worktreePath || session.projectId),
+                              provider: session.provider,
+                              model: session.model,
+                              effort: session.effort,
+                            },
+                          })
+                        }
+                        title="从此轮分叉为多路并发竞赛 (Fork-to-Race)"
+                      >
+                        <Swords size={11} />
+                        <span>分叉竞赛</span>
+                      </button>
+                    </>
                   )}
 
                 {turn.usage && (() => {
