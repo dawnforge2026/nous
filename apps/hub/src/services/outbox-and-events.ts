@@ -1448,7 +1448,9 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         );
       }
 
-      const botTarget = this.ctx.services.knowledge.botKnowledgeTarget(bot);
+      const botTarget = sess
+        ? this.ctx.services.knowledge.resolveSessionBotTarget(sess.id)
+        : this.ctx.services.knowledge.botKnowledgeTarget(bot);
       let knowledgeSnapshot: {
         soulMd: string;
         invariantsMd: string;

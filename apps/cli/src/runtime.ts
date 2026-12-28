@@ -80,6 +80,8 @@ export async function startHubRuntime(opts: StartHubRuntimeOptions = {}) {
     artifactDir: profileCfg?.paths.artifactDir,
     knowledgeDir: profileCfg?.paths.knowledgeDir,
     externalSkillDirs: profileCfg?.knowledge.externalSkillDirs,
+    memoryQuotas: profileCfg?.knowledge.memory?.quotas,
+    memoryEnabled: profileCfg?.knowledge.memory?.enabled,
     nonOwnerMode: profileCfg?.channels.nonOwnerMode,
     channelRoutes: profileCfg?.channels.routes,
     mcpServers: profileCfg?.hub.mcpServers,

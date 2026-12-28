@@ -119,6 +119,7 @@ import {
 } from "./services/federation.js";
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
+import { MemoryService } from "./services/memory-service.js";
 import {
   APNS_JWT_CACHE_TTL_MS,
   APNS_PRODUCTION_BASE_URL,
@@ -223,6 +224,7 @@ export {
   isWildcardBindHost,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
+  MemoryService,
   MobilePushService,
   NodeHttp2ApnsProvider,
   NodeNotConnectedError,
@@ -522,6 +524,8 @@ export class HubServer {
     }
     this.knowledge = new KnowledgeRegistry(resolvedKnowledgeDir, {
       externalSkillDirs: opts.externalSkillDirs,
+      ...(opts.memoryQuotas ? { memoryQuotas: opts.memoryQuotas } : {}),
+      ...(opts.memoryEnabled !== undefined ? { memoryEnabled: opts.memoryEnabled } : {}),
     });
 
     this.hooks = new HubHookRegistry(this.orchestrator, {
@@ -876,6 +880,7 @@ export class HubServer {
     services.browser = new BrowserService(this.ctx);
     services.decisions = new DecisionService(this.ctx);
     services.knowledge = new KnowledgeService(this.ctx);
+    services.memory = new MemoryService(this.ctx);
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
@@ -898,7 +903,7 @@ export class HubServer {
       this.internalRelayDispatchSecret,
     );
 
-    // Register all 45 built-in MCP tools, outbox handlers, and event bridges
+    // Register all 49 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);
     services.outboxAndEvents.registerOutboxHandlers();
     this.unsubscribeBus = services.outboxAndEvents.wireDurableEventListeners();

@@ -8,7 +8,12 @@ import {
 } from "./cloud-port.js";
 import { DesktopCuaPolicySchema, normalizeDesktopCuaAppId } from "./desktop-cua.js";
 import { FederationHttpUrlSchema, isSafeFederationHttpUrl } from "./federation.js";
-import { McpServerConfigSchema } from "./knowledge.js";
+import {
+  DEFAULT_MEMORY_CONSOLIDATOR_CONFIG,
+  DEFAULT_MEMORY_QUOTAS,
+  McpServerConfigSchema,
+  MemoryConfigSchema,
+} from "./knowledge.js";
 import { AcpPermissionPolicySchema, ApprovalRulesConfigSchema } from "./policy.js";
 
 export const ProfileNameSchema = z
@@ -192,8 +197,20 @@ export const NousProfileConfigSchema = z.object({
   knowledge: z
     .object({
       externalSkillDirs: z.array(z.string().min(1)).default([]),
+      memory: MemoryConfigSchema.default(() => ({
+        enabled: true,
+        quotas: { ...DEFAULT_MEMORY_QUOTAS },
+        consolidator: { ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG },
+      })),
     })
-    .default({ externalSkillDirs: [] }),
+    .default(() => ({
+      externalSkillDirs: [],
+      memory: {
+        enabled: true,
+        quotas: { ...DEFAULT_MEMORY_QUOTAS },
+        consolidator: { ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG },
+      },
+    })),
   deployment: z.object({
     linuxUserUnit: z.string().min(1),
     macosLaunchAgentLabel: z.string().min(1),

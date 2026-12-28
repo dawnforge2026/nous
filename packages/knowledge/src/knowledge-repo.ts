@@ -31,11 +31,16 @@ import {
   type KnowledgeFileWriteResult,
   type KnowledgeHistoryEntry,
   type KnowledgeInvalidSkillDiagnostic,
+  type KnowledgeMemoryDiagnostics,
   type KnowledgeRevertResult,
   type KnowledgeShadowedSkillDiagnostic,
   type KnowledgeStaleInvariantDiagnostic,
   type KnowledgeTreeResponse,
   type KnowledgeVerifyInvariantResult,
+  type MemoryCardDetail,
+  type MemoryCardRecord,
+  type MemoryQuotasConfig,
+  type MemoryQuotasSnapshot,
   type PermissionLevel,
   type PromptTemplate,
   type PromptTemplateScope,
@@ -76,6 +81,16 @@ import {
   parsePromptTemplateMarkdown,
   serializePromptTemplateMarkdown,
 } from "./templates.js";
+import {
+  MemoryStore,
+  toProjectSlug,
+  type MemoryCardDeleteParams,
+  type MemoryCardListFilter,
+  type MemoryCardLocation,
+  type MemoryCardUpsertParams,
+  type MemoryDeleteResult,
+  type MemoryUpsertResult,
+} from "./memory-store.js";
 
 const GIT_NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
 
@@ -165,6 +180,9 @@ export interface BotKnowledgeTarget {
   homeDir?: string;
   enabledSkills?: string[];
   skillPacks?: string[];
+  projectId?: string;
+  projectSlug?: string;
+  projectName?: string;
 }
 
 export interface ParsedBotBlueprint {
@@ -250,6 +268,7 @@ export interface CompiledKnowledgeContext {
   invariantsMd: string;
   invariants: InvariantEntry[];
   skillIndex: SkillIndexEntry[];
+  memoryIndex?: MemoryCardRecord[];
   systemPromptSection: string;
   byteSize: number;
   truncated: boolean;
@@ -265,6 +284,10 @@ export interface KnowledgeRegistryOptions {
   defaultExternalSkillsDir?: string;
   /** Soft byte budget for `compileTurnContext().systemPromptSection` (default 32 KB). */
   maxTurnContextBytes?: number;
+  /** Optional L4 bounded memory quotas override. */
+  memoryQuotas?: Partial<MemoryQuotasConfig>;
+  /** Enable L4 active memory index injection into `compileTurnContext` (default true). */
+  memoryEnabled?: boolean;
 }
 
 const SAFE_BOT_SLUG_RE = SKILL_SLUG_REGEX;
@@ -376,10 +399,12 @@ export function parseBotBlueprintDraft(draft: SkillDraft): ParsedBotBlueprint {
  */
 export class KnowledgeRegistry {
   public readonly rootDir: string;
+  public readonly memory: MemoryStore;
   private readonly externalSkillDirs: string[];
   private readonly includeDefaultExternalSkills: boolean;
   private readonly defaultExternalSkillsDir?: string;
   private readonly maxTurnContextBytes: number;
+  private readonly memoryEnabled: boolean;
 
   constructor(rootDir: string, opts: KnowledgeRegistryOptions = {}) {
     this.rootDir = resolve(rootDir);
@@ -392,6 +417,62 @@ export class KnowledgeRegistry {
       1024,
       opts.maxTurnContextBytes ?? DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES,
     );
+    this.memoryEnabled = opts.memoryEnabled ?? true;
+    this.memory = new MemoryStore(this.rootDir, {
+      quotas: opts.memoryQuotas,
+    });
+  }
+
+  public listMemoryCards(filter?: MemoryCardListFilter): MemoryCardDetail[] {
+    return this.memory.listCards(filter);
+  }
+
+  public readMemoryCard(
+    loc: MemoryCardLocation,
+    opts?: { now?: Date; staleDays?: number },
+  ): MemoryCardDetail | null {
+    return this.memory.readCard(loc, opts);
+  }
+
+  public upsertMemoryCard(params: MemoryCardUpsertParams): Promise<MemoryUpsertResult> {
+    return this.memory.upsertCard(params);
+  }
+
+  public deleteMemoryCard(params: MemoryCardDeleteParams): Promise<MemoryDeleteResult> {
+    return this.memory.deleteCard(params);
+  }
+
+  public getMemoryQuotas(): MemoryQuotasSnapshot {
+    return this.memory.getQuotas();
+  }
+
+  public diagnoseMemory(opts?: {
+    now?: Date;
+    staleDays?: number;
+    quotaWarningRatio?: number;
+  }): KnowledgeMemoryDiagnostics {
+    return this.memory.diagnose(opts);
+  }
+
+  private resolveTargetMemorySlugs(target?: BotKnowledgeTarget): {
+    botSlug: string | null;
+    projectSlug: string | null;
+  } {
+    const botSlug = target?.slug
+      ? assertSafeBotSlug(target.slug)
+      : target?.name
+        ? toBotSlug(target.name)
+        : target?.botId
+          ? toBotSlug(target.botId)
+          : null;
+    const projectSlug = target?.projectSlug?.trim()
+      ? target.projectSlug.trim()
+      : target?.projectName?.trim()
+        ? toProjectSlug(target.projectName)
+        : target?.projectId?.trim()
+          ? toProjectSlug(target.projectId)
+          : null;
+    return { botSlug, projectSlug };
   }
 
   /**
@@ -1006,7 +1087,18 @@ export class KnowledgeRegistry {
       }
     }
 
-    const systemPromptSection = `${headerBlock}\n${bodyLines.join("\n")}`;
+    let systemPromptSection = `${headerBlock}\n${bodyLines.join("\n")}`;
+
+    let memoryIndex: MemoryCardRecord[] | undefined;
+    if (this.memoryEnabled) {
+      const memSlugs = this.resolveTargetMemorySlugs(target);
+      const l4 = this.memory.compileL4IndexSection(memSlugs);
+      if (l4.section) {
+        systemPromptSection = `${systemPromptSection}\n\n${l4.section}`;
+        memoryIndex = l4.cards;
+      }
+    }
+
     const byteSize = Buffer.byteLength(systemPromptSection, "utf-8");
     if (byteSize > maxBytes && !truncated) {
       warnings.push(
@@ -1019,6 +1111,7 @@ export class KnowledgeRegistry {
       invariantsMd,
       invariants,
       skillIndex,
+      ...(memoryIndex ? { memoryIndex } : {}),
       systemPromptSection,
       byteSize,
       truncated,
@@ -1217,6 +1310,46 @@ export class KnowledgeRegistry {
         description: inv.rule,
         body: inv.rule,
       });
+    }
+
+    if (this.memoryEnabled) {
+      const memSlugs = this.resolveTargetMemorySlugs(target);
+      const memoryCards: MemoryCardDetail[] = [];
+      if (memSlugs.botSlug) {
+        memoryCards.push(
+          ...this.memory.listCards({
+            scope: "bot",
+            botSlug: memSlugs.botSlug,
+            includeExpired: false,
+          }),
+        );
+      }
+      if (memSlugs.projectSlug) {
+        memoryCards.push(
+          ...this.memory.listCards({
+            scope: "project",
+            projectSlug: memSlugs.projectSlug,
+            includeExpired: false,
+          }),
+        );
+      }
+      memoryCards.push(
+        ...this.memory.listCards({
+          scope: "global",
+          includeExpired: false,
+        }),
+      );
+      for (const card of memoryCards) {
+        docs.push({
+          kind: "memory",
+          name: `${card.category}/${card.key}`,
+          source: card.scope,
+          path: card.relativePath,
+          description: card.summary,
+          headings: card.content ? extractMarkdownHeadings(card.content) : [],
+          body: card.content,
+        });
+      }
     }
 
     return runBilingualKnowledgeSearch(query, docs, opts);
@@ -1779,6 +1912,7 @@ export class KnowledgeRegistry {
     const healthy =
       invalidSkills.length === 0 && shadowedSkills.length === 0 && staleInvariants.length === 0;
     const checkedAt = nowDate.getTime();
+    const memoryDiagnostics = this.memory.diagnose({ now: nowDate });
 
     return {
       invalidSkills,
@@ -1798,6 +1932,7 @@ export class KnowledgeRegistry {
       },
       warnings,
       invariantsBudgetWarnings,
+      memoryDiagnostics,
     };
   }
 
