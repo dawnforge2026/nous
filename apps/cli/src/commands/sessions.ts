@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { Command } from "commander";
+import type { SessionBroadcastResponse } from "@nous/protocol";
 import {
   parseBoundedIntOption,
   parseNonNegativeIntOption,
@@ -179,6 +180,63 @@ export function registerSessionCommands(ctx: CliContext): void {
         await hubApi(`/api/v1/sessions/${encodeURIComponent(opts.session)}`, { method: "DELETE" }),
         g.json,
       );
+    });
+  sessCmd
+    .command("broadcast")
+    .description("Broadcast the same prompt concurrently to 2..6 Bots in independent sessions")
+    .requiredOption("--bots <id1,id2,...>", "Comma-separated list of 2..6 unique Bot IDs or names")
+    .requiredOption("--prompt <text>", "Prompt text to send concurrently to all selected Bots")
+    .option("--title <title>", "Optional shared base title for the created sessions")
+    .option("--workstream <workstreamId>", "Optional Workstream ID to bind created sessions to")
+    .option("--project <projectId>", "Optional Project ID to bind created sessions to")
+    .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach to every broadcast turn")
+    .option("--request-id <id>", "Optional Idempotency-Key header for safe retries")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const botIds = splitCsv(opts.bots) ?? [];
+      if (botIds.length < 2 || botIds.length > 6) {
+        throw new Error(
+          `Invalid --bots "${opts.bots}": expected 2..6 comma-separated unique Bot IDs (got ${botIds.length}).`,
+        );
+      }
+      const prompt = String(opts.prompt ?? "").trim();
+      if (!prompt) {
+        throw new Error("--prompt must be a non-empty string.");
+      }
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
+      const result = (await hubApi("/api/v1/sessions/broadcast", {
+        method: "POST",
+        headers: opts.requestId
+          ? { "idempotency-key": String(opts.requestId), "x-caller-id": "cli" }
+          : { "x-caller-id": "cli" },
+        body: JSON.stringify({
+          botIds,
+          prompt,
+          ...(opts.title ? { title: String(opts.title).trim() } : {}),
+          ...(opts.workstream ? { workstreamId: String(opts.workstream).trim() } : {}),
+          ...(opts.project ? { projectId: String(opts.project).trim() } : {}),
+          ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+        }),
+      })) as SessionBroadcastResponse;
+
+      if (g.json) {
+        printOut(result, true);
+        return;
+      }
+
+      const lines = [
+        `Broadcast ${result.broadcastId}: created ${result.created.length} session(s), ${result.errors.length} error(s)`,
+        ...result.created.map(
+          (item) =>
+            `  ✓ ${item.botName} (${item.botId}) -> session=${item.sessionId} run=${item.runId} status=${item.status}`,
+        ),
+        ...result.errors.map(
+          (err) => `  ✗ ${err.botName ?? err.botId} (${err.botId}): ${err.error}`,
+        ),
+      ];
+      printOut(lines.join("\n"), false);
     });
   sessCmd
     .command("send")

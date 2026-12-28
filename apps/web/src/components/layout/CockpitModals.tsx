@@ -28,6 +28,10 @@ import {
   CreateProjectDialog,
   CreateWorkstreamDialog,
 } from "../CreateEntityModals.js";
+import {
+  MultiBotBroadcastModal,
+  OPEN_BROADCAST_MODAL_EVENT,
+} from "../MultiBotBroadcastModal.js";
 
 export interface CockpitModalsProps {
   hubUrl: string;
@@ -102,6 +106,14 @@ function CockpitModalsInner({
   onRefreshWorkstreams,
 }: CockpitModalsProps) {
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
+  const [broadcastOpen, setBroadcastOpen] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const onOpenBroadcast = () => setBroadcastOpen(true);
+    window.addEventListener(OPEN_BROADCAST_MODAL_EVENT, onOpenBroadcast);
+    return () => window.removeEventListener(OPEN_BROADCAST_MODAL_EVENT, onOpenBroadcast);
+  }, []);
 
   useEffect(() => {
     if (!isTauriDesktop()) return;
@@ -292,6 +304,17 @@ function CockpitModalsInner({
           void onRefreshWorkstreams();
           void onNavigateGuarded({ kind: "workstream", workstreamId: ws.id });
         }}
+      />
+      <MultiBotBroadcastModal
+        open={broadcastOpen}
+        onOpenChange={setBroadcastOpen}
+        hubUrl={hubUrl}
+        bots={bots}
+        nodes={nodes}
+        workstreams={workstreams}
+        onNavigateGuarded={onNavigateGuarded}
+        onRefreshSessions={onRefreshSessions}
+        onRefreshWorkstreams={onRefreshWorkstreams}
       />
     </>
   );

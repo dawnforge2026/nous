@@ -3500,6 +3500,64 @@ export async function resetProviderCircuit(
   });
 }
 
+export interface SessionBroadcastModelOverride {
+  provider?: string;
+  model?: string;
+  effort?: "low" | "medium" | "high" | "xhigh";
+}
+
+export interface SessionBroadcastRequestPayload {
+  botIds: string[];
+  prompt: string;
+  title?: string;
+  workstreamId?: string;
+  projectId?: string;
+  artifacts?: Array<UploadedArtifactRef | { artifactId: string; filename?: string }>;
+  modelOverrides?: Record<string, SessionBroadcastModelOverride>;
+  permissionLevel?: "L0" | "L1" | "L2";
+}
+
+export interface SessionBroadcastCreatedItem {
+  botId: string;
+  botName: string;
+  sessionId: string;
+  runId: string;
+  jobId: string;
+  status: string;
+  title?: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface SessionBroadcastErrorItem {
+  botId: string;
+  botName?: string;
+  sessionId?: string;
+  error: string;
+  code?: string;
+}
+
+export interface SessionBroadcastResponse {
+  broadcastId: string;
+  created: SessionBroadcastCreatedItem[];
+  errors: SessionBroadcastErrorItem[];
+}
+
+export async function broadcastSessions(
+  hubUrl: string,
+  payload: SessionBroadcastRequestPayload,
+  opts?: { idempotencyKey?: string },
+): Promise<SessionBroadcastResponse> {
+  return await hubFetch<SessionBroadcastResponse>(hubUrl, "/api/v1/sessions/broadcast", {
+    method: "POST",
+    headers: {
+      "x-caller-id": "web",
+      ...(opts?.idempotencyKey ? { "idempotency-key": opts.idempotencyKey } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function forkSession(
   hubUrl: string,
   sessionId: string,

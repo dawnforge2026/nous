@@ -50,6 +50,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous session list [--active|--archived] --json\` / \`nous session get --session <sessionId> --json\` / \`nous session rollover-chain <sessionId> --json\` / \`nous session create --bot <botId> [--title "<title>"] [--workstream <workstreamId>] [--stage <tag>] [--context-mode standard|minimal] --json\`
 - \`nous session update --session <sessionId> [--title "<title>"] [--archive|--unarchive] [--pin|--unpin] [--workstream <workstreamId|clear> [--include-subtree]] [--stage <tag|clear>] [--context-mode standard|minimal] --json\` / \`nous session delete --session <sessionId> --json\`
 - \`nous session send --session <sessionId> [--cwd <absPath>] --prompt "<text>" [--artifact <artId...>] [--acp-policy <policy>] [--allow-new-root] --request-id <id> --json\`
+- \`nous session broadcast --bots <id1,id2,...> --prompt "<text>" [--title "<title>"] [--workstream <workstreamId>] [--project <projectId>] [--artifact <artId...>] [--request-id <id>] --json\` — Fan out the same prompt concurrently to 2..6 Bots in independent sessions for parallel comparison.
 - \`nous session steer --session <sessionId> [--text "<instruction>"] [--artifact <artId...>] --json\`
 - \`nous session events --session <sessionId> [--tail <n>] [--after-seq <n>] [--before-seq <n>] [--limit <n>] [--include-superseded] --json\`
 - \`nous session switch-model --session <sessionId> --model <model> [--provider <provider>] [--effort low|medium|high|xhigh] --json\`
