@@ -1714,6 +1714,7 @@ export interface ObservatoryOverview {
     cacheHitRatio: number;
     uncachedInput?: number;
     weightedCostUnits?: number;
+    estimatedCostUsd?: number | null;
   };
   sessions: { total: number; byStatus: Record<string, number> };
   jobs: { total: number; byState: Record<string, number> };
@@ -4651,6 +4652,254 @@ export async function fetchFederationDelegations(
   );
 }
 
+// =========================================================================
+// Proactive AgentOps: USD Cost Budgets, Session Export & Delegation Batches
+// =========================================================================
+
+export type CostBudgetScopeType = "global" | "bot" | "workstream";
+export type CostBudgetWindow = "daily" | "monthly";
+export type CostBudgetAction = "warn" | "escalate_l2" | "block";
+
+export interface CostBudgetRecord {
+  id: string;
+  scopeType: CostBudgetScopeType;
+  scopeId: string | null;
+  window: CostBudgetWindow;
+  softWarnUsd: number | null;
+  hardLimitUsd: number | null;
+  action: CostBudgetAction;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CostBudgetStatusItem extends CostBudgetRecord {
+  scopeLabel?: string | null;
+  currentSpendUsd: number;
+  windowStartAt: number;
+  windowEndAt: number;
+  softWarnReached: boolean;
+  hardLimitReached: boolean;
+  utilizationPct: number | null;
+}
+
+export interface CostBudgetStatusResponse {
+  generatedAt: number;
+  totalDailySpendUsd: number;
+  totalMonthlySpendUsd: number;
+  budgets: CostBudgetStatusItem[];
+}
+
+export async function fetchCostBudgetsStatus(
+  hubUrl: string,
+  opts?: { signal?: AbortSignal },
+): Promise<CostBudgetStatusResponse> {
+  return await hubFetch<CostBudgetStatusResponse>(
+    hubUrl,
+    "/api/v1/budgets/status",
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function createCostBudget(
+  hubUrl: string,
+  input: {
+    scopeType: CostBudgetScopeType;
+    scopeId?: string | null;
+    window: CostBudgetWindow;
+    softWarnUsd?: number | null;
+    hardLimitUsd?: number | null;
+    action?: CostBudgetAction;
+    enabled?: boolean;
+  },
+): Promise<{ budget: CostBudgetRecord }> {
+  return await hubFetch<{ budget: CostBudgetRecord }>(hubUrl, "/api/v1/budgets", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateCostBudget(
+  hubUrl: string,
+  budgetId: string,
+  patch: {
+    window?: CostBudgetWindow;
+    softWarnUsd?: number | null;
+    hardLimitUsd?: number | null;
+    action?: CostBudgetAction;
+    enabled?: boolean;
+  },
+): Promise<{ budget: CostBudgetRecord }> {
+  return await hubFetch<{ budget: CostBudgetRecord }>(
+    hubUrl,
+    `/api/v1/budgets/${encodeURIComponent(budgetId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteCostBudget(
+  hubUrl: string,
+  budgetId: string,
+): Promise<{ deleted: boolean }> {
+  return await hubFetch<{ deleted: boolean }>(
+    hubUrl,
+    `/api/v1/budgets/${encodeURIComponent(budgetId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export type SessionExportFormat = "markdown" | "jsonl" | "trace_bundle";
+
+export function buildSessionExportUrl(
+  hubUrl: string,
+  sessionId: string,
+  format: SessionExportFormat,
+  includeRolloverChain = true,
+): string {
+  const qs = new URLSearchParams({
+    format,
+    includeRolloverChain: includeRolloverChain ? "true" : "false",
+  });
+  return `${hubUrl.replace(/\/+$/, "")}/api/v1/sessions/${encodeURIComponent(sessionId)}/export?${qs.toString()}`;
+}
+
+export async function exportSessionToDownload(
+  hubUrl: string,
+  sessionId: string,
+  format: SessionExportFormat,
+  includeRolloverChain = true,
+): Promise<{ filename: string; bytes: number }> {
+  const url = buildSessionExportUrl(hubUrl, sessionId, format, includeRolloverChain);
+  const token = getHubApiToken();
+  const res = await fetch(url, {
+    credentials: "include",
+    headers: token ? { authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `导出会话失败 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const ext = format === "jsonl" ? "jsonl" : format === "trace_bundle" ? "json" : "md";
+  const disp = res.headers.get("content-disposition") ?? "";
+  const match = /filename="([^"]+)"/i.exec(disp);
+  const filename = match?.[1] ?? `nous-session-${sessionId}.${ext}`;
+  if (typeof window !== "undefined" && typeof document !== "undefined") {
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.download = filename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5_000);
+  }
+  return { filename, bytes: blob.size };
+}
+
+export interface ChildReportMeta {
+  branchName?: string | null;
+  checkpointOid?: string | null;
+  filesChangedCount?: number | null;
+  artifactIds?: string[];
+  docSlugsWritten?: string[];
+  tokensUsed?: number | null;
+  durationMs?: number | null;
+}
+
+export interface DelegationBatchChildStatus {
+  sessionId: string;
+  botId: string | null;
+  botName: string;
+  status: string;
+  derivedState: string;
+  completed: boolean;
+  stepCount: number;
+  totalTokens: number;
+  branchName: string | null;
+  lastActivityAt: number | null;
+  reportStatus?: string | null;
+  meta?: ChildReportMeta | null;
+}
+
+export interface DelegationBatchView {
+  id: string;
+  parentSessionId: string;
+  workstreamId: string | null;
+  wakePolicy: "immediate" | "wait_all" | "wait_all_or_error";
+  status: "open" | "flushed" | "cancelled";
+  expectedCount: number;
+  completedCount: number;
+  expectedSessions: string[];
+  completedSessions: string[];
+  children: DelegationBatchChildStatus[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export async function fetchSessionDelegationBatches(
+  hubUrl: string,
+  sessionId: string,
+  opts?: { includeTree?: boolean; status?: "open" | "flushed" | "cancelled" | "all"; signal?: AbortSignal },
+): Promise<{ batches: DelegationBatchView[] }> {
+  const qs = new URLSearchParams();
+  if (opts?.includeTree) qs.set("includeTree", "true");
+  if (opts?.status) qs.set("status", opts.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ batches: DelegationBatchView[] }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/delegation-batches${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchWorkstreamDelegationBatches(
+  hubUrl: string,
+  workstreamId: string,
+  opts?: { status?: "open" | "flushed" | "cancelled" | "all"; signal?: AbortSignal },
+): Promise<{ batches: DelegationBatchView[] }> {
+  const qs = new URLSearchParams();
+  if (opts?.status) qs.set("status", opts.status);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return await hubFetch<{ batches: DelegationBatchView[] }>(
+    hubUrl,
+    `/api/v1/workstreams/${encodeURIComponent(workstreamId)}/delegation-batches${suffix}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function flushDelegationBatch(
+  hubUrl: string,
+  batchId: string,
+): Promise<{ ok: true; batch: DelegationBatchView; woken: boolean; remainingSessions: string[] }> {
+  return await hubFetch<{
+    ok: true;
+    batch: DelegationBatchView;
+    woken: boolean;
+    remainingSessions: string[];
+  }>(hubUrl, `/api/v1/delegation-batches/${encodeURIComponent(batchId)}/flush`, {
+    method: "POST",
+  });
+}
+
+export async function cancelDelegationBatch(
+  hubUrl: string,
+  batchId: string,
+  reason?: string,
+): Promise<{ ok: true; batch: DelegationBatchView; cancelledSessionIds: string[] }> {
+  return await hubFetch<{
+    ok: true;
+    batch: DelegationBatchView;
+    cancelledSessionIds: string[];
+  }>(hubUrl, `/api/v1/delegation-batches/${encodeURIComponent(batchId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+}
 
 
 

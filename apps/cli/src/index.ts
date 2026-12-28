@@ -12,6 +12,7 @@ import {
 import { CLI_VERSION } from "./skills-doc.js";
 import { registerBotsCommands } from "./commands/bots.js";
 import { registerBrowserCommands } from "./commands/browser.js";
+import { registerBudgetCommands } from "./commands/budgets.js";
 import { registerCompletionCommand } from "./commands/completion.js";
 import { registerComputerCommands } from "./commands/computer.js";
 import { registerCronOpsCommands } from "./commands/cron-ops.js";
@@ -208,6 +209,7 @@ export function buildCli(): Command {
   registerProjectWorkstreamCommands(ctx);
   registerDraftsCommand(ctx);
   registerCronOpsCommands(ctx);
+  registerBudgetCommands(ctx);
   registerGitPtyCommands(ctx);
   registerBrowserCommands(ctx);
   registerComputerCommands(ctx);

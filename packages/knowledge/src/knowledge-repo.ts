@@ -22,6 +22,7 @@ import {
   type InvariantsBudget,
   type KnowledgeCommitDiff,
   type KnowledgeCommitSummary,
+  type KnowledgeDiagnosticsResponse,
   type KnowledgeDiagnosticsResult,
   type KnowledgeFileKind,
   type KnowledgeFileNode,
@@ -1664,6 +1665,7 @@ export class KnowledgeRegistry {
 
     const healthy =
       invalidSkills.length === 0 && shadowedSkills.length === 0 && staleInvariants.length === 0;
+    const checkedAt = nowDate.getTime();
 
     return {
       invalidSkills,
@@ -1673,7 +1675,28 @@ export class KnowledgeRegistry {
       totalInvariants,
       healthy,
       staleInvariantDays,
+      checkedAt,
+      staleDaysThreshold: staleInvariantDays,
+      ok: invalidSkills.length === 0,
+      summary: {
+        invalidSkillsCount: invalidSkills.length,
+        shadowedSkillsCount: shadowedSkills.length,
+        staleInvariantsCount: staleInvariants.length,
+      },
     };
+  }
+
+  /**
+   * Backward-compatible alias for `diagnose()` supporting optional `staleDays` / `now` ms timestamp.
+   */
+  public diagnoseKnowledge(
+    _target?: BotKnowledgeTarget,
+    opts?: { staleDays?: number; now?: number },
+  ): KnowledgeDiagnosticsResponse {
+    return this.diagnose({
+      staleInvariantDays: opts?.staleDays,
+      ...(opts?.now !== undefined ? { now: new Date(opts.now) } : {}),
+    });
   }
 
   /**

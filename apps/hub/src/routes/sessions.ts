@@ -24,6 +24,7 @@ import {
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { broadcastExternalDelegationUpdated } from "./federation.js";
+import { buildSessionExport } from "../services/session-export.js";
 import { sha256Utf8, SubmitTurnRequestSchema } from "../utils/http-helpers.js";
 import {
   assertSafeGitRef,
@@ -539,6 +540,101 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.get("/api/v1/sessions/:id/export", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const format = c.req.query("format")?.trim() || "markdown";
+      const includeChainRaw = c.req.query("includeRolloverChain");
+      const includeRolloverChain =
+        includeChainRaw === "false" || includeChainRaw === "0" ? false : true;
+      const exported = buildSessionExport(ctx, {
+        sessionId,
+        format,
+        includeRolloverChain,
+      });
+      return new Response(exported.body, {
+        status: 200,
+        headers: {
+          "content-type": exported.contentType,
+          "content-disposition": `attachment; filename="${exported.filename}"`,
+        },
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError || (err instanceof Error && err.name === "ZodError")) {
+        return c.json({ error: "INVALID_EXPORT_REQUEST", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/sessions/:id/delegation-batches", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const includeTree =
+        c.req.query("includeTree") === "true" || c.req.query("includeTree") === "1";
+      const rawStatus = c.req.query("status")?.trim();
+      const status =
+        rawStatus === "open" || rawStatus === "flushed" || rawStatus === "cancelled" || rawStatus === "all"
+          ? rawStatus
+          : undefined;
+      const batches = ctx.services.delegation.listDelegationBatchViews({
+        sessionId,
+        includeTree,
+        ...(status ? { status } : {}),
+      });
+      return c.json({ batches });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/delegation-batches/:batchId/flush", (c) => {
+    try {
+      const batchId = c.req.param("batchId");
+      const res = ctx.services.delegation.flushDelegationBatchByOwner(batchId);
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/delegation-batches/:batchId/cancel", async (c) => {
+    try {
+      const batchId = c.req.param("batchId");
+      const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+      const res = ctx.services.delegation.cancelDelegationBatchByOwner(
+        batchId,
+        typeof body.reason === "string" && body.reason.trim()
+          ? body.reason.trim()
+          : "owner_batch_cancelled",
+      );
+      return c.json({ ok: true, ...res });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code.endsWith("_NOT_FOUND")) {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      if (err instanceof GuardrailError) {
+        return c.json({ error: err.code, message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions", async (c) => {
     try {
       const rawBody = (await c.req.json()) as Parameters<CoreOrchestrator["createSession"]>[0] & {
@@ -920,6 +1016,12 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         return c.json({ error: "IDEMPOTENCY_CONFLICT", message: err.message }, 409);
       }
       if (err instanceof GuardrailError) {
+        if (err.code === "BUDGET_LIMIT_EXCEEDED") {
+          return c.json(
+            { error: err.code, message: err.message, ...(err.details ?? {}) },
+            429,
+          );
+        }
         return c.json(
           { error: err.code, message: err.message },
           err.code === "SESSION_BUSY" ? 409 : 400,

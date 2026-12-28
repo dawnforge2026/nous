@@ -691,8 +691,20 @@ export const KnowledgeDiagnosticsResultSchema = z.object({
   totalInvariants: z.number().int().nonnegative(),
   healthy: z.boolean(),
   staleInvariantDays: z.number().int().positive().optional(),
+  checkedAt: z.number().int().positive().optional(),
+  staleDaysThreshold: z.number().int().positive().optional(),
+  ok: z.boolean().optional(),
+  summary: z
+    .object({
+      invalidSkillsCount: z.number().int().nonnegative(),
+      shadowedSkillsCount: z.number().int().nonnegative(),
+      staleInvariantsCount: z.number().int().nonnegative(),
+    })
+    .optional(),
 });
 export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
+export const KnowledgeDiagnosticsResponseSchema = KnowledgeDiagnosticsResultSchema;
+export type KnowledgeDiagnosticsResponse = KnowledgeDiagnosticsResult;
 
 export const KnowledgeVerifyInvariantInputSchema = z.object({
   scope: z.string().trim().min(1),

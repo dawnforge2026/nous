@@ -255,6 +255,34 @@ export class MobilePushService {
       };
     }
 
+    if (evt.kind === "anomaly_detected") {
+      const p = (evt.payload ?? {}) as {
+        severity?: unknown;
+        kind?: unknown;
+        title?: unknown;
+        summary?: unknown;
+      };
+      if (p.severity !== "critical") return null;
+      const anomKind = typeof p.kind === "string" && p.kind.trim() ? p.kind.trim() : "ANOMALY";
+      const rawTitle =
+        typeof p.title === "string" && p.title.trim()
+          ? redactSecrets(p.title.trim())
+          : `Critical Anomaly (${anomKind})`;
+      const rawBody =
+        typeof p.summary === "string" && p.summary.trim()
+          ? truncateText(redactSecrets(p.summary.trim()), 160)
+          : `Critical AgentOps anomaly ${anomKind} detected on ${sessionLabel}.`;
+      return {
+        kind: "anomaly_critical",
+        hubId,
+        sessionId: evt.sessionId,
+        title: `Critical Alert · ${truncateText(rawTitle, 80)}`,
+        body: rawBody,
+        urgent: true,
+        timestamp: evt.createdAt,
+      };
+    }
+
     return null;
   }
 

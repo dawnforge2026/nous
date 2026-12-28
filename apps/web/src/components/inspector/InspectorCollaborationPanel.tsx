@@ -19,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  DelegationBatchView,
   ExternalDelegationRecord,
   TaskTraceAnomaly,
   TaskTraceBot,
@@ -470,6 +471,10 @@ export interface InspectorCollaborationPanelProps {
   onOpenSessionInMain: (sessionId: string) => void;
   onRefreshTrace: () => void;
   traceRefreshing: boolean;
+  delegationBatches?: DelegationBatchView[];
+  busyBatchId?: string | null;
+  onFlushDelegationBatch?: (batchId: string) => void | Promise<void>;
+  onCancelDelegationBatch?: (batchId: string) => void | Promise<void>;
   childTurns: ConversationTurn[];
   childLoading: boolean;
   onRefreshChildEvents: () => void;
@@ -493,6 +498,10 @@ export function InspectorCollaborationPanel({
   onOpenSessionInMain,
   onRefreshTrace,
   traceRefreshing,
+  delegationBatches = [],
+  busyBatchId = null,
+  onFlushDelegationBatch,
+  onCancelDelegationBatch,
   childTurns,
   childLoading,
   onRefreshChildEvents,
@@ -747,6 +756,124 @@ export function InspectorCollaborationPanel({
           <RefreshCw size={12} className={traceRefreshing || childLoading ? "animate-spin" : ""} />
         </button>
       </div>
+    </div>
+  );
+
+  const delegationBatchesSection = delegationBatches.length > 0 && (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      {delegationBatches.map((batch) => {
+        const isOpen = batch.status === "open";
+        const isBusy = busyBatchId === batch.id;
+        const pct =
+          batch.expectedCount > 0
+            ? Math.min(100, Math.round((batch.completedCount / batch.expectedCount) * 100))
+            : 100;
+        const statusBadge =
+          batch.status === "open"
+            ? { label: "进行中", cls: "ui-badge-info" }
+            : batch.status === "flushed"
+              ? { label: "已汇总", cls: "ui-badge-ok" }
+              : { label: "已取消", cls: "ui-badge-warn" };
+        return (
+          <div
+            key={batch.id}
+            data-testid="delegation-batch-card"
+            data-batch-id={batch.id}
+            data-batch-status={batch.status}
+            style={{
+              padding: "9px 10px",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--border-hairline)",
+              background: "var(--bg-canvas)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span style={{ fontSize: 12, fontWeight: 650, color: "var(--text-primary)" }}>
+                  批量委派 · 完成 {batch.completedCount}/{batch.expectedCount}
+                </span>
+                <span className={`ui-badge ${statusBadge.cls}`} style={{ fontSize: 10 }}>
+                  {statusBadge.label}
+                </span>
+                <span className="ui-badge mono" style={{ fontSize: 10 }}>
+                  {batch.wakePolicy}
+                </span>
+              </div>
+              {isOpen && (onFlushDelegationBatch || onCancelDelegationBatch) && (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  {onFlushDelegationBatch && (
+                    <button
+                      type="button"
+                      data-testid="delegation-batch-flush-btn"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      disabled={isBusy}
+                      onClick={() => void onFlushDelegationBatch(batch.id)}
+                      title="立即将已完成的子报告汇总并唤醒父会话"
+                    >
+                      <Zap size={11} />
+                      <span>立即汇总唤醒 (Flush)</span>
+                    </button>
+                  )}
+                  {onCancelDelegationBatch && (
+                    <button
+                      type="button"
+                      data-testid="delegation-batch-cancel-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={isBusy}
+                      onClick={() => void onCancelDelegationBatch(batch.id)}
+                      title="仅取消该批次中尚未完成的子任务"
+                    >
+                      <OctagonX size={11} />
+                      <span>取消未完成子任务</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div style={{ height: 4, borderRadius: 999, background: "var(--border-hairline)", overflow: "hidden" }}>
+              <div
+                style={{
+                  width: `${pct}%`,
+                  height: "100%",
+                  background: batch.status === "cancelled" ? "var(--status-warn)" : "var(--accent-primary)",
+                  transition: "width 200ms ease",
+                }}
+              />
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+              {batch.children.map((ch) => (
+                <button
+                  key={ch.sessionId}
+                  type="button"
+                  className="ui-badge"
+                  onClick={() => onOpenSessionInMain(ch.sessionId)}
+                  style={{
+                    cursor: "pointer",
+                    fontSize: 10.5,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                  title={`${ch.botName} (${ch.sessionId}) · ${ch.status}${ch.branchName ? ` · ${ch.branchName}` : ""}`}
+                >
+                  <span
+                    className={`status-dot ${ch.completed ? "online" : ch.status === "running" ? "running" : "offline"}`}
+                    style={{ width: 6, height: 6 }}
+                  />
+                  <span>{ch.botName}</span>
+                  {ch.branchName && <span className="mono" style={{ opacity: 0.75 }}>{ch.branchName}</span>}
+                  <span className="mono" style={{ opacity: 0.7 }}>{ch.completed ? "✓" : ch.status}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 
@@ -1151,6 +1278,7 @@ export function InspectorCollaborationPanel({
                 }}
               />
               {selectedExternalDetailCard}
+              {delegationBatchesSection}
             </section>
 
             <section
@@ -1578,6 +1706,7 @@ export function InspectorCollaborationPanel({
             }}
           />
           {selectedExternalDetailCard}
+          {delegationBatchesSection}
           <TokenFinOpsSankey
             trace={trace}
             metric={metric}

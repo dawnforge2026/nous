@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { DelegationWakePolicySchema, type DelegationWakePolicy } from "@nous/protocol";
+import {
+  ChildReportMetaSchema,
+  DelegationWakePolicySchema,
+  type ChildReportMeta,
+  type DelegationWakePolicy,
+} from "@nous/protocol";
 import type { OrchestratorContext } from "./context.js";
 import {
   GuardrailError,
@@ -78,6 +83,139 @@ export class DelegationService {
       .get(batchId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return this.mapDelegationBatchRow(row);
+  }
+
+  public listDelegationBatches(filter?: {
+    parentSessionId?: string;
+    parentSessionIds?: string[];
+    workstreamId?: string;
+    status?: "open" | "flushed" | "cancelled" | "all";
+    limit?: number;
+  }): DelegationBatchRecord[] {
+    const conds: string[] = [];
+    const args: Array<string | number> = [];
+    if (filter?.parentSessionIds && filter.parentSessionIds.length > 0) {
+      const unique = [...new Set(filter.parentSessionIds.map((s) => s.trim()).filter(Boolean))];
+      if (unique.length > 0) {
+        conds.push(`parent_session_id IN (${unique.map(() => "?").join(", ")})`);
+        args.push(...unique);
+      }
+    } else if (filter?.parentSessionId) {
+      conds.push("parent_session_id = ?");
+      args.push(filter.parentSessionId);
+    }
+    if (filter?.workstreamId) {
+      conds.push("workstream_id = ?");
+      args.push(filter.workstreamId);
+    }
+    if (filter?.status && filter.status !== "all") {
+      conds.push("status = ?");
+      args.push(filter.status);
+    }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(200, Math.trunc(filter?.limit ?? 50)));
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT * FROM delegation_batches
+         ${where}
+         ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC, updated_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDelegationBatchRow(r));
+  }
+
+  public flushDelegationBatch(batchId: string): {
+    batch: DelegationBatchRecord;
+    remainingSessions: string[];
+    wasAlreadyClosed: boolean;
+  } {
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getDelegationBatch(batchId);
+      if (!existing) {
+        throw new GuardrailError("DELEGATION_BATCH_NOT_FOUND", `Unknown delegation batch: ${batchId}`);
+      }
+      const completedSet = new Set(existing.completedSessions);
+      const remainingSessions = existing.expectedSessions.filter((sid) => !completedSet.has(sid));
+      if (existing.status === "cancelled") {
+        return { batch: existing, remainingSessions, wasAlreadyClosed: true };
+      }
+      const now = Date.now();
+      if (existing.status !== "flushed") {
+        this.ctx.coreDb.db
+          .prepare("UPDATE delegation_batches SET status = 'flushed', updated_at = ? WHERE id = ?")
+          .run(now, batchId);
+      }
+      return {
+        batch: this.getDelegationBatch(batchId)!,
+        remainingSessions,
+        wasAlreadyClosed: existing.status === "flushed",
+      };
+    });
+  }
+
+  public cancelDelegationBatch(batchId: string): {
+    batch: DelegationBatchRecord;
+    pendingSessions: string[];
+  } {
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getDelegationBatch(batchId);
+      if (!existing) {
+        throw new GuardrailError("DELEGATION_BATCH_NOT_FOUND", `Unknown delegation batch: ${batchId}`);
+      }
+      const completedSet = new Set(existing.completedSessions);
+      const pendingSessions = existing.expectedSessions.filter((sid) => !completedSet.has(sid));
+      const now = Date.now();
+      this.ctx.coreDb.db
+        .prepare("UPDATE delegation_batches SET status = 'cancelled', updated_at = ? WHERE id = ?")
+        .run(now, batchId);
+      return {
+        batch: this.getDelegationBatch(batchId)!,
+        pendingSessions,
+      };
+    });
+  }
+
+  public listChildReportsByBatch(batchId: string): PendingChildReport[] {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, meta_json, created_at
+         FROM pending_child_reports
+         WHERE batch_id = ?
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(batchId) as Array<{
+      id: string;
+      parent_session_id: string;
+      child_session_id: string;
+      bot_name: string;
+      status: string;
+      summary_text: string;
+      batch_id: string | null;
+      meta_json: string | null;
+      created_at: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      parentSessionId: r.parent_session_id,
+      childSessionId: r.child_session_id,
+      botName: r.bot_name,
+      status: r.status,
+      summaryText: r.summary_text,
+      batchId: r.batch_id ?? null,
+      meta: this.parseChildReportMeta(r.meta_json),
+      createdAt: r.created_at,
+    }));
+  }
+
+  private parseChildReportMeta(raw: string | null | undefined): ChildReportMeta | null {
+    if (!raw) return null;
+    try {
+      const parsed = ChildReportMetaSchema.safeParse(JSON.parse(raw));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
   }
 
   public findOpenBatchForChild(childSessionId: string): DelegationBatchRecord | null {
@@ -284,14 +422,17 @@ export class DelegationService {
     status: string;
     summaryText: string;
     batchId?: string | null;
+    meta?: ChildReportMeta | null;
   }): PendingChildReport {
     const id = `crep_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const now = Date.now();
     const batchId = params.batchId ?? null;
+    const safeMeta = params.meta ? ChildReportMetaSchema.parse(params.meta) : null;
+    const metaJson = safeMeta ? JSON.stringify(safeMeta) : null;
     this.ctx.coreDb.db
       .prepare(
-        `INSERT INTO pending_child_reports (id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO pending_child_reports (id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, meta_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -301,6 +442,7 @@ export class DelegationService {
         params.status,
         params.summaryText,
         batchId,
+        metaJson,
         now,
       );
     return {
@@ -311,13 +453,14 @@ export class DelegationService {
       status: params.status,
       summaryText: params.summaryText,
       batchId,
+      meta: safeMeta,
       createdAt: now,
     };
   }
 
   public peekPendingChildReports(
     parentSessionId: string,
-    opts?: { readyOnly?: boolean },
+    opts?: { readyOnly?: boolean; forceBatchId?: string },
   ): PendingChildReport[] {
     type ReportRow = {
       id: string;
@@ -327,6 +470,7 @@ export class DelegationService {
       status: string;
       summary_text: string;
       batch_id: string | null;
+      meta_json: string | null;
       created_at: number;
       batch_wake_policy?: string | null;
       batch_status?: string | null;
@@ -349,7 +493,7 @@ export class DelegationService {
     const rows: ReportRow[] = opts?.readyOnly
       ? (this.ctx.coreDb.db
           .prepare(
-            `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.created_at,
+            `SELECT r.id, r.parent_session_id, r.child_session_id, r.bot_name, r.status, r.summary_text, r.batch_id, r.meta_json, r.created_at,
                     b.wake_policy AS batch_wake_policy,
                     b.status AS batch_status,
                     b.expected_sessions AS batch_expected_sessions,
@@ -364,7 +508,7 @@ export class DelegationService {
           .all(parentSessionId) as ReportRow[])
       : (this.ctx.coreDb.db
           .prepare(
-            `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, created_at
+            `SELECT id, parent_session_id, child_session_id, bot_name, status, summary_text, batch_id, meta_json, created_at
              FROM pending_child_reports
              WHERE parent_session_id = ? AND consumed_at IS NULL
              ORDER BY created_at ASC, rowid ASC`,
@@ -373,6 +517,9 @@ export class DelegationService {
 
     const filteredRows = opts?.readyOnly
       ? rows.filter((r) => {
+          if (opts.forceBatchId && r.batch_id === opts.forceBatchId) {
+            return true;
+          }
           if (
             r.batch_id !== null &&
             r.batch_status === "flushed" &&
@@ -398,6 +545,7 @@ export class DelegationService {
       status: r.status,
       summaryText: r.summary_text,
       batchId: r.batch_id ?? null,
+      meta: this.parseChildReportMeta(r.meta_json),
       createdAt: r.created_at,
     }));
   }

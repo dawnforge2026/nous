@@ -13,8 +13,9 @@ import { applyMigrationV22 } from "./migrations/v22-session-completion-callbacks
 import { applyMigrationV23 } from "./migrations/v23-steer-recovery.js";
 import { applyMigrationV24 } from "./migrations/v24-mobile-devices-and-sync.js";
 import { applyMigrationV25 } from "./migrations/v25-perf-hooks-sync-triggers.js";
+import { applyMigrationV26 } from "./migrations/v26-agentops-budgets-and-batch-meta.js";
 
-export const SCHEMA_VERSION = 25;
+export const SCHEMA_VERSION = 26;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -265,6 +266,7 @@ CREATE TABLE IF NOT EXISTS pending_child_reports (
   status            TEXT NOT NULL,
   summary_text      TEXT NOT NULL,
   batch_id          TEXT,
+  meta_json         TEXT,
   created_at        INTEGER NOT NULL,
   consumed_at       INTEGER
 );
@@ -872,6 +874,8 @@ export class CoreDatabase {
     applyMigrationV24(this.db);
     // Idempotent v25 migration: inline previews, approval_requests index, event dedup, hub_hooks & sync triggers
     applyMigrationV25(this.db);
+    // Idempotent v26 migration: cost_budgets & pending_child_reports.meta_json
+    applyMigrationV26(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

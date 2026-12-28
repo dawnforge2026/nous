@@ -381,26 +381,18 @@ function RightInspectorInner({
             ) : collab.liveTrace ? (
               <Suspense fallback={<InspectorLazySkeleton />}>
                 <LazyInspectorCollaborationPanel
-                  trace={collab.liveTrace}
-                  maximized={maximized}
-                  theme={theme}
-                  activeSessionId={session.id}
-                  metric={collab.traceMetric}
-                  onChangeMetric={collab.setTraceMetric}
-                  selectedBot={collab.selectedTraceBot}
-                  selectedBotIndex={collab.selectedTraceBotIndex}
-                  selectedSession={collab.selectedTraceSession}
-                  onSelectBot={collab.handleSelectTraceBot}
-                  onSelectSession={collab.handleSelectTraceSession}
-                  onOpenSessionInMain={onPromoteChildToMain}
-                  onRefreshTrace={collab.refreshTrace}
-                  traceRefreshing={collab.traceRefreshing}
-                  childTurns={collab.childTurns}
-                  childLoading={collab.childLoading}
-                  onRefreshChildEvents={collab.refreshChildEvents}
-                  onOpenFile={handleOpenFileFromMarkdown}
-                  onOpenWebPreview={handleOpenWebPreview}
-                  linkContext={collabLinkContext}
+                  trace={collab.liveTrace} maximized={maximized} theme={theme} activeSessionId={session.id}
+                  metric={collab.traceMetric} onChangeMetric={collab.setTraceMetric}
+                  selectedBot={collab.selectedTraceBot} selectedBotIndex={collab.selectedTraceBotIndex}
+                  selectedSession={collab.selectedTraceSession} onSelectBot={collab.handleSelectTraceBot}
+                  onSelectSession={collab.handleSelectTraceSession} onOpenSessionInMain={onPromoteChildToMain}
+                  onRefreshTrace={collab.refreshTrace} traceRefreshing={collab.traceRefreshing}
+                  delegationBatches={collab.delegationBatches} busyBatchId={collab.busyBatchId}
+                  onFlushDelegationBatch={collab.handleFlushDelegationBatch}
+                  onCancelDelegationBatch={collab.handleCancelDelegationBatch}
+                  childTurns={collab.childTurns} childLoading={collab.childLoading}
+                  onRefreshChildEvents={collab.refreshChildEvents} onOpenFile={handleOpenFileFromMarkdown}
+                  onOpenWebPreview={handleOpenWebPreview} linkContext={collabLinkContext}
                 />
               </Suspense>
             ) : (

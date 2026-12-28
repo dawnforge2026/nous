@@ -10,24 +10,33 @@ import {
   Bot,
   Check,
   Clock,
+  DollarSign,
   Download,
   Globe,
+  Pause,
+  Play,
+  Plus,
   RefreshCw,
   Search,
   Server,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Wand2,
   X,
 } from "lucide-react";
 import {
+  createCostBudget,
+  deleteCostBudget,
   distillSessionTrajectory,
+  fetchCostBudgetsStatus,
   fetchObservatory,
   fetchObservatoryAnomalies,
   formatDraftReviewFeedback,
   formatPlatformShort,
   hubFetch,
   scanObservatoryAnomalies,
+  updateCostBudget,
   updateObservatoryAnomalyStatus,
   type AgentAnomalyKind,
   type AgentAnomalyRecord,
@@ -35,6 +44,10 @@ import {
   type AgentAnomalyStatus,
   type AgentAnomalySummary,
   type BotSummary,
+  type CostBudgetAction,
+  type CostBudgetScopeType,
+  type CostBudgetStatusResponse,
+  type CostBudgetWindow,
   type CronJobRecord,
   type DraftReviewResponse,
   type ObservatoryBotUsage,
@@ -620,6 +633,97 @@ export function ObservatoryView({
   const [anomalySeverityFilter, setAnomalySeverityFilter] = useState<AgentAnomalySeverity | "all">("all");
   const [anomalyKindFilter, setAnomalyKindFilter] = useState<AgentAnomalyKind | "all">("all");
 
+  // USD Cost Budgets state
+  const [budgetStatus, setBudgetStatus] = useState<CostBudgetStatusResponse | null>(null);
+  const [loadingBudgets, setLoadingBudgets] = useState(false);
+  const [showNewBudgetForm, setShowNewBudgetForm] = useState(false);
+  const [newBudgetScope, setNewBudgetScope] = useState<CostBudgetScopeType>("global");
+  const [newBudgetScopeId, setNewBudgetScopeId] = useState("");
+  const [newBudgetWindow, setNewBudgetWindow] = useState<CostBudgetWindow>("daily");
+  const [newBudgetSoftUsd, setNewBudgetSoftUsd] = useState("5");
+  const [newBudgetHardUsd, setNewBudgetHardUsd] = useState("20");
+  const [newBudgetAction, setNewBudgetAction] = useState<CostBudgetAction>("warn");
+  const [savingBudget, setSavingBudget] = useState(false);
+  const [busyBudgetId, setBusyBudgetId] = useState<string | null>(null);
+
+  const loadBudgets = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingBudgets(true);
+      try {
+        const res = await fetchCostBudgetsStatus(hubUrl, { signal });
+        if (!signal?.aborted) setBudgetStatus(res);
+      } catch {
+        // Non-fatal on older Hubs or aborted requests
+      } finally {
+        if (!signal?.aborted) setLoadingBudgets(false);
+      }
+    },
+    [hubUrl],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadBudgets(ctrl.signal);
+    return () => ctrl.abort();
+  }, [loadBudgets]);
+
+  const handleCreateBudget = async () => {
+    const soft = newBudgetSoftUsd.trim() ? Number(newBudgetSoftUsd) : null;
+    const hard = newBudgetHardUsd.trim() ? Number(newBudgetHardUsd) : null;
+    if ((soft === null || !Number.isFinite(soft)) && (hard === null || !Number.isFinite(hard))) {
+      toast.error("请至少填写一个有效的软预警或硬上限金额（USD）");
+      return;
+    }
+    if (newBudgetScope !== "global" && !newBudgetScopeId.trim()) {
+      toast.error("请选择预算作用对象");
+      return;
+    }
+    setSavingBudget(true);
+    try {
+      await createCostBudget(hubUrl, {
+        scopeType: newBudgetScope,
+        ...(newBudgetScope !== "global" ? { scopeId: newBudgetScopeId.trim() } : {}),
+        window: newBudgetWindow,
+        ...(soft !== null && Number.isFinite(soft) ? { softWarnUsd: soft } : {}),
+        ...(hard !== null && Number.isFinite(hard) ? { hardLimitUsd: hard } : {}),
+        action: newBudgetAction,
+        enabled: true,
+      });
+      toast.success("已创建 USD 费用预算守卫");
+      setShowNewBudgetForm(false);
+      await loadBudgets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "创建预算失败");
+    } finally {
+      setSavingBudget(false);
+    }
+  };
+
+  const handleToggleBudget = async (budgetId: string, enabled: boolean) => {
+    setBusyBudgetId(budgetId);
+    try {
+      await updateCostBudget(hubUrl, budgetId, { enabled });
+      await loadBudgets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "更新预算状态失败");
+    } finally {
+      setBusyBudgetId(null);
+    }
+  };
+
+  const handleDeleteBudget = async (budgetId: string) => {
+    setBusyBudgetId(budgetId);
+    try {
+      await deleteCostBudget(hubUrl, budgetId);
+      toast.success("已删除预算规则");
+      await loadBudgets();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除预算失败");
+    } finally {
+      setBusyBudgetId(null);
+    }
+  };
+
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
 
   const loadAnomalies = useCallback(
@@ -1200,8 +1304,11 @@ export function ObservatoryView({
                         accent: "var(--text-primary)",
                       },
                       {
-                        label: "总输入含缓存",
-                        value: formatTokenCompact(totalInput),
+                        label: "预估费用 (USD)",
+                        value:
+                          typeof activeOverview?.tokens.estimatedCostUsd === "number"
+                            ? `$${activeOverview.tokens.estimatedCostUsd.toFixed(4)}`
+                            : "--",
                         accent: "var(--text-secondary)",
                       },
                     ].map((metric) => (
@@ -1651,6 +1758,270 @@ export function ObservatoryView({
                   )}
                 </section>
               </div>
+
+              {/* Cost Budgets Guardrail Card (USD Daily / Monthly Budgets) */}
+              <section
+                className="v2-obs-card"
+                data-testid="observatory-budgets-panel"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div className="v2-obs-card-head" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <DollarSign size={14} color="var(--accent-primary)" />
+                    <h2 className="v2-obs-card-title">预算与费用守卫 (Cost Budgets)</h2>
+                    {budgetStatus && (
+                      <span className="ui-badge mono" style={{ fontSize: 11 }}>
+                        今日 ${budgetStatus.totalDailySpendUsd.toFixed(4)} · 本月 ${budgetStatus.totalMonthlySpendUsd.toFixed(4)}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      onClick={() => void loadBudgets()}
+                      disabled={loadingBudgets}
+                      title="刷新费用预算状态"
+                    >
+                      <RefreshCw size={12} className={loadingBudgets ? "animate-spin" : undefined} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="observatory-budget-create-toggle"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      onClick={() => setShowNewBudgetForm((v) => !v)}
+                    >
+                      <Plus size={12} />
+                      <span>{showNewBudgetForm ? "收起" : "新增预算"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showNewBudgetForm && (
+                  <div
+                    data-testid="observatory-budget-create-form"
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))",
+                      gap: 8,
+                      padding: 10,
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      alignItems: "end",
+                    }}
+                  >
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>作用范围</span>
+                      <select
+                        className="ui-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetScope}
+                        onChange={(e) => {
+                          setNewBudgetScope(e.target.value as CostBudgetScopeType);
+                          setNewBudgetScopeId("");
+                        }}
+                      >
+                        <option value="global">全局 (Global)</option>
+                        <option value="bot">指定 Bot</option>
+                        <option value="workstream">指定 Workstream</option>
+                      </select>
+                    </label>
+                    {newBudgetScope !== "global" && (
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                        <span>{newBudgetScope === "bot" ? "目标 Bot" : "Workstream ID"}</span>
+                        {newBudgetScope === "bot" ? (
+                          <select
+                            className="ui-input"
+                            style={{ height: 28, fontSize: 12 }}
+                            value={newBudgetScopeId}
+                            onChange={(e) => setNewBudgetScopeId(e.target.value)}
+                          >
+                            <option value="">选择 Bot...</option>
+                            {bots.map((b) => (
+                              <option key={b.id} value={b.id}>{b.name}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            className="ui-input"
+                            style={{ height: 28, fontSize: 12 }}
+                            placeholder="ws_..."
+                            value={newBudgetScopeId}
+                            onChange={(e) => setNewBudgetScopeId(e.target.value)}
+                          />
+                        )}
+                      </label>
+                    )}
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>周期 (UTC)</span>
+                      <select
+                        className="ui-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetWindow}
+                        onChange={(e) => setNewBudgetWindow(e.target.value as CostBudgetWindow)}
+                      >
+                        <option value="daily">每日 (Daily)</option>
+                        <option value="monthly">每月 (Monthly)</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>软预警 (USD)</span>
+                      <input
+                        className="ui-input mono"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetSoftUsd}
+                        onChange={(e) => setNewBudgetSoftUsd(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>硬上限 (USD)</span>
+                      <input
+                        className="ui-input mono"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetHardUsd}
+                        onChange={(e) => setNewBudgetHardUsd(e.target.value)}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11, color: "var(--text-muted)" }}>
+                      <span>超限动作</span>
+                      <select
+                        className="ui-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        value={newBudgetAction}
+                        onChange={(e) => setNewBudgetAction(e.target.value as CostBudgetAction)}
+                      >
+                        <option value="warn">仅告警 (warn)</option>
+                        <option value="escalate_l2">升级 L2 审批</option>
+                        <option value="block">硬拦截 429 (block)</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      data-testid="observatory-budget-submit-btn"
+                      className="ui-btn ui-btn-primary ui-btn-xs"
+                      style={{ height: 28 }}
+                      disabled={savingBudget}
+                      onClick={() => void handleCreateBudget()}
+                    >
+                      {savingBudget ? "保存中..." : "保存规则"}
+                    </button>
+                  </div>
+                )}
+
+                {!budgetStatus || budgetStatus.budgets.length === 0 ? (
+                  <div
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: "var(--radius-sm)",
+                      background: "var(--bg-subtle)",
+                      border: "1px solid var(--border-hairline)",
+                      fontSize: 12,
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    尚未配置 USD 费用预算守卫。点击「新增预算」为全局、单个 Bot 或需求设置日/月预算上限。
+                  </div>
+                ) : (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 8 }}>
+                    {budgetStatus.budgets.map((b) => {
+                      const cap = b.hardLimitUsd ?? b.softWarnUsd ?? 0;
+                      const pct = Math.min(100, Math.max(0, b.utilizationPct ?? (cap > 0 ? (b.currentSpendUsd / cap) * 100 : 0)));
+                      const barColor = b.hardLimitReached
+                        ? "var(--status-danger)"
+                        : b.softWarnReached
+                          ? "var(--status-warn)"
+                          : "var(--accent-primary)";
+                      const actionLabel =
+                        b.action === "block" ? "硬拦截" : b.action === "escalate_l2" ? "升级审批" : "告警";
+                      return (
+                        <div
+                          key={b.id}
+                          data-testid="observatory-budget-item"
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: "var(--radius-sm)",
+                            border: "1px solid var(--border-hairline)",
+                            background: "var(--bg-subtle)",
+                            opacity: b.enabled ? 1 : 0.6,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                              {b.hardLimitReached && <ShieldAlert size={13} color="var(--status-danger)" />}
+                              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {b.scopeType === "global" ? "全局" : `${b.scopeType}: ${b.scopeLabel ?? b.scopeId}`}
+                              </span>
+                              <span className="ui-badge" style={{ fontSize: 10 }}>
+                                {b.window === "daily" ? "每日" : "每月"} · {actionLabel}
+                              </span>
+                            </div>
+                            <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                disabled={busyBudgetId === b.id}
+                                onClick={() => void handleToggleBudget(b.id, !b.enabled)}
+                                title={b.enabled ? "暂停该预算规则" : "启用该预算规则"}
+                              >
+                                {b.enabled ? <Pause size={11} /> : <Play size={11} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="ui-btn ui-btn-ghost ui-btn-xs"
+                                disabled={busyBudgetId === b.id}
+                                onClick={() => void handleDeleteBudget(b.id)}
+                                title="删除预算规则"
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", fontSize: 11.5 }}>
+                            <span className="mono" style={{ fontWeight: 650, color: barColor }}>
+                              ${b.currentSpendUsd.toFixed(4)}
+                            </span>
+                            <span className="mono" style={{ color: "var(--text-muted)" }}>
+                              {b.softWarnUsd !== null ? `软 $${b.softWarnUsd}` : ""}
+                              {b.softWarnUsd !== null && b.hardLimitUsd !== null ? " / " : ""}
+                              {b.hardLimitUsd !== null ? `硬 $${b.hardLimitUsd}` : ""}
+                              {b.utilizationPct !== null ? ` (${b.utilizationPct.toFixed(0)}%)` : ""}
+                            </span>
+                          </div>
+
+                          <div
+                            style={{
+                              height: 5,
+                              borderRadius: 999,
+                              background: "var(--border-hairline)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${pct}%`,
+                                height: "100%",
+                                background: barColor,
+                                transition: "width 200ms ease",
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
 
               {/* Module 2 — Row 2 (Full Width): 最近任务运行记录 (Recent Runs) */}
               <section className="v2-obs-card">

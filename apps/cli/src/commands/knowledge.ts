@@ -216,10 +216,12 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
   knowledgeCmd
     .command("doctor")
     .description("Diagnose malformed skills, shadowed skills, and stale invariants across Knowledge layers")
+    .option("--bot <botId>", "Optional Bot ID or name to inspect")
     .option("--stale-days <n>", "Mark invariants older than N days as stale (default 90)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const params = new URLSearchParams();
+      if (opts.bot) params.set("botId", String(opts.bot).trim());
       if (opts.staleDays !== undefined) params.set("staleDays", String(Number(opts.staleDays)));
       const qs = params.toString() ? `?${params.toString()}` : "";
       printOut(await hubApi(`/api/v1/knowledge/diagnostics${qs}`), g.json);

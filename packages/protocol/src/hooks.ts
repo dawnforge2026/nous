@@ -12,6 +12,8 @@ export const HookEventNameSchema = z.enum([
   "session_closed",
   "approval_requested",
   "approval_decided",
+  "anomaly_detected",
+  "budget_threshold_reached",
 ]);
 export type HookEventName = z.infer<typeof HookEventNameSchema>;
 
@@ -25,6 +27,8 @@ export const ObserverHookEventNameSchema = z.enum([
   "session_closed",
   "approval_requested",
   "approval_decided",
+  "anomaly_detected",
+  "budget_threshold_reached",
 ]);
 export type ObserverHookEventName = z.infer<typeof ObserverHookEventNameSchema>;
 

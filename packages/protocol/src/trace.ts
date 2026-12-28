@@ -37,6 +37,7 @@ export const TaskTraceSessionSchema = z.object({
   tokens: TokenQuadrantSchema,
   persistedTokens: TokenQuadrantSchema.optional(),
   liveTokens: TokenQuadrantSchema.optional(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   llmMs: z.number().int().nonnegative(),
   toolMs: z.number().int().nonnegative(),
   approvalWaitMs: z.number().int().nonnegative(),
@@ -63,6 +64,7 @@ export const TaskTraceBotSchema = z.object({
   peakContextTokens: z.number().int().nonnegative(),
   contextWindowTokens: z.number().int().positive(),
   tokens: TokenQuadrantSchema,
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
   sessions: z.array(TaskTraceSessionSchema),
 });
 export type TaskTraceBot = z.infer<typeof TaskTraceBotSchema>;
@@ -121,6 +123,7 @@ export const TaskTraceSummarySchema = z.object({
   toolMs: z.number().int().nonnegative(),
   approvalWaitMs: z.number().int().nonnegative(),
   tokens: TokenQuadrantSchema,
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
 });
 export type TaskTraceSummary = z.infer<typeof TaskTraceSummarySchema>;
 

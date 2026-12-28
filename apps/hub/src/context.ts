@@ -26,6 +26,7 @@ import type {
   CloudPort,
   CronJob,
   DecisionRequestRecord,
+  DelegationBatchView,
   DraftApprovalScope,
   ExternalDelegationRecord,
   FederationDelegateInputRaw,
@@ -237,6 +238,8 @@ export interface HubServerOptions {
   dbMaintenanceIntervalMs?: number;
   /** Interval (ms) for periodic idle browser lease sweep. Default 60s (0 disables periodic timer). */
   browserLeaseSweepIntervalMs?: number;
+  /** Interval (ms) for periodic proactive AgentOps anomaly sweep. Default 120s (<= 0 disables periodic timer). */
+  anomalyScanIntervalMs?: number;
   /** Idle TTL (ms) after which inactive browser leases without an active stream are reclaimed. Default 30 minutes. */
   browserLeaseIdleTtlMs?: number;
   /** Inactivity TTL (ms) after which an interactive browser profile lock auto-releases. Default 10 minutes. */
@@ -356,8 +359,31 @@ export interface DelegationServiceFacade {
     reports: Array<{ id: string }>,
     err: unknown,
   ): void;
-  flushQueuedChildReportsIfIdle(parentSessionId: string): void;
+  flushQueuedChildReportsIfIdle(
+    parentSessionId: string,
+    opts?: { forceBatchId?: string; batchOverrideNote?: string },
+  ): boolean;
   wakeAffectedBatchParents(affected: AffectedBatchParent[] | undefined): void;
+  broadcastDelegationBatchUpdated(
+    batchId: string,
+    action: "created" | "child_completed" | "flushed" | "cancelled",
+    extra?: Record<string, unknown>,
+  ): void;
+  listDelegationBatchViews(filter: {
+    sessionId?: string;
+    workstreamId?: string;
+    includeTree?: boolean;
+    status?: "open" | "flushed" | "cancelled" | "all";
+  }): DelegationBatchView[];
+  flushDelegationBatchByOwner(batchId: string): {
+    batch: DelegationBatchView;
+    woken: boolean;
+    remainingSessions: string[];
+  };
+  cancelDelegationBatchByOwner(batchId: string, reason?: string): {
+    batch: DelegationBatchView;
+    cancelledSessionIds: string[];
+  };
 }
 
 export interface WorkstreamServiceFacade {

@@ -95,6 +95,10 @@ export const WorkstreamSummarySchema = WorkstreamRecordSchema.extend({
   totalSessionCount: z.number().int().nonnegative(),
   activeWorktreeCount: z.number().int().nonnegative(),
   docCount: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative().optional(),
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  pendingAttentionCount: z.number().int().nonnegative().optional(),
+  openBatchCount: z.number().int().nonnegative().optional(),
 });
 export type WorkstreamSummary = z.infer<typeof WorkstreamSummarySchema>;
 

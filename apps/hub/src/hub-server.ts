@@ -100,6 +100,7 @@ import { registerAllBuiltinMcpTools } from "./mcp/index.js";
 import { buildHubHttpApp } from "./routes/index.js";
 import {
   AnomalyService,
+  getAnomalyService,
   type EnrichedAgentAnomaly,
   type HubAnomalyScanResponse,
   type HubTrajectoryDistillResult,
@@ -295,6 +296,8 @@ export class HubServer {
   private readonly artifactPruneIntervalMs: number;
   private readonly browserLeaseSweepIntervalMs: number;
   private readonly dbMaintenanceIntervalMs: number;
+  private readonly anomalyScanIntervalMs: number;
+  private anomalySweepTimer: NodeJS.Timeout | null = null;
   private readonly cookieSecret: string;
   private readonly internalRelayDispatchSecret: string;
   private readonly deviceLastSeenTouchAt = new Map<string, number>();
@@ -348,6 +351,7 @@ export class HubServer {
     this.browserLeaseSweepIntervalMs =
       opts.browserLeaseSweepIntervalMs ?? DEFAULT_BROWSER_LEASE_SWEEP_INTERVAL_MS;
     this.dbMaintenanceIntervalMs = opts.dbMaintenanceIntervalMs ?? 60 * 60_000;
+    this.anomalyScanIntervalMs = opts.anomalyScanIntervalMs ?? 120_000;
     const browserLeaseIdleTtlMs = Math.max(
       1,
       opts.browserLeaseIdleTtlMs ?? DEFAULT_BROWSER_LEASE_IDLE_TTL_MS,
@@ -908,6 +912,16 @@ export class HubServer {
             resolvedBy: res?.resolvedBy,
           },
         });
+      } else if (evt.kind === "budget_threshold_reached") {
+        const bp =
+          evt.payload && typeof evt.payload === "object" && !Array.isArray(evt.payload)
+            ? (evt.payload as Record<string, unknown>)
+            : {};
+        this.hooks.dispatchObserver("budget_threshold_reached", {
+          sessionId: evt.sessionId,
+          botId: sess?.botId ?? (typeof bp.botId === "string" ? bp.botId : undefined),
+          payload: bp,
+        });
       }
     });
 
@@ -1285,6 +1299,18 @@ export class HubServer {
       this.browserLeaseSweepTimer.unref?.();
     }
 
+    // Proactive AgentOps periodic anomaly sweep (default 120s; <= 0 disables)
+    if (this.anomalyScanIntervalMs > 0) {
+      this.anomalySweepTimer = setInterval(() => {
+        try {
+          getAnomalyService(this.ctx).scanAnomalies();
+        } catch {
+          // Best-effort periodic anomaly sweep
+        }
+      }, this.anomalyScanIntervalMs);
+      this.anomalySweepTimer.unref?.();
+    }
+
     this.startedAt = Date.now();
     this.ctx.services.lifecycle.startStartupReconcileTimer();
     this.ctx.services.federation.startLivenessReconciler();
@@ -1315,6 +1341,11 @@ export class HubServer {
       clearInterval(this.dbMaintenanceTimer);
       this.dbMaintenanceTimer = null;
     }
+    if (this.anomalySweepTimer) {
+      clearInterval(this.anomalySweepTimer);
+      this.anomalySweepTimer = null;
+    }
+    getAnomalyService(this.ctx).stop();
     this.ctx.services.lifecycle.stopTimers();
     this.ctx.services.federation.stopLivenessReconciler();
     this.cron.stop();

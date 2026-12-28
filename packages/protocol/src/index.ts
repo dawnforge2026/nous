@@ -19,4 +19,5 @@ export * from "./terminal-attention.js";
 export * from "./hooks.js";
 export * from "./cloud-port.js";
 export * from "./mobile.js";
+export * from "./cost-budget.js";
 export * from "./rpc.js";

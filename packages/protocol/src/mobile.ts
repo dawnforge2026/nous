@@ -132,6 +132,7 @@ export const MobilePushEventKindSchema = z.enum([
   "turn_failed",
   "approval_req",
   "decision_requested",
+  "anomaly_critical",
 ]);
 export type MobilePushEventKind = z.infer<typeof MobilePushEventKindSchema>;
 

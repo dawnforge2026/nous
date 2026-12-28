@@ -37,6 +37,7 @@ import type {
 } from "../context.js";
 import { sanitizeDesktopCuaToolInput } from "../desktop-cua-helpers.js";
 import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
+import { getAnomalyService } from "./anomaly-service.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
 import {
   extractBindingChannelMeta,
@@ -1065,6 +1066,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         return;
       }
 
+      if (evt.kind === "provider_failover") {
+        getAnomalyService(this.ctx).scheduleTargetedScan(evt.sessionId);
+        return;
+      }
+
       if (evt.kind === "assistant_final") {
         const payload = evt.payload as { finalText?: string };
         const finalText = payload.finalText ?? "";
@@ -1099,7 +1105,8 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
 
         // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
         const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
-        if (effPerm !== "L0" && hasExplicitFrictionHeading(finalText)) {
+        const isReadOnlyOrNonOwner = this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(evt.sessionId);
+        if (effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
           const existingSkills = this.ctx.knowledge.listSkillIndex(target);
@@ -1115,6 +1122,34 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             const draft = this.ctx.orchestrator.createSkillDraft(proposal);
             pendingDrafts.push(draft);
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
+          }
+        } else if (
+          effPerm !== "L0" &&
+          !isReadOnlyOrNonOwner &&
+          finalText.trim().length > 0 &&
+          !isSilentNoReply(finalText)
+        ) {
+          // 2b. Self-Learning Post-Turn Trajectory Distillation (non-blocking, max 1 deduped draft, never auto-commits)
+          const recentEvents = this.ctx.orchestrator.listSessionEvents(evt.sessionId, { tail: 200 });
+          const turnEvents = recentEvents.filter((e) => e.turnIndex === evt.turnIndex);
+          const hadToolError = turnEvents.some(
+            (e) =>
+              e.kind === "tool_result" &&
+              Boolean((e.payload as { isError?: unknown } | undefined)?.isError === true),
+          );
+          if (hadToolError) {
+            const sid = evt.sessionId;
+            setImmediate(() => {
+              try {
+                if (!this.ctx.orchestrator.getSession(sid)) return;
+                getAnomalyService(this.ctx).distillSessionTrajectory(sid, {
+                  maxDrafts: 1,
+                  skipOnL0: true,
+                });
+              } catch {
+                // Best-effort post-turn trajectory distillation must never disrupt Hub
+              }
+            });
           }
         }
 
@@ -1174,6 +1209,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (payload.source !== "child_wakeup" && payload.code !== "ROOT_TOKEN_BUDGET_EXCEEDED") {
           this.drainIdleFollowups(evt.sessionId);
         }
+        getAnomalyService(this.ctx).scheduleTargetedScan(evt.sessionId);
       }
     });
   }
