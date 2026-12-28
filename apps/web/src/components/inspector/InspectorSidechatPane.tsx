@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +12,7 @@ import * as Popover from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowDownLeft,
   BookmarkPlus,
   Check,
@@ -54,11 +56,17 @@ import {
   formatPolicyRejectionLabel,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
+import { resolveScrollBottomPillState } from "../../lib/conversation-session-cache.js";
 import { shouldTriggerComposerSend, useImeCompositionGuard } from "../../lib/ime.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
 import { useSessionLiveStream } from "../../lib/live-stream-store.js";
 import { isSessionTurnActive } from "../../lib/rollback-ux.js";
+import { getInspectorPaneState, patchInspectorPaneState } from "../../lib/ui-prefs.js";
 import { dispatchInsertComposerRef } from "../conversation/ConversationComposer.js";
+import {
+  PROGRAMMATIC_SCROLL_GUARD_MS,
+  resolveScrollLockStateOnScroll,
+} from "../conversation/useConversationStream.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import {
   buildQuickCapturePrefillFromChatMessage,
@@ -499,10 +507,15 @@ function InspectorSidechatPaneInner({
     return false;
   }, [bot?.permissionPolicy, session]);
 
+  const savedSidechatState = getInspectorPaneState(parentSessionId);
   const [sidechats, setSidechats] = useState<SidechatSummary[]>([]);
   const [loadingList, setLoadingList] = useState(false);
-  const [activeTabId, setActiveTabId] = useState<string>(DRAFT_TAB_ID);
-  const [showDraftTab, setShowDraftTab] = useState(true);
+  const [activeTabId, setActiveTabId] = useState<string>(
+    () => savedSidechatState?.sidechatActiveTabId ?? DRAFT_TAB_ID,
+  );
+  const [showDraftTab, setShowDraftTab] = useState<boolean>(
+    () => savedSidechatState?.sidechatShowDraftTab ?? true,
+  );
   const [unreadIds, setUnreadIds] = useState<Set<string>>(() => new Set());
   const [eventsBySidechat, setEventsBySidechat] = useState<Record<string, DurableEventRecord[]>>({});
   const [loadingEvents, setLoadingEvents] = useState(false);
@@ -538,6 +551,16 @@ function InspectorSidechatPaneInner({
   const activeTabIdRef = useRef<string>(activeTabId);
   activeTabIdRef.current = activeTabId;
 
+  // User-scroll reading lock & programmatic scroll guard for Side Chat
+  const sidechatAtBottomRef = useRef(true);
+  const sidechatLockedReadingRef = useRef(false);
+  const sidechatLastUserIntentAtRef = useRef(0);
+  const sidechatProgrammaticGuardUntilRef = useRef(0);
+  const sidechatScrollbarDraggingRef = useRef(false);
+  const sidechatSeenTurnsRef = useRef(0);
+  const [showSidechatScrollBottomBtn, setShowSidechatScrollBottomBtn] = useState(false);
+  const [sidechatHasNewReply, setSidechatHasNewReply] = useState(false);
+
   const openSidechats = useMemo(() => sidechats.filter((s) => !s.closed), [sidechats]);
   const closedSidechats = useMemo(() => sidechats.filter((s) => s.closed), [sidechats]);
 
@@ -556,18 +579,32 @@ function InspectorSidechatPaneInner({
         parentLiveSnapshot.liveThinking.length > 0),
   );
 
+  // Persist active sidechat tab selection across Cmd+. toggles within the same parent session
+  useEffect(() => {
+    if (!parentSessionId) return;
+    patchInspectorPaneState(parentSessionId, {
+      sidechatActiveTabId: activeTabId,
+      sidechatShowDraftTab: showDraftTab,
+    });
+  }, [parentSessionId, activeTabId, showDraftTab]);
+
   // Sync draft defaults when parent session switches
+  const prevParentSessionIdRef = useRef<string | null>(parentSessionId);
   useEffect(() => {
     setDraftProvider(session?.provider ?? bot?.defaultProvider ?? "");
     setDraftModel(session?.model ?? bot?.defaultModel ?? "");
     setDraftEffort(session?.effort ?? bot?.defaultEffort ?? "medium");
-    setDraftCanRun(false);
-    setCitations([]);
-    setCitesExpanded(false);
-    setOptimisticUserText(null);
-    setActiveTabId(DRAFT_TAB_ID);
-    setShowDraftTab(true);
-    setUnreadIds(new Set());
+    if (prevParentSessionIdRef.current !== parentSessionId) {
+      prevParentSessionIdRef.current = parentSessionId;
+      const saved = getInspectorPaneState(parentSessionId);
+      setDraftCanRun(false);
+      setCitations([]);
+      setCitesExpanded(false);
+      setOptimisticUserText(null);
+      setActiveTabId(saved?.sidechatActiveTabId ?? DRAFT_TAB_ID);
+      setShowDraftTab(saved?.sidechatShowDraftTab ?? true);
+      setUnreadIds(new Set());
+    }
   }, [parentSessionId, session?.provider, session?.model, session?.effort, bot?.defaultProvider, bot?.defaultModel, bot?.defaultEffort]);
 
   // Fetch provider catalog once when active
@@ -628,7 +665,14 @@ function InspectorSidechatPaneInner({
           streamingCount,
         });
         if (opts?.selectLatestOpen) {
-          if (openOnes.length > 0) {
+          const savedTab = getInspectorPaneState(parentSessionId)?.sidechatActiveTabId;
+          if (savedTab && savedTab !== DRAFT_TAB_ID && openOnes.some((s) => s.id === savedTab)) {
+            setActiveTabId(savedTab);
+            setShowDraftTab(false);
+          } else if (savedTab === DRAFT_TAB_ID && openOnes.length > 0 && getInspectorPaneState(parentSessionId)?.sidechatShowDraftTab) {
+            setActiveTabId(DRAFT_TAB_ID);
+            setShowDraftTab(true);
+          } else if (openOnes.length > 0) {
             setActiveTabId(openOnes[0]!.id);
             setShowDraftTab(false);
           } else {
@@ -777,10 +821,97 @@ function InspectorSidechatPaneInner({
         (isSessionTurnActive(activeSidechat.status) && !latestTurnTerminated)),
   );
 
-  // Auto-scroll isolated sidechat stream on new messages/deltas
+  // Reset sidechat scroll lock whenever switching parent session or sidechat tab
   useEffect(() => {
+    sidechatAtBottomRef.current = true;
+    sidechatLockedReadingRef.current = false;
+    sidechatLastUserIntentAtRef.current = 0;
+    sidechatProgrammaticGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+    sidechatSeenTurnsRef.current = 0;
+    setShowSidechatScrollBottomBtn(false);
+    setSidechatHasNewReply(false);
+  }, [parentSessionId, activeTabId]);
+
+  const pinSidechatToBottom = useCallback((behavior: ScrollBehavior = "instant") => {
+    const el = streamRef.current;
+    sidechatAtBottomRef.current = true;
+    sidechatLockedReadingRef.current = false;
+    sidechatProgrammaticGuardUntilRef.current =
+      Date.now() + (behavior === "smooth" ? 420 : PROGRAMMATIC_SCROLL_GUARD_MS);
+    setShowSidechatScrollBottomBtn(false);
+    setSidechatHasNewReply(false);
+    if (!el) return;
+    if (behavior === "smooth" && typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleSidechatUserScrollIntent = useCallback(
+    (directionHint?: "up" | "down" | "unknown") => {
+      sidechatLastUserIntentAtRef.current = Date.now();
+      sidechatProgrammaticGuardUntilRef.current = 0;
+      if (directionHint === "up") {
+        sidechatLockedReadingRef.current = true;
+        sidechatAtBottomRef.current = false;
+        return;
+      }
+      const el = streamRef.current;
+      if (!el) return;
+      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (dist >= 40) {
+        sidechatLockedReadingRef.current = true;
+        sidechatAtBottomRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const handleSidechatScroll = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    const now = Date.now();
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const guardActive = now < sidechatProgrammaticGuardUntilRef.current;
+    const nextState = resolveScrollLockStateOnScroll({
+      distanceFromBottom,
+      prevUserLockedReading: sidechatLockedReadingRef.current,
+      nowMs: now,
+      lastUserScrollIntentAtMs: sidechatLastUserIntentAtRef.current,
+      prevUserAtBottom: sidechatAtBottomRef.current,
+      isProgrammaticScrollGuardActive: guardActive,
+    });
+    if (guardActive && nextState.userAtBottom && !nextState.userLockedReading && distanceFromBottom > 1) {
+      el.scrollTop = el.scrollHeight;
+    }
+    sidechatAtBottomRef.current = nextState.userAtBottom;
+    sidechatLockedReadingRef.current = nextState.userLockedReading;
+    if (nextState.userAtBottom && !nextState.userLockedReading) {
+      setSidechatHasNewReply(false);
+    }
+    const canScroll = el.scrollHeight > el.clientHeight + 48;
+    setShowSidechatScrollBottomBtn(!nextState.userAtBottom && canScroll);
+  }, []);
+
+  // Track unseen replies arriving while user is reading earlier sidechat history
+  useEffect(() => {
+    if (turns.length > sidechatSeenTurnsRef.current) {
+      if (sidechatSeenTurnsRef.current > 0 && (sidechatLockedReadingRef.current || !sidechatAtBottomRef.current)) {
+        setSidechatHasNewReply(true);
+      }
+      sidechatSeenTurnsRef.current = turns.length;
+    }
+  }, [turns.length]);
+
+  // Respect user scroll lock during streaming; auto-pin only when already pinned at bottom
+  useLayoutEffect(() => {
     const el = streamRef.current;
     if (!el || !active) return;
+    if (sidechatLockedReadingRef.current || !sidechatAtBottomRef.current) {
+      return;
+    }
+    sidechatProgrammaticGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     el.scrollTop = el.scrollHeight;
   }, [active, turns.length, liveSnapshot.liveText, liveSnapshot.liveThinking, optimisticUserText]);
 
@@ -835,6 +966,8 @@ function InspectorSidechatPaneInner({
         }
 
         const sid = targetSidechat.id;
+        // Unlock reading lock & pin cleanly to bottom on explicit user send
+        pinSidechatToBottom("instant");
         setOptimisticUserText({ sidechatId: sid, text: composedPrompt });
         setSidechats((prev) =>
           prev.map((s) => (s.id === sid ? { ...s, status: "running", closed: false } : s)),
@@ -873,6 +1006,7 @@ function InspectorSidechatPaneInner({
       loadSidechats,
       parentIsReadOnly,
       parentSessionId,
+      pinSidechatToBottom,
       session,
     ],
   );
@@ -1490,7 +1624,42 @@ function InspectorSidechatPaneInner({
       </div>
 
       {/* 3. Isolated Conversation Stream */}
-      <div ref={streamRef} className="sidechat-stream" data-testid="sidechat-stream">
+      <div className="sidechat-stream-wrap">
+        <div
+          ref={streamRef}
+          className="sidechat-stream"
+          data-testid="sidechat-stream"
+          onScroll={handleSidechatScroll}
+          onWheel={(e) => {
+            handleSidechatUserScrollIntent(e.deltaY < 0 ? "up" : e.deltaY > 0 ? "down" : "unknown");
+          }}
+          onTouchMove={() => handleSidechatUserScrollIntent("unknown")}
+          onPointerDown={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (e.clientX >= rect.right - 20) {
+              sidechatScrollbarDraggingRef.current = true;
+              handleSidechatUserScrollIntent("unknown");
+            }
+          }}
+          onPointerMove={() => {
+            if (sidechatScrollbarDraggingRef.current) {
+              handleSidechatUserScrollIntent("unknown");
+            }
+          }}
+          onPointerUp={() => {
+            sidechatScrollbarDraggingRef.current = false;
+          }}
+          onPointerCancel={() => {
+            sidechatScrollbarDraggingRef.current = false;
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {
+              handleSidechatUserScrollIntent("up");
+            } else if (e.key === "PageDown" || e.key === "ArrowDown" || e.key === "End" || e.key === " ") {
+              handleSidechatUserScrollIntent("down");
+            }
+          }}
+        >
         {loadingList && sidechats.length === 0 ? (
           <div style={{ padding: 20, display: "flex", justifyContent: "center", color: "var(--text-muted)" }}>
             <Loader2 size={16} className="nous-spin" />
@@ -1589,6 +1758,31 @@ function InspectorSidechatPaneInner({
             )}
           </>
         )}
+        </div>
+
+        {showSidechatScrollBottomBtn && (() => {
+          const pillState = resolveScrollBottomPillState({
+            isStreaming: isActiveSidechatStreaming,
+            hasUnseenNewContent: sidechatHasNewReply,
+          });
+          return (
+            <div className="sidechat-scroll-bottom-float" data-testid="sidechat-scroll-bottom-wrap">
+              <button
+                type="button"
+                data-testid="sidechat-scroll-bottom-btn"
+                data-pill-mode={pillState.mode}
+                className="sidechat-scroll-bottom-btn"
+                onClick={() => pinSidechatToBottom("smooth")}
+              >
+                {pillState.showPulseDot && (
+                  <span className="sidechat-pulse-dot" aria-hidden="true" />
+                )}
+                <ArrowDown size={11.5} />
+                <span>{pillState.label}</span>
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       {/* 4. Stackable Selection Quote Chips (NEVER dumps raw `> ` markdown into textarea!) */}

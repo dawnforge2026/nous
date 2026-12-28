@@ -24,10 +24,20 @@ import {
   isSessionTurnActive,
   mergeReloadedSessionEvents,
 } from "../../lib/rollback-ux.js";
+import {
+  captureScrollAnchorFromContainer,
+  computeRestoredScrollTop,
+  getCachedSessionEvents,
+  getSavedSessionScrollPosition,
+  saveSessionScrollPosition,
+  setCachedSessionEvents,
+  type SessionScrollSnapshot,
+} from "../../lib/conversation-session-cache.js";
 import { useSessionLiveStream } from "../../lib/live-stream-store.js";
 import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import { toggleTurnBookmark, useSessionBookmarks } from "../../lib/turn-bookmarks.js";
 import type { RolloverChainInfo } from "./ConversationHeader.js";
+import { TURN_WINDOW_INITIAL_COUNT } from "./ConversationStreamList.js";
 import {
   evaluateLiveRolloverEvent,
   filterDelegationChildSessions,
@@ -144,6 +154,7 @@ export function mergeLiveThinkingSnapshot(replayed: string, liveFromWs: string):
 }
 
 export const USER_SCROLL_INTENT_UNLOCK_WINDOW_MS = 1500;
+export const PROGRAMMATIC_SCROLL_GUARD_MS = 280;
 
 export interface ResolveScrollLockStateOnScrollParams {
   distanceFromBottom: number;
@@ -155,13 +166,17 @@ export interface ResolveScrollLockStateOnScrollParams {
   clientHeightShrinkDelta?: number;
   /** Previous pinned-at-bottom state paired with `clientHeightShrinkDelta` to avoid false reading lock on composer growth. */
   prevUserAtBottom?: boolean;
+  /** True while a programmatic bottom-pin (e.g. send/steer/initial placement) is settling before DOM height finishes expanding. */
+  isProgrammaticScrollGuardActive?: boolean;
 }
 
 /**
  * Pure scroll-lock transition helper for `handleContainerScroll`.
  * Guarantees that a spontaneous browser/WKWebView layout shift or scroll spike near the bottom
  * NEVER unlocks `userLockedReading` unless an explicit user scroll intent occurred recently,
- * and that a resize-driven shrink while pinned at bottom does not falsely lock reading.
+ * that a resize-driven shrink while pinned at bottom does not falsely lock reading,
+ * and that DOM growth during a programmatic bottom-pin (e.g. tall optimistic user bubble or
+ * attachment preview) NEVER falsely trips `userLockedReading`.
  */
 export function resolveScrollLockStateOnScroll(
   params: ResolveScrollLockStateOnScrollParams,
@@ -174,7 +189,12 @@ export function resolveScrollLockStateOnScroll(
     unlockWindowMs = USER_SCROLL_INTENT_UNLOCK_WINDOW_MS,
     clientHeightShrinkDelta = 0,
     prevUserAtBottom = false,
+    isProgrammaticScrollGuardActive = false,
   } = params;
+
+  if (isProgrammaticScrollGuardActive && prevUserAtBottom && !prevUserLockedReading) {
+    return { userAtBottom: true, userLockedReading: false };
+  }
 
   if (
     prevUserAtBottom &&
@@ -536,8 +556,18 @@ export function useConversationStream({
   const autoTopLoadCooldownAtRef = useRef<number>(0);
   const lastProcessedLiveRolloverKeyRef = useRef<string>("");
 
-  const [events, setEvents] = useState<DurableEventRecord[]>([]);
-  const [subagentSummaries, setSubagentSummaries] = useState<SubagentSummaryRecord[]>([]);
+  const initialCachedEntry = getCachedSessionEvents(hubUrl, session.id);
+  const initialSavedScroll =
+    highlightTurnIndex === null || highlightTurnIndex === undefined
+      ? getSavedSessionScrollPosition(session.id)
+      : null;
+
+  const [events, setEvents] = useState<DurableEventRecord[]>(
+    () => initialCachedEntry?.events ?? [],
+  );
+  const [subagentSummaries, setSubagentSummaries] = useState<SubagentSummaryRecord[]>(
+    () => initialCachedEntry?.subagentSummaries ?? [],
+  );
   const subagentSummariesRef = useRef<SubagentSummaryRecord[]>([]);
   subagentSummariesRef.current = subagentSummaries;
   const effectiveEvents = useMemo(
@@ -546,8 +576,10 @@ export function useConversationStream({
   );
   const eventsRef = useRef<DurableEventRecord[]>(effectiveEvents);
   eventsRef.current = effectiveEvents;
-  const [loadingEvents, setLoadingEvents] = useState(true);
-  const [hasMoreEvents, setHasMoreEvents] = useState(false);
+  const [loadingEvents, setLoadingEvents] = useState<boolean>(() => !initialCachedEntry);
+  const [hasMoreEvents, setHasMoreEvents] = useState<boolean>(
+    () => initialCachedEntry?.hasMore ?? false,
+  );
   const [loadingEarlierEvents, setLoadingEarlierEvents] = useState(false);
   const loadedEarlierRef = useRef(false);
   const prependAnchorRef = useRef<{
@@ -557,8 +589,12 @@ export function useConversationStream({
   } | null>(null);
 
   const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; createdAt: number } | null>(null);
+  const hasOptimisticMsgRef = useRef(false);
+  hasOptimisticMsgRef.current = Boolean(optimisticMsg);
   const [runningElapsedMs, setRunningElapsedMs] = useState<number>(0);
-  const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(null);
+  const [serverActiveTurnStartedAt, setServerActiveTurnStartedAt] = useState<number | null>(
+    () => initialCachedEntry?.activeTurnStartedAt ?? null,
+  );
   const [replayedLiveThinking, setReplayedLiveThinking] = useState<string>("");
   const [retainedLive, setRetainedLive] = useState<RetainedLiveSnapshot | null>(null);
   const retainedLiveRef = useRef<RetainedLiveSnapshot | null>(null);
@@ -573,15 +609,37 @@ export function useConversationStream({
   const outlineFlashTimerRef = useRef<number | null>(null);
   const bookmarkedTurns = useSessionBookmarks(activeStreamSessionId);
 
-  // Smart scroll controller state (fixes StickToBottom hijack & WKWebView scroll jumps)
+  // Progressive turn window count synced with per-session reading position memory
+  const [visibleTurnCount, setVisibleTurnCount] = useState<number>(() =>
+    initialSavedScroll && !initialSavedScroll.wasAtBottom
+      ? Math.max(TURN_WINDOW_INITIAL_COUNT, initialSavedScroll.visibleTurnCount)
+      : TURN_WINDOW_INITIAL_COUNT,
+  );
+  const visibleTurnCountRef = useRef<number>(visibleTurnCount);
+  visibleTurnCountRef.current = visibleTurnCount;
+
+  // Smart scroll controller state (fixes StickToBottom hijack, programmatic pin race & reading memory)
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastClientHeightRef = useRef<number>(0);
   const submitScrollRafRef = useRef<number | null>(null);
-  const userAtBottomRef = useRef(true);
-  const userLockedReadingRef = useRef(false);
+  const userAtBottomRef = useRef<boolean>(initialSavedScroll ? initialSavedScroll.wasAtBottom : true);
+  const userLockedReadingRef = useRef<boolean>(
+    initialSavedScroll ? !initialSavedScroll.wasAtBottom : false,
+  );
   const lastUserScrollIntentAtRef = useRef<number>(0);
+  const programmaticScrollGuardUntilRef = useRef<number>(0);
+  const pendingSubmitPinRef = useRef<boolean>(false);
+  const pendingRestoreScrollRef = useRef<SessionScrollSnapshot | null>(initialSavedScroll);
   const initialScrollDoneRef = useRef(false);
-  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState<boolean>(() =>
+    Boolean(initialSavedScroll && !initialSavedScroll.wasAtBottom),
+  );
+  const [hasUnseenNewContent, setHasUnseenNewContent] = useState(false);
+  const seenMaxSeqRef = useRef<number>(
+    initialCachedEntry && initialCachedEntry.events.length > 0
+      ? initialCachedEntry.events[initialCachedEntry.events.length - 1]!.seq
+      : 0,
+  );
   const runningStartRef = useRef<number | null>(null);
   const isRunningRef = useRef(false);
 
@@ -829,6 +887,26 @@ export function useConversationStream({
       return;
     }
 
+    // Persist current session's scroll position before switching away
+    const leavingSessionId = activeStreamSessionIdRef.current;
+    const leavingContainer = scrollContainerRef.current;
+    if (leavingSessionId && leavingContainer && initialScrollDoneRef.current) {
+      const anchor = captureScrollAnchorFromContainer(leavingContainer);
+      saveSessionScrollPosition(leavingSessionId, {
+        wasAtBottom: userAtBottomRef.current && !userLockedReadingRef.current,
+        scrollTop: leavingContainer.scrollTop,
+        anchorTurnIndex: anchor.anchorTurnIndex,
+        anchorOffsetPx: anchor.anchorOffsetPx,
+        visibleTurnCount: visibleTurnCountRef.current,
+      });
+    }
+
+    const cached = getCachedSessionEvents(hubUrl, session.id);
+    const savedScroll =
+      highlightTurnIndex === null || highlightTurnIndex === undefined
+        ? getSavedSessionScrollPosition(session.id)
+        : null;
+
     activeStreamSessionIdRef.current = session.id;
     streamLaneIdRef.current = incomingLane || session.id;
     setActiveStreamSessionId(session.id);
@@ -841,8 +919,11 @@ export function useConversationStream({
     lastProcessedLiveRolloverKeyRef.current = "";
 
     initialScrollDoneRef.current = false;
-    userAtBottomRef.current = true;
-    userLockedReadingRef.current = false;
+    pendingRestoreScrollRef.current = savedScroll;
+    pendingSubmitPinRef.current = false;
+    programmaticScrollGuardUntilRef.current = 0;
+    userAtBottomRef.current = savedScroll ? savedScroll.wasAtBottom : true;
+    userLockedReadingRef.current = savedScroll ? !savedScroll.wasAtBottom : false;
     lastUserScrollIntentAtRef.current = 0;
     lastClientHeightRef.current = scrollContainerRef.current?.clientHeight ?? 0;
     if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
@@ -851,21 +932,29 @@ export function useConversationStream({
     }
     loadedEarlierRef.current = false;
     prependAnchorRef.current = null;
-    setLoadingEvents(true);
-    setHasMoreEvents(false);
+    setVisibleTurnCount(
+      savedScroll && !savedScroll.wasAtBottom
+        ? Math.max(TURN_WINDOW_INITIAL_COUNT, savedScroll.visibleTurnCount)
+        : TURN_WINDOW_INITIAL_COUNT,
+    );
+    setLoadingEvents(!cached);
+    setHasMoreEvents(cached?.hasMore ?? false);
     setLoadingEarlierEvents(false);
-    setEvents([]);
-    setSubagentSummaries([]);
+    setEvents(cached?.events ?? []);
+    setSubagentSummaries(cached?.subagentSummaries ?? []);
     setOptimisticMsg(null);
-    setServerActiveTurnStartedAt(null);
+    setServerActiveTurnStartedAt(cached?.activeTurnStartedAt ?? null);
     setReplayedLiveThinking("");
     retainedLiveRef.current = null;
     setRetainedLive(null);
     prevLastTurnSettlementRef.current = null;
     runningStartRef.current = null;
+    setHasUnseenNewContent(false);
+    seenMaxSeqRef.current =
+      cached && cached.events.length > 0 ? cached.events[cached.events.length - 1]!.seq : 0;
     onCleanSessionResetRef.current();
-    setShowScrollBottomBtn(false);
-  }, [session.id, session.logicalLaneId, onCleanSessionResetRef]);
+    setShowScrollBottomBtn(Boolean(savedScroll && !savedScroll.wasAtBottom));
+  }, [session.id, session.logicalLaneId, hubUrl, highlightTurnIndex, onCleanSessionResetRef]);
 
   // React to live `/ws/ui` `session_rolled_over` events (e.g. IM bridge triggered background rollover)
   useEffect(() => {
@@ -901,6 +990,7 @@ export function useConversationStream({
     void fetchSessionRolloverChain(hubUrl, targetId, { signal: controller.signal })
       .then((res) => {
         if (controller.signal.aborted || activeStreamSessionIdRef.current !== targetId) return;
+        if (!res || !Array.isArray(res.generations)) return;
         setRolloverChain(res);
         if (res.logicalLaneId) {
           streamLaneIdRef.current = res.logicalLaneId;
@@ -1005,22 +1095,37 @@ export function useConversationStream({
         if (preMerge.resetLoadedEarlier) {
           loadedEarlierRef.current = false;
         }
+        let nextMergedEvents = preMerge.events;
         setEvents((prev) => {
           const merged = mergeReloadedSessionEvents(prev, incoming, loadedEarlierRef.current);
           if (merged.resetLoadedEarlier) {
             loadedEarlierRef.current = false;
           }
+          nextMergedEvents = merged.events;
           return merged.events;
         });
+        let nextSummaries = subagentSummariesRef.current;
         if (Array.isArray(res.subagentSummaries)) {
+          const byKey = new Map<string, SubagentSummaryRecord>();
+          for (const s of subagentSummariesRef.current) {
+            byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+          }
+          for (const s of res.subagentSummaries) {
+            byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+          }
+          nextSummaries = [...byKey.values()];
           setSubagentSummaries((prev) => {
             if (res.subagentSummaries!.length === 0 && prev.length === 0) return prev;
-            const byKey = new Map<string, SubagentSummaryRecord>();
-            for (const s of prev) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
-            for (const s of res.subagentSummaries!) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
-            return [...byKey.values()];
+            const map = new Map<string, SubagentSummaryRecord>();
+            for (const s of prev) map.set(`${s.turnIndex}::${s.subagentId}`, s);
+            for (const s of res.subagentSummaries!) map.set(`${s.turnIndex}::${s.subagentId}`, s);
+            return [...map.values()];
           });
         }
+        const nextHasMore =
+          !loadedEarlierRef.current || preMerge.resetLoadedEarlier
+            ? Boolean(res.hasMore)
+            : hasMoreEvents;
         if (!loadedEarlierRef.current || preMerge.resetLoadedEarlier) {
           setHasMoreEvents(Boolean(res.hasMore));
         }
@@ -1034,6 +1139,12 @@ export function useConversationStream({
         setServerActiveTurnStartedAt(nextActiveStart);
         setReplayedLiveThinking(typeof res.liveThinking === "string" ? res.liveThinking : "");
         setLoadingEvents(false);
+        setCachedSessionEvents(hubUrl, targetId, {
+          events: nextMergedEvents,
+          subagentSummaries: nextSummaries,
+          hasMore: nextHasMore,
+          activeTurnStartedAt: nextActiveStart,
+        });
         setOptimisticMsg((curr) => {
           if (!curr) return null;
           const matched = incoming.some(
@@ -1155,22 +1266,31 @@ export function useConversationStream({
         };
       }
       loadedEarlierRef.current = true;
+      let mergedEventsSnapshot = eventsRef.current;
       setEvents((prev) => {
         if (older.length === 0) return prev;
         const bySeq = new Map<number, DurableEventRecord>();
         for (const e of older) bySeq.set(e.seq, e);
         for (const e of prev) bySeq.set(e.seq, e);
-        return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+        mergedEventsSnapshot = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+        return mergedEventsSnapshot;
       });
+      let mergedSummariesSnapshot = subagentSummariesRef.current;
       if (Array.isArray(res.subagentSummaries) && res.subagentSummaries.length > 0) {
-        setSubagentSummaries((prev) => {
-          const byKey = new Map<string, SubagentSummaryRecord>();
-          for (const s of res.subagentSummaries!) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
-          for (const s of prev) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
-          return [...byKey.values()];
-        });
+        const byKey = new Map<string, SubagentSummaryRecord>();
+        for (const s of res.subagentSummaries) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+        for (const s of subagentSummariesRef.current) byKey.set(`${s.turnIndex}::${s.subagentId}`, s);
+        mergedSummariesSnapshot = [...byKey.values()];
+        setSubagentSummaries(mergedSummariesSnapshot);
       }
-      setHasMoreEvents(Boolean(res.hasMore) && older.length > 0);
+      const nextHasMore = Boolean(res.hasMore) && older.length > 0;
+      setHasMoreEvents(nextHasMore);
+      setCachedSessionEvents(hubUrl, activeStreamSessionIdRef.current, {
+        events: mergedEventsSnapshot,
+        subagentSummaries: mergedSummariesSnapshot,
+        hasMore: nextHasMore,
+        activeTurnStartedAt: serverActiveTurnStartedAt,
+      });
     } catch (err) {
       prependAnchorRef.current = null;
       toast.error(err instanceof Error ? err.message : "加载更早消息失败");
@@ -1480,26 +1600,105 @@ export function useConversationStream({
     return null;
   }, [turns]);
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
+  const persistCurrentScrollSnapshot = useCallback((sessionIdOverride?: string) => {
+    const sid = sessionIdOverride ?? activeStreamSessionIdRef.current;
     const el = scrollContainerRef.current;
-    if (!el) return;
-    if (behavior === "auto" || behavior === "instant") {
-      el.scrollTop = el.scrollHeight;
-    } else {
-      el.scrollTo({ top: el.scrollHeight, behavior });
-    }
-    userAtBottomRef.current = true;
-    userLockedReadingRef.current = false;
-    setShowScrollBottomBtn(false);
+    if (!sid || !el || !initialScrollDoneRef.current) return;
+    const anchor = captureScrollAnchorFromContainer(el);
+    saveSessionScrollPosition(sid, {
+      wasAtBottom: userAtBottomRef.current && !userLockedReadingRef.current,
+      scrollTop: el.scrollTop,
+      anchorTurnIndex: anchor.anchorTurnIndex,
+      anchorOffsetPx: anchor.anchorOffsetPx,
+      visibleTurnCount: visibleTurnCountRef.current,
+    });
   }, []);
+
+  // Save reading position on unmount BEFORE DOM node detaches (`useLayoutEffect` cleanup)
+  useLayoutEffect(() => {
+    const sid = activeStreamSessionId;
+    return () => {
+      persistCurrentScrollSnapshot(sid);
+    };
+  }, [activeStreamSessionId, persistCurrentScrollSnapshot]);
+
+  // Keep saved snapshot's `visibleTurnCount` up to date whenever user expands earlier turns
+  useEffect(() => {
+    if (initialScrollDoneRef.current) {
+      persistCurrentScrollSnapshot();
+    }
+  }, [visibleTurnCount, persistCurrentScrollSnapshot]);
+
+  // Detect new durable events arriving while user is scrolled up reading history
+  useEffect(() => {
+    const maxSeq =
+      effectiveEvents.length > 0 ? effectiveEvents[effectiveEvents.length - 1]!.seq : 0;
+    if (maxSeq <= 0) return;
+    if (seenMaxSeqRef.current === 0) {
+      seenMaxSeqRef.current = maxSeq;
+      return;
+    }
+    if (maxSeq > seenMaxSeqRef.current) {
+      if (userLockedReadingRef.current || !userAtBottomRef.current) {
+        setHasUnseenNewContent(true);
+      } else {
+        seenMaxSeqRef.current = maxSeq;
+      }
+    }
+  }, [effectiveEvents]);
+
+  const pinContainerToBottom = useCallback(
+    (behavior: ScrollBehavior = "instant") => {
+      const el = scrollContainerRef.current;
+      const guardMs = behavior === "smooth" ? 450 : PROGRAMMATIC_SCROLL_GUARD_MS;
+      programmaticScrollGuardUntilRef.current = Date.now() + guardMs;
+      userAtBottomRef.current = true;
+      userLockedReadingRef.current = false;
+      setShowScrollBottomBtn(false);
+      setHasUnseenNewContent(false);
+      if (eventsRef.current.length > 0) {
+        seenMaxSeqRef.current = eventsRef.current[eventsRef.current.length - 1]!.seq;
+      }
+      if (!el) return;
+      if (behavior === "auto" || behavior === "instant") {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        el.scrollTo({ top: el.scrollHeight, behavior });
+      }
+      if (initialScrollDoneRef.current) {
+        saveSessionScrollPosition(activeStreamSessionIdRef.current, {
+          wasAtBottom: true,
+          scrollTop: el.scrollHeight,
+          anchorTurnIndex: null,
+          anchorOffsetPx: 0,
+          visibleTurnCount: visibleTurnCountRef.current,
+        });
+      }
+    },
+    [],
+  );
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      pendingSubmitPinRef.current = false;
+      pinContainerToBottom(behavior);
+    },
+    [pinContainerToBottom],
+  );
 
   // Explicitly unlocks reading lock and pins viewport to bottom when the user actively submits
   // a new message, quick reply, or mid-turn live steer.
   const onUserSubmittedMessage = useCallback(() => {
     const next = resolveScrollStateOnUserSubmit();
+    pendingSubmitPinRef.current = true;
+    programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     userAtBottomRef.current = next.userAtBottom;
     userLockedReadingRef.current = next.userLockedReading;
     setShowScrollBottomBtn(next.showScrollBottomBtn);
+    setHasUnseenNewContent(false);
+    if (eventsRef.current.length > 0) {
+      seenMaxSeqRef.current = eventsRef.current[eventsRef.current.length - 1]!.seq;
+    }
 
     if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(submitScrollRafRef.current);
@@ -1516,12 +1715,41 @@ export function useConversationStream({
         submitScrollRafRef.current = null;
         const container = scrollContainerRef.current;
         if (!container || userLockedReadingRef.current) return;
+        programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
         container.scrollTop = container.scrollHeight;
         userAtBottomRef.current = true;
         setShowScrollBottomBtn(false);
       });
     }
   }, []);
+
+  // Synchronously pin to bottom AFTER optimistic user bubble, new turn, or live steer commits to DOM
+  const lastTurnSteerCount = lastTurn?.steers.length ?? 0;
+  const prevSteerCountRef = useRef<{ sessionId: string; count: number }>({
+    sessionId: activeStreamSessionId,
+    count: lastTurnSteerCount,
+  });
+  useLayoutEffect(() => {
+    const steerIncreased =
+      prevSteerCountRef.current.sessionId === activeStreamSessionId &&
+      lastTurnSteerCount > prevSteerCountRef.current.count;
+    prevSteerCountRef.current = { sessionId: activeStreamSessionId, count: lastTurnSteerCount };
+
+    const shouldPin =
+      !userLockedReadingRef.current &&
+      (pendingSubmitPinRef.current || Boolean(optimisticMsg) || (steerIncreased && userAtBottomRef.current));
+    if (!shouldPin) return;
+
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+    el.scrollTop = el.scrollHeight;
+    userAtBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+    if (optimisticMsg || steerIncreased) {
+      pendingSubmitPinRef.current = false;
+    }
+  }, [activeStreamSessionId, optimisticMsg, turns.length, lastTurnSteerCount]);
 
   // Cleanup any pending submit scroll rAF on unmount
   useEffect(() => {
@@ -1533,9 +1761,10 @@ export function useConversationStream({
     };
   }, []);
 
-  // ResizeObserver bottom-anchor compensation on `.nous-stage-scroll`:
-  // preserves bottom anchor with 0px drift when composer/dock grows while pinned at bottom,
-  // and NEVER alters `scrollTop` when the user is reading history (`userLockedReadingRef.current`).
+  // ResizeObserver bottom-anchor compensation on `.nous-stage-scroll` AND its inner stream column:
+  // - Preserves bottom anchor with 0px drift when composer/dock shrinks the viewport OR when newly
+  //   submitted bubbles/attachments/media expand height while pinned at bottom.
+  // - NEVER alters `scrollTop` when the user is reading history (`userLockedReadingRef.current`).
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -1543,40 +1772,75 @@ export function useConversationStream({
       lastClientHeightRef.current = el.clientHeight;
     }
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
+    const contentEl = el.firstElementChild;
+    const observer = new ResizeObserver((entries) => {
       const container = scrollContainerRef.current;
       if (!container) return;
-      const nextClientHeight = container.clientHeight;
-      if (nextClientHeight <= 0) return;
-      const prevClientHeight = lastClientHeightRef.current;
-      lastClientHeightRef.current = nextClientHeight;
-      if (prevClientHeight <= 0 || prevClientHeight === nextClientHeight) return;
 
-      const adj = resolveResizeScrollAdjustment({
-        prevClientHeight,
-        nextClientHeight,
-        scrollHeight: container.scrollHeight,
-        scrollTop: container.scrollTop,
-        userAtBottom: userAtBottomRef.current,
-        userLockedReading: userLockedReadingRef.current,
-      });
-      userAtBottomRef.current = adj.nextUserAtBottom;
-      userLockedReadingRef.current = adj.nextUserLockedReading;
-      if (adj.shouldPinToBottom && adj.nextScrollTop !== null) {
-        container.scrollTop = adj.nextScrollTop;
-        setShowScrollBottomBtn(false);
+      let containerResized = false;
+      let contentResized = false;
+      for (const entry of entries) {
+        if (entry.target === container) containerResized = true;
+        else contentResized = true;
+      }
+
+      if (containerResized) {
+        const nextClientHeight = container.clientHeight;
+        if (nextClientHeight > 0) {
+          const prevClientHeight = lastClientHeightRef.current;
+          lastClientHeightRef.current = nextClientHeight;
+          if (prevClientHeight > 0 && prevClientHeight !== nextClientHeight) {
+            const adj = resolveResizeScrollAdjustment({
+              prevClientHeight,
+              nextClientHeight,
+              scrollHeight: container.scrollHeight,
+              scrollTop: container.scrollTop,
+              userAtBottom: userAtBottomRef.current,
+              userLockedReading: userLockedReadingRef.current,
+            });
+            userAtBottomRef.current = adj.nextUserAtBottom;
+            userLockedReadingRef.current = adj.nextUserLockedReading;
+            if (adj.shouldPinToBottom && adj.nextScrollTop !== null) {
+              programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+              container.scrollTop = adj.nextScrollTop;
+              setShowScrollBottomBtn(false);
+            }
+          }
+        }
+      }
+
+      if (
+        contentResized &&
+        userAtBottomRef.current &&
+        !userLockedReadingRef.current &&
+        (isRunningRef.current ||
+          hasOptimisticMsgRef.current ||
+          pendingSubmitPinRef.current ||
+          Date.now() < programmaticScrollGuardUntilRef.current)
+      ) {
+        const distance = container.scrollHeight - container.scrollTop - container.clientHeight;
+        if (distance > 1) {
+          programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+          container.scrollTop = container.scrollHeight;
+          setShowScrollBottomBtn(false);
+        }
       }
     });
     observer.observe(el);
+    if (contentEl) {
+      observer.observe(contentEl);
+    }
     return () => {
       observer.disconnect();
     };
-  }, []);
+  }, [activeStreamSessionId]);
 
   // Explicit user scroll intent (wheel / touchmove / scrollbar pointerdown / keyboard scroll):
   // records fresh user gesture timestamp and immediately disarms programmatic auto-scroll when scrolling up.
   const handleUserScrollIntent = useCallback((directionHint?: "up" | "down" | "unknown") => {
     lastUserScrollIntentAtRef.current = Date.now();
+    programmaticScrollGuardUntilRef.current = 0;
+    pendingSubmitPinRef.current = false;
     const el = scrollContainerRef.current;
     if (directionHint === "up") {
       if (submitScrollRafRef.current !== null && typeof window !== "undefined") {
@@ -1598,6 +1862,7 @@ export function useConversationStream({
   const handleContainerScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    const now = Date.now();
     const prevClientHeight = lastClientHeightRef.current;
     const currentClientHeight = el.clientHeight;
     const shrinkDelta =
@@ -1605,24 +1870,42 @@ export function useConversationStream({
         ? prevClientHeight - currentClientHeight
         : 0;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - currentClientHeight;
+    const guardActive = now < programmaticScrollGuardUntilRef.current;
     const nextLockState = resolveScrollLockStateOnScroll({
       distanceFromBottom,
       prevUserLockedReading: userLockedReadingRef.current,
-      nowMs: Date.now(),
+      nowMs: now,
       lastUserScrollIntentAtMs: lastUserScrollIntentAtRef.current,
       clientHeightShrinkDelta: shrinkDelta,
       prevUserAtBottom: userAtBottomRef.current,
+      isProgrammaticScrollGuardActive: guardActive,
     });
-    if (shrinkDelta > 0 && nextLockState.userAtBottom && !nextLockState.userLockedReading) {
-      lastClientHeightRef.current = currentClientHeight;
-      if (distanceFromBottom > 0) {
+    if (
+      (shrinkDelta > 0 || guardActive) &&
+      nextLockState.userAtBottom &&
+      !nextLockState.userLockedReading
+    ) {
+      if (shrinkDelta > 0) {
+        lastClientHeightRef.current = currentClientHeight;
+      }
+      if (distanceFromBottom > 1) {
         el.scrollTop = el.scrollHeight;
       }
     }
     userAtBottomRef.current = nextLockState.userAtBottom;
     userLockedReadingRef.current = nextLockState.userLockedReading;
+    if (nextLockState.userAtBottom && !nextLockState.userLockedReading) {
+      setHasUnseenNewContent(false);
+      if (eventsRef.current.length > 0) {
+        seenMaxSeqRef.current = eventsRef.current[eventsRef.current.length - 1]!.seq;
+      }
+    }
     const canScroll = el.scrollHeight > currentClientHeight + 80;
     setShowScrollBottomBtn(!nextLockState.userAtBottom && canScroll);
+
+    if (initialScrollDoneRef.current && !loadingEvents) {
+      persistCurrentScrollSnapshot();
+    }
 
     // Auto-trigger loading next prior generation when user scrolls near the top (§4.2 #1)
     if (
@@ -1634,24 +1917,47 @@ export function useConversationStream({
       !loadingPriorGenRef.current &&
       unloadedPriorGenerations.length > 0
     ) {
-      const now = Date.now();
       if (now - autoTopLoadCooldownAtRef.current >= 650) {
         autoTopLoadCooldownAtRef.current = now;
         void handleLoadPriorGeneration();
       }
     }
-  }, [hasMoreEvents, loadingEarlierEvents, unloadedPriorGenerations.length, handleLoadPriorGeneration]);
+  }, [
+    hasMoreEvents,
+    loadingEarlierEvents,
+    loadingEvents,
+    unloadedPriorGenerations.length,
+    handleLoadPriorGeneration,
+    persistCurrentScrollSnapshot,
+  ]);
 
-  // Initial scroll placement once events load: instant jump to bottom (never 500ms smooth animation
-  // that races with user scroll intent or background prior-generation preload).
-  useEffect(() => {
+  // Initial scroll placement once events load (runs synchronously before paint via `useLayoutEffect`):
+  // 1. Explicit `highlightTurnIndex` always takes priority.
+  // 2. Saved reading position (`!wasAtBottom`) restores exact `[data-turn-index]` anchor + offset
+  //    and preserves `userLockedReading = true`.
+  // 3. Otherwise snaps cleanly to bottom with programmatic scroll guard.
+  useLayoutEffect(() => {
     if (loadingEvents || initialScrollDoneRef.current) return;
-    initialScrollDoneRef.current = true;
     const el = scrollContainerRef.current;
     if (!el) return;
 
+    initialScrollDoneRef.current = true;
+    const saved = pendingRestoreScrollRef.current;
+    pendingRestoreScrollRef.current = null;
+
     if (highlightTurnIndex !== null && highlightTurnIndex !== undefined) {
       return; // handled by highlight effect below
+    }
+
+    if (saved && !saved.wasAtBottom && (turns.length > 0 || loadedPriorSegments.length > 0)) {
+      const targetTop = computeRestoredScrollTop(el, saved);
+      el.scrollTop = targetTop;
+      userAtBottomRef.current = false;
+      userLockedReadingRef.current = true;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const canScroll = el.scrollHeight > el.clientHeight + 80;
+      setShowScrollBottomBtn(distanceFromBottom >= 72 && canScroll);
+      return;
     }
 
     if (turns.length === 0 && loadedPriorSegments.length === 0) {
@@ -1668,18 +1974,18 @@ export function useConversationStream({
       loadedPriorSegments.length > 0 ||
       turns.some((t) => Boolean(t.assistantFinal || t.error));
 
-    const rafId = window.requestAnimationFrame(() => {
-      const container = scrollContainerRef.current;
-      if (!container || userLockedReadingRef.current) return;
-      if (hasConclusionOrMultiple) {
-        container.scrollTop = container.scrollHeight;
-      } else {
-        container.scrollTop = 0;
-      }
-      userAtBottomRef.current = true;
-      setShowScrollBottomBtn(false);
-    });
-    return () => window.cancelAnimationFrame(rafId);
+    if (hasConclusionOrMultiple) {
+      programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+      el.scrollTop = el.scrollHeight;
+    } else {
+      el.scrollTop = 0;
+    }
+    userAtBottomRef.current = true;
+    userLockedReadingRef.current = false;
+    setShowScrollBottomBtn(false);
+    if (eventsRef.current.length > 0) {
+      seenMaxSeqRef.current = eventsRef.current[eventsRef.current.length - 1]!.seq;
+    }
   }, [loadingEvents, isRunning, turns, loadedPriorSegments.length, highlightTurnIndex]);
 
   // Jump & highlight target turn when navigated from CommandPalette search (P1-14)
@@ -1725,6 +2031,7 @@ export function useConversationStream({
     if (!shouldPin) return;
     const el = scrollContainerRef.current;
     if (!el) return;
+    programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     el.scrollTop = el.scrollHeight;
     userAtBottomRef.current = true;
     setShowScrollBottomBtn(false);
@@ -1755,6 +2062,7 @@ export function useConversationStream({
     }
     const el = scrollContainerRef.current;
     if (!el) return;
+    programmaticScrollGuardUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     el.scrollTop = el.scrollHeight;
   }, [isRunning, effectiveLiveText, effectiveLiveThinking, optimisticMsg, turns.length, effectiveEvents.length]);
 
@@ -1903,6 +2211,9 @@ export function useConversationStream({
     userAtBottomRef,
     userLockedReadingRef,
     showScrollBottomBtn,
+    hasUnseenNewContent,
+    visibleTurnCount,
+    setVisibleTurnCount,
     isRunning,
     rolloverChainInfo,
     currentChainGen,

@@ -1461,6 +1461,15 @@ export const WEB_PREFS_BRIDGE_KEYS: readonly string[] = [
   "nous.savedHubs",
   "nous.panelSize",
   "nous.theme",
+  "nous.sidebar.activeTab",
+  "nous.sidebar.hidden",
+  "nous.sidebar.workstreamsExpanded",
+  "nous.sidebar.expandedWorkstreams",
+  "nous.sidebar.expandedBots",
+  "nous.sidebar.expandedProjects",
+  "nous.inspector.open",
+  "nous.inspector.tab",
+  "nous.workstream.lastSubTab",
 ];
 
 const WEB_PREFS_ALIAS_TO_PRIMARY: Readonly<Record<string, string>> = {

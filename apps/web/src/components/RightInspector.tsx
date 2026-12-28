@@ -17,6 +17,8 @@ import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
 import { useResolvedLinkContext } from "../lib/link-policy.js";
 import { macDragRegionProps } from "../lib/platform.js";
+import { getInspectorPaneState, patchInspectorPaneState } from "../lib/ui-prefs.js";
+import { ErrorBoundary } from "./ErrorBoundary.js";
 import { decodeWebPreviewDispatch } from "./MarkdownRenderer.js";
 import {
   extractDelegatedChildIdsFromEvents,
@@ -120,8 +122,9 @@ function RightInspectorInner({
   }
   const activeTab: Exclude<InspectorTab, "terminal"> =
     tabSync.propTab === normalizedPropTab ? tabSync.localTab : normalizedPropTab;
+  const savedPaneState = getInspectorPaneState(session?.id);
   const [lastPreviewSubTab, setLastPreviewSubTab] = useState<PreviewSubTab>(() =>
-    normalizedPropTab === "web" ? "web" : "files",
+    normalizedPropTab === "web" ? "web" : (savedPaneState?.lastPreviewSubTab ?? "files"),
   );
 
   const handleSelectTab = useCallback(
@@ -141,9 +144,9 @@ function RightInspectorInner({
   const incomingWebDispatch = decodeWebPreviewDispatch(initialFilePath);
   const effectiveActiveTab: InspectorTab = incomingWebDispatch ? "web" : activeTab;
 
-  const [visitedDiff, setVisitedDiff] = useState(effectiveActiveTab === "diff");
-  const [visitedFiles, setVisitedFiles] = useState(effectiveActiveTab === "files");
-  const [visitedSidechat, setVisitedSidechat] = useState(effectiveActiveTab === "sidechat");
+  const [visitedDiff, setVisitedDiff] = useState(() => effectiveActiveTab === "diff" || Boolean(savedPaneState?.visitedDiff));
+  const [visitedFiles, setVisitedFiles] = useState(() => effectiveActiveTab === "files" || Boolean(savedPaneState?.visitedFiles));
+  const [visitedSidechat, setVisitedSidechat] = useState(() => effectiveActiveTab === "sidechat" || Boolean(savedPaneState?.visitedSidechat));
   const sidechatMeta = useSidechatTabSummary(session?.id);
 
   useEffect(() => {
@@ -154,6 +157,10 @@ function RightInspectorInner({
       if (effectiveActiveTab === "files") setVisitedFiles(true);
     }
   }, [effectiveActiveTab]);
+
+  useEffect(() => {
+    patchInspectorPaneState(session?.id, { lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat });
+  }, [session?.id, lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat]);
 
   useEffect(() => {
     const raw = initialFilePath?.trim() ?? "";
@@ -228,19 +235,9 @@ function RightInspectorInner({
   const dragRegionProps = macDragRegionProps(Boolean(isMacOverlay));
 
   const collab = useInspectorCollaboration({
-    hubUrl,
-    activeTab,
-    session,
-    childSessions,
-    activeChildSessionId,
-    onSelectChildSession,
-    eventTick,
-    rolloverChainSessionIds,
-    allSessions,
-    liveStepUsageBySession,
-    initialFocusBotId,
-    onClearInitialFocusBotId,
-    lastEventSessionId,
+    hubUrl, activeTab, session, childSessions, activeChildSessionId, onSelectChildSession,
+    eventTick, rolloverChainSessionIds, allSessions, liveStepUsageBySession,
+    initialFocusBotId, onClearInitialFocusBotId, lastEventSessionId,
   });
   const collabNodeId = collab.selectedTraceSession?.nodeId ?? resolvedNodeId;
   const collabNode =
@@ -360,19 +357,12 @@ function RightInspectorInner({
         {(visitedDiff || activeTab === "diff") && (
           <Suspense fallback={<InspectorLazySkeleton />}>
             <LazyInspectorDiffPane
-              active={activeTab === "diff"}
-              hubUrl={hubUrl}
-              theme={theme}
-              session={session}
-              effectiveNodeId={effectiveNodeId}
-              effectiveWorktreePath={effectiveWorktreePath}
-              effectiveBaseRef={effectiveBaseRef}
-              initialDiffRange={initialDiffRange}
-              initialWorktreePath={initialWorktreePath}
-              initialDiffMode={initialDiffMode}
+              active={activeTab === "diff"} hubUrl={hubUrl} theme={theme} session={session}
+              effectiveNodeId={effectiveNodeId} effectiveWorktreePath={effectiveWorktreePath}
+              effectiveBaseRef={effectiveBaseRef} initialDiffRange={initialDiffRange}
+              initialWorktreePath={initialWorktreePath} initialDiffMode={initialDiffMode}
               sessionCheckpointTick={sessionCheckpointTick}
-              onSendReviewComments={onSendReviewComments}
-              onRefresh={onRefresh}
+              onSendReviewComments={onSendReviewComments} onRefresh={onRefresh}
             />
           </Suspense>
         )}
@@ -476,8 +466,8 @@ function RightInspectorInner({
         )}
 
         <InspectorWebPreviewPane
-          active={effectiveActiveTab === "web"} requestedUrl={pendingWebPreviewUrl}
-          onConsumedRequestedUrl={() => setPendingWebPreviewUrl(null)}
+          active={effectiveActiveTab === "web"} sessionId={session?.id ?? null}
+          requestedUrl={pendingWebPreviewUrl} onConsumedRequestedUrl={() => setPendingWebPreviewUrl(null)}
           hubUrl={hubUrl} node={resolvedNode} nodes={nodes} isLocalNode={resolvedIsLocalNode}
         />
 
@@ -492,4 +482,16 @@ function RightInspectorInner({
   );
 }
 
-export const RightInspector = memo(RightInspectorInner);
+export const RightInspector = memo(function RightInspectorWithBoundary(props: RightInspectorProps) {
+  return (
+    <ErrorBoundary
+      scope="panel"
+      testId="inspector-error-boundary-fallback"
+      title="右侧检查器渲染异常"
+      resetKeys={[props.tab, props.session?.id ?? null]}
+      onClose={props.onClose}
+    >
+      <RightInspectorInner {...props} />
+    </ErrorBoundary>
+  );
+});

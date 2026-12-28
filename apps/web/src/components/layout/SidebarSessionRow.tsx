@@ -274,6 +274,7 @@ export function SidebarSessionRow({
     <div
       className="sidebar-session-row"
       data-active={active}
+      data-session-id={sess.id}
       data-menu-open={menuOpen ? "true" : undefined}
       data-testid="sidebar-session-row"
       style={{ paddingLeft: indent }}

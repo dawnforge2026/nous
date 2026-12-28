@@ -90,6 +90,8 @@ export interface ConversationStageProps {
   liveDurableEvents?: readonly DurableEventRecord[];
   /** True when this pane owns keyboard/drop focus (always true outside Split View). */
   isFocusedPane?: boolean;
+  /** True on mobile viewports (< 900px) where auto-focusing composer would pop up the virtual keyboard. */
+  isMobileViewport?: boolean;
   eventTick: number;
   /** Session ID associated with the latest durable WS `eventTick` (isolates reloads to active session — FE-P1-1). */
   lastEventSessionId?: string | null;

@@ -118,6 +118,61 @@ export function shouldHandleNativeDropForPane(isFocusedPane: boolean): boolean {
   return Boolean(isFocusedPane);
 }
 
+export interface AutoFocusComposerGuardParams {
+  isMobileViewport: boolean;
+  isFocusedPane: boolean;
+  isViewingOlderSegment?: boolean;
+  doc?: Pick<Document, "querySelector" | "activeElement" | "body" | "documentElement"> | null;
+  win?: Pick<Window, "getSelection"> | null;
+}
+
+/**
+ * Pure guard controlling desktop auto-focus of `ConversationComposer` on session switch/creation:
+ * - Never fires on mobile viewports, unfocused Split View panes, or read-only older rollover segments.
+ * - Never steals focus if a modal/dialog/command palette is open, if the user is editing a title/input/search,
+ *   or if the user has an active non-collapsed text selection.
+ */
+export function shouldAutoFocusComposer(params: AutoFocusComposerGuardParams): boolean {
+  if (params.isMobileViewport) return false;
+  if (!params.isFocusedPane) return false;
+  if (params.isViewingOlderSegment) return false;
+
+  const doc = params.doc !== undefined ? params.doc : typeof document !== "undefined" ? document : null;
+  const win = params.win !== undefined ? params.win : typeof window !== "undefined" ? window : null;
+  if (!doc) return false;
+
+  if (
+    typeof doc.querySelector === "function" &&
+    doc.querySelector(
+      '[role="dialog"][aria-modal="true"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .cmdk-overlay, .radix-content',
+    )
+  ) {
+    return false;
+  }
+
+  const activeEl = doc.activeElement as HTMLElement | null;
+  if (activeEl && activeEl !== doc.body && activeEl !== doc.documentElement) {
+    const tag = activeEl.tagName?.toLowerCase();
+    if (
+      tag === "input" ||
+      tag === "textarea" ||
+      tag === "select" ||
+      Boolean(activeEl.isContentEditable)
+    ) {
+      if (activeEl.id !== "turn-prompt-input") {
+        return false;
+      }
+    }
+  }
+
+  const selection = typeof win?.getSelection === "function" ? win.getSelection() : null;
+  if (selection && !selection.isCollapsed && String(selection).trim().length > 0) {
+    return false;
+  }
+
+  return true;
+}
+
 export interface UseConversationActionsParams {
   hubUrl: string;
   session: SessionSummary;
@@ -126,6 +181,8 @@ export interface UseConversationActionsParams {
   bots: BotSummary[];
   effectiveCwd: string;
   isFocusedPane?: boolean;
+  isMobileViewport?: boolean;
+  isViewingOlderSegment?: boolean;
   isRunning: boolean;
   turns: ConversationTurn[];
   activeStreamSessionId: string;
@@ -161,6 +218,8 @@ export function useConversationActions({
   bots,
   effectiveCwd,
   isFocusedPane = true,
+  isMobileViewport,
+  isViewingOlderSegment = false,
   isRunning,
   turns,
   activeStreamSessionId,
@@ -451,6 +510,36 @@ export function useConversationActions({
       }
     });
   }, []);
+
+  // Desktop auto-focus composer at end of restored draft on session switch / creation (strictly guarded)
+  const resolvedIsMobileViewport =
+    typeof isMobileViewport === "boolean"
+      ? isMobileViewport
+      : typeof window !== "undefined" && window.innerWidth < 900;
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const rafId = window.requestAnimationFrame(() => {
+      if (
+        !shouldAutoFocusComposer({
+          isMobileViewport: resolvedIsMobileViewport,
+          isFocusedPane: isFocusedPaneRef.current,
+          isViewingOlderSegment,
+        })
+      ) {
+        return;
+      }
+      const el = textareaRef.current;
+      if (!el || el.disabled) return;
+      el.focus({ preventScroll: true });
+      const len = el.value.length;
+      try {
+        el.setSelectionRange(len, len);
+      } catch {
+        // Ignore selection range errors on detached/unsupported elements
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeStreamSessionId, resolvedIsMobileViewport, isViewingOlderSegment]);
 
   const revokeUnusedAttachmentUrls = useCallback(
     (items: readonly PendingAttachment[], keepIds?: ReadonlySet<string>) => {
@@ -1354,6 +1443,7 @@ export function useConversationActions({
           setPromptProgrammatically("");
           clearAllAttachments({ revokeUrls: true });
           clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
+          onUserSubmittedMessage();
           toast.success(
             artifactRefs.length > 0
               ? `已发送运行中实时纠偏指令（附带 ${artifactRefs.length} 个附件）`
