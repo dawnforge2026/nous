@@ -1082,6 +1082,199 @@ public actor SyncEngine {
         }
     }
 
+    // MARK: - Universal File Preview & Workspace Tree APIs
+
+    private nonisolated static func buildStrictQueryPath(_ basePath: String, queryItems: [URLQueryItem]) -> String {
+        guard !queryItems.isEmpty else { return basePath }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+#")
+        let encodedQuery = queryItems.compactMap { item -> String? in
+            guard let name = item.name.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+            let val = (item.value ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+            return "\(name)=\(val)"
+        }.joined(separator: "&")
+        return encodedQuery.isEmpty ? basePath : "\(basePath)?\(encodedQuery)"
+    }
+
+    public nonisolated static func filePreviewPath(target: FilePreviewTarget, path: String) throws -> String {
+        let base: String
+        if let sid = target.sessionId {
+            base = "/api/v1/sessions/\(escapePathSegment(sid))/files/preview"
+        } else if let nid = target.nodeId {
+            base = "/api/v1/nodes/\(escapePathSegment(nid))/files/preview"
+        } else {
+            throw FilePreviewError(
+                code: .missingTarget,
+                message: "A session or node context is required to preview files."
+            )
+        }
+        var items = [URLQueryItem(name: "path", value: path)]
+        if let cwd = target.cwd {
+            items.append(URLQueryItem(name: "cwd", value: cwd))
+        }
+        return buildStrictQueryPath(base, queryItems: items)
+    }
+
+    public nonisolated static func fileRawPath(target: FilePreviewTarget, path: String) throws -> String {
+        let base: String
+        if let sid = target.sessionId {
+            base = "/api/v1/sessions/\(escapePathSegment(sid))/files/raw"
+        } else if let nid = target.nodeId {
+            base = "/api/v1/nodes/\(escapePathSegment(nid))/files/raw"
+        } else {
+            throw FilePreviewError(
+                code: .missingTarget,
+                message: "A session or node context is required to load raw file data."
+            )
+        }
+        var items = [URLQueryItem(name: "path", value: path)]
+        if let cwd = target.cwd {
+            items.append(URLQueryItem(name: "cwd", value: cwd))
+        }
+        return buildStrictQueryPath(base, queryItems: items)
+    }
+
+    public nonisolated static func fileOpenExternalPath(target: FilePreviewTarget) throws -> String {
+        if let sid = target.sessionId {
+            return "/api/v1/sessions/\(escapePathSegment(sid))/files/open"
+        } else if let nid = target.nodeId {
+            return "/api/v1/nodes/\(escapePathSegment(nid))/files/open"
+        } else {
+            throw FilePreviewError(
+                code: .missingTarget,
+                message: "A session or node context is required to open files externally."
+            )
+        }
+    }
+
+    public nonisolated static func workspaceFileTreePath(
+        nodeId: String,
+        cwd: String,
+        relPath: String = "",
+        maxEntries: Int = 200
+    ) -> String {
+        let base = "/api/v1/nodes/\(escapePathSegment(nodeId))/files/tree"
+        let clampedMax = max(1, min(1000, maxEntries))
+        let items = [
+            URLQueryItem(name: "cwd", value: cwd),
+            URLQueryItem(name: "path", value: relPath),
+            URLQueryItem(name: "maxEntries", value: "\(clampedMax)"),
+        ]
+        return buildStrictQueryPath(base, queryItems: items)
+    }
+
+    public func fetchFilePreview(
+        target: FilePreviewTarget,
+        path: String
+    ) async throws -> FilePreviewResponse {
+        let requestPath = try Self.filePreviewPath(target: target, path: path)
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(
+                method: "GET",
+                path: requestPath,
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 20
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw FilePreviewError.fromHttpResponse(status: res.status, body: res.text)
+            }
+            return try res.decode(FilePreviewResponse.self)
+        }
+    }
+
+    public func fetchFileRawData(
+        target: FilePreviewTarget,
+        path: String
+    ) async throws -> Data {
+        let requestPath = try Self.fileRawPath(target: target, path: path)
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(
+                method: "GET",
+                path: requestPath,
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 30
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw FilePreviewError.fromHttpResponse(status: res.status, body: res.text)
+            }
+            return res.body
+        }
+    }
+
+    public func openFileExternally(
+        target: FilePreviewTarget,
+        path: String,
+        app: String = "vscode",
+        line: Int? = nil,
+        column: Int? = nil
+    ) async throws -> FilePreviewOpenExternalResponse {
+        struct Body: Encodable {
+            let path: String
+            let cwd: String?
+            let app: String
+            let line: Int?
+            let column: Int?
+        }
+        let requestPath = try Self.fileOpenExternalPath(target: target)
+        let encoded = try JSONEncoder().encode(
+            Body(path: path, cwd: target.cwd, app: app, line: line, column: column)
+        )
+        return try await executeWithRevocationGuard { transport in
+            let res = try await transport.request(
+                method: "POST",
+                path: requestPath,
+                headers: ["content-type": "application/json"],
+                body: encoded,
+                timeoutSeconds: 15
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw FilePreviewError.fromHttpResponse(status: res.status, body: res.text)
+            }
+            return try res.decode(FilePreviewOpenExternalResponse.self)
+        }
+    }
+
+    public func fetchWorkspaceFileTree(
+        nodeId: String,
+        cwd: String,
+        relPath: String = "",
+        maxEntries: Int = 200
+    ) async throws -> WorkspaceTreeResponse {
+        let requestPath = Self.workspaceFileTreePath(
+            nodeId: nodeId,
+            cwd: cwd,
+            relPath: relPath,
+            maxEntries: maxEntries
+        )
+        return try await withTransportRetry { transport in
+            let res = try await transport.request(
+                method: "GET",
+                path: requestPath,
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 20
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw FilePreviewError.fromHttpResponse(status: res.status, body: res.text)
+            }
+            return try res.decode(WorkspaceTreeResponse.self)
+        }
+    }
+
     public func searchSessions(query: String, limit: Int = 20) async throws -> [SessionSearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }

@@ -45,6 +45,18 @@ struct SessionInspectorSheetView: View {
         return store.snapshot.nodes.first(where: { $0.id == nodeId })
     }
 
+    private var workspaceRootCwd: String? {
+        if let wt = session?.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wt.isEmpty {
+            return wt
+        }
+        if let pid = session?.projectId,
+           let repo = store.snapshot.projects.first(where: { $0.id == pid })?.repoPath.trimmingCharacters(in: .whitespacesAndNewlines),
+           !repo.isEmpty {
+            return repo
+        }
+        return nil
+    }
+
     private var catalogContextWindow: Int? {
         guard let s = session else { return nil }
         for provider in store.providerCatalog {
@@ -456,6 +468,35 @@ struct SessionInspectorSheetView: View {
             .listRowBackground(NousTheme.cardBackground)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("inspector-provenance-card")
+
+            if let cwd = workspaceRootCwd, !session.nodeId.isEmpty {
+                NavigationLink {
+                    WorkspaceFilesBrowserView(
+                        store: store,
+                        sessionId: session.id,
+                        nodeId: session.nodeId,
+                        rootCwd: cwd
+                    )
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.badge.magnifyingglass")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NousTheme.accent)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.t("Browse Workspace Files", "浏览工作区文件"))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                            Text(L10n.t("Explore docs, plans, and source code", "查看文档、方案与源码文件"))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listRowBackground(NousTheme.cardBackground)
+                .accessibilityIdentifier("inspector-browse-files-button")
+            }
         }
     }
 

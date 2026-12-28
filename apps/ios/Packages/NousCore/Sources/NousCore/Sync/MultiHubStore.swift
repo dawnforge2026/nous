@@ -144,9 +144,13 @@ public final class MultiHubStore: SyncEngineDelegate {
     private var backgroundEnteredAt: Date?
     private var alertTracker = MobileAlertTracker()
     private let artifactCache = NSCache<NSString, NSData>()
+    private let fileRawCache = NSCache<NSString, NSData>()
     private var showcaseEventsBySessionId: [String: [SessionEvent]] = [:]
     private var showcaseWorkstreamDetailsById: [String: WorkstreamDetail] = [:]
     private var showcaseWorkstreamDocsByKey: [String: WorkstreamDoc] = [:]
+    private var showcaseFilePreviewsByPath: [String: FilePreviewResponse] = [:]
+    private var showcaseFileRawDataByPath: [String: Data] = [:]
+    private var showcaseWorkspaceTreesByKey: [String: WorkspaceTreeResponse] = [:]
 
     public init(
         keychain: KeychainStore = KeychainStore(),
@@ -170,6 +174,8 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
         artifactCache.countLimit = 48
         artifactCache.totalCostLimit = 48 * 1024 * 1024
+        fileRawCache.countLimit = 24
+        fileRawCache.totalCostLimit = 32 * 1024 * 1024
         self.savedBarkTemplate = try? keychain.loadBarkTemplate()
         loadPersistedHubs()
     }
@@ -280,6 +286,9 @@ public final class MultiHubStore: SyncEngineDelegate {
         pairedDevices: [ClientDeviceRecord] = [],
         workstreamDetailsById: [String: WorkstreamDetail] = [:],
         workstreamDocsByKey: [String: WorkstreamDoc] = [:],
+        filePreviewsByPath: [String: FilePreviewResponse] = [:],
+        fileRawDataByPath: [String: Data] = [:],
+        workspaceTreesByKey: [String: WorkspaceTreeResponse] = [:],
         selectedTab: CockpitTab = .sessions,
         selectedSessionId: String? = nil,
         selectedWorkstreamId: String? = nil,
@@ -294,6 +303,9 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.showcaseEventsBySessionId = eventsBySessionId
         self.showcaseWorkstreamDetailsById = workstreamDetailsById
         self.showcaseWorkstreamDocsByKey = workstreamDocsByKey
+        self.showcaseFilePreviewsByPath = filePreviewsByPath
+        self.showcaseFileRawDataByPath = fileRawDataByPath
+        self.showcaseWorkspaceTreesByKey = workspaceTreesByKey
         self.cronJobs = cronJobs
         self.providerCatalog = providerCatalog
         self.pairedDevices = pairedDevices
@@ -489,6 +501,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         activeTurnStartedAtMs = nil
         alertTracker.reset(for: hubId)
         artifactCache.removeAllObjects()
+        fileRawCache.removeAllObjects()
         savePersistedHubs()
         guard !isShowcaseMode else { return }
         await connectActiveHub(force: true)
@@ -699,6 +712,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public func clearCache(for hubId: String) async {
         try? await cacheStore.clearCache(hubId: hubId)
         artifactCache.removeAllObjects()
+        fileRawCache.removeAllObjects()
         if activeHubId == hubId && !isShowcaseMode {
             activeSessionEvents = []
         }
@@ -2204,6 +2218,141 @@ public final class MultiHubStore: SyncEngineDelegate {
         let data = try await engine.fetchArtifactData(artifactId: artifactId, downloadUrl: downloadUrl)
         artifactCache.setObject(data as NSData, forKey: artifactId as NSString, cost: data.count)
         return data
+    }
+
+    // MARK: - Universal File Preview & Workspace File Browser
+
+    public func fetchFilePreview(
+        target: FilePreviewTarget,
+        path: String
+    ) async throws -> FilePreviewResponse {
+        if isShowcaseMode {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let hit = showcaseFilePreviewsByPath[trimmed] {
+                return hit
+            }
+            let normalized = trimmed.hasPrefix("./") ? String(trimmed.dropFirst(2)) : trimmed
+            if let hit = showcaseFilePreviewsByPath[normalized] {
+                return hit
+            }
+            if let suffixHit = showcaseFilePreviewsByPath.first(where: { key, val in
+                key.hasSuffix("/\(normalized)") || val.path.hasSuffix("/\(normalized)") || val.name == normalized
+            })?.value {
+                return suffixHit
+            }
+            throw FilePreviewError(
+                code: .fileNotFound,
+                status: 404,
+                message: "Showcase fixture file not found: \(path)"
+            )
+        }
+        guard let engine = activeEngine else {
+            throw FilePreviewError(
+                code: .nodeOffline,
+                status: 503,
+                message: "No active Hub connection"
+            )
+        }
+        return try await engine.fetchFilePreview(target: target, path: path)
+    }
+
+    public func fetchFileRawData(
+        target: FilePreviewTarget,
+        path: String,
+        bypassCache: Bool = false
+    ) async throws -> Data {
+        let cacheKey = "\(target.sessionId ?? "")|\(target.nodeId ?? "")|\(target.cwd ?? "")|\(path)" as NSString
+        if !bypassCache, let cached = fileRawCache.object(forKey: cacheKey) {
+            return cached as Data
+        }
+        if isShowcaseMode {
+            if let data = showcaseFileRawDataByPath[path] {
+                fileRawCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
+                return data
+            }
+            let normalized = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+            if let hit = showcaseFileRawDataByPath.first(where: { key, _ in
+                key == normalized || key.hasSuffix("/\(normalized)")
+            })?.value {
+                fileRawCache.setObject(hit as NSData, forKey: cacheKey, cost: hit.count)
+                return hit
+            }
+            throw FilePreviewError(
+                code: .fileNotFound,
+                status: 404,
+                message: "Raw showcase data unavailable for \(path)"
+            )
+        }
+        guard let engine = activeEngine else {
+            throw FilePreviewError(
+                code: .nodeOffline,
+                status: 503,
+                message: "No active Hub connection"
+            )
+        }
+        let data = try await engine.fetchFileRawData(target: target, path: path)
+        fileRawCache.setObject(data as NSData, forKey: cacheKey, cost: data.count)
+        return data
+    }
+
+    public func openFileExternally(
+        target: FilePreviewTarget,
+        path: String,
+        app: String = "vscode",
+        line: Int? = nil,
+        column: Int? = nil
+    ) async throws -> FilePreviewOpenExternalResponse {
+        if isShowcaseMode {
+            return FilePreviewOpenExternalResponse(
+                ok: true,
+                opened: true,
+                path: path,
+                app: app,
+                command: app == "vscode" ? "code -g \(path)" : "open \(path)"
+            )
+        }
+        guard let engine = activeEngine else {
+            throw FilePreviewError(
+                code: .nodeOffline,
+                status: 503,
+                message: "No active Hub connection"
+            )
+        }
+        return try await engine.openFileExternally(
+            target: target,
+            path: path,
+            app: app,
+            line: line,
+            column: column
+        )
+    }
+
+    public func fetchWorkspaceFileTree(
+        nodeId: String,
+        cwd: String,
+        relPath: String = "",
+        maxEntries: Int = 200
+    ) async throws -> WorkspaceTreeResponse {
+        if isShowcaseMode {
+            let trimmedRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            if let hit = showcaseWorkspaceTreesByKey[trimmedRel] {
+                return hit
+            }
+            return WorkspaceTreeResponse(relPath: trimmedRel, entries: [], truncated: false)
+        }
+        guard let engine = activeEngine else {
+            throw FilePreviewError(
+                code: .nodeOffline,
+                status: 503,
+                message: "No active Hub connection"
+            )
+        }
+        return try await engine.fetchWorkspaceFileTree(
+            nodeId: nodeId,
+            cwd: cwd,
+            relPath: relPath,
+            maxEntries: maxEntries
+        )
     }
 
     public func fetchPushChannel() async throws -> DevicePushGetResponse {

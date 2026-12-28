@@ -5,11 +5,32 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Density & Caches
+// MARK: - Density, Environment & Caches
 
 enum MarkdownDensity: Sendable, Equatable {
     case regular
     case compact
+    case document
+}
+
+private struct NousFilePreviewContextKey: EnvironmentKey {
+    static let defaultValue: FilePreviewTarget? = nil
+}
+
+private struct NousOpenFilePreviewKey: EnvironmentKey {
+    static let defaultValue: (@MainActor @Sendable (ClickableFileRef) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var nousFilePreviewContext: FilePreviewTarget? {
+        get { self[NousFilePreviewContextKey.self] }
+        set { self[NousFilePreviewContextKey.self] = newValue }
+    }
+
+    var nousOpenFilePreview: (@MainActor @Sendable (ClickableFileRef) -> Void)? {
+        get { self[NousOpenFilePreviewKey.self] }
+        set { self[NousOpenFilePreviewKey.self] = newValue }
+    }
 }
 
 private final class ParsedMarkdownBlocksBox: NSObject {
@@ -19,7 +40,7 @@ private final class ParsedMarkdownBlocksBox: NSObject {
     }
 }
 
-private enum MarkdownBlockCache {
+enum MarkdownBlockCache {
     @MainActor private static let cache: NSCache<NSString, ParsedMarkdownBlocksBox> = {
         let c = NSCache<NSString, ParsedMarkdownBlocksBox>()
         c.countLimit = 96
@@ -49,24 +70,26 @@ private final class HighlightedCodeBox: NSObject {
     }
 }
 
-private enum CodeHighlightCache {
+enum CodeHighlightCache {
     @MainActor private static let cache: NSCache<NSString, HighlightedCodeBox> = {
         let c = NSCache<NSString, HighlightedCodeBox>()
-        c.countLimit = 128
-        c.totalCostLimit = 4 * 1024 * 1024
+        c.countLimit = 256
+        c.totalCostLimit = 5 * 1024 * 1024
         return c
     }()
 
-    @MainActor static func highlighted(code: String, language: String) -> AttributedString {
-        let key = "\(language)\u{0}\(code)" as NSString
+    @MainActor static func highlighted(code: String, language: String, fontSize: CGFloat? = nil) -> AttributedString {
+        let sizeKey = fontSize.map { String(format: "%.1f", $0) } ?? "caption"
+        let key = "\(language)\u{0}\(sizeKey)\u{0}\(code)" as NSString
         if let hit = cache.object(forKey: key) {
             return hit.attributed
         }
+        let font: Font = fontSize.map { .system(size: $0, design: .monospaced) } ?? .system(.caption, design: .monospaced)
         let tokens = CodeSyntaxTokenizer.tokenize(code: code, language: language)
         var result = AttributedString()
         for token in tokens {
             var part = AttributedString(token.text)
-            part.font = .system(.caption, design: .monospaced)
+            part.font = font
             switch token.kind {
             case .plain: part.foregroundColor = NousTheme.inkPrimary
             case .keyword: part.foregroundColor = NousTheme.syntaxKeyword
@@ -86,17 +109,10 @@ private enum CodeHighlightCache {
     }
 }
 
-private struct InspectedFileLink: Identifiable, Equatable {
+private struct PresentedFilePreviewSheet: Identifiable, Equatable {
     let id = UUID()
-    let path: String
-    let lineFragment: String?
-
-    var copyText: String {
-        if let lineFragment, !lineFragment.isEmpty {
-            return "\(path)#\(lineFragment)"
-        }
-        return path
-    }
+    let ref: ClickableFileRef
+    let target: FilePreviewTarget
 }
 
 // MARK: - Block-Level Markdown Content View
@@ -116,15 +132,26 @@ struct MarkdownContentView: View, Equatable {
     var store: MultiHubStore? = nil
     var density: MarkdownDensity = .regular
     var isStreaming: Bool = false
+    var fontScale: CGFloat = 1.0
+    var highlightQuery: String = ""
+    var headingAnchorPrefix: String? = nil
+    var blockAnchorPrefix: String? = nil
+
+    @Environment(\.nousFilePreviewContext) private var envFilePreviewContext
+    @Environment(\.nousOpenFilePreview) private var envOpenFilePreview
 
     @State private var lightboxArtifact: ArtifactRef? = nil
-    @State private var inspectedFileLink: InspectedFileLink? = nil
+    @State private var presentedFilePreview: PresentedFilePreviewSheet? = nil
 
     nonisolated static func == (lhs: MarkdownContentView, rhs: MarkdownContentView) -> Bool {
         lhs.text == rhs.text
             && lhs.artifacts == rhs.artifacts
             && lhs.density == rhs.density
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.fontScale == rhs.fontScale
+            && lhs.highlightQuery == rhs.highlightQuery
+            && lhs.headingAnchorPrefix == rhs.headingAnchorPrefix
+            && lhs.blockAnchorPrefix == rhs.blockAnchorPrefix
     }
 
     private var blocks: [MarkdownBlock] {
@@ -136,12 +163,56 @@ struct MarkdownContentView: View, Equatable {
     }
 
     private var blockSpacing: CGFloat {
-        density == .regular ? 10 : 7
+        switch density {
+        case .document: return 14
+        case .regular: return 10
+        case .compact: return 7
+        }
+    }
+
+    private var effectiveFilePreviewTarget: FilePreviewTarget {
+        if let env = envFilePreviewContext, env.isResolvable {
+            return env
+        }
+        if let store {
+            if let sid = store.selectedSessionId,
+               let sess = store.snapshot.sessions.first(where: { $0.id == sid }) {
+                let projectRepo = sess.projectId.flatMap { pid in
+                    store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+                }
+                return FilePreviewTarget(
+                    sessionId: sess.id,
+                    nodeId: sess.nodeId,
+                    cwd: sess.worktreePath ?? projectRepo
+                )
+            }
+            if let onlineNode = store.snapshot.nodes.first(where: { $0.status == "online" }) ?? store.snapshot.nodes.first {
+                let projectRepo = store.snapshot.projects.first(where: { $0.nodeId == onlineNode.id })?.repoPath
+                return FilePreviewTarget(sessionId: nil, nodeId: onlineNode.id, cwd: projectRepo)
+            }
+        }
+        return FilePreviewTarget()
+    }
+
+    private func resolveClickableFileRef(from url: URL) -> ClickableFileRef? {
+        if let decoded = ClickableFileRefParser.decodeDispatchURL(url) {
+            return decoded
+        }
+        let scheme = url.scheme?.lowercased()
+        if scheme == "file" {
+            return ClickableFileRefParser.parse(url.absoluteString, allowBareKnownFiles: true, allowBareRelativeFilename: true)
+        }
+        if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "nous" {
+            return nil
+        }
+        // Relative markdown links like `[arch.md](docs/arch.md#L20)` or `[other.md](./other.md)`
+        let raw = url.absoluteString
+        return ClickableFileRefParser.parse(raw, allowBareKnownFiles: true, allowBareRelativeFilename: true)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: blockSpacing) {
-            renderBlocks(blocks, inQuote: false)
+            renderBlocks(blocks, inQuote: false, attachTopLevelAnchors: true)
 
             if !imageArtifacts.isEmpty {
                 ArtifactThumbnailStrip(artifacts: imageArtifacts, store: store) { tapped in
@@ -150,14 +221,16 @@ struct MarkdownContentView: View, Equatable {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            if url.scheme?.lowercased() == "file" {
-                let path = url.path.removingPercentEncoding ?? url.path
-                let fragment = url.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let ref = resolveClickableFileRef(from: url) {
                 Haptics.light()
-                inspectedFileLink = InspectedFileLink(
-                    path: path.isEmpty ? url.absoluteString : path,
-                    lineFragment: (fragment?.isEmpty == false) ? fragment : nil
-                )
+                if let envOpenFilePreview {
+                    envOpenFilePreview(ref)
+                } else {
+                    presentedFilePreview = PresentedFilePreviewSheet(
+                        ref: ref,
+                        target: effectiveFilePreviewTarget
+                    )
+                }
                 return .handled
             }
             return .systemAction
@@ -165,81 +238,127 @@ struct MarkdownContentView: View, Equatable {
         .sheet(item: $lightboxArtifact) { artifact in
             ImageLightboxSheet(artifact: artifact, store: store)
         }
-        .sheet(item: $inspectedFileLink) { fileLink in
-            FileLinkInspectorSheet(fileLink: fileLink)
+        .sheet(item: $presentedFilePreview) { request in
+            FilePreviewSheetView(
+                store: store,
+                initialRef: request.ref,
+                target: request.target
+            )
         }
     }
 
     @ViewBuilder
-    private func renderBlocks(_ blocks: [MarkdownBlock], inQuote: Bool) -> some View {
+    private func renderBlocks(_ blocks: [MarkdownBlock], inQuote: Bool, attachTopLevelAnchors: Bool = false) -> some View {
         ForEach(blocks) { block in
-            switch block.kind {
-            case .heading(let level, let content):
-                headingView(level: level, text: content)
+            blockView(block, inQuote: inQuote)
+                .modifier(OptionalAnchorIdModifier(anchorId: anchorId(for: block, isTopLevel: attachTopLevelAnchors)))
+        }
+    }
 
-            case .paragraph(let content):
-                let style: InlineTypographySpec = inQuote
-                    ? .quote(density: density)
-                    : .body(density: density)
-                MarkdownInlineRenderer.render(content, style: style)
-                    .foregroundStyle(inQuote ? NousTheme.inkSecondary : NousTheme.inkPrimary)
-                    .lineSpacing(inQuote ? 3 : (density == .regular ? 5 : 3))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+    private func anchorId(for block: MarkdownBlock, isTopLevel: Bool) -> String? {
+        guard isTopLevel else { return nil }
+        if case .heading = block.kind, let prefix = headingAnchorPrefix {
+            return "\(prefix)\(block.id)"
+        }
+        if let bPrefix = blockAnchorPrefix {
+            return "\(bPrefix)\(block.id)"
+        }
+        return nil
+    }
 
-            case .list(let items):
-                VStack(alignment: .leading, spacing: density == .regular ? 6 : 4) {
-                    ForEach(items) { item in
-                        listItemView(item, inQuote: inQuote)
-                    }
-                }
+    @ViewBuilder
+    private func blockView(_ block: MarkdownBlock, inQuote: Bool) -> some View {
+        switch block.kind {
+        case .heading(let level, let content):
+            headingView(level: level, text: content)
 
-            case .blockquote, .blockquoteBlocks:
-                if let childBlocks = block.kind.resolvedBlockquoteBlocks {
-                    blockquoteView(blocks: childBlocks)
-                }
+        case .paragraph(let content):
+            let style: InlineTypographySpec = inQuote
+                ? .quote(density: density, fontScale: fontScale)
+                : .body(density: density, fontScale: fontScale)
+            let spacing: CGFloat = inQuote
+                ? (density == .document ? 5 : 3)
+                : (density == .document ? 6 : (density == .regular ? 5 : 3))
+            MarkdownInlineRenderer.render(content, style: style, highlightQuery: highlightQuery)
+                .foregroundStyle(inQuote ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                .lineSpacing(spacing)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
 
-            case .thematicBreak:
-                Divider()
-                    .overlay(NousTheme.strongHairline)
-                    .padding(.vertical, 4)
-
-            case .table(let headers, let alignments, let rows):
-                MarkdownTableCard(headers: headers, alignments: alignments, rows: rows)
-
-            case .codeBlock(let language, let code):
-                SyntaxCodeBlockCard(language: language, code: code)
-
-            case .details(let summary, let innerBlocks):
-                MarkdownDetailsDisclosure(summary: summary) {
-                    renderNestedBlocks(innerBlocks, inQuote: false)
-                }
-
-            case .outboundDraft(let draft):
-                OutboundDraftCard(draft: draft)
+        case .list(let items):
+            let listSpacing: CGFloat = switch density {
+            case .document: 8
+            case .regular: 6
+            case .compact: 4
             }
+            VStack(alignment: .leading, spacing: listSpacing) {
+                ForEach(items) { item in
+                    listItemView(item, inQuote: inQuote)
+                }
+            }
+
+        case .blockquote, .blockquoteBlocks:
+            if let childBlocks = block.kind.resolvedBlockquoteBlocks {
+                blockquoteView(blocks: childBlocks)
+            }
+
+        case .callout(let kind, let childBlocks):
+            MarkdownCalloutCard(kind: kind) {
+                renderNestedBlocks(childBlocks, inQuote: false)
+            }
+
+        case .thematicBreak:
+            Divider()
+                .overlay(NousTheme.strongHairline)
+                .padding(.vertical, density == .document ? 8 : 4)
+
+        case .table(let headers, let alignments, let rows):
+            MarkdownTableCard(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                highlightQuery: highlightQuery
+            )
+
+        case .codeBlock(let language, let code):
+            SyntaxCodeBlockCard(language: language, code: code)
+
+        case .details(let summary, let innerBlocks):
+            MarkdownDetailsDisclosure(summary: summary) {
+                renderNestedBlocks(innerBlocks, inQuote: false)
+            }
+
+        case .outboundDraft(let draft):
+            OutboundDraftCard(draft: draft)
         }
     }
 
     @ViewBuilder
     private func headingView(level: Int, text: String) -> some View {
-        let style = InlineTypographySpec.heading(level: level, density: density)
-        let topPad: CGFloat = switch level {
-        case 1: density == .regular ? 10 : 6
-        case 2: density == .regular ? 9 : 5
-        case 3: density == .regular ? 6 : 4
+        let style = InlineTypographySpec.heading(level: level, density: density, fontScale: fontScale)
+        let topPad: CGFloat = switch (density, level) {
+        case (.document, 1): 20
+        case (.document, 2): 18
+        case (.document, 3): 14
+        case (.document, _): 8
+        case (.regular, 1): 10
+        case (.regular, 2): 9
+        case (.regular, 3): 6
+        case (.compact, 1): 6
+        case (.compact, 2): 5
+        case (.compact, 3): 4
         default: 3
         }
-        let bottomPad: CGFloat = level <= 2 ? 2 : 0
+        let bottomPad: CGFloat = (density == .document && level <= 2) ? 4 : (level <= 2 ? 2 : 0)
 
-        VStack(alignment: .leading, spacing: 5) {
-            MarkdownInlineRenderer.render(text, style: style)
+        VStack(alignment: .leading, spacing: density == .document ? 7 : 5) {
+            MarkdownInlineRenderer.render(text, style: style, highlightQuery: highlightQuery)
                 .foregroundStyle(level == 6 ? NousTheme.inkSecondary : NousTheme.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
-            if level == 2 {
+            if (density == .document && (level == 1 || level == 2)) || (density != .document && level == 2) {
                 Divider()
-                    .overlay(NousTheme.hairline)
+                    .overlay(level == 1 ? NousTheme.strongHairline : NousTheme.hairline)
             }
         }
         .padding(.top, topPad)
@@ -249,7 +368,7 @@ struct MarkdownContentView: View, Equatable {
     private func renderNestedBlocks(_ nested: [MarkdownBlock], inQuote: Bool) -> AnyView {
         AnyView(
             VStack(alignment: .leading, spacing: inQuote ? 6 : 8) {
-                renderBlocks(nested, inQuote: inQuote)
+                renderBlocks(nested, inQuote: inQuote, attachTopLevelAnchors: false)
             }
         )
     }
@@ -262,15 +381,22 @@ struct MarkdownContentView: View, Equatable {
             renderNestedBlocks(blocks, inQuote: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 7)
-        .padding(.horizontal, 10)
+        .padding(.vertical, density == .document ? 9 : 7)
+        .padding(.horizontal, density == .document ? 12 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func listItemView(_ item: MarkdownListItem, inQuote: Bool) -> some View {
         let isCompleted = (item.isChecked == true)
-        let style: InlineTypographySpec = inQuote ? .quote(density: density) : .body(density: density)
+        let style: InlineTypographySpec = inQuote
+            ? .quote(density: density, fontScale: fontScale)
+            : .body(density: density, fontScale: fontScale)
+        let lineSpace: CGFloat = switch density {
+        case .document: 5
+        case .regular: 4
+        case .compact: 2.5
+        }
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -284,21 +410,26 @@ struct MarkdownContentView: View, Equatable {
                         .font(
                             item.isOrdered
                                 ? .subheadline.monospacedDigit().weight(.medium)
-                                : (density == .regular ? .body.weight(.semibold) : .subheadline.weight(.semibold))
+                                : (density == .compact ? .subheadline.weight(.semibold) : .body.weight(.semibold))
                         )
                         .foregroundStyle(NousTheme.accent)
                         .frame(minWidth: item.isOrdered ? 20 : 12, alignment: .leading)
                 }
-                MarkdownInlineRenderer.render(item.text, style: style, muted: isCompleted)
-                    .foregroundStyle(
-                        isCompleted
-                            ? NousTheme.inkMuted
-                            : (inQuote ? NousTheme.inkSecondary : NousTheme.inkPrimary)
-                    )
-                    .strikethrough(isCompleted, color: NousTheme.inkMuted.opacity(0.65))
-                    .lineSpacing(density == .regular ? 4 : 2.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                MarkdownInlineRenderer.render(
+                    item.text,
+                    style: style,
+                    muted: isCompleted,
+                    highlightQuery: highlightQuery
+                )
+                .foregroundStyle(
+                    isCompleted
+                        ? NousTheme.inkMuted
+                        : (inQuote ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                )
+                .strikethrough(isCompleted, color: NousTheme.inkMuted.opacity(0.65))
+                .lineSpacing(lineSpace)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             }
 
             if !item.nestedBlocks.isEmpty {
@@ -307,6 +438,104 @@ struct MarkdownContentView: View, Equatable {
             }
         }
         .padding(.leading, CGFloat(item.indentLevel) * 14)
+    }
+}
+
+private struct OptionalAnchorIdModifier: ViewModifier {
+    let anchorId: String?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let anchorId {
+            content.id(anchorId)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - GitHub-Style Alert Callout Card ([!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION])
+
+private struct MarkdownCalloutCard<Content: View>: View {
+    let kind: MarkdownCalloutKind
+    @ViewBuilder let content: () -> Content
+
+    private var accentColor: Color {
+        switch kind {
+        case .note: return NousTheme.accent
+        case .tip: return NousTheme.ok
+        case .important: return NousTheme.delegation
+        case .warning: return NousTheme.warn
+        case .caution: return NousTheme.danger
+        }
+    }
+
+    private var iconName: String {
+        switch kind {
+        case .note: return "info.circle.fill"
+        case .tip: return "lightbulb.fill"
+        case .important: return "exclamationmark.bubble.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .caution: return "flame.fill"
+        }
+    }
+
+    private var localizedTitle: String {
+        switch kind {
+        case .note: return L10n.t("Note", "备注")
+        case .tip: return L10n.t("Tip", "提示")
+        case .important: return L10n.t("Important", "重要")
+        case .warning: return L10n.t("Warning", "注意")
+        case .caution: return L10n.t("Caution", "警告")
+        }
+    }
+
+    private var tintedBackground: Color {
+        switch kind {
+        case .note:
+            return NousTheme.adaptive(light: 0xEFF6FF, dark: 0x172554, lightAlpha: 0.9, darkAlpha: 0.34)
+        case .tip:
+            return NousTheme.adaptive(light: 0xF0FDFA, dark: 0x134E4A, lightAlpha: 0.9, darkAlpha: 0.32)
+        case .important:
+            return NousTheme.adaptive(light: 0xF5F3FF, dark: 0x2E1065, lightAlpha: 0.9, darkAlpha: 0.34)
+        case .warning:
+            return NousTheme.adaptive(light: 0xFFFBEB, dark: 0x451A03, lightAlpha: 0.92, darkAlpha: 0.36)
+        case .caution:
+            return NousTheme.adaptive(light: 0xFEF2F2, dark: 0x450A0A, lightAlpha: 0.92, darkAlpha: 0.36)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(accentColor)
+                .frame(width: 3)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: iconName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                    Text(localizedTitle)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(accentColor)
+                }
+
+                content()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tintedBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.24), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("markdown-callout-\(kind.rawValue)")
     }
 }
 
@@ -333,8 +562,11 @@ private struct InlineTypographySpec {
         return font
     }
 
-    static func body(density: MarkdownDensity) -> InlineTypographySpec {
+    static func body(density: MarkdownDensity, fontScale: CGFloat = 1.0) -> InlineTypographySpec {
         switch density {
+        case .document:
+            let pt = max(13, round(16 * fontScale * 2) / 2)
+            return InlineTypographySpec(baseFont: .system(size: pt), basePointSize: pt, baseWeight: .regular)
         case .regular:
             return InlineTypographySpec(baseFont: .body, basePointSize: 16, baseWeight: .regular)
         case .compact:
@@ -342,8 +574,11 @@ private struct InlineTypographySpec {
         }
     }
 
-    static func quote(density: MarkdownDensity) -> InlineTypographySpec {
+    static func quote(density: MarkdownDensity, fontScale: CGFloat = 1.0) -> InlineTypographySpec {
         switch density {
+        case .document:
+            let pt = max(12.5, round(15 * fontScale * 2) / 2)
+            return InlineTypographySpec(baseFont: .system(size: pt), basePointSize: pt, baseWeight: .regular)
         case .regular:
             return InlineTypographySpec(baseFont: .subheadline, basePointSize: 14.5, baseWeight: .regular)
         case .compact:
@@ -359,7 +594,30 @@ private struct InlineTypographySpec {
         InlineTypographySpec(baseFont: .caption, basePointSize: 12.5, baseWeight: .regular)
     }
 
-    static func heading(level: Int, density: MarkdownDensity) -> InlineTypographySpec {
+    static func heading(level: Int, density: MarkdownDensity, fontScale: CGFloat = 1.0) -> InlineTypographySpec {
+        if density == .document {
+            let scale = max(0.85, min(1.35, fontScale))
+            switch level {
+            case 1:
+                let pt = round(24 * scale)
+                return InlineTypographySpec(baseFont: .system(size: pt, weight: .bold), basePointSize: pt, baseWeight: .bold)
+            case 2:
+                let pt = round(20 * scale)
+                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+            case 3:
+                let pt = round(17.5 * scale)
+                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+            case 4:
+                let pt = round(16 * scale)
+                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+            case 5:
+                let pt = round(14.5 * scale)
+                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+            default:
+                let pt = round(13.5 * scale)
+                return InlineTypographySpec(baseFont: .system(size: pt, weight: .semibold), basePointSize: pt, baseWeight: .semibold)
+            }
+        }
         let compactDelta: CGFloat = density == .compact ? -2 : 0
         switch level {
         case 1:
@@ -424,7 +682,8 @@ private enum MarkdownInlineRenderer {
     static func render(
         _ raw: String,
         style: InlineTypographySpec,
-        muted: Bool = false
+        muted: Bool = false,
+        highlightQuery: String = ""
     ) -> Text {
         let segments = splitMarkSegments(raw)
         var combined = AttributedString()
@@ -435,7 +694,28 @@ private enum MarkdownInlineRenderer {
             }
             combined.append(part)
         }
+        let cleanQuery = highlightQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanQuery.isEmpty {
+            applySearchHighlights(query: cleanQuery, in: &combined)
+        }
         return Text(combined)
+    }
+
+    private static func applySearchHighlights(query: String, in attributed: inout AttributedString) {
+        let plain = String(attributed.characters)
+        guard !plain.isEmpty else { return }
+        var searchStart = plain.startIndex
+        while searchStart < plain.endIndex,
+              let range = plain.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<plain.endIndex) {
+            let lowerOffset = plain.distance(from: plain.startIndex, to: range.lowerBound)
+            let upperOffset = plain.distance(from: plain.startIndex, to: range.upperBound)
+            let attrStart = attributed.characters.index(attributed.startIndex, offsetBy: lowerOffset)
+            let attrEnd = attributed.characters.index(attributed.startIndex, offsetBy: upperOffset)
+            if attrStart < attrEnd {
+                attributed[attrStart..<attrEnd].backgroundColor = markHighlightBg
+            }
+            searchStart = range.upperBound
+        }
     }
 
     private static func renderMarkdownChunk(
@@ -455,8 +735,8 @@ private enum MarkdownInlineRenderer {
             attributed = AttributedString(prepared)
         }
 
-        // Apply baseFont across runs that don't have a specific font override, and preserve
-        // bold/italic traits on inline code runs (`**`code`**`, `*`code`*`).
+        // Apply baseFont across runs, preserve bold/italic traits on inline code runs,
+        // and convert recognized inline-code file paths into tappable `nous-file://` links!
         for run in attributed.runs {
             let intent = run.inlinePresentationIntent
             let isCode = intent?.contains(.code) == true
@@ -465,10 +745,29 @@ private enum MarkdownInlineRenderer {
 
             if isCode {
                 attributed[run.range].font = style.codeFont(bold: isBold, italic: isItalic)
+                if run.link == nil {
+                    let cleanCode = String(attributed[run.range].characters)
+                        .replacingOccurrences(of: "\u{200B}", with: "")
+                    if let fileRef = ClickableFileRefParser.parse(
+                        cleanCode,
+                        allowBareKnownFiles: true,
+                        allowBareRelativeFilename: false
+                    ),
+                       let dispatchUrl = ClickableFileRefParser.encodeDispatchURL(for: fileRef) {
+                        attributed[run.range].link = dispatchUrl
+                        attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : NousTheme.accent
+                        attributed[run.range].backgroundColor = muted
+                            ? inlineCodeBg.opacity(0.55)
+                            : NousTheme.accentSoft
+                        continue
+                    }
+                }
                 attributed[run.range].backgroundColor = muted
                     ? inlineCodeBg.opacity(0.55)
                     : inlineCodeBg
-                if muted {
+                if run.link != nil {
+                    attributed[run.range].foregroundColor = muted ? NousTheme.inkMuted : NousTheme.accent
+                } else if muted {
                     attributed[run.range].foregroundColor = NousTheme.inkMuted
                 }
             } else {
@@ -656,97 +955,6 @@ private enum MarkdownInlineRenderer {
     }
 }
 
-// MARK: - Interactive file:// Link Inspector Sheet
-
-private struct FileLinkInspectorSheet: View {
-    let fileLink: InspectedFileLink
-    @Environment(\.dismiss) private var dismiss
-    @State private var copied = false
-
-    private var fileName: String {
-        URL(fileURLWithPath: fileLink.path).lastPathComponent
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 10) {
-                    Image(systemName: "doc.text.fill")
-                        .font(.title3)
-                        .foregroundStyle(NousTheme.accent)
-                        .frame(width: 36, height: 36)
-                        .background(NousTheme.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(fileName)
-                            .font(.headline)
-                            .foregroundStyle(NousTheme.inkPrimary)
-                            .lineLimit(1)
-                        if let line = fileLink.lineFragment {
-                            Text("#\(line)")
-                                .font(.caption.monospaced().weight(.semibold))
-                                .foregroundStyle(NousTheme.accent)
-                        }
-                    }
-                    Spacer()
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.t("File Path", "文件路径"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkSecondary)
-
-                    Text(fileLink.copyText)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(NousTheme.hairline, lineWidth: 1)
-                        )
-                }
-
-                Button {
-                    Haptics.success()
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = fileLink.copyText
-                    #endif
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
-                } label: {
-                    Label(
-                        copied ? L10n.t("Path Copied", "路径已复制") : L10n.t("Copy Path", "复制路径"),
-                        systemImage: copied ? "checkmark" : "doc.on.doc"
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(NousTheme.primaryButtonFg)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(
-                        copied ? NousTheme.okButtonBg : NousTheme.primaryButtonBg,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-            }
-            .padding(16)
-            .navigationTitle(L10n.t("Referenced File", "引用文件"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(L10n.t("Done", "完成")) { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.height(270), .medium])
-    }
-}
-
 // MARK: - Details Disclosure & Outbound Draft Cards
 
 private struct MarkdownDetailsDisclosure<Content: View>: View {
@@ -871,6 +1079,7 @@ private struct MarkdownTableCard: View {
     let headers: [String]
     let alignments: [MarkdownTableAlignment]
     let rows: [[String]]
+    var highlightQuery: String = ""
 
     @State private var copied = false
 
@@ -922,7 +1131,7 @@ private struct MarkdownTableCard: View {
                 Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
                         ForEach(Array(headers.enumerated()), id: \.offset) { colIdx, title in
-                            MarkdownInlineRenderer.render(title, style: .tableHeader())
+                            MarkdownInlineRenderer.render(title, style: .tableHeader(), highlightQuery: highlightQuery)
                                 .foregroundStyle(NousTheme.inkPrimary)
                                 .multilineTextAlignment(textAlignment(for: colIdx))
                                 .frame(minWidth: 84, maxWidth: 230, alignment: frameAlignment(for: colIdx))
@@ -937,7 +1146,7 @@ private struct MarkdownTableCard: View {
                         Divider().overlay(NousTheme.hairline)
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { colIdx, cell in
-                                MarkdownInlineRenderer.render(cell, style: .tableCell())
+                                MarkdownInlineRenderer.render(cell, style: .tableCell(), highlightQuery: highlightQuery)
                                     .foregroundStyle(NousTheme.inkPrimary)
                                     .multilineTextAlignment(textAlignment(for: colIdx))
                                     .frame(minWidth: 84, maxWidth: 230, alignment: frameAlignment(for: colIdx))
@@ -1024,12 +1233,25 @@ private struct SyntaxCodeBlockCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text(language.isEmpty ? "code" : language.lowercased())
-                    .font(.caption2.monospaced().weight(.semibold))
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .padding(.horizontal, 7)
+                if language.lowercased() == "mermaid" {
+                    HStack(spacing: 4) {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(L10n.t("Mermaid Diagram", "Mermaid 图表"))
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(NousTheme.delegation)
+                    .padding(.horizontal, 8)
                     .padding(.vertical, 2)
-                    .background(NousTheme.cardBackground.opacity(0.85), in: Capsule())
+                    .background(NousTheme.delegation.opacity(0.13), in: Capsule())
+                } else {
+                    Text(language.isEmpty ? "code" : language.lowercased())
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(NousTheme.cardBackground.opacity(0.85), in: Capsule())
+                }
 
                 if isCollapsible {
                     Text(L10n.t("\(allLines.count) lines", "\(allLines.count) 行"))
@@ -1202,7 +1424,7 @@ private struct SyntaxCodeBlockCard: View {
 // MARK: - Relay-Safe HubAuthenticatedImage (Off-MainActor ImageIO Downsampling) & Lightbox
 
 #if canImport(UIKit)
-private enum ImageDownsampler {
+enum ImageDownsampler {
     nonisolated static func downsample(data: Data, maxPixelSize: Int) -> UIImage? {
         guard maxPixelSize > 0 else { return UIImage(data: data) }
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]

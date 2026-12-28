@@ -142,6 +142,17 @@ struct ConversationDetailView: View {
         return store.snapshot.nodes.first(where: { $0.id == nodeId })
     }
 
+    private var filePreviewContext: FilePreviewTarget {
+        let projectRepo = session?.projectId.flatMap { pid in
+            store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+        }
+        return FilePreviewTarget(
+            sessionId: sessionId,
+            nodeId: session?.nodeId,
+            cwd: session?.worktreePath ?? projectRepo
+        )
+    }
+
     private var catalogContextWindow: Int? {
         guard let s = session else { return nil }
         for provider in store.providerCatalog {
@@ -434,6 +445,7 @@ struct ConversationDetailView: View {
             .animation(.easeInOut(duration: 0.18), value: voiceErrorToast)
         }
         .background(NousTheme.canvas)
+        .environment(\.nousFilePreviewContext, filePreviewContext)
         .navigationTitle(session?.displayTitle ?? L10n.t("Session", "会话"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)

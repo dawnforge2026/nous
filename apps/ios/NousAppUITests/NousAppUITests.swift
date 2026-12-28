@@ -424,4 +424,107 @@ final class NousAppUITests: XCTestCase {
             "Chaining from HubSwitcherSheet -> Pair New Hub must reliably present QRScannerSheetView on iOS 26/27"
         )
     }
+
+    // MARK: - 8. Mobile File & Markdown Previewer (Link Tap, Callouts, TOC Outline, Raw/Rendered Toggle & Workspace Browser)
+
+    func testFilePreviewMarkdownReaderTocRawToggleAndWorkspaceBrowser() {
+        let app = launchShowcase(route: "conversation")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Conversation scroll view should load")
+
+        // Tap the clickable Markdown file link `[reader_plan.md](file:///workspace/nous/docs/reader_plan.md)`
+        let docLink = app.links["reader_plan.md"]
+        for _ in 0..<4 where !docLink.exists || !docLink.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(docLink, timeout: 5), "Clickable reader_plan.md link should appear in conversation Markdown")
+        docLink.tap()
+
+        // Verify FilePreviewSheetView presents and renders Markdown Reader + GitHub Callout
+        let previewSheet = app.descendants(matching: .any)["file-preview-sheet"]
+        XCTAssertTrue(ensureExists(previewSheet, timeout: 5), "Tapping .md link should present FilePreviewSheetView")
+
+        let markdownReader = app.descendants(matching: .any)["file-preview-markdown-reader"]
+        XCTAssertTrue(ensureExists(markdownReader, timeout: 4), "Rendered Markdown reader surface should appear")
+
+        let titleText = app.staticTexts["file-preview-title"]
+        XCTAssertTrue(ensureExists(titleText, timeout: 3), "Nav bar should display document filename")
+        XCTAssertEqual(titleText.label, "reader_plan.md")
+
+        let noteCallout = app.descendants(matching: .any)["markdown-callout-note"]
+        XCTAssertTrue(ensureExists(noteCallout, timeout: 4), "GitHub Alert [!NOTE] callout card should render")
+
+        // Open Document Outline (TOC) sheet and tap a heading
+        let tocButton = app.buttons["file-preview-toc-button"]
+        XCTAssertTrue(ensureExists(tocButton, timeout: 4), "Outline / TOC button should appear for multi-heading Markdown docs")
+        tocButton.tap()
+
+        let tocSheet = app.descendants(matching: .any)["file-preview-toc-sheet"]
+        XCTAssertTrue(ensureExists(tocSheet, timeout: 4), "Document Outline sheet should present")
+
+        let tocHeading = app.buttons.matching(
+            NSPredicate(
+                format: "identifier BEGINSWITH 'file-preview-toc-item-' AND label CONTAINS %@",
+                "Code & Security Invariants"
+            )
+        ).firstMatch
+        XCTAssertTrue(ensureExists(tocHeading, timeout: 4), "Outline sheet should list Markdown headings")
+        tocHeading.tap()
+        XCTAssertTrue(
+            tocSheet.waitForNonExistence(timeout: 4),
+            "Tapping a heading in TOC should dismiss outline and scroll to section"
+        )
+
+        // Toggle Raw Source via More menu -> verify virtualized line-numbered code viewer
+        let moreMenu = app.buttons["file-preview-more-menu"]
+        XCTAssertTrue(ensureExists(moreMenu, timeout: 4), "More actions menu should appear in FilePreviewSheetView")
+        moreMenu.tap()
+
+        let toggleRawById = app.buttons["file-preview-toggle-raw-button"]
+        let toggleRawByLabel = app.buttons["Raw Source"]
+        let toggleRawButton = toggleRawById.waitForExistence(timeout: 2) ? toggleRawById : toggleRawByLabel
+        XCTAssertTrue(ensureExists(toggleRawButton, timeout: 3), "Raw Source toggle should appear in More menu")
+        toggleRawButton.tap()
+
+        let codeReader = app.descendants(matching: .any)["file-preview-code-reader"]
+        XCTAssertTrue(ensureExists(codeReader, timeout: 4), "Switching to Raw Source should show line-numbered code viewer")
+
+        // Switch back to Rendered Markdown view
+        let backToRendered = app.buttons["file-preview-back-to-rendered-button"]
+        XCTAssertTrue(ensureExists(backToRendered, timeout: 3), "Rendered quick pill should appear in Markdown raw view")
+        backToRendered.tap()
+        XCTAssertTrue(ensureExists(markdownReader, timeout: 4), "Tapping Rendered should return to Markdown reading surface")
+
+        // Dismiss FilePreviewSheetView
+        let doneButton = app.buttons["file-preview-done-button"]
+        XCTAssertTrue(doneButton.exists, "Done button should dismiss FilePreviewSheetView")
+        doneButton.tap()
+
+        // Bonus: Verify Session Inspector -> Browse Workspace Files -> .md Docs Only filter -> open file
+        let inspectorButton = app.buttons["conversation-inspector-button"]
+        XCTAssertTrue(ensureExists(inspectorButton, timeout: 4), "Session Inspector button should be visible")
+        inspectorButton.tap()
+
+        let browseFilesButton = app.buttons["inspector-browse-files-button"]
+        for _ in 0..<3 where !browseFilesButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(browseFilesButton, timeout: 4), "Browse Workspace Files row should appear in Session Inspector")
+        browseFilesButton.tap()
+
+        let browserView = app.descendants(matching: .any)["workspace-files-browser-view"]
+        XCTAssertTrue(ensureExists(browserView, timeout: 4), "WorkspaceFilesBrowserView should push cleanly")
+
+        let mdFilter = app.buttons["workspace-files-md-filter"]
+        XCTAssertTrue(ensureExists(mdFilter, timeout: 3), ".md Docs Only quick filter chip should appear")
+        mdFilter.tap()
+
+        let readmeRow = app.buttons["workspace-file-row-README.md"]
+        XCTAssertTrue(ensureExists(readmeRow, timeout: 4), "README.md should remain visible under .md filter")
+        XCTAssertFalse(app.buttons["workspace-file-row-package.json"].exists, "Non-markdown package.json should be hidden under .md filter")
+
+        readmeRow.tap()
+        XCTAssertTrue(ensureExists(markdownReader, timeout: 5), "Tapping README.md in Workspace Browser should open FilePreviewSheetView")
+    }
 }
