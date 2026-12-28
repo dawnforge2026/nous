@@ -273,30 +273,31 @@ describe("External MCP Server Manager & Probe + Cron Preview & Run History APIs"
   it("rejects reserved nous-hub name, cloud-metadata SSRF URLs, and unsafe stdio commands on PATCH and probe", async () => {
     const { info, headers, bot } = await startTestHub();
 
-    // Reserved "nous-hub" on PATCH
-    const reservedPatch = await fetch(`${info.baseUrl}/api/v1/bots/${encodeURIComponent(bot.id)}`, {
-      method: "PATCH",
-      headers,
-      body: JSON.stringify({
-        mcpServers: [{ type: "http", name: "nous-hub", url: "http://127.0.0.1:9999/mcp", headers: [] }],
-      }),
-    });
-    expect(reservedPatch.status).toBe(400);
-    expect(((await reservedPatch.json()) as { error: string }).error).toBe("RESERVED_MCP_SERVER_NAME");
-
-    // Reserved "nous-hub" on probe
-    const reservedProbe = await fetch(
-      `${info.baseUrl}/api/v1/bots/${encodeURIComponent(bot.id)}/mcp-servers/probe`,
-      {
-        method: "POST",
+    // Reserved "nous-hub", "nous-hub_deadbeef", and "nous-hub-1234" on PATCH and probe
+    for (const reservedName of ["nous-hub", "NOUS-HUB", "nous-hub_deadbeef", "nous-hub-1234"]) {
+      const reservedPatch = await fetch(`${info.baseUrl}/api/v1/bots/${encodeURIComponent(bot.id)}`, {
+        method: "PATCH",
         headers,
         body: JSON.stringify({
-          server: { type: "http", name: "NOUS-HUB", url: "http://127.0.0.1:9999/mcp", headers: [] },
+          mcpServers: [{ type: "http", name: reservedName, url: "http://127.0.0.1:9999/mcp", headers: [] }],
         }),
-      },
-    );
-    expect(reservedProbe.status).toBe(400);
-    expect(((await reservedProbe.json()) as { error: string }).error).toBe("RESERVED_MCP_SERVER_NAME");
+      });
+      expect(reservedPatch.status).toBe(400);
+      expect(((await reservedPatch.json()) as { error: string }).error).toBe("RESERVED_MCP_SERVER_NAME");
+
+      const reservedProbe = await fetch(
+        `${info.baseUrl}/api/v1/bots/${encodeURIComponent(bot.id)}/mcp-servers/probe`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            server: { type: "http", name: reservedName, url: "http://127.0.0.1:9999/mcp", headers: [] },
+          }),
+        },
+      );
+      expect(reservedProbe.status).toBe(400);
+      expect(((await reservedProbe.json()) as { error: string }).error).toBe("RESERVED_MCP_SERVER_NAME");
+    }
 
     // SSRF cloud metadata 169.254.169.254 on PATCH and probe
     for (const ssrfUrl of [

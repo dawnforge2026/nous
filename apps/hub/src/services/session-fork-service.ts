@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { GuardrailError, type SessionRecord } from "@nous/core-engine";
 import {
+  isNousHubMcpServerName,
+  isReservedMcpServerName,
   SessionForkRequestSchema,
   WorktreeCloneCowParamsSchema,
   type CowStrategy,
@@ -334,8 +336,12 @@ export class SessionForkService implements SessionForkServiceFacade {
       const targetCwd = (targetWorktreePath ?? sourceCwd).trim();
       const effectivePermission = this.ctx.orchestrator.getSessionEffectivePermission(source.id);
       const mcpServers = [
-        ...this.ctx.staticMcpServers,
-        ...bot.mcpServers,
+        ...this.ctx.staticMcpServers.filter(
+          (srv) => !isNousHubMcpServerName(srv.name) && !isReservedMcpServerName(srv.name),
+        ),
+        ...bot.mcpServers.filter(
+          (srv) => !isNousHubMcpServerName(srv.name) && !isReservedMcpServerName(srv.name),
+        ),
         this.ctx.services.turnLifecycle.buildSessionMcpConfig(newSessionId),
       ];
       try {

@@ -143,6 +143,43 @@ describe("@nous/cli bots mcp & cron preview/runs subcommands", () => {
     expect(removeJson.removed).toBe(true);
     expect(removeJson.mcpServers).toEqual([]);
 
+    // 4b. Reserved Hub MCP namespace rejected on both add and inline probe
+    for (const reservedName of ["nous-hub", "nous-hub_deadbeef", "nous-hub-1234"]) {
+      await expect(
+        runCli([
+          ...baseArgs,
+          "bots",
+          "mcp",
+          "add",
+          "--bot",
+          bot.id,
+          "--name",
+          reservedName,
+          "--type",
+          "http",
+          "--url",
+          mockUrl,
+        ]),
+      ).rejects.toThrow(/reserved/i);
+
+      await expect(
+        runCli([
+          ...baseArgs,
+          "bots",
+          "mcp",
+          "probe",
+          "--bot",
+          bot.id,
+          "--name",
+          reservedName,
+          "--type",
+          "http",
+          "--url",
+          mockUrl,
+        ]),
+      ).rejects.toThrow(/reserved/i);
+    }
+
     // 5. Cron preview & runs
     const previewOut = await runCli([
       ...baseArgs,

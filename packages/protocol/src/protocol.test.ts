@@ -48,6 +48,7 @@ import {
   BrowserTakeoverRequestInputSchema,
   BrowserTakeoverStatusSchema,
   buildDefaultProfileConfig,
+  buildNousHubMcpServerName,
   CanonicalTurnEventSchema,
   classifyToolCategory,
   computeTokenQuadrant,
@@ -58,6 +59,9 @@ import {
   HARD_L2_RULE_IDS,
   HubHealthResponseSchema,
   inspectApprovalRuleOverrides,
+  isNousHubMcpServerName,
+  isReservedMcpServerName,
+  isToolCallMutating,
   isHardL2Rule,
   isOptInMcpToolGroup,
   LifecycleManageToolInputSchema,
@@ -3179,5 +3183,42 @@ describe("@nous/protocol schemas", () => {
     expect(inspected.sanitized["nous_channel_send"]).toBe("hard_l2");
     expect(inspected.sanitized["git_push_dangerous"]).toBe("hard_l2");
     expect(inspected.blockedHardL2Downgrades).toEqual(["nous_channel_send", "git_push_dangerous"]);
+  });
+
+  it("builds deterministic session-scoped Hub MCP server names, matches reserved namespace, and classifies suffixed MCP tools", () => {
+    const nameA1 = buildNousHubMcpServerName("sess_alpha_001");
+    const nameA2 = buildNousHubMcpServerName("sess_alpha_001");
+    const nameB = buildNousHubMcpServerName("sess_beta_002");
+
+    expect(nameA1).toBe(nameA2);
+    expect(nameA1).toMatch(/^nous-hub_[0-9a-f]{8}$/);
+    expect(nameB).toMatch(/^nous-hub_[0-9a-f]{8}$/);
+    expect(nameA1).not.toBe(nameB);
+    expect(buildNousHubMcpServerName("   ")).toBe("nous-hub");
+
+    for (const valid of ["nous-hub", "nous_hub", "NOUS-HUB", nameA1, nameB, "nous-hub_deadbeef", "nous-hub-1234"]) {
+      expect(isNousHubMcpServerName(valid), `isNousHubMcpServerName(${valid})`).toBe(true);
+      expect(isReservedMcpServerName(valid), `isReservedMcpServerName(${valid})`).toBe(true);
+    }
+    expect(isReservedMcpServerName("nous-hub-x")).toBe(true);
+    expect(isReservedMcpServerName("nous-hub_custom-foo")).toBe(true);
+
+    for (const allowed of ["docs-mcp", "my-nous-hub", "nous-docs", "linear-mcp"]) {
+      expect(isNousHubMcpServerName(allowed), `isNousHubMcpServerName(${allowed})`).toBe(false);
+      expect(isReservedMcpServerName(allowed), `isReservedMcpServerName(${allowed})`).toBe(false);
+    }
+
+    // Tool category classification & Zero-Mutation Gate read-only normalization with session-scoped Hub MCP names
+    expect(classifyToolCategory(`mcp__${nameA1}__nous_bot_delegate`)).toBe("delegate");
+    expect(classifyToolCategory(`mcp__${nameA1}__nous_browser_action`)).toBe("browser");
+    expect(classifyToolCategory(`mcp__${nameA1}__nous_computer_screenshot`)).toBe("computer");
+    expect(classifyToolCategory(`mcp__${nameA1}__nous_workstream_update`)).toBe("mcp");
+    expect(classifyToolCategory(`${nameA1}/nous_bot_list`)).toBe("mcp");
+    expect(classifyToolCategory(`nous-hub-1234:nous_schedule_list`)).toBe("mcp");
+
+    expect(isToolCallMutating({ name: `mcp__${nameA1}__nous_bot_list`, toolCategory: "mcp" })).toBe(false);
+    expect(isToolCallMutating({ name: `mcp:${nameA1}:nous_session_status`, toolCategory: "mcp" })).toBe(false);
+    expect(isToolCallMutating({ name: `${nameA1}/nous_workstream_get`, toolCategory: "mcp" })).toBe(false);
+    expect(isToolCallMutating({ name: `mcp__${nameA1}__nous_schedule_wakeup`, toolCategory: "mcp" })).toBe(true);
   });
 });

@@ -103,8 +103,8 @@ describe("Wave A2 provider-acp subagent, delegation & MCP readiness", () => {
     ).toBe("11111111-2222-4333-8444-555555555555");
   });
 
-  it("extracts hub sessionId from nous-hub MCP server config", () => {
-    const servers: McpServerConfig[] = [
+  it("extracts hub sessionId from both legacy nous-hub and deterministic session-scoped Hub MCP configs", () => {
+    const legacyServers: McpServerConfig[] = [
       {
         type: "http",
         name: "nous-hub",
@@ -112,39 +112,135 @@ describe("Wave A2 provider-acp subagent, delegation & MCP readiness", () => {
         headers: [{ name: "authorization", value: "Bearer tok" }],
       },
     ];
-    expect(extractHubSessionIdFromMcpServers(servers)).toBe("sess_rollover_42");
+    expect(extractHubSessionIdFromMcpServers(legacyServers)).toBe("sess_rollover_42");
+
+    const scopedServers: McpServerConfig[] = [
+      {
+        type: "http",
+        name: "nous-hub_deadbeef",
+        url: "http://127.0.0.1:8787/mcp/v1/sessions/sess_scoped_99",
+        headers: [{ name: "authorization", value: "Bearer tok" }],
+      },
+    ];
+    expect(extractHubSessionIdFromMcpServers(scopedServers)).toBe("sess_scoped_99");
   });
 
-  it("waits cleanly for async HTTP MCP tools/list readiness after initialize", async () => {
+  it("waits cleanly for async HTTP MCP tools/list readiness with sinceMs staleness guard and older-Hub fallback", async () => {
     const servers: McpServerConfig[] = [
       {
         type: "http",
-        name: "nous-hub",
+        name: "nous-hub_a1b2c3d4",
         url: "http://127.0.0.1:8787/mcp/v1/sessions/sess_fresh_1",
         headers: [{ name: "authorization", value: "Bearer tok" }],
       },
     ];
 
-    // Poll 1: initialized=true, toolsListed=false; Poll 2: toolsListed=true
+    // 1. Poll 1: stale handshake (t1 < sinceMs) even if older Hub returns toolsListed=true;
+    //    Poll 2: fresh initialize at t2 >= sinceMs;
+    //    Poll 3: fresh tools/list at t3 >= sinceMs -> resolves ready
+    const t1 = 1_700_000_000_000;
+    const t2 = t1 + 5_000;
+    const t3 = t2 + 25;
     let calls = 0;
-    const mockFetch = (async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch = (async (url: string | URL) => {
       calls += 1;
+      requestedUrls.push(String(url));
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            initialized: true,
+            toolsListed: true,
+            initializedAt: t1,
+            toolsListedAt: t1,
+            toolCount: 15,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (calls === 2) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            initialized: true,
+            toolsListed: false,
+            initializedAt: t2,
+            toolsListedAt: t1,
+            toolCount: 15,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       return new Response(
-        JSON.stringify({ ok: true, initialized: true, toolsListed: calls >= 2, toolCount: 15 }),
+        JSON.stringify({
+          ok: true,
+          initialized: true,
+          toolsListed: true,
+          initializedAt: t2,
+          toolsListedAt: t3,
+          toolCount: 15,
+        }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }) as unknown as typeof fetch;
 
     const res = await waitForHubMcpToolsReady(servers, {
       fetchImpl: mockFetch,
+      sinceMs: t2,
+      pollIntervalMs: 10,
+      initGraceMs: 80,
+      readyTimeoutMs: 500,
+    });
+    expect(calls).toBe(3);
+    expect(requestedUrls[0]).toBe(
+      `http://127.0.0.1:8787/mcp/v1/sessions/sess_fresh_1/ready?since=${t2}`,
+    );
+    expect(res).toEqual({ waited: true, toolsListed: true, initialized: true });
+
+    // 2. Graceful fallback for older Hub omitting timestamp fields
+    let noTsCalls = 0;
+    const noTsFetch = (async () => {
+      noTsCalls += 1;
+      return new Response(
+        JSON.stringify({ ok: true, initialized: true, toolsListed: true }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+    const noTsRes = await waitForHubMcpToolsReady(servers, {
+      fetchImpl: noTsFetch,
+      sinceMs: t2,
       pollIntervalMs: 10,
       initGraceMs: 40,
       readyTimeoutMs: 500,
     });
-    expect(calls).toBe(2);
-    expect(res).toEqual({ waited: true, toolsListed: true, initialized: true });
+    expect(noTsCalls).toBe(1);
+    expect(noTsRes).toEqual({ waited: false, toolsListed: true, initialized: true });
 
-    // 404 on older Hub returns immediately without polling
+    // 3. Lazy ACP client (never initializes after sinceMs) bounds out at initGraceMs without hanging
+    const lazyStart = Date.now();
+    const lazyFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          initialized: false,
+          toolsListed: false,
+          initializedAt: t1,
+          toolsListedAt: t1,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as unknown as typeof fetch;
+    const lazyRes = await waitForHubMcpToolsReady(servers, {
+      fetchImpl: lazyFetch,
+      sinceMs: t2,
+      pollIntervalMs: 10,
+      initGraceMs: 35,
+      readyTimeoutMs: 500,
+    });
+    expect(lazyRes).toEqual({ waited: true, toolsListed: false, initialized: false });
+    expect(Date.now() - lazyStart).toBeLessThan(300);
+
+    // 4. 404 on older Hub returns immediately without polling
     let fallbackCalls = 0;
     const oldHubFetch = (async () => {
       fallbackCalls += 1;

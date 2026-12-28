@@ -93,6 +93,12 @@ export function isSensitiveFieldName(name: string): boolean {
   );
 }
 
+const RESERVED_HUB_MCP_NAME_RE = /^nous[-_]hub(?:[-_].+)?$/i;
+
+export function isReservedHubMcpServerName(name: string): boolean {
+  return RESERVED_HUB_MCP_NAME_RE.test(name.trim());
+}
+
 export function validateMcpEditorDraft(
   draft: McpEditorDraft,
   existingServers: readonly McpServerConfigItem[],
@@ -102,8 +108,8 @@ export function validateMcpEditorDraft(
   if (!cleanName) {
     return "请输入 MCP 服务名称";
   }
-  if (cleanName.toLowerCase() === "nous-hub") {
-    return '名称 "nous-hub" 为系统内置保留名称，请更换其他名称';
+  if (isReservedHubMcpServerName(cleanName)) {
+    return `名称 "${cleanName}" 属于系统内置保留命名空间（nous-hub / nous-hub-* / nous-hub_*），请更换其他名称`;
   }
   const origLower = editingOriginalName?.trim().toLowerCase() ?? null;
   const hasDuplicate = existingServers.some((srv) => {
@@ -420,7 +426,7 @@ export function BotMcpServersCard({
           </div>
           <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
             为该 Bot 挂载自定义 HTTP / SSE / Stdio MCP 服务器；敏感请求头与环境变量在读取时自动脱敏，禁止覆盖内置{" "}
-            <code className="mono">nous-hub</code>。
+            <code className="mono">nous-hub</code> / <code className="mono">nous-hub_*</code>。
           </div>
         </div>
 
@@ -653,7 +659,7 @@ export function BotMcpServersCard({
                 id="bot-mcp-name-input"
                 data-testid="bot-mcp-name-input"
                 className="ui-input mono"
-                placeholder="例如 docs-mcp、linear-mcp（禁止使用 nous-hub）"
+                placeholder="例如 docs-mcp、linear-mcp（禁止使用 nous-hub / nous-hub-* / nous-hub_*）"
                 value={draft.name}
                 onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
                 {...nameIme.compositionProps}

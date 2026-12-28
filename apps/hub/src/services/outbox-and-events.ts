@@ -23,6 +23,8 @@ import {
 } from "@nous/knowledge";
 import {
   EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
+  isNousHubMcpServerName,
+  isReservedMcpServerName,
   type ApprovalRequest,
   type ChannelRouteRule,
   type CronJob,
@@ -1364,11 +1366,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       // Pre-verify tool catalog resolution for this session before launching ACP session/new
       this.ctx.tools.listToolsForSession(effect.sessionId);
 
-      // Merge static MCP servers (Hub profile -> Bot -> Turn) and always inject Hub's protected `nous-hub` MCP endpoint
+      // Merge static MCP servers (Hub profile -> Bot -> Turn) and always inject Hub's protected session-scoped `nous-hub_*` MCP endpoint
       const byName = new Map<string, McpServerConfig>();
       const addStaticMcp = (list: McpServerConfig[]) => {
         for (const srv of list) {
-          if (srv.name === "nous-hub") continue;
+          if (isNousHubMcpServerName(srv.name) || isReservedMcpServerName(srv.name)) continue;
           byName.set(srv.name, srv);
         }
       };

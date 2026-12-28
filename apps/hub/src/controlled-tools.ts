@@ -594,7 +594,10 @@ export class ControlledToolGateway {
     }
   }
 
-  public getMcpSessionReadiness(sessionId: string): {
+  public getMcpSessionReadiness(
+    sessionId: string,
+    opts?: { sinceMs?: number },
+  ): {
     sessionExists: boolean;
     initialized: boolean;
     toolsListed: boolean;
@@ -605,11 +608,25 @@ export class ControlledToolGateway {
     const sess = this.orchestrator.getSession(sessionId);
     const state = this.mcpSessionReadiness.get(sessionId);
     const availableCount = sess ? this.listToolsForSession(sessionId).length : 0;
+    const sinceMs =
+      typeof opts?.sinceMs === "number" && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0
+        ? Math.trunc(opts.sinceMs)
+        : null;
+    const initialized = Boolean(
+      state?.initializedAt !== null &&
+        state?.initializedAt !== undefined &&
+        (sinceMs === null || state.initializedAt >= sinceMs),
+    );
+    const toolsListed = Boolean(
+      state?.toolsListedAt !== null &&
+        state?.toolsListedAt !== undefined &&
+        (sinceMs === null || state.toolsListedAt >= sinceMs),
+    );
     return {
       sessionExists: Boolean(sess),
-      initialized: Boolean(state?.initializedAt),
-      toolsListed: Boolean(state?.toolsListedAt),
-      toolCount: state?.toolsListedAt ? state.toolCount : availableCount,
+      initialized,
+      toolsListed,
+      toolCount: toolsListed && state ? state.toolCount : availableCount,
       initializedAt: state?.initializedAt ?? null,
       toolsListedAt: state?.toolsListedAt ?? null,
     };
@@ -655,7 +672,7 @@ export class ControlledToolGateway {
     if (method === "ping" || method.startsWith("notifications/")) {
       if (method === "notifications/initialized") {
         const state = this.touchMcpReadiness(sessionId);
-        if (!state.initializedAt) state.initializedAt = Date.now();
+        state.initializedAt = Date.now();
       }
       return { jsonrpc: "2.0", id, result: {} };
     }

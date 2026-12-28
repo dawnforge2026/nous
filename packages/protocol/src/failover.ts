@@ -208,12 +208,13 @@ const MUTATING_VERB_RE =
 function normalizeToolIdentifier(raw: string): string {
   const singleLine = raw.replace(/\s+/g, " ").trim().toLowerCase();
   if (!singleLine) return "";
-  // Strip common MCP prefixes (`mcp__nous-hub__nous_bot_list` or `mcp:nous-hub:nous_bot_list` or `nous-hub/nous_bot_list`)
-  const mcpDouble = /^mcp__[^_]+__(.+)$/.exec(singleLine);
+  // Strip common MCP prefixes (`mcp__nous-hub__nous_bot_list`, `mcp__nous-hub_a1b2c3d4__nous_bot_list`,
+  // `mcp:nous-hub_a1b2c3d4:nous_bot_list`, or `nous-hub_a1b2c3d4/nous_bot_list`)
+  const mcpDouble = /^mcp__(?:[^_]|_(?!_))+__(.+)$/.exec(singleLine);
   if (mcpDouble?.[1]) return mcpDouble[1];
   const mcpColon = /^mcp:[^:]+:(.+)$/.exec(singleLine);
   if (mcpColon?.[1]) return mcpColon[1];
-  const hubSlash = /^(?:nous-hub|nous_hub)[/:](.+)$/.exec(singleLine);
+  const hubSlash = /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?[/:](.+)$/.exec(singleLine);
   if (hubSlash?.[1]) return hubSlash[1];
   return singleLine;
 }

@@ -306,7 +306,8 @@ await acp
 
     if (mcpCalls.length > 0) {
       const hubMcp = s.mcpServers.find(
-        (m): m is Extract<acp.McpServer, { type: "http" }> => "type" in m && m.type === "http" && m.name === "nous-hub",
+        (m): m is Extract<acp.McpServer, { type: "http" }> =>
+          "type" in m && m.type === "http" && /^nous[-_]hub(?:[-_][a-z0-9]{4,24})?$/i.test(m.name),
       );
       if (!hubMcp) {
         await emit({

@@ -20,6 +20,7 @@ import {
   WebhookChannelAdapter,
 } from "@nous/channel-webhook";
 import { HubServer } from "@nous/hub";
+import { buildNousHubMcpServerName, isNousHubMcpServerName } from "@nous/protocol";
 import { NodeAgent } from "./index.js";
 
 const require = createRequire(import.meta.url);
@@ -220,12 +221,13 @@ describe("Phase 2 End-to-End: IM Channels + Four-Layer Knowledge + Credential-Is
       leakedEnvKeys: string[];
       mcpServerNames: string[];
     };
-    // ZERO secrets entered the ACP child process, and `nous-hub` MCP server WAS injected!
+    // ZERO secrets entered the ACP child process, and deterministic session-scoped Hub MCP server WAS injected!
     expect(envReport.leakedEnvKeys).toEqual([]);
-    expect(envReport.mcpServerNames).toContain("nous-hub");
+    expect(envReport.mcpServerNames.some((n) => isNousHubMcpServerName(n))).toBe(true);
 
     const bindingA = hub.orchestrator.getChannelBinding("feishu", "oc_dev_group::omt_topic_a");
     expect(bindingA).toBeTruthy();
+    expect(envReport.mcpServerNames).toContain(buildNousHubMcpServerName(bindingA!.sessionId));
     expect(hub.orchestrator.getSession(bindingA!.sessionId)?.turnCount).toBe(1); // Duplicate dropped!
 
     // Topic B: Owner sends an IMAGE -> uploaded to Hub Artifact Store, isolated into a DIFFERENT Session!

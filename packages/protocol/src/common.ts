@@ -586,7 +586,7 @@ export function classifyToolCategory(toolName: string): ToolCategory {
     /(?:^|[:/__])(?:nous_bot_delegate(?:_batch)?|bot_delegate|delegate_task|delegate|spawn_subagent|invoke_subagent|subagent)$/i.test(
       singleLine,
     ) ||
-    /^mcp__(?:[^_]+)__(?:.*delegate.*|.*subagent.*)$/i.test(singleLine) ||
+    /^mcp__(?:[^_]|_(?!_))+__(?:.*delegate.*|.*subagent.*)$/i.test(singleLine) ||
     /^mcp:(?:[^:]+):(?:.*delegate.*|.*subagent.*)$/i.test(singleLine)
   ) {
     return "delegate";
@@ -597,7 +597,7 @@ export function classifyToolCategory(toolName: string): ToolCategory {
     /(?:^|[:/__])(?:nous_browser_[a-z0-9_]+|browser_[a-z0-9_]+|agent_browser[a-z0-9_]*|playwright[a-z0-9_]*|puppeteer[a-z0-9_]*|cdp_[a-z0-9_]+|open_browser_url|read_browser_page|capture_browser_screenshot)$/i.test(
       singleLine,
     ) ||
-    /^mcp__(?:[^_]+)__(?:.*browser.*|.*playwright.*|.*puppeteer.*)$/i.test(singleLine) ||
+    /^mcp__(?:[^_]|_(?!_))+__(?:.*browser.*|.*playwright.*|.*puppeteer.*)$/i.test(singleLine) ||
     /^mcp:(?:[^:]+):(?:.*browser.*|.*playwright.*|.*puppeteer.*)$/i.test(singleLine)
   ) {
     return "browser";
@@ -609,7 +609,7 @@ export function classifyToolCategory(toolName: string): ToolCategory {
     /^computer\.(?:capabilities|apps|windows|preflight|snapshot|screenshot|action)$/i.test(
       singleLine,
     ) ||
-    /^mcp__(?:[^_]+)__(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine) ||
+    /^mcp__(?:[^_]|_(?!_))+__(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine) ||
     /^mcp:(?:[^:]+):(?:.*nous_computer_.*|.*desktop_cua.*)$/i.test(singleLine)
   ) {
     return "computer";
@@ -617,10 +617,10 @@ export function classifyToolCategory(toolName: string): ToolCategory {
 
   // 4. Generic MCP & Hub controlled tools
   if (
-    /^mcp__([^_]+)__(.+)$/i.test(singleLine) ||
+    /^mcp__((?:[^_]|_(?!_))+)__(.+)$/i.test(singleLine) ||
     /^mcp:([^:]+):(.+)$/i.test(singleLine) ||
     /^nous_[a-z0-9_]+$/i.test(singleLine) ||
-    /^(?:nous-hub|mcp)[/:](.+)$/i.test(singleLine)
+    /^(?:nous[-_]hub(?:[-_][a-z0-9]{4,24})?|mcp)[/:](.+)$/i.test(singleLine)
   ) {
     return "mcp";
   }

@@ -4,6 +4,7 @@ import {
   DEFAULT_PROTECTED_BRANCH_PATTERNS,
   FailoverErrorClassSchema,
   FallbackProviderTargetSchema,
+  isReservedMcpServerName,
   McpServerConfigSchema,
   resolveToolGroupsInput,
   type ApprovalRuleOverride,
@@ -527,7 +528,7 @@ export function registerBotsCommands(ctx: CliContext): void {
     .command("add")
     .description("Attach or update an external MCP server on a Bot")
     .requiredOption("--bot <idOrName>", "Bot ID, name, or slug")
-    .requiredOption("--name <name>", "Unique server name (cannot be reserved 'nous-hub')")
+    .requiredOption("--name <name>", "Unique server name (cannot use reserved 'nous-hub', 'nous-hub-*', or 'nous-hub_*')")
     .requiredOption("--type <type>", "Transport type: http|sse|stdio")
     .option("--url <url>", "Endpoint URL (required for http|sse)")
     .option("--header <name=value>", "HTTP/SSE header (repeatable)", collectKeyValueOption, [])
@@ -537,6 +538,12 @@ export function registerBotsCommands(ctx: CliContext): void {
     .option("--probe", "Immediately probe the MCP server after saving", false)
     .action(async (opts) => {
       const g = program.opts<{ json: boolean }>();
+      const cleanName = String(opts.name).trim();
+      if (isReservedMcpServerName(cleanName)) {
+        throw new Error(
+          `MCP server name "${cleanName}" is reserved for Nous Hub built-in tools (cannot use "nous-hub", "nous-hub-*", or "nous-hub_*")`,
+        );
+      }
       const bot = await resolveBotByRef(hubApi, String(opts.bot));
       const transport = String(opts.type).trim().toLowerCase();
       let candidate: McpServerConfig;
@@ -546,7 +553,7 @@ export function registerBotsCommands(ctx: CliContext): void {
         }
         candidate = McpServerConfigSchema.parse({
           type: transport,
-          name: String(opts.name).trim(),
+          name: cleanName,
           url: String(opts.url).trim(),
           headers: (opts.header as McpHttpHeader[]) ?? [],
         });
@@ -556,7 +563,7 @@ export function registerBotsCommands(ctx: CliContext): void {
         }
         candidate = McpServerConfigSchema.parse({
           type: "stdio",
-          name: String(opts.name).trim(),
+          name: cleanName,
           command: String(opts.command).trim(),
           args: parseStdioArgsOption(opts.args ? String(opts.args) : undefined),
           env: (opts.env as McpHttpHeader[]) ?? [],
@@ -656,6 +663,11 @@ export function registerBotsCommands(ctx: CliContext): void {
       if (opts.type) {
         const transport = String(opts.type).trim().toLowerCase();
         const serverName = String(opts.name ?? "probe-check").trim();
+        if (isReservedMcpServerName(serverName)) {
+          throw new Error(
+            `MCP server name "${serverName}" is reserved for Nous Hub built-in tools (cannot use "nous-hub", "nous-hub-*", or "nous-hub_*")`,
+          );
+        }
         if (transport === "http" || transport === "sse") {
           if (!opts.url) {
             throw new Error(`--url is required when probing inline "${transport}" MCP server`);

@@ -409,13 +409,13 @@ describe("@nous/core-engine Native Observatory", () => {
         event: { type: "tool_end", callId: `sh_${i}`, output: "ok", isError: i === 10, durationMs: i * 100 },
       });
     }
-    // Delegate + browser + file_read + file_edit + mcp calls
+    // Delegate + browser + file_read + file_edit + mcp calls (including session-scoped nous-hub_<hash> prefixes)
     const extraTools = [
-      { id: "del_1", name: "mcp__nous-hub__nous_bot_delegate", dur: 250, err: false },
+      { id: "del_1", name: "mcp__nous-hub_deadbeef__nous_bot_delegate", dur: 250, err: false },
       { id: "br_1", name: "mcp__nous-hub__nous_browser_action", dur: 600, err: false },
       { id: "fr_1", name: "read_file", dur: 30, err: false },
       { id: "fe_1", name: "replace_file_content", dur: 70, err: false },
-      { id: "mcp_1", name: "mcp__nous-hub__nous_workstream_update", dur: 180, err: false },
+      { id: "mcp_1", name: "mcp__nous-hub_deadbeef__nous_workstream_update", dur: 180, err: false },
     ];
     for (const et of extraTools) {
       orch.ingestTurnEvent({

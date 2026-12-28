@@ -58,6 +58,8 @@ import {
   BrowserNavigateParamsSchema,
   BrowserPauseLeaseParamsSchema,
   BrowserReleaseParamsSchema,
+  isNousHubMcpServerName,
+  isReservedMcpServerName,
   BrowserResumeLeaseParamsSchema,
   BrowserSsoProbeParamsSchema,
   BrowserStreamAckSchema,
@@ -279,7 +281,7 @@ interface PendingApprovalEntry {
 
 /**
  * Merges machine-local static MCP servers with Hub/Bot/turn MCP servers (turn/Hub wins on name collisions,
- * and `nous-hub` can never be shadowed by a static node entry).
+ * and Hub's reserved `nous-hub` / `nous-hub_*` namespace can never be shadowed by a static node entry).
  */
 export function mergeMcpServers(
   nodeStaticServers: McpServerConfig[],
@@ -287,7 +289,7 @@ export function mergeMcpServers(
 ): McpServerConfig[] {
   const byName = new Map<string, McpServerConfig>();
   for (const srv of nodeStaticServers) {
-    if (srv.name === "nous-hub") continue;
+    if (isNousHubMcpServerName(srv.name) || isReservedMcpServerName(srv.name)) continue;
     byName.set(srv.name, srv);
   }
   for (const srv of turnServers) {
