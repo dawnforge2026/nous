@@ -91,6 +91,7 @@ public actor SyncEngine {
         }
 
         // 1. 0ms instant hydration from per-Hub encrypted cache (or memory)
+        var needsFullOnlineHydration = false
         if let cached = try? await cacheStore.loadSnapshot(
             hubId: hub.id,
             policy: hub.storagePolicy,
@@ -98,6 +99,12 @@ public actor SyncEngine {
         ) {
             self.snapshot = cached
             await notifySnapshot()
+            // Disk cache intentionally caps at `EncryptedCacheStore.maxCachedSessions` (30).
+            // When the loaded cache hit that cap, re-hydrate the full online list via bootstrap
+            // after instant render so cold relaunch never permanently shrinks the online list.
+            if cached.isSessionListCapped || cached.sessions.count >= EncryptedCacheStore.maxCachedSessions {
+                needsFullOnlineHydration = true
+            }
         }
 
         // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
@@ -106,7 +113,7 @@ public actor SyncEngine {
         await notifyConnection(connStatus)
 
         // 3. Synchronize state
-        try await syncDeltaOrBootstrap(via: transport)
+        try await syncDeltaOrBootstrap(via: transport, forceBootstrap: needsFullOnlineHydration)
 
         // 4. Open `/ws/ui` with `active_only` ephemeral filtering
         try await openRealtimeStream(via: transport)
@@ -860,9 +867,9 @@ public actor SyncEngine {
         }
     }
 
-    private func syncDeltaOrBootstrap(via transport: any HubTransport) async throws {
+    private func syncDeltaOrBootstrap(via transport: any HubTransport, forceBootstrap: Bool = false) async throws {
         try await withTransportRetry(initialTransport: transport) { activeTransport in
-            var needsBootstrap = snapshot.latestSyncSeq <= 0
+            var needsBootstrap = forceBootstrap || snapshot.latestSyncSeq <= 0
             if !needsBootstrap {
                 var pages = 0
                 while pages < Self.maxDeltaPagesPerSync {
@@ -903,7 +910,8 @@ public actor SyncEngine {
                 projects: boot.projects,
                 workstreams: boot.workstreams,
                 sessions: mergedSessions,
-                inbox: boot.inbox
+                inbox: boot.inbox,
+                isSessionListCapped: false
             )
             await persistAndNotifySnapshot()
         }

@@ -66,6 +66,7 @@ struct ConversationDetailView: View {
     @State private var isRetryingFailedTurn = false
     @State private var pendingRollbackTarget: (turnIndex: Int, originalText: String)? = nil
     @State private var lightboxArtifact: ArtifactRef? = nil
+    @State private var pendingSharePayload: LazySharePayload? = nil
 
     @State private var voiceDispatcher = VoiceDispatcher()
     @State private var isHoldingVoice = false
@@ -99,7 +100,8 @@ struct ConversationDetailView: View {
         return nil
     }
 
-    private var fullTranscriptMarkdown: String {
+    /// Lazily renders the full sanitized Markdown transcript ONLY when explicitly triggered by user tap.
+    private func buildFullTranscriptMarkdown() -> String {
         guard let s = session else { return "" }
         return TranscriptExporter.renderMarkdown(
             session: s,
@@ -422,19 +424,21 @@ struct ConversationDetailView: View {
                             if !store.streamingText.isEmpty {
                                 assistantHeader
                                 MarkdownContentView(text: store.streamingText, artifacts: [], store: store)
+                                    .equatable()
                                     .id("streaming-tail")
                             }
 
-                            // Invisible bottom-pin sentinel
+                            // Invisible bottom scroll anchor (bottom-pin tracking uses scroll geometry on iOS 18+
+                            // to prevent LazyVStack onAppear/onDisappear layout feedback loops)
                             Color.clear
                                 .frame(height: 1)
                                 .id("conversation-bottom-anchor")
-                                .onAppear { isPinnedToBottom = true }
-                                .onDisappear { isPinnedToBottom = false }
+                                .modifier(LegacyBottomPinFallbackModifier(isPinnedToBottom: $isPinnedToBottom))
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
                     }
+                    .modifier(ScrollGeometryBottomPinModifier(isPinnedToBottom: $isPinnedToBottom))
                     .background(NousTheme.canvas)
                     .scrollDismissesKeyboard(.interactively)
                     .accessibilityIdentifier("conversation-scroll-view")
@@ -578,6 +582,9 @@ struct ConversationDetailView: View {
         }
         .sheet(item: $lightboxArtifact) { artifact in
             ImageLightboxSheet(artifact: artifact, store: store)
+        }
+        .sheet(item: $pendingSharePayload) { payload in
+            ActivityShareSheet(payload: payload)
         }
         .alert(
             L10n.t("Rollback & Edit Turn?", "回滚并重新编辑？"),
@@ -1039,6 +1046,7 @@ struct ConversationDetailView: View {
                     }
                 }
                 MarkdownContentView(text: event.textContent ?? "", artifacts: event.artifacts, store: store)
+                    .equatable()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(isFindMatch ? 10 : 0)
@@ -1059,34 +1067,43 @@ struct ConversationDetailView: View {
             )
             .contextMenu {
                 if let text = event.textContent, !text.isEmpty {
-                    let sanitizedReply = TranscriptExporter.sanitizeSecrets(text)
                     Button {
                         Haptics.light()
+                        let sanitizedReply = TranscriptExporter.sanitizeSecrets(text)
                         #if canImport(UIKit)
                         UIPasteboard.general.string = sanitizedReply
                         #endif
                     } label: {
                         Label(L10n.t("Copy Reply", "复制回复"), systemImage: "doc.on.doc")
                     }
-                    ShareLink(
-                        item: sanitizedReply,
-                        subject: Text(session?.displayTitle ?? "Nous")
-                    ) {
+                    Button {
+                        Haptics.light()
+                        let sanitizedReply = TranscriptExporter.sanitizeSecrets(text)
+                        pendingSharePayload = LazySharePayload(
+                            subject: session?.displayTitle ?? "Nous",
+                            text: sanitizedReply
+                        )
+                    } label: {
                         Label(L10n.t("Share Reply", "分享回复"), systemImage: "square.and.arrow.up")
                     }
                     Divider()
                     Button {
                         Haptics.light()
+                        let transcript = buildFullTranscriptMarkdown()
                         #if canImport(UIKit)
-                        UIPasteboard.general.string = fullTranscriptMarkdown
+                        UIPasteboard.general.string = transcript
                         #endif
                     } label: {
                         Label(L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"), systemImage: "doc.text")
                     }
-                    ShareLink(
-                        item: fullTranscriptMarkdown,
-                        subject: Text(session?.displayTitle ?? "Nous")
-                    ) {
+                    Button {
+                        Haptics.light()
+                        let transcript = buildFullTranscriptMarkdown()
+                        pendingSharePayload = LazySharePayload(
+                            subject: session?.displayTitle ?? "Nous",
+                            text: transcript
+                        )
+                    } label: {
                         Label(L10n.t("Share Full Transcript", "分享全文 Markdown"), systemImage: "square.and.arrow.up.on.square")
                     }
                 }
@@ -1173,6 +1190,7 @@ struct ConversationDetailView: View {
                             .foregroundStyle(NousTheme.inkTertiary)
                     }
                     MarkdownContentView(text: reportText, artifacts: event.artifacts, store: store)
+                        .equatable()
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2114,5 +2132,45 @@ private struct ModelSwitcherSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Oscillation-Free Bottom-Pin Scroll Tracking
+
+private struct ScrollGeometryBottomPinModifier: ViewModifier {
+    @Binding var isPinnedToBottom: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollGeometryChange(for: Bool.self) { geo in
+                let maxY = geo.contentOffset.y + geo.containerSize.height
+                let distanceFromBottom = geo.contentSize.height - maxY
+                return geo.contentSize.height <= geo.containerSize.height + 1 || distanceFromBottom < 80
+            } action: { _, nextPinned in
+                if isPinnedToBottom != nextPinned {
+                    isPinnedToBottom = nextPinned
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct LegacyBottomPinFallbackModifier: ViewModifier {
+    @Binding var isPinnedToBottom: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+        } else {
+            content
+                .onAppear {
+                    if !isPinnedToBottom { isPinnedToBottom = true }
+                }
+                .onDisappear {
+                    if isPinnedToBottom { isPinnedToBottom = false }
+                }
+        }
     }
 }

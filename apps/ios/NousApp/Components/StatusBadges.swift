@@ -1,5 +1,8 @@
 import NousCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Compact, non-crowded top navigation Hub Switcher pill with chevron opening `HubSwitcherSheet`.
 struct ConnectionBadgeCapsule: View {
@@ -387,3 +390,33 @@ extension View {
         modifier(OfflineReconnectInsetModifier(store: store))
     }
 }
+
+/// Payload prepared lazily on user tap so SwiftUI body/contextMenu rendering NEVER runs
+/// synchronous Markdown export or secret-redaction regexes on the main thread.
+struct LazySharePayload: Identifiable {
+    let id = UUID()
+    let subject: String
+    let text: String
+}
+
+#if canImport(UIKit)
+/// Lightweight native UIKit share sheet presented only when the user explicitly taps Share.
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let payload: LazySharePayload
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: [payload.text], applicationActivities: nil)
+        vc.setValue(payload.subject, forKey: "subject")
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#else
+struct ActivityShareSheet: View {
+    let payload: LazySharePayload
+    var body: some View {
+        Text(payload.text)
+    }
+}
+#endif

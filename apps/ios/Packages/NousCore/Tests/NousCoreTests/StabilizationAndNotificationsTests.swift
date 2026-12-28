@@ -376,8 +376,8 @@ final class StabilizationAndNotificationsTests: XCTestCase {
         XCTAssertEqual(parsed1.endpointUrl, "https://push.example.org")
         XCTAssertEqual(parsed1.deviceKey, "AbCdEf1234567890")
 
-        let parsed2 = try XCTUnwrap(BarkUrlParser.parse("http://192.168.1.20:8080/MyBarkKey99/"))
-        XCTAssertEqual(parsed2.endpointUrl, "http://192.168.1.20:8080")
+        let parsed2 = try XCTUnwrap(BarkUrlParser.parse("http://192.0.2.20:8080/MyBarkKey99/"))
+        XCTAssertEqual(parsed2.endpointUrl, "http://192.0.2.20:8080")
         XCTAssertEqual(parsed2.deviceKey, "MyBarkKey99")
 
         XCTAssertNil(BarkUrlParser.parse("https://push.example.org/push"))
@@ -612,5 +612,132 @@ final class StabilizationAndNotificationsTests: XCTestCase {
         XCTAssertEqual(chain.rolloverCount, 1)
         XCTAssertEqual(chain.generations.count, 2)
         XCTAssertEqual(chain.generations.first?.sessionId, "sess_gen1")
+    }
+
+    // MARK: - 9. Cold Relaunch With Capped 30-Session Disk Cache Restores Full Online List
+
+    func testColdRelaunchWithCappedDiskCacheHydratesFullOnlineSessionListWhilePreservingDiskCap() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nous-capped-relaunch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let keychain = KeychainStore(backing: InMemoryKeychainBacking())
+        let hub = makeHub(id: "hub_capped_relaunch")
+        let totalOnlineSessions = 45
+        let baseMs: Int64 = 1_750_000_000_000
+        let allSessions: [SessionSummary] = (0..<totalOnlineSessions).map { idx in
+            SessionSummary(
+                id: String(format: "sess_%03d", idx),
+                botId: "bot_1",
+                nodeId: "node_1",
+                title: "Session \(idx)",
+                createdAt: baseMs + Int64(idx * 1000),
+                updatedAt: baseMs + Int64(idx * 1000)
+            )
+        }
+
+        // 1. Persist 45-session online snapshot to encrypted SQLite cache -> disk MUST cap at 30
+        let writerCache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        try await writerCache.saveSnapshot(
+            CachedHubSnapshot(latestSyncSeq: 42, sessions: allSessions, inbox: .empty),
+            hubId: hub.id,
+            policy: .ephemeralEncrypted
+        )
+
+        // Fresh cold-launch cache reader sees exactly 30 sessions on disk and `isSessionListCapped == true`
+        let coldCache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        let rawLoadedFromDisk = try await coldCache.loadSnapshot(hubId: hub.id, policy: .ephemeralEncrypted)
+        let loadedFromDisk = try XCTUnwrap(rawLoadedFromDisk)
+        XCTAssertEqual(loadedFromDisk.sessions.count, EncryptedCacheStore.maxCachedSessions)
+        XCTAssertTrue(loadedFromDisk.isSessionListCapped)
+
+        // 2. Cold-start a fresh SyncEngine -> MUST call /api/v1/bootstrap?view=mobile to restore all 45 online sessions
+        let bootResponseJson: [String: Any] = [
+            "authenticated": true,
+            "latestSyncSeq": 42,
+            "nodes": [],
+            "bots": [],
+            "projects": [],
+            "workstreams": [],
+            "sessions": allSessions.map { s in
+                [
+                    "id": s.id,
+                    "botId": s.botId,
+                    "nodeId": s.nodeId,
+                    "rootSessionId": s.rootSessionId,
+                    "title": s.title ?? "",
+                    "provider": s.provider,
+                    "model": s.model,
+                    "generation": s.generation,
+                    "status": s.status,
+                    "turnCount": s.turnCount,
+                    "stepCount": s.stepCount,
+                    "totalInputTokens": 0,
+                    "totalCachedTokens": 0,
+                    "totalOutputTokens": 0,
+                    "archived": false,
+                    "pinned": false,
+                    "createdAt": s.createdAt,
+                    "updatedAt": s.updatedAt,
+                ] as [String: Any]
+            },
+            "inbox": [
+                "generatedAt": baseMs,
+                "pendingApprovals": [],
+                "pendingDecisions": [],
+                "pendingDrafts": [],
+                "pendingTakeovers": [],
+                "pendingTerminalAttention": [],
+                "offlineNodes": [],
+                "failedJobs": [],
+                "totalCount": 0,
+            ],
+        ]
+        let bootData = try JSONSerialization.data(withJSONObject: bootResponseJson)
+        let emptyDeltaData = """
+        {"reset":false,"latestSyncSeq":42,"hasMore":false,"upserts":{"bots":[],"nodes":[],"sessions":[],"workstreams":[]},"deletes":[],"inbox":null}
+        """.data(using: .utf8)!
+
+        let bootstrapCalls = SafeIntCounter()
+        let deltaCalls = SafeIntCounter()
+        let transport = CountingMockTransport(kind: .directLan, endpoint: "http://127.0.0.1:8788", pingDelayMs: 1) { _, path, _, _ in
+            if path.contains("/bootstrap") {
+                bootstrapCalls.increment()
+                return HubHttpResponse(status: 200, headers: [:], body: bootData)
+            }
+            deltaCalls.increment()
+            return HubHttpResponse(status: 200, headers: [:], body: emptyDeltaData)
+        }
+
+        let router = SmartRouter(
+            hub: hub,
+            deviceToken: "tok",
+            identity: nil,
+            enablePathMonitor: false,
+            directFactory: { _, _, _ in transport }
+        )
+        let engine = SyncEngine(hub: hub, router: router, cacheStore: coldCache)
+        try await engine.start()
+
+        // Online in-memory snapshot MUST restore all 45 sessions via bootstrap
+        XCTAssertEqual(bootstrapCalls.value, 1, "Capped disk cache MUST trigger full bootstrap hydration on start()")
+        let onlineSnap = await engine.currentSnapshot()
+        XCTAssertEqual(onlineSnap.sessions.count, totalOnlineSessions)
+        XCTAssertFalse(onlineSnap.isSessionListCapped)
+
+        // Subsequent refreshDelta() while already online MUST use fast /sync/delta (not bootstrap)
+        try await engine.refreshDelta()
+        XCTAssertEqual(bootstrapCalls.value, 1)
+        XCTAssertEqual(deltaCalls.value, 1)
+
+        // Disk cache MUST remain strictly capped at 30 sessions (security & bounded-storage invariant)
+        let verifyDiskCache = EncryptedCacheStore(baseDirectory: tmpDir, keychain: keychain)
+        let rawPersistedAfterSync = try await verifyDiskCache.loadSnapshot(hubId: hub.id, policy: .ephemeralEncrypted)
+        let persistedAfterSync = try XCTUnwrap(rawPersistedAfterSync)
+        XCTAssertEqual(persistedAfterSync.sessions.count, EncryptedCacheStore.maxCachedSessions)
+        XCTAssertTrue(persistedAfterSync.isSessionListCapped)
+
+        await engine.stop()
     }
 }
