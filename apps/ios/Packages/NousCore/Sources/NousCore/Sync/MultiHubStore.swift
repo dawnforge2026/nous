@@ -404,6 +404,21 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    /// Reconnects immediately when the active Hub is offline, or refreshes delta state if already connected.
+    public func reconnectActiveHub() async {
+        if isShowcaseMode {
+            if connectionStatus.badge == .offline {
+                connectionStatus = ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: activeHub?.directUrls.first)
+            }
+            return
+        }
+        if activeEngine == nil || connectionStatus.badge == .offline {
+            await connectActiveHub()
+        } else {
+            await refreshActiveHub()
+        }
+    }
+
     public func refreshAuxiliaryData() async {
         guard !isShowcaseMode, let engine = activeEngine else { return }
         if let jobs = try? await engine.fetchCronJobs() {
@@ -1095,6 +1110,39 @@ public final class MultiHubStore: SyncEngineDelegate {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
+    }
+
+    /// Retries the latest failed job for `sessionId`, or cleanly re-submits the last user prompt
+    /// in the session timeline if no failed job record exists.
+    @discardableResult
+    public func retryFailedTurn(sessionId: String, errorTurnIndex: Int? = nil) async -> Bool {
+        if let failedJob = snapshot.inbox.failedJobs
+            .filter({ $0.sessionId == sessionId })
+            .sorted(by: { $0.createdAt > $1.createdAt })
+            .first {
+            await retryFailedJob(failedJob)
+            return true
+        }
+
+        let userEvents = activeSessionEvents.filter {
+            $0.sessionId == sessionId
+                && ($0.kind == "user_msg" || $0.kind == "user_steer")
+                && !($0.textContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+        let targetUserEvent: SessionEvent?
+        if let errTurn = errorTurnIndex {
+            targetUserEvent = userEvents.last(where: { $0.turnIndex <= errTurn }) ?? userEvents.last
+        } else {
+            targetUserEvent = userEvents.last
+        }
+
+        guard let promptEvent = targetUserEvent,
+              let prompt = promptEvent.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prompt.isEmpty else {
+            return false
+        }
+        await sendTurnOrSteer(sessionId: sessionId, text: prompt, artifacts: promptEvent.artifacts)
+        return true
     }
 
     public func dismissFailedJob(_ job: FailedJob) async {

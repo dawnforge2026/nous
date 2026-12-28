@@ -35,6 +35,7 @@ struct RootCockpitView: View {
                     NavigationStack {
                         NeedsYouView(store: store)
                             .toolbar { topCockpitToolbar }
+                            .offlineReconnectInset(store: store)
                     }
                     .tabItem {
                         Label(L10n.tabNeedsYou(), systemImage: "exclamationmark.bubble.fill")
@@ -46,6 +47,7 @@ struct RootCockpitView: View {
                     NavigationStack {
                         SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
                             .toolbar { topCockpitToolbar }
+                            .offlineReconnectInset(store: store)
                     }
                     .tabItem {
                         Label(L10n.tabSessions(), systemImage: "bubble.left.and.bubble.right.fill")
@@ -63,6 +65,7 @@ struct RootCockpitView: View {
                             }
                         )
                         .toolbar { topCockpitToolbar }
+                        .offlineReconnectInset(store: store)
                     }
                     .tabItem {
                         Label(L10n.tabFleet(), systemImage: "cpu.fill")

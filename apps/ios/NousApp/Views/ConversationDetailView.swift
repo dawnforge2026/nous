@@ -57,6 +57,12 @@ struct ConversationDetailView: View {
 
     @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var showModelSwitcher = false
+    @State private var showSessionInspector = false
+    @State private var isFindBarPresented = false
+    @State private var findQuery: String = ""
+    @State private var activeFindIndex: Int = 0
+    @FocusState private var isFindFieldFocused: Bool
+    @State private var isRetryingFailedTurn = false
     @State private var pendingRollbackTarget: (turnIndex: Int, originalText: String)? = nil
     @State private var lightboxArtifact: ArtifactRef? = nil
 
@@ -74,6 +80,48 @@ struct ConversationDetailView: View {
     private var bot: BotSummary? {
         guard let botId = session?.botId else { return nil }
         return store.snapshot.bots.first(where: { $0.id == botId })
+    }
+
+    private var node: NodeSummary? {
+        guard let nodeId = session?.nodeId else { return nil }
+        return store.snapshot.nodes.first(where: { $0.id == nodeId })
+    }
+
+    private var catalogContextWindow: Int? {
+        guard let s = session else { return nil }
+        for provider in store.providerCatalog {
+            if let found = provider.models.first(where: { $0.id == s.model }),
+               let ctx = found.contextWindowTokens {
+                return ctx
+            }
+        }
+        return nil
+    }
+
+    private var fullTranscriptMarkdown: String {
+        guard let s = session else { return "" }
+        return TranscriptExporter.renderMarkdown(
+            session: s,
+            botName: bot?.name,
+            events: store.activeSessionEvents,
+            nodeName: node?.name,
+            catalogContextWindowTokens: catalogContextWindow
+        )
+    }
+
+    private var matchingFindEventIds: [String] {
+        guard isFindBarPresented else { return [] }
+        return ConversationSearchMatcher.matchingEventIds(query: findQuery, in: store.activeSessionEvents)
+    }
+
+    private var activeFindEventId: String? {
+        guard !matchingFindEventIds.isEmpty else { return nil }
+        let clamped = min(max(0, activeFindIndex), matchingFindEventIds.count - 1)
+        return matchingFindEventIds[clamped]
+    }
+
+    private var latestErrorEventId: String? {
+        store.activeSessionEvents.last(where: { $0.kind == "error" })?.id
     }
 
     private var relatedSessionIds: Set<String> {
@@ -196,8 +244,18 @@ struct ConversationDetailView: View {
         VStack(spacing: 0) {
             stickyStatusBar
 
+            if !store.hubs.isEmpty && store.connectionStatus.badge == .offline {
+                OfflineReconnectBanner(store: store)
+            }
+
             ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
+                VStack(spacing: 0) {
+                    if isFindBarPresented {
+                        inlineFindBar(proxy: proxy)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    ZStack(alignment: .bottomTrailing) {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
                             if store.hasMoreSessionEvents {
@@ -319,6 +377,15 @@ struct ConversationDetailView: View {
                         proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                     }
                 }
+                .onChange(of: findQuery) { _, _ in
+                    activeFindIndex = 0
+                    if let firstMatchId = matchingFindEventIds.first {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo("ev-\(firstMatchId)", anchor: .center)
+                        }
+                    }
+                }
+                }
             }
 
             // Floating Collapsible Multi-Item Action Dock
@@ -349,7 +416,38 @@ struct ConversationDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    Haptics.light()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isFindBarPresented.toggle()
+                    }
+                    if isFindBarPresented {
+                        isFindFieldFocused = true
+                    } else {
+                        findQuery = ""
+                        activeFindIndex = 0
+                        isFindFieldFocused = false
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isFindBarPresented ? NousTheme.accent : NousTheme.inkPrimary)
+                }
+                .accessibilityLabel(L10n.t("Find in Conversation", "搜索当前对话"))
+                .accessibilityIdentifier("conversation-find-button")
+
+                Button {
+                    Haptics.light()
+                    showSessionInspector = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                }
+                .accessibilityLabel(L10n.t("Session Inspector", "会话详情"))
+                .accessibilityIdentifier("conversation-inspector-button")
+
                 Button {
                     Haptics.light()
                     showModelSwitcher = true
@@ -374,6 +472,9 @@ struct ConversationDetailView: View {
         }
         .sheet(item: $inspectedToolCall) { call in
             ToolCallDetailSheet(call: call)
+        }
+        .sheet(isPresented: $showSessionInspector) {
+            SessionInspectorSheetView(store: store, sessionId: sessionId)
         }
         .sheet(isPresented: $showModelSwitcher) {
             if let s = session {
@@ -471,6 +572,145 @@ struct ConversationDetailView: View {
             .background(.bar)
             Divider().overlay(NousTheme.hairline)
         }
+    }
+
+    // MARK: - Inline In-Conversation Find Bar
+
+    private func inlineFindBar(proxy: ScrollViewProxy) -> some View {
+        let matches = matchingFindEventIds
+        let trimmedQuery = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayIndex = matches.isEmpty ? 0 : (min(max(0, activeFindIndex), matches.count - 1) + 1)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    TextField(
+                        L10n.t("Find in conversation…", "搜索当前对话…"),
+                        text: $findQuery
+                    )
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($isFindFieldFocused)
+                    .accessibilityIdentifier("conversation-find-input")
+                    .onSubmit {
+                        stepFindMatch(delta: 1, proxy: proxy)
+                    }
+
+                    if !findQuery.isEmpty {
+                        Button {
+                            findQuery = ""
+                            activeFindIndex = 0
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.t("Clear search", "清除搜索"))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                )
+
+                if !trimmedQuery.isEmpty {
+                    Text("\(displayIndex) / \(matches.count)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(matches.isEmpty ? NousTheme.inkTertiary : NousTheme.accent)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier("conversation-find-count")
+                }
+
+                HStack(spacing: 2) {
+                    Button {
+                        stepFindMatch(delta: -1, proxy: proxy)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(matches.isEmpty ? NousTheme.inkTertiary : NousTheme.inkPrimary)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel(L10n.t("Previous match", "上一个匹配"))
+                    .accessibilityIdentifier("conversation-find-prev")
+
+                    Button {
+                        stepFindMatch(delta: 1, proxy: proxy)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.bold))
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(matches.isEmpty ? NousTheme.inkTertiary : NousTheme.inkPrimary)
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel(L10n.t("Next match", "下一个匹配"))
+                    .accessibilityIdentifier("conversation-find-next")
+                }
+
+                Button(L10n.t("Done", "完成")) {
+                    Haptics.light()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isFindBarPresented = false
+                    }
+                    findQuery = ""
+                    activeFindIndex = 0
+                    isFindFieldFocused = false
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.accent)
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("conversation-find-close")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(NousTheme.surface)
+            Divider().overlay(NousTheme.hairline)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-find-bar")
+    }
+
+    private func stepFindMatch(delta: Int, proxy: ScrollViewProxy) {
+        let matches = matchingFindEventIds
+        guard !matches.isEmpty else { return }
+        Haptics.selection()
+        let nextIndex = (activeFindIndex + delta + matches.count) % matches.count
+        activeFindIndex = nextIndex
+        let targetId = matches[nextIndex]
+        withAnimation(.easeInOut(duration: 0.22)) {
+            proxy.scrollTo("ev-\(targetId)", anchor: .center)
+        }
+    }
+
+    private func highlightedFindText(_ text: String, query: String) -> Text {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isFindBarPresented, !trimmed.isEmpty else {
+            return Text(text)
+        }
+        var attr = AttributedString(text)
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<text.endIndex) {
+            if let attrRange = Range(range, in: attr) {
+                attr[attrRange].backgroundColor = NousTheme.warn.opacity(0.28)
+                attr[attrRange].foregroundColor = NousTheme.inkPrimary
+                attr[attrRange].font = .body.weight(.semibold)
+            }
+            searchStart = range.upperBound
+        }
+        return Text(attr)
     }
 
     // MARK: - Floating Session Plan Bar (Directly Above Composer)
@@ -616,6 +856,10 @@ struct ConversationDetailView: View {
 
     @ViewBuilder
     private func eventRow(_ event: SessionEvent) -> some View {
+        let matchIndex = matchingFindEventIds.firstIndex(of: event.id)
+        let isFindMatch = matchIndex != nil
+        let isActiveFindMatch = (activeFindEventId == event.id)
+
         switch event.kind {
         case "user_msg", "user_steer":
             HStack {
@@ -635,7 +879,7 @@ struct ConversationDetailView: View {
                             }
                         }
                         if let text = event.textContent, !text.isEmpty {
-                            Text(text)
+                            highlightedFindText(text, query: findQuery)
                                 .font(.body)
                                 .foregroundStyle(NousTheme.inkPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -643,10 +887,18 @@ struct ConversationDetailView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous))
+                    .background(
+                        isActiveFindMatch ? NousTheme.accentSoft : NousTheme.surfaceElevated,
+                        in: RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
+                    )
                     .overlay(
                         RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
-                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                            .strokeBorder(
+                                isActiveFindMatch
+                                    ? NousTheme.accent
+                                    : (isFindMatch ? NousTheme.warn.opacity(0.65) : NousTheme.hairline),
+                                lineWidth: isActiveFindMatch ? 1.8 : 1
+                            )
                     )
                     .contextMenu {
                         if let text = event.textContent, !text.isEmpty {
@@ -677,38 +929,133 @@ struct ConversationDetailView: View {
 
         case "assistant_final":
             VStack(alignment: .leading, spacing: 8) {
-                assistantHeader
+                HStack(spacing: 6) {
+                    assistantHeader
+                    if let idx = matchIndex {
+                        Text("\(idx + 1)/\(matchingFindEventIds.count)")
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .foregroundStyle(isActiveFindMatch ? NousTheme.primaryButtonFg : NousTheme.warn)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                isActiveFindMatch ? NousTheme.accent : NousTheme.warn.opacity(0.15),
+                                in: Capsule()
+                            )
+                    }
+                }
                 MarkdownContentView(text: event.textContent ?? "", artifacts: event.artifacts, store: store)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(isFindMatch ? 10 : 0)
+            .background(
+                isFindMatch
+                    ? AnyShapeStyle(isActiveFindMatch ? NousTheme.accentSoft : NousTheme.warn.opacity(0.06))
+                    : AnyShapeStyle(Color.clear),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isActiveFindMatch
+                            ? NousTheme.accent
+                            : (isFindMatch ? NousTheme.warn.opacity(0.5) : Color.clear),
+                        lineWidth: isActiveFindMatch ? 1.5 : 1
+                    )
+            )
             .contextMenu {
                 if let text = event.textContent, !text.isEmpty {
+                    let sanitizedReply = TranscriptExporter.sanitizeSecrets(text)
                     Button {
                         Haptics.light()
                         #if canImport(UIKit)
-                        UIPasteboard.general.string = text
+                        UIPasteboard.general.string = sanitizedReply
                         #endif
                     } label: {
-                        Label(L10n.t("Copy Response", "复制回复"), systemImage: "doc.on.doc")
+                        Label(L10n.t("Copy Reply", "复制回复"), systemImage: "doc.on.doc")
                     }
-                    ShareLink(item: text) {
-                        Label(L10n.t("Share", "分享"), systemImage: "square.and.arrow.up")
+                    ShareLink(
+                        item: sanitizedReply,
+                        subject: Text(session?.displayTitle ?? "Nous")
+                    ) {
+                        Label(L10n.t("Share Reply", "分享回复"), systemImage: "square.and.arrow.up")
+                    }
+                    Divider()
+                    Button {
+                        Haptics.light()
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = fullTranscriptMarkdown
+                        #endif
+                    } label: {
+                        Label(L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"), systemImage: "doc.text")
+                    }
+                    ShareLink(
+                        item: fullTranscriptMarkdown,
+                        subject: Text(session?.displayTitle ?? "Nous")
+                    ) {
+                        Label(L10n.t("Share Full Transcript", "分享全文 Markdown"), systemImage: "square.and.arrow.up.on.square")
                     }
                 }
             }
 
         case "error":
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(NousTheme.danger)
-                Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
-                    .font(.footnote)
-                    .foregroundStyle(NousTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(NousTheme.danger)
+                    Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
+                        .font(.footnote)
+                        .foregroundStyle(NousTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack {
+                    Spacer()
+                    Button {
+                        guard !isRetryingFailedTurn else { return }
+                        Haptics.medium()
+                        isRetryingFailedTurn = true
+                        Task {
+                            _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
+                            isRetryingFailedTurn = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRetryingFailedTurn {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(NousTheme.danger)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            Text(L10n.t("Retry Last Turn", "重试上一轮"))
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(NousTheme.danger)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRetryingFailedTurn || (session?.isActiveTurn ?? false))
+                    .accessibilityIdentifier(
+                        event.id == latestErrorEventId
+                            ? "retry-failed-turn-button"
+                            : "retry-failed-turn-button-\(event.seq)"
+                    )
+                }
             }
             .padding(11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
+            .calmCard(
+                cornerRadius: 12,
+                fill: NousTheme.danger.opacity(0.08),
+                border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
+            )
 
         default:
             EmptyView()

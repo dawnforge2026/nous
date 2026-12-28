@@ -203,4 +203,94 @@ final class NousAppUITests: XCTestCase {
         let copyKeyButton = app.buttons["settings-copy-bark-key-button"]
         XCTAssertTrue(copyKeyButton.waitForExistence(timeout: 4), "Bark E2EE Copy Key button should appear after generating key")
     }
+
+    // MARK: - 6. Session Inspector (Context/Cache Meter & ShareLink) & In-Conversation Search
+
+    func testSessionInspectorAndInConversationSearch() {
+        let app = launchShowcase(route: "conversation")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(scrollView.waitForExistence(timeout: 8), "Conversation view should load")
+
+        // Open Session Inspector sheet from top-bar info button
+        let inspectorButton = app.buttons["conversation-inspector-button"]
+        XCTAssertTrue(inspectorButton.waitForExistence(timeout: 6), "Session Inspector button should appear in top bar")
+        inspectorButton.tap()
+
+        let contextMeter = app.descendants(matching: .any)["inspector-context-meter"]
+        XCTAssertTrue(contextMeter.waitForExistence(timeout: 6), "Context Window & Token Meter card should render in Session Inspector")
+
+        let usageText = app.staticTexts["inspector-context-usage-text"]
+        XCTAssertTrue(usageText.waitForExistence(timeout: 4), "Context usage text should be visible")
+        XCTAssertTrue(usageText.label.contains("32%"), "Expected 32% context usage in showcase fixture, got: \(usageText.label)")
+
+        let cachePill = app.descendants(matching: .any)["inspector-cache-hit-pill"]
+        XCTAssertTrue(cachePill.exists, "Prompt Cache Hit % pill should appear")
+
+        let shareButton = app.buttons["inspector-share-markdown-button"]
+        for _ in 0..<4 where !shareButton.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(shareButton.waitForExistence(timeout: 4), "Share Transcript as Markdown ShareLink button should exist in Session Inspector")
+
+        let doneButton = app.buttons["inspector-done-button"]
+        XCTAssertTrue(doneButton.exists, "Done button should dismiss Session Inspector")
+        doneButton.tap()
+
+        // Open In-Conversation Search Bar and step through matches
+        let findButton = app.buttons["conversation-find-button"]
+        XCTAssertTrue(findButton.waitForExistence(timeout: 6), "In-Conversation Find button should appear in top bar")
+        findButton.tap()
+
+        let findBar = app.descendants(matching: .any)["conversation-find-bar"]
+        XCTAssertTrue(findBar.waitForExistence(timeout: 5), "Inline Find Bar should appear")
+
+        let findInput = app.textFields["conversation-find-input"]
+        XCTAssertTrue(findInput.waitForExistence(timeout: 4), "Find input field should appear")
+        findInput.tap()
+        findInput.typeText("NousCore")
+
+        let findCount = app.staticTexts["conversation-find-count"]
+        XCTAssertTrue(findCount.waitForExistence(timeout: 4), "Match count should appear for matching query")
+        XCTAssertEqual(findCount.label, "1 / 2", "Query 'NousCore' should match both user prompt and assistant reply")
+
+        let nextButton = app.buttons["conversation-find-next"]
+        XCTAssertTrue(nextButton.isEnabled, "Next match button should be enabled")
+        nextButton.tap()
+        XCTAssertEqual(findCount.label, "2 / 2", "Tapping Next should advance to match 2 / 2")
+
+        let prevButton = app.buttons["conversation-find-prev"]
+        XCTAssertTrue(prevButton.isEnabled, "Previous match button should be enabled")
+        prevButton.tap()
+        XCTAssertEqual(findCount.label, "1 / 2", "Tapping Previous should step back to match 1 / 2")
+
+        let closeButton = app.buttons["conversation-find-close"]
+        XCTAssertTrue(closeButton.exists, "Find bar Done button should exist")
+        closeButton.tap()
+        XCTAssertFalse(findBar.waitForExistence(timeout: 2), "Tapping Done should dismiss Find Bar")
+    }
+
+    // MARK: - 7. Failed-Turn One-Tap Retry & Offline Reconnect Banner
+
+    func testFailedTurnRetryAndOfflineReconnectBanner() {
+        // Part A: Failed-turn error row displays Retry Last Turn button
+        let errorApp = launchShowcase(route: "conversationError")
+
+        let retryButton = errorApp.buttons["retry-failed-turn-button"]
+        XCTAssertTrue(retryButton.waitForExistence(timeout: 8), "Error event row must display Retry Last Turn button")
+        XCTAssertTrue(retryButton.isEnabled, "Retry Last Turn button should be enabled when turn is not active")
+        retryButton.tap()
+        errorApp.terminate()
+
+        // Part B: Offline paired Hub displays non-intrusive Reconnect pill strip below top bar
+        let offlineApp = launchShowcase(route: "offline")
+
+        let banner = offlineApp.descendants(matching: .any)["offline-reconnect-banner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 8), "Offline reconnect banner should appear when paired Hub is offline")
+
+        let reconnectButton = offlineApp.buttons["offline-reconnect-button"]
+        XCTAssertTrue(reconnectButton.exists, "Reconnect CTA button should appear in offline banner")
+        reconnectButton.tap()
+        XCTAssertFalse(banner.waitForExistence(timeout: 4), "Tapping Reconnect should dismiss offline banner once connected")
+    }
 }

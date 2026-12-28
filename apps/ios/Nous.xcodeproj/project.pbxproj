@@ -29,6 +29,7 @@
 		A10000162C00000100000001 /* iPadCockpitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000162C00000100000001 /* iPadCockpitView.swift */; };
 		A10000172C00000100000001 /* NousAppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000172C00000100000001 /* NousAppIntents.swift */; };
 		A10000182C00000100000001 /* NousAppUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000182C00000100000001 /* NousAppUITests.swift */; };
+		A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001A2C00000100000001 /* SessionInspectorSheetView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -67,6 +68,7 @@
 		A20000172C00000100000001 /* NousAppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NousAppIntents.swift; sourceTree = "<group>"; };
 		A20000182C00000100000001 /* NousAppUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NousAppUITests.swift; sourceTree = "<group>"; };
 		A20000192C00000100000001 /* NousAppUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NousAppUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A200001A2C00000100000001 /* SessionInspectorSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionInspectorSheetView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -133,6 +135,7 @@
 				A20000042C00000100000001 /* NeedsYouView.swift */,
 				A20000052C00000100000001 /* SessionsListView.swift */,
 				A20000062C00000100000001 /* ConversationDetailView.swift */,
+				A200001A2C00000100000001 /* SessionInspectorSheetView.swift */,
 				A20000072C00000100000001 /* MarkdownContentView.swift */,
 				A20000082C00000100000001 /* FleetView.swift */,
 				A20000092C00000100000001 /* SettingsSheetView.swift */,
@@ -283,6 +286,7 @@
 				A10000042C00000100000001 /* NeedsYouView.swift in Sources */,
 				A10000052C00000100000001 /* SessionsListView.swift in Sources */,
 				A10000062C00000100000001 /* ConversationDetailView.swift in Sources */,
+				A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */,
 				A10000072C00000100000001 /* MarkdownContentView.swift in Sources */,
 				A10000082C00000100000001 /* FleetView.swift in Sources */,
 				A10000092C00000100000001 /* SettingsSheetView.swift in Sources */,
