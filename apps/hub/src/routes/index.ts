@@ -28,6 +28,7 @@ import { registerCliQuotaRoutes } from "./cli-quota.js";
 import { registerObservatoryRoutes } from "./observatory.js";
 import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js";
 import { registerProviderRoutes } from "./providers.js";
+import { registerRaceRoutes } from "./races.js";
 import { registerRelayRoutes } from "./relay.js";
 import { registerSessionRoutes } from "./sessions.js";
 import { registerWorktreesGitPtyRoutes } from "./worktrees-git-pty.js";
@@ -52,6 +53,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerProviderRoutes(app, ctx);
   registerCliQuotaRoutes(app, ctx);
   registerSessionRoutes(app, ctx);
+  registerRaceRoutes(app, ctx);
   registerProjectsAndWorkstreamsRoutes(app, ctx);
   registerWorktreesGitPtyRoutes(app, ctx);
   registerFilesPreviewRoutes(app, ctx);

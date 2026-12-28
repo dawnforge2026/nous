@@ -25,6 +25,7 @@ import type {
   WorkstreamSummary,
 } from "../../lib/api.js";
 import type { BrowserTakeoverRouteParams } from "../../lib/browser-takeover-ux.js";
+import type { RaceSessionContext } from "../race/race-events.js";
 import type {
   ConversationTurn,
   ParsedChannelMessage,
@@ -135,6 +136,12 @@ export interface ConversationStageProps {
   onPromoteToWorkstream?: (session: SessionSummary) => void;
   /** Optional live pending L2 approvals from inbox for in-session SessionActionDock. */
   pendingApprovals?: PendingApprovalRecord[];
+  /** Optional Race Arena lane context (enables compact race header & strict Blind Mode masking). */
+  raceContext?: RaceSessionContext | null;
+  /** Render slim single-row race lane header without repeating full race title. */
+  compactRacePane?: boolean;
+  /** Hide per-pane ConversationComposer when unified Race Broadcast mode is active. */
+  hideComposer?: boolean;
   /** Optional live open browser takeovers from inbox for instant waiting_human -> in_progress status sync. */
   pendingTakeovers?: BrowserTakeoverRecord[];
   /** Optional live pending decision cards from inbox for instant status sync. */

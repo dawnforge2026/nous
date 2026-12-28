@@ -123,6 +123,17 @@ nous session delete --session <sessionId> --json
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
 nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
 nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json
+# Unified Multi-Lane Race / Compare Arena (same-Bot heterogeneous CLI/Model/Effort or mixed multi-Bot; default isolated CoW/Git worktree per lane when --project is bound; shared_readonly enforces L0)
+nous races create --target <bot>:claude:claude-opus-4-6:high --target <bot>:codex:gpt-5.4:medium --prompt "Implement caching layer" --project <projectId> --blind --json
+nous races list [--parent-session <sessionId>] [--status running|completed|decided] --json
+nous races get <raceId> --json
+nous races followup <raceId> --prompt "Add unit tests" [--lanes lane_1,lane_2] --json
+nous races eliminate <raceId> <laneId> [--reason "too slow"] [--cleanup-worktree] --json
+nous races reveal <raceId> --json
+nous races diffs <raceId> [--base-ref main] [--mode working_tree|staged|vs_base] --json
+nous races winner <raceId> <laneId> [--no-archive-losers] [--no-cleanup-worktrees] --json
+# Mid-session Fork-to-Race from Turn N into isolated CoW/Git worktree lanes without mutating the source session
+nous session fork-race --session <sessionId> --at-turn <n> --target <bot>:claude:claude-opus-4-6:high --target <bot>:codex:gpt-5.4:high --prompt "Try lock-free variant" --json
 
 # Non-intrusive contextual Side Chat (旁聊) attached to a parent session (unlisted by default, read-only L0 unless --can-run)
 nous sidechat list <parentSessionId> --json

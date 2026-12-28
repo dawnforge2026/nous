@@ -13,6 +13,7 @@ export * from "./trace.js";
 export * from "./federation.js";
 export * from "./failover.js";
 export * from "./session-fork.js";
+export * from "./session-race.js";
 export * from "./session-broadcast.js";
 export * from "./sidechat.js";
 export * from "./anomaly.js";

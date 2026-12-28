@@ -384,6 +384,8 @@ export class OrchestratorContext {
         row.forked_at_turn !== null && row.forked_at_turn !== undefined
           ? Number(row.forked_at_turn)
           : null,
+      raceId: (row.race_id as string | null) ?? null,
+      raceLaneId: (row.race_lane_id as string | null) ?? null,
       latestPlan,
       effectiveToolGroups,
       archived: Boolean(row.archived),

@@ -63,6 +63,8 @@ import type {
   RolloverChainResponse,
   SessionArchivePreview,
   SessionContextMode,
+  SessionRaceRecord,
+  SessionRaceStatus,
   SessionWorktreeRecord,
   SkillDraft,
   SkillDraftKind,
@@ -179,6 +181,13 @@ import {
   type SessionDerivedStateSignals,
 } from "./orchestrator/session-derived-state.js";
 import { SessionForkService } from "./orchestrator/session-fork.js";
+import {
+  SessionRaceService,
+  generateRandomizedBlindAliases,
+  type CreateRaceLaneInput,
+  type CreateRaceParams,
+  type ListRacesFilter,
+} from "./orchestrator/session-races.js";
 import {
   SessionTitleService,
   deriveGoalSessionTitle,
@@ -309,6 +318,12 @@ export {
   type UpsertSessionWorktreeResult,
 } from "./orchestrator/session-worktrees.js";
 export {
+  generateRandomizedBlindAliases,
+  type CreateRaceLaneInput,
+  type CreateRaceParams,
+  type ListRacesFilter,
+} from "./orchestrator/session-races.js";
+export {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   type FederationCallbackDeliveryBody,
   type FederationNotifyCallbackOutboxPayload,
@@ -391,6 +406,7 @@ export class CoreOrchestrator {
   private readonly turns: TurnService;
   private readonly sessionControl: SessionControlService;
   private readonly sessionFork: SessionForkService;
+  private readonly sessionRaces: SessionRaceService;
   private readonly sessionWorktrees: SessionWorktreeService;
   private readonly historySearch: HistorySearchService;
   private readonly channelsCronDrafts: ChannelCronDraftService;
@@ -526,6 +542,11 @@ export class CoreOrchestrator {
       getSessionEffectivePermission: (sessionId) => this.turns.getSessionEffectivePermission(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
       isReadOnlyOrNonOwnerSession: (sessionId) => this.sessions.isReadOnlyOrNonOwnerSession(sessionId),
+    });
+    this.sessionRaces = new SessionRaceService(this.ctx, {
+      getBot: (botId) => this.botsProjects.getBot(botId),
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+      attachDerivedStates: (sessions) => this.sessionDerivedState.attachDerivedStates(sessions),
     });
     this.historySearch = new HistorySearchService(this.ctx);
     this.channelsCronDrafts = new ChannelCronDraftService(this.ctx);
@@ -944,6 +965,8 @@ export class CoreOrchestrator {
     worktreeId?: string;
     worktreePath?: string;
     branchName?: string;
+    raceId?: string;
+    raceLaneId?: string;
     provider?: string;
     model?: string;
     effort?: EffortLevel;
@@ -2601,5 +2624,63 @@ export class CoreOrchestrator {
     filter?: ListMemoryConsolidationRunsFilter,
   ): MemoryConsolidationRun[] {
     return this.memoryStats.listMemoryConsolidationRuns(filter);
+  }
+
+  // ---------- Multi-Lane Session Races (v33) ----------
+
+  public createRace(params: CreateRaceParams): SessionRaceRecord {
+    return this.sessionRaces.createRace(params);
+  }
+
+  public getRace(raceId: string): SessionRaceRecord | null {
+    return this.sessionRaces.getRace(raceId);
+  }
+
+  public getRaceBySessionId(sessionId: string): SessionRaceRecord | null {
+    return this.sessionRaces.getRaceBySessionId(sessionId);
+  }
+
+  public listRaces(filter?: ListRacesFilter): SessionRaceRecord[] {
+    return this.sessionRaces.listRaces(filter);
+  }
+
+  public markRaceLaneEliminated(
+    raceId: string,
+    laneId: string,
+    reason?: string | null,
+  ): SessionRaceRecord {
+    return this.sessionRaces.markLaneEliminated(raceId, laneId, reason);
+  }
+
+  public markRaceLaneFailed(
+    raceId: string,
+    laneId: string,
+    reason?: string | null,
+  ): SessionRaceRecord | null {
+    return this.sessionRaces.markLaneFailed(raceId, laneId, reason);
+  }
+
+  public revealRaceBlindMode(raceId: string): SessionRaceRecord {
+    return this.sessionRaces.revealRaceBlindMode(raceId);
+  }
+
+  public selectRaceWinner(
+    raceId: string,
+    laneId: string,
+    opts?: { revealBlind?: boolean },
+  ): SessionRaceRecord {
+    return this.sessionRaces.selectRaceWinner(raceId, laneId, opts);
+  }
+
+  public updateRaceStatus(raceId: string, status: SessionRaceStatus): SessionRaceRecord | null {
+    return this.sessionRaces.updateRaceStatus(raceId, status);
+  }
+
+  public recomputeRaceStatus(raceId: string): SessionRaceRecord | null {
+    return this.sessionRaces.recomputeRaceStatus(raceId);
+  }
+
+  public deleteRace(raceId: string): boolean {
+    return this.sessionRaces.deleteRace(raceId);
   }
 }

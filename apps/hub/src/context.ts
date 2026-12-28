@@ -28,6 +28,7 @@ import type {
   DecisionRequestRecord,
   DelegationBatchView,
   DraftApprovalScope,
+  EffortLevel,
   ExternalDelegationRecord,
   FederationDelegateInputRaw,
   FederationPeerConfigInput,
@@ -60,9 +61,15 @@ import type {
   ProviderFailoverMode,
   ProviderHealthEntry,
   ProviderQuotaPolicy,
+  RaceUpdatedAction,
   RolloverChainResponse,
+  SessionBroadcastResponse,
   SessionContextMode,
   SessionForkResponse,
+  SessionRaceDiffsResponse,
+  SessionRaceFollowupResponse,
+  SessionRaceRecord,
+  SessionRaceWinnerResponse,
   SkillDraft,
   TaskTraceResponse,
   ToolCategory,
@@ -71,6 +78,7 @@ import type {
   WorkstreamRecord,
   WorkstreamWorktreeHealth,
   WorktreeCloneCowResult,
+  WorktreeLiveDiffMode,
   WorktreeRecord,
 } from "@nous/protocol";
 import type {
@@ -131,6 +139,9 @@ export interface DelegatedTaskInput {
   branch?: string;
   baseRef?: string;
   worktreePath?: string;
+  provider?: string;
+  model?: string;
+  effort?: EffortLevel;
   useSandbox?: boolean;
   /** Optional Soft L2 rule IDs to inherit from caller session (strictly intersection-checked against owner-approved caller grants). */
   inheritedSoftGrants?: string[];
@@ -859,6 +870,62 @@ export interface SessionForkServiceFacade {
   ): Promise<SessionForkResponse & { session: SessionRecord }>;
 }
 
+export interface RaceServiceFacade {
+  broadcastRaceUpdated(
+    action: RaceUpdatedAction,
+    race: SessionRaceRecord,
+    extra?: { laneId?: string | null },
+  ): void;
+  createRace(
+    rawBody: unknown,
+    opts?: {
+      callerId?: string;
+      idempotencyKey?: string;
+      reqBaseUrl?: string;
+      defaultPermissionLevel?: import("@nous/protocol").PermissionLevel;
+      source?: string;
+    },
+  ): Promise<SessionBroadcastResponse>;
+  forkRace(
+    sourceSessionId: string,
+    rawBody: unknown,
+    opts?: { callerId?: string },
+  ): Promise<SessionBroadcastResponse>;
+  getRace(raceId: string): SessionRaceRecord | null;
+  listRaces(filter?: {
+    parentSessionId?: string;
+    workstreamId?: string;
+    status?: "running" | "completed" | "decided" | "archived" | "all";
+    limit?: number;
+  }): SessionRaceRecord[];
+  followupRace(
+    raceId: string,
+    rawBody: unknown,
+    opts?: {
+      callerId?: string;
+      reqBaseUrl?: string;
+      defaultPermissionLevel?: import("@nous/protocol").PermissionLevel;
+    },
+  ): Promise<SessionRaceFollowupResponse>;
+  eliminateLane(
+    raceId: string,
+    laneId: string,
+    rawBody?: unknown,
+  ): Promise<{
+    ok: true;
+    race: SessionRaceRecord;
+    cancelledActiveRun: boolean;
+    cleanedWorktree: boolean;
+  }>;
+  revealBlindMode(raceId: string): SessionRaceRecord;
+  getRaceDiffs(
+    raceId: string,
+    opts?: { baseRef?: string; mode?: WorktreeLiveDiffMode },
+  ): Promise<SessionRaceDiffsResponse>;
+  selectWinner(raceId: string, rawBody: unknown): Promise<SessionRaceWinnerResponse>;
+  handleSessionEventForRace(sessionId: string, kind: string): void;
+}
+
 export interface HubFederationPeerRuntimeConfig extends FederationPeerConfigInput {
   /**
    * Optional in-memory resolved peer API token (never written to profile.json, never logged,
@@ -875,6 +942,7 @@ export interface FederationDelegateResult {
   targetBotId: string;
   targetBotName: string;
   remoteSessionId: string;
+  remoteRaceId?: string;
   remoteRunId?: string;
   remoteJobId?: string;
   externalDelegationId: string;
@@ -945,6 +1013,7 @@ export interface HubServices {
   lifecycle: LifecycleServiceFacade;
   outboxAndEvents: OutboxAndEventsServiceFacade;
   sessionFork: SessionForkServiceFacade;
+  race: RaceServiceFacade;
   mobilePush: MobilePushService;
   relayTunnel: RelayTunnelService;
   cliQuota: HubCliQuotaService;

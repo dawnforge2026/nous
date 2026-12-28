@@ -171,6 +171,7 @@ import {
 } from "./services/outbox-and-events.js";
 import { TurnLifecycleService } from "./services/turn-lifecycle.js";
 import { SessionForkService } from "./services/session-fork-service.js";
+import { RaceService } from "./services/race-service.js";
 import { WorkstreamService } from "./services/workstream-service.js";
 import {
   BrowserLeaseRegistry,
@@ -966,6 +967,7 @@ export class HubServer {
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
+    services.race = new RaceService(this.ctx);
     const resolvedApnsProvider: ApnsPushProvider | undefined =
       opts.apnsProvider ??
       (opts.apnsConfig

@@ -395,6 +395,8 @@ export interface SessionRecord {
   rolledOverTo: string | null;
   forkedFromSessionId: string | null;
   forkedAtTurn: number | null;
+  raceId: string | null;
+  raceLaneId: string | null;
   latestPlan: SessionPlanSnapshot | null;
   effectiveToolGroups: McpToolGroup[] | null;
   archived: boolean;

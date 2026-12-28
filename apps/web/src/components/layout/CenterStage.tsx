@@ -51,6 +51,15 @@ import { NeedsYouView } from "../../views/NeedsYouView.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { UpdateBanner } from "../UpdateBanner.js";
+import { RaceBroadcastComposer, type RaceComposerMode } from "../race/RaceBroadcastComposer.js";
+import { RaceOverviewDiffView } from "../race/RaceOverviewDiffView.js";
+import { RaceStageBar, type RaceArenaViewMode } from "../race/RaceStageBar.js";
+import {
+  buildRaceSessionContext,
+  OPEN_RACE_ARENA_EVENT,
+  useRaceRecord,
+  type OpenRaceArenaDetail,
+} from "../race/race-events.js";
 import { SplitSessionPane } from "./SplitSessionPane.js";
 
 const BotHubView = lazy(() =>
@@ -319,6 +328,51 @@ export function CenterStage({
     : internalSplitSessionId;
 
   const primarySessionId = route.kind === "session" ? (activeSession?.id ?? null) : null;
+  const activeRaceId = route.kind === "session" ? (activeSession?.raceId ?? null) : null;
+  const { race: activeRace, refresh: refreshActiveRace } = useRaceRecord(hubUrl, activeRaceId);
+  const [raceViewMode, setRaceViewMode] = useState<RaceArenaViewMode>("live");
+  const [raceComposerMode, setRaceComposerMode] = useState<RaceComposerMode>("broadcast");
+
+  useEffect(() => {
+    if (!activeRaceId) {
+      setRaceViewMode("live");
+      setRaceComposerMode("broadcast");
+    }
+  }, [activeRaceId]);
+
+  const primaryRaceContext = useMemo(
+    () => buildRaceSessionContext(activeRace, activeSession?.id),
+    [activeRace, activeSession?.id],
+  );
+  const splitRaceContext = useMemo(
+    () => buildRaceSessionContext(activeRace, rawSplitSessionId),
+    [activeRace, rawSplitSessionId],
+  );
+  const hidePaneComposers = Boolean(activeRace && raceViewMode === "live" && raceComposerMode === "broadcast");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const handler = (evt: Event) => {
+      const detail = (evt as CustomEvent<OpenRaceArenaDetail>).detail;
+      if (!detail) return;
+      if (detail.viewMode === "live" || detail.viewMode === "overview") {
+        setRaceViewMode(detail.viewMode);
+      }
+      if (detail.primarySessionId) {
+        void onNavigateGuarded({ kind: "session", sessionId: detail.primarySessionId });
+      }
+      if (detail.splitSessionId && detail.splitSessionId !== detail.primarySessionId) {
+        saveSplitSessionId(detail.splitSessionId);
+        if (isSplitControlled) {
+          onOpenSplitSession?.(detail.splitSessionId);
+        } else {
+          setInternalSplitSessionId(detail.splitSessionId);
+        }
+      }
+    };
+    window.addEventListener(OPEN_RACE_ARENA_EVENT, handler);
+    return () => window.removeEventListener(OPEN_RACE_ARENA_EVENT, handler);
+  }, [isSplitControlled, onNavigateGuarded, onOpenSplitSession]);
   const pendingSwapRef = useRef<{ expectedPrimaryId: string; nextSplitId: string } | null>(null);
   const primarySessionIdRef = useRef<string | null>(primarySessionId);
   primarySessionIdRef.current = primarySessionId;
@@ -845,140 +899,222 @@ export function CenterStage({
         )}
 
         {route.kind === "session" && activeSession && (
-          <Group
-            orientation="horizontal"
-            className="nous-split-group"
-            data-testid="center-split-group"
-            data-split-active={isSplitActive ? "true" : "false"}
+          <div
+            data-testid="session-stage-shell"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              height: "100%",
+              width: "100%",
+              minHeight: 0,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
           >
-            <Panel
-              id="split-primary"
-              defaultSize={isSplitActive ? `${splitRatioPct}%` : undefined}
-              minSize="30%"
-              maxSize={isSplitActive ? "70%" : undefined}
-              onResize={(size) => {
-                if (isSplitActiveRef.current && size.asPercentage >= 28 && size.asPercentage <= 72) {
-                  setSplitRatioPct(Math.round(size.asPercentage));
-                  saveSplitPanelRatio(size.asPercentage);
-                }
-              }}
-            >
-              <div
-                className="nous-split-pane-shell"
-                data-testid="primary-session-pane"
-                data-pane="primary"
-                data-split-active={isSplitActive ? "true" : "false"}
-                data-pane-focused={isSplitActive && activeSplitPane === "primary" ? "true" : "false"}
-                onMouseDown={() => {
-                  if (isSplitActiveRef.current) setActiveSplitPane("primary");
+            {activeRace && (
+              <RaceStageBar
+                hubUrl={hubUrl}
+                race={activeRace}
+                primarySessionId={activeSession.id}
+                splitSessionId={isSplitActive ? (splitSession?.id ?? null) : null}
+                viewMode={raceViewMode}
+                onChangeViewMode={setRaceViewMode}
+                onSelectPrimarySession={(sid) => {
+                  if (sid !== activeSession.id) {
+                    void onNavigateGuarded({ kind: "session", sessionId: sid });
+                  }
                 }}
-                onFocusCapture={() => {
-                  if (isSplitActiveRef.current) setActiveSplitPane("primary");
+                onSelectSplitSession={(sid) => {
+                  if (sid === activeSession.id) return;
+                  applySplitSessionId(sid);
                 }}
-              >
-                <ConversationStage
-                  key={activeLogicalLaneKey}
-                  hubUrl={hubUrl}
-                  theme={resolvedTheme}
-                  session={activeSession}
-                  bot={activeBot}
-                  node={nodeById.get(activeSession.nodeId) ?? null}
-                  project={activeProject}
-                  bots={bots}
-                  nodes={nodes}
-                  workstreams={workstreams}
-                  childSessions={childSessionsForActive}
-                  isFocusedPane={!isSplitActive || activeSplitPane === "primary"}
-                  isMobileViewport={isMobileViewport}
-                  liveText={liveTextBySession ? (liveTextBySession[activeSession.id] ?? "") : undefined}
-                  liveThinking={liveThinkingBySession ? (liveThinkingBySession[activeSession.id] ?? "") : undefined}
-                  liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[activeSession.id] : undefined}
-                  liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[activeSession.id] ?? null) : undefined}
-                  liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[activeSession.id] ?? null) : undefined}
-                  liveRolloverEvent={liveRolloverEvent}
-                  onConsumeLiveRollover={handleStageConsumeLiveRollover}
-                  eventTick={eventTick}
-                  lastEventSessionId={lastEventSessionId}
-                  reconnectTick={reconnectTick}
-                  highlightTurnIndex={highlightTurnIndex}
-                  topBarLeftInset={centerTopBarLeftInset}
-                  isMacOverlay={isMacOverlay}
-                  inspectorOpen={inspectorOpen}
-                  paneFocused={!isSplitActive || activeSplitPane === "primary"}
-                  rolloverSegments={activeRolloverSegments}
-                  pendingApprovals={stagePendingApprovals}
-                  pendingTakeovers={stagePendingTakeovers}
-                  pendingDecisions={stagePendingDecisions}
-                  pendingDrafts={stagePendingDrafts}
-                  allSessions={sessions}
-                  onOpenFile={handleStageOpenFile}
-                  onClearHighlightTurn={handleStageClearHighlightTurn}
-                  onSeamlessSessionRollover={onSeamlessSessionRollover}
-                  onOpenBot={handleStageOpenBot}
-                  onOpenSession={handleStageOpenSession}
-                  onOpenWorkstream={handleStageOpenWorkstream}
-                  onPromoteToWorkstream={handleStagePromoteToWorkstream}
-                  onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
-                  onRefresh={handleStageRefresh}
-                  onOpenInspector={handleStageOpenInspector}
-                  onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
-                />
-              </div>
-            </Panel>
+                onRefreshRace={refreshActiveRace}
+                onRefreshSessions={onRefreshSessions}
+                topBarLeftInset={centerTopBarLeftInset}
+              />
+            )}
 
-            {isSplitActive && splitSession && (
+            {activeRace && raceViewMode === "overview" ? (
+              <RaceOverviewDiffView
+                hubUrl={hubUrl}
+                race={activeRace}
+                onOpenLaneLive={(sid) => {
+                  setRaceViewMode("live");
+                  if (sid !== activeSession.id) {
+                    void onNavigateGuarded({ kind: "session", sessionId: sid });
+                  }
+                }}
+                onRefreshRace={refreshActiveRace}
+                onRefreshSessions={onRefreshSessions}
+              />
+            ) : (
               <>
-                <Separator
-                  className="nous-split-separator"
-                  data-testid="split-view-separator"
-                />
-                <Panel
-                  id="split-secondary"
-                  defaultSize={`${100 - splitRatioPct}%`}
-                  minSize="30%"
-                  maxSize="70%"
+                <div
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    minWidth: 0,
+                    width: "100%",
+                    overflow: "hidden",
+                    display: "flex",
+                  }}
                 >
-                  <SplitSessionPane
+                  <Group
+                    orientation="horizontal"
+                    className="nous-split-group"
+                    data-testid="center-split-group"
+                    data-split-active={isSplitActive ? "true" : "false"}
+                  >
+                    <Panel
+                      id="split-primary"
+                      defaultSize={isSplitActive ? `${splitRatioPct}%` : undefined}
+                      minSize="30%"
+                      maxSize={isSplitActive ? "70%" : undefined}
+                      onResize={(size) => {
+                        if (isSplitActiveRef.current && size.asPercentage >= 28 && size.asPercentage <= 72) {
+                          setSplitRatioPct(Math.round(size.asPercentage));
+                          saveSplitPanelRatio(size.asPercentage);
+                        }
+                      }}
+                    >
+                      <div
+                        className="nous-split-pane-shell"
+                        data-testid="primary-session-pane"
+                        data-pane="primary"
+                        data-split-active={isSplitActive ? "true" : "false"}
+                        data-pane-focused={isSplitActive && activeSplitPane === "primary" ? "true" : "false"}
+                        onMouseDown={() => {
+                          if (isSplitActiveRef.current) setActiveSplitPane("primary");
+                        }}
+                        onFocusCapture={() => {
+                          if (isSplitActiveRef.current) setActiveSplitPane("primary");
+                        }}
+                      >
+                        <ConversationStage
+                          key={activeLogicalLaneKey}
+                          hubUrl={hubUrl}
+                          theme={resolvedTheme}
+                          session={activeSession}
+                          bot={activeBot}
+                          node={nodeById.get(activeSession.nodeId) ?? null}
+                          project={activeProject}
+                          bots={bots}
+                          nodes={nodes}
+                          workstreams={workstreams}
+                          childSessions={childSessionsForActive}
+                          isFocusedPane={!isSplitActive || activeSplitPane === "primary"}
+                          isMobileViewport={isMobileViewport}
+                          liveText={liveTextBySession ? (liveTextBySession[activeSession.id] ?? "") : undefined}
+                          liveThinking={liveThinkingBySession ? (liveThinkingBySession[activeSession.id] ?? "") : undefined}
+                          liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[activeSession.id] : undefined}
+                          liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[activeSession.id] ?? null) : undefined}
+                          liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[activeSession.id] ?? null) : undefined}
+                          liveRolloverEvent={liveRolloverEvent}
+                          onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                          eventTick={eventTick}
+                          lastEventSessionId={lastEventSessionId}
+                          reconnectTick={reconnectTick}
+                          highlightTurnIndex={highlightTurnIndex}
+                          topBarLeftInset={centerTopBarLeftInset}
+                          isMacOverlay={isMacOverlay}
+                          inspectorOpen={inspectorOpen}
+                          paneFocused={!isSplitActive || activeSplitPane === "primary"}
+                          rolloverSegments={activeRolloverSegments}
+                          pendingApprovals={stagePendingApprovals}
+                          pendingTakeovers={stagePendingTakeovers}
+                          pendingDecisions={stagePendingDecisions}
+                          pendingDrafts={stagePendingDrafts}
+                          allSessions={sessions}
+                          onOpenFile={handleStageOpenFile}
+                          onClearHighlightTurn={handleStageClearHighlightTurn}
+                          onSeamlessSessionRollover={onSeamlessSessionRollover}
+                          onOpenBot={handleStageOpenBot}
+                          onOpenSession={handleStageOpenSession}
+                          onOpenWorkstream={handleStageOpenWorkstream}
+                          onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                          onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                          onRefresh={handleStageRefresh}
+                          onOpenInspector={handleStageOpenInspector}
+                          onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                          raceContext={primaryRaceContext}
+                          compactRacePane={Boolean(primaryRaceContext)}
+                          hideComposer={hidePaneComposers}
+                        />
+                      </div>
+                    </Panel>
+
+                    {isSplitActive && splitSession && (
+                      <>
+                        <Separator
+                          className="nous-split-separator"
+                          data-testid="split-view-separator"
+                        />
+                        <Panel
+                          id="split-secondary"
+                          defaultSize={`${100 - splitRatioPct}%`}
+                          minSize="30%"
+                          maxSize="70%"
+                        >
+                          <SplitSessionPane
+                            hubUrl={hubUrl}
+                            resolvedTheme={resolvedTheme}
+                            session={splitSession}
+                            focused={activeSplitPane === "secondary"}
+                            inspectorOpen={inspectorOpen}
+                            nodes={nodes}
+                            bots={bots}
+                            sessions={sessions}
+                            projects={projects}
+                            workstreams={workstreams}
+                            inbox={inbox}
+                            nodeById={nodeById}
+                            liveTextBySession={liveTextBySession}
+                            liveThinkingBySession={liveThinkingBySession}
+                            liveStepUsageBySession={liveStepUsageBySession}
+                            liveStreamRateBySession={liveStreamRateBySession}
+                            liveDurableEventsBySession={liveDurableEventsBySession}
+                            liveRolloverEvent={liveRolloverEvent}
+                            eventTick={eventTick}
+                            lastEventSessionId={lastEventSessionId}
+                            reconnectTick={reconnectTick}
+                            onFocusPane={handleFocusSecondaryPane}
+                            onSwapPanes={handleSwapSplitPanes}
+                            onPromoteToPrimary={handlePromoteSplitToPrimary}
+                            onCloseSplit={handleCloseSplit}
+                            onChangeSplitSession={handleChangeSplitSession}
+                            onOpenFile={handleSplitOpenFile}
+                            onOpenBot={handleStageOpenBot}
+                            onOpenWorkstream={handleStageOpenWorkstream}
+                            onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                            onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                            onOpenInspector={handleSplitOpenInspector}
+                            onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                            onRefresh={handleStageRefresh}
+                            onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                            raceContext={splitRaceContext}
+                            hideComposer={hidePaneComposers}
+                          />
+                        </Panel>
+                      </>
+                    )}
+                  </Group>
+                </div>
+
+                {activeRace && (
+                  <RaceBroadcastComposer
                     hubUrl={hubUrl}
-                    resolvedTheme={resolvedTheme}
-                    session={splitSession}
-                    focused={activeSplitPane === "secondary"}
-                    inspectorOpen={inspectorOpen}
-                    nodes={nodes}
-                    bots={bots}
-                    sessions={sessions}
-                    projects={projects}
-                    workstreams={workstreams}
-                    inbox={inbox}
-                    nodeById={nodeById}
-                    liveTextBySession={liveTextBySession}
-                    liveThinkingBySession={liveThinkingBySession}
-                    liveStepUsageBySession={liveStepUsageBySession}
-                    liveStreamRateBySession={liveStreamRateBySession}
-                    liveDurableEventsBySession={liveDurableEventsBySession}
-                    liveRolloverEvent={liveRolloverEvent}
-                    eventTick={eventTick}
-                    lastEventSessionId={lastEventSessionId}
-                    reconnectTick={reconnectTick}
-                    onFocusPane={handleFocusSecondaryPane}
-                    onSwapPanes={handleSwapSplitPanes}
-                    onPromoteToPrimary={handlePromoteSplitToPrimary}
-                    onCloseSplit={handleCloseSplit}
-                    onChangeSplitSession={handleChangeSplitSession}
-                    onOpenFile={handleSplitOpenFile}
-                    onOpenBot={handleStageOpenBot}
-                    onOpenWorkstream={handleStageOpenWorkstream}
-                    onPromoteToWorkstream={handleStagePromoteToWorkstream}
-                    onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
-                    onOpenInspector={handleSplitOpenInspector}
-                    onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
-                    onRefresh={handleStageRefresh}
-                    onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                    race={activeRace}
+                    composerMode={raceComposerMode}
+                    onChangeComposerMode={setRaceComposerMode}
+                    onAfterBroadcast={async () => {
+                      await refreshActiveRace();
+                      await onRefreshSessions();
+                    }}
                   />
-                </Panel>
+                )}
               </>
             )}
-          </Group>
+          </div>
         )}
 
         {route.kind === "session" && !activeSession && (

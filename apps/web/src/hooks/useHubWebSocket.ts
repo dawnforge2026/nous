@@ -36,6 +36,10 @@ import {
 } from "../lib/stream-rate.js";
 import { liveStreamStore } from "../lib/live-stream-store.js";
 import { dispatchSidechatWsEvent } from "../components/inspector/sidechat-helpers.js";
+import {
+  dispatchRaceUpdatedEvent,
+  type RaceUpdatedEventDetail,
+} from "../components/race/race-events.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -840,6 +844,15 @@ export function useHubWebSocket({
                 });
                 return changed ? next : prev;
               });
+              durableRefresh.schedule();
+              return;
+            }
+
+            if (kind === "race_updated") {
+              const p = parsed.event?.payload as unknown as RaceUpdatedEventDetail | undefined;
+              if (p && typeof p.raceId === "string" && p.raceId) {
+                dispatchRaceUpdatedEvent(p);
+              }
               durableRefresh.schedule();
               return;
             }

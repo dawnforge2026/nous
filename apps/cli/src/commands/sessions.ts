@@ -10,6 +10,7 @@ import {
   type CliContext,
 } from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profiles.js";
+import { collectRepeatableOption, parseRaceTargetSpec } from "./races.js";
 
 async function readStdinText(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -184,18 +185,38 @@ export function registerSessionCommands(ctx: CliContext): void {
     });
   sessCmd
     .command("broadcast")
-    .description("Broadcast the same prompt concurrently to 2..6 Bots in independent sessions")
-    .requiredOption("--bots <id1,id2,...>", "Comma-separated list of 2..6 unique Bot IDs or names")
-    .requiredOption("--prompt <text>", "Prompt text to send concurrently to all selected Bots")
+    .description("Broadcast the same prompt concurrently to 2..6 Bots or heterogeneous CLI/Model lanes")
+    .option("--bots <id1,id2,...>", "Comma-separated list of 2..6 unique Bot IDs or names (legacy mode)")
+    .option(
+      "--target <spec>",
+      "Repeatable lane spec: <bot>[:<provider>[:<model>[:<effort>]]] (allows duplicate Bot for same-Bot model/CLI racing)",
+      collectRepeatableOption,
+      [],
+    )
+    .requiredOption("--prompt <text>", "Prompt text to send concurrently to all selected lanes")
     .option("--title <title>", "Optional shared base title for the created sessions")
     .option("--workstream <workstreamId>", "Optional Workstream ID to bind created sessions to")
     .option("--project <projectId>", "Optional Project ID to bind created sessions to")
+    .option(
+      "--isolation <mode>",
+      "Workspace isolation mode: auto_isolated|cow_clone|new_worktree|shared_readonly",
+    )
+    .option("--base-ref <ref>", "Optional Git base ref for isolated lane worktrees")
+    .option("--blind", "Enable Blind Mode (hide lane identities until revealed)", false)
+    .option("--parent-session <sessionId>", "Optional parent session ID for inline Race Card & barrier wakeup")
     .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach to every broadcast turn")
     .option("--request-id <id>", "Optional Idempotency-Key header for safe retries")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
-      const botIds = splitCsv(opts.bots) ?? [];
-      if (botIds.length < 2 || botIds.length > 6) {
+      const rawTargets: string[] = Array.isArray(opts.target) ? opts.target : [];
+      const botIds = opts.bots ? (splitCsv(opts.bots) ?? []) : [];
+      if (rawTargets.length === 0 && botIds.length === 0) {
+        throw new Error("Either --target (2..6 times) or --bots <id1,id2,...> is required.");
+      }
+      if (rawTargets.length > 0 && (rawTargets.length < 2 || rawTargets.length > 6)) {
+        throw new Error(`Invalid --target count: expected 2..6 lanes (got ${rawTargets.length}).`);
+      }
+      if (rawTargets.length === 0 && (botIds.length < 2 || botIds.length > 6)) {
         throw new Error(
           `Invalid --bots "${opts.bots}": expected 2..6 comma-separated unique Bot IDs (got ${botIds.length}).`,
         );
@@ -207,17 +228,25 @@ export function registerSessionCommands(ctx: CliContext): void {
       const artifacts = Array.isArray(opts.artifact)
         ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
         : undefined;
+      const targets =
+        rawTargets.length > 0
+          ? rawTargets.map((spec, idx) => parseRaceTargetSpec(spec, idx))
+          : undefined;
       const result = (await hubApi("/api/v1/sessions/broadcast", {
         method: "POST",
         headers: opts.requestId
           ? { "idempotency-key": String(opts.requestId), "x-caller-id": "cli" }
           : { "x-caller-id": "cli" },
         body: JSON.stringify({
-          botIds,
+          ...(targets ? { targets } : { botIds }),
           prompt,
           ...(opts.title ? { title: String(opts.title).trim() } : {}),
           ...(opts.workstream ? { workstreamId: String(opts.workstream).trim() } : {}),
           ...(opts.project ? { projectId: String(opts.project).trim() } : {}),
+          ...(opts.isolation ? { isolationMode: String(opts.isolation).trim() } : {}),
+          ...(opts.baseRef ? { baseRef: String(opts.baseRef).trim() } : {}),
+          ...(opts.blind ? { blindMode: true } : {}),
+          ...(opts.parentSession ? { parentSessionId: String(opts.parentSession).trim() } : {}),
           ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
         }),
       })) as SessionBroadcastResponse;
@@ -228,10 +257,10 @@ export function registerSessionCommands(ctx: CliContext): void {
       }
 
       const lines = [
-        `Broadcast ${result.broadcastId}: created ${result.created.length} session(s), ${result.errors.length} error(s)`,
+        `Broadcast ${result.broadcastId}${result.raceId ? ` (race=${result.raceId})` : ""}: created ${result.created.length} session(s), ${result.errors.length} error(s)`,
         ...result.created.map(
           (item) =>
-            `  ✓ ${item.botName} (${item.botId}) -> session=${item.sessionId} run=${item.runId} status=${item.status}`,
+            `  ✓ ${item.label ?? item.botName} (${item.botId}) -> session=${item.sessionId} run=${item.runId} status=${item.status}`,
         ),
         ...result.errors.map(
           (err) => `  ✗ ${err.botName ?? err.botId} (${err.botId}): ${err.error}`,
@@ -459,6 +488,7 @@ export function registerSessionCommands(ctx: CliContext): void {
     .option("--no-uncommitted", "Exclude uncommitted working-tree changes when cloning the worktree")
     .option("--provider <provider>", "Optional provider override for the forked session")
     .option("--model <model>", "Optional model override for the forked session")
+    .option("--effort <effort>", "Optional effort override for the forked session (low|medium|high|xhigh)")
     .action(async (sessionId: string, opts) => {
       const g = program.opts<{ json: boolean }>();
       const atTurn =
@@ -472,6 +502,7 @@ export function registerSessionCommands(ctx: CliContext): void {
         ...(opts.uncommitted === false ? { includeUncommitted: false } : {}),
         ...(opts.provider ? { provider: String(opts.provider).trim() } : {}),
         ...(opts.model ? { model: String(opts.model).trim() } : {}),
+        ...(opts.effort ? { effort: String(opts.effort).trim() } : {}),
       };
       printOut(
         await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId)}/fork`, {
@@ -480,6 +511,49 @@ export function registerSessionCommands(ctx: CliContext): void {
         }),
         g.json,
       );
+    });
+  sessCmd
+    .command("fork-race")
+    .description("Fork an existing session at turn N into 2..6 isolated race lanes")
+    .requiredOption("--session <sessionId>", "Source session ID to fork from")
+    .option("--at-turn <n>", "Turn index to fork at (defaults to latest turn)")
+    .option(
+      "--target <spec>",
+      "Repeatable lane spec: <bot>[:<provider>[:<model>[:<effort>]]] (2..6 times)",
+      collectRepeatableOption,
+      [],
+    )
+    .option("--prompt <text>", "Optional initial prompt dispatched concurrently to forked lanes")
+    .option("--title <title>", "Optional race title")
+    .option("--isolation <mode>", "Workspace isolation mode: auto_isolated|cow_clone|new_worktree|shared_readonly")
+    .option("--blind", "Enable Blind Mode until revealed", false)
+    .option("--no-uncommitted", "Exclude uncommitted working-tree changes when cloning worktrees")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const rawTargets: string[] = Array.isArray(opts.target) ? opts.target : [];
+      if (rawTargets.length < 2 || rawTargets.length > 6) {
+        throw new Error(`Expected 2..6 --target flags (got ${rawTargets.length}).`);
+      }
+      const targets = rawTargets.map((spec, idx) => parseRaceTargetSpec(spec, idx));
+      const atTurn =
+        opts.atTurn !== undefined ? parseNonNegativeIntOption(opts.atTurn, "--at-turn") : undefined;
+      const result = await hubApi(
+        `/api/v1/sessions/${encodeURIComponent(String(opts.session).trim())}/fork-race`,
+        {
+          method: "POST",
+          headers: { "x-caller-id": "cli" },
+          body: JSON.stringify({
+            targets,
+            ...(atTurn !== undefined ? { atTurn } : {}),
+            ...(opts.prompt ? { prompt: String(opts.prompt).trim() } : {}),
+            ...(opts.title ? { title: String(opts.title).trim() } : {}),
+            ...(opts.isolation ? { isolationMode: String(opts.isolation).trim() } : {}),
+            ...(opts.blind ? { blindMode: true } : {}),
+            ...(opts.uncommitted === false ? { includeUncommitted: false } : {}),
+          }),
+        },
+      );
+      printOut(result, g.json);
     });
   sessCmd
     .command("export")
