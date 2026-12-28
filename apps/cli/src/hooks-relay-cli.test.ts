@@ -27,11 +27,11 @@ async function runCliCapture(argv: string[]): Promise<string> {
 }
 
 describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
-  it("registers hooks (list, runs) and relay (status, peers, revoke, server) subcommands", () => {
+  it("registers hooks (list, runs, test) and relay (status, peers, revoke, server) subcommands", () => {
     const cli = buildCli();
     const hooksCmd = cli.commands.find((c) => c.name() === "hooks");
     expect(hooksCmd).toBeDefined();
-    expect(hooksCmd?.commands.map((c) => c.name())).toEqual(["list", "runs"]);
+    expect(hooksCmd?.commands.map((c) => c.name())).toEqual(["list", "runs", "test"]);
 
     const relayCmd = cli.commands.find((c) => c.name() === "relay");
     expect(relayCmd).toBeDefined();
@@ -98,6 +98,43 @@ describe("@nous/cli Wave 3B: `nous hooks` and `nous relay` commands", () => {
     const hooksRuns = JSON.parse(hooksRunsRaw) as { runs: Array<{ hookId: string }>; total: number };
     expect(hooksRuns.total).toBe(1);
     expect(hooksRuns.runs[0]?.hookId).toBe("cli-test-guard");
+
+    homeHub.hooks.registerHook({
+      id: "cli-deny-rm",
+      name: "Block rm -rf",
+      kind: "guard",
+      events: ["before_tool_call"],
+      decision: "deny",
+      toolPattern: "run_command",
+      inputPattern: "rm -rf",
+      reason: "Destructive rm blocked in CLI dry-run test",
+    });
+    const hooksTestRaw = await runCliCapture([
+      ...commonArgs,
+      "hooks",
+      "test",
+      "--event",
+      "before_tool_call",
+      "--tool",
+      "run_command",
+      "--prompt",
+      "Please run rm -rf /tmp/demo",
+    ]);
+    const hooksTest = JSON.parse(hooksTestRaw) as {
+      effectiveDecision: string;
+      dryRun: boolean;
+      matchedHooks: Array<{ id: string; action: string }>;
+    };
+    expect(hooksTest.dryRun).toBe(true);
+    expect(hooksTest.effectiveDecision).toBe("deny");
+    expect(hooksTest.matchedHooks.some((m) => m.id === "cli-deny-rm" && m.action === "deny")).toBe(
+      true,
+    );
+    // Dry-run MUST NOT write any new rows to hub_hook_runs
+    const hooksRunsAfterDryRun = JSON.parse(
+      await runCliCapture([...commonArgs, "hooks", "runs", "--limit", "10"]),
+    ) as { total: number };
+    expect(hooksRunsAfterDryRun.total).toBe(1);
 
     const relayStatusRaw = await runCliCapture([...commonArgs, "relay", "status"]);
     const relayStatus = JSON.parse(relayStatusRaw) as { allowed: boolean; portKind: string };

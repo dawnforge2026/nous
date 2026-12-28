@@ -47,6 +47,34 @@ export type HookRunOutcome = z.infer<typeof HookRunOutcomeSchema>;
 export const HookHandlerTypeSchema = z.enum(["declarative", "webhook", "local"]);
 export type HookHandlerType = z.infer<typeof HookHandlerTypeSchema>;
 
+const DISALLOWED_WEBHOOK_HEADER_NAMES = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+]);
+
+export const HookWebhookHeadersSchema = z
+  .record(
+    z
+      .string()
+      .min(1)
+      .max(128)
+      .regex(/^[a-zA-Z0-9-]+$/, "Header name must contain only ASCII letters, digits, or hyphens"),
+    z.string().max(1024),
+  )
+  .refine((headers) => Object.keys(headers).length <= 16, {
+    message: "At most 16 custom webhook headers are allowed",
+  })
+  .refine(
+    (headers) =>
+      Object.keys(headers).every((k) => !DISALLOWED_WEBHOOK_HEADER_NAMES.has(k.toLowerCase())),
+    {
+      message: "Webhook headers must not override restricted transport headers",
+    },
+  );
+export type HookWebhookHeaders = z.infer<typeof HookWebhookHeadersSchema>;
+
 export const MIN_HOOK_TIMEOUT_MS = 100;
 export const MAX_HOOK_TIMEOUT_MS = 10_000;
 export const DEFAULT_HOOK_TIMEOUT_MS = 2_000;
@@ -74,6 +102,8 @@ export const HubHookDefinitionSchema = z
     webhookUrl: z.string().url().optional(),
     /** Optional HMAC-SHA256 signing secret for outbound webhook hooks (never returned in API reads). */
     webhookSecret: z.string().min(1).max(256).optional(),
+    /** Optional custom HTTP headers sent with webhook requests. */
+    webhookHeaders: HookWebhookHeadersSchema.optional(),
     /** Optional glob (`*` wildcard) or `/regex/` pattern matching `toolName`. */
     toolPattern: z.string().min(1).max(256).optional(),
     /** Optional bot ID (or slug/name) scope filter. */
@@ -147,6 +177,7 @@ export const HubHookUpdateInputSchema = z.object({
   reason: z.string().max(500).nullable().optional(),
   webhookUrl: z.string().url().nullable().optional(),
   webhookSecret: z.string().min(1).max(256).nullable().optional(),
+  webhookHeaders: HookWebhookHeadersSchema.nullable().optional(),
   toolPattern: z.string().min(1).max(256).nullable().optional(),
   botId: z.string().min(1).max(128).nullable().optional(),
   inputPattern: z.string().min(1).max(256).nullable().optional(),
@@ -156,6 +187,58 @@ export const HubHookUpdateInputSchema = z.object({
   priority: z.number().int().min(-1000).max(1000).optional(),
 });
 export type HubHookUpdateInput = z.infer<typeof HubHookUpdateInputSchema>;
+
+export const HookDryRunEffectiveDecisionSchema = z.enum([
+  "allow",
+  "deny",
+  "require_l2",
+  "mutate",
+]);
+export type HookDryRunEffectiveDecision = z.infer<typeof HookDryRunEffectiveDecisionSchema>;
+
+export const HookDryRunMatchActionSchema = z.enum([
+  "allow",
+  "deny",
+  "require_l2",
+  "mutate",
+  "observe",
+  "webhook_skipped",
+  "local_skipped",
+]);
+export type HookDryRunMatchAction = z.infer<typeof HookDryRunMatchActionSchema>;
+
+export const HookDryRunRequestSchema = z.object({
+  event: HookEventNameSchema,
+  toolName: z.string().min(1).max(256).optional(),
+  userPrompt: z.string().max(100_000).optional(),
+  args: z.record(z.string(), z.unknown()).optional(),
+  botId: z.string().min(1).max(128).optional(),
+  sessionId: z.string().min(1).max(128).optional(),
+  hookId: z.string().min(1).max(128).optional(),
+  /** Optional inline candidate hook definition to evaluate without registering it. */
+  hook: HubHookDefinitionSchema.optional(),
+});
+export type HookDryRunRequest = z.infer<typeof HookDryRunRequestSchema>;
+export type HookDryRunRequestInput = z.input<typeof HookDryRunRequestSchema>;
+
+export const HookDryRunMatchedHookSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  kind: HookKindSchema,
+  action: HookDryRunMatchActionSchema,
+  reason: z.string().optional(),
+  matchedPattern: z.string().optional(),
+  durationMs: z.number().nonnegative(),
+});
+export type HookDryRunMatchedHook = z.infer<typeof HookDryRunMatchedHookSchema>;
+
+export const HookDryRunResponseSchema = z.object({
+  event: HookEventNameSchema,
+  matchedHooks: z.array(HookDryRunMatchedHookSchema),
+  effectiveDecision: HookDryRunEffectiveDecisionSchema,
+  dryRun: z.literal(true),
+});
+export type HookDryRunResponse = z.infer<typeof HookDryRunResponseSchema>;
 
 export const HubHookRunRecordSchema = z.object({
   id: z.string().min(1),

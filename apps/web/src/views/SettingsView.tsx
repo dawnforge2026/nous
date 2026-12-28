@@ -1,7 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
-  Activity,
   AlertTriangle,
   Bookmark,
   Check,
@@ -87,6 +86,7 @@ import {
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
+import { LifecycleHooksStudio } from "../components/LifecycleHooksStudio.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { QrCodeSvg } from "../components/QrCodeSvg.js";
@@ -363,7 +363,7 @@ export function SettingsView({
     try {
       const [hooksRes, runsRes] = await Promise.all([
         fetchHubHooks(hubUrl, signal),
-        fetchHubHookRuns(hubUrl, { limit: 20, signal }),
+        fetchHubHookRuns(hubUrl, { limit: 50, signal }),
       ]);
       if (signal?.aborted) return;
       setHooksList(hooksRes.hooks ?? []);
@@ -1802,111 +1802,15 @@ export function SettingsView({
                 </section>
               )}
 
-              {/* Hub Lifecycle Hooks Audit Card */}
-              <section data-testid="hub-hooks-panel" className="v2-settings-card">
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 14 }}>
-                    <Activity size={15} color="var(--accent-primary)" />
-                    <span>Hub Lifecycle Hooks</span>
-                    <span className="ui-badge mono">{hooksList.length} hooks</span>
-                    <span className="ui-badge mono">{hookRuns.length} recent runs</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="ui-btn ui-btn-xs"
-                    disabled={hooksLoading || !hubUrl}
-                    onClick={() => void refreshHooksAndAudit()}
-                  >
-                    {hooksLoading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
-                    <span>刷新审计</span>
-                  </button>
-                </div>
-                <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                  Guard Hook 在工具调用与回合提交前同步执行（仅支持单调收紧，不可降级 L2 或绕过 L0）；Observer Hook 异步旁路记录审计，绝不阻塞主链路。
-                </div>
-
-                {hooksList.length === 0 ? (
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: "var(--text-muted)",
-                      padding: "10px 12px",
-                      borderRadius: "var(--radius-sm)",
-                      border: "1px dashed var(--border-hairline)",
-                    }}
-                  >
-                    当前未注册运行时 Lifecycle Hooks（可通过 <code className="mono">POST /api/v1/hooks</code> 或 CLI <code className="mono">nous hooks list</code> 查看管理）。
-                  </div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {hooksList.map((hook) => (
-                      <div
-                        key={hook.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          padding: "8px 10px",
-                          borderRadius: "var(--radius-sm)",
-                          border: "1px solid var(--border-hairline)",
-                          fontSize: 12,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <span className="ui-badge mono">{hook.kind}</span>
-                          <strong className="mono">{hook.name || hook.id}</strong>
-                          <span style={{ color: "var(--text-muted)" }}>{hook.events.join(", ")}</span>
-                          {hook.toolPattern && <code className="ui-badge mono">tool: {hook.toolPattern}</code>}
-                        </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="ui-badge mono">{hook.timeoutMs}ms</span>
-                          <span className="ui-badge mono">{hook.failPolicy}</span>
-                          <span className={`ui-badge ${hook.enabled ? "ui-badge-ok" : ""}`}>
-                            {hook.enabled ? "enabled" : "disabled"}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {hookRuns.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
-                      最近执行审计（hub_hook_runs）
-                    </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 200, overflowY: "auto" }}>
-                      {hookRuns.slice(0, 12).map((run) => (
-                        <div
-                          key={run.id}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            padding: "6px 10px",
-                            borderRadius: "var(--radius-sm)",
-                            background: "var(--bg-subtle)",
-                            fontSize: 11.5,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <span className="ui-badge mono">{run.outcome}</span>
-                            <code className="mono">{run.eventName}</code>
-                            <span className="mono" style={{ fontWeight: 600 }}>{run.hookId}</span>
-                            {run.toolName && <code className="mono" style={{ color: "var(--text-muted)" }}>{run.toolName}</code>}
-                            {run.reason && <span style={{ color: "var(--text-muted)" }}>· {run.reason}</span>}
-                          </div>
-                          <span className="mono" style={{ color: "var(--text-muted)" }}>{run.durationMs}ms</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </section>
+              {/* Hub Lifecycle Hooks Studio (Create/Edit/Delete + Dry-Run Tester + Filterable Audit Explorer) */}
+              <LifecycleHooksStudio
+                hubUrl={hubUrl}
+                hooks={hooksList}
+                runs={hookRuns}
+                loading={hooksLoading}
+                onRefresh={() => refreshHooksAndAudit()}
+                onHooksMutated={() => refreshHooksAndAudit()}
+              />
 
               {/* Layer 4 Hard Isolation: Optional Self-Hosted E2EE Relay (STRICTLY HIDDEN on work / intranet_only Hubs) */}
               {relayStatus?.allowed === true && (
