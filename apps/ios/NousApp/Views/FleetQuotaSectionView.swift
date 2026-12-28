@@ -2,14 +2,12 @@ import NousCore
 import SwiftUI
 
 /// Fleet Provider Plan Quota, Active Cost Budgets & Outdated CLI Versions Glance.
-/// Embedded cleanly inside `FleetView`'s `List` and degrades silently on older Hubs (404).
+/// Pure, data-driven sections embedded cleanly inside `FleetView`'s `List`
+/// (data loading is hosted on `FleetView`'s mounted `List` so `.task` always fires).
 struct FleetQuotaSectionView: View {
-    @Bindable var store: MultiHubStore
-    var refreshToken: Int = 0
-
-    @State private var glance = FleetQuotaGlanceSnapshot()
-    @State private var isLoading = false
-    @State private var isRefreshingQuota = false
+    let glance: FleetQuotaGlanceSnapshot
+    let isRefreshingQuota: Bool
+    let onRefreshQuota: () async -> Void
 
     private var readings: [ProviderQuotaReading] {
         glance.quota?.readings ?? []
@@ -24,92 +22,87 @@ struct FleetQuotaSectionView: View {
     }
 
     var body: some View {
-        Group {
-            // 1. Provider Plan Quota Section (including custom quota providers)
-            if !readings.isEmpty {
-                Section {
-                    ForEach(readings) { reading in
-                        quotaReadingCard(reading)
-                            .listRowBackground(NousTheme.cardBackground)
-                    }
-                } header: {
-                    HStack(alignment: .center) {
-                        Text(L10n.t("Provider Plan Quota (\(readings.count))", "服务商额度监控 (\(readings.count))"))
-                            .font(.caption.weight(.semibold))
-                        Spacer()
-                        Button {
-                            guard !isRefreshingQuota else { return }
-                            Haptics.light()
-                            Task { await triggerQuotaRefresh() }
-                        } label: {
-                            if isRefreshingQuota {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(NousTheme.accent)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(NousTheme.accent)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isRefreshingQuota)
-                        .accessibilityLabel(L10n.t("Refresh provider quota", "刷新服务商额度"))
-                        .accessibilityIdentifier("fleet-quota-refresh-button")
-                    }
+        // 1. Provider Plan Quota Section (including custom quota providers)
+        if !readings.isEmpty {
+            Section {
+                ForEach(readings) { reading in
+                    quotaReadingCard(reading)
+                        .listRowBackground(NousTheme.cardBackground)
                 }
-                .accessibilityIdentifier("fleet-quota-section")
-            }
-
-            // 2. Cost Budgets Section
-            if let budgetsResp = glance.budgets,
-               (!activeBudgets.isEmpty || budgetsResp.totalDailySpendUsd > 0 || budgetsResp.totalMonthlySpendUsd > 0) {
-                Section {
-                    HStack(spacing: 10) {
-                        spendSummaryTile(
-                            label: L10n.t("Today", "今日花费"),
-                            amountUsd: budgetsResp.totalDailySpendUsd
-                        )
-                        spendSummaryTile(
-                            label: L10n.t("This Month", "本月花费"),
-                            amountUsd: budgetsResp.totalMonthlySpendUsd
-                        )
-                    }
-                    .padding(.vertical, 2)
-                    .listRowBackground(NousTheme.cardBackground)
-
-                    ForEach(activeBudgets) { budget in
-                        costBudgetRow(budget)
-                            .listRowBackground(NousTheme.cardBackground)
-                    }
-                } header: {
-                    Text(L10n.t("Cost Budgets", "成本预算"))
+            } header: {
+                HStack(alignment: .center) {
+                    Text(L10n.t("Provider Plan Quota (\(readings.count))", "服务商额度监控 (\(readings.count))"))
                         .font(.caption.weight(.semibold))
-                }
-                .accessibilityIdentifier("fleet-budgets-section")
-            }
-
-            // 3. Outdated CLI Versions Glance
-            if !outdatedCliNodes.isEmpty {
-                Section {
-                    ForEach(outdatedCliNodes) { report in
-                        outdatedCliRow(report)
-                            .listRowBackground(NousTheme.cardBackground)
+                    Spacer()
+                    Button {
+                        guard !isRefreshingQuota else { return }
+                        Haptics.light()
+                        Task { await onRefreshQuota() }
+                    } label: {
+                        if isRefreshingQuota {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(NousTheme.accent)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                        }
                     }
-                } header: {
-                    let total = glance.cliVersions?.totalOutdated ?? outdatedCliNodes.reduce(0) { $0 + $1.outdatedCount }
-                    Label(
-                        L10n.t("CLI Updates Available (\(total))", "可更新 CLI (\(total))"),
-                        systemImage: "arrow.up.circle.fill"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.warn)
+                    .buttonStyle(.plain)
+                    .disabled(isRefreshingQuota)
+                    .accessibilityLabel(L10n.t("Refresh provider quota", "刷新服务商额度"))
+                    .accessibilityIdentifier("fleet-quota-refresh-button")
                 }
-                .accessibilityIdentifier("fleet-cli-outdated-section")
             }
+            .accessibilityIdentifier("fleet-quota-section")
         }
-        .task(id: "\(store.activeHubId ?? ""):\(refreshToken)") {
-            await loadGlance(refreshCli: refreshToken > 0)
+
+        // 2. Cost Budgets Section
+        if let budgetsResp = glance.budgets,
+           (!activeBudgets.isEmpty || budgetsResp.totalDailySpendUsd > 0 || budgetsResp.totalMonthlySpendUsd > 0) {
+            Section {
+                HStack(spacing: 10) {
+                    spendSummaryTile(
+                        label: L10n.t("Today", "今日花费"),
+                        amountUsd: budgetsResp.totalDailySpendUsd
+                    )
+                    spendSummaryTile(
+                        label: L10n.t("This Month", "本月花费"),
+                        amountUsd: budgetsResp.totalMonthlySpendUsd
+                    )
+                }
+                .padding(.vertical, 2)
+                .listRowBackground(NousTheme.cardBackground)
+
+                ForEach(activeBudgets) { budget in
+                    costBudgetRow(budget)
+                        .listRowBackground(NousTheme.cardBackground)
+                }
+            } header: {
+                Text(L10n.t("Cost Budgets", "成本预算"))
+                    .font(.caption.weight(.semibold))
+            }
+            .accessibilityIdentifier("fleet-budgets-section")
+        }
+
+        // 3. Outdated CLI Versions Glance
+        if !outdatedCliNodes.isEmpty {
+            Section {
+                ForEach(outdatedCliNodes) { report in
+                    outdatedCliRow(report)
+                        .listRowBackground(NousTheme.cardBackground)
+                }
+            } header: {
+                let total = glance.cliVersions?.totalOutdated ?? outdatedCliNodes.reduce(0) { $0 + $1.outdatedCount }
+                Label(
+                    L10n.t("CLI Updates Available (\(total))", "可更新 CLI (\(total))"),
+                    systemImage: "arrow.up.circle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.warn)
+            }
+            .accessibilityIdentifier("fleet-cli-outdated-section")
         }
     }
 
@@ -118,7 +111,7 @@ struct FleetQuotaSectionView: View {
     private func quotaReadingCard(_ reading: ProviderQuotaReading) -> some View {
         let windows = reading.displayWindows
 
-        return VStack(alignment: .leading, spacing: 9) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
@@ -166,14 +159,14 @@ struct FleetQuotaSectionView: View {
                         .lineLimit(2)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 7) {
                     ForEach(windows) { window in
                         quotaWindowBar(window)
                     }
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 3)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-quota-card-\(reading.provider)")
     }
@@ -266,7 +259,7 @@ struct FleetQuotaSectionView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
         .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
@@ -290,7 +283,7 @@ struct FleetQuotaSectionView: View {
             ? L10n.t("Daily", "每日")
             : L10n.t("Monthly", "每月")
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 6) {
                 Text(scopeName)
                     .font(.subheadline.weight(.semibold))
@@ -350,7 +343,7 @@ struct FleetQuotaSectionView: View {
             }
             .frame(height: 6)
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 2)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-budget-row-\(budget.id)")
     }
@@ -358,7 +351,7 @@ struct FleetQuotaSectionView: View {
     // MARK: - Outdated CLI Row
 
     private func outdatedCliRow(_ report: NodeCliVersionsReport) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(report.nodeName ?? report.nodeId ?? L10n.t("Node", "节点"))
                     .font(.subheadline.weight(.semibold))
@@ -384,7 +377,7 @@ struct FleetQuotaSectionView: View {
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 2)
         .accessibilityIdentifier("fleet-cli-outdated-\(report.id)")
     }
 
@@ -450,26 +443,5 @@ struct FleetQuotaSectionView: View {
             return L10n.t("resets \(hours)h \(mins)m", "\(hours)小时\(mins)分后重置")
         }
         return L10n.t("resets \(max(1, mins))m", "\(max(1, mins))分钟后重置")
-    }
-
-    private func loadGlance(refreshCli: Bool) async {
-        guard !isLoading else { return }
-        isLoading = true
-        let fetched = await store.fetchFleetQuotaGlance(refreshCli: refreshCli)
-        glance = fetched
-        isLoading = false
-    }
-
-    private func triggerQuotaRefresh() async {
-        isRefreshingQuota = true
-        if let updated = await store.refreshFleetProviderQuota() {
-            glance = FleetQuotaGlanceSnapshot(
-                quota: updated,
-                budgets: glance.budgets,
-                cliVersions: glance.cliVersions
-            )
-            Haptics.success()
-        }
-        isRefreshingQuota = false
     }
 }

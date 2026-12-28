@@ -33,7 +33,8 @@ struct FleetView: View {
     @State private var runningCronJobId: String? = nil
     @State private var cronFeedbackMessage: String? = nil
     @State private var cronFeedbackTask: Task<Void, Never>? = nil
-    @State private var quotaRefreshToken: Int = 0
+    @State private var quotaGlance = FleetQuotaGlanceSnapshot()
+    @State private var isRefreshingQuota = false
 
     private var activeWorkstreams: [WorkstreamSummary] {
         store.snapshot.workstreams.filter { $0.status != "archived" }
@@ -75,7 +76,13 @@ struct FleetView: View {
             }
 
             // 1b. Provider Plan Quota, Cost Budgets & Outdated CLI Glance
-            FleetQuotaSectionView(store: store, refreshToken: quotaRefreshToken)
+            FleetQuotaSectionView(
+                glance: quotaGlance,
+                isRefreshingQuota: isRefreshingQuota,
+                onRefreshQuota: {
+                    await refreshProviderQuotaNow()
+                }
+            )
 
             // 2. Workstreams Section (with Archived filter toggle)
             if !store.snapshot.workstreams.isEmpty {
@@ -304,9 +311,12 @@ struct FleetView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: cronFeedbackMessage)
+        .task(id: store.activeHubId ?? "showcase") {
+            quotaGlance = await store.fetchFleetQuotaGlance(refreshCli: false)
+        }
         .refreshable {
             await store.refreshActiveHub()
-            quotaRefreshToken &+= 1
+            quotaGlance = await store.fetchFleetQuotaGlance(refreshCli: true)
         }
         .modifier(ConditionalWorkstreamNavigationDestination(
             enabled: useInlineWorkstreamNavigation,
@@ -716,6 +726,20 @@ struct FleetView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("fleet-cron-row-\(job.id)")
+    }
+
+    private func refreshProviderQuotaNow() async {
+        guard !isRefreshingQuota else { return }
+        isRefreshingQuota = true
+        if let updated = await store.refreshFleetProviderQuota() {
+            quotaGlance = FleetQuotaGlanceSnapshot(
+                quota: updated,
+                budgets: quotaGlance.budgets,
+                cliVersions: quotaGlance.cliVersions
+            )
+            Haptics.success()
+        }
+        isRefreshingQuota = false
     }
 
     private func triggerCronJobNow(_ job: CronJobRecord) {
