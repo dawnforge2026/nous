@@ -1,6 +1,6 @@
 import { buildSkillDraftCard } from "@nous/channel-sdk";
 import type { BotRecord } from "@nous/core-engine";
-import type { BotKnowledgeTarget } from "@nous/knowledge";
+import { toProjectSlug, type BotKnowledgeTarget } from "@nous/knowledge";
 import {
   DraftApprovalScopeSchema,
   type DraftApprovalScope,
@@ -16,8 +16,15 @@ import { extractBindingChannelMeta } from "../utils/http-helpers.js";
 export class KnowledgeService implements KnowledgeServiceFacade {
   constructor(private readonly ctx: HubContext) {}
 
-  public botKnowledgeTarget(bot: BotRecord | null | undefined): BotKnowledgeTarget | undefined {
+  public botKnowledgeTarget(
+    bot: BotRecord | null | undefined,
+    opts?: { projectId?: string | null },
+  ): BotKnowledgeTarget | undefined {
     if (!bot) return undefined;
+    const effectiveProjectId = opts?.projectId ?? bot.defaultProjectId ?? null;
+    const project = effectiveProjectId
+      ? this.ctx.orchestrator.getProject(effectiveProjectId)
+      : null;
     return {
       botId: bot.id,
       slug: bot.slug,
@@ -25,13 +32,28 @@ export class KnowledgeService implements KnowledgeServiceFacade {
       homeDir: bot.homeDir,
       enabledSkills: bot.enabledSkills,
       skillPacks: bot.skillPacks,
+      ...(project
+        ? {
+            projectId: project.id,
+            projectSlug: toProjectSlug(project.name),
+            projectName: project.name,
+          }
+        : effectiveProjectId
+          ? {
+              projectId: effectiveProjectId,
+              projectSlug: toProjectSlug(effectiveProjectId),
+            }
+          : {}),
     };
   }
 
   public resolveSessionBotTarget(sessionId: string): BotKnowledgeTarget | undefined {
     const sess = this.ctx.orchestrator.getSession(sessionId);
     if (!sess) return undefined;
-    return this.botKnowledgeTarget(this.ctx.orchestrator.getBot(sess.botId));
+    const bot = this.ctx.orchestrator.getBot(sess.botId);
+    return this.botKnowledgeTarget(bot, {
+      projectId: sess.projectId ?? bot?.defaultProjectId ?? null,
+    });
   }
 
   /**

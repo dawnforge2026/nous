@@ -15,8 +15,9 @@ import { applyMigrationV24 } from "./migrations/v24-mobile-devices-and-sync.js";
 import { applyMigrationV25 } from "./migrations/v25-perf-hooks-sync-triggers.js";
 import { applyMigrationV26 } from "./migrations/v26-agentops-budgets-and-batch-meta.js";
 import { applyMigrationV27 } from "./migrations/v27-push-preferences.js";
+import { applyMigrationV28 } from "./migrations/v28-bounded-memory.js";
 
-export const SCHEMA_VERSION = 27;
+export const SCHEMA_VERSION = 28;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -224,6 +225,8 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
   title           TEXT NOT NULL,
   content_md      TEXT NOT NULL,
   status          TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed', 'approved', 'rejected', 'applied')),
+  source_kind     TEXT NOT NULL DEFAULT 'manual' CHECK(source_kind IN ('manual', 'explicit_friction', 'trajectory_distill', 'memory_promote')),
+  anomaly_id      TEXT,
   created_at      INTEGER NOT NULL,
   reviewed_at     INTEGER
 );
@@ -879,6 +882,8 @@ export class CoreDatabase {
     applyMigrationV26(this.db);
     // Idempotent v27 migration: device_push_channels.preferences_json for quiet hours & muted sessions
     applyMigrationV27(this.db);
+    // Idempotent v28 migration: memory_card_stats, memory_consolidation_runs & skill_drafts 'memory_promote'
+    applyMigrationV28(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

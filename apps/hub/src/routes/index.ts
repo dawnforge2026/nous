@@ -17,6 +17,7 @@ import {
 } from "./health-bootstrap.js";
 import { registerHookRoutes } from "./hooks.js";
 import { registerKnowledgeRoutes } from "./knowledge.js";
+import { registerMemoryRoutes } from "./memory.js";
 import { registerMiddlewareAndPreAuthRoutes } from "./middleware.js";
 import {
   registerNodeProxyControlRoutes,
@@ -53,6 +54,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerWorktreesGitPtyRoutes(app, ctx);
   registerFilesPreviewRoutes(app, ctx);
   registerKnowledgeRoutes(app, ctx);
+  registerMemoryRoutes(app, ctx);
   registerCronDecisionsLifecycleRoutes(app, ctx);
   registerObservatoryRoutes(app, ctx);
   registerBudgetRoutes(app, ctx);

@@ -19,7 +19,15 @@ export class KnowledgeGuardError extends Error {
       | "INVALID_TEMPLATE_SLUG"
       | "INVALID_TEMPLATE_FRONTMATTER"
       | "TEMPLATE_NOT_FOUND"
-      | "BUILTIN_TEMPLATE_READ_ONLY",
+      | "BUILTIN_TEMPLATE_READ_ONLY"
+      | "INVALID_MEMORY_KEY"
+      | "INVALID_MEMORY_SCOPE"
+      | "INVALID_MEMORY_CATEGORY"
+      | "INVALID_MEMORY_SUMMARY"
+      | "MEMORY_CARD_BYTES_EXCEEDED"
+      | "MEMORY_QUOTA_EXCEEDED"
+      | "MEMORY_CARD_NOT_FOUND"
+      | "INVALID_MEMORY_FRONTMATTER",
     message: string,
   ) {
     super(message);

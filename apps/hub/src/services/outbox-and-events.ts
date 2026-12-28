@@ -1425,7 +1425,9 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       if (!payload.systemPrompt) {
-        const target = this.ctx.services.knowledge.botKnowledgeTarget(bot);
+        const target = sess
+          ? this.ctx.services.knowledge.resolveSessionBotTarget(sess.id)
+          : this.ctx.services.knowledge.botKnowledgeTarget(bot);
         const compiled = this.ctx.knowledge.compileTurnContext(target);
         if (compiled.warnings.length > 0) {
           console.warn(

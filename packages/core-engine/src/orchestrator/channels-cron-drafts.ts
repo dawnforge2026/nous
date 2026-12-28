@@ -194,7 +194,9 @@ export class ChannelCronDraftService {
   private mapSkillDraftRow(row: Record<string, unknown>): SkillDraft {
     const rawSourceKind = row.source_kind;
     const sourceKind: SkillDraftSourceKind =
-      rawSourceKind === "explicit_friction" || rawSourceKind === "trajectory_distill"
+      rawSourceKind === "explicit_friction" ||
+      rawSourceKind === "trajectory_distill" ||
+      rawSourceKind === "memory_promote"
         ? rawSourceKind
         : "manual";
     return {

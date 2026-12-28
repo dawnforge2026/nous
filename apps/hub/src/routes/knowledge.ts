@@ -43,9 +43,23 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
   // Knowledge & Skill Drafts API
   app.get("/api/v1/knowledge/context", (c) => {
     const botRef = c.req.query("botId");
+    const projectId = c.req.query("projectId")?.trim() || undefined;
     const target = botRef
-      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef))
-      : undefined;
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef), {
+          projectId,
+        })
+      : projectId
+        ? (() => {
+            const resolved = ctx.services.memory.resolveProjectScope(projectId, {
+              requireKnownProject: false,
+            });
+            return {
+              projectId: resolved.projectId ?? undefined,
+              projectSlug: resolved.slug,
+              projectName: resolved.label,
+            };
+          })()
+        : undefined;
     return c.json(ctx.knowledge.compileTurnContext(target));
   });
 
@@ -239,7 +253,11 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         }
         staleInvariantDays = Math.floor(parsed);
       }
-      return c.json(ctx.knowledge.diagnose({ staleInvariantDays }));
+      const baseDiagnostics = ctx.knowledge.diagnose({ staleInvariantDays });
+      return c.json({
+        ...baseDiagnostics,
+        memoryDiagnostics: ctx.services.memory.buildMemoryDiagnostics(),
+      });
     } catch (err) {
       const mapped = handleKnowledgeError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
