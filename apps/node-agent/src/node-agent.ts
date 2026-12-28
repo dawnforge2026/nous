@@ -10,6 +10,8 @@ import {
   createWorktree,
   diffCheckpoints,
   discoverGitRepos,
+  getWorktreeCommitDiff,
+  getWorktreeCommitLog,
   getWorktreeLiveDiff,
   getWorktreeStatus,
   listCheckpoints,
@@ -19,6 +21,7 @@ import {
   readRepoFile,
   removeWorktree,
   restoreCheckpoint,
+  stageOrUnstageWorktreeFiles,
 } from "@nous/git-workspace";
 import {
   BrowserBridge,
@@ -91,6 +94,8 @@ import {
   WorktreeCheckpointParamsSchema,
   WorktreeCheckpointsListParamsSchema,
   WorktreeCloneCowParamsSchema,
+  WorktreeCommitDiffParamsSchema,
+  WorktreeCommitLogParamsSchema,
   WorktreeCopyCheckpointsParamsSchema,
   WorktreeCreateParamsSchema,
   WorktreeDiffParamsSchema,
@@ -98,6 +103,7 @@ import {
   WorktreeLiveDiffParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeRestoreParamsSchema,
+  WorktreeStageParamsSchema,
   WorktreeStatusParamsSchema,
   type AcpPermissionPolicy,
   type ActiveRunReport,
@@ -1966,6 +1972,48 @@ export class NodeAgent {
           const result = await getWorktreeLiveDiff(parsed.worktreePath, {
             mode: parsed.mode,
             baseRef: parsed.baseRef,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.commit_log": {
+          const parsed = WorktreeCommitLogParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreeCommitLog({
+            worktreePath: parsed.worktreePath,
+            baseRef: parsed.baseRef,
+            limit: parsed.limit,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.commit_diff": {
+          const parsed = WorktreeCommitDiffParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          const result = await getWorktreeCommitDiff({
+            worktreePath: parsed.worktreePath,
+            commitSha: parsed.commitSha,
+            maxDiffBytes: parsed.maxDiffBytes,
+          });
+          replyOk(result);
+          return;
+        }
+
+        case "worktree.stage": {
+          const parsed = WorktreeStageParamsSchema.parse(params);
+          assertPathWithinAllowedRoots(parsed.worktreePath, this.allowedRoots);
+          try {
+            assertPathNotInReadOnlyRoots(parsed.worktreePath, this.readOnlyRoots);
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`READ_ONLY_ROOT: ${detail}`);
+          }
+          const result = await stageOrUnstageWorktreeFiles({
+            worktreePath: parsed.worktreePath,
+            paths: parsed.paths,
+            action: parsed.action,
           });
           replyOk(result);
           return;

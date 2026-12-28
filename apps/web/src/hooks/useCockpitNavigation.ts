@@ -13,7 +13,7 @@ import {
 } from "../lib/tauri-bridge.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import type { InspectorOpenContext } from "../components/ConversationStage.js";
-import type { InspectorTab } from "../components/RightInspector.js";
+import type { InspectorDiffMode, InspectorTab } from "../components/RightInspector.js";
 import type { BotHubSubTab } from "../views/BotHubView.js";
 
 export const OPEN_SPLIT_SESSION_EVENT = "nous:open-split-session";
@@ -270,9 +270,7 @@ export function useCockpitNavigation(params: {
     turnIndex?: number;
   } | null>(null);
   const [inspectorWorktreePath, setInspectorWorktreePath] = useState<string | null>(null);
-  const [inspectorDiffMode, setInspectorDiffMode] = useState<
-    "working_tree" | "staged" | "vs_base" | "checkpoint" | undefined
-  >(undefined);
+  const [inspectorDiffMode, setInspectorDiffMode] = useState<InspectorDiffMode | undefined>(undefined);
   const [inspectorChildSessionId, setInspectorChildSessionId] = useState<string | null>(null);
   const [inspectorFocusBotId, setInspectorFocusBotId] = useState<string | null>(null);
   const [inspectorTerminalNodeId, setInspectorTerminalNodeId] = useState<string | undefined>(undefined);

@@ -189,6 +189,71 @@ export function registerGitPtyCommands(ctx: CliContext): void {
       );
     });
   wtCmd
+    .command("commits")
+    .description("List branch commit history (baseRef..HEAD or recent commits) for a worktree")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .option("--base <ref>", "Optional base branch/ref")
+    .option("--limit <n>", "Maximum number of commits to return (1-200)", "30")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/commit-log`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(opts.worktree),
+            ...(opts.base ? { baseRef: String(opts.base).trim() } : {}),
+            limit: Number(opts.limit) || 30,
+          }),
+        }),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("commit-diff")
+    .description("Inspect unified diff for a specific commit SHA in a worktree")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .requiredOption("--sha <commitSha>", "7-40 char hexadecimal Git commit SHA")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/commit-diff`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(opts.worktree),
+            commitSha: String(opts.sha).trim(),
+          }),
+        }),
+        g.json,
+      );
+    });
+  wtCmd
+    .command("stage")
+    .description("Safely stage or unstage relative file paths in a worktree (blocks readOnlyRoots and secret files)")
+    .requiredOption("--node <nodeId>")
+    .requiredOption("--worktree <dir>", "Absolute path of the worktree")
+    .requiredOption("--paths <csv>", "Comma-separated worktree-relative file paths")
+    .option("--unstage", "Unstage the specified paths instead of staging", false)
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const paths = String(opts.paths)
+        .split(",")
+        .map((p) => p.trim())
+        .filter(Boolean);
+      printOut(
+        await hubApi(`/api/v1/nodes/${encodeURIComponent(opts.node)}/worktrees/stage`, {
+          method: "POST",
+          body: JSON.stringify({
+            worktreePath: normalizeRemotePathInput(opts.worktree),
+            paths,
+            action: opts.unstage ? "unstage" : "stage",
+          }),
+        }),
+        g.json,
+      );
+    });
+  wtCmd
     .command("remove")
     .requiredOption("--node <nodeId>")
     .requiredOption("--repo <dir>", "Absolute path to the base Git repository")

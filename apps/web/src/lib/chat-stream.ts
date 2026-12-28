@@ -2842,7 +2842,12 @@ function parseDiffGitHeaderPaths(headerLine: string): { oldPath?: string; newPat
  */
 export function splitUnifiedDiffByFile(rawDiff: string): UnifiedDiffFile[] {
   if (!rawDiff.trim()) return [];
-  const chunks = rawDiff.split(/(?=^diff --git )/m).filter((c) => c.trim().length > 0);
+  const firstDiffIdx = rawDiff.search(/^diff --git /m);
+  if (firstDiffIdx < 0 && /^commit\s+[0-9a-f]{7,40}\b/i.test(rawDiff.trimStart())) {
+    return [];
+  }
+  const effectiveDiff = firstDiffIdx >= 0 ? rawDiff.slice(firstDiffIdx) : rawDiff;
+  const chunks = effectiveDiff.split(/(?=^diff --git )/m).filter((c) => c.trim().length > 0);
   const files: UnifiedDiffFile[] = [];
 
   for (const chunk of chunks) {

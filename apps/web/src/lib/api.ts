@@ -608,6 +608,35 @@ export interface WorktreeLiveDiffResponse {
 
 export type WorktreeLiveDiffResult = WorktreeLiveDiffResponse;
 
+export interface WorktreeCommitEntry {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  authorName: string;
+  authoredAtMs: number;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface WorktreeCommitLogResponse {
+  commits: WorktreeCommitEntry[];
+  baseRef?: string;
+  totalAhead: number;
+}
+
+export interface WorktreeCommitDiffResponse {
+  commitSha: string;
+  subject: string;
+  authorName: string;
+  authoredAtMs: number;
+  diff: string;
+  truncated: boolean;
+  byteSize: number;
+}
+
+export type WorktreeStageAction = "stage" | "unstage";
+
 export type SessionWorkspaceOrigin = "session" | "child" | "workstream";
 
 export interface SessionWorkspaceLiveGit {

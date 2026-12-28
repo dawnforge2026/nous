@@ -22,8 +22,12 @@ import type {
   CowStrategy,
   GitRepoCandidate,
   WorktreeCloneCowMaterializedMode,
+  WorktreeCommitDiffResult,
+  WorktreeCommitEntry,
+  WorktreeCommitLogResult,
   WorktreeLiveDiffMode,
   WorktreeLiveDiffResult,
+  WorktreeStageAction,
   WorktreeStatus,
   WorktreeStatusFile,
 } from "@nous/protocol";
@@ -37,7 +41,7 @@ import {
   runGit,
   runGitBounded,
 } from "./git-exec.js";
-import { isSensitiveRepoFile, trimIncompleteUtf8Tail } from "./repo-files.js";
+import { isSensitiveRepoFile, RepoFileError, trimIncompleteUtf8Tail } from "./repo-files.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1468,6 +1472,354 @@ export async function getWorktreeLiveDiff(
     ...(mergeBaseOid ? { mergeBaseOid } : {}),
     ...(truncated ? { truncated: true } : {}),
   };
+}
+
+const COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
+
+/**
+ * Strictly validates a Git commit SHA (7-40 hex chars, zero whitespace or flag characters).
+ */
+export function assertSafeCommitSha(commitSha: string): string {
+  if (typeof commitSha !== "string" || !COMMIT_SHA_RE.test(commitSha)) {
+    throw new Error(
+      `Invalid commitSha "${String(commitSha)}": must be a 7-40 character hexadecimal Git commit SHA`,
+    );
+  }
+  return commitSha;
+}
+
+function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+    cont += 1;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i]!;
+  let expectedLen = 1;
+  if ((lead & 0x80) === 0) expectedLen = 1;
+  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+  else return buf;
+  const actualLen = buf.length - i;
+  return actualLen < expectedLen ? buf.subarray(0, i) : buf;
+}
+
+export interface GetWorktreeCommitLogOptions {
+  worktreePath: string;
+  baseRef?: string;
+  limit?: number;
+}
+
+/**
+ * Lists chronological commits for a worktree using `baseRef..HEAD` when `baseRef` is reachable
+ * (and distinct from `"HEAD"`), falling back to `-n <limit> HEAD` otherwise.
+ */
+export async function getWorktreeCommitLog(
+  opts: GetWorktreeCommitLogOptions,
+): Promise<WorktreeCommitLogResult> {
+  const safeBaseRef =
+    opts.baseRef !== undefined && opts.baseRef !== ""
+      ? assertSafeGitRef(opts.baseRef, "baseRef")
+      : undefined;
+  const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 30)));
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+
+  const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
+  if (!hasHead) {
+    return {
+      commits: [],
+      ...(safeBaseRef ? { baseRef: safeBaseRef } : {}),
+      totalAhead: 0,
+    };
+  }
+
+  let useBaseRange = false;
+  let totalAhead = 0;
+  if (safeBaseRef && safeBaseRef !== "HEAD") {
+    const baseReachable = await resolveOptionalGitRef(cwd, `${safeBaseRef}^{commit}`);
+    if (baseReachable) {
+      useBaseRange = true;
+      try {
+        const { stdout: countOut } = await runGit(cwd, [
+          "rev-list",
+          "--count",
+          `${safeBaseRef}..HEAD`,
+        ]);
+        const parsedCount = Number.parseInt(countOut.trim(), 10);
+        if (Number.isFinite(parsedCount) && parsedCount >= 0) {
+          totalAhead = parsedCount;
+        }
+      } catch {
+        useBaseRange = false;
+      }
+    }
+  }
+
+  const rangeArg = useBaseRange && safeBaseRef ? `${safeBaseRef}..HEAD` : "HEAD";
+  const { stdout } = await runGit(cwd, [
+    "-c",
+    "core.quotePath=false",
+    "log",
+    "--no-color",
+    "-n",
+    String(limit),
+    "--format=%x1e%H%x1f%h%x1f%s%x1f%an%x1f%at%x1f",
+    "--shortstat",
+    rangeArg,
+    "--",
+  ]);
+
+  const commits: WorktreeCommitEntry[] = [];
+  for (const rawRecord of stdout.split("\x1e")) {
+    if (!rawRecord.trim()) continue;
+    const fields = rawRecord.split("\x1f");
+    if (fields.length < 5) continue;
+    const sha = (fields[0] ?? "").trim();
+    if (!COMMIT_SHA_RE.test(sha)) continue;
+    const shortSha = (fields[1] ?? "").trim() || sha.slice(0, 7);
+    const subject = (fields[2] ?? "").replace(/[\r\n]+/g, " ").trim();
+    const authorName = (fields[3] ?? "").trim();
+    const authoredSec = Number.parseInt((fields[4] ?? "").trim(), 10);
+    const authoredAtMs = Number.isFinite(authoredSec) && authoredSec >= 0 ? authoredSec * 1000 : 0;
+    const statText = fields.slice(5).join("\x1f");
+
+    const filesMatch = /(\d+)\s+files?\s+changed/i.exec(statText);
+    const insMatch = /(\d+)\s+insertions?\(\+\)/i.exec(statText);
+    const delMatch = /(\d+)\s+deletions?\(-\)/i.exec(statText);
+
+    commits.push({
+      sha,
+      shortSha,
+      subject,
+      authorName,
+      authoredAtMs,
+      filesChanged: filesMatch ? Number.parseInt(filesMatch[1]!, 10) || 0 : 0,
+      insertions: insMatch ? Number.parseInt(insMatch[1]!, 10) || 0 : 0,
+      deletions: delMatch ? Number.parseInt(delMatch[1]!, 10) || 0 : 0,
+    });
+  }
+
+  if (!useBaseRange) {
+    totalAhead = commits.length;
+  }
+
+  return {
+    commits,
+    ...(safeBaseRef ? { baseRef: safeBaseRef } : {}),
+    totalAhead,
+  };
+}
+
+export interface GetWorktreeCommitDiffOptions {
+  worktreePath: string;
+  commitSha: string;
+  maxDiffBytes?: number;
+}
+
+/**
+ * Returns a bounded unified patch (`git show --patch --no-color --format=medium <sha>`)
+ * and commit metadata for a strictly validated hexadecimal commit SHA.
+ */
+export async function getWorktreeCommitDiff(
+  opts: GetWorktreeCommitDiffOptions,
+): Promise<WorktreeCommitDiffResult> {
+  const safeSha = assertSafeCommitSha(opts.commitSha);
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+  const maxDiffBytes = Math.max(1024, Math.trunc(opts.maxDiffBytes ?? 4 * 1024 * 1024));
+
+  const { stdout: metaOut } = await runGit(cwd, [
+    "-c",
+    "core.quotePath=false",
+    "show",
+    "-s",
+    "--no-color",
+    "--format=%H%x1f%s%x1f%an%x1f%at",
+    safeSha,
+    "--",
+  ]);
+  const metaParts = metaOut.trimEnd().split("\x1f");
+  const resolvedSha = (metaParts[0] ?? "").trim();
+  if (!COMMIT_SHA_RE.test(resolvedSha)) {
+    throw new Error(`Unknown revision or commitSha: ${safeSha}`);
+  }
+  const subject = (metaParts[1] ?? "").replace(/[\r\n]+/g, " ").trim();
+  const authorName = (metaParts[2] ?? "").trim();
+  const authoredSec = Number.parseInt((metaParts[3] ?? "").trim(), 10);
+  const authoredAtMs = Number.isFinite(authoredSec) && authoredSec >= 0 ? authoredSec * 1000 : 0;
+
+  const { stdout: patchOut } = await runGit(cwd, [
+    "-c",
+    "core.quotePath=false",
+    "show",
+    "--patch",
+    "--no-color",
+    "--format=medium",
+    resolvedSha,
+  ]);
+  const rawBuf = Buffer.from(patchOut, "utf-8");
+  const byteSize = rawBuf.byteLength;
+  const truncated = byteSize > maxDiffBytes;
+  const diff = truncated
+    ? trimIncompleteUtf8Tail(rawBuf.subarray(0, maxDiffBytes)).toString("utf-8")
+    : patchOut;
+
+  return {
+    commitSha: resolvedSha,
+    subject,
+    authorName,
+    authoredAtMs,
+    diff,
+    truncated,
+    byteSize,
+  };
+}
+
+function validateStageRelativePath(realRoot: string, rawPath: string): string {
+  if (typeof rawPath !== "string" || rawPath.includes("\0")) {
+    throw new Error("Invalid path: must be a non-empty string without NUL bytes");
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed === ".") {
+    throw new Error(`Invalid path "${rawPath}": must reference a file inside the worktree`);
+  }
+  if (
+    isAbsolute(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    throw new Error(`Invalid path "${rawPath}": absolute paths are not allowed`);
+  }
+
+  let posix = trimmed.replaceAll("\\", "/").replace(/\/+$/, "");
+  while (posix.startsWith("./")) {
+    posix = posix.slice(2);
+  }
+  if (!posix || posix === ".") {
+    throw new Error(`Invalid path "${rawPath}": must reference a file inside the worktree`);
+  }
+
+  const segments = posix.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") {
+      throw new Error(
+        `Invalid path "${rawPath}": path traversal or empty segment is not allowed`,
+      );
+    }
+    if (seg.toLowerCase() === ".git") {
+      throw new Error(`Access to ".git" metadata is not allowed: "${rawPath}"`);
+    }
+  }
+
+  const normalizedRel = segments.join("/");
+  const absCandidate = resolve(realRoot, normalizedRel);
+  if (!isPathStrictlyInside(realRoot, absCandidate) || isGitMetadataPath(realRoot, absCandidate)) {
+    throw new Error(`Path "${rawPath}" escapes worktree root`);
+  }
+
+  // Verify existing path segments do not traverse out of realRoot via symlinks
+  // (allow missing leaf so deleted tracked files can still be staged/unstaged cleanly).
+  let cursor = realRoot;
+  for (const seg of segments) {
+    cursor = join(cursor, seg);
+    const st = safeLstat(cursor);
+    if (!st) break;
+    if (st.isSymbolicLink()) {
+      let realTarget: string;
+      try {
+        realTarget = realpathSync(cursor);
+      } catch {
+        throw new Error(`Path "${rawPath}" contains a broken or unreadable symbolic link`);
+      }
+      if (
+        !isPathStrictlyInside(realRoot, realTarget) ||
+        isGitMetadataPath(realRoot, realTarget)
+      ) {
+        throw new Error(`Path "${rawPath}" escapes worktree root via symbolic link`);
+      }
+    }
+  }
+
+  return normalizedRel;
+}
+
+export interface StageOrUnstageWorktreeFilesOptions {
+  worktreePath: string;
+  paths: string[];
+  action: WorktreeStageAction;
+}
+
+/**
+ * Safely stages (`git add --`) or unstages (`git restore --staged --` with unborn-HEAD /
+ * legacy fallback) validated worktree-relative file paths and returns updated `WorktreeStatus`.
+ * Blocks path traversal, absolute paths, `.git` metadata, and staging sensitive secret files.
+ */
+export async function stageOrUnstageWorktreeFiles(
+  opts: StageOrUnstageWorktreeFilesOptions,
+): Promise<WorktreeStatus> {
+  if (!Array.isArray(opts.paths) || opts.paths.length === 0) {
+    throw new Error("Invalid paths: must provide at least one file path");
+  }
+  if (opts.action !== "stage" && opts.action !== "unstage") {
+    throw new Error(`Invalid stage action "${String(opts.action)}": expected "stage" or "unstage"`);
+  }
+
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+  const realRoot = realpathSync(cwd);
+  const rootStat = safeLstat(realRoot);
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Worktree path is not a directory: ${cwd}`);
+  }
+
+  const normalizedPaths: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPath of opts.paths) {
+    const normalizedRel = validateStageRelativePath(realRoot, rawPath);
+    if (opts.action === "stage" && isSensitiveRepoFile(normalizedRel)) {
+      throw new RepoFileError(
+        "SENSITIVE_FILE_BLOCKED",
+        `SENSITIVE_FILE_BLOCKED: Refusing to stage sensitive file "${normalizedRel}"`,
+      );
+    }
+    if (!seen.has(normalizedRel)) {
+      seen.add(normalizedRel);
+      normalizedPaths.push(normalizedRel);
+    }
+  }
+
+  if (opts.action === "stage") {
+    await runGit(cwd, ["add", "--", ...normalizedPaths]);
+  } else {
+    const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
+    if (hasHead) {
+      try {
+        await runGit(cwd, ["restore", "--staged", "--", ...normalizedPaths]);
+      } catch {
+        await runGit(cwd, ["reset", "HEAD", "--", ...normalizedPaths]);
+      }
+    } else {
+      try {
+        await runGit(cwd, ["rm", "--cached", "--", ...normalizedPaths]);
+      } catch {
+        await runGit(cwd, ["reset", "--", ...normalizedPaths]);
+      }
+    }
+  }
+
+  return getWorktreeStatus(cwd);
 }
 
 const DISCOVER_SKIP_DIRS = new Set([

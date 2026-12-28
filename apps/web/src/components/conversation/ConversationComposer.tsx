@@ -177,6 +177,43 @@ export function applyMentionInsertion(
   };
 }
 
+export const INSERT_COMPOSER_REF_EVENT = "nous:insert-composer-ref";
+
+export interface InsertComposerRefDetail {
+  text: string;
+  sessionId?: string | null;
+  mode?: "append" | "replace";
+}
+
+/**
+ * Pure helper merging inserted text (e.g. Diff Studio commit/PR prep prompt) into an existing
+ * composer draft without auto-sending.
+ */
+export function mergeComposerInsertedText(
+  current: string,
+  inserted: string,
+  mode: "append" | "replace" = "append",
+): string {
+  const cleanInsert = inserted.trim();
+  if (!cleanInsert) return current;
+  if (mode === "replace" || current.trim().length === 0) {
+    return cleanInsert;
+  }
+  const base = current.replace(/\s+$/, "");
+  return `${base}\n\n${cleanInsert}`;
+}
+
+/**
+ * Dispatches `"nous:insert-composer-ref"` so the active session composer inserts a prepared draft
+ * without ever auto-sending.
+ */
+export function dispatchInsertComposerRef(detail: InsertComposerRefDetail): boolean {
+  if (typeof window === "undefined") return false;
+  if (!detail.text || !detail.text.trim()) return false;
+  window.dispatchEvent(new CustomEvent<InsertComposerRefDetail>(INSERT_COMPOSER_REF_EVENT, { detail }));
+  return true;
+}
+
 /**
  * Parses a `"nous:send-shortcut-changed"` CustomEvent (or storage change) into a normalized shortcut.
  */
@@ -386,6 +423,49 @@ export function ConversationComposer({
   const activeSendShortcut = sendShortcut ?? localSendShortcut;
   const activeSendShortcutRef = useRef<ComposerSendShortcut>(activeSendShortcut);
   activeSendShortcutRef.current = activeSendShortcut;
+  const promptRef = useRef<string>(prompt);
+  promptRef.current = prompt;
+
+  // Listen for `"nous:insert-composer-ref"` drafts (e.g. Diff Studio commit/PR prep) — NEVER auto-sends
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleInsertRef = (evt: Event) => {
+      if (isViewingOlderSegment) return;
+      const detail = (evt as CustomEvent<unknown>).detail;
+      let text = "";
+      let targetSessionId: string | null | undefined;
+      let mode: "append" | "replace" = "append";
+      if (typeof detail === "string") {
+        text = detail;
+      } else if (detail && typeof detail === "object") {
+        const obj = detail as Partial<InsertComposerRefDetail>;
+        text = typeof obj.text === "string" ? obj.text : "";
+        targetSessionId = obj.sessionId;
+        if (obj.mode === "replace" || obj.mode === "append") {
+          mode = obj.mode;
+        }
+      }
+      if (!text.trim()) return;
+      if (targetSessionId && targetSessionId !== session.id) return;
+      const nextText = mergeComposerInsertedText(promptRef.current, text, mode);
+      setPromptProgrammatically(nextText);
+      window.requestAnimationFrame(() => {
+        syncTextareaHeight();
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        try {
+          el.setSelectionRange(nextText.length, nextText.length);
+        } catch {
+          // ignore detached selection errors
+        }
+      });
+    };
+    window.addEventListener(INSERT_COMPOSER_REF_EVENT, handleInsertRef);
+    return () => {
+      window.removeEventListener(INSERT_COMPOSER_REF_EVENT, handleInsertRef);
+    };
+  }, [isViewingOlderSegment, session.id, setPromptProgrammatically, syncTextareaHeight, textareaRef]);
 
   // Live-sync send-shortcut preference dispatched by SettingsView (`nous:send-shortcut-changed`) or other tabs
   useEffect(() => {

@@ -6,6 +6,7 @@ import {
   NodeCapabilitiesSchema,
   PlatformSchema,
   WorktreeLiveDiffModeSchema,
+  WorktreeStageActionSchema,
 } from "./common.js";
 import {
   BrowserActionParamsSchema,
@@ -272,6 +273,29 @@ export const WorktreeLiveDiffParamsSchema = z.object({
 });
 export type WorktreeLiveDiffParams = z.infer<typeof WorktreeLiveDiffParamsSchema>;
 
+export const WorktreeCommitLogParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  baseRef: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(200).default(30),
+});
+export type WorktreeCommitLogParams = z.infer<typeof WorktreeCommitLogParamsSchema>;
+
+export const WorktreeCommitDiffParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  commitSha: z
+    .string()
+    .regex(/^[0-9a-fA-F]{7,40}$/, "commitSha must be a 7-40 character hexadecimal Git commit SHA"),
+  maxDiffBytes: z.number().int().min(1024).max(16 * 1024 * 1024).optional(),
+});
+export type WorktreeCommitDiffParams = z.infer<typeof WorktreeCommitDiffParamsSchema>;
+
+export const WorktreeStageParamsSchema = z.object({
+  worktreePath: z.string().min(1),
+  paths: z.array(z.string().min(1)).min(1).max(200),
+  action: WorktreeStageActionSchema,
+});
+export type WorktreeStageParams = z.infer<typeof WorktreeStageParamsSchema>;
+
 export const GitDiscoverReposParamsSchema = z.object({
   maxDepth: z.number().int().min(0).max(4).default(2),
 });
@@ -377,6 +401,9 @@ export const RpcMethodSchemas = {
   "worktree.list": WorktreeListParamsSchema,
   "worktree.status": WorktreeStatusParamsSchema,
   "worktree.live_diff": WorktreeLiveDiffParamsSchema,
+  "worktree.commit_log": WorktreeCommitLogParamsSchema,
+  "worktree.commit_diff": WorktreeCommitDiffParamsSchema,
+  "worktree.stage": WorktreeStageParamsSchema,
   "worktree.checkpoint": WorktreeCheckpointParamsSchema,
   "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
   "worktree.diff": WorktreeDiffParamsSchema,
