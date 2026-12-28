@@ -30,7 +30,7 @@ const execFileAsync = promisify(execFile);
 
 export const AGY_QUOTA_TIMEOUT_MS = 20_000;
 export const CODEX_RPC_INIT_TIMEOUT_MS = 15_000;
-export const CODEX_RPC_READ_TIMEOUT_MS = 10_000;
+export const CODEX_RPC_READ_TIMEOUT_MS = 15_000;
 export const CLAUDE_MANUAL_OAUTH_TIMEOUT_MS = 15_000;
 
 /**
@@ -400,7 +400,31 @@ export function parseCodexRateLimitsResult(
 
   const windows: QuotaWindow[] = [];
 
-  const parseWindow = (raw: unknown, id: string, defaultLabel: string, defaultMins: number) => {
+  const describeCodexWindow = (
+    windowMinutes: number,
+    slot: "primary" | "secondary",
+  ): { id: string; label: string } => {
+    if (windowMinutes >= 285 && windowMinutes <= 315) {
+      return { id: "primary_5h", label: "5h Session" };
+    }
+    if (windowMinutes >= 9_960 && windowMinutes <= 10_200) {
+      return { id: "weekly_7d", label: "7d Weekly" };
+    }
+    if (windowMinutes >= 40_320 && windowMinutes <= 46_080) {
+      return { id: "monthly_30d", label: "Monthly" };
+    }
+    if (windowMinutes >= 1_440) {
+      const days = Math.max(1, Math.round(windowMinutes / 1_440));
+      return { id: `${slot}_${days}d`, label: `${days}d Window` };
+    }
+    if (windowMinutes >= 60) {
+      const hours = Math.max(1, Math.round(windowMinutes / 60));
+      return { id: `${slot}_${hours}h`, label: `${hours}h Window` };
+    }
+    return { id: `${slot}_${windowMinutes}m`, label: `${windowMinutes}m Window` };
+  };
+
+  const parseWindow = (raw: unknown, slot: "primary" | "secondary", defaultMins: number) => {
     const rec = asRecord(raw);
     if (!rec) return;
     const rawUsed =
@@ -424,10 +448,12 @@ export function parseCodexRateLimitsResult(
         : typeof rec.window_minutes === "number" && rec.window_minutes > 0
           ? Math.trunc(rec.window_minutes)
           : defaultMins;
+    const desc = describeCodexWindow(windowMinutes, slot);
+    const id = windows.some((w) => w.id === desc.id) ? `${desc.id}_${slot}` : desc.id;
     const reset = parseTimestamp(rec.resetsAt ?? rec.resets_at ?? rec.resetAt ?? rec.reset_at);
     windows.push({
       id,
-      label: defaultLabel,
+      label: desc.label,
       windowMinutes,
       usedPercent,
       remainingPercent,
@@ -437,8 +463,8 @@ export function parseCodexRateLimitsResult(
     });
   };
 
-  parseWindow(rl.primary, "primary_5h", "5h Session", 300);
-  parseWindow(rl.secondary, "secondary_7d", "7d Weekly", 10_080);
+  parseWindow(rl.primary, "primary", 300);
+  parseWindow(rl.secondary, "secondary", 10_080);
 
   let extraUsage: QuotaExtraUsage | null = null;
   const credits = asRecord(rl.credits);

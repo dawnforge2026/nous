@@ -588,6 +588,51 @@ describe("@nous/node-runtimes", () => {
       unwrapWindowsCommandShim(pnpmCmd, { platform: "win32", nodeExecPath: process.execPath, rejectUnwrappedBatch: true }),
     ).toEqual({ command: process.execPath, argsPrefix: [mjsEntry] });
 
+    // Windows npm native .exe .cmd shim (e.g. @anthropic-ai/claude-code)
+    const nativeExeDir = join(work, "node_modules", "@anthropic-ai", "claude-code", "bin");
+    mkdirSync(nativeExeDir, { recursive: true });
+    const nativeExe = join(nativeExeDir, "claude.exe");
+    writeFileSync(nativeExe, "MZ");
+    const nativeExeCmd = join(work, "claude.cmd");
+    writeFileSync(
+      nativeExeCmd,
+      `@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n`,
+    );
+    expect(
+      unwrapWindowsCommandShim(nativeExeCmd, {
+        platform: "win32",
+        nodeExecPath: process.execPath,
+        rejectUnwrappedBatch: true,
+      }),
+    ).toEqual({ command: nativeExe, argsPrefix: [] });
+
+    // Official Windows npm.cmd shim (defines NPM_PREFIX_JS before NPM_CLI_JS)
+    const npmBinDir = join(work, "node_modules", "npm", "bin");
+    mkdirSync(npmBinDir, { recursive: true });
+    const npmPrefixJs = join(npmBinDir, "npm-prefix.js");
+    const npmCliJs = join(npmBinDir, "npm-cli.js");
+    writeFileSync(npmPrefixJs, "console.log('prefix');\n");
+    writeFileSync(npmCliJs, "console.log('cli');\n");
+    const realNpmCmd = join(work, "npm.cmd");
+    writeFileSync(
+      realNpmCmd,
+      [
+        "@ECHO OFF",
+        "SETLOCAL",
+        'SET "NODE_EXE=%~dp0\\node.exe"',
+        'SET "NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js"',
+        'SET "NPM_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npm-cli.js"',
+        '"%NODE_EXE%" "%NPM_CLI_JS%" %*',
+      ].join("\r\n"),
+    );
+    expect(
+      unwrapWindowsCommandShim(realNpmCmd, {
+        platform: "win32",
+        nodeExecPath: process.execPath,
+        rejectUnwrappedBatch: true,
+      }),
+    ).toEqual({ command: process.execPath, argsPrefix: [npmCliJs] });
+
     // Non-Node .bat rejected
     const rawBat = join(work, "raw.bat");
     writeFileSync(rawBat, "@echo off\r\necho nope\r\n");
@@ -596,7 +641,7 @@ describe("@nous/node-runtimes", () => {
     ).toThrow(/Refusing to execute non-Node Windows batch shim/);
   });
 
-  it("v0.7.3: sanitizeSubprocessEnv strips union of Nous, IM, Git, LLM, Cloud, and generic secret keys while preserving runtime vars", () => {
+  it("v0.7.3: sanitizeSubprocessEnv strips union of Nous, IM, Git, LLM, Cloud, and generic secret keys while preserving runtime and proxy vars", () => {
     const dirtyEnv: NodeJS.ProcessEnv = {
       PATH: "/usr/bin:/bin",
       HOME: "/home/dev",
@@ -607,6 +652,14 @@ describe("@nous/node-runtimes", () => {
       TMP: "/tmp",
       NODE_ENV: "production",
       AGENT_BROWSER_NO_VERSION_CHECK: "1",
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      ALL_PROXY: "socks5://127.0.0.1:7891",
+      NO_PROXY: "localhost,127.0.0.1",
+      http_proxy: "http://127.0.0.1:7890",
+      https_proxy: "http://127.0.0.1:7890",
+      all_proxy: "socks5://127.0.0.1:7891",
+      no_proxy: "localhost,127.0.0.1",
       // Sensitive keys to strip:
       NOUS_API_TOKEN: "nous_secret_1",
       NOUS_NODE_ENROLL_TOKEN: "nous_enroll_2",
@@ -655,6 +708,15 @@ describe("@nous/node-runtimes", () => {
     expect(clean.AGENT_BROWSER_NO_VERSION_CHECK).toBe("1");
     expect(clean.AGENT_BROWSER_CONTENT_BOUNDARIES).toBe("1");
     expect(clean.AGENT_BROWSER_MAX_OUTPUT).toBe("24000");
+    // Proxy vars preserved for codex app-server / agy usage behind corporate or local proxies
+    expect(clean.HTTP_PROXY).toBe("http://127.0.0.1:7890");
+    expect(clean.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(clean.ALL_PROXY).toBe("socks5://127.0.0.1:7891");
+    expect(clean.NO_PROXY).toBe("localhost,127.0.0.1");
+    expect(clean.http_proxy).toBe("http://127.0.0.1:7890");
+    expect(clean.https_proxy).toBe("http://127.0.0.1:7890");
+    expect(clean.all_proxy).toBe("socks5://127.0.0.1:7891");
+    expect(clean.no_proxy).toBe("localhost,127.0.0.1");
 
     // Secrets stripped
     for (const key of [
