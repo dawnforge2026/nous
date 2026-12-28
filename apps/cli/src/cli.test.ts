@@ -4180,16 +4180,148 @@ describe("@nous/cli", () => {
       }
       expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle restart");
       expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle upgrade");
+      expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle drain");
+      expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle undrain");
+      expect(CLI_SKILLS_MANUAL).toContain("nous lifecycle drain-status");
       expect(CLI_SKILLS_MANUAL).toContain("nous_lifecycle_manage");
       const opsRef = readBundledSkill("nous/ops");
       expect(opsRef?.markdown).toContain("nous lifecycle upgrade");
       expect(opsRef?.markdown).toContain("nous lifecycle status");
+      expect(opsRef?.markdown).toContain("nous lifecycle drain");
+      expect(opsRef?.markdown).toContain("nous lifecycle undrain");
       expect(init.profile.profile).toBe("work");
     } finally {
       if (activeHub) {
         await activeHub.hub.stop().catch(() => undefined);
       }
       rmSync(workRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 20_000);
+
+  it("P0-A CLI: lifecycle drain, drain-status, and undrain --json commands and timeout exit code 2", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-cli-drain-"));
+    dirs.push(dir);
+    const { HubServer } = await import("@nous/hub");
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "nous_cli_drain_token",
+      lifecycleResumeDelayMs: 0,
+      outboxPollMs: 60_000,
+    });
+    const info = await hub.start();
+    const prevExitCode = process.exitCode;
+    const logs: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    });
+
+    try {
+      hub.orchestrator.upsertNode({
+        id: "node-cli-drain",
+        name: "CLI Drain Node",
+        platform: "linux",
+        arch: "x64",
+        publicKey: "pk-cli-drain",
+        status: "online",
+        capabilities: {
+          acpProviders: ["codex-acp"],
+          herdrCore: false,
+          agentBrowser: false,
+          osSandbox: "none",
+          cow: "none",
+        },
+        allowedRoots: [dir],
+      });
+      const bot = hub.orchestrator.createBot({
+        name: "cli-drain-bot",
+        defaultNodeId: "node-cli-drain",
+        defaultProvider: "codex-acp",
+        defaultModel: "gpt-5",
+        homeDir: dir,
+      });
+      const sess = hub.orchestrator.createSession({ botId: bot.id, title: "Busy CLI Session" });
+
+      const runCli = async (args: string[]) => {
+        process.exitCode = 0;
+        const cli = buildCli();
+        await cli.parseAsync([
+          "node",
+          "nous",
+          "--hub",
+          info.baseUrl,
+          "--token",
+          hub.apiToken,
+          "--json",
+          ...args,
+        ]);
+        return {
+          exitCode: process.exitCode,
+          json: JSON.parse(logs.at(-1) ?? "{}") as Record<string, unknown>,
+        };
+      };
+
+      // 1. Drain when idle -> drained=true, exitCode=0
+      const idleDrain = await runCli([
+        "lifecycle",
+        "drain",
+        "--wait",
+        "1",
+        "--auto-undrain",
+        "60",
+        "--reason",
+        "cli-test",
+      ]);
+      expect(idleDrain.exitCode).toBe(0);
+      expect(idleDrain.json).toMatchObject({
+        ok: true,
+        draining: true,
+        drained: true,
+        reason: "cli-test",
+        queuedTurns: 0,
+      });
+
+      // 2. drain-status reports current state
+      const statusOut = await runCli(["lifecycle", "drain-status"]);
+      expect(statusOut.exitCode).toBe(0);
+      expect(statusOut.json).toMatchObject({
+        ok: true,
+        draining: true,
+        drained: true,
+      });
+
+      // 3. undrain resumes turn lane
+      const undrainOut = await runCli(["lifecycle", "undrain"]);
+      expect(undrainOut.exitCode).toBe(0);
+      expect(undrainOut.json).toMatchObject({
+        ok: true,
+        draining: false,
+        resumedQueuedTurns: 0,
+      });
+
+      // 4. With an active running job, drain --wait 1 times out with exit code 2 while still printing JSON!
+      const activeTurn = hub.orchestrator.submitTurn({
+        callerId: "cli-drain-test",
+        requestId: "req-cli-busy-1",
+        sessionId: sess.id,
+        userPrompt: "Hold busy",
+        cwd: dir,
+      });
+      hub.orchestrator.claimPendingOutbox("turn", 10);
+
+      const busyDrain = await runCli(["lifecycle", "drain", "--wait", "1"]);
+      expect(busyDrain.exitCode).toBe(2);
+      expect(busyDrain.json).toMatchObject({
+        ok: true,
+        draining: true,
+        drained: false,
+      });
+      expect((busyDrain.json.activeJobs as Array<{ runId: string }>)[0]?.runId).toBe(activeTurn.runId);
+    } finally {
+      process.exitCode = prevExitCode;
+      logSpy.mockRestore();
+      await hub.stop();
     }
   }, 20_000);
 });

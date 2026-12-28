@@ -4,12 +4,16 @@ import { basename, join } from "node:path";
 import { GuardrailError, type SessionRecord } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  LifecycleDrainRequestSchema,
   LifecycleStatusFileSchema,
   type LifecycleAction,
+  type LifecycleDrainRequest,
+  type LifecycleDrainStatusResponse,
   type LifecycleSourceKind,
   type LifecycleStatusFile,
   type LifecycleTarget,
   type LifecycleTerminalReportStatus,
+  type LifecycleUndrainResponse,
   type PendingLifecycleReportRecord,
 } from "@nous/protocol";
 import type { HealthSnapshot, HubContext, LifecycleServiceFacade } from "../context.js";
@@ -43,8 +47,144 @@ export class LifecycleService implements LifecycleServiceFacade {
   private lifecycleRetryTimer: NodeJS.Timeout | null = null;
   private lifecycleRetryAttempts = 0;
   private lifecycleReconcileInFlight = false;
+  // Drain state is intentionally in-memory only so Hub restarts always boot with draining = false
+  // and immediately drain any pending turn outbox effects persisted in SQLite.
+  private drainState: {
+    draining: boolean;
+    reason: string | null;
+    startedAt: number | null;
+    autoUndrainAt: number | null;
+  } = {
+    draining: false,
+    reason: null,
+    startedAt: null,
+    autoUndrainAt: null,
+  };
+  private drainAutoUndrainTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly ctx: HubContext) {}
+
+  public isDraining(): boolean {
+    return this.drainState.draining;
+  }
+
+  public getDrainStatus(
+    opts: { excludeSessionId?: string; waitedMs?: number } = {},
+  ): LifecycleDrainStatusResponse {
+    const activeJobs = this.ctx.orchestrator.listInflightDrainJobs(opts.excludeSessionId);
+    const queuedTurns = this.ctx.orchestrator.countQueuedTurnJobs();
+    return {
+      ok: true,
+      draining: this.drainState.draining,
+      drained: activeJobs.length === 0,
+      reason: this.drainState.reason,
+      startedAt: this.drainState.startedAt,
+      autoUndrainAt: this.drainState.autoUndrainAt,
+      activeJobs,
+      queuedTurns,
+      ...(opts.waitedMs !== undefined ? { waitedMs: Math.max(0, Math.trunc(opts.waitedMs)) } : {}),
+    };
+  }
+
+  public async enterDrainMode(
+    opts: Partial<LifecycleDrainRequest> = {},
+  ): Promise<LifecycleDrainStatusResponse> {
+    const parsed = LifecycleDrainRequestSchema.parse(opts);
+    const now = Date.now();
+    const nextReason =
+      parsed.reason !== undefined
+        ? parsed.reason.trim() || null
+        : this.drainState.draining
+          ? this.drainState.reason
+          : null;
+
+    this.drainState = {
+      draining: true,
+      reason: nextReason,
+      startedAt: this.drainState.draining && this.drainState.startedAt ? this.drainState.startedAt : now,
+      autoUndrainAt: now + parsed.autoUndrainMs,
+    };
+
+    this.ctx.outbox.pauseLane("turn");
+
+    if (this.drainAutoUndrainTimer) {
+      clearTimeout(this.drainAutoUndrainTimer);
+    }
+    this.drainAutoUndrainTimer = setTimeout(() => {
+      this.drainAutoUndrainTimer = null;
+      if (this.drainState.draining) {
+        this.exitDrainMode();
+      }
+    }, parsed.autoUndrainMs);
+    this.drainAutoUndrainTimer.unref?.();
+
+    const waitMs = parsed.waitMs;
+    if (waitMs <= 0) {
+      return this.getDrainStatus({ excludeSessionId: parsed.excludeSessionId });
+    }
+
+    const waitStart = Date.now();
+    const deadline = waitStart + waitMs;
+    while (this.drainState.draining) {
+      const activeJobs = this.ctx.orchestrator.listInflightDrainJobs(parsed.excludeSessionId);
+      if (activeJobs.length === 0) break;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+
+      const sleepMs = Math.min(parsed.pollIntervalMs, remainingMs);
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        let unsub: (() => void) | undefined;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          unsub?.();
+          resolve();
+        };
+        unsub = this.ctx.eventBus.onDurable((ev) => {
+          if (
+            ev.kind === "assistant_final" ||
+            ev.kind === "job_state" ||
+            ev.kind === "checkpoint" ||
+            ev.kind === "turn_error" ||
+            ev.kind === "error"
+          ) {
+            done();
+          }
+        });
+        timer = setTimeout(done, sleepMs);
+        timer.unref?.();
+      });
+    }
+
+    return this.getDrainStatus({
+      excludeSessionId: parsed.excludeSessionId,
+      waitedMs: Date.now() - waitStart,
+    });
+  }
+
+  public exitDrainMode(): LifecycleUndrainResponse {
+    if (this.drainAutoUndrainTimer) {
+      clearTimeout(this.drainAutoUndrainTimer);
+      this.drainAutoUndrainTimer = null;
+    }
+    this.drainState = {
+      draining: false,
+      reason: null,
+      startedAt: null,
+      autoUndrainAt: null,
+    };
+    const resumedQueuedTurns = this.ctx.orchestrator.countQueuedTurnJobs();
+    this.ctx.outbox.resumeLane("turn");
+    void this.ctx.outbox.drainLane("turn").catch(() => undefined);
+    return {
+      ok: true,
+      draining: false,
+      resumedQueuedTurns,
+    };
+  }
 
   private readLifecycleStatusFile(operationId: string): LifecycleStatusFile | null {
     if (!this.ctx.profileLogsDir) return null;
@@ -113,6 +253,7 @@ export class LifecycleService implements LifecycleServiceFacade {
       uptimeMs: Math.max(0, Date.now() - this.ctx.getStartedAt()),
       timestamp: Date.now(),
       profile: this.ctx.profileName,
+      draining: this.drainState.draining,
       nodes: {
         total: allNodes.length,
         online: onlineNodes.length,
@@ -186,22 +327,57 @@ export class LifecycleService implements LifecycleServiceFacade {
     noRollback: boolean;
     detached: boolean;
     force?: boolean;
+    drainWaitMs?: number;
     reportSessionId?: string | null;
     reportBotId?: string | null;
   }) {
     const originSessionId = params.reportSessionId?.trim() || null;
 
     if ((params.action === "restart" || params.action === "upgrade") && params.force !== true) {
+      if (params.drainWaitMs && params.drainWaitMs > 0) {
+        await this.enterDrainMode({
+          reason: `lifecycle:${params.action}`,
+          waitMs: params.drainWaitMs,
+          ...(originSessionId ? { excludeSessionId: originSessionId } : {}),
+        });
+      }
       const rows = this.ctx.coreDb.db
         .prepare(
-          `SELECT id, bot_id, title, status
-           FROM sessions
-           WHERE status IN ('running', 'awaiting_approval', 'checkpointing')
-           ORDER BY updated_at DESC`,
+          `SELECT s.id,
+                  s.bot_id,
+                  s.title,
+                  s.status,
+                  (SELECT COUNT(*) FROM jobs j
+                   WHERE j.session_id = s.id AND j.state = 'queued') AS queued_jobs,
+                  (SELECT COUNT(*) FROM jobs j
+                   WHERE j.session_id = s.id AND j.state IN ('running', 'waiting_approval', 'stalled', 'checkpointing')) AS inflight_jobs
+           FROM sessions s
+           WHERE s.status IN ('running', 'awaiting_approval', 'checkpointing')
+           ORDER BY s.updated_at DESC`,
         )
-        .all() as Array<{ id: string; bot_id: string; title: string | null; status: string }>;
+        .all() as Array<{
+        id: string;
+        bot_id: string;
+        title: string | null;
+        status: string;
+        queued_jobs: number;
+        inflight_jobs: number;
+      }>;
       const activeSiblings: ActiveSiblingSessionSummary[] = rows
-        .filter((row) => row.id !== originSessionId)
+        .filter((row) => {
+          if (row.id === originSessionId) return false;
+          // In drain mode, sessions whose ONLY pending work is safely queued (`jobs.state = 'queued'`)
+          // have never been dispatched to a node and survive Hub restart intact.
+          if (
+            this.drainState.draining &&
+            row.status === "running" &&
+            Number(row.inflight_jobs) === 0 &&
+            Number(row.queued_jobs) > 0
+          ) {
+            return false;
+          }
+          return true;
+        })
         .map((row) => ({
           id: row.id,
           botId: row.bot_id,
@@ -539,6 +715,10 @@ export class LifecycleService implements LifecycleServiceFacade {
     if (this.lifecycleRetryTimer) {
       clearTimeout(this.lifecycleRetryTimer);
       this.lifecycleRetryTimer = null;
+    }
+    if (this.drainAutoUndrainTimer) {
+      clearTimeout(this.drainAutoUndrainTimer);
+      this.drainAutoUndrainTimer = null;
     }
   }
 }

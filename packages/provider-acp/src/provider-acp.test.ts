@@ -2365,4 +2365,218 @@ rl.on("line", (line) => {
       await adapter.dispose();
     }
   }, 15_000);
+
+  it("P1: closes tool_call arriving already completed/failed without duplicate tool_end on late update, and closes dangling tool_start before done and on error", async () => {
+    const dir = join(tmpdir(), `nous-acp-tool-closure-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mockScript = join(dir, "mock-acp-tool-closure.mjs");
+    writeFileSync(
+      mockScript,
+      `
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = createInterface({ input: process.stdin });
+let sSeq = 1;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-tc-" + (sSeq++) } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = String(msg.params?.prompt?.[0]?.text ?? "");
+    if (text.includes("DONE_CASE")) {
+      // 1. tool_call arriving already completed + duplicate late tool_call_update
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-imm-ok",
+            name: "read_file",
+            title: "Read File",
+            status: "completed",
+            rawInput: { path: "a.ts" },
+            rawOutput: { content: "hello" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-imm-ok",
+            status: "completed",
+            rawOutput: { content: "duplicate" },
+          },
+        },
+      });
+      // 2. tool_call arriving already failed
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-imm-fail",
+            name: "read_file",
+            title: "Read Missing",
+            status: "failed",
+            rawOutput: { error: "ENOENT" },
+          },
+        },
+      });
+      // 3. Dangling tool_call with no terminal tool_call_update before done
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-dangling-ok",
+            name: "update_steps",
+            title: "Update Steps",
+            status: "in_progress",
+            rawInput: { steps: [] },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "All done" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("ERROR_CASE")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-dangling-err",
+            name: "run_command",
+            title: "Run Command",
+            status: "in_progress",
+            rawInput: { command: "echo hi" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Simulated provider failure" } });
+      return;
+    }
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-tool-closure",
+      command: process.execPath,
+      args: [mockScript],
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const doneEvents: CanonicalTurnEvent[] = [];
+      const res = await adapter.runTurn({
+        runId: "run-tc-done",
+        cwd: dir,
+        prompt: "DONE_CASE",
+        onEvent: (ev) => doneEvents.push(ev),
+      });
+      expect(res.finalText).toBe("All done");
+
+      const toolStarts = doneEvents.filter((e) => e.type === "tool_start");
+      const toolEnds = doneEvents.filter((e) => e.type === "tool_end");
+      expect(toolStarts.map((e) => (e.type === "tool_start" ? e.callId : ""))).toEqual([
+        "tc-imm-ok",
+        "tc-imm-fail",
+        "tc-dangling-ok",
+      ]);
+      // Exactly 1 tool_end per tool_start (no duplicate for tc-imm-ok!)
+      expect(toolEnds.map((e) => (e.type === "tool_end" ? e.callId : ""))).toEqual([
+        "tc-imm-ok",
+        "tc-imm-fail",
+        "tc-dangling-ok",
+      ]);
+
+      const endImmOk = toolEnds.find((e) => e.type === "tool_end" && e.callId === "tc-imm-ok");
+      expect(endImmOk).toMatchObject({
+        type: "tool_end",
+        callId: "tc-imm-ok",
+        isError: false,
+        durationMs: 0,
+      });
+      if (endImmOk?.type === "tool_end") {
+        expect(endImmOk.output).toContain("hello");
+        expect(endImmOk.output).not.toContain("duplicate");
+      }
+
+      const endImmFail = toolEnds.find((e) => e.type === "tool_end" && e.callId === "tc-imm-fail");
+      expect(endImmFail).toMatchObject({
+        type: "tool_end",
+        callId: "tc-imm-fail",
+        isError: true,
+        durationMs: 0,
+      });
+
+      const endDanglingIdx = doneEvents.findIndex(
+        (e) => e.type === "tool_end" && e.callId === "tc-dangling-ok",
+      );
+      const doneIdx = doneEvents.findIndex((e) => e.type === "done");
+      expect(endDanglingIdx).toBeGreaterThan(-1);
+      expect(doneIdx).toBeGreaterThan(endDanglingIdx);
+      expect(doneEvents[endDanglingIdx]).toMatchObject({
+        type: "tool_end",
+        callId: "tc-dangling-ok",
+        output: "",
+        isError: false,
+      });
+
+      // Error case: dangling tool_call is closed with isError: true before rejection
+      const errEvents: CanonicalTurnEvent[] = [];
+      await expect(
+        adapter.runTurn({
+          runId: "run-tc-err",
+          cwd: dir,
+          prompt: "ERROR_CASE",
+          onEvent: (ev) => errEvents.push(ev),
+        }),
+      ).rejects.toThrow();
+      const errEnd = errEvents.find(
+        (e) => e.type === "tool_end" && e.callId === "tc-dangling-err",
+      );
+      expect(errEnd).toMatchObject({
+        type: "tool_end",
+        callId: "tc-dangling-err",
+        output: "",
+        isError: true,
+      });
+    } finally {
+      await adapter.dispose();
+    }
+  }, 20_000);
 });

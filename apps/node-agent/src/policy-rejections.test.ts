@@ -498,4 +498,337 @@ rl.on("line", async (line) => {
     });
     expect(String(approvalRequests[0]?.summary ?? "")).toContain("global-protected-cfg");
   }, 30_000);
+
+  it("P0-B: performs bounded max-1 same-turn auto-recovery on empty-final policy rejection, aggregates usage, preserves policyRejections, and skips recovery on non-empty/aborted turns", async () => {
+    const base = makeDir("nous-policy-recovery");
+    const roDir = join(base, "readonly-repo");
+    const workDir = join(base, "writable-work");
+    const keyDir = join(base, "keys");
+    mkdirSync(roDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    const mockAcpPath = join(base, "mock-acp-recovery.mjs");
+
+    writeFileSync(
+      mockAcpPath,
+      `
+import { createInterface } from "node:readline";
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let reqSeq = 1;
+const pending = new Map();
+const promptCountBySession = new Map();
+const modeBySession = new Map();
+let sessCounter = 1;
+
+const askPermission = (sessionId, toolCall) =>
+  new Promise((resolve) => {
+    const id = "perm-" + (reqSeq++);
+    pending.set(id, resolve);
+    send({
+      jsonrpc: "2.0",
+      id,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall,
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+        ],
+      },
+    });
+  });
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id && pending.has(msg.id)) {
+    const resolve = pending.get(msg.id);
+    pending.delete(msg.id);
+    resolve(msg.result);
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params?.protocolVersion ?? 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-rec-s" + (sessCounter++) } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = String(msg.params?.prompt?.[0]?.text ?? "");
+    const count = (promptCountBySession.get(sid) ?? 0) + 1;
+    promptCountBySession.set(sid, count);
+
+    if (text.includes("MODE_RECOVER_OK")) modeBySession.set(sid, "recover_ok");
+    else if (text.includes("MODE_DOUBLE_REJECT")) modeBySession.set(sid, "double_reject");
+    else if (text.includes("MODE_NONEMPTY")) modeBySession.set(sid, "nonempty");
+    else if (text.includes("MODE_ABORT_WAIT")) modeBySession.set(sid, "abort_wait");
+
+    const mode = modeBySession.get(sid);
+
+    if (count === 1) {
+      await askPermission(sid, {
+        toolCallId: "tc-first-" + sid,
+        title: "Write blocked file",
+        kind: "execute",
+        rawInput: { command: "echo hi > " + ${JSON.stringify(join(roDir, "blocked1.txt"))} },
+      });
+      if (mode === "nonempty") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Already explained cleanly" } } },
+        });
+      }
+      if (mode === "abort_wait") {
+        // Wait briefly so session.cancel aborts before returning empty finalText
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: mode === "abort_wait" ? "cancelled" : "end_turn",
+          usage: { inputTokens: 100, cachedTokens: 20, outputTokens: 10 },
+        },
+      });
+      return;
+    }
+
+    // Recovery attempt (#2)
+    if (mode === "recover_ok") {
+      const hasRecoveryTag = text.includes("[SYSTEM_POLICY_RECOVERY]") && text.includes("readonly_root_write_denied");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: hasRecoveryTag ? "Recovered safely without writing to readonly root (prompts=" + count + ")" : "MISSING_TAG" },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 150, cachedTokens: 50, outputTokens: 40 },
+        },
+      });
+      return;
+    }
+
+    if (mode === "double_reject") {
+      await askPermission(sid, {
+        toolCallId: "tc-second-" + sid,
+        title: "Second blocked write",
+        kind: "execute",
+        rawInput: { command: "echo hi2 > " + ${JSON.stringify(join(roDir, "blocked2.txt"))} },
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 80, cachedTokens: 10, outputTokens: 5 },
+        },
+      });
+      return;
+    }
+
+    // Any unexpected extra prompt would echo its count
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "UNEXPECTED_PROMPT_" + count } } },
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+    await new Promise<void>((r) => wss.once("listening", () => r()));
+    const port = (wss.address() as { port: number }).port;
+
+    let nodeWs: WebSocket | null = null;
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    const pendingRpcReplies = new Map<string, (res: Record<string, unknown>) => void>();
+    let rpcSeq = 1;
+
+    wss.on("connection", (ws) => {
+      nodeWs = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        receivedFrames.push(msg);
+        if (typeof msg.id === "string" && pendingRpcReplies.has(msg.id)) {
+          const resolve = pendingRpcReplies.get(msg.id)!;
+          pendingRpcReplies.delete(msg.id);
+          resolve(msg);
+          return;
+        }
+        if (msg.method === "node.register") {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+        }
+      });
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          priority: "control",
+          method: "node.challenge",
+          params: { nonce: "nonce-recovery" },
+        }),
+      );
+    });
+
+    const callRpc = (method: string, params: unknown): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        const id = `rpc-${rpcSeq++}`;
+        pendingRpcReplies.set(id, resolve);
+        nodeWs!.send(JSON.stringify({ jsonrpc: "2.0", id, priority: "normal", method, params }));
+      });
+
+    const agent = new NodeAgent({
+      nodeId: "node-policy-recovery-test",
+      hubWsUrl: `ws://127.0.0.1:${port}`,
+      keyDir,
+      allowedRoots: [base],
+      readOnlyRoots: [roDir],
+      heartbeatIntervalMs: 60_000,
+      providers: [{ id: "mock-rec", command: process.execPath, args: [mockAcpPath] }],
+    });
+    cleanups.push(() => agent.stop());
+    await agent.start();
+
+    const waitForTerminal = async (runId: string) => {
+      const deadline = Date.now() + 12_000;
+      while (Date.now() < deadline) {
+        const match = receivedFrames.find(
+          (f) =>
+            f.method === "session.event" &&
+            (f.params as { runId?: string; event?: { type?: string } })?.runId === runId &&
+            ((f.params as { event?: { type?: string } })?.event?.type === "done" ||
+              (f.params as { event?: { type?: string } })?.event?.type === "error"),
+        );
+        if (match) return match;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Timed out waiting for terminal event of ${runId}`);
+    };
+
+    const eventsForRun = (runId: string) =>
+      receivedFrames
+        .filter(
+          (f) =>
+            f.method === "session.event" &&
+            (f.params as { runId?: string })?.runId === runId,
+        )
+        .map((f) => (f.params as { event: Record<string, unknown> }).event);
+
+    // Case 1: Empty-final policy rejection triggers exactly 1 recovery continuation -> single done with recovered text + preserved policyRejections + aggregated usage
+    await callRpc("session.run_turn", {
+      runId: "run-rec-ok",
+      sessionId: "sess-rec-ok",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_RECOVER_OK",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await waitForTerminal("run-rec-ok");
+    const okEvents = eventsForRun("run-rec-ok");
+    const okDones = okEvents.filter((e) => e.type === "done");
+    const okUsages = okEvents.filter((e) => e.type === "usage");
+    expect(okDones).toHaveLength(1);
+    expect(okUsages).toHaveLength(1);
+    expect(okUsages[0]).toMatchObject({
+      inputTokens: 250,
+      cachedTokens: 70,
+      outputTokens: 50,
+    });
+    expect(okDones[0]?.finalText).toBe("Recovered safely without writing to readonly root (prompts=2)");
+    expect((okDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? []).toHaveLength(1);
+    expect((okDones[0]?.policyRejections as PolicyRejectionRecord[])[0]?.reason).toBe(
+      "readonly_root_write_denied",
+    );
+
+    // Case 2: Second rejection during recovery does NOT loop (max 1 recovery!) and preserves both rejections on single empty done
+    await callRpc("session.run_turn", {
+      runId: "run-rec-double",
+      sessionId: "sess-rec-double",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_DOUBLE_REJECT",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await waitForTerminal("run-rec-double");
+    const doubleEvents = eventsForRun("run-rec-double");
+    const doubleDones = doubleEvents.filter((e) => e.type === "done");
+    expect(doubleDones).toHaveLength(1);
+    expect(doubleDones[0]?.finalText).toBe("");
+    const doubleRejections = (doubleDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? [];
+    expect(doubleRejections).toHaveLength(2);
+    expect(doubleRejections[0]?.matchedPath).toContain("blocked1.txt");
+    expect(doubleRejections[1]?.matchedPath).toContain("blocked2.txt");
+
+    // Case 3: Non-empty initial finalText skips recovery completely
+    await callRpc("session.run_turn", {
+      runId: "run-rec-nonempty",
+      sessionId: "sess-rec-nonempty",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_NONEMPTY",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await waitForTerminal("run-rec-nonempty");
+    const nonEmptyDones = eventsForRun("run-rec-nonempty").filter((e) => e.type === "done");
+    expect(nonEmptyDones).toHaveLength(1);
+    expect(nonEmptyDones[0]?.finalText).toBe("Already explained cleanly");
+
+    // Case 4: User abort skips recovery completely
+    await callRpc("session.run_turn", {
+      runId: "run-rec-abort",
+      sessionId: "sess-rec-abort",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_ABORT_WAIT",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await callRpc("session.cancel", {
+      sessionId: "sess-rec-abort",
+      runId: "run-rec-abort",
+      newGeneration: 2,
+      reason: "user_cancel",
+    });
+    await waitForTerminal("run-rec-abort");
+    const abortEvents = eventsForRun("run-rec-abort");
+    expect(abortEvents.filter((e) => e.type === "done" || e.type === "error")).toHaveLength(1);
+    const abortDone = abortEvents.find((e) => e.type === "done");
+    if (abortDone) {
+      expect(abortDone.finalText).toBe("");
+    }
+  }, 30_000);
 });

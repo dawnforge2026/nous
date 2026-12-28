@@ -217,6 +217,7 @@ interface ActiveTurnContext {
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
   toolStartTimes: Map<string, number>;
+  closedToolCallIds: Set<string>;
   toolNamesByCallId: Map<
     string,
     { name?: string; title?: string; toolCategory?: ToolCategory; rawInput?: unknown }
@@ -1780,6 +1781,42 @@ function stopSubagentTranscriptPoller(turn: ActiveTurnContext): void {
   }
 }
 
+/**
+ * Closes any still-open `tool_start` entries when a turn finishes (`done`, `aborted`, or `error`)
+ * so providers that omit a terminal `tool_call_update` frame never leave permanently unmatched
+ * `tool_call` rows in Hub SQLite.
+ */
+function closeDanglingToolCalls(
+  turn: ActiveTurnContext,
+  isError: boolean,
+  now = Date.now(),
+): void {
+  for (const [callId, startMs] of [...turn.toolStartTimes.entries()]) {
+    if (turn.closedToolCallIds.has(callId)) {
+      turn.toolStartTimes.delete(callId);
+      continue;
+    }
+    turn.closedToolCallIds.add(callId);
+    const meta = turn.toolNamesByCallId.get(callId);
+    const subMeta = turn.toolSubagentMetaByCallId.get(callId);
+    turn.toolStartTimes.delete(callId);
+    turn.toolNamesByCallId.delete(callId);
+    turn.toolSubagentMetaByCallId.delete(callId);
+    turn.openClientScheduleTimers.delete(callId);
+    turn.onEvent({
+      type: "tool_end",
+      callId,
+      output: "",
+      isError,
+      durationMs: Math.max(0, now - startMs),
+      toolCategory: meta?.toolCategory ?? "other",
+      ...(subMeta?.isSubagentTool ? { isSubagentTool: true } : {}),
+      ...(subMeta?.subagentId ? { subagentId: subMeta.subagentId } : {}),
+      ...(subMeta?.subagentRole ? { subagentRole: subMeta.subagentRole } : {}),
+    });
+  }
+}
+
 function pollSubagentTranscripts(
   turn: ActiveTurnContext,
   opts?: { subagentId?: string; flushFinal?: boolean },
@@ -3163,6 +3200,7 @@ export class AcpProviderAdapter {
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
         toolStartTimes: new Map(),
+        closedToolCallIds: new Set(),
         toolNamesByCallId: new Map(),
         openClientScheduleTimers: new Map(),
         toolSubagentMetaByCallId: new Map(),
@@ -3432,6 +3470,10 @@ export class AcpProviderAdapter {
         }
 
         const finalText = turnCtx.textChunks.join("");
+        closeDanglingToolCalls(
+          turnCtx,
+          promptRes.stopReason === "cancelled" || Boolean(opts.signal?.aborted),
+        );
         opts.onEvent({
           type: "done",
           finalText,
@@ -3449,6 +3491,7 @@ export class AcpProviderAdapter {
           mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
         };
       } catch (err) {
+        closeDanglingToolCalls(turnCtx, true);
         if (opts.signal?.aborted && turnFailedTransport) {
           const finalText = turnCtx.textChunks.join("");
           return {
@@ -3897,6 +3940,286 @@ export class AcpProviderAdapter {
           turn.onEvent(planEvent);
         };
 
+        const finalizeToolCall = (params: {
+          toolCallId: string;
+          status: "completed" | "failed";
+          now: number;
+          rawOutput?: unknown;
+          content?: unknown;
+          effName?: string;
+          effTitle?: string;
+          effCategory: ToolCategory;
+          effRawInput?: unknown;
+          trackedChildMeta?: { isSubagentTool: boolean; subagentId: string; subagentRole?: string };
+          immediateZeroDuration?: boolean;
+        }) => {
+          const {
+            toolCallId,
+            status,
+            now,
+            rawOutput,
+            content,
+            effName,
+            effTitle,
+            effCategory,
+            effRawInput,
+            trackedChildMeta,
+            immediateZeroDuration,
+          } = params;
+          if (turn.closedToolCallIds.has(toolCallId)) return;
+          turn.closedToolCallIds.add(toolCallId);
+          turn.openClientScheduleTimers.delete(toolCallId);
+          const started = turn.toolStartTimes.get(toolCallId) ?? now;
+          turn.toolStartTimes.delete(toolCallId);
+          turn.toolNamesByCallId.delete(toolCallId);
+          turn.toolSubagentMetaByCallId.delete(toolCallId);
+
+          const durationMs = immediateZeroDuration ? 0 : Math.max(0, now - started);
+          const extractedOutput = extractToolCallUpdateOutput({ rawOutput, content });
+          const formattedOutput = formatToolCallOutputString(extractedOutput);
+          const isSubagentTool = Boolean(trackedChildMeta?.isSubagentTool);
+
+          let resolvedSubagentId = trackedChildMeta?.subagentId;
+          let resolvedSubagentRole =
+            trackedChildMeta?.subagentRole ??
+            (resolvedSubagentId ? turn.subagentsById.get(resolvedSubagentId)?.role : undefined);
+
+          // Update live stats & check for immediate subagent report-back (send_message -> parent)
+          if (isSubagentTool && resolvedSubagentId) {
+            const state = turn.subagentsById.get(resolvedSubagentId);
+            if (state) {
+              const prevHighErr = computeSubagentHighErrorRate(
+                state.stepCount,
+                state.errorCount,
+                state.maxConsecutiveErrors,
+              );
+              state.lastActivityAt = now;
+              state.stepCount += 1;
+              if (status === "failed") {
+                state.errorCount += 1;
+                state.consecutiveErrorCount += 1;
+                if (state.consecutiveErrorCount > state.maxConsecutiveErrors) {
+                  state.maxConsecutiveErrors = state.consecutiveErrorCount;
+                }
+                const grp = classifySubagentErrorGroup(effName ?? effTitle, formattedOutput);
+                const existingGrp = state.errorGroups.get(grp.key);
+                if (existingGrp) {
+                  existingGrp.count += 1;
+                  if (!existingGrp.sampleMessage && grp.sampleMessage) {
+                    existingGrp.sampleMessage = grp.sampleMessage;
+                  }
+                } else {
+                  state.errorGroups.set(grp.key, {
+                    key: grp.key,
+                    ...(grp.toolName ? { toolName: grp.toolName } : {}),
+                    count: 1,
+                    ...(grp.sampleMessage ? { sampleMessage: grp.sampleMessage } : {}),
+                  });
+                }
+              } else {
+                state.successCount += 1;
+                state.consecutiveErrorCount = 0;
+              }
+
+              // Trigger #1: subagent calls `send_message` to report back to parent
+              if (status === "completed" && isSendMessageTool(effName, effTitle)) {
+                const inputRec = tryParseJsonRecord(effRawInput);
+                const recipient = pickNonEmptyString(inputRec, ["Recipient", "recipient", "to"]);
+                const isPeerSubagent = Boolean(recipient && turn.subagentsById.has(recipient));
+                const rawMsgText = pickNonEmptyString(inputRec, ["Message", "message", "content", "text"]);
+                const msgText = rawMsgText ? unwrapJsonQuotedString(rawMsgText).trim() : undefined;
+                if (!isPeerSubagent && msgText) {
+                  pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: true });
+                  const report = extractSubagentReportAndSummary(msgText);
+                  state.reportedBack = true;
+                  if (
+                    report.finalReport &&
+                    state.lastEmittedMessageText !== report.finalReport
+                  ) {
+                    state.lastEmittedMessageText = report.finalReport;
+                    turn.onEvent({
+                      type: "subagent_message",
+                      subagentId: state.subagentId,
+                      text: report.finalReport,
+                      role: "assistant",
+                      isFinalReport: true,
+                      createdAt: now,
+                    });
+                  }
+                  emitSubagentDoneEvent(turn, state, {
+                    status: "completed",
+                    completedAt: now,
+                    ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                    ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                  });
+                }
+              }
+
+              if (!state.doneEmitted) {
+                const nextHighErr = computeSubagentHighErrorRate(
+                  state.stepCount,
+                  state.errorCount,
+                  state.maxConsecutiveErrors,
+                );
+                const hitErrorMilestone =
+                  status === "failed" &&
+                  (state.consecutiveErrorCount === 3 ||
+                    state.consecutiveErrorCount === 5 ||
+                    (!prevHighErr && nextHighErr));
+                emitSubagentProgressIfDue(turn, state, now, hitErrorMilestone);
+              }
+            }
+          }
+
+          // Trigger #2: parent calls `manage_subagents(list | kill | kill_all)`
+          if (!isSubagentTool && status === "completed" && isManageSubagentsTool(effName, effTitle)) {
+            for (const sub of turn.subagentsById.values()) {
+              if (!sub.doneEmitted) {
+                ensureSubagentTranscriptReader(turn, sub);
+              }
+            }
+            pollSubagentTranscripts(turn, { flushFinal: true });
+            const inputRec = tryParseJsonRecord(effRawInput);
+            const action = pickNonEmptyString(inputRec, ["Action", "action"])?.toLowerCase();
+            if (action === "kill" || action === "kill_all") {
+              const targetIds =
+                action === "kill_all"
+                  ? [...turn.subagentsById.keys()]
+                  : (extractStringArrayField(inputRec, [
+                      "ConversationIds",
+                      "conversationIds",
+                      "subagentIds",
+                      "ids",
+                    ]) ?? []);
+              for (const tid of targetIds) {
+                const sub = turn.subagentsById.get(tid);
+                if (!sub || sub.doneEmitted) continue;
+                emitSubagentDoneEvent(turn, sub, {
+                  status: sub.reportedBack ? "completed" : "cancelled",
+                  completedAt: now,
+                });
+              }
+            } else if (action === "list") {
+              const reportedStates = parseManageSubagentsListStates(extractedOutput);
+              for (const item of reportedStates) {
+                const sub = turn.subagentsById.get(item.subagentId);
+                if (!sub || sub.doneEmitted) continue;
+                const report = item.summary ? extractSubagentReportAndSummary(item.summary) : {};
+                emitSubagentDoneEvent(turn, sub, {
+                  status: item.status,
+                  completedAt: sub.lastActivityAt > sub.startedAt ? sub.lastActivityAt : now,
+                  ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                  ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                });
+              }
+            }
+          }
+
+          const spawnMeta = !isSubagentTool
+            ? turn.subagentSpawnByParentCallId.get(toolCallId)
+            : undefined;
+          if (spawnMeta) {
+            const outputMeta = extractSubagentOutputMeta(extractedOutput);
+            const subId =
+              outputMeta.subagentId ??
+              spawnMeta.subagentId ??
+              (!spawnMeta.isAsyncLauncher ? toolCallId : undefined);
+            if (subId) {
+              spawnMeta.subagentId = subId;
+              const unlinkedIdx = turn.unlinkedPendingSpawns.findIndex(
+                (entry) => entry.callId === toolCallId,
+              );
+              if (unlinkedIdx >= 0) {
+                turn.unlinkedPendingSpawns.splice(unlinkedIdx, 1);
+              }
+              resolvedSubagentId = subId;
+              const existing = turn.subagentsById.get(subId);
+              const hadRoleBefore = Boolean(existing?.role);
+              const hadWorkspacesBefore = Boolean(existing?.workspaceUris?.length);
+              const state =
+                existing ??
+                createTrackedSubagentState({
+                  subagentId: subId,
+                  parentCallId: toolCallId,
+                  ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
+                  ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                  ...(spawnMeta.model ? { model: spawnMeta.model } : {}),
+                  ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                  ...(spawnMeta.prompt ? { prompt: spawnMeta.prompt } : {}),
+                  ...(outputMeta.workspaceUris ? { workspaceUris: outputMeta.workspaceUris } : {}),
+                  ...(outputMeta.logAbsoluteUri ? { logAbsoluteUri: outputMeta.logAbsoluteUri } : {}),
+                  startedAt: spawnMeta.startedAt,
+                  isAsyncLauncher: spawnMeta.isAsyncLauncher,
+                });
+              if (existing) {
+                state.parentCallId = state.parentCallId ?? toolCallId;
+                if (spawnMeta.role) state.role = spawnMeta.role;
+                if (spawnMeta.agentType) state.agentType = spawnMeta.agentType;
+                if (spawnMeta.model) state.model = spawnMeta.model;
+                if (spawnMeta.promptPreview) state.promptPreview = spawnMeta.promptPreview;
+                if (spawnMeta.prompt) state.prompt = spawnMeta.prompt;
+                if (outputMeta.workspaceUris && outputMeta.workspaceUris.length > 0) {
+                  state.workspaceUris = [...outputMeta.workspaceUris];
+                }
+                if (outputMeta.logAbsoluteUri) state.logAbsoluteUri = outputMeta.logAbsoluteUri;
+                if (spawnMeta.startedAt < state.startedAt) state.startedAt = spawnMeta.startedAt;
+              }
+              turn.subagentsById.set(subId, state);
+              resolvedSubagentRole = state.role;
+
+              if (
+                !state.spawnEmitted ||
+                (!hadRoleBefore && Boolean(state.role)) ||
+                (!hadWorkspacesBefore && Boolean(state.workspaceUris?.length))
+              ) {
+                emitSubagentSpawnEvent(turn, state);
+              }
+
+              if (!state.doneEmitted) {
+                ensureSubagentTranscriptReader(turn, state);
+              }
+
+              if ((!spawnMeta.isAsyncLauncher || status === "failed") && !state.doneEmitted) {
+                const report = extractSubagentReportAndSummary(extractedOutput);
+                emitSubagentDoneEvent(turn, state, {
+                  status: status === "failed" ? "error" : "completed",
+                  completedAt: now,
+                  ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                  ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                  ...(status === "failed" && formattedOutput && formattedOutput !== "{}"
+                    ? { errorMessage: formattedOutput.slice(0, 2000) }
+                    : {}),
+                });
+              }
+            }
+          }
+
+          const delegationOutputMeta =
+            !isSubagentTool && !spawnMeta
+              ? extractDelegationMetaFromToolOutput(extractedOutput, {
+                  toolName: effName,
+                  toolTitle: effTitle,
+                  toolCategory: effCategory,
+                  currentSessionId: turn.hubSessionId,
+                })
+              : {};
+          turn.onEvent({
+            type: "tool_end",
+            callId: toolCallId,
+            output: formattedOutput,
+            isError: status === "failed",
+            durationMs,
+            toolCategory: effCategory,
+            ...(delegationOutputMeta.delegatedSessionId
+              ? { delegatedSessionId: delegationOutputMeta.delegatedSessionId }
+              : {}),
+            ...(delegationOutputMeta.batchId ? { batchId: delegationOutputMeta.batchId } : {}),
+            ...(isSubagentTool ? { isSubagentTool: true } : {}),
+            ...(resolvedSubagentId ? { subagentId: resolvedSubagentId } : {}),
+            ...(resolvedSubagentRole ? { subagentRole: resolvedSubagentRole } : {}),
+          });
+        };
+
         switch (u.sessionUpdate) {
           case "agent_message_chunk":
             if (u.content.type === "text") {
@@ -4207,9 +4530,27 @@ export class AcpProviderAdapter {
             if (!isSubagentTool) {
               emitFallbackPlanIfApplicable(u.toolCallId, u.name, u.title, u.rawInput);
             }
+            if (u.status === "completed" || u.status === "failed") {
+              finalizeToolCall({
+                toolCallId: u.toolCallId,
+                status: u.status,
+                now,
+                rawOutput: (u as { rawOutput?: unknown }).rawOutput,
+                content: (u as { content?: unknown }).content,
+                effName: u.name ?? undefined,
+                effTitle: u.title ?? undefined,
+                effCategory: toolCategory,
+                effRawInput: u.rawInput,
+                trackedChildMeta: turn.toolSubagentMetaByCallId.get(u.toolCallId),
+                immediateZeroDuration: true,
+              });
+            }
             break;
           }
           case "tool_call_update": {
+            if (turn.closedToolCallIds.has(u.toolCallId)) {
+              break;
+            }
             const now = Date.now();
             const prevMeta = turn.toolNamesByCallId.get(u.toolCallId);
             const effName = u.name ?? prevMeta?.name;
@@ -4312,257 +4653,18 @@ export class AcpProviderAdapter {
               }
             }
             if (u.status === "completed" || u.status === "failed") {
-              turn.openClientScheduleTimers.delete(u.toolCallId);
-              const started = turn.toolStartTimes.get(u.toolCallId) ?? now;
-              const durationMs = Math.max(0, now - started);
-              const extractedOutput = extractToolCallUpdateOutput(
-                u as { rawOutput?: unknown; content?: unknown },
-              );
-              const formattedOutput = formatToolCallOutputString(extractedOutput);
-
-              let resolvedSubagentId = trackedChildMeta?.subagentId;
-              let resolvedSubagentRole =
-                trackedChildMeta?.subagentRole ??
-                (resolvedSubagentId ? turn.subagentsById.get(resolvedSubagentId)?.role : undefined);
-
-              // Update live stats & check for immediate subagent report-back (send_message -> parent)
-              if (isSubagentTool && resolvedSubagentId) {
-                const state = turn.subagentsById.get(resolvedSubagentId);
-                if (state) {
-                  const prevHighErr = computeSubagentHighErrorRate(
-                    state.stepCount,
-                    state.errorCount,
-                    state.maxConsecutiveErrors,
-                  );
-                  state.lastActivityAt = now;
-                  state.stepCount += 1;
-                  if (u.status === "failed") {
-                    state.errorCount += 1;
-                    state.consecutiveErrorCount += 1;
-                    if (state.consecutiveErrorCount > state.maxConsecutiveErrors) {
-                      state.maxConsecutiveErrors = state.consecutiveErrorCount;
-                    }
-                    const grp = classifySubagentErrorGroup(effName ?? effTitle, formattedOutput);
-                    const existingGrp = state.errorGroups.get(grp.key);
-                    if (existingGrp) {
-                      existingGrp.count += 1;
-                      if (!existingGrp.sampleMessage && grp.sampleMessage) {
-                        existingGrp.sampleMessage = grp.sampleMessage;
-                      }
-                    } else {
-                      state.errorGroups.set(grp.key, {
-                        key: grp.key,
-                        ...(grp.toolName ? { toolName: grp.toolName } : {}),
-                        count: 1,
-                        ...(grp.sampleMessage ? { sampleMessage: grp.sampleMessage } : {}),
-                      });
-                    }
-                  } else {
-                    state.successCount += 1;
-                    state.consecutiveErrorCount = 0;
-                  }
-
-                  // Trigger #1: subagent calls `send_message` to report back to parent
-                  if (u.status === "completed" && isSendMessageTool(effName, effTitle)) {
-                    const inputRec = tryParseJsonRecord(effRawInput);
-                    const recipient = pickNonEmptyString(inputRec, ["Recipient", "recipient", "to"]);
-                    const isPeerSubagent = Boolean(recipient && turn.subagentsById.has(recipient));
-                    const rawMsgText = pickNonEmptyString(inputRec, ["Message", "message", "content", "text"]);
-                    const msgText = rawMsgText ? unwrapJsonQuotedString(rawMsgText).trim() : undefined;
-                    if (!isPeerSubagent && msgText) {
-                      // Flush local transcript first so model/usage/thoughts are attached before done
-                      pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: true });
-                      const report = extractSubagentReportAndSummary(msgText);
-                      state.reportedBack = true;
-                      if (
-                        report.finalReport &&
-                        state.lastEmittedMessageText !== report.finalReport
-                      ) {
-                        state.lastEmittedMessageText = report.finalReport;
-                        turn.onEvent({
-                          type: "subagent_message",
-                          subagentId: state.subagentId,
-                          text: report.finalReport,
-                          role: "assistant",
-                          isFinalReport: true,
-                          createdAt: now,
-                        });
-                      }
-                      emitSubagentDoneEvent(turn, state, {
-                        status: "completed",
-                        completedAt: now,
-                        ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
-                        ...(report.finalReport ? { finalReport: report.finalReport } : {}),
-                      });
-                    }
-                  }
-
-                  if (!state.doneEmitted) {
-                    const nextHighErr = computeSubagentHighErrorRate(
-                      state.stepCount,
-                      state.errorCount,
-                      state.maxConsecutiveErrors,
-                    );
-                    const hitErrorMilestone =
-                      u.status === "failed" &&
-                      (state.consecutiveErrorCount === 3 ||
-                        state.consecutiveErrorCount === 5 ||
-                        (!prevHighErr && nextHighErr));
-                    emitSubagentProgressIfDue(turn, state, now, hitErrorMilestone);
-                  }
-                }
-              }
-
-              // Trigger #2: parent calls `manage_subagents(list | kill | kill_all)`
-              if (!isSubagentTool && u.status === "completed" && isManageSubagentsTool(effName, effTitle)) {
-                for (const sub of turn.subagentsById.values()) {
-                  if (!sub.doneEmitted) {
-                    ensureSubagentTranscriptReader(turn, sub);
-                  }
-                }
-                pollSubagentTranscripts(turn, { flushFinal: true });
-                const inputRec = tryParseJsonRecord(effRawInput);
-                const action = pickNonEmptyString(inputRec, ["Action", "action"])?.toLowerCase();
-                if (action === "kill" || action === "kill_all") {
-                  const targetIds =
-                    action === "kill_all"
-                      ? [...turn.subagentsById.keys()]
-                      : (extractStringArrayField(inputRec, [
-                          "ConversationIds",
-                          "conversationIds",
-                          "subagentIds",
-                          "ids",
-                        ]) ?? []);
-                  for (const tid of targetIds) {
-                    const sub = turn.subagentsById.get(tid);
-                    if (!sub || sub.doneEmitted) continue;
-                    emitSubagentDoneEvent(turn, sub, {
-                      status: sub.reportedBack ? "completed" : "cancelled",
-                      completedAt: now,
-                    });
-                  }
-                } else if (action === "list") {
-                  const reportedStates = parseManageSubagentsListStates(extractedOutput);
-                  for (const item of reportedStates) {
-                    const sub = turn.subagentsById.get(item.subagentId);
-                    if (!sub || sub.doneEmitted) continue;
-                    const report = item.summary ? extractSubagentReportAndSummary(item.summary) : {};
-                    emitSubagentDoneEvent(turn, sub, {
-                      status: item.status,
-                      completedAt: sub.lastActivityAt > sub.startedAt ? sub.lastActivityAt : now,
-                      ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
-                      ...(report.finalReport ? { finalReport: report.finalReport } : {}),
-                    });
-                  }
-                }
-              }
-
-              const spawnMeta = !isSubagentTool
-                ? turn.subagentSpawnByParentCallId.get(u.toolCallId)
-                : undefined;
-              if (spawnMeta) {
-                const outputMeta = extractSubagentOutputMeta(extractedOutput);
-                const subId =
-                  outputMeta.subagentId ??
-                  spawnMeta.subagentId ??
-                  (!spawnMeta.isAsyncLauncher ? u.toolCallId : undefined);
-                if (subId) {
-                  spawnMeta.subagentId = subId;
-                  // Remove from FIFO unlinked queue once explicitly linked
-                  const unlinkedIdx = turn.unlinkedPendingSpawns.findIndex(
-                    (entry) => entry.callId === u.toolCallId,
-                  );
-                  if (unlinkedIdx >= 0) {
-                    turn.unlinkedPendingSpawns.splice(unlinkedIdx, 1);
-                  }
-                  resolvedSubagentId = subId;
-                  const existing = turn.subagentsById.get(subId);
-                  const hadRoleBefore = Boolean(existing?.role);
-                  const hadWorkspacesBefore = Boolean(existing?.workspaceUris?.length);
-                  const state =
-                    existing ??
-                    createTrackedSubagentState({
-                      subagentId: subId,
-                      parentCallId: u.toolCallId,
-                      ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
-                      ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
-                      ...(spawnMeta.model ? { model: spawnMeta.model } : {}),
-                      ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
-                      ...(spawnMeta.prompt ? { prompt: spawnMeta.prompt } : {}),
-                      ...(outputMeta.workspaceUris ? { workspaceUris: outputMeta.workspaceUris } : {}),
-                      ...(outputMeta.logAbsoluteUri ? { logAbsoluteUri: outputMeta.logAbsoluteUri } : {}),
-                      startedAt: spawnMeta.startedAt,
-                      isAsyncLauncher: spawnMeta.isAsyncLauncher,
-                    });
-                  if (existing) {
-                    state.parentCallId = state.parentCallId ?? u.toolCallId;
-                    if (spawnMeta.role) state.role = spawnMeta.role;
-                    if (spawnMeta.agentType) state.agentType = spawnMeta.agentType;
-                    if (spawnMeta.model) state.model = spawnMeta.model;
-                    if (spawnMeta.promptPreview) state.promptPreview = spawnMeta.promptPreview;
-                    if (spawnMeta.prompt) state.prompt = spawnMeta.prompt;
-                    if (outputMeta.workspaceUris && outputMeta.workspaceUris.length > 0) {
-                      state.workspaceUris = [...outputMeta.workspaceUris];
-                    }
-                    if (outputMeta.logAbsoluteUri) state.logAbsoluteUri = outputMeta.logAbsoluteUri;
-                    if (spawnMeta.startedAt < state.startedAt) state.startedAt = spawnMeta.startedAt;
-                  }
-                  turn.subagentsById.set(subId, state);
-                  resolvedSubagentRole = state.role;
-
-                  // Emit subagent_spawn on first discovery OR when spawn output newly enriches role/workspaceUris
-                  if (
-                    !state.spawnEmitted ||
-                    (!hadRoleBefore && Boolean(state.role)) ||
-                    (!hadWorkspacesBefore && Boolean(state.workspaceUris?.length))
-                  ) {
-                    emitSubagentSpawnEvent(turn, state);
-                  }
-
-                  // Start local incremental transcript tailer (explicit or derived AGY URI)
-                  if (!state.doneEmitted) {
-                    ensureSubagentTranscriptReader(turn, state);
-                  }
-
-                  // Trigger #3: synchronous subagent tools (e.g. Claude Agent/Task) or failed launches finalize immediately
-                  if ((!spawnMeta.isAsyncLauncher || u.status === "failed") && !state.doneEmitted) {
-                    const report = extractSubagentReportAndSummary(extractedOutput);
-                    emitSubagentDoneEvent(turn, state, {
-                      status: u.status === "failed" ? "error" : "completed",
-                      completedAt: now,
-                      ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
-                      ...(report.finalReport ? { finalReport: report.finalReport } : {}),
-                      ...(u.status === "failed" && formattedOutput && formattedOutput !== "{}"
-                        ? { errorMessage: formattedOutput.slice(0, 2000) }
-                        : {}),
-                    });
-                  }
-                }
-              }
-
-              const delegationOutputMeta =
-                !isSubagentTool && !spawnMeta
-                  ? extractDelegationMetaFromToolOutput(extractedOutput, {
-                      toolName: effName,
-                      toolTitle: effTitle,
-                      toolCategory: effCategory,
-                      currentSessionId: turn.hubSessionId,
-                    })
-                  : {};
-              turn.onEvent({
-                type: "tool_end",
-                callId: u.toolCallId,
-                output: formattedOutput,
-                isError: u.status === "failed",
-                durationMs,
-                toolCategory: effCategory,
-                ...(delegationOutputMeta.delegatedSessionId
-                  ? { delegatedSessionId: delegationOutputMeta.delegatedSessionId }
-                  : {}),
-                ...(delegationOutputMeta.batchId ? { batchId: delegationOutputMeta.batchId } : {}),
-                ...(isSubagentTool ? { isSubagentTool: true } : {}),
-                ...(resolvedSubagentId ? { subagentId: resolvedSubagentId } : {}),
-                ...(resolvedSubagentRole ? { subagentRole: resolvedSubagentRole } : {}),
+              finalizeToolCall({
+                toolCallId: u.toolCallId,
+                status: u.status,
+                now,
+                rawOutput: (u as { rawOutput?: unknown }).rawOutput,
+                content: (u as { content?: unknown }).content,
+                effName: effName ?? undefined,
+                effTitle: effTitle ?? undefined,
+                effCategory,
+                effRawInput,
+                trackedChildMeta,
+                immediateZeroDuration: false,
               });
             }
             break;

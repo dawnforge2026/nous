@@ -954,6 +954,7 @@ const READ_ONLY_GIT_SUBCMDS = new Set([
   "show",
   "rev-parse",
   "ls-files",
+  "ls-remote",
   "ls-tree",
   "cat-file",
   "blame",
@@ -1205,51 +1206,147 @@ function isGitTagReadOnly(subArgs: readonly string[]): boolean {
   return hasExplicitReadMode || positional.length === 0;
 }
 
-function isGitBranchReadOnly(subArgs: readonly string[]): boolean {
-  const mutatingBranchFlags = new Set([
-    "-d",
-    "-D",
-    "--delete",
-    "-m",
-    "-M",
-    "--move",
-    "-c",
-    "-C",
-    "--copy",
+function isGitFetchReadOnly(subArgs: readonly string[]): boolean {
+  let dryRunActive = false;
+  const forbiddenFlags = new Set([
+    "--write-fetch-head",
+    "-a",
+    "--append",
+    "-k",
+    "--keep",
+    "-u",
+    "--update-head-ok",
+    "-p",
+    "--prune",
+    "-P",
+    "--prune-tags",
     "-f",
     "--force",
-    "-u",
+    "--atomic",
+    "--set-upstream",
+    "--write-commit-graph",
+    "--auto-maintenance",
+    "--auto-gc",
+  ]);
+  for (const a of subArgs) {
+    if (a === "--") break;
+    if (a === "--dry-run") {
+      dryRunActive = true;
+      continue;
+    }
+    if (a === "--no-dry-run") {
+      dryRunActive = false;
+      continue;
+    }
+    if (forbiddenFlags.has(a)) {
+      return false;
+    }
+    if (a.startsWith("-") && !a.startsWith("--") && a.length > 1) {
+      const shortBody = a.slice(1);
+      if (/[akupPf]/.test(shortBody)) {
+        return false;
+      }
+    }
+  }
+  return dryRunActive;
+}
+
+function isGitRemoteReadOnly(subArgs: readonly string[]): boolean {
+  let i = 0;
+  while (i < subArgs.length) {
+    const a = subArgs[i]!;
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (a === "-v" || a === "--verbose") {
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      return false;
+    }
+    break;
+  }
+  const remoteAction = (subArgs[i] ?? "").toLowerCase();
+  if (!remoteAction) return true;
+  return remoteAction === "show" || remoteAction === "get-url";
+}
+
+function isGitBranchReadOnly(subArgs: readonly string[]): boolean {
+  const mutatingLongFlags = new Set([
+    "--delete",
+    "--move",
+    "--copy",
+    "--force",
     "--set-upstream-to",
     "--unset-upstream",
     "--edit-description",
+    "--create-reflog",
+    "--track",
+    "--no-track",
+    "--recurse-submodules",
   ]);
-  const hasMutFlag = subArgs.some(
-    (a) => mutatingBranchFlags.has(a) || a.startsWith("--set-upstream-to="),
-  );
-  if (hasMutFlag) return false;
-  const hasListOnlyFlag = subArgs.some((a) =>
-    [
-      "-a",
-      "--all",
-      "-r",
-      "--remotes",
-      "-l",
-      "--list",
-      "--show-current",
-      "-v",
-      "-vv",
-      "--contains",
-      "--no-contains",
-      "--merged",
-      "--no-merged",
-      "--points-at",
-    ].includes(a),
-  );
-  const positional = collectNonFlagArgs(
-    [...subArgs],
-    new Set(["--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"]),
-  );
-  return hasListOnlyFlag || positional.length === 0;
+  const valueTakingFlags = new Set([
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--sort",
+    "--format",
+    "--column",
+    "--color",
+    "--abbrev",
+  ]);
+  let hasExplicitListFlag = false;
+  let afterDoubleDash = false;
+  const positional: string[] = [];
+
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i]!;
+    if (!afterDoubleDash) {
+      if (a === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (a.startsWith("--")) {
+        if (
+          mutatingLongFlags.has(a) ||
+          a.startsWith("--set-upstream-to=") ||
+          a.startsWith("--track=")
+        ) {
+          return false;
+        }
+        if (a === "--list") {
+          hasExplicitListFlag = true;
+          continue;
+        }
+        if (valueTakingFlags.has(a)) {
+          if (i + 1 < subArgs.length && !subArgs[i + 1]!.startsWith("-")) {
+            i++;
+          }
+          continue;
+        }
+        continue;
+      }
+      if (a.startsWith("-") && a.length > 1) {
+        const shortBody = a.slice(1);
+        if (/[dDmMcCfut]/.test(shortBody)) {
+          return false;
+        }
+        if (!/^[arlvqi]+$/.test(shortBody)) {
+          return false;
+        }
+        if (shortBody.includes("l")) {
+          hasExplicitListFlag = true;
+        }
+        continue;
+      }
+    }
+    positional.push(a);
+  }
+  return hasExplicitListFlag || positional.length === 0;
 }
 
 function isGitConfigReadOnly(subArgs: readonly string[]): boolean {
@@ -1268,6 +1365,19 @@ function isGitConfigReadOnly(subArgs: readonly string[]): boolean {
   if (subArgs.some((a) => mutatingCfgFlags.has(a))) {
     return false;
   }
+  const firstSub = (subArgs[0] ?? "").toLowerCase();
+  if (firstSub === "get" || firstSub === "list") {
+    return true;
+  }
+  if (
+    firstSub === "set" ||
+    firstSub === "unset" ||
+    firstSub === "rename-section" ||
+    firstSub === "remove-section" ||
+    firstSub === "edit"
+  ) {
+    return false;
+  }
   return subArgs.some((a) =>
     [
       "--get",
@@ -1276,8 +1386,6 @@ function isGitConfigReadOnly(subArgs: readonly string[]): boolean {
       "--get-urlmatch",
       "--list",
       "-l",
-      "--show-origin",
-      "--show-scope",
     ].includes(a),
   );
 }
@@ -1322,19 +1430,38 @@ function collectNonFlagArgs(
   return out;
 }
 
+const OPAQUE_INTERPRETER_VERBS = new Set([
+  "python",
+  "python3",
+  "python2",
+  "py",
+  "node",
+  "deno",
+  "bun",
+  "ruby",
+  "php",
+  "lua",
+  "eval",
+]);
+
 function evaluateReadOnlyShellCommand(
   command: string,
   initialCwd: string | undefined,
   readOnlyRoots: readonly string[],
   opts: AllowedRootsCheckOptions = {},
   depth = 0,
+  initialEnvVars: ReadonlyMap<string, string> = new Map(),
 ): ReadOnlyGuardVerdict {
   if (depth > 3) return { blocked: false };
   const platform = opts.platform ?? process.platform;
   let effectiveCwd = initialCwd;
+  const cwdStack: Array<string | undefined> = [];
+  const envVars = new Map<string, string>(initialEnvVars);
 
   const checkTarget = (rawTarget: string, detail: string): ReadOnlyGuardVerdict | null => {
-    const resolved = resolveMaybeRelative(rawTarget, effectiveCwd, platform);
+    const expanded = expandKnownEnvVars(rawTarget.trim(), envVars);
+    if (!expanded || expanded.includes(CMDSUB_PLACEHOLDER)) return null;
+    const resolved = resolveMaybeRelative(expanded, effectiveCwd, platform);
     const matchedRoot = matchReadOnlyRoot(resolved, readOnlyRoots, opts);
     if (matchedRoot) {
       return {
@@ -1389,10 +1516,17 @@ function evaluateReadOnlyShellCommand(
       if (redir.includes("$(") || redir.includes("`")) {
         const subInfo = extractCommandSubstitutions(redir);
         for (const sub of subInfo.substitutions) {
-          const inner = evaluateReadOnlyShellCommand(sub, effectiveCwd, readOnlyRoots, opts, depth + 1);
+          const inner = evaluateReadOnlyShellCommand(
+            sub,
+            effectiveCwd,
+            readOnlyRoots,
+            opts,
+            depth + 1,
+            envVars,
+          );
           if (inner.blocked) return inner;
           const opaqueTargets: string[] = [];
-          extractOpaquePathCandidatesFromText(sub, effectiveCwd, new Map(), opaqueTargets);
+          extractOpaquePathCandidatesFromText(sub, effectiveCwd, envVars, opaqueTargets);
           for (const t of opaqueTargets) {
             const hit = checkTarget(t, `shell redirection via command substitution to readOnlyRoot: > ${redir}`);
             if (hit) return hit;
@@ -1404,7 +1538,7 @@ function evaluateReadOnlyShellCommand(
       }
     }
 
-    // Recurse into parenthesized subshells `( ... )` (including `! (...)`) with isolated cwd scope
+    // Recurse into parenthesized subshells `( ... )` (including `! (...)`) with isolated cwd & env scope
     const subshellBody = unwrapBalancedSubshell(strippedSegment);
     if (subshellBody !== null) {
       const inner = evaluateReadOnlyShellCommand(
@@ -1413,6 +1547,7 @@ function evaluateReadOnlyShellCommand(
         readOnlyRoots,
         opts,
         depth + 1,
+        envVars,
       );
       if (inner.blocked) return inner;
       continue;
@@ -1427,41 +1562,81 @@ function evaluateReadOnlyShellCommand(
         readOnlyRoots,
         opts,
         depth + 1,
+        envVars,
       );
       if (inner.blocked) return inner;
     }
 
     const rawTokens = tokenizeShellSegment(sanitizedSegment);
+    const leadingAssigns: Array<[string, string]> = [];
+    for (const tok of rawTokens) {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
+      if (m) {
+        leadingAssigns.push([m[1]!, m[2]!]);
+      } else {
+        break;
+      }
+    }
     const tokens = stripLeadingEnvAndWrappers(rawTokens);
     if (tokens.length === 0) {
+      for (const [k, v] of leadingAssigns) {
+        if (!v.includes(CMDSUB_PLACEHOLDER)) {
+          envVars.set(k, expandKnownEnvVars(v, envVars));
+        }
+      }
       continue;
     }
 
     const verb = normalizeCommandBasename(tokens[0]!);
     const args = tokens.slice(1);
 
-    // Handle `... | xargs <mutating-cmd>` where upstream piped paths into xargs
-    if (verb === "xargs" && !isXargsInvocationStrictlyReadOnly(args)) {
-      const candidatePaths: string[] = [];
-      for (const upSeg of pipelineUpstreamSegments) {
-        extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, new Map(), candidatePaths);
-      }
-      extractOpaquePathCandidatesFromText(seg, effectiveCwd, new Map(), candidatePaths);
-      for (const p of candidatePaths) {
-        const hit = checkTarget(p, `xargs target "${p}" inside readOnlyRoot`);
-        if (hit) return hit;
+    if (verb === "export" || verb === "local" || verb === "readonly") {
+      for (const a of args) {
+        const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(a);
+        if (m && !m[2]!.includes(CMDSUB_PLACEHOLDER)) {
+          envVars.set(m[1]!, expandKnownEnvVars(m[2]!, envVars));
+        }
       }
       continue;
     }
 
-    // Track `cd` / `pushd` directory transitions across chained commands
+    // Handle `... | xargs <mutating-cmd>` where upstream piped paths into xargs
+    if (verb === "xargs") {
+      if (!isXargsInvocationStrictlyReadOnly(args)) {
+        const candidatePaths: string[] = [];
+        for (const upSeg of pipelineUpstreamSegments) {
+          extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, envVars, candidatePaths);
+        }
+        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, candidatePaths);
+        for (const p of candidatePaths) {
+          const hit = checkTarget(p, `xargs target "${p}" inside readOnlyRoot`);
+          if (hit) return hit;
+        }
+      }
+      continue;
+    }
+
+    // Track `cd` / `pushd` / `popd` directory transitions per clause
     if (verb === "cd" || verb === "pushd") {
+      if (verb === "pushd") cwdStack.push(effectiveCwd);
       const dirArg = args.find((a) => !a.startsWith("-"));
       if (dirArg) {
-        effectiveCwd = resolveMaybeRelative(dirArg, effectiveCwd, platform);
+        const expandedDir = expandKnownEnvVars(dirArg, envVars);
+        effectiveCwd = expandedDir.includes(CMDSUB_PLACEHOLDER)
+          ? undefined
+          : resolveMaybeRelative(expandedDir, effectiveCwd, platform);
       } else {
         effectiveCwd = undefined;
       }
+      continue;
+    }
+    if (verb === "popd") {
+      effectiveCwd = cwdStack.length > 0 ? cwdStack.pop() : undefined;
+      continue;
+    }
+
+    // Strictly read-only shell commands never mutate readOnlyRoots on their own
+    if (STRICT_READ_ONLY_SHELL_VERBS.has(verb)) {
       continue;
     }
 
@@ -1476,21 +1651,40 @@ function evaluateReadOnlyShellCommand(
       verb === "powershell" ||
       verb === "cmd"
     ) {
+      let foundInlineScript = false;
       for (let i = 0; i < args.length; i++) {
         const a = args[i]!.toLowerCase();
         if (
           (a === "-c" || a === "-lc" || a === "/c" || a === "-command") &&
-          args[i + 1]
+          args[i + 1] !== undefined
         ) {
+          foundInlineScript = true;
           const inner = evaluateReadOnlyShellCommand(
             args[i + 1]!,
             effectiveCwd,
             readOnlyRoots,
             opts,
             depth + 1,
+            envVars,
           );
           if (inner.blocked) return inner;
+          break;
         }
+      }
+      if (foundInlineScript) {
+        continue;
+      }
+      // Executing a script file or piped stdin (`echo ... | sh`) -> fail-closed
+      const hitCwd = checkCwd(`${verb} script execution inside readOnlyRoot`);
+      if (hitCwd) return hitCwd;
+      const opaquePaths: string[] = [];
+      for (const upSeg of pipelineUpstreamSegments) {
+        extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, envVars, opaquePaths);
+      }
+      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, opaquePaths);
+      for (const p of opaquePaths) {
+        const hit = checkTarget(p, `${verb} script execution referencing readOnlyRoot "${p}"`);
+        if (hit) return hit;
       }
       continue;
     }
@@ -1503,36 +1697,50 @@ function evaluateReadOnlyShellCommand(
       while (idx < args.length) {
         const a = args[idx]!;
         if (a === "-C" && args[idx + 1]) {
-          gitWorkDir = resolveMaybeRelative(args[idx + 1]!, gitWorkDir ?? effectiveCwd, platform);
+          const val = expandKnownEnvVars(args[idx + 1]!, envVars);
+          gitWorkDir = resolveMaybeRelative(val, gitWorkDir ?? effectiveCwd, platform);
           idx += 2;
           continue;
         }
         if (a.startsWith("-C") && a.length > 2) {
-          gitWorkDir = resolveMaybeRelative(a.slice(2), gitWorkDir ?? effectiveCwd, platform);
+          const val = expandKnownEnvVars(a.slice(2), envVars);
+          gitWorkDir = resolveMaybeRelative(val, gitWorkDir ?? effectiveCwd, platform);
           idx++;
           continue;
         }
         if (a === "--work-tree" && args[idx + 1]) {
-          gitWorkDir = resolveMaybeRelative(args[idx + 1]!, effectiveCwd, platform);
+          const val = expandKnownEnvVars(args[idx + 1]!, envVars);
+          gitWorkDir = resolveMaybeRelative(val, effectiveCwd, platform);
           idx += 2;
           continue;
         }
         if (a.startsWith("--work-tree=")) {
-          gitWorkDir = resolveMaybeRelative(a.slice("--work-tree=".length), effectiveCwd, platform);
+          const val = expandKnownEnvVars(a.slice("--work-tree=".length), envVars);
+          gitWorkDir = resolveMaybeRelative(val, effectiveCwd, platform);
           idx++;
           continue;
         }
         if (a === "--git-dir" && args[idx + 1]) {
-          explicitGitDir = resolveMaybeRelative(args[idx + 1]!, effectiveCwd, platform);
+          const val = expandKnownEnvVars(args[idx + 1]!, envVars);
+          explicitGitDir = resolveMaybeRelative(val, effectiveCwd, platform);
           idx += 2;
           continue;
         }
         if (a.startsWith("--git-dir=")) {
-          explicitGitDir = resolveMaybeRelative(a.slice("--git-dir=".length), effectiveCwd, platform);
+          const val = expandKnownEnvVars(a.slice("--git-dir=".length), envVars);
+          explicitGitDir = resolveMaybeRelative(val, effectiveCwd, platform);
           idx++;
           continue;
         }
-        if ((a === "-c" || a === "--namespace" || a === "--super-prefix" || a === "--config-env") && args[idx + 1]) {
+        if (
+          (a === "-c" ||
+            a === "--namespace" ||
+            a === "--super-prefix" ||
+            a === "--config-env" ||
+            a === "--exec-path" ||
+            a === "--attr-source") &&
+          args[idx + 1]
+        ) {
           idx += 2;
           continue;
         }
@@ -1565,6 +1773,14 @@ function evaluateReadOnlyShellCommand(
         }
         return null;
       };
+
+      if (subcmd === "fetch") {
+        if (!isGitFetchReadOnly(subArgs)) {
+          const hit = checkGitDirs("git fetch in readOnlyRoot");
+          if (hit) return hit;
+        }
+        continue;
+      }
 
       if (subcmd === "clone") {
         // `git clone <src> [dst]` mutates only `dst` (or basename in cwd)
@@ -1626,19 +1842,22 @@ function evaluateReadOnlyShellCommand(
       }
 
       if (subcmd === "remote") {
-        const remoteAction = (subArgs[0] ?? "").toLowerCase();
-        if (!remoteAction || remoteAction === "-v" || remoteAction === "--verbose" || remoteAction === "show" || remoteAction === "get-url") {
-          continue;
+        if (!isGitRemoteReadOnly(subArgs)) {
+          const hit = checkGitDirs("git remote mutation in readOnlyRoot");
+          if (hit) return hit;
         }
-        const hit = checkGitDirs(`git remote ${remoteAction} in readOnlyRoot`);
-        if (hit) return hit;
         continue;
       }
 
       if (MUTATING_GIT_SUBCMDS.has(subcmd)) {
         const hit = checkGitDirs(`git ${subcmd} in readOnlyRoot`);
         if (hit) return hit;
+        continue;
       }
+
+      // Unknown git subcommand / alias -> fail-closed
+      const unknownHit = checkGitDirs(`git ${subcmd} in readOnlyRoot`);
+      if (unknownHit) return unknownHit;
       continue;
     }
 
@@ -1824,6 +2043,37 @@ function evaluateReadOnlyShellCommand(
           const hit = checkTarget(f, `perl -i target "${f}" inside readOnlyRoot`);
           if (hit) return hit;
         }
+        continue;
+      }
+      const hitCwd = checkCwd("perl script execution inside readOnlyRoot");
+      if (hitCwd) return hitCwd;
+      const perlTargets: string[] = [];
+      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, perlTargets);
+      for (const p of perlTargets) {
+        const hit = checkTarget(p, `perl target "${p}" inside readOnlyRoot`);
+        if (hit) return hit;
+      }
+      continue;
+    }
+
+    if (verb === "awk" || verb === "gawk" || verb === "mawk") {
+      if (!isAwkReadOnly(args)) {
+        const hitCwd = checkCwd(`${verb} mutation inside readOnlyRoot`);
+        if (hitCwd) return hitCwd;
+        const awkTargets: string[] = [];
+        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, awkTargets);
+        for (const p of awkTargets) {
+          const hit = checkTarget(p, `${verb} target "${p}" inside readOnlyRoot`);
+          if (hit) return hit;
+        }
+      }
+      continue;
+    }
+
+    if (verb === "sort") {
+      for (const t of extractSortOutputTargets(args)) {
+        const hit = checkTarget(t, `sort -o target "${t}" inside readOnlyRoot`);
+        if (hit) return hit;
       }
       continue;
     }
@@ -1880,6 +2130,29 @@ function evaluateReadOnlyShellCommand(
           const hit = checkTarget(r, `find -delete target "${r}" inside readOnlyRoot`);
           if (hit) return hit;
         }
+        continue;
+      }
+      const hasFindMutOrExec = args.some((a) =>
+        [
+          "-exec",
+          "-execdir",
+          "-ok",
+          "-okdir",
+          "-fls",
+          "-fprint",
+          "-fprint0",
+          "-fprintf",
+        ].includes(a),
+      );
+      if (hasFindMutOrExec) {
+        const hitCwd = checkCwd("find -exec/-fprint inside readOnlyRoot");
+        if (hitCwd) return hitCwd;
+        const findTargets: string[] = [];
+        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, findTargets);
+        for (const p of findTargets) {
+          const hit = checkTarget(p, `find -exec/-fprint target "${p}" inside readOnlyRoot`);
+          if (hit) return hit;
+        }
       }
       continue;
     }
@@ -1918,6 +2191,21 @@ function evaluateReadOnlyShellCommand(
       }
       for (const p of operands) {
         const hit = checkTarget(p, `${verb} target "${p}" inside readOnlyRoot`);
+        if (hit) return hit;
+      }
+      continue;
+    }
+
+    // Fail-closed on inline script interpreters (`python3 -c`, `node -e`, `ruby -e`, `eval`, etc.)
+    // scoped strictly to this clause's `effectiveCwd` and path literals so earlier read-only clauses
+    // touching a readOnlyRoot never bleed into an unrelated write outside readOnlyRoots.
+    if (OPAQUE_INTERPRETER_VERBS.has(verb)) {
+      const hitCwd = checkCwd(`${verb} execution inside readOnlyRoot`);
+      if (hitCwd) return hitCwd;
+      const opaquePaths: string[] = [];
+      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, opaquePaths);
+      for (const p of opaquePaths) {
+        const hit = checkTarget(p, `${verb} referencing readOnlyRoot "${p}"`);
         if (hit) return hit;
       }
       continue;
@@ -2582,6 +2870,11 @@ function collectMutatingShellPathCandidatesInner(
         }
       };
 
+      if (subcmd === "fetch") {
+        if (!isGitFetchReadOnly(subArgs)) pushGitDirs();
+        continue;
+      }
+
       if (subcmd === "clone") {
         hadNonReadOnly = true;
         const positional = collectNonFlagArgs(
@@ -2630,17 +2923,7 @@ function collectMutatingShellPathCandidatesInner(
       }
 
       if (subcmd === "remote") {
-        const remoteAction = (subArgs[0] ?? "").toLowerCase();
-        if (
-          !remoteAction ||
-          remoteAction === "-v" ||
-          remoteAction === "--verbose" ||
-          remoteAction === "show" ||
-          remoteAction === "get-url"
-        ) {
-          continue;
-        }
-        pushGitDirs();
+        if (!isGitRemoteReadOnly(subArgs)) pushGitDirs();
         continue;
       }
 

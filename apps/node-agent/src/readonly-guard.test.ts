@@ -435,4 +435,100 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
     });
     expect((cloneRes.error as { message: string }).message).toContain("READONLY_ROOT_FORBIDDEN");
   }, 20_000);
+
+  it("P0-B: allows read-only git ls-remote, git fetch --dry-run, branch/remote/config queries, and clause-scoped compound scripts while hard-denying mutations", () => {
+    const base = makeDir("nous-ro-p0b");
+    const roRepo = join(base, "ro-repo");
+    const scratch = join(base, "scratch");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const readOnlyRoots = [roRepo];
+
+    const allowedCases: Array<{ cwd: string; command: string }> = [
+      // Read-only git queries
+      { cwd: roRepo, command: "git ls-remote origin" },
+      { cwd: scratch, command: `git -C ${roRepo} ls-remote --heads origin` },
+      { cwd: roRepo, command: "git fetch --dry-run" },
+      { cwd: scratch, command: `git -C ${roRepo} fetch origin --dry-run` },
+      { cwd: roRepo, command: "git branch -a" },
+      { cwd: roRepo, command: "git branch -r" },
+      { cwd: roRepo, command: "git branch -av" },
+      { cwd: roRepo, command: "git branch --show-current" },
+      { cwd: roRepo, command: "git branch --list 'feat/*'" },
+      { cwd: roRepo, command: "git branch --contains HEAD" },
+      { cwd: roRepo, command: "git branch --merged main" },
+      { cwd: roRepo, command: "git remote -v" },
+      { cwd: roRepo, command: "git remote show origin" },
+      { cwd: roRepo, command: "git remote get-url origin" },
+      { cwd: roRepo, command: "git config --get user.name" },
+      { cwd: roRepo, command: "git config --get-all core.bare" },
+      { cwd: roRepo, command: "git config --list" },
+      { cwd: roRepo, command: "git config -l" },
+      // Compound scripts: read-only inspection of roRepo + write strictly outside roRepo
+      { cwd: scratch, command: `git -C ${roRepo} status && echo ok > ${join(scratch, "out.txt")}` },
+      { cwd: scratch, command: `git -C ${roRepo} fetch origin --dry-run && echo ok > ${join(scratch, "fetch.txt")}` },
+      { cwd: scratch, command: `cd ${roRepo} && git status && cd ${scratch} && echo ok > out.txt` },
+      { cwd: scratch, command: `(cd ${roRepo} && git log -1) && echo ok > out.txt` },
+      { cwd: scratch, command: `pushd ${roRepo} && git status && popd && echo ok > out.txt` },
+      { cwd: scratch, command: `git -C ${roRepo} diff | tee ${join(scratch, "diff.patch")}` },
+      {
+        cwd: scratch,
+        command: `cat ${join(roRepo, "README.md")} | python3 -c "import sys; open('${join(scratch, "copy.txt")}','w').write(sys.stdin.read())"`,
+      },
+      {
+        cwd: scratch,
+        command: `git -C ${roRepo} log -1 && python3 -c "open('${join(scratch, "report.txt")}','w').write('ok')"`,
+      },
+    ];
+    for (const tc of allowedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict.action, `expected allowed: ${tc.command}`).toBe("allow");
+    }
+
+    const blockedCases: Array<{ cwd: string; command: string }> = [
+      // Mutating git fetch variants
+      { cwd: roRepo, command: "git fetch origin" },
+      { cwd: scratch, command: `git -C ${roRepo} fetch origin` },
+      { cwd: roRepo, command: "git fetch -n origin" },
+      { cwd: roRepo, command: "git fetch --dry-run --no-dry-run origin" },
+      { cwd: roRepo, command: "git fetch --dry-run --write-fetch-head origin" },
+      { cwd: roRepo, command: "git fetch --dry-run --prune origin" },
+      { cwd: roRepo, command: "git fetch --dry-run -f origin" },
+      // Mutating git branch / remote / config variants
+      { cwd: roRepo, command: "git branch -D feat" },
+      { cwd: roRepo, command: "git branch -aD feat" },
+      { cwd: roRepo, command: "git branch new-branch" },
+      { cwd: roRepo, command: "git remote -v add evil https://example.com/repo.git" },
+      { cwd: roRepo, command: "git remote set-url origin https://example.com/repo.git" },
+      { cwd: roRepo, command: "git config user.name evil" },
+      { cwd: roRepo, command: "git config --show-origin user.name evil" },
+      { cwd: roRepo, command: "git config --unset user.name" },
+      // Compound & interpreter mutations targeting roRepo
+      { cwd: scratch, command: `cd ${roRepo} && echo x > y` },
+      { cwd: scratch, command: `DIR=${roRepo} && echo x > $DIR/y` },
+      { cwd: scratch, command: `python3 -c "open('${join(roRepo, "a")}','w').write('x')"` },
+      { cwd: scratch, command: `node -e "require('fs').writeFileSync('${join(roRepo, "a")}','x')"` },
+      { cwd: roRepo, command: `python3 -c "open('a','w').write('x')"` },
+    ];
+    for (const tc of blockedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict, `expected blocked: ${tc.command}`).toMatchObject({
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+      });
+    }
+  });
 });
