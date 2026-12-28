@@ -167,7 +167,7 @@ struct FleetQuotaSectionView: View {
             }
         }
         .padding(.vertical, 3)
-        .accessibilityElement(children: .contain)
+        .accessibilityElement(children: .combine)
         .accessibilityIdentifier("fleet-quota-card-\(reading.provider)")
     }
 
@@ -344,7 +344,7 @@ struct FleetQuotaSectionView: View {
             .frame(height: 6)
         }
         .padding(.vertical, 2)
-        .accessibilityElement(children: .contain)
+        .accessibilityElement(children: .combine)
         .accessibilityIdentifier("fleet-budget-row-\(budget.id)")
     }
 
@@ -378,6 +378,7 @@ struct FleetQuotaSectionView: View {
             }
         }
         .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
         .accessibilityIdentifier("fleet-cli-outdated-\(report.id)")
     }
 
