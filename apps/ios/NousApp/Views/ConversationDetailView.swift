@@ -238,6 +238,10 @@ struct ConversationDetailView: View {
         store.compactingSessionIds.contains(sessionId)
     }
 
+    private var sessionPendingOfflineMutations: [OfflineQueuedMutation] {
+        store.pendingOfflineMutations(for: sessionId)
+    }
+
     private var hasDraftContent: Bool {
         !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || activeNativeCommand != nil
@@ -354,6 +358,14 @@ struct ConversationDetailView: View {
                                             proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                                         }
                                     )
+
+                                    // Optimistic Offline Queued Mutation Bubbles (with clock icon, Cancel & 1-tap Retry)
+                                    if !sessionPendingOfflineMutations.isEmpty {
+                                        ForEach(sessionPendingOfflineMutations) { queued in
+                                            offlinePendingMutationBubble(queued)
+                                                .id("offline-queued-\(queued.id.uuidString)")
+                                        }
+                                    }
 
                                     // Invisible bottom scroll anchor
                                     Color.clear
@@ -2553,6 +2565,11 @@ struct ConversationDetailView: View {
         let hasSlashCommands = !(caps?.availableCommands.filter { $0.action != .blocked }.isEmpty ?? true)
 
         return VStack(spacing: 6) {
+            // Compact Offline Mutation Outbox Strip above composer ("离线队列 · N 条待发")
+            if !sessionPendingOfflineMutations.isEmpty {
+                offlineOutboxStrip(count: sessionPendingOfflineMutations.count)
+            }
+
             // Slim Compaction / Plan Mode / Active Goal Status Banner above composer
             if isCompacting {
                 HStack(spacing: 8) {
@@ -2847,6 +2864,139 @@ struct ConversationDetailView: View {
             .fill(NousTheme.surfaceSubtle)
             .frame(width: 56, height: 56)
             .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
+    }
+
+    // MARK: - Offline Outbox Status Strip & Optimistic Queued Bubbles
+
+    private func offlineOutboxStrip(count: Int) -> some View {
+        let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
+        let flushing = store.isFlushingOfflineOutbox
+        return HStack(spacing: 8) {
+            if flushing {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.warn)
+            } else {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+            }
+            Text(
+                flushing
+                    ? L10n.t("Syncing offline queue…", "正在发送离线队列…")
+                    : L10n.t(
+                        "Offline Queue · \(count) pending",
+                        "离线队列 · \(count) 条待发"
+                    )
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(NousTheme.inkPrimary)
+            .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                Task { await store.retryOfflineOutboxNow() }
+            } label: {
+                Text(
+                    isOnline
+                        ? L10n.t("Retry Now", "立即重试")
+                        : L10n.t("Reconnect", "尝试重连")
+                )
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(NousTheme.surfaceElevated, in: Capsule())
+                .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .disabled(flushing)
+            .accessibilityIdentifier("conversation-offline-outbox-retry-button")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(NousTheme.warn.opacity(0.12))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-offline-outbox-strip")
+    }
+
+    private func offlinePendingMutationBubble(_ mutation: OfflineQueuedMutation) -> some View {
+        let isOnline = store.connectionStatus.badge != .offline && store.connectionStatus.badge != .connecting
+        let labelText: String = {
+            switch mutation.kind {
+            case .sendTurn(_, let text):
+                return text
+            case .answerDecision(_, _, let optionIds, let customText):
+                let detail = (customText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? customText!
+                    : optionIds.joined(separator: ", ")
+                return L10n.t("Decision reply: \(detail)", "决策回复：\(detail)")
+            case .resolveSoftApproval(_, _, let decision):
+                let decLabel = decision == .reject
+                    ? L10n.t("Denied", "拒绝")
+                    : L10n.t("Allowed Once", "单次允许")
+                return L10n.t("Approval action: \(decLabel)", "审批操作：\(decLabel)")
+            }
+        }()
+
+        return HStack(alignment: .bottom, spacing: 8) {
+            Spacer(minLength: 48)
+            VStack(alignment: .trailing, spacing: 6) {
+                Text(labelText)
+                    .font(.subheadline)
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(NousTheme.warn.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    )
+
+                HStack(spacing: 8) {
+                    Label {
+                        Text(
+                            mutation.lastError != nil
+                                ? L10n.t("Retry queued", "待重试")
+                                : L10n.t("Queued offline", "离线待发")
+                        )
+                    } icon: {
+                        Image(systemName: "clock")
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(NousTheme.inkSecondary)
+
+                    if isOnline && !store.isFlushingOfflineOutbox {
+                        Button {
+                            Haptics.light()
+                            Task { await store.retryOfflineOutboxNow() }
+                        } label: {
+                            Text(L10n.t("Retry Now", "立即重试"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("offline-pending-retry-\(mutation.id.uuidString)")
+                    }
+
+                    Button(role: .destructive) {
+                        Haptics.light()
+                        Task { await store.cancelOfflineMutation(id: mutation.id) }
+                    } label: {
+                        Text(L10n.t("Cancel", "取消"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.danger)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("offline-pending-cancel-\(mutation.id.uuidString)")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("offline-pending-bubble-\(mutation.id.uuidString)")
     }
 
     // MARK: - Composer Submission, Native Slash Commands & Voice Lifecycle Helpers

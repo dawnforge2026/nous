@@ -14,6 +14,74 @@ export const APNS_PRODUCTION_BASE_URL = "https://api.push.apple.com";
 export const APNS_SANDBOX_BASE_URL = "https://api.sandbox.push.apple.com";
 const DEFAULT_APNS_TIMEOUT_MS = 8_000;
 
+/** Interactive iOS `UNNotificationCategory` identifiers tagged into `aps.category`. */
+export const APNS_CATEGORY_APPROVAL_SOFT_L2 = "NOUS_APPROVAL_SOFT_L2";
+export const APNS_CATEGORY_APPROVAL_HARD_L2 = "NOUS_APPROVAL_HARD_L2";
+export const APNS_CATEGORY_DECISION_PROMPT = "NOUS_DECISION_PROMPT";
+
+export type ApnsMobilePushPayload = MobilePushPayload & {
+  /** Optional explicit approval risk tier (`"soft_l2"` | `"hard_l2"`). */
+  riskTier?: string;
+  /** Optional explicit approval ID (falls back to `entityId`). */
+  approvalId?: string;
+  /** Optional explicit decision ID (falls back to `entityId`). */
+  decisionId?: string;
+};
+
+export interface ResolvedApnsCategory {
+  apsCategory: string;
+  isHardL2: boolean;
+  riskTier?: "soft_l2" | "hard_l2";
+}
+
+/**
+ * Resolves the iOS `aps.category` identifier for an outbound APNs notification.
+ * Fail-safe invariant: `approval_req` ALWAYS resolves to `NOUS_APPROVAL_HARD_L2`
+ * unless explicitly classified as Soft L2 (`riskTier === "soft_l2"` or
+ * `riskTier === undefined && isHardL2 === false`) and `isHardL2 !== true`.
+ */
+export function resolveApnsInteractiveCategory(
+  category: MobilePushEventKind,
+  payload: ApnsMobilePushPayload,
+): ResolvedApnsCategory {
+  const effectiveKind = payload.kind ?? category;
+  if (effectiveKind === "approval_req") {
+    const normalizedTier =
+      typeof payload.riskTier === "string"
+        ? payload.riskTier.trim().toLowerCase()
+        : undefined;
+    const isExplicitSoftL2 =
+      payload.isHardL2 !== true &&
+      (normalizedTier === "soft_l2" ||
+        (normalizedTier === undefined && payload.isHardL2 === false));
+
+    if (isExplicitSoftL2) {
+      return {
+        apsCategory: APNS_CATEGORY_APPROVAL_SOFT_L2,
+        isHardL2: false,
+        riskTier: "soft_l2",
+      };
+    }
+    return {
+      apsCategory: APNS_CATEGORY_APPROVAL_HARD_L2,
+      isHardL2: true,
+      riskTier: "hard_l2",
+    };
+  }
+
+  if (effectiveKind === "decision_requested") {
+    return {
+      apsCategory: APNS_CATEGORY_DECISION_PROMPT,
+      isHardL2: false,
+    };
+  }
+
+  return {
+    apsCategory: category,
+    isHardL2: Boolean(payload.isHardL2),
+  };
+}
+
 export interface NodeHttp2ApnsProviderConfig {
   teamId: string;
   keyId: string;
@@ -225,7 +293,7 @@ export class NodeHttp2ApnsProvider implements ApnsPushProvider {
     deepLinkUrl: string;
     interruptionLevel: "active" | "time-sensitive";
     category: MobilePushEventKind;
-    payload: MobilePushPayload;
+    payload: ApnsMobilePushPayload;
   }): Promise<ApnsPushSendResult> {
     const token = params.deviceToken.trim();
     if (!/^[0-9a-fA-F]{8,512}$/.test(token)) {
@@ -240,12 +308,13 @@ export class NodeHttp2ApnsProvider implements ApnsPushProvider {
     }
 
     const jwt = this.getJwt();
+    const resolvedCategory = resolveApnsInteractiveCategory(params.category, params.payload);
     const isUrgent =
       params.interruptionLevel === "time-sensitive" ||
       Boolean(params.payload.urgent) ||
-      Boolean(params.payload.isHardL2);
+      resolvedCategory.isHardL2;
     const interruptionLevel: "active" | "time-sensitive" =
-      params.payload.isHardL2 || params.interruptionLevel === "time-sensitive"
+      resolvedCategory.isHardL2 || params.interruptionLevel === "time-sensitive"
         ? "time-sensitive"
         : "active";
 
@@ -261,7 +330,7 @@ export class NodeHttp2ApnsProvider implements ApnsPushProvider {
       alert,
       sound: "default",
       "interruption-level": interruptionLevel,
-      category: params.category,
+      category: resolvedCategory.apsCategory,
     };
     if (typeof params.badge === "number" && Number.isFinite(params.badge) && params.badge >= 0) {
       aps.badge = Math.trunc(params.badge);
@@ -284,6 +353,25 @@ export class NodeHttp2ApnsProvider implements ApnsPushProvider {
     }
     if (params.payload.botName) {
       nous.botName = params.payload.botName;
+    }
+    if (
+      resolvedCategory.apsCategory === APNS_CATEGORY_APPROVAL_SOFT_L2 ||
+      resolvedCategory.apsCategory === APNS_CATEGORY_APPROVAL_HARD_L2
+    ) {
+      const approvalId =
+        params.payload.approvalId?.trim() || params.payload.entityId?.trim();
+      if (approvalId) {
+        nous.approvalId = approvalId;
+      }
+      if (resolvedCategory.riskTier) {
+        nous.riskTier = resolvedCategory.riskTier;
+      }
+    } else if (resolvedCategory.apsCategory === APNS_CATEGORY_DECISION_PROMPT) {
+      const decisionId =
+        params.payload.decisionId?.trim() || params.payload.entityId?.trim();
+      if (decisionId) {
+        nous.decisionId = decisionId;
+      }
     }
 
     const bodyBuf = Buffer.from(JSON.stringify({ aps, nous }), "utf8");
