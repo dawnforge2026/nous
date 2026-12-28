@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -144,7 +144,12 @@ describe("@nous/git-workspace security, bounded diff & GC", () => {
   });
 
   it("prunes orphan checkpoints while preserving active sessions, and GCs clean orphan worktrees while preserving active/dirty worktrees", async () => {
-    const base = join(tmpdir(), `nous-git-gc-${Date.now()}`);
+    const rawBase = join(tmpdir(), `nous-git-gc-${Date.now()}`);
+    mkdirSync(rawBase, { recursive: true });
+    const base =
+      typeof realpathSync.native === "function" ? realpathSync.native(rawBase) : realpathSync(rawBase);
+    const samePath = (a: string, b: string) =>
+      process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
     const repo = join(base, "repo");
     const wtActive = join(base, "wt-active");
     const wtOrphanClean = join(base, "wt-orphan-clean");
@@ -183,9 +188,9 @@ describe("@nous/git-workspace security, bounded diff & GC", () => {
       activeWorktreePaths: [wtActive],
       dryRun: true,
     });
-    expect(dryGc.candidates.find((c) => c.worktreePath === wtOrphanClean)?.status).toBe("would_remove");
-    expect(dryGc.candidates.find((c) => c.worktreePath === wtOrphanDirty)?.status).toBe("skipped_dirty");
-    expect(dryGc.candidates.find((c) => c.worktreePath === wtActive)?.status).toBe("skipped_active");
+    expect(dryGc.candidates.find((c) => samePath(c.worktreePath, wtOrphanClean))?.status).toBe("would_remove");
+    expect(dryGc.candidates.find((c) => samePath(c.worktreePath, wtOrphanDirty))?.status).toBe("skipped_dirty");
+    expect(dryGc.candidates.find((c) => samePath(c.worktreePath, wtActive))?.status).toBe("skipped_active");
     expect(existsSync(wtOrphanClean)).toBe(true);
 
     const gcRes = await gcOrphanWorktrees({

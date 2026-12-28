@@ -790,6 +790,14 @@ export interface GcOrphanWorktreesResult {
   candidates: GcOrphanWorktreeCandidate[];
 }
 
+function tryCanonicalRealpath(p: string): string {
+  try {
+    return typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
 function normalizePathSet(paths: Iterable<string>): Set<string> {
   const out = new Set<string>();
   const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
@@ -798,12 +806,8 @@ function normalizePathSet(paths: Iterable<string>): Set<string> {
     if (!trimmed) continue;
     const abs = resolve(trimmed);
     out.add(norm(abs));
-    try {
-      if (existsSync(abs)) {
-        out.add(norm(realpathSync(abs)));
-      }
-    } catch {
-      // ignore
+    if (existsSync(abs)) {
+      out.add(norm(tryCanonicalRealpath(abs)));
     }
   }
   return out;
@@ -835,14 +839,7 @@ export async function gcOrphanWorktrees(
   for (let i = 0; i < worktrees.length; i++) {
     const wt = worktrees[i]!;
     const wtAbs = resolve(wt.path);
-    let wtReal = wtAbs;
-    if (existsSync(wtAbs)) {
-      try {
-        wtReal = realpathSync(wtAbs);
-      } catch {
-        // keep wtAbs
-      }
-    }
+    const wtReal = existsSync(wtAbs) ? tryCanonicalRealpath(wtAbs) : wtAbs;
     const branchShort = wt.branch?.startsWith("refs/heads/")
       ? wt.branch.slice("refs/heads/".length)
       : wt.branch;
