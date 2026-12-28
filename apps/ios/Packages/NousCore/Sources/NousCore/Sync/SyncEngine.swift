@@ -91,6 +91,7 @@ public actor SyncEngine {
         }
 
         // 1. 0ms instant hydration from per-Hub encrypted cache (or memory)
+        var needsFullOnlineHydration = false
         if let cached = try? await cacheStore.loadSnapshot(
             hubId: hub.id,
             policy: hub.storagePolicy,
@@ -98,6 +99,12 @@ public actor SyncEngine {
         ) {
             self.snapshot = cached
             await notifySnapshot()
+            // Disk cache intentionally caps at `EncryptedCacheStore.maxCachedSessions` (30).
+            // When the loaded cache hit that cap, re-hydrate the full online list via bootstrap
+            // after instant render so cold relaunch never permanently shrinks the online list.
+            if cached.isSessionListCapped || cached.sessions.count >= EncryptedCacheStore.maxCachedSessions {
+                needsFullOnlineHydration = true
+            }
         }
 
         // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
@@ -106,7 +113,7 @@ public actor SyncEngine {
         await notifyConnection(connStatus)
 
         // 3. Synchronize state
-        try await syncDeltaOrBootstrap(via: transport)
+        try await syncDeltaOrBootstrap(via: transport, forceBootstrap: needsFullOnlineHydration)
 
         // 4. Open `/ws/ui` with `active_only` ephemeral filtering
         try await openRealtimeStream(via: transport)
@@ -139,6 +146,15 @@ public actor SyncEngine {
         try await syncDeltaOrBootstrap(via: transport)
     }
 
+    public func fetchRolloverChain(sessionId: String) async throws -> RolloverChainResponse {
+        try await withTransportRetry { transport in
+            try await transport.getJSON(
+                path: "/api/v1/sessions/\(urlEscape(sessionId))/rollover-chain",
+                as: RolloverChainResponse.self
+            )
+        }
+    }
+
     public func fetchSessionEvents(
         sessionId: String,
         afterSeq: Int? = nil,
@@ -146,7 +162,6 @@ public actor SyncEngine {
         tail: Int = 100,
         limit: Int = 60
     ) async throws -> SessionEventsResponse {
-        let transport = try await resolveWithRevocationGuard()
         var path = "/api/v1/sessions/\(urlEscape(sessionId))/events"
         if let beforeSeq, beforeSeq > 0 {
             path += "?beforeSeq=\(beforeSeq)&limit=\(limit)"
@@ -155,34 +170,31 @@ public actor SyncEngine {
         } else {
             path += "?tail=\(tail)"
         }
-        do {
-            let res = try await transport.getJSON(path: path, as: SessionEventsResponse.self)
-            // Merge into cache (bounded to 3 recent sessions x 100 events)
-            let existing = (try? await cacheStore.loadSessionEvents(
-                sessionId: sessionId,
-                hubId: hub.id,
-                policy: hub.storagePolicy,
-                ttlDays: hub.cacheTtlDays
-            )) ?? []
-            var bySeq: [Int: SessionEvent] = [:]
-            for e in existing { bySeq[e.seq] = e }
-            for e in res.events { bySeq[e.seq] = e }
-            let merged = bySeq.values.sorted(by: { $0.seq < $1.seq })
-            try? await cacheStore.saveSessionEvents(
-                merged,
-                sessionId: sessionId,
-                hubId: hub.id,
-                policy: hub.storagePolicy
-            )
-            if let updatedSession = res.session {
-                upsertSessionInSnapshot(updatedSession)
-                await persistAndNotifySnapshot()
-            }
-            return res
-        } catch let err as HubTransportError where err.triggersSelfDestruct {
-            await triggerSelfDestruct(reason: err.localizedDescription)
-            throw err
+        let res = try await withTransportRetry { transport in
+            try await transport.getJSON(path: path, as: SessionEventsResponse.self)
         }
+        // Merge into cache (bounded to 3 recent sessions x 100 events)
+        let existing = (try? await cacheStore.loadSessionEvents(
+            sessionId: sessionId,
+            hubId: hub.id,
+            policy: hub.storagePolicy,
+            ttlDays: hub.cacheTtlDays
+        )) ?? []
+        var bySeq: [Int: SessionEvent] = [:]
+        for e in existing where e.seq > 0 { bySeq[e.seq] = e }
+        for e in res.events where e.seq > 0 { bySeq[e.seq] = e }
+        let merged = bySeq.values.sorted(by: { $0.seq < $1.seq })
+        try? await cacheStore.saveSessionEvents(
+            merged,
+            sessionId: sessionId,
+            hubId: hub.id,
+            policy: hub.storagePolicy
+        )
+        if let updatedSession = res.session {
+            upsertSessionInSnapshot(updatedSession)
+            await persistAndNotifySnapshot()
+        }
+        return res
     }
 
     public func loadCachedEvents(sessionId: String) async -> [SessionEvent] {
@@ -828,14 +840,41 @@ public actor SyncEngine {
         }
     }
 
-    private func syncDeltaOrBootstrap(via transport: any HubTransport) async throws {
+    private func withTransportRetry<T: Sendable>(
+        initialTransport: (any HubTransport)? = nil,
+        _ operation: (any HubTransport) async throws -> T
+    ) async throws -> T {
+        let first: any HubTransport
+        if let initialTransport {
+            first = initialTransport
+        } else {
+            first = try await resolveWithRevocationGuard()
+        }
         do {
-            var needsBootstrap = snapshot.latestSyncSeq <= 0
+            return try await operation(first)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        } catch HubTransportError.disconnected {
+            // Transparently retry once if the underlying transport was replaced mid-request
+            let fresh = try await resolveWithRevocationGuard()
+            do {
+                return try await operation(fresh)
+            } catch let retryErr as HubTransportError where retryErr.triggersSelfDestruct {
+                await triggerSelfDestruct(reason: retryErr.localizedDescription)
+                throw retryErr
+            }
+        }
+    }
+
+    private func syncDeltaOrBootstrap(via transport: any HubTransport, forceBootstrap: Bool = false) async throws {
+        try await withTransportRetry(initialTransport: transport) { activeTransport in
+            var needsBootstrap = forceBootstrap || snapshot.latestSyncSeq <= 0
             if !needsBootstrap {
                 var pages = 0
                 while pages < Self.maxDeltaPagesPerSync {
                     let prevSeq = snapshot.latestSyncSeq
-                    let delta = try await transport.getJSON(
+                    let delta = try await activeTransport.getJSON(
                         path: "/api/v1/sync/delta?afterSyncSeq=\(prevSeq)&view=mobile&limit=200",
                         as: SyncDeltaResponse.self
                     )
@@ -855,12 +894,12 @@ public actor SyncEngine {
                 }
             }
 
-            let boot = try await transport.getJSON(
+            let boot = try await activeTransport.getJSON(
                 path: "/api/v1/bootstrap?view=mobile",
                 as: MobileBootstrapResponse.self
             )
             // Preserve existing non-nil `latestPlan` across mobile-trimmed bootstrap payloads
-            let existingById = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
+            let existingById = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
             let mergedSessions = boot.sessions.map { incoming in
                 Self.mergeSessionPreservingPlan(incoming: incoming, existing: existingById[incoming.id])
             }
@@ -871,12 +910,10 @@ public actor SyncEngine {
                 projects: boot.projects,
                 workstreams: boot.workstreams,
                 sessions: mergedSessions,
-                inbox: boot.inbox
+                inbox: boot.inbox,
+                isSessionListCapped: false
             )
             await persistAndNotifySnapshot()
-        } catch let err as HubTransportError where err.triggersSelfDestruct {
-            await triggerSelfDestruct(reason: err.localizedDescription)
-            throw err
         }
     }
 
@@ -896,22 +933,22 @@ public actor SyncEngine {
         snapshot.latestSyncSeq = max(snapshot.latestSyncSeq, delta.latestSyncSeq)
 
         if let upserts = delta.upserts {
-            var botsById = Dictionary(uniqueKeysWithValues: snapshot.bots.map { ($0.id, $0) })
+            var botsById = Dictionary(snapshot.bots.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
             for b in upserts.bots { botsById[b.id] = b }
             snapshot.bots = botsById.values.sorted(by: { $0.name < $1.name })
 
-            var nodesById = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.id, $0) })
+            var nodesById = Dictionary(snapshot.nodes.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
             for n in upserts.nodes { nodesById[n.id] = n }
             snapshot.nodes = nodesById.values.sorted(by: { $0.name < $1.name })
 
-            var sessionsById = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
+            var sessionsById = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
             for s in upserts.sessions {
                 sessionsById[s.id] = Self.mergeSessionPreservingPlan(incoming: s, existing: sessionsById[s.id])
             }
             snapshot.sessions = sessionsById.values.sorted(by: { $0.updatedAt > $1.updatedAt })
 
             if !upserts.workstreams.isEmpty {
-                var wsById = Dictionary(uniqueKeysWithValues: snapshot.workstreams.map { ($0.id, $0) })
+                var wsById = Dictionary(snapshot.workstreams.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
                 for w in upserts.workstreams { wsById[w.id] = w }
                 snapshot.workstreams = wsById.values.sorted(by: { $0.updatedAt > $1.updatedAt })
             }
@@ -1056,9 +1093,11 @@ public actor SyncEngine {
                 let del = delegate
                 await MainActor.run { del?.syncEngineDidReceiveDurableEvent(sessionEvt) }
 
-                // Automatic rollover chain following
+                // Automatic rollover chain following (Hub emits `successorSessionId`, with legacy fallbacks)
                 if kind == "session_rolled_over",
-                   let nextSid = sessionEvt.payload["newSessionId"]?.stringValue ?? sessionEvt.payload["rolledOverTo"]?.stringValue,
+                   let nextSid = sessionEvt.payload["successorSessionId"]?.stringValue
+                       ?? sessionEvt.payload["newSessionId"]?.stringValue
+                       ?? sessionEvt.payload["rolledOverTo"]?.stringValue,
                    !nextSid.isEmpty,
                    activeSessionId == sid {
                     activeSessionId = nextSid
@@ -1169,7 +1208,7 @@ public actor SyncEngine {
     }
 
     private func upsertSessionInSnapshot(_ session: SessionSummary) {
-        var map = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
+        var map = Dictionary(snapshot.sessions.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
         map[session.id] = Self.mergeSessionPreservingPlan(incoming: session, existing: map[session.id])
         snapshot.sessions = map.values.sorted(by: { $0.updatedAt > $1.updatedAt })
     }

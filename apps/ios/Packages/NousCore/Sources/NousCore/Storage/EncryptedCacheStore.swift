@@ -13,6 +13,9 @@ public struct CachedHubSnapshot: Codable, Sendable, Equatable {
     public var sessions: [SessionSummary]
     public var inbox: InboxPayload
     public var savedAtMs: Int64
+    /// True when the persisted snapshot was truncated by `EncryptedCacheStore.maxCachedSessions` (30),
+    /// signaling `SyncEngine.start()` to perform a full online bootstrap hydration after 0ms cache render.
+    public var isSessionListCapped: Bool
 
     public init(
         latestSyncSeq: Int = 0,
@@ -22,7 +25,8 @@ public struct CachedHubSnapshot: Codable, Sendable, Equatable {
         workstreams: [WorkstreamSummary] = [],
         sessions: [SessionSummary] = [],
         inbox: InboxPayload = .empty,
-        savedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        savedAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        isSessionListCapped: Bool = false
     ) {
         self.latestSyncSeq = latestSyncSeq
         self.bots = bots
@@ -32,10 +36,11 @@ public struct CachedHubSnapshot: Codable, Sendable, Equatable {
         self.sessions = sessions
         self.inbox = inbox
         self.savedAtMs = savedAtMs
+        self.isSessionListCapped = isSessionListCapped
     }
 
     enum CodingKeys: String, CodingKey {
-        case latestSyncSeq, bots, nodes, projects, workstreams, sessions, inbox, savedAtMs
+        case latestSyncSeq, bots, nodes, projects, workstreams, sessions, inbox, savedAtMs, isSessionListCapped
     }
 
     public init(from decoder: Decoder) throws {
@@ -48,6 +53,7 @@ public struct CachedHubSnapshot: Codable, Sendable, Equatable {
         sessions = try c.decodeIfPresent([SessionSummary].self, forKey: .sessions) ?? []
         inbox = try c.decodeIfPresent(InboxPayload.self, forKey: .inbox) ?? .empty
         savedAtMs = try c.decodeIfPresent(Int64.self, forKey: .savedAtMs) ?? 0
+        isSessionListCapped = try c.decodeIfPresent(Bool.self, forKey: .isSessionListCapped) ?? false
     }
 }
 
@@ -138,12 +144,14 @@ public actor EncryptedCacheStore {
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) throws {
         var bounded = snapshot
+        let wasCapped = snapshot.sessions.count > Self.maxCachedSessions || snapshot.isSessionListCapped
         bounded.sessions = Array(
             snapshot.sessions
                 .sorted(by: { $0.updatedAt > $1.updatedAt })
                 .prefix(Self.maxCachedSessions)
         )
         bounded.savedAtMs = nowMs
+        bounded.isSessionListCapped = wasCapped
         memorySnapshots[hubId] = bounded
 
         if policy == .memoryOnly {
@@ -157,6 +165,7 @@ public actor EncryptedCacheStore {
 
         try withImmediateTransaction(db: db) {
             try upsertEncryptedKV(db: db, keyName: "meta.syncSeq", value: bounded.latestSyncSeq, updatedAt: nowMs, symmetricKey: key)
+            try upsertEncryptedKV(db: db, keyName: "meta.sessionsCapped", value: wasCapped, updatedAt: nowMs, symmetricKey: key)
             try upsertEncryptedKV(db: db, keyName: "bots", value: bounded.bots, updatedAt: nowMs, symmetricKey: key)
             try upsertEncryptedKV(db: db, keyName: "nodes", value: bounded.nodes, updatedAt: nowMs, symmetricKey: key)
             try upsertEncryptedKV(db: db, keyName: "projects", value: bounded.projects, updatedAt: nowMs, symmetricKey: key)
@@ -197,6 +206,7 @@ public actor EncryptedCacheStore {
         try purgeExpiredRows(db: db, ttlDays: ttlDays, nowMs: nowMs)
 
         let syncSeq: Int? = try readEncryptedKV(db: db, keyName: "meta.syncSeq", as: Int.self, symmetricKey: key)
+        let savedSessionsCapped: Bool = try readEncryptedKV(db: db, keyName: "meta.sessionsCapped", as: Bool.self, symmetricKey: key) ?? false
         let bots: [BotSummary] = try readEncryptedKV(db: db, keyName: "bots", as: [BotSummary].self, symmetricKey: key) ?? []
         let nodes: [NodeSummary] = try readEncryptedKV(db: db, keyName: "nodes", as: [NodeSummary].self, symmetricKey: key) ?? []
         let projects: [ProjectSummary] = try readEncryptedKV(db: db, keyName: "projects", as: [ProjectSummary].self, symmetricKey: key) ?? []
@@ -216,7 +226,8 @@ public actor EncryptedCacheStore {
             workstreams: workstreams,
             sessions: sessions,
             inbox: inbox,
-            savedAtMs: nowMs
+            savedAtMs: nowMs,
+            isSessionListCapped: savedSessionsCapped || sessions.count >= Self.maxCachedSessions
         )
         memorySnapshots[hubId] = loaded
         return loaded

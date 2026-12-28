@@ -886,6 +886,7 @@ export class HubServer {
     services.mobilePush = new MobilePushService(this.ctx, {
       fetchImpl: opts.pushFetch,
       apnsProvider: resolvedApnsProvider,
+      proxyUrl: parsedRelay?.proxyUrl,
       now: opts.pushNow,
     });
     services.relayTunnel = new RelayTunnelService(

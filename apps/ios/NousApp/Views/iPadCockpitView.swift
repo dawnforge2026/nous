@@ -111,19 +111,8 @@ struct iPadCockpitView: View {
                 .listRowInsets(EdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6))
             }
 
-            // Primary Navigation
+            // Primary Navigation (Sessions first as default landing workspace)
             Section(L10n.t("Workspace", "工作台")) {
-                sidebarNavRow(
-                    title: L10n.tabNeedsYou(),
-                    icon: "exclamationmark.bubble.fill",
-                    isSelected: store.selectedTab == .needsYou,
-                    badgeCount: store.snapshot.inbox.actionableCount,
-                    badgeTint: NousTheme.warn,
-                    identifier: "ipad-sidebar-needs-you"
-                ) {
-                    store.selectedTab = .needsYou
-                }
-
                 sidebarNavRow(
                     title: L10n.tabSessions(),
                     icon: "bubble.left.and.bubble.right.fill",
@@ -133,6 +122,17 @@ struct iPadCockpitView: View {
                     identifier: "ipad-sidebar-sessions"
                 ) {
                     store.selectedTab = .sessions
+                }
+
+                sidebarNavRow(
+                    title: L10n.tabNeedsYou(),
+                    icon: "exclamationmark.bubble.fill",
+                    isSelected: store.selectedTab == .needsYou,
+                    badgeCount: store.snapshot.inbox.actionableCount,
+                    badgeTint: NousTheme.warn,
+                    identifier: "ipad-sidebar-needs-you"
+                ) {
+                    store.selectedTab = .needsYou
                 }
 
                 sidebarNavRow(

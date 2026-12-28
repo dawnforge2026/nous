@@ -1,11 +1,13 @@
 import NousCore
 import SwiftUI
+import UserNotifications
 #if canImport(UIKit)
 import UIKit
 #endif
 
 struct SettingsSheetView: View {
     @Bindable var store: MultiHubStore
+    var notificationManager: MobileNotificationManager? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var showQRScanner = false
@@ -14,6 +16,7 @@ struct SettingsSheetView: View {
     @State private var barkEncryptionKeyB64: String = ""
     @State private var revealBarkEncKey = false
     @State private var copiedBarkEncKey = false
+    @State private var pushConfigured: Bool = false
     @State private var pushEnabled: Bool = true
     @State private var pushEvents: Set<MobilePushEventKind> = Set(MobilePushEventKind.allCases)
     @State private var pushStatusText: String? = nil
@@ -30,6 +33,14 @@ struct SettingsSheetView: View {
     @State private var copiedDiagnostics = false
 
     private let ttlOptions = [1, 3, 7, 14, 30]
+
+    private var currentDeviceHasAdminScope: Bool {
+        guard let myId = store.activeHub?.deviceId,
+              let me = store.pairedDevices.first(where: { $0.deviceId == myId }) else {
+            return false
+        }
+        return me.scopes.contains("admin")
+    }
 
     var body: some View {
         NavigationStack {
@@ -132,14 +143,99 @@ struct SettingsSheetView: View {
                         .tint(NousTheme.danger)
                     }
 
-                    // 4. Push Notifications (Self-Hosted Bark + AES-256-CBC Key Reveal & One-Tap Copy)
-                    Section(L10n.t("Push Notifications (Self-Hosted Bark)", "消息推送（自托管 Bark）")) {
-                        Toggle(L10n.t("Enable Push", "启用推送"), isOn: $pushEnabled)
-                        TextField("https://bark.example.org", text: $barkEndpoint)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
+                    // 4. Local Alerts & Background Push Notifications (Self-Hosted Bark + AES-256-CBC)
+                    Section(L10n.t("Alerts & Push Notifications", "提醒与消息推送")) {
+                        if let nm = notificationManager {
+                            HStack(spacing: 10) {
+                                Image(systemName: nm.authorizationStatus == .authorized ? "bell.badge.fill" : "bell.slash")
+                                    .foregroundStyle(nm.authorizationStatus == .authorized ? NousTheme.ok : NousTheme.warn)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("On-Device Alerts & App Badge", "本机通知与桌面角标"))
+                                        .font(.subheadline.weight(.medium))
+                                    Text(notificationPermissionSubtitle(nm.authorizationStatus))
+                                        .font(.caption2)
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                }
+                                Spacer()
+                                if nm.authorizationStatus == .notDetermined {
+                                    Button(L10n.t("Enable", "开启")) {
+                                        Haptics.medium()
+                                        Task { await nm.requestAuthorization() }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(NousTheme.primaryButtonBg)
+                                    .controlSize(.mini)
+                                    .accessibilityIdentifier("settings-enable-local-alerts-button")
+                                } else if nm.authorizationStatus == .denied {
+                                    Button(L10n.t("iOS Settings", "系统设置")) {
+                                        #if canImport(UIKit)
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            UIApplication.shared.open(url)
+                                        }
+                                        #endif
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(NousTheme.ok)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+
+                        // Background Push Status Indicator
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(pushConfigured && pushEnabled ? NousTheme.ok : NousTheme.warn)
+                                .frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(L10n.t("Background Push (Self-Hosted Bark)", "后台离线推送（自托管 Bark）"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                Text(
+                                    pushConfigured
+                                        ? L10n.t("Configured for closed-app delivery", "已配置，应用退出后仍可接收推送")
+                                        : L10n.t("Not configured · Paste your full Bark URL below to auto-fill", "未配置 · 粘贴完整 Bark 链接即可自动拆分地址与 Key")
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                            }
+                            Spacer()
+                        }
+                        .accessibilityIdentifier("settings-bark-status-row")
+
+                        Toggle(L10n.t("Enable Background Push", "启用后台推送"), isOn: $pushEnabled)
+
+                        HStack(spacing: 8) {
+                            TextField("https://bark.example.org/<deviceKey>", text: $barkEndpoint)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .onChange(of: barkEndpoint) { _, newValue in
+                                    applyBarkUrlAutoSplit(from: newValue)
+                                }
+                                .accessibilityIdentifier("settings-bark-endpoint-field")
+
+                            PasteButton(payloadType: String.self) { items in
+                                if let pasted = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !pasted.isEmpty {
+                                    Haptics.light()
+                                    if let parsed = BarkUrlParser.parse(pasted) {
+                                        barkEndpoint = parsed.endpointUrl
+                                        barkDeviceKey = parsed.deviceKey
+                                        pushStatusText = L10n.t("Auto-filled Bark server & device key", "已自动识别 Bark 服务器地址与设备 Key")
+                                    } else {
+                                        barkEndpoint = pasted
+                                    }
+                                }
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.mini)
+                            .accessibilityIdentifier("settings-bark-paste-url-button")
+                        }
                         SecureField(L10n.t("Bark Device Key", "Bark 设备 Key"), text: $barkDeviceKey)
+                            .accessibilityIdentifier("settings-bark-device-key-field")
 
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
@@ -346,7 +442,7 @@ struct SettingsSheetView: View {
 
                                 Spacer(minLength: 4)
 
-                                if !isThisDevice && !isRevoked {
+                                if currentDeviceHasAdminScope && !isThisDevice && !isRevoked {
                                     Button(role: .destructive) {
                                         Haptics.warning()
                                         confirmRevokeDevice = dev
@@ -363,7 +459,7 @@ struct SettingsSheetView: View {
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if !isThisDevice && !isRevoked {
+                                if currentDeviceHasAdminScope && !isThisDevice && !isRevoked {
                                     Button(role: .destructive) {
                                         Haptics.warning()
                                         confirmRevokeDevice = dev
@@ -404,7 +500,7 @@ struct SettingsSheetView: View {
                     HStack(spacing: 10) {
                         Button {
                             Haptics.medium()
-                            Task { await store.connectActiveHub() }
+                            Task { await store.connectActiveHub(force: true) }
                         } label: {
                             Label(L10n.t("Reconnect Now", "立即重连"), systemImage: "arrow.triangle.2.circlepath")
                                 .font(.caption.weight(.semibold))
@@ -508,6 +604,7 @@ struct SettingsSheetView: View {
                 }
             }
             .task {
+                await notificationManager?.refreshAuthorizationStatus()
                 await loadExistingPushConfig()
                 await store.refreshAuxiliaryData()
             }
@@ -564,8 +661,38 @@ struct SettingsSheetView: View {
         }
     }
 
+    private func notificationPermissionSubtitle(_ status: UNAuthorizationStatus) -> String {
+        switch status {
+        case .authorized, .provisional, .ephemeral:
+            return L10n.t("Enabled · Local alerts & badge active", "已开启 · 本地提醒与角标已就绪")
+        case .denied:
+            return L10n.t("Denied in iOS Settings · Open Settings to enable", "系统设置已关闭 · 请前往系统设置开启")
+        case .notDetermined:
+            return L10n.t("Not enabled yet · Tap Enable for local alerts & badge", "尚未授权 · 点击开启以接收提醒和角标")
+        @unknown default:
+            return ""
+        }
+    }
+
+    private func applyBarkUrlAutoSplit(from raw: String) {
+        guard let parsed = BarkUrlParser.parse(raw), parsed.endpointUrl != raw else { return }
+        barkEndpoint = parsed.endpointUrl
+        if barkDeviceKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || barkDeviceKey != parsed.deviceKey {
+            barkDeviceKey = parsed.deviceKey
+        }
+        pushStatusText = L10n.t(
+            "Detected Bark URL — split server & device key automatically",
+            "已识别完整 Bark 链接，并自动拆分服务器地址与设备 Key"
+        )
+    }
+
     private func loadExistingPushConfig() async {
-        guard let res = try? await store.fetchPushChannel(), let ch = res.channel else { return }
+        guard let res = try? await store.fetchPushChannel() else { return }
+        pushConfigured = res.configured && res.channel != nil
+        guard let ch = res.channel else {
+            pushStatusText = nil
+            return
+        }
         barkEndpoint = ch.endpointUrl ?? ""
         pushEnabled = ch.enabled
         pushEvents = Set(ch.events)
@@ -586,6 +713,7 @@ struct SettingsSheetView: View {
     private func savePush() async {
         isSavingPush = true
         defer { isSavingPush = false }
+        applyBarkUrlAutoSplit(from: barkEndpoint)
         let config = DevicePushChannelConfig(
             provider: .bark,
             endpointUrl: barkEndpoint.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -598,6 +726,7 @@ struct SettingsSheetView: View {
         )
         do {
             let summary = try await store.savePushChannel(config)
+            pushConfigured = true
             Haptics.success()
             pushStatusText = L10n.t(
                 "Saved (\(summary.provider.rawValue), \(summary.hasEncryptionKey ? "AES-256-CBC E2EE" : "plaintext"))",

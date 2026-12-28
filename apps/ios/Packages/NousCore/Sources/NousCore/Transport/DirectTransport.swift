@@ -62,6 +62,8 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
     public let endpointDescription: String
 
     private let session: URLSession
+    private let stateLock = NSLock()
+    private var isClosed = false
     private let onRevoked: (@Sendable (String) -> Void)?
     private let heartbeatIntervalSeconds: TimeInterval
 
@@ -83,6 +85,56 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = 20
         self.session = URLSession(configuration: config)
+    }
+
+    public var isTransportClosed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isClosed
+    }
+
+    private func performDataRequest(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let cancelState = CancellableDataTaskState()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Data, URLResponse), Error>) in
+                let resumeOnce = OnceContinuation(continuation)
+
+                self.stateLock.lock()
+                if self.isClosed {
+                    self.stateLock.unlock()
+                    resumeOnce.resume(throwing: HubTransportError.disconnected("DirectTransport is closed"))
+                    return
+                }
+                let task = self.session.dataTask(with: req) { [weak self] data, response, error in
+                    if let error {
+                        if let self, self.isTransportClosed {
+                            resumeOnce.resume(throwing: HubTransportError.disconnected("DirectTransport closed during request"))
+                            return
+                        }
+                        if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                            resumeOnce.resume(throwing: HubTransportError.disconnected("Request cancelled"))
+                            return
+                        }
+                        resumeOnce.resume(throwing: error)
+                        return
+                    }
+                    guard let data, let response else {
+                        resumeOnce.resume(throwing: HubTransportError.disconnected("Empty response"))
+                        return
+                    }
+                    resumeOnce.resume(returning: (data, response))
+                }
+                let shouldCancelImmediately = cancelState.attach(task)
+                if shouldCancelImmediately {
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+                self.stateLock.unlock()
+            }
+        } onCancel: {
+            cancelState.cancel()
+        }
     }
 
     public static func inferBadge(for url: URL) -> ConnectionBadge {
@@ -132,7 +184,7 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
             req.setValue(v, forHTTPHeaderField: k)
         }
 
-        let (data, rawRes) = try await session.data(for: req)
+        let (data, rawRes) = try await performDataRequest(req)
         guard let httpRes = rawRes as? HTTPURLResponse else {
             throw HubTransportError.disconnected("Non-HTTP response")
         }
@@ -182,6 +234,9 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
         onFrame: @escaping @Sendable (UiWsFrame) -> Void,
         onClose: @escaping @Sendable (Int, String) -> Void
     ) async throws -> UiEventStreamHandle {
+        guard !isTransportClosed else {
+            throw HubTransportError.disconnected("DirectTransport is closed")
+        }
         let wsUrl = try buildWsUrl(path: "/ws/ui")
         var req = URLRequest(url: wsUrl)
         if !deviceToken.isEmpty {
@@ -274,7 +329,62 @@ public final class DirectTransport: HubTransport, @unchecked Sendable {
     }
 
     public func close() async {
-        session.invalidateAndCancel()
+        let shouldInvalidate: Bool = stateLock.withLock {
+            if isClosed { return false }
+            isClosed = true
+            return true
+        }
+        if shouldInvalidate {
+            session.invalidateAndCancel()
+        }
+    }
+}
+
+private final class OnceContinuation<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+
+    init(_ continuation: CheckedContinuation<T, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: T) {
+        let cont: CheckedContinuation<T, Error>? = lock.withLock {
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        cont?.resume(returning: value)
+    }
+
+    func resume(throwing error: Error) {
+        let cont: CheckedContinuation<T, Error>? = lock.withLock {
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        cont?.resume(throwing: error)
+    }
+}
+
+private final class CancellableDataTaskState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var isCancelled = false
+
+    func attach(_ dataTask: URLSessionDataTask) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        task = dataTask
+        return isCancelled
+    }
+
+    func cancel() {
+        let existing: URLSessionDataTask? = lock.withLock {
+            isCancelled = true
+            return task
+        }
+        existing?.cancel()
     }
 }
 

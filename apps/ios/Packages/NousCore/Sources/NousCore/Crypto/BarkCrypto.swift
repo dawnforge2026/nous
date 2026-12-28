@@ -116,3 +116,53 @@ public enum BarkCrypto {
         return Data(outputBytes.prefix(numBytesDecrypted))
     }
 }
+
+public struct ParsedBarkUrl: Sendable, Equatable {
+    public let endpointUrl: String
+    public let deviceKey: String
+
+    public init(endpointUrl: String, deviceKey: String) {
+        self.endpointUrl = endpointUrl
+        self.deviceKey = deviceKey
+    }
+}
+
+/// Parses a full Bark push URL (e.g. `https://push.example.org/<deviceKey>/...`) into
+/// its base server `endpointUrl` and extracted `deviceKey`.
+public enum BarkUrlParser {
+    private static let reservedPathSegments: Set<String> = [
+        "push",
+        "ping",
+        "register",
+        "healthz",
+        "info",
+    ]
+
+    public static func parse(_ rawInput: String) -> ParsedBarkUrl? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+
+        let segments = components.path
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        guard let firstSegment = segments.first,
+              !reservedPathSegments.contains(firstSegment.lowercased()),
+              firstSegment.count >= 6 else {
+            return nil
+        }
+
+        var base = "\(scheme)://\(host)"
+        if let port = components.port {
+            base += ":\(port)"
+        }
+        return ParsedBarkUrl(endpointUrl: base, deviceKey: firstSegment)
+    }
+}

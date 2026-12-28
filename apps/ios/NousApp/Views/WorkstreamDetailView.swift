@@ -27,6 +27,7 @@ struct WorkstreamDetailView: View {
     @State private var isLoadingDoc = false
     @State private var loadError: String? = nil
     @State private var copiedActiveDoc = false
+    @State private var pendingSharePayload: LazySharePayload? = nil
 
     private var workstream: WorkstreamSummary? {
         detail?.workstream ?? store.snapshot.workstreams.first(where: { $0.id == workstreamId })
@@ -82,7 +83,7 @@ struct WorkstreamDetailView: View {
         return workstream?.briefMd ?? ""
     }
 
-    private var shareableMarkdown: String {
+    private func buildShareableMarkdown() -> String {
         let title = workstream?.title ?? L10n.t("Workstream", "工作流")
         let header = "# \(title) — \(activeDocTitle)\n\n"
         return TranscriptExporter.sanitizeSecrets(header + activeMarkdown)
@@ -135,6 +136,7 @@ struct WorkstreamDetailView: View {
         .background(NousTheme.surface.ignoresSafeArea())
         .navigationTitle(workstream?.title ?? L10n.t("Workstream", "工作流"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .refreshable {
             await loadWorkstreamDetail(forceReloadActiveDoc: true)
         }
@@ -142,6 +144,9 @@ struct WorkstreamDetailView: View {
             selectedDocSlug = nil
             loadedDocsBySlug = [:]
             await loadWorkstreamDetail()
+        }
+        .sheet(item: $pendingSharePayload) { payload in
+            ActivityShareSheet(payload: payload)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workstream-detail-view")
@@ -302,11 +307,12 @@ struct WorkstreamDetailView: View {
 
                     Spacer(minLength: 4)
 
-                    // Copy Markdown Button
+                    // Copy Markdown Button (sanitized lazily on tap)
                     Button {
                         Haptics.light()
+                        let sanitized = buildShareableMarkdown()
                         #if canImport(UIKit)
-                        UIPasteboard.general.string = shareableMarkdown
+                        UIPasteboard.general.string = sanitized
                         #endif
                         copiedActiveDoc = true
                         Task {
@@ -325,12 +331,15 @@ struct WorkstreamDetailView: View {
                     .accessibilityLabel(L10n.t("Copy Markdown", "复制 Markdown"))
                     .accessibilityIdentifier("workstream-copy-doc-button")
 
-                    // Native iOS ShareLink for sharing any Workstream Brief / Doc
-                    ShareLink(
-                        item: shareableMarkdown,
-                        subject: Text(activeDocTitle),
-                        message: Text(L10n.t("Shared from Nous Workstream", "分享自 Nous 工作流"))
-                    ) {
+                    // Native iOS Share Sheet (sanitized lazily on tap)
+                    Button {
+                        Haptics.light()
+                        let sanitized = buildShareableMarkdown()
+                        pendingSharePayload = LazySharePayload(
+                            subject: activeDocTitle,
+                            text: sanitized
+                        )
+                    } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.caption.weight(.semibold))
@@ -342,6 +351,7 @@ struct WorkstreamDetailView: View {
                         .padding(.vertical, 6)
                         .background(NousTheme.accentSoft, in: Capsule())
                     }
+                    .buttonStyle(.plain)
                     .disabled(activeMarkdown.isEmpty)
                     .accessibilityIdentifier("workstream-share-doc-button")
                 }

@@ -82,6 +82,29 @@ struct SessionsListView: View {
         }
     }
 
+    private var allRunningCount: Int {
+        baseSessions.filter { !$0.archived && $0.effectiveDerivedState == .running }.count
+    }
+
+    private var onlineNodesCount: Int {
+        store.snapshot.nodes.filter { $0.status == "online" }.count
+    }
+
+    private var needsYouBreakdownText: String {
+        let inbox = store.snapshot.inbox
+        var parts: [String] = []
+        if !inbox.pendingApprovals.isEmpty {
+            parts.append(L10n.t("\(inbox.pendingApprovals.count) approval", "\(inbox.pendingApprovals.count) 项审批"))
+        }
+        if !inbox.pendingDecisions.isEmpty {
+            parts.append(L10n.t("\(inbox.pendingDecisions.count) decision", "\(inbox.pendingDecisions.count) 项决策"))
+        }
+        if !inbox.failedJobs.isEmpty {
+            parts.append(L10n.t("\(inbox.failedJobs.count) failed", "\(inbox.failedJobs.count) 个失败"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Horizontal Bot/Status Filter Chips
@@ -93,6 +116,8 @@ struct SessionsListView: View {
                 if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     searchResultsSection
                 } else {
+                    liveOverviewSection
+
                     if !pinnedSessions.isEmpty {
                         Section {
                             ForEach(pinnedSessions) { sessionRow($0) }
@@ -282,6 +307,144 @@ struct SessionsListView: View {
         }
     }
 
+    // MARK: - Live Overview Header (Actionable Needs You Banner + Fleet Pulse)
+
+    @ViewBuilder
+    private var liveOverviewSection: some View {
+        let actionable = store.snapshot.inbox.actionableCount
+        let hasHardL2 = store.snapshot.inbox.pendingApprovals.contains(where: { $0.isHardL2 })
+        let totalNodes = store.snapshot.nodes.count
+
+        Section {
+            VStack(spacing: 10) {
+                if actionable > 0 {
+                    Button {
+                        Haptics.medium()
+                        store.selectedTab = .needsYou
+                    } label: {
+                        HStack(spacing: 10) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill((hasHardL2 ? NousTheme.danger : NousTheme.warn).opacity(0.15))
+                                    .frame(width: 36, height: 36)
+                                Image(systemName: hasHardL2 ? "exclamationmark.shield.fill" : "bell.badge.fill")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(hasHardL2 ? NousTheme.danger : NousTheme.warn)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(L10n.t(
+                                    "\(actionable) item\(actionable == 1 ? "" : "s") need\(actionable == 1 ? "s" : "") your attention",
+                                    "有 \(actionable) 项需要你处理"
+                                ))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                if !needsYouBreakdownText.isEmpty {
+                                    Text(needsYouBreakdownText)
+                                        .font(.caption)
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(hasHardL2 ? NousTheme.danger : NousTheme.warn)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .calmCard(
+                            cornerRadius: 14,
+                            fill: (hasHardL2 ? NousTheme.danger : NousTheme.warn).opacity(0.08),
+                            border: (hasHardL2 ? NousTheme.danger : NousTheme.warn).opacity(0.28)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sessions-needs-you-banner")
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        Haptics.selection()
+                        selectedFilter = (selectedFilter == .active) ? .all : .active
+                    } label: {
+                        HStack(spacing: 5) {
+                            PulsingStatusDot(
+                                color: allRunningCount > 0 ? NousTheme.accent : NousTheme.inkTertiary,
+                                isPulsing: allRunningCount > 0,
+                                size: 6
+                            )
+                            Text(L10n.t("\(allRunningCount) running", "\(allRunningCount) 运行中"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(selectedFilter == .active ? NousTheme.accent : NousTheme.inkPrimary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .calmCard(
+                            cornerRadius: 10,
+                            fill: selectedFilter == .active ? NousTheme.accentSoft : NousTheme.cardBackground,
+                            border: selectedFilter == .active ? NousTheme.accent.opacity(0.35) : NousTheme.hairline
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sessions-pulse-running-pill")
+
+                    Button {
+                        Haptics.selection()
+                        store.selectedTab = .fleet
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "server.rack")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(onlineNodesCount > 0 ? NousTheme.ok : NousTheme.inkTertiary)
+                            Text(L10n.t("\(onlineNodesCount)/\(totalNodes) nodes", "\(onlineNodesCount)/\(totalNodes) 节点在线"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .calmCard(cornerRadius: 10, fill: NousTheme.cardBackground, border: NousTheme.hairline)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sessions-pulse-nodes-pill")
+
+                    if !store.snapshot.bots.isEmpty {
+                        Button {
+                            Haptics.selection()
+                            store.selectedTab = .fleet
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "cpu")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(NousTheme.delegation)
+                                Text(L10n.t("\(store.snapshot.bots.count) bots", "\(store.snapshot.bots.count) 助手"))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .calmCard(cornerRadius: 10, fill: NousTheme.cardBackground, border: NousTheme.hairline)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("sessions-pulse-bots-pill")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("sessions-live-pulse-header")
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
     // MARK: - Filter Chips
 
     private var filterChipStrip: some View {
@@ -369,11 +532,28 @@ struct SessionsListView: View {
     }
 
     private func highlightedSnippet(_ snippet: String, query: String) -> Text {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, let range = snippet.range(of: q, options: .caseInsensitive) else {
-            return Text(snippet).foregroundColor(NousTheme.inkSecondary)
+        if SearchSnippetParser.containsMarkTags(snippet) {
+            let spans = SearchSnippetParser.parse(snippet)
+            var attr = AttributedString()
+            for span in spans {
+                var part = AttributedString(span.text)
+                if span.isHighlighted {
+                    part.foregroundColor = NousTheme.accent
+                    part.font = .caption.weight(.bold)
+                } else {
+                    part.foregroundColor = NousTheme.inkSecondary
+                }
+                attr.append(part)
+            }
+            return Text(attr)
         }
-        var attr = AttributedString(snippet)
+
+        let clean = SearchSnippetParser.plainText(snippet)
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let range = clean.range(of: q, options: .caseInsensitive) else {
+            return Text(clean).foregroundColor(NousTheme.inkSecondary)
+        }
+        var attr = AttributedString(clean)
         attr.foregroundColor = NousTheme.inkSecondary
         if let attrRange = Range(range, in: attr) {
             attr[attrRange].foregroundColor = NousTheme.accent
@@ -439,12 +619,11 @@ struct SessionsListView: View {
                             .fixedSize(horizontal: true, vertical: false)
                         }
 
-                        if let plan = session.latestPlan, !plan.entries.isEmpty {
-                            let done = plan.entries.filter { $0.status == "completed" }.count
+                        if let progress = session.effectivePlanProgress {
                             HStack(spacing: 3) {
                                 Image(systemName: "checklist")
                                     .font(.system(size: 10))
-                                Text("\(done)/\(plan.entries.count)")
+                                Text("\(progress.completed)/\(progress.total)")
                                     .font(.caption2.monospacedDigit().weight(.semibold))
                             }
                             .foregroundStyle(NousTheme.inkSecondary)

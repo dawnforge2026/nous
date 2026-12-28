@@ -18,6 +18,7 @@ struct SessionInspectorSheetView: View {
     @State private var copiedField: String? = nil
     @State private var showArchiveConfirm = false
     @State private var archivePreview: ArchiveLeakGuardSummary? = nil
+    @State private var pendingSharePayload: LazySharePayload? = nil
 
     private var session: SessionSummary? {
         store.snapshot.sessions.first(where: { $0.id == sessionId })
@@ -49,7 +50,7 @@ struct SessionInspectorSheetView: View {
         return SessionUsageMetrics(session: s, catalogContextWindowTokens: catalogContextWindow)
     }
 
-    private var exportedMarkdown: String {
+    private func buildExportedMarkdown() -> String {
         guard let s = session else { return "" }
         return TranscriptExporter.renderMarkdown(
             session: s,
@@ -120,6 +121,9 @@ struct SessionInspectorSheetView: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .sheet(item: $pendingSharePayload) { payload in
+            ActivityShareSheet(payload: payload)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("session-inspector-sheet")
     }
@@ -439,12 +443,15 @@ struct SessionInspectorSheetView: View {
             }
             .accessibilityIdentifier("inspector-pin-button")
 
-            // Native iOS Share Sheet Markdown Export
-            ShareLink(
-                item: exportedMarkdown,
-                subject: Text(session.displayTitle),
-                message: Text(L10n.t("Exported from Nous", "导出自 Nous"))
-            ) {
+            // Native iOS Share Sheet Markdown Export (computed lazily on tap)
+            Button {
+                Haptics.light()
+                let md = buildExportedMarkdown()
+                pendingSharePayload = LazySharePayload(
+                    subject: session.displayTitle,
+                    text: md
+                )
+            } label: {
                 Label(
                     L10n.t("Share Transcript as Markdown", "分享 Markdown 全文"),
                     systemImage: "square.and.arrow.up"
@@ -455,7 +462,7 @@ struct SessionInspectorSheetView: View {
 
             // Copy Transcript Markdown
             Button {
-                copyToClipboard(exportedMarkdown, field: "markdown")
+                copyToClipboard(buildExportedMarkdown(), field: "markdown")
             } label: {
                 Label(
                     copiedField == "markdown"

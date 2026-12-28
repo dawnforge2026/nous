@@ -122,6 +122,20 @@ struct FleetView: View {
         .background(NousTheme.surface)
         .navigationTitle(L10n.tabFleet())
         .accessibilityIdentifier("fleet-list")
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    Haptics.light()
+                    onOpenSettings()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                }
+                .accessibilityLabel(L10n.t("Settings", "设置"))
+                .accessibilityIdentifier("fleet-toolbar-settings-button")
+            }
+        }
         .refreshable {
             await store.refreshActiveHub()
         }
