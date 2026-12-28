@@ -16,7 +16,10 @@ import {
   type PermissionLevel,
 } from "@nous/protocol";
 import { resolveCanonicalPath, type AllowedRootsCheckOptions } from "./allowed-roots.js";
-import { evaluateReadOnlyRootsForAcpRequest } from "./readonly-guard.js";
+import {
+  evaluateReadOnlyRootsForAcpRequest,
+  extractMutatingShellPathCandidates,
+} from "./readonly-guard.js";
 
 export interface AcpPermissionPromptInput {
   title: string;
@@ -2316,31 +2319,17 @@ function collectGuardCandidatePathsFromRawInput(raw: unknown, out: string[], dep
   }
 }
 
-function extractCommandPathCandidates(commandText: string): string[] {
-  const out: string[] = [];
-  const { lines } = splitShellLogicalLines(joinBackslashContinuations(commandText));
-  for (const entry of lines) {
-    if (entry.isHeredocBody && entry.isDataHeredoc) continue;
-    const { detailedSegments } = splitShellSegments(entry.text);
-    for (const seg of detailedSegments) {
-      const words = tokenizeSimpleShellWords(seg.text);
-      for (const word of words) {
-        const clean = word.trim();
-        if (!clean) continue;
-        // Handle redirection targets like `>/etc/hosts`, `>>infra/prod/a`, `2>/etc/err`
-        const redirStripped = clean.replace(/^(?:\d+)?(?:>>?|<)/, "").trim();
-        if (redirStripped) {
-          out.push(redirStripped);
-        }
-        // Handle `--output=/etc/hosts` or `DEST=infra/prod/app.yml`
-        const eqIdx = redirStripped.indexOf("=");
-        if (eqIdx > 0 && eqIdx < redirStripped.length - 1) {
-          out.push(redirStripped.slice(eqIdx + 1).trim());
-        }
+function extractShellWorkingDir(rawInput: unknown, fallbackCwd?: string): string | undefined {
+  const obj = asRecord(rawInput);
+  if (obj) {
+    for (const k of ["cwd", "dir", "directory", "workdir", "workingDirectory"] as const) {
+      const v = obj[k];
+      if (typeof v === "string" && v.trim()) {
+        return v.trim();
       }
     }
   }
-  return out;
+  return fallbackCwd;
 }
 
 interface InvariantGuardEvaluationHit {
@@ -2376,18 +2365,18 @@ function evaluateInvariantGuardsForAcpRequest(
   const getPathCandidates = (): string[] => {
     if (pathCandidates !== null) return pathCandidates;
     const out: string[] = [];
-    if (!isReadOnlyTool) {
+    if (effectiveCmd) {
+      const shellCwd = extractShellWorkingDir(req.rawInput, cwd);
+      out.push(...extractMutatingShellPathCandidates(effectiveCmd, shellCwd));
+    } else if (!isReadOnlyTool) {
       collectGuardCandidatePathsFromRawInput(req.rawInput, out);
-      if (out.length === 0 && !effectiveCmd && req.title.trim()) {
+      if (out.length === 0 && req.title.trim()) {
         for (const tok of tokenizeSimpleShellWords(req.title)) {
           if (tok.includes("/") || tok.includes("\\")) {
             out.push(tok);
           }
         }
       }
-    }
-    if (effectiveCmd) {
-      out.push(...extractCommandPathCandidates(effectiveCmd));
     }
     pathCandidates = out;
     return pathCandidates;
