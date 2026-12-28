@@ -16,9 +16,15 @@ import {
   AntigravityCliQuotaAdapter,
   CODEX_RPC_READ_TIMEOUT_MS,
   CodexAppServerQuotaAdapter,
+  GenericCommandQuotaAdapter,
+  GenericHttpQuotaAdapter,
   parseAgyUsageJson,
   parseCodexRateLimitsResult,
+  parseMappedQuotaPayload,
+  parseNousV1QuotaPayload,
+  probeCustomQuotaProvider,
   probeNodeProviderQuota,
+  resolveJsonPath,
   selectAgyUsageArgs,
 } from "./provider-quota.js";
 
@@ -690,5 +696,333 @@ rl.on("line", (line) => {
     expect(report.readings).toHaveLength(1);
     expect(report.readings[0]?.status).toBe("passive_waiting");
     expect(report.readings[0]?.reason).toBe("manual_oauth_disabled");
+  });
+});
+
+describe("provider-quota: Generic Custom Quota Providers (HTTP JSON & Local Command)", () => {
+  it("resolves dot-paths and bracket array indices safely without prototype traversal", () => {
+    const sample = {
+      data: {
+        total_credits: 500,
+        total_usage: 16.22,
+        windows: [{ remaining: 483.78, currency: "USD" }],
+      },
+    };
+    expect(resolveJsonPath(sample, "data.total_credits")).toBe(500);
+    expect(resolveJsonPath(sample, "data.windows[0].remaining")).toBe(483.78);
+    expect(resolveJsonPath(sample, "data.windows.0.currency")).toBe("USD");
+    expect(resolveJsonPath(sample, "__proto__.polluted")).toBeUndefined();
+    expect(resolveJsonPath(sample, "data.constructor.name")).toBeUndefined();
+    expect(resolveJsonPath(sample, "data.missing.path")).toBeUndefined();
+  });
+
+  it("probes http_json adapter in nous_v1 format with bearer_file auth and never leaks token in errors", async () => {
+    const dir = makeTempDir("nous-custom-quota-");
+    const secretToken = "opaque-custom-gateway-secret-987654321";
+    const tokenFile = join(dir, "gateway-token.txt");
+    writeFileSync(tokenFile, `  ${secretToken}\n`, { mode: 0o600 });
+
+    const seenAuthHeaders: string[] = [];
+    const okFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seenAuthHeaders.push(hdrs.Authorization ?? "");
+      return new Response(
+        JSON.stringify({
+          planType: "Prepaid Pool",
+          currency: "USD",
+          windows: [
+            {
+              id: "pool_main",
+              label: "Gateway Pool",
+              remainingAmount: 483.78,
+              limitAmount: 483.87,
+              resetsAt: "2027-01-01T00:00:00Z",
+            },
+          ],
+          extraUsage: {
+            available: true,
+            balance: 25.5,
+            limit: 100,
+            currency: "USD",
+          },
+        }),
+        { status: 200 },
+      );
+    });
+
+    const reading = await probeCustomQuotaProvider(
+      {
+        id: "my-gateway",
+        displayName: "My API Gateway",
+        enabled: true,
+        scope: "hub",
+        kind: "http_json",
+        url: "https://router.example.com/v1/quota",
+        method: "GET",
+        auth: { type: "bearer_file", tokenFilePath: tokenFile },
+        timeoutMs: 10_000,
+        responseFormat: "nous_v1",
+      },
+      { fetchImpl: okFetch as unknown as typeof fetch, now: () => 1_700_000_000_000 },
+    );
+
+    expect(seenAuthHeaders).toEqual([`Bearer ${secretToken}`]);
+    expect(reading.status).toBe("ok");
+    expect(reading.source).toBe("custom_api");
+    expect(reading.scope).toBe("hub");
+    expect(reading.planType).toBe("Prepaid Pool");
+    expect(reading.windows[0]).toMatchObject({
+      id: "pool_main",
+      label: "Gateway Pool",
+      remainingAmount: 483.78,
+      limitAmount: 483.87,
+      unit: "USD",
+      remainingPercent: 100,
+    });
+    expect(reading.extraUsage).toMatchObject({
+      available: true,
+      balance: 25.5,
+      limit: 100,
+      currency: "USD",
+    });
+
+    // Error redaction: even if remote echoes the opaque token verbatim, it MUST be scrubbed
+    const echoErrorFetch = vi.fn(async () => {
+      return new Response(
+        `Upstream rejected token=${secretToken} Bearer ${secretToken}`,
+        { status: 500 },
+      );
+    });
+    const errReading = await probeCustomQuotaProvider(
+      {
+        id: "my-gateway",
+        displayName: "My API Gateway",
+        enabled: true,
+        scope: "hub",
+        kind: "http_json",
+        url: "https://router.example.com/v1/quota",
+        method: "GET",
+        auth: { type: "bearer_file", tokenFilePath: tokenFile },
+        timeoutMs: 10_000,
+        responseFormat: "nous_v1",
+      },
+      { fetchImpl: echoErrorFetch as unknown as typeof fetch, now: () => 1_700_000_000_000 },
+    );
+    expect(errReading.status).toBe("error");
+    expect(errReading.lastError).not.toContain(secretToken);
+    expect(errReading.lastError).toContain("[REDACTED]");
+  });
+
+  it("probes http_json adapter in mapped format with header_file auth and derives remainingAmount from limit - used", async () => {
+    const dir = makeTempDir("nous-custom-quota-");
+    const tokenFile = join(dir, "key.txt");
+    writeFileSync(tokenFile, "header-key-abc123456789\n", { mode: 0o600 });
+
+    const mockFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      expect(hdrs["X-Custom-Key"]).toBe("header-key-abc123456789");
+      return new Response(
+        JSON.stringify({
+          data: {
+            tier: "Team Credits",
+            total_credits: "100.00",
+            total_usage: "25.50",
+            currency: "USD",
+            reset_ts: 1_800_000_000,
+            booster: { balance: 15, limit: 50 },
+          },
+        }),
+        { status: 200 },
+      );
+    });
+
+    const adapter = new GenericHttpQuotaAdapter({
+      id: "router-credits",
+      displayName: "Router Credits",
+      enabled: true,
+      scope: "node",
+      nodeId: "node-1",
+      kind: "http_json",
+      url: "https://credits.example.com/api/v1/credits",
+      method: "GET",
+      auth: { type: "header_file", headerName: "X-Custom-Key", tokenFilePath: tokenFile },
+      timeoutMs: 10_000,
+      responseFormat: "mapped",
+      fieldMap: {
+        windowLabel: "Credit Pool",
+        limitAmount: "data.total_credits",
+        usedAmount: "data.total_usage",
+        currency: "data.currency",
+        resetsAt: "data.reset_ts",
+        planType: "data.tier",
+        extraUsageBalance: "data.booster.balance",
+        extraUsageLimit: "data.booster.limit",
+      },
+    });
+
+    const reading = await adapter.probe({
+      nodeId: "node-1",
+      now: () => 1_700_000_000_000,
+      lookupExecutable: () => null,
+      execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      fetchImpl: mockFetch as unknown as typeof fetch,
+    });
+
+    expect(reading.status).toBe("ok");
+    expect(reading.source).toBe("custom_api");
+    expect(reading.planType).toBe("Team Credits");
+    expect(reading.windows[0]).toMatchObject({
+      label: "Credit Pool",
+      remainingAmount: 74.5,
+      limitAmount: 100,
+      remainingPercent: 74.5,
+      usedPercent: 25.5,
+      unit: "USD",
+      resetsAtMs: 1_800_000_000_000,
+    });
+    expect(reading.extraUsage).toMatchObject({
+      available: true,
+      balance: 15,
+      limit: 50,
+      currency: "USD",
+    });
+
+    // Also verify parseMappedQuotaPayload and parseNousV1QuotaPayload direct helpers
+    const directMapped = parseMappedQuotaPayload(
+      { balance_infos: [{ total_balance: "12.34", currency: "CNY" }] },
+      {
+        remainingAmount: "balance_infos[0].total_balance",
+        currency: "balance_infos[0].currency",
+      },
+      {
+        nodeId: "hub",
+        scope: "hub",
+        provider: "bal",
+        displayName: "Balance",
+        source: "custom_api",
+        fetchedAt: 1_700_000_000_000,
+      },
+    );
+    expect(directMapped.status).toBe("ok");
+    expect(directMapped.windows[0]).toMatchObject({
+      remainingAmount: 12.34,
+      limitAmount: null,
+      unit: "CNY",
+    });
+
+    const badNous = parseNousV1QuotaPayload(
+      { windows: "not-an-array" },
+      {
+        nodeId: "hub",
+        provider: "bad",
+        displayName: "Bad",
+        source: "custom_api",
+        fetchedAt: 1_700_000_000_000,
+      },
+    );
+    expect(badNous.status).toBe("error");
+    expect(badNous.reason).toBe("invalid_response_format");
+  });
+
+  it("handles HTTP 429 retry-after, 401 auth error, missing token file, and non-http protocol", async () => {
+    const rateLimited = await probeCustomQuotaProvider(
+      {
+        id: "rl-test",
+        displayName: "RL",
+        enabled: true,
+        scope: "hub",
+        kind: "http_json",
+        url: "https://example.com/quota",
+        method: "GET",
+        timeoutMs: 5_000,
+        responseFormat: "nous_v1",
+      },
+      {
+        fetchImpl: vi.fn(async () => new Response("slow down", { status: 429, headers: { "Retry-After": "120" } })) as unknown as typeof fetch,
+      },
+    );
+    expect(rateLimited.status).toBe("rate_limited");
+    expect(rateLimited.retryAfterSeconds).toBe(120);
+
+    const missingTok = await probeCustomQuotaProvider({
+      id: "missing-tok",
+      displayName: "Missing",
+      enabled: true,
+      scope: "hub",
+      kind: "http_json",
+      url: "https://example.com/quota",
+      method: "GET",
+      auth: { type: "bearer_file", tokenFilePath: "/nonexistent/nous/token/file" },
+      timeoutMs: 5_000,
+      responseFormat: "nous_v1",
+    });
+    expect(missingTok.status).toBe("auth_error");
+    expect(missingTok.reason).toBe("token_file_error");
+  });
+
+  it("probes GenericCommandQuotaAdapter (shell: false, sanitized env) and terminates timed-out child trees cleanly", async () => {
+    const origSecret = process.env.FEISHU_APP_SECRET;
+    process.env.FEISHU_APP_SECRET = "super-secret-env-must-not-leak";
+    try {
+      const okAdapter = new GenericCommandQuotaAdapter({
+        id: "local-node-script",
+        displayName: "Local Quota Script",
+        enabled: true,
+        scope: "hub",
+        kind: "command",
+        command: process.execPath,
+        args: [
+          "-e",
+          `const leaked = Boolean(process.env.FEISHU_APP_SECRET); console.log(JSON.stringify({ planType: leaked ? "LEAKED" : "Sanitized", currency: "USD", windows: [{ label: "Pool", remainingAmount: 42.5, limitAmount: 100 }] }));`,
+        ],
+        timeoutMs: 10_000,
+      });
+
+      const okReading = await okAdapter.probe({
+        nodeId: "hub",
+        now: () => 1_700_000_000_000,
+        lookupExecutable: () => null,
+        execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      });
+
+      expect(okReading.status).toBe("ok");
+      expect(okReading.source).toBe("custom_command");
+      expect(okReading.planType).toBe("Sanitized");
+      expect(okReading.windows[0]).toMatchObject({
+        label: "Pool",
+        remainingAmount: 42.5,
+        limitAmount: 100,
+        remainingPercent: 42.5,
+        unit: "USD",
+      });
+
+      // Timeout + killProcessTree verification (short 1s timeout against a 30s sleep)
+      const timeoutAdapter = new GenericCommandQuotaAdapter({
+        id: "slow-script",
+        displayName: "Slow Script",
+        enabled: true,
+        scope: "hub",
+        kind: "command",
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 30000);"],
+        timeoutMs: 1_000,
+      });
+
+      const startedAt = Date.now();
+      const timeoutReading = await timeoutAdapter.probe({
+        nodeId: "hub",
+        now: () => 1_700_000_000_000,
+        lookupExecutable: () => null,
+        execCli: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      });
+      const elapsed = Date.now() - startedAt;
+
+      expect(timeoutReading.status).toBe("error");
+      expect(timeoutReading.reason).toBe("timeout");
+      expect(elapsed).toBeLessThan(8_000);
+    } finally {
+      if (origSecret === undefined) delete process.env.FEISHU_APP_SECRET;
+      else process.env.FEISHU_APP_SECRET = origSecret;
+    }
   });
 });

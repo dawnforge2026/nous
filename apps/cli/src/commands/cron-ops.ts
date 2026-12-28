@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { parseDelayDurationSeconds, printOut, type CliContext } from "../cli-helpers.js";
 import { normalizeRemotePathInput } from "../profiles.js";
 
@@ -226,6 +227,164 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       if (opts.provider) qs.set("provider", String(opts.provider));
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       printOut(await hubApi(`/api/v1/providers/quota${suffix}`), g.json);
+    });
+  const customQuotaCmd = providersCmd
+    .command("custom-quota")
+    .alias("quota-custom")
+    .description("Manage and test generic custom quota providers (HTTP JSON & local command)");
+  customQuotaCmd
+    .command("list")
+    .description("List configured custom quota providers (sensitive headers & token paths redacted)")
+    .action(async () => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(await hubApi("/api/v1/cli-quota/custom-providers"), g.json);
+    });
+  customQuotaCmd
+    .command("upsert")
+    .alias("set")
+    .description("Create or update a generic custom quota provider (http_json or command)")
+    .option("--file <jsonPath>", "Load full custom provider JSON config from a local file")
+    .option("--id <id>", "Unique lowercase provider slug (e.g. gateway-pool)")
+    .option("--name <displayName>", "Display name shown in ProviderQuotaPopover")
+    .option("--kind <kind>", "Adapter kind (http_json|command)")
+    .option("--scope <scope>", "Execution scope (hub|node)", "hub")
+    .option("--node <nodeId>", "Target Node ID (required when --scope node)")
+    .option("--disabled", "Create/update provider in disabled state", false)
+    .option("--timeout-ms <ms>", "Probe timeout in milliseconds (1000..60000)")
+    .option("--url <httpUrl>", "HTTP(S) endpoint URL (kind=http_json)")
+    .option("--method <method>", "HTTP method (GET|POST)")
+    .option(
+      "--header <keyValue>",
+      "Custom HTTP header Key=Value (repeatable; sensitive headers redacted in responses)",
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option("--body <raw>", "Optional request body string (kind=http_json, method=POST)")
+    .option("--auth-type <type>", "HTTP auth mode (none|bearer_file|header_file)")
+    .option("--auth-header <headerName>", "Header name for --auth-type header_file")
+    .option("--token-file <absPath>", "Path to token file read strictly in-memory on executing host")
+    .option("--format <fmt>", "HTTP JSON response format (nous_v1|mapped)")
+    .option("--field-map <json>", "Declarative JSON dot-path fieldMap for --format mapped")
+    .option("--command <binOrPath>", "Executable name or path (kind=command, shell: false)")
+    .option(
+      "--arg <value>",
+      "Command argument (repeatable; never pass secrets in argv)",
+      (val: string, prev: string[]) => [...prev, val],
+      [] as string[],
+    )
+    .option("--args <jsonArray>", "Command args as JSON array string (alternative to repeatable --arg)")
+    .action(async (opts) => {
+      const g = program.opts<{ json: boolean }>();
+      let payload: Record<string, unknown> = {};
+      if (opts.file) {
+        const rawText = readFileSync(String(opts.file), "utf-8");
+        const parsed = JSON.parse(rawText) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("--file must contain a JSON object");
+        }
+        payload = { ...(parsed as Record<string, unknown>) };
+      }
+
+      if (opts.id) payload.id = String(opts.id).trim();
+      if (opts.name) payload.displayName = String(opts.name).trim();
+      if (opts.kind) payload.kind = String(opts.kind).trim();
+      if (opts.scope && (payload.scope === undefined || opts.scope !== "hub")) {
+        payload.scope = String(opts.scope).trim();
+      } else if (payload.scope === undefined) {
+        payload.scope = "hub";
+      }
+      if (opts.node) payload.nodeId = String(opts.node).trim();
+      if (opts.disabled) {
+        payload.enabled = false;
+      } else if (payload.enabled === undefined) {
+        payload.enabled = true;
+      }
+      if (opts.timeoutMs !== undefined) {
+        const parsedMs = Number.parseInt(String(opts.timeoutMs), 10);
+        if (!Number.isFinite(parsedMs)) throw new Error("--timeout-ms must be an integer");
+        payload.timeoutMs = parsedMs;
+      }
+
+      if (payload.kind === "http_json") {
+        if (opts.url) payload.url = String(opts.url).trim();
+        if (opts.method) payload.method = String(opts.method).trim().toUpperCase();
+        if (opts.body !== undefined) payload.body = String(opts.body);
+        if (Array.isArray(opts.header) && opts.header.length > 0) {
+          const hdrs: Record<string, string> =
+            payload.headers && typeof payload.headers === "object" && !Array.isArray(payload.headers)
+              ? { ...(payload.headers as Record<string, string>) }
+              : {};
+          for (const entry of opts.header as string[]) {
+            const eq = entry.indexOf("=");
+            if (eq <= 0) {
+              throw new Error(`Invalid --header "${entry}": expected Key=Value`);
+            }
+            hdrs[entry.slice(0, eq).trim()] = entry.slice(eq + 1);
+          }
+          payload.headers = hdrs;
+        }
+        if (opts.authType || opts.authHeader || opts.tokenFile) {
+          const prevAuth =
+            payload.auth && typeof payload.auth === "object" && !Array.isArray(payload.auth)
+              ? { ...(payload.auth as Record<string, unknown>) }
+              : {};
+          if (opts.authType) prevAuth.type = String(opts.authType).trim();
+          if (opts.authHeader) prevAuth.headerName = String(opts.authHeader).trim();
+          if (opts.tokenFile) prevAuth.tokenFilePath = String(opts.tokenFile).trim();
+          payload.auth = prevAuth;
+        }
+        if (opts.format) payload.responseFormat = String(opts.format).trim();
+        if (opts.fieldMap) {
+          const parsedMap = JSON.parse(String(opts.fieldMap)) as unknown;
+          if (!parsedMap || typeof parsedMap !== "object" || Array.isArray(parsedMap)) {
+            throw new Error("--field-map must be a JSON object");
+          }
+          payload.fieldMap = parsedMap;
+        }
+      } else if (payload.kind === "command") {
+        if (opts.command) payload.command = String(opts.command).trim();
+        if (opts.args) {
+          const parsedArgs = JSON.parse(String(opts.args)) as unknown;
+          if (!Array.isArray(parsedArgs) || !parsedArgs.every((a) => typeof a === "string")) {
+            throw new Error("--args must be a JSON array of strings");
+          }
+          payload.args = parsedArgs;
+        } else if (Array.isArray(opts.arg) && opts.arg.length > 0) {
+          payload.args = opts.arg.map((a: unknown) => String(a));
+        }
+      }
+
+      printOut(
+        await hubApi("/api/v1/cli-quota/custom-providers", {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        }),
+        g.json,
+      );
+    });
+  customQuotaCmd
+    .command("delete <id>")
+    .description("Delete a configured custom quota provider by ID")
+    .action(async (id: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/cli-quota/custom-providers/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+        }),
+        g.json,
+      );
+    });
+  customQuotaCmd
+    .command("test <id>")
+    .description("Run an immediate live probe against a configured custom quota provider")
+    .action(async (id: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/cli-quota/custom-providers/${encodeURIComponent(id)}/test`, {
+          method: "POST",
+        }),
+        g.json,
+      );
     });
   const updatesCmd = program.command("updates").description("Check Hub-proxied Nous release updates");
   updatesCmd

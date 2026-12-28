@@ -88,6 +88,7 @@ import {
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
+import { CustomQuotaProvidersSection } from "../components/CustomQuotaProvidersSection.js";
 import { LifecycleHooksStudio } from "../components/LifecycleHooksStudio.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
@@ -1730,6 +1731,8 @@ export function SettingsView({
                   </button>
                 </div>
               </section>
+
+              <CustomQuotaProvidersSection hubUrl={hubUrl} nodes={nodes} />
 
               {/* Intranet / Custom Update Feed Endpoint (`nous.updaterEndpoint`) */}
               <section className="v2-settings-card">

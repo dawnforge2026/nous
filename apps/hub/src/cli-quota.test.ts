@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { generateEd25519KeyPair, signChallenge } from "./auth.js";
@@ -642,5 +645,356 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
     };
     expect(recBody.readings[0]?.status).toBe("ok");
     expect(recBody.readings[0]?.windows[0]?.remainingPercent).toBe(90);
+  });
+
+  it("supports custom quota providers CRUD, secret redaction, hub-scoped mapped probe with TTL & stale-while-error, and node-scoped RPC forwarding", async () => {
+    let now = 1_700_000_000_000;
+    const tempDir = mkdtempSync(join(tmpdir(), "nous-hub-custom-quota-"));
+    cleanupList.push(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    const secretToken = "hub-opaque-secret-token-xyz-9999";
+    const tokenFile = join(tempDir, "router-secret.txt");
+    writeFileSync(tokenFile, `${secretToken}\n`, { mode: 0o600 });
+
+    let upstreamCalls = 0;
+    let failUpstream = false;
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === "https://credits.example.com/api/v1/credits") {
+        upstreamCalls += 1;
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        expect(hdrs.Authorization).toBe(`Bearer ${secretToken}`);
+        expect(hdrs["X-Org-Secret"]).toBe("org-secret-val-123");
+        if (failUpstream) {
+          return new Response(`Upstream error with ${secretToken}`, { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            plan: "Prepaid Credits",
+            data: {
+              total_credits: 483.87,
+              total_usage: 0.09,
+              currency: "USD",
+              booster_balance: 50,
+              booster_limit: 100,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const hub = new HubServer({
+      dbPath: ":memory:",
+      port: 0,
+      apiToken: "test-token",
+      allowAutoEnroll: true,
+      cliQuotaFetch: mockFetch as unknown as typeof fetch,
+      cliQuotaNow: () => now,
+      quotaBackgroundRefreshIntervalMs: 0,
+    });
+    await hub.start();
+    cleanupList.push(() => hub.stop());
+
+    const nodeCustomRpcCalls: Array<Record<string, unknown>> = [];
+    const node = await connectMockNode({
+      wsUrl: hub.localWsNodeUrl,
+      nodeId: "node-custom-1",
+      name: "Workstation",
+      onRpc: (method, params) => {
+        if (method === "node.provider_quota") {
+          const p = (params ?? {}) as Record<string, unknown>;
+          nodeCustomRpcCalls.push(p);
+          const customList = Array.isArray(p.customProviders)
+            ? (p.customProviders as Array<{ id: string; displayName: string }>)
+            : [];
+          const readings: Array<Record<string, unknown>> = [];
+          if (!p.provider || p.provider === "antigravity") {
+            readings.push({
+              nodeId: "node-custom-1",
+              provider: "antigravity",
+              displayName: "Antigravity",
+              status: "ok",
+              source: "official_cli",
+              windows: [{ id: "g0", label: "5h", remainingPercent: 90, exhausted: false }],
+              buckets: [],
+              fetchedAt: now,
+              stale: false,
+            });
+          }
+          for (const c of customList) {
+            if (!p.provider || p.provider === c.id) {
+              readings.push({
+                nodeId: "node-custom-1",
+                scope: "node",
+                provider: c.id,
+                displayName: c.displayName,
+                status: "ok",
+                source: "custom_command",
+                planType: "Local Pool",
+                windows: [
+                  {
+                    id: "w0",
+                    label: "Node Credits",
+                    remainingAmount: 80,
+                    limitAmount: 100,
+                    remainingPercent: 80,
+                    usedPercent: 20,
+                    unit: "USD",
+                    exhausted: false,
+                  },
+                ],
+                buckets: [],
+                fetchedAt: now,
+                stale: false,
+              });
+            }
+          }
+          return { nodeId: "node-custom-1", checkedAt: now, readings };
+        }
+        throw new Error(`Unexpected RPC ${method}`);
+      },
+    });
+    cleanupList.push(() => node.close());
+
+    const headers = {
+      Authorization: "Bearer test-token",
+      "Content-Type": "application/json",
+    };
+
+    // 1. Rejects reserved ID and non-http URL
+    const badProto = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: "bad-url",
+        displayName: "Bad",
+        kind: "http_json",
+        url: "file:///etc/passwd",
+      }),
+    });
+    expect(badProto.status).toBe(400);
+
+    const reservedId = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: "claude",
+        displayName: "Claude Clone",
+        kind: "http_json",
+        url: "https://credits.example.com/api/v1/credits",
+      }),
+    });
+    expect(reservedId.status).toBe(400);
+
+    // 2. Upsert Hub-scoped HTTP mapped provider with bearer_file + sensitive header
+    const putHubRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: "router-pool",
+        displayName: "Router Credit Pool",
+        enabled: true,
+        scope: "hub",
+        kind: "http_json",
+        url: "https://credits.example.com/api/v1/credits",
+        method: "GET",
+        headers: {
+          "X-Org-Secret": "org-secret-val-123",
+          "X-Team": "platform",
+        },
+        auth: {
+          type: "bearer_file",
+          tokenFilePath: tokenFile,
+        },
+        responseFormat: "mapped",
+        fieldMap: {
+          windowLabel: "Gateway Credits",
+          limitAmount: "data.total_credits",
+          usedAmount: "data.total_usage",
+          currency: "data.currency",
+          planType: "plan",
+          extraUsageBalance: "data.booster_balance",
+          extraUsageLimit: "data.booster_limit",
+        },
+      }),
+    });
+    expect(putHubRes.status).toBe(200);
+    const putHubText = await putHubRes.text();
+    // Raw secret values and raw full path MUST NEVER appear in REST payloads
+    expect(putHubText).not.toContain(secretToken);
+    expect(putHubText).not.toContain("org-secret-val-123");
+    expect(putHubText).not.toContain(tempDir);
+
+    const putHubJson = JSON.parse(putHubText) as {
+      ok: boolean;
+      provider: {
+        id: string;
+        headers: Record<string, string>;
+        redactedHeaderNames: string[];
+        auth: { type: string; hasTokenFile: boolean; tokenFilePathMasked: string };
+      };
+    };
+    expect(putHubJson.provider.headers["X-Org-Secret"]).toBe("[REDACTED]");
+    expect(putHubJson.provider.headers["X-Team"]).toBe("platform");
+    expect(putHubJson.provider.redactedHeaderNames).toContain("X-Org-Secret");
+    expect(putHubJson.provider.auth).toEqual({
+      type: "bearer_file",
+      hasTokenFile: true,
+      tokenFilePathMasked: ".../router-secret.txt",
+    });
+
+    // 3. Re-upsert keeping "[REDACTED]" header & omitting tokenFilePath preserves stored secrets
+    const patchHubRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers/router-pool`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: "router-pool",
+        displayName: "Router Credit Pool v2",
+        enabled: true,
+        scope: "hub",
+        kind: "http_json",
+        url: "https://credits.example.com/api/v1/credits",
+        method: "GET",
+        headers: {
+          "X-Org-Secret": "[REDACTED]",
+          "X-Team": "platform",
+        },
+        auth: {
+          type: "bearer_file",
+        },
+        responseFormat: "mapped",
+        fieldMap: {
+          windowLabel: "Gateway Credits",
+          limitAmount: "data.total_credits",
+          usedAmount: "data.total_usage",
+          currency: "data.currency",
+          planType: "plan",
+          extraUsageBalance: "data.booster_balance",
+          extraUsageLimit: "data.booster_limit",
+        },
+      }),
+    });
+    expect(patchHubRes.status).toBe(200);
+
+    // 4. Test endpoint probes live and populates monetary window + extraUsage
+    const testRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers/router-pool/test`, {
+      method: "POST",
+      headers,
+    });
+    expect(testRes.status).toBe(200);
+    const testJson = (await testRes.json()) as {
+      ok: boolean;
+      reading: {
+        nodeId: string;
+        scope: string;
+        source: string;
+        status: string;
+        windows: Array<{ remainingAmount: number; limitAmount: number; unit: string }>;
+        extraUsage: { balance: number; limit: number; currency: string };
+      };
+    };
+    expect(testJson.ok).toBe(true);
+    expect(testJson.reading.nodeId).toBe("hub");
+    expect(testJson.reading.scope).toBe("hub");
+    expect(testJson.reading.source).toBe("custom_api");
+    expect(testJson.reading.windows[0]).toMatchObject({
+      remainingAmount: 483.78,
+      limitAmount: 483.87,
+      unit: "USD",
+    });
+    expect(testJson.reading.extraUsage).toMatchObject({
+      balance: 50,
+      limit: 100,
+      currency: "USD",
+    });
+    expect(upstreamCalls).toBe(1);
+
+    // 5. GET /api/v1/providers/quota reuses 5m fresh cache without hitting upstream again
+    now += 60_000;
+    const quota1 = await fetch(`${hub.baseUrl}/api/v1/providers/quota`, { headers });
+    expect(quota1.status).toBe(200);
+    const quota1Json = (await quota1.json()) as {
+      readings: Array<{ provider: string; scope?: string; stale: boolean; windows: Array<{ remainingAmount?: number }> }>;
+    };
+    expect(upstreamCalls).toBe(1);
+    const hubReading = quota1Json.readings.find((r) => r.provider === "router-pool");
+    expect(hubReading?.scope).toBe("hub");
+    expect(hubReading?.windows[0]?.remainingAmount).toBe(483.78);
+
+    // 6. After 5m TTL, upstream failure preserves stale reading AND scrubs token from lastError
+    now += 6 * 60_000;
+    failUpstream = true;
+    const quota2 = await fetch(`${hub.baseUrl}/api/v1/providers/quota`, { headers });
+    const quota2Text = await quota2.text();
+    expect(quota2Text).not.toContain(secretToken);
+    const quota2Json = JSON.parse(quota2Text) as {
+      readings: Array<{ provider: string; stale: boolean; lastError?: string; windows: Array<{ remainingAmount?: number }> }>;
+    };
+    expect(upstreamCalls).toBe(2);
+    const staleHub = quota2Json.readings.find((r) => r.provider === "router-pool");
+    expect(staleHub?.stale).toBe(true);
+    expect(staleHub?.windows[0]?.remainingAmount).toBe(483.78);
+    expect(staleHub?.lastError).toContain("[REDACTED]");
+
+    // 7. Upsert Node-scoped command custom provider & verify RPC forwarding + test + list + delete
+    const putNodeRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: "node-local-pool",
+        displayName: "Node Local Pool",
+        enabled: true,
+        scope: "node",
+        nodeId: "node-custom-1",
+        kind: "command",
+        command: "/usr/local/bin/local-quota",
+        args: ["--json"],
+      }),
+    });
+    expect(putNodeRes.status).toBe(200);
+
+    const testNodeRes = await fetch(
+      `${hub.baseUrl}/api/v1/cli-quota/custom-providers/node-local-pool/test`,
+      { method: "POST", headers },
+    );
+    expect(testNodeRes.status).toBe(200);
+    const testNodeJson = (await testNodeRes.json()) as {
+      ok: boolean;
+      reading: { nodeId: string; scope: string; provider: string; source: string };
+    };
+    expect(testNodeJson.ok).toBe(true);
+    expect(testNodeJson.reading).toMatchObject({
+      nodeId: "node-custom-1",
+      scope: "node",
+      provider: "node-local-pool",
+      source: "custom_command",
+    });
+    expect(
+      nodeCustomRpcCalls.some(
+        (p) =>
+          p.provider === "node-local-pool" &&
+          Array.isArray(p.customProviders) &&
+          (p.customProviders as Array<{ id: string }>)[0]?.id === "node-local-pool",
+      ),
+    ).toBe(true);
+
+    const listRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, { headers });
+    const listJson = (await listRes.json()) as { providers: Array<{ id: string }> };
+    expect(listJson.providers.map((p) => p.id)).toEqual(["router-pool", "node-local-pool"]);
+
+    const delRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers/router-pool`, {
+      method: "DELETE",
+      headers,
+    });
+    expect(delRes.status).toBe(200);
+
+    const listAfterDel = await (
+      await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, { headers })
+    ).json() as { providers: Array<{ id: string }> };
+    expect(listAfterDel.providers.map((p) => p.id)).toEqual(["node-local-pool"]);
   });
 });

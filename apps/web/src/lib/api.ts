@@ -5958,7 +5958,11 @@ export type QuotaDataSource =
   | "official_rpc"
   | "passive_session"
   | "manual_oauth"
-  | "official_api";
+  | "official_api"
+  | "custom_api"
+  | "custom_command";
+
+export type CustomQuotaScope = "hub" | "node";
 
 export type QuotaStatus =
   | "ok"
@@ -6008,6 +6012,7 @@ export interface QuotaExtraUsage {
 export interface ProviderQuotaReading {
   nodeId: string;
   nodeName?: string;
+  scope?: CustomQuotaScope;
   provider: string;
   displayName: string;
   status: QuotaStatus;
@@ -6022,6 +6027,102 @@ export interface ProviderQuotaReading {
   staleReason?: string | null;
   lastError?: string | null;
   cooldownUntilMs?: number | null;
+}
+
+export interface CustomQuotaFieldMap {
+  windowLabel?: string;
+  windowsPath?: string;
+  usedAmount?: string;
+  remainingAmount?: string;
+  limitAmount?: string;
+  usedPercent?: string;
+  remainingPercent?: string;
+  resetsAt?: string;
+  currency?: string;
+  defaultCurrency?: string;
+  unit?: string;
+  planType?: string;
+  extraUsageBalance?: string;
+  extraUsageLimit?: string;
+  extraUsageUsed?: string;
+  extraUsageCurrency?: string;
+}
+
+export interface CustomQuotaHttpAuthView {
+  type: "none" | "bearer_file" | "header_file";
+  headerName?: string;
+  hasTokenFile: boolean;
+  tokenFilePathMasked?: string;
+}
+
+export interface CustomQuotaHttpAuthUpsert {
+  type: "none" | "bearer_file" | "header_file";
+  headerName?: string;
+  tokenFilePath?: string;
+}
+
+export type CustomQuotaProviderView =
+  | {
+      id: string;
+      displayName: string;
+      enabled: boolean;
+      scope: CustomQuotaScope;
+      nodeId?: string;
+      kind: "http_json";
+      url: string;
+      method: "GET" | "POST";
+      headers?: Record<string, string>;
+      redactedHeaderNames: string[];
+      body?: string;
+      auth?: CustomQuotaHttpAuthView;
+      timeoutMs: number;
+      responseFormat: "nous_v1" | "mapped";
+      fieldMap?: CustomQuotaFieldMap;
+    }
+  | {
+      id: string;
+      displayName: string;
+      enabled: boolean;
+      scope: CustomQuotaScope;
+      nodeId?: string;
+      kind: "command";
+      command: string;
+      args: string[];
+      timeoutMs: number;
+    };
+
+export type CustomQuotaProviderUpsertInput =
+  | {
+      id: string;
+      displayName: string;
+      enabled: boolean;
+      scope: CustomQuotaScope;
+      nodeId?: string;
+      kind: "http_json";
+      url: string;
+      method: "GET" | "POST";
+      headers?: Record<string, string>;
+      body?: string;
+      auth?: CustomQuotaHttpAuthUpsert;
+      timeoutMs: number;
+      responseFormat: "nous_v1" | "mapped";
+      fieldMap?: CustomQuotaFieldMap;
+    }
+  | {
+      id: string;
+      displayName: string;
+      enabled: boolean;
+      scope: CustomQuotaScope;
+      nodeId?: string;
+      kind: "command";
+      command: string;
+      args: string[];
+      timeoutMs: number;
+    };
+
+export interface CustomQuotaProviderTestResponse {
+  ok: boolean;
+  reading: ProviderQuotaReading;
 }
 
 export interface ProviderQuotaPolicy {
@@ -6142,6 +6243,57 @@ export async function updateProviderQuotaPolicy(
     {
       method: "PATCH",
       body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function fetchCustomQuotaProviders(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<{ providers: CustomQuotaProviderView[] }> {
+  return await hubFetch<{ providers: CustomQuotaProviderView[] }>(
+    hubUrl,
+    "/api/v1/cli-quota/custom-providers",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function upsertCustomQuotaProvider(
+  hubUrl: string,
+  payload: CustomQuotaProviderUpsertInput,
+): Promise<{ ok: true; provider: CustomQuotaProviderView }> {
+  return await hubFetch<{ ok: true; provider: CustomQuotaProviderView }>(
+    hubUrl,
+    "/api/v1/cli-quota/custom-providers",
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteCustomQuotaProvider(
+  hubUrl: string,
+  id: string,
+): Promise<{ ok: true; id: string; deleted: true }> {
+  return await hubFetch<{ ok: true; id: string; deleted: true }>(
+    hubUrl,
+    `/api/v1/cli-quota/custom-providers/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function testCustomQuotaProvider(
+  hubUrl: string,
+  id: string,
+): Promise<CustomQuotaProviderTestResponse> {
+  return await hubFetch<CustomQuotaProviderTestResponse>(
+    hubUrl,
+    `/api/v1/cli-quota/custom-providers/${encodeURIComponent(id)}/test`,
+    {
+      method: "POST",
     },
   );
 }

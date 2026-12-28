@@ -3047,6 +3047,9 @@ export class NodeAgent {
             provider: parsed.provider,
             allowManualClaudeOAuth: parsed.allowManualClaudeOAuth,
             skipIfCredentialFingerprintMatches: parsed.skipIfCredentialFingerprintMatches,
+            ...(parsed.customProviders && parsed.customProviders.length > 0
+              ? { customProviders: parsed.customProviders }
+              : {}),
             ...(this.browserExtraBinDirs.length > 0
               ? { extraBinDirs: this.browserExtraBinDirs }
               : {}),
