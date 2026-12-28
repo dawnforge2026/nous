@@ -13,7 +13,7 @@ import type {
   OutboxWorker,
   SessionRecord,
 } from "@nous/core-engine";
-import type { BotKnowledgeTarget, KnowledgeRegistry } from "@nous/knowledge";
+import type { BotKnowledgeTarget, CompiledKnowledgeContext, KnowledgeRegistry } from "@nous/knowledge";
 import type {
   ApprovalRequest,
   ArtifactRef,
@@ -33,12 +33,20 @@ import type {
   FederationPeerConfigInput,
   FederationPeerSummary,
   HubRelayConfigInput,
+  KnowledgeMemoryDiagnostics,
   LifecycleAction,
   LifecycleSourceKind,
   LifecycleStatusFile,
   LifecycleTarget,
   McpServerConfig,
   McpToolGroup,
+  MemoryCardCategory,
+  MemoryCardDetail,
+  MemoryCardPromoteInput,
+  MemoryCardScope,
+  MemoryCardUpsertInput,
+  MemoryListResponse,
+  MemoryQuotasConfig,
   NetworkBoundary,
   NodeCapabilities,
   OutboundResponse,
@@ -176,6 +184,10 @@ export interface HubServerOptions {
   knowledgeDir?: string;
   /** Optional read-only external skill directories mounted into KnowledgeRegistry. */
   externalSkillDirs?: string[];
+  /** Optional L4 bounded state memory quotas override. */
+  memoryQuotas?: Partial<MemoryQuotasConfig>;
+  /** Enable L4 active memory index injection into Turn 1 context (default true). */
+  memoryEnabled?: boolean;
   /** Optional directory containing built `apps/web/dist` PWA static bundle. */
   webDistDir?: string;
   hmacSecret?: string;
@@ -322,6 +334,17 @@ export interface TurnLifecycleServiceFacade {
     explicitUpdate?: string,
     opts?: { isWarmFollowup?: boolean },
   ): { systemContextUpdate?: string; briefHash?: string };
+  computeKnowledgeContextRefresh(
+    sess: SessionRecord | null | undefined,
+    knowledge: Pick<CompiledKnowledgeContext, "soulMd" | "invariantsMd" | "invariants">,
+    explicitUpdate?: string,
+    opts?: { isWarmFollowup?: boolean; turnCount?: number },
+  ): {
+    systemContextUpdate?: string;
+    knowledgeHash?: string;
+    refreshed: boolean;
+    reminded: boolean;
+  };
   submitTurnWithBriefRefresh(
     params: Parameters<CoreOrchestrator["submitTurn"]>[0],
   ): ReturnType<CoreOrchestrator["submitTurn"]>;
@@ -539,7 +562,10 @@ export interface DecisionServiceFacade {
 }
 
 export interface KnowledgeServiceFacade {
-  botKnowledgeTarget(bot: BotRecord | null | undefined): BotKnowledgeTarget | undefined;
+  botKnowledgeTarget(
+    bot: BotRecord | null | undefined,
+    opts?: { projectId?: string | null },
+  ): BotKnowledgeTarget | undefined;
   resolveSessionBotTarget(sessionId: string): BotKnowledgeTarget | undefined;
   isSkillAllowedForBotTarget(skillName: string, target?: BotKnowledgeTarget): boolean;
   enrichDraftWithSourceBot(draft: SkillDraft): EnrichedSkillDraft;
@@ -559,6 +585,47 @@ export interface KnowledgeServiceFacade {
     error?: string;
   }>;
   pushDraftCardToBoundChannels(sessionId: string, draft: SkillDraft): void;
+}
+
+export interface MemoryServiceFacade {
+  resolveProjectScope(
+    projectRef: string,
+    opts?: { requireKnownProject?: boolean },
+  ): { projectId: string | null; slug: string; label: string };
+  resolveBotScope(
+    botRef: string,
+    opts?: { requireKnownBot?: boolean },
+  ): { botId: string | null; slug: string; label: string };
+  listCards(opts?: {
+    scope?: "all" | MemoryCardScope;
+    projectId?: string;
+    botId?: string;
+    category?: MemoryCardCategory;
+    includeExpired?: boolean;
+  }): MemoryListResponse;
+  readCard(opts: {
+    scope: MemoryCardScope;
+    category: MemoryCardCategory;
+    key: string;
+    projectId?: string;
+    botId?: string;
+    recordHit?: boolean;
+  }): MemoryCardDetail | null;
+  upsertCard(
+    input: MemoryCardUpsertInput,
+  ): Promise<{ card: MemoryCardDetail; commitOid: string }>;
+  deleteCard(opts: {
+    scope: MemoryCardScope;
+    category: MemoryCardCategory;
+    key: string;
+    projectId?: string;
+    botId?: string;
+    reason?: string;
+  }): Promise<{ ok: true; commitOid: string; relativePath: string }>;
+  promoteCardToDraft(
+    input: MemoryCardPromoteInput & { sourceSession?: string },
+  ): { draft: EnrichedSkillDraft };
+  buildMemoryDiagnostics(opts?: { now?: Date }): KnowledgeMemoryDiagnostics;
 }
 
 export interface LifecycleServiceFacade {
@@ -797,6 +864,7 @@ export interface HubServices {
   browser: BrowserServiceFacade;
   decisions: DecisionServiceFacade;
   knowledge: KnowledgeServiceFacade;
+  memory: MemoryServiceFacade;
   lifecycle: LifecycleServiceFacade;
   outboxAndEvents: OutboxAndEventsServiceFacade;
   sessionFork: SessionForkServiceFacade;
@@ -898,6 +966,7 @@ export interface HubContext {
   // Shared mutable runtime state maps/sets
   readonly sessionLastCwd: Map<string, string>;
   readonly sessionBriefHashes: Map<string, string>;
+  readonly sessionKnowledgeHashes: Map<string, string>;
   readonly toolCallCategoriesBySession: Map<string, Map<string, ToolCategory>>;
   readonly childReportFlushInFlight: Set<string>;
   readonly doctorSyncInFlight: Set<string>;

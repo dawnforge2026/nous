@@ -18,6 +18,8 @@ import {
   extractFrictionEntries,
   findSimilarSkillOrDraft,
   hasExplicitFrictionHeading,
+  isIntentionalCancellationError,
+  isTaskKillOrCancelToolCall,
   redactSecrets,
   redactUnknownPayload,
 } from "@nous/knowledge";
@@ -28,6 +30,7 @@ import {
   type ApprovalRequest,
   type ChannelRouteRule,
   type CronJob,
+  type InvariantEntry,
   type McpServerConfig,
   type OutboundResponse,
 } from "@nous/protocol";
@@ -1112,17 +1115,17 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
           const existingSkills = this.ctx.knowledge.listSkillIndex(target);
-          const pendingDrafts = this.ctx.orchestrator.listSkillDrafts("proposed");
+          const existingDrafts = this.ctx.orchestrator.listSkillDrafts();
           for (const entry of frictions) {
-            const match = findSimilarSkillOrDraft(entry, existingSkills, pendingDrafts);
+            const match = findSimilarSkillOrDraft(entry, existingSkills, existingDrafts);
             if (match?.kind === "pending_draft") {
-              continue; // Avoid duplicate draft spam
+              continue; // Avoid duplicate draft spam or resurrecting rejected drafts
             }
             const proposal = distillSkillDraftFromFriction(entry, {
               updateSkillName: match?.kind === "existing_skill" ? match.name : undefined,
             });
             const draft = this.ctx.orchestrator.createSkillDraft(proposal);
-            pendingDrafts.push(draft);
+            existingDrafts.push(draft);
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
           }
         } else if (
@@ -1132,21 +1135,44 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           !isSilentNoReply(finalText)
         ) {
           // 2b. Self-Learning Post-Turn Trajectory Distillation (non-blocking, max 1 deduped draft, never auto-commits)
+          // Guard: ignore intentional task cancellation/termination failures so killed background tasks do not trigger noisy runs.
           const recentEvents = this.ctx.orchestrator.listSessionEvents(evt.sessionId, { tail: 200 });
           const turnEvents = recentEvents.filter((e) => e.turnIndex === evt.turnIndex);
-          const hadToolError = turnEvents.some(
-            (e) =>
-              e.kind === "tool_result" &&
-              Boolean((e.payload as { isError?: unknown } | undefined)?.isError === true),
-          );
-          if (hadToolError) {
+          let killCallSeenRecently = 0;
+          let hadActionableToolError = false;
+          for (const e of turnEvents) {
+            const p =
+              e.payload && typeof e.payload === "object" && !Array.isArray(e.payload)
+                ? (e.payload as Record<string, unknown>)
+                : {};
+            if (e.kind === "tool_call" || e.kind === "tool_start") {
+              const rawName = typeof p.name === "string" ? p.name : "";
+              if (isTaskKillOrCancelToolCall(rawName, p.input)) {
+                killCallSeenRecently = 3;
+              }
+            } else if (e.kind === "tool_result" || e.kind === "tool_end") {
+              if (Boolean(p.isError === true)) {
+                const rawOut = typeof p.output === "string" ? p.output : "";
+                if (!isIntentionalCancellationError(rawOut, p) && killCallSeenRecently <= 0) {
+                  hadActionableToolError = true;
+                  break;
+                }
+              }
+              if (killCallSeenRecently > 0) {
+                killCallSeenRecently -= 1;
+              }
+            }
+          }
+          if (hadActionableToolError) {
             const sid = evt.sessionId;
+            const targetTurnIndex = evt.turnIndex;
             setImmediate(() => {
               try {
                 if (!this.ctx.orchestrator.getSession(sid)) return;
                 getAnomalyService(this.ctx).distillSessionTrajectory(sid, {
                   maxDrafts: 1,
                   skipOnL0: true,
+                  turnIndex: targetTurnIndex,
                 });
               } catch {
                 // Best-effort post-turn trajectory distillation must never disrupt Hub
@@ -1426,9 +1452,16 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         );
       }
 
+      const botTarget = sess
+        ? this.ctx.services.knowledge.resolveSessionBotTarget(sess.id)
+        : this.ctx.services.knowledge.botKnowledgeTarget(bot);
+      let knowledgeSnapshot: {
+        soulMd: string;
+        invariantsMd: string;
+        invariants: InvariantEntry[];
+      };
       if (!payload.systemPrompt) {
-        const target = this.ctx.services.knowledge.botKnowledgeTarget(bot);
-        const compiled = this.ctx.knowledge.compileTurnContext(target);
+        const compiled = this.ctx.knowledge.compileTurnContext(botTarget);
         if (compiled.warnings.length > 0) {
           console.warn(
             `[nous hub] Turn context warnings for session ${effect.sessionId}: ${compiled.warnings.join("; ")}`,
@@ -1440,7 +1473,21 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         payload.systemPrompt = workstreamSection
           ? `${compiled.systemPromptSection}\n\n${workstreamSection}`
           : compiled.systemPromptSection;
+        knowledgeSnapshot = {
+          soulMd: compiled.soulMd,
+          invariantsMd: compiled.invariantsMd,
+          invariants: compiled.invariants,
+        };
+      } else {
+        const soulMd = this.ctx.knowledge.readSoul(botTarget);
+        const inv = this.ctx.knowledge.readInvariants(botTarget);
+        knowledgeSnapshot = {
+          soulMd,
+          invariantsMd: inv.markdown,
+          invariants: inv.entries,
+        };
       }
+      const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
       // Track Workstream briefMd hash even if turn was submitted directly via orchestrator.submitTurn,
       // and attach incremental systemContextUpdate on Turn 2+ if briefMd changed since previous turn.
       if (sess?.workstreamId) {
@@ -1448,7 +1495,6 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           typeof payload.systemContextUpdate === "string" && payload.systemContextUpdate.trim()
             ? payload.systemContextUpdate
             : undefined;
-        const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
         const refresh = this.ctx.services.turnLifecycle.computeWorkstreamBriefRefresh(
           sess,
           existingUpdate,
@@ -1460,6 +1506,25 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (refresh.briefHash) {
           this.ctx.sessionBriefHashes.set(sess.id, refresh.briefHash);
         }
+      }
+      // Track per-session L1 SOUL + L2 INVARIANTS hash and inject hot-refresh / 10-turn reminder
+      // into systemContextUpdate on Turn 2+ (combining cleanly with any Workstream briefMd refresh).
+      const existingUpdateAfterBrief =
+        typeof payload.systemContextUpdate === "string" && payload.systemContextUpdate.trim()
+          ? payload.systemContextUpdate
+          : undefined;
+      const knowledgeRefresh = this.ctx.services.turnLifecycle.computeKnowledgeContextRefresh(
+        sess,
+        knowledgeSnapshot,
+        existingUpdateAfterBrief,
+        { isWarmFollowup, turnCount: sess.turnCount },
+      );
+      const prevKnowledgeHash = this.ctx.sessionKnowledgeHashes.get(sess.id);
+      if (knowledgeRefresh.systemContextUpdate) {
+        payload.systemContextUpdate = knowledgeRefresh.systemContextUpdate;
+      }
+      if (knowledgeRefresh.knowledgeHash) {
+        this.ctx.sessionKnowledgeHashes.set(sess.id, knowledgeRefresh.knowledgeHash);
       }
       if (typeof payload.cwd === "string" && payload.cwd) {
         this.ctx.sessionLastCwd.set(effect.sessionId, payload.cwd);
@@ -1485,10 +1550,20 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
       }
 
-      await this.ctx.nodeBridge.callNodeRpc(effect.target, "session.run_turn", payload, {
-        priority: "normal",
-        timeoutMs: 15_000,
-      });
+      try {
+        await this.ctx.nodeBridge.callNodeRpc(effect.target, "session.run_turn", payload, {
+          priority: "normal",
+          timeoutMs: 15_000,
+        });
+      } catch (err) {
+        // Restore prior hash so outbox retry still emits any pending SOUL/INVARIANTS refresh
+        if (prevKnowledgeHash === undefined) {
+          this.ctx.sessionKnowledgeHashes.delete(sess.id);
+        } else {
+          this.ctx.sessionKnowledgeHashes.set(sess.id, prevKnowledgeHash);
+        }
+        throw err;
+      }
       // Long-running turn completes when Node sends `session.event` with `done`/`error`
       return { keepInflight: true };
     });

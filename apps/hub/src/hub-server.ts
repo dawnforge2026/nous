@@ -119,6 +119,7 @@ import {
 } from "./services/federation.js";
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
+import { MemoryService } from "./services/memory-service.js";
 import {
   APNS_JWT_CACHE_TTL_MS,
   APNS_PRODUCTION_BASE_URL,
@@ -223,6 +224,7 @@ export {
   isWildcardBindHost,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
+  MemoryService,
   MobilePushService,
   NodeHttp2ApnsProvider,
   NodeNotConnectedError,
@@ -334,6 +336,7 @@ export class HubServer {
   private readonly uiClients: Set<WebSocket>;
   private readonly sessionLastCwd = new Map<string, string>();
   private readonly sessionBriefHashes = new Map<string, string>();
+  private readonly sessionKnowledgeHashes = new Map<string, string>();
   private readonly toolCallCategoriesBySession = new Map<string, Map<string, ToolCategory>>();
   private readonly childReportFlushInFlight = new Set<string>();
   private readonly doctorSyncInFlight = new Set<string>();
@@ -521,6 +524,8 @@ export class HubServer {
     }
     this.knowledge = new KnowledgeRegistry(resolvedKnowledgeDir, {
       externalSkillDirs: opts.externalSkillDirs,
+      ...(opts.memoryQuotas ? { memoryQuotas: opts.memoryQuotas } : {}),
+      ...(opts.memoryEnabled !== undefined ? { memoryEnabled: opts.memoryEnabled } : {}),
     });
 
     this.hooks = new HubHookRegistry(this.orchestrator, {
@@ -801,6 +806,7 @@ export class HubServer {
         broadcastNodeStatus(broadcastUi, nodeId, status, extra),
       sessionLastCwd: this.sessionLastCwd,
       sessionBriefHashes: this.sessionBriefHashes,
+      sessionKnowledgeHashes: this.sessionKnowledgeHashes,
       toolCallCategoriesBySession: this.toolCallCategoriesBySession,
       childReportFlushInFlight: this.childReportFlushInFlight,
       doctorSyncInFlight: this.doctorSyncInFlight,
@@ -827,6 +833,8 @@ export class HubServer {
       enrichIncomingTurnEvent: (sid, e) => rawTurnLifecycle.enrichIncomingTurnEvent(sid, e),
       computeWorkstreamBriefRefresh: (s, u, o) =>
         rawTurnLifecycle.computeWorkstreamBriefRefresh(s, u, o),
+      computeKnowledgeContextRefresh: (s, k, u, o) =>
+        rawTurnLifecycle.computeKnowledgeContextRefresh(s, k, u, o),
       submitTurnWithBriefRefresh: (params) => rawTurnLifecycle.submitTurnWithBriefRefresh(params),
       submitTurnWithBriefRefreshAsync: async (params) => {
         const sess = this.orchestrator.getSession(params.sessionId);
@@ -872,6 +880,7 @@ export class HubServer {
     services.browser = new BrowserService(this.ctx);
     services.decisions = new DecisionService(this.ctx);
     services.knowledge = new KnowledgeService(this.ctx);
+    services.memory = new MemoryService(this.ctx);
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
@@ -894,7 +903,7 @@ export class HubServer {
       this.internalRelayDispatchSecret,
     );
 
-    // Register all 45 built-in MCP tools, outbox handlers, and event bridges
+    // Register all 49 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);
     services.outboxAndEvents.registerOutboxHandlers();
     this.unsubscribeBus = services.outboxAndEvents.wireDurableEventListeners();
@@ -1410,6 +1419,7 @@ export class HubServer {
     this.browserLeases.clear();
     this.sessionLastCwd.clear();
     this.sessionBriefHashes.clear();
+    this.sessionKnowledgeHashes.clear();
 
     for (const e of this.ephemeralRunResolvers.values()) {
       clearTimeout(e.timer);

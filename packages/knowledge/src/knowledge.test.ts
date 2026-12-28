@@ -1605,4 +1605,58 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
       }),
     ).rejects.toMatchObject({ code: "INVARIANT_NOT_FOUND" });
   });
+
+  it("always exposes Bot-private skills in listSkillIndex and hasBotPrivateSkill regardless of enabledSkills/skillPacks allowlist", async () => {
+    const repoDir = makeRepoDir("nous-bot-priv-auto");
+    const extDir = makeRepoDir("nous-bot-priv-ext");
+    mkdirSync(join(extDir, "ext-allowed"), { recursive: true });
+    mkdirSync(join(extDir, "ext-hidden"), { recursive: true });
+    writeFileSync(
+      join(extDir, "ext-allowed", "SKILL.md"),
+      "---\nname: ext-allowed\ndescription: Allowed external skill\n---\nAllowed ext body\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(extDir, "ext-hidden", "SKILL.md"),
+      "---\nname: ext-hidden\ndescription: Hidden external skill\n---\nHidden ext body\n",
+      "utf-8",
+    );
+
+    const registry = new KnowledgeRegistry(repoDir, {
+      externalSkillDirs: [extDir],
+      includeDefaultExternalSkills: false,
+    });
+    await registry.init();
+
+    // Global skill not in pack -> should remain hidden for restricted bot
+    mkdirSync(join(repoDir, "global", "skills", "global-hidden"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "global", "skills", "global-hidden", "SKILL.md"),
+      "---\nname: global-hidden\ndescription: Hidden global skill\n---\nHidden global body\n",
+      "utf-8",
+    );
+    registry.writeSkillPack("minimal-pack", ["ext-allowed"]);
+
+    // Bot-private skill NOT listed in enabledSkills or skillPacks -> MUST still be visible!
+    registry.ensureBotKnowledgeDir("qa-bot", { soulMd: "# QA Bot\n" });
+    mkdirSync(join(repoDir, "bots", "qa-bot", "skills", "bot-private-playbook"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "bots", "qa-bot", "skills", "bot-private-playbook", "SKILL.md"),
+      "---\nname: bot-private-playbook\ndescription: Bot-owned private skill\n---\nPrivate playbook body\n",
+      "utf-8",
+    );
+
+    const target = {
+      slug: "qa-bot",
+      enabledSkills: [],
+      skillPacks: ["minimal-pack"],
+    };
+
+    const indexed = registry.listSkillIndex(target);
+    expect(indexed.map((s) => s.name)).toEqual(["bot-private-playbook", "ext-allowed"]);
+    expect(indexed.find((s) => s.name === "bot-private-playbook")?.source).toBe("bot");
+    expect(registry.hasBotPrivateSkill("bot-private-playbook", target)).toBe(true);
+    expect(registry.hasBotPrivateSkill("global-hidden", target)).toBe(false);
+    expect(registry.hasBotPrivateSkill("ext-allowed", target)).toBe(false);
+  });
 });

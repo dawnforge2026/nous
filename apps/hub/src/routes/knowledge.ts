@@ -43,10 +43,60 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
   // Knowledge & Skill Drafts API
   app.get("/api/v1/knowledge/context", (c) => {
     const botRef = c.req.query("botId");
+    const projectId = c.req.query("projectId")?.trim() || undefined;
     const target = botRef
-      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef))
-      : undefined;
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef), {
+          projectId,
+        })
+      : projectId
+        ? (() => {
+            const resolved = ctx.services.memory.resolveProjectScope(projectId, {
+              requireKnownProject: false,
+            });
+            return {
+              projectId: resolved.projectId ?? undefined,
+              projectSlug: resolved.slug,
+              projectName: resolved.label,
+            };
+          })()
+        : undefined;
     return c.json(ctx.knowledge.compileTurnContext(target));
+  });
+
+  app.get("/api/v1/knowledge/search", (c) => {
+    const query = (c.req.query("q") ?? "").trim();
+    const botRef = c.req.query("botId")?.trim();
+    const projectId = c.req.query("projectId")?.trim() || undefined;
+    const rawLimit = c.req.query("limit");
+    let limit = 20;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsed = Number(rawLimit);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+          400,
+        );
+      }
+      limit = Math.min(100, Math.floor(parsed));
+    }
+    const target = botRef
+      ? ctx.services.knowledge.botKnowledgeTarget(ctx.orchestrator.getBotByNameOrId(botRef), {
+          projectId,
+        })
+      : projectId
+        ? (() => {
+            const resolved = ctx.services.memory.resolveProjectScope(projectId, {
+              requireKnownProject: false,
+            });
+            return {
+              projectId: resolved.projectId ?? undefined,
+              projectSlug: resolved.slug,
+              projectName: resolved.label,
+            };
+          })()
+        : undefined;
+    const hits = query ? ctx.knowledge.searchKnowledgeIndex(query, target, { limit }) : [];
+    return c.json({ query, hits });
   });
 
   app.get("/api/v1/knowledge/skills/:name", (c) => {
@@ -239,7 +289,11 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         }
         staleInvariantDays = Math.floor(parsed);
       }
-      return c.json(ctx.knowledge.diagnose({ staleInvariantDays }));
+      const baseDiagnostics = ctx.knowledge.diagnose({ staleInvariantDays });
+      return c.json({
+        ...baseDiagnostics,
+        memoryDiagnostics: ctx.services.memory.buildMemoryDiagnostics(),
+      });
     } catch (err) {
       const mapped = handleKnowledgeError(err);
       if (mapped) return c.json(mapped.body, mapped.status);
@@ -489,6 +543,7 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
         anomalyId: input.anomalyId ?? null,
         maxDrafts: input.maxDrafts,
         dedupThreshold: input.dedupThreshold,
+        ...(input.turnIndex !== undefined ? { turnIndex: input.turnIndex } : {}),
       });
       return c.json(result);
     } catch (err) {

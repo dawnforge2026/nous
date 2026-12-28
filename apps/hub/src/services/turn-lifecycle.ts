@@ -5,7 +5,7 @@ import {
   sanitizeAcpExtensionForPersistence,
   type SessionRecord,
 } from "@nous/core-engine";
-import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
+import { redactSecrets, redactUnknownPayload, type CompiledKnowledgeContext } from "@nous/knowledge";
 import {
   ArtifactRefSchema,
   buildNousHubMcpServerName,
@@ -26,7 +26,10 @@ import {
   extractDelegationLinkageFromRaw,
   extractMinimalBriefExcerpt,
   sha256Utf8,
+  truncateToUtf8Bytes,
 } from "../utils/http-helpers.js";
+
+const MAX_INVARIANT_REMINDER_BYTES = 2048;
 
 export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   private readonly toolCallNamesBySession = new Map<string, Map<string, string>>();
@@ -411,6 +414,99 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
     return { systemContextUpdate: cleanExplicit, briefHash: currentHash };
   }
 
+  public computeKnowledgeContextRefresh(
+    sess: SessionRecord | null | undefined,
+    knowledge: Pick<CompiledKnowledgeContext, "soulMd" | "invariantsMd" | "invariants">,
+    explicitUpdate?: string,
+    opts?: { isWarmFollowup?: boolean; turnCount?: number },
+  ): {
+    systemContextUpdate?: string;
+    knowledgeHash?: string;
+    refreshed: boolean;
+    reminded: boolean;
+  } {
+    const cleanExplicit = explicitUpdate?.trim() || undefined;
+    if (!sess) {
+      return { systemContextUpdate: cleanExplicit, refreshed: false, reminded: false };
+    }
+
+    const knowledgeHash = sha256Utf8(`${knowledge.soulMd}\n---\n${knowledge.invariantsMd}`).slice(
+      0,
+      16,
+    );
+    const prevHash = this.ctx.sessionKnowledgeHashes.get(sess.id);
+    const turnCount = opts?.turnCount ?? sess.turnCount;
+    const isWarm = opts?.isWarmFollowup ?? turnCount >= 2;
+
+    if (isWarm && prevHash !== undefined && prevHash !== knowledgeHash) {
+      const knowledgeDelta = redactSecrets(
+        [
+          "## Updated Soul / Invariants",
+          "The Bot's SOUL.md or INVARIANTS.md was updated since your previous turn:",
+          "",
+          "### L1 · Soul",
+          knowledge.soulMd.trim(),
+          "",
+          "### L2 · Hard Invariants",
+          knowledge.invariantsMd.trim(),
+        ].join("\n"),
+      );
+      return {
+        systemContextUpdate: cleanExplicit
+          ? `${cleanExplicit}\n\n${knowledgeDelta}`
+          : knowledgeDelta,
+        knowledgeHash,
+        refreshed: true,
+        reminded: false,
+      };
+    }
+
+    if (
+      isWarm &&
+      turnCount > 0 &&
+      turnCount % 10 === 0 &&
+      knowledge.invariants.length > 0
+    ) {
+      const header = "## L2 Hard Invariants Reminder\n";
+      let reminder = header;
+      let included = 0;
+      for (const inv of knowledge.invariants) {
+        const line = redactSecrets(
+          `- [${inv.id}] (verified_at: ${inv.verifiedAt}) ${inv.rule.trim()}\n`,
+        );
+        if (Buffer.byteLength(reminder + line, "utf-8") <= MAX_INVARIANT_REMINDER_BYTES) {
+          reminder += line;
+          included += 1;
+        } else {
+          break;
+        }
+      }
+      if (included === 0) {
+        const first = knowledge.invariants[0]!;
+        const fallbackLine = redactSecrets(
+          `- [${first.id}] (verified_at: ${first.verifiedAt}) ${first.rule.trim()}`,
+        );
+        reminder = truncateToUtf8Bytes(`${header}${fallbackLine}`, MAX_INVARIANT_REMINDER_BYTES);
+      }
+      const compactReminder = reminder.trimEnd();
+      return {
+        systemContextUpdate: cleanExplicit
+          ? `${cleanExplicit}\n\n${compactReminder}`
+          : compactReminder,
+        knowledgeHash,
+        refreshed: false,
+        reminded: true,
+      };
+    }
+
+    return {
+      systemContextUpdate: cleanExplicit,
+      knowledgeHash,
+      refreshed: false,
+      reminded: false,
+    };
+  }
+
   public submitTurnWithBriefRefresh(
     params: Parameters<CoreOrchestrator["submitTurn"]>[0],
   ): ReturnType<CoreOrchestrator["submitTurn"]> {
@@ -520,6 +616,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
   ): void {
     this.ctx.sessionLastCwd.delete(sessionId);
     this.ctx.sessionBriefHashes.delete(sessionId);
+    this.ctx.sessionKnowledgeHashes.delete(sessionId);
     this.ctx.toolCallCategoriesBySession.delete(sessionId);
     this.toolCallNamesBySession.delete(sessionId);
     this.ctx.services.outboxAndEvents.clearLiveThinkingSnapshot(sessionId);

@@ -12,6 +12,7 @@ export const SkillDraftSourceKindSchema = z.enum([
   "manual",
   "explicit_friction",
   "trajectory_distill",
+  "memory_promote",
 ]);
 export type SkillDraftSourceKind = z.infer<typeof SkillDraftSourceKindSchema>;
 
@@ -715,6 +716,58 @@ export type KnowledgeStaleInvariantDiagnostic = z.infer<
   typeof KnowledgeStaleInvariantDiagnosticSchema
 >;
 
+export const KnowledgeMemoryExpiredDiagnosticSchema = z.object({
+  scope: z.enum(["global", "project", "bot"]),
+  scopeId: z.string().nullable(),
+  category: z.enum(["preference", "env", "map", "pitfall"]),
+  key: z.string().min(1),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
+export type KnowledgeMemoryExpiredDiagnostic = z.infer<
+  typeof KnowledgeMemoryExpiredDiagnosticSchema
+>;
+
+export const KnowledgeMemoryStaleDiagnosticSchema = z.object({
+  scope: z.enum(["global", "project", "bot"]),
+  scopeId: z.string().nullable(),
+  category: z.enum(["preference", "env", "map", "pitfall"]),
+  key: z.string().min(1),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  ageDays: z.number().int().nonnegative(),
+  hitCount: z.number().int().nonnegative(),
+});
+export type KnowledgeMemoryStaleDiagnostic = z.infer<
+  typeof KnowledgeMemoryStaleDiagnosticSchema
+>;
+
+export const KnowledgeMemoryQuotaWarningSchema = z.object({
+  scope: z.enum(["global", "project", "bot"]),
+  scopeId: z.string().nullable(),
+  used: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+});
+export type KnowledgeMemoryQuotaWarning = z.infer<typeof KnowledgeMemoryQuotaWarningSchema>;
+
+export const KnowledgeMemoryDiagnosticsSchema = z.object({
+  totalCards: z.number().int().nonnegative(),
+  expiredCards: z.array(KnowledgeMemoryExpiredDiagnosticSchema),
+  staleCards: z.array(KnowledgeMemoryStaleDiagnosticSchema),
+  quotaWarnings: z.array(KnowledgeMemoryQuotaWarningSchema),
+});
+export type KnowledgeMemoryDiagnostics = z.infer<typeof KnowledgeMemoryDiagnosticsSchema>;
+
+export const KnowledgeCombinedInvariantsWarningSchema = z.object({
+  scope: z.string().min(1),
+  byteSize: z.number().int().nonnegative(),
+  maxBytes: z.number().int().positive(),
+  count: z.number().int().nonnegative(),
+  maxCount: z.number().int().positive(),
+  message: z.string().min(1).optional(),
+});
+export type KnowledgeCombinedInvariantsWarning = z.infer<
+  typeof KnowledgeCombinedInvariantsWarningSchema
+>;
+
 export const KnowledgeDiagnosticsResultSchema = z.object({
   invalidSkills: z.array(KnowledgeInvalidSkillDiagnosticSchema),
   shadowedSkills: z.array(KnowledgeShadowedSkillDiagnosticSchema),
@@ -733,6 +786,8 @@ export const KnowledgeDiagnosticsResultSchema = z.object({
       staleInvariantsCount: z.number().int().nonnegative(),
     })
     .optional(),
+  memoryDiagnostics: KnowledgeMemoryDiagnosticsSchema.optional(),
+  combinedInvariantsWarnings: z.array(KnowledgeCombinedInvariantsWarningSchema).optional(),
 });
 export type KnowledgeDiagnosticsResult = z.infer<typeof KnowledgeDiagnosticsResultSchema>;
 export const KnowledgeDiagnosticsResponseSchema = KnowledgeDiagnosticsResultSchema;
@@ -758,5 +813,205 @@ export const KnowledgeVerifyInvariantResultSchema = z.object({
   changed: z.boolean(),
 });
 export type KnowledgeVerifyInvariantResult = z.infer<typeof KnowledgeVerifyInvariantResultSchema>;
+
+// ============================================================================
+// L4 Bounded State Memory (Global / Project / Bot Git-Backed State Cards)
+// ============================================================================
+
+export const MEMORY_CARD_SCOPES = ["global", "project", "bot"] as const;
+export const MemoryCardScopeSchema = z.enum(MEMORY_CARD_SCOPES);
+export type MemoryCardScope = z.infer<typeof MemoryCardScopeSchema>;
+
+export const MEMORY_CARD_CATEGORIES = ["preference", "env", "map", "pitfall"] as const;
+export const MemoryCardCategorySchema = z.enum(MEMORY_CARD_CATEGORIES);
+export type MemoryCardCategory = z.infer<typeof MemoryCardCategorySchema>;
+
+export const MemoryCardKeyRegex = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+export const MEMORY_CARD_KEY_REGEX = MemoryCardKeyRegex;
+
+export const MEMORY_CARD_MAX_BODY_BYTES = 2048;
+export const MEMORY_CARD_MAX_SUMMARY_CHARS = 160;
+export const MEMORY_CARD_DEFAULT_STALE_DAYS = 60;
+export const MEMORY_L4_INDEX_MAX_BYTES = 2048;
+
+export const DEFAULT_MEMORY_QUOTAS = {
+  global: 30,
+  project: 30,
+  bot: 25,
+  pitfallPerScope: 20,
+} as const;
+
+export const MemoryQuotasConfigSchema = z.object({
+  global: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.global),
+  project: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.project),
+  bot: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.bot),
+  pitfallPerScope: z.number().int().min(1).max(200).default(DEFAULT_MEMORY_QUOTAS.pitfallPerScope),
+});
+export type MemoryQuotasConfig = z.infer<typeof MemoryQuotasConfigSchema>;
+
+export const DEFAULT_MEMORY_CONSOLIDATOR_CONFIG = {
+  enabled: false,
+  timeoutMs: 30_000,
+  maxOpsPerRun: 8,
+  dailyGcCron: "0 4 * * *",
+} as const;
+
+export const MemoryConsolidatorConfigSchema = z.object({
+  enabled: z.boolean().default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.enabled),
+  nodeId: z.string().trim().min(1).optional(),
+  provider: z.string().trim().min(1).optional(),
+  model: z.string().trim().min(1).optional(),
+  timeoutMs: z.number().int().min(1000).max(300_000).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.timeoutMs),
+  maxOpsPerRun: z.number().int().min(1).max(50).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.maxOpsPerRun),
+  dailyGcCron: z.string().trim().min(1).default(DEFAULT_MEMORY_CONSOLIDATOR_CONFIG.dailyGcCron),
+});
+export type MemoryConsolidatorConfig = z.infer<typeof MemoryConsolidatorConfigSchema>;
+
+export const MemoryConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  quotas: MemoryQuotasConfigSchema.default(() => ({ ...DEFAULT_MEMORY_QUOTAS })),
+  consolidator: MemoryConsolidatorConfigSchema.default(() => ({
+    ...DEFAULT_MEMORY_CONSOLIDATOR_CONFIG,
+  })),
+});
+export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
+
+export const MemoryCardRecordSchema = z.object({
+  scope: MemoryCardScopeSchema,
+  scopeId: z.string().nullable(),
+  scopeLabel: z.string().min(1),
+  category: MemoryCardCategorySchema,
+  key: z.string().regex(MemoryCardKeyRegex, "Memory card key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
+  relativePath: z.string().min(1),
+  summary: z.string().max(MEMORY_CARD_MAX_SUMMARY_CHARS),
+  updatedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "updatedAt must be YYYY-MM-DD"),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "verifiedAt must be YYYY-MM-DD"),
+  ttlDays: z.number().int().positive().nullable(),
+  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "expiresAt must be YYYY-MM-DD").nullable(),
+  isExpired: z.boolean(),
+  isStale: z.boolean(),
+  sourceSession: z.string().nullable(),
+  byteSize: z.number().int().nonnegative(),
+  hitCount: z.number().int().nonnegative(),
+  lastHitAt: z.number().int().nonnegative().nullable(),
+});
+export type MemoryCardRecord = z.infer<typeof MemoryCardRecordSchema>;
+
+export const MemoryCardDetailSchema = MemoryCardRecordSchema.extend({
+  content: z.string(),
+});
+export type MemoryCardDetail = z.infer<typeof MemoryCardDetailSchema>;
+
+export const MemoryCardUpsertInputSchema = z.object({
+  scope: MemoryCardScopeSchema,
+  projectId: z.string().trim().min(1).optional(),
+  botId: z.string().trim().min(1).optional(),
+  category: MemoryCardCategorySchema,
+  key: z.string().regex(MemoryCardKeyRegex, "Memory card key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
+  summary: z.string().trim().min(1).max(MEMORY_CARD_MAX_SUMMARY_CHARS),
+  content: z.string().min(1),
+  ttlDays: z.number().int().positive().max(3650).nullable().optional(),
+  verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "verifiedAt must be YYYY-MM-DD").optional(),
+  sourceSession: z.string().trim().min(1).max(128).optional(),
+  commitMessage: z.string().trim().max(200).optional(),
+});
+export type MemoryCardUpsertInput = z.infer<typeof MemoryCardUpsertInputSchema>;
+
+export const MemoryCardPromoteInputSchema = z.object({
+  scope: MemoryCardScopeSchema,
+  projectId: z.string().trim().min(1).optional(),
+  botId: z.string().trim().min(1).optional(),
+  category: MemoryCardCategorySchema,
+  key: z.string().regex(MemoryCardKeyRegex, "Memory card key must match ^[a-z0-9][a-z0-9._-]{1,63}$"),
+  targetKind: z.enum(["skill", "invariant"]),
+  title: z.string().trim().min(1).max(120).optional(),
+});
+export type MemoryCardPromoteInput = z.infer<typeof MemoryCardPromoteInputSchema>;
+
+export const MemoryScopeQuotaUsageSchema = z.object({
+  used: z.number().int().nonnegative(),
+  limit: z.number().int().positive(),
+  pitfallUsed: z.number().int().nonnegative(),
+  pitfallLimit: z.number().int().positive(),
+});
+export type MemoryScopeQuotaUsage = z.infer<typeof MemoryScopeQuotaUsageSchema>;
+
+export const MemoryLabeledQuotaUsageSchema = MemoryScopeQuotaUsageSchema.extend({
+  label: z.string().min(1),
+});
+export type MemoryLabeledQuotaUsage = z.infer<typeof MemoryLabeledQuotaUsageSchema>;
+
+export const MemoryQuotasSnapshotSchema = z.object({
+  global: MemoryScopeQuotaUsageSchema,
+  projects: z.record(z.string(), MemoryLabeledQuotaUsageSchema),
+  bots: z.record(z.string(), MemoryLabeledQuotaUsageSchema),
+});
+export type MemoryQuotasSnapshot = z.infer<typeof MemoryQuotasSnapshotSchema>;
+
+export const MemoryListResponseSchema = z.object({
+  cards: z.array(MemoryCardRecordSchema),
+  quotas: MemoryQuotasSnapshotSchema,
+});
+export type MemoryListResponse = z.infer<typeof MemoryListResponseSchema>;
+
+export const MemoryConsolidationOpSchema = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("upsert"),
+    scope: MemoryCardScopeSchema,
+    category: MemoryCardCategorySchema,
+    key: z.string().regex(MemoryCardKeyRegex),
+    summary: z.string().trim().min(1).max(MEMORY_CARD_MAX_SUMMARY_CHARS),
+    content: z.string().min(1),
+    ttlDays: z.number().int().positive().max(3650).nullable().optional(),
+    reason: z.string().trim().max(240).optional(),
+  }),
+  z.object({
+    op: z.literal("delete"),
+    scope: MemoryCardScopeSchema,
+    category: MemoryCardCategorySchema,
+    key: z.string().regex(MemoryCardKeyRegex),
+    reason: z.string().trim().min(1).max(240),
+  }),
+  z.object({
+    op: z.literal("promote"),
+    scope: MemoryCardScopeSchema,
+    category: MemoryCardCategorySchema,
+    key: z.string().regex(MemoryCardKeyRegex),
+    targetKind: z.enum(["skill", "invariant"]),
+    title: z.string().trim().min(1).max(120).optional(),
+    reason: z.string().trim().max(240).optional(),
+  }),
+]);
+export type MemoryConsolidationOp = z.infer<typeof MemoryConsolidationOpSchema>;
+
+export const MemoryConsolidationPlanSchema = z.object({
+  ops: z.array(MemoryConsolidationOpSchema).default([]),
+  summary: z.string().trim().max(400).optional(),
+});
+export type MemoryConsolidationPlan = z.infer<typeof MemoryConsolidationPlanSchema>;
+
+export const MemoryConsolidationRunStatusSchema = z.enum([
+  "succeeded",
+  "failed",
+  "skipped",
+  "noop",
+]);
+export type MemoryConsolidationRunStatus = z.infer<typeof MemoryConsolidationRunStatusSchema>;
+
+export const MemoryConsolidationRunSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().nullable(),
+  botId: z.string().nullable(),
+  projectId: z.string().nullable(),
+  triggerReason: z.string().min(1),
+  status: MemoryConsolidationRunStatusSchema,
+  ops: z.array(MemoryConsolidationOpSchema).default([]),
+  opCount: z.number().int().nonnegative(),
+  commitOid: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  durationMs: z.number().int().nonnegative(),
+  createdAt: z.number().int().positive(),
+});
+export type MemoryConsolidationRun = z.infer<typeof MemoryConsolidationRunSchema>;
 
 
