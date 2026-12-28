@@ -1721,9 +1721,11 @@ rl.on("line", async (line) => {
       // Compound: read guarded path + write unrelated path
       { command: "git -C /repo/protected log -n 3 && echo done > /tmp/check.log" },
       { command: "cat /etc/hosts && echo ok > /tmp/hosts-check.txt" },
-      // Read-only command substitution & subshell
+      // Read-only command substitution, subshell, and read-only xargs pipe
       { command: 'echo "$(git -C /repo/protected rev-parse HEAD)"' },
       { command: "(cd /repo/protected && git status) && touch /tmp/out.txt", cwd: "/tmp" },
+      { command: "! (cd /repo/protected && git status)", cwd: "/tmp" },
+      { command: "find /repo/protected -name '*.ts' | xargs grep TODO" },
       { command: "cd /repo/protected && git log -n 5" },
       { command: "cat workspace/infra/prod/deploy.yaml" },
     ];
@@ -1841,6 +1843,45 @@ rl.on("line", async (line) => {
       },
       {
         command: "(cd /repo/protected && touch x)",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "! (cd /repo/protected && touch x)",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      // Unquoted command substitution inside redirection target
+      {
+        command: "echo x > $(echo /repo/protected/pwn)",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      // Read-only upstream piped into mutating xargs / shell
+      {
+        command: "find /repo/protected -type f | xargs rm",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "echo /repo/protected/a | xargs rm",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      // GNU sed write command without space after `w`
+      {
+        command: "sed 'w/repo/protected/out' /tmp/in",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "sed 's/a/b/w/repo/protected/out' /tmp/in",
         cwd: "/tmp",
         expectedAction: "reject",
         expectedGuardId: "deny-protected-repo",

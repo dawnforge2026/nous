@@ -379,6 +379,8 @@ function extractRedirectionTargets(segment: string): { targets: string[]; stripp
       let tok = "";
       let tQuote: "'" | '"' | null = null;
       let tEsc = false;
+      let tParenDepth = 0;
+      let tBacktick = false;
       while (j < segment.length) {
         const tc = segment[j]!;
         if (tEsc) {
@@ -388,25 +390,58 @@ function extractRedirectionTargets(segment: string): { targets: string[]; stripp
           continue;
         }
         if (tQuote === "'") {
+          if (tParenDepth > 0 || tBacktick) tok += tc;
           if (tc === "'") tQuote = null;
-          else tok += tc;
+          else if (tParenDepth === 0 && !tBacktick) tok += tc;
           j++;
           continue;
         }
         if (tQuote === '"') {
-          if (tc === "\\" && isDoubleQuoteEscapable(segment[j + 1])) tEsc = true;
-          else if (tc === '"') tQuote = null;
-          else tok += tc;
+          if (tc === "\\" && isDoubleQuoteEscapable(segment[j + 1])) {
+            if (tParenDepth > 0 || tBacktick) tok += tc;
+            tEsc = true;
+          } else if (tc === '"') {
+            if (tParenDepth > 0 || tBacktick) tok += tc;
+            tQuote = null;
+          } else {
+            tok += tc;
+          }
           j++;
           continue;
         }
         if (tc === "'" || tc === '"') {
           tQuote = tc;
+          if (tParenDepth > 0 || tBacktick) tok += tc;
           j++;
           continue;
         }
         if (tc === "\\" && !/^[a-zA-Z]:/.test(tok) && !tok.startsWith("\\\\")) {
+          if (tParenDepth > 0 || tBacktick) tok += tc;
           tEsc = true;
+          j++;
+          continue;
+        }
+        if (tc === "$" && segment[j + 1] === "(") {
+          tok += "$(";
+          tParenDepth++;
+          j += 2;
+          continue;
+        }
+        if (tc === "`") {
+          tBacktick = !tBacktick;
+          tok += tc;
+          j++;
+          continue;
+        }
+        if (tParenDepth > 0) {
+          if (tc === "(") tParenDepth++;
+          else if (tc === ")") tParenDepth--;
+          tok += tc;
+          j++;
+          continue;
+        }
+        if (tBacktick) {
+          tok += tc;
           j++;
           continue;
         }
@@ -451,8 +486,14 @@ const PURE_DATA_HEREDOC_VERBS = new Set([
   "awk",
 ]);
 
+interface DetailedShellSegment {
+  text: string;
+  separatorAfter: string;
+}
+
 interface DetailedShellSplit {
   segments: string[];
+  detailedSegments: DetailedShellSegment[];
   opaqueHeredocBodies: string[];
   hasUnclosedQuote: boolean;
 }
@@ -510,6 +551,7 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
   }
 
   const segments: string[] = [];
+  const detailedSegments: DetailedShellSegment[] = [];
   let hasUnclosedQuote = false;
   for (const line of activeLines) {
     let cur = "";
@@ -517,6 +559,11 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
     let escaped = false;
     let parenDepth = 0;
     let inBacktick = false;
+    const pushSeg = (sep: string) => {
+      segments.push(cur);
+      detailedSegments.push({ text: cur, separatorAfter: sep });
+      cur = "";
+    };
     for (let i = 0; i < line.length; i++) {
       const ch = line[i]!;
       if (escaped) {
@@ -575,8 +622,7 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
         (ch === "&" && line[i + 1] === "&") ||
         (ch === "|" && (line[i + 1] === "|" || line[i + 1] === "&"))
       ) {
-        segments.push(cur);
-        cur = "";
+        pushSeg(line.slice(i, i + 2));
         i++;
         continue;
       }
@@ -586,8 +632,7 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
           cur += ch;
           continue;
         }
-        segments.push(cur);
-        cur = "";
+        pushSeg(ch);
         continue;
       }
       cur += ch;
@@ -595,9 +640,9 @@ function splitSegmentsDetailed(text: string): DetailedShellSplit {
     if (quote !== null || inBacktick) {
       hasUnclosedQuote = true;
     }
-    segments.push(cur);
+    pushSeg("\n");
   }
-  return { segments, opaqueHeredocBodies, hasUnclosedQuote };
+  return { segments, detailedSegments, opaqueHeredocBodies, hasUnclosedQuote };
 }
 
 function splitSegmentsForReadOnly(text: string): string[] {
@@ -790,7 +835,13 @@ function extractCommandSubstitutions(segment: string): {
  * otherwise returns `null`.
  */
 function unwrapBalancedSubshell(segment: string): string | null {
-  const trimmed = segment.trim();
+  let trimmed = segment.trim();
+  // Strip leading shell control-flow/negation prefixes (`!`, `time`, `if`, `elif`, `while`, `until`, `then`, `else`, `do`)
+  while (true) {
+    const next = trimmed.replace(/^(?:!|time|if|elif|while|until|then|else|do)(?=\s|\()/i, "").trim();
+    if (next === trimmed) break;
+    trimmed = next;
+  }
   if (!trimmed.startsWith("(") || !trimmed.endsWith(")")) return null;
   let depth = 0;
   let quote: "'" | '"' | null = null;
@@ -827,6 +878,73 @@ function unwrapBalancedSubshell(segment: string): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Extracts the invoked command + args after `xargs` flags.
+ * Returns `null` if `xargs` invokes no explicit command (POSIX default is `echo`, strictly read-only).
+ */
+function extractXargsTargetCommand(args: readonly string[]): { verb: string; targetArgs: string[] } | null {
+  const valueFlags = new Set([
+    "-a",
+    "--arg-file",
+    "-d",
+    "--delimiter",
+    "-E",
+    "-e",
+    "-I",
+    "-i",
+    "-L",
+    "-l",
+    "--max-lines",
+    "-n",
+    "--max-args",
+    "-P",
+    "--max-procs",
+    "-s",
+    "--max-chars",
+    "--process-slot-var",
+  ]);
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i]!;
+    if (a === "--") {
+      i++;
+      break;
+    }
+    if (!a.startsWith("-")) break;
+    if (valueFlags.has(a)) {
+      i += 2;
+      continue;
+    }
+    i++;
+  }
+  const rest = stripLeadingEnvAndWrappers(args.slice(i));
+  if (rest.length === 0) return null;
+  return { verb: normalizeCommandBasename(rest[0]!), targetArgs: rest.slice(1) };
+}
+
+function isXargsInvocationStrictlyReadOnly(args: readonly string[]): boolean {
+  const target = extractXargsTargetCommand(args);
+  if (!target) return true; // bare `xargs` defaults to `echo`
+  if (STRICT_READ_ONLY_SHELL_VERBS.has(target.verb)) return true;
+  if (target.verb === "sed") {
+    const hasInPlace = target.targetArgs.some(
+      (a) =>
+        a === "-i" ||
+        a === "--in-place" ||
+        a.startsWith("--in-place=") ||
+        /^-[a-zA-Z]*i/.test(a),
+    );
+    return !hasInPlace && !extractSedWriteTargets(target.targetArgs).hasWrite;
+  }
+  if (target.verb === "awk" || target.verb === "gawk" || target.verb === "mawk") {
+    return isAwkReadOnly(target.targetArgs);
+  }
+  if (target.verb === "sort") {
+    return extractSortOutputTargets(target.targetArgs).length === 0;
+  }
+  return false;
 }
 
 const READ_ONLY_GIT_SUBCMDS = new Set([
@@ -1245,19 +1363,48 @@ function evaluateReadOnlyShellCommand(
     return null;
   };
 
-  const segments = splitSegmentsForReadOnly(command);
-  for (const rawSeg of segments) {
-    const seg = rawSeg.trim();
-    if (!seg) continue;
+  const split = splitSegmentsDetailed(command);
+  const pipelineUpstreamSegments: string[] = [];
+  let prevSeg: { text: string; piped: boolean } | null = null;
+  for (const segEntry of split.detailedSegments) {
+    if (prevSeg) {
+      if (prevSeg.piped) {
+        if (prevSeg.text) pipelineUpstreamSegments.push(prevSeg.text);
+      } else {
+        pipelineUpstreamSegments.length = 0;
+      }
+    }
+    const seg = segEntry.text.trim();
+    prevSeg = {
+      text: seg,
+      piped: segEntry.separatorAfter === "|" || segEntry.separatorAfter === "|&",
+    };
+    if (!seg) {
+      continue;
+    }
 
     // 1. Check all unquoted top-level output redirections (`>`, `>>`, `2>`, `&>`, etc.)
     const { targets: redirTargets, strippedSegment } = extractRedirectionTargets(seg);
     for (const redir of redirTargets) {
-      const hit = checkTarget(redir, `shell redirection to readOnlyRoot: > ${redir}`);
-      if (hit) return hit;
+      if (redir.includes("$(") || redir.includes("`")) {
+        const subInfo = extractCommandSubstitutions(redir);
+        for (const sub of subInfo.substitutions) {
+          const inner = evaluateReadOnlyShellCommand(sub, effectiveCwd, readOnlyRoots, opts, depth + 1);
+          if (inner.blocked) return inner;
+          const opaqueTargets: string[] = [];
+          extractOpaquePathCandidatesFromText(sub, effectiveCwd, new Map(), opaqueTargets);
+          for (const t of opaqueTargets) {
+            const hit = checkTarget(t, `shell redirection via command substitution to readOnlyRoot: > ${redir}`);
+            if (hit) return hit;
+          }
+        }
+      } else {
+        const hit = checkTarget(redir, `shell redirection to readOnlyRoot: > ${redir}`);
+        if (hit) return hit;
+      }
     }
 
-    // Recurse into parenthesized subshells `( ... )` with isolated cwd scope
+    // Recurse into parenthesized subshells `( ... )` (including `! (...)`) with isolated cwd scope
     const subshellBody = unwrapBalancedSubshell(strippedSegment);
     if (subshellBody !== null) {
       const inner = evaluateReadOnlyShellCommand(
@@ -1286,10 +1433,26 @@ function evaluateReadOnlyShellCommand(
 
     const rawTokens = tokenizeShellSegment(sanitizedSegment);
     const tokens = stripLeadingEnvAndWrappers(rawTokens);
-    if (tokens.length === 0) continue;
+    if (tokens.length === 0) {
+      continue;
+    }
 
     const verb = normalizeCommandBasename(tokens[0]!);
     const args = tokens.slice(1);
+
+    // Handle `... | xargs <mutating-cmd>` where upstream piped paths into xargs
+    if (verb === "xargs" && !isXargsInvocationStrictlyReadOnly(args)) {
+      const candidatePaths: string[] = [];
+      for (const upSeg of pipelineUpstreamSegments) {
+        extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, new Map(), candidatePaths);
+      }
+      extractOpaquePathCandidatesFromText(seg, effectiveCwd, new Map(), candidatePaths);
+      for (const p of candidatePaths) {
+        const hit = checkTarget(p, `xargs target "${p}" inside readOnlyRoot`);
+        if (hit) return hit;
+      }
+      continue;
+    }
 
     // Track `cd` / `pushd` directory transitions across chained commands
     if (verb === "cd" || verb === "pushd") {
@@ -1639,6 +1802,12 @@ function evaluateReadOnlyShellCommand(
           const hit = checkTarget(f, `sed -i target "${f}" inside readOnlyRoot`);
           if (hit) return hit;
         }
+      } else {
+        const sedWrites = extractSedWriteTargets(args);
+        for (const t of sedWrites.targets) {
+          const hit = checkTarget(t, `sed w target "${t}" inside readOnlyRoot`);
+          if (hit) return hit;
+        }
       }
       continue;
     }
@@ -1753,6 +1922,7 @@ function evaluateReadOnlyShellCommand(
       }
       continue;
     }
+
   }
 
   return { blocked: false };
@@ -1974,9 +2144,10 @@ function extractOpaquePathCandidatesFromText(
   }
 }
 
-function hasSedWriteCommand(args: readonly string[]): boolean {
+function extractSedWriteTargets(args: readonly string[]): { hasWrite: boolean; targets: string[] } {
   const scriptArgs: string[] = [];
   let hasExplicitScript = false;
+  let hasExternalScriptFile = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
     if (a === "--") break;
@@ -1992,15 +2163,41 @@ function hasSedWriteCommand(args: readonly string[]): boolean {
       continue;
     }
     if (a === "-f" || a === "--file" || a.startsWith("--file=")) {
-      // External sed script file is opaque (could contain `w` command)
-      return true;
+      hasExternalScriptFile = true;
+      if (a === "-f" || a === "--file") i++;
+      continue;
     }
   }
-  if (!hasExplicitScript) {
+  if (!hasExplicitScript && !hasExternalScriptFile) {
     const operands = collectNonFlagArgs([...args]);
     if (operands[0]) scriptArgs.push(operands[0]);
   }
-  return scriptArgs.some((s) => /(?:^|[;}\s/]|\d)w\s+\S/i.test(s));
+
+  const targets: string[] = [];
+  let hasWrite = hasExternalScriptFile;
+
+  // Match standalone GNU/BSD sed `w` / `W` commands (with or without space: `w /path`, `w/path`, `1,5w/path`, `/pat/w/path`)
+  const standaloneWriteRe =
+    /(?:^|[;{\n])\s*(?:\/(?:\\.|[^/\\])*\/|\d+(?:,\s*(?:\d+|\$))?|\$)?\s*[wW]\s*([^\s;}\n]+)/g;
+  // Match `s<delim>...<delim>...<delim><flags>w[ ]<file>` substitution write flags (with or without space)
+  const substWriteRe =
+    /(?:^|[;{\s\n]|\d|\$)s([^\s\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gipImMeE]*w\s*([^\s;}\n]+)/g;
+
+  for (const script of scriptArgs) {
+    standaloneWriteRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = standaloneWriteRe.exec(script)) !== null) {
+      hasWrite = true;
+      if (m[1]) targets.push(m[1].trim());
+    }
+    substWriteRe.lastIndex = 0;
+    while ((m = substWriteRe.exec(script)) !== null) {
+      hasWrite = true;
+      if (m[2]) targets.push(m[2].trim());
+    }
+  }
+
+  return { hasWrite, targets };
 }
 
 function isAwkReadOnly(args: readonly string[]): boolean {
@@ -2077,9 +2274,24 @@ function collectMutatingShellPathCandidatesInner(
     extractOpaquePathCandidatesFromText(bodyLine, effectiveCwd, envVars, out);
   }
 
-  for (const rawSeg of split.segments) {
-    const seg = rawSeg.trim();
-    if (!seg) continue;
+  const pipelineUpstreamSegments: string[] = [];
+  let prevSeg: { text: string; piped: boolean } | null = null;
+  for (const segEntry of split.detailedSegments) {
+    if (prevSeg) {
+      if (prevSeg.piped) {
+        if (prevSeg.text) pipelineUpstreamSegments.push(prevSeg.text);
+      } else {
+        pipelineUpstreamSegments.length = 0;
+      }
+    }
+    const seg = segEntry.text.trim();
+    prevSeg = {
+      text: seg,
+      piped: segEntry.separatorAfter === "|" || segEntry.separatorAfter === "|&",
+    };
+    if (!seg) {
+      continue;
+    }
 
     // 1. Top-level output redirections (`>`, `>>`, `2>`, `&>`, `<>`, etc.)
     const { targets: redirTargets, strippedSegment } = extractRedirectionTargets(seg);
@@ -2097,7 +2309,7 @@ function collectMutatingShellPathCandidatesInner(
       }
     }
 
-    // 2. Balanced parenthesized subshell `( ... )` — isolated cwd & env scope
+    // 2. Balanced parenthesized subshell `( ... )` (including `! (...)`) — isolated cwd & env scope
     const subshellBody = unwrapBalancedSubshell(strippedSegment);
     if (subshellBody !== null) {
       const subRes = collectMutatingShellPathCandidatesInner(
@@ -2191,6 +2403,19 @@ function collectMutatingShellPathCandidatesInner(
       continue;
     }
 
+    // 5b. `xargs` consumes upstream piped stdin as arguments to its target command
+    if (verb === "xargs") {
+      if (!isXargsInvocationStrictlyReadOnly(args)) {
+        hadNonReadOnly = true;
+        if (effectiveCwd) out.push(effectiveCwd);
+        for (const upSeg of pipelineUpstreamSegments) {
+          extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, envVars, out);
+        }
+        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);
+      }
+      continue;
+    }
+
     // 6. Inline shell wrappers (`sh -c`, `bash -c`, `pwsh -Command`, `cmd /c`)
     if (
       verb === "sh" ||
@@ -2227,10 +2452,15 @@ function collectMutatingShellPathCandidatesInner(
           break;
         }
       }
-      if (foundInlineScript) continue;
-      // Executing a script file (`bash /repo/protected/deploy.sh`) is opaque -> fail-closed!
+      if (foundInlineScript) {
+        continue;
+      }
+      // Executing a script file (`bash /repo/protected/deploy.sh`) or piped stdin (`echo ... | sh`) -> fail-closed!
       hadNonReadOnly = true;
       if (effectiveCwd) out.push(effectiveCwd);
+      for (const upSeg of pipelineUpstreamSegments) {
+        extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, envVars, out);
+      }
       extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);
       continue;
     }
@@ -2504,10 +2734,14 @@ function collectMutatingShellPathCandidatesInner(
         }
         continue;
       }
-      if (hasSedWriteCommand(args)) {
+      const sedWrites = extractSedWriteTargets(args);
+      if (sedWrites.hasWrite) {
         hadNonReadOnly = true;
-        if (effectiveCwd) out.push(effectiveCwd);
-        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);
+        for (const t of sedWrites.targets) pushTarget(t, substitutions);
+        if (sedWrites.targets.length === 0) {
+          if (effectiveCwd) out.push(effectiveCwd);
+          extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);
+        }
       }
       continue;
     }

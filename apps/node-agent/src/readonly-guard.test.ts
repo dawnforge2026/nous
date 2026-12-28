@@ -280,6 +280,11 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
       { cwd: roRepo, command: "git tag -l -d v1.0" },
       { cwd: scratch, command: `git -C ${roRepo} tag v1.0.0` },
       { cwd: scratch, command: `echo "$(git -C ${roRepo} tag v1.0.0)"` },
+      { cwd: scratch, command: `! (cd ${roRepo} && git tag v1.0.0)` },
+      { cwd: scratch, command: `! (echo hi > ${roRepo}/pwn)` },
+      { cwd: scratch, command: `echo x > $(echo ${roRepo}/pwn)` },
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs rm` },
+      { cwd: scratch, command: `sed 'w${roRepo}/out' /tmp/in` },
     ];
     for (const tc of blockedTagCmds) {
       const verdict = evaluateAcpPermissionRequest({
