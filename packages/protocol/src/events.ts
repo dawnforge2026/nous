@@ -230,6 +230,8 @@ export const TurnUsageEventSchema = z.object({
   generationMs: z.number().int().nonnegative().optional(),
   /** Time to first token in ms (turn prompt dispatch to first thinking_delta or text_delta). */
   ttftMs: z.number().int().nonnegative().optional(),
+  /** Optional provider-reported or catalog-estimated USD cost for the turn. */
+  costUsd: z.number().nonnegative().optional(),
 });
 export type TurnUsageEvent = z.infer<typeof TurnUsageEventSchema>;
 

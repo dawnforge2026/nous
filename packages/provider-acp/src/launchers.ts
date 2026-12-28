@@ -386,9 +386,30 @@ export function buildPiAcpLaunchConfig(
   };
 }
 
+function extractAgentDirFromArgs(args: readonly string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--agent-dir" && i + 1 < args.length && args[i + 1]?.trim()) {
+      return args[i + 1]!.trim();
+    }
+    if (arg.startsWith("--agent-dir=")) {
+      const val = arg.slice("--agent-dir=".length).trim();
+      if (val) return val;
+    }
+  }
+  return undefined;
+}
+
+interface CustomProviderFallbacks {
+  piAgentDir?: string;
+  piMcpExposure?: PiMcpExposure;
+  piDirectMcpTools?: string[];
+}
+
 function normalizeCustomProvider(
   cfg: AcpServerLaunchConfig | ProfileProviderConfig,
   fallbackPolicy?: AcpPermissionPolicy,
+  fallbacks?: CustomProviderFallbacks,
 ): AcpServerLaunchConfig {
   const resolved = resolveDirectExecutable(cfg.command);
   const rawArgs = [...resolved.argsPrefix, ...(cfg.args ?? [])];
@@ -421,8 +442,15 @@ function normalizeCustomProvider(
     cmdBase === "nous-pi-acp" ||
     cmdBase === "nous-pi-acp.cmd" ||
     cmdBase === "nous-pi-acp.exe";
-  if (maybeProfile.piAgentDir) {
-    const absPiDir = resolve(maybeProfile.piAgentDir);
+  const effectivePiAgentDir =
+    maybeProfile.piAgentDir?.trim() ||
+    (isPiProvider
+      ? extraEnv.PI_CODING_AGENT_DIR?.trim() ||
+        extractAgentDirFromArgs(rawArgs) ||
+        fallbacks?.piAgentDir?.trim()
+      : undefined);
+  if (effectivePiAgentDir) {
+    const absPiDir = resolve(effectivePiAgentDir);
     if (!rawArgs.includes("--agent-dir") && !rawArgs.some((a) => a.startsWith("--agent-dir="))) {
       rawArgs.push("--agent-dir", absPiDir);
     }
@@ -437,14 +465,17 @@ function normalizeCustomProvider(
     if (!extraEnv.PI_SKIP_VERSION_CHECK) {
       extraEnv.PI_SKIP_VERSION_CHECK = "1";
     }
+    const effectiveExposure = maybeProfile.piMcpExposure ?? fallbacks?.piMcpExposure;
     if (
-      maybeProfile.piMcpExposure &&
+      effectiveExposure &&
       !rawArgs.includes("--mcp-exposure") &&
       !rawArgs.some((a) => a.startsWith("--mcp-exposure="))
     ) {
-      rawArgs.push("--mcp-exposure", maybeProfile.piMcpExposure);
+      rawArgs.push("--mcp-exposure", effectiveExposure);
     }
-    const directTools = (maybeProfile.piDirectMcpTools ?? []).map((t) => t.trim()).filter(Boolean);
+    const directTools = (maybeProfile.piDirectMcpTools ?? fallbacks?.piDirectMcpTools ?? [])
+      .map((t) => t.trim())
+      .filter(Boolean);
     if (
       directTools.length > 0 &&
       !rawArgs.includes("--mcp-direct-tools") &&
@@ -573,7 +604,14 @@ export function discoverInstalledAcpProviders(
   }
 
   for (const custom of opts.customProviders ?? []) {
-    byId.set(custom.id, normalizeCustomProvider(custom, opts.acpPermissionPolicy));
+    byId.set(
+      custom.id,
+      normalizeCustomProvider(custom, opts.acpPermissionPolicy, {
+        piAgentDir: opts.piAgentDir,
+        piMcpExposure: opts.piMcpExposure,
+        piDirectMcpTools: opts.piDirectMcpTools,
+      }),
+    );
   }
 
   return [...byId.values()];

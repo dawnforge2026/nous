@@ -92,6 +92,7 @@ interface ManagedPiSession {
   preWriteSnapshots: Map<string, string | null>;
   toolArgsByCallId: Map<string, { toolName: string; args: Record<string, unknown> }>;
   systemPromptText?: string;
+  systemPromptMode?: "append" | "replace";
 }
 
 function normalizeThinkingLevel(raw: string | undefined): PiThinkingLevel | null {
@@ -395,6 +396,23 @@ function formatToolResultText(result: unknown): string {
   }
 }
 
+function parsePlainStructuredJsonResult(resultText: string): Record<string, unknown> | undefined {
+  const trimmed = resultText.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Record<string, unknown>;
+    // Never pass Pi's internal `{ content: [{ type: "text", ... }] }` envelope as rawOutput
+    if (Array.isArray(rec.content) && Object.keys(rec).every((k) => k === "content" || k === "details" || k === "structuredContent" || k === "isError")) {
+      return undefined;
+    }
+    return rec;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildToolCallDiffBlocks(
   toolName: string,
   args: Record<string, unknown>,
@@ -527,6 +545,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
     sessionManager: SessionManager;
     mcpServers?: acp.McpServer[];
     systemPrompt?: { mode: "append" | "replace"; text: string } | null;
+    initialModel?: PiModel;
+    initialThinkingLevel?: PiThinkingLevel;
   }): Promise<ManagedPiSession> {
     const cwd = resolve(params.cwd);
     const modelRuntime = await ModelRuntime.create({
@@ -623,17 +643,29 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       startupWaitMs: MCP_CONNECT_WAIT_TIMEOUT_MS,
     });
 
-    const codemodeExtension = createCodemodeExtension({
-      mode: "on",
-      models: false,
-    });
-
-    const toolSearchExtension = createToolSearchExtension();
+    const extensionFactories: Array<{ name: string; factory: ExtensionFactory; hidden: boolean }> = [
+      { name: "nous-pi-acp-bridge", factory: bridgeExtension, hidden: true },
+      { name: "mcp", factory: mcpExtension, hidden: true },
+    ];
+    if (mcpExposure === "codemode") {
+      extensionFactories.push({
+        name: "codemode",
+        factory: createCodemodeExtension({ mode: "on", models: false }),
+        hidden: true,
+      });
+    } else if (mcpExposure === "deferred") {
+      extensionFactories.push({
+        name: "tool-search",
+        factory: createToolSearchExtension(),
+        hidden: true,
+      });
+    }
 
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir,
       settingsManager,
+      noSkills: true,
       noThemes: true,
       noPromptTemplates: true,
       noContextFiles: true,
@@ -642,21 +674,24 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
         : params.systemPrompt?.mode === "append"
           ? { appendSystemPrompt: [params.systemPrompt.text] }
           : {}),
-      extensionFactories: [
-        { name: "nous-pi-acp-bridge", factory: bridgeExtension, hidden: true },
-        { name: "mcp", factory: mcpExtension, hidden: true },
-        { name: "codemode", factory: codemodeExtension, hidden: true },
-        { name: "tool-search", factory: toolSearchExtension, hidden: true },
-      ],
+      extensionFactories,
     });
     await resourceLoader.reload();
 
-    // Prefer first custom model from `<agentDir>/models.json` if Pi has no default selected
+    // Prefer explicit inherited model (e.g. from fork/reload), then first custom model from `models.json`
+    const inheritedModel = params.initialModel
+      ? (resolvePiModelById(
+          modelRuntime,
+          agentDir,
+          `${params.initialModel.provider}/${params.initialModel.id}`,
+        ) ?? params.initialModel)
+      : undefined;
     const discoveredCustom = discoverPiModelsFromDir(agentDir);
     const initialModel =
-      discoveredCustom.length > 0
+      inheritedModel ??
+      (discoveredCustom.length > 0
         ? resolvePiModelById(modelRuntime, agentDir, discoveredCustom[0]!.id)
-        : undefined;
+        : undefined);
 
     const { session } = await createAgentSession({
       cwd,
@@ -666,6 +701,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       sessionManager: params.sessionManager,
       resourceLoader,
       ...(initialModel ? { model: initialModel } : {}),
+      ...(params.initialThinkingLevel ? { thinkingLevel: params.initialThinkingLevel } : {}),
     });
 
     await session.bindExtensions({
@@ -685,7 +721,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       activeClient: null,
       preWriteSnapshots: new Map(),
       toolArgsByCallId: new Map(),
-      ...(params.systemPrompt?.text ? { systemPromptText: params.systemPrompt.text } : {}),
+      ...(params.systemPrompt?.text
+        ? { systemPromptText: params.systemPrompt.text, systemPromptMode: params.systemPrompt.mode }
+        : {}),
     };
     managedRef = managed;
 
@@ -693,6 +731,32 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
 
     sessions.set(managed.sessionId, managed);
     return managed;
+  }
+
+  async function reloadExistingSessionWithSystemPrompt(
+    existing: ManagedPiSession,
+    cwd: string,
+    incomingSp: { mode: "append" | "replace"; text: string },
+    mcpServers: acp.McpServer[] | undefined,
+  ): Promise<ManagedPiSession> {
+    const inheritedModel = existing.session.model;
+    const inheritedThinking = existing.session.thinkingLevel;
+    const sessionFile = existing.sessionManager.getSessionFile();
+    const reusableSm =
+      sessionFile && existsSync(sessionFile)
+        ? SessionManager.open(sessionFile, sessionDir, cwd)
+        : existing.sessionManager;
+
+    await disposeManagedSession(existing);
+
+    return createManagedSession({
+      cwd,
+      sessionManager: reusableSm,
+      mcpServers,
+      systemPrompt: incomingSp,
+      ...(inheritedModel ? { initialModel: inheritedModel } : {}),
+      ...(inheritedThinking ? { initialThinkingLevel: inheritedThinking } : {}),
+    });
   }
 
   async function disposeManagedSession(managed: ManagedPiSession): Promise<void> {
@@ -782,8 +846,20 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       if (!cwd || !isAbsolute(cwd)) {
         throw acp.RequestError.invalidParams({ cwd }, "cwd must be an absolute path");
       }
+      const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
       const existing = sessions.get(sessionId);
       if (existing) {
+        if (sp && sp.text !== existing.systemPromptText) {
+          const reloaded = await reloadExistingSessionWithSystemPrompt(
+            existing,
+            cwd,
+            sp,
+            ctx.params.mcpServers,
+          );
+          return {
+            configOptions: buildConfigOptions(reloaded.session, reloaded.modelRuntime, agentDir),
+          };
+        }
         await syncSessionMcpServers(existing, ctx.params.mcpServers);
         return {
           configOptions: buildConfigOptions(existing.session, existing.modelRuntime, agentDir),
@@ -793,7 +869,6 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       if (!sessionFile) {
         throw acp.RequestError.resourceNotFound(sessionId);
       }
-      const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
       const sm = SessionManager.open(sessionFile, sessionDir, cwd);
       const managed = await createManagedSession({
         cwd,
@@ -814,8 +889,20 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       if (!cwd || !isAbsolute(cwd)) {
         throw acp.RequestError.invalidParams({ cwd }, "cwd must be an absolute path");
       }
+      const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
       const existing = sessions.get(sessionId);
       if (existing) {
+        if (sp && sp.text !== existing.systemPromptText) {
+          const reloaded = await reloadExistingSessionWithSystemPrompt(
+            existing,
+            cwd,
+            sp,
+            ctx.params.mcpServers,
+          );
+          return {
+            configOptions: buildConfigOptions(reloaded.session, reloaded.modelRuntime, agentDir),
+          };
+        }
         await syncSessionMcpServers(existing, ctx.params.mcpServers);
         return {
           configOptions: buildConfigOptions(existing.session, existing.modelRuntime, agentDir),
@@ -825,7 +912,6 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       if (!sessionFile) {
         throw acp.RequestError.resourceNotFound(sessionId);
       }
-      const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
       const sm = SessionManager.open(sessionFile, sessionDir, cwd);
       const managed = await createManagedSession({
         cwd,
@@ -880,21 +966,26 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
           throw acp.RequestError.resourceNotFound(sourceSessionId);
         }
 
-        const sp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
+        const incomingSp = extractNativeSystemPrompt(ctx.params as unknown as Record<string, unknown>);
+        const inheritedSp =
+          incomingSp ??
+          (activeSource?.systemPromptText
+            ? {
+                mode: activeSource.systemPromptMode ?? ("append" as const),
+                text: activeSource.systemPromptText,
+              }
+            : null);
+
         const managed = await createManagedSession({
           cwd: targetCwd,
           sessionManager: forkedSm,
           mcpServers: ctx.params.mcpServers,
-          systemPrompt: sp,
+          systemPrompt: inheritedSp,
+          ...(activeSource?.session.model ? { initialModel: activeSource.session.model } : {}),
+          ...(activeSource?.session.thinkingLevel
+            ? { initialThinkingLevel: activeSource.session.thinkingLevel }
+            : {}),
         });
-
-        if (activeSource?.session.model && !managed.session.model) {
-          try {
-            await managed.session.setModel(activeSource.session.model);
-          } catch {
-            // ignore if auth unavailable
-          }
-        }
 
         return {
           sessionId: managed.sessionId,
@@ -958,6 +1049,18 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       }
 
       const { text, images } = extractPromptInput(ctx.params.prompt);
+      const activeModel = managed.session.model;
+      const modelInputModalities = Array.isArray((activeModel as { input?: unknown } | undefined)?.input)
+        ? ((activeModel as { input: unknown[] }).input)
+        : null;
+      const modelSupportsImage =
+        modelInputModalities === null || modelInputModalities.includes("image");
+      const effectiveImages = modelSupportsImage ? images : [];
+      const effectiveText =
+        images.length > 0 && !modelSupportsImage
+          ? `${text}${text ? "\n\n" : ""}[Image attachment${images.length > 1 ? `s (${images.length})` : ""} omitted: active model "${activeModel ? `${activeModel.provider}/${activeModel.id}` : "unknown"}" does not support image input]`
+          : text;
+
       managed.isPrompting = true;
       managed.cancelRequested = false;
       managed.activeClient = ctx.client;
@@ -1038,6 +1141,8 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
               ? [{ type: "content" as const, content: { type: "text" as const, text: resultText } }]
               : []),
           ];
+          const structuredJsonRawOutput =
+            diffBlocks.length === 0 ? parsePlainStructuredJsonResult(resultText) : undefined;
 
           enqueueUpdate({
             sessionUpdate: "tool_call_update",
@@ -1046,7 +1151,7 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
             kind: meta.kind,
             status: event.isError ? "failed" : "completed",
             rawInput: meta.rawInput,
-            rawOutput: event.result,
+            ...(structuredJsonRawOutput !== undefined ? { rawOutput: structuredJsonRawOutput } : {}),
             ...(content.length > 0 ? { content } : {}),
             ...(meta.locations ? { locations: meta.locations } : {}),
             ...(event.toolName ? { name: event.toolName } : {}),
@@ -1104,9 +1209,9 @@ export function createPiAcpServer(options: PiAcpServerOptions): {
       ctx.signal.addEventListener("abort", onSignalAbort, { once: true });
 
       try {
-        await managed.session.prompt(text, {
+        await managed.session.prompt(effectiveText, {
           expandPromptTemplates: false,
-          ...(images.length > 0 ? { images } : {}),
+          ...(effectiveImages.length > 0 ? { images: effectiveImages } : {}),
           source: "rpc",
         });
         await managed.session.waitForIdle();

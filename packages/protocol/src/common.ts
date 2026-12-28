@@ -691,8 +691,9 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
     return "computer";
   }
 
-  // 4. Generic MCP & Hub controlled tools
+  // 4. Generic MCP & Hub controlled tools (including Pi codemode sandbox)
   if (
+    /^codemode$/i.test(singleLine) ||
     /^mcp__((?:[^_]|_(?!_))+)__(.+)$/i.test(singleLine) ||
     /^mcp:([^:]+):(.+)$/i.test(singleLine) ||
     /^nous_[a-z0-9_]+$/i.test(singleLine) ||
@@ -742,7 +743,7 @@ export function classifyToolCategory(toolName: string, rawInput?: unknown): Tool
 
   // 6. File inspection, search, glob, directory listing, and raw file paths
   if (
-    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item|grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search|file|fs|filesystem)$/i.test(
+    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item|grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|tool_search|search|file|fs|filesystem)$/i.test(
       singleLine,
     ) ||
     /^(?:read|view|open|inspect|file|grep|glob|find|search|ripgrep|list_dir|list)(?:\s*[:：]|\s+)\S+/i.test(

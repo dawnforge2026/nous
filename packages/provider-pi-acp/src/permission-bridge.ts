@@ -153,7 +153,7 @@ export function buildStructuredToolMeta(
     };
   }
 
-  if (lower === "grep" || lower === "find" || lower === "ls") {
+  if (lower === "grep" || lower === "find" || lower === "ls" || lower === "tool_search") {
     const rawPath = typeof input.path === "string" ? input.path : "";
     const absPath = rawPath ? resolve(cwd, rawPath) : "";
     return {

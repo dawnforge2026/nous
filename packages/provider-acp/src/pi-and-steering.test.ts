@@ -153,6 +153,35 @@ describe("buildPiAcpLaunchConfig & discoverInstalledAcpProviders (pi-acp)", () =
     expect(providers[0]?.extraEnv?.PI_CODING_AGENT_DIR).toBe(piDir);
     expect(providers[0]?.cliBypassArgs).toEqual(["--bypass-permissions"]);
   });
+
+  it("preserves profile-isolated piAgentDir when a custom profile.json pi-acp override omits piAgentDir", () => {
+    const profilePiDir = makeTempDir("nous-pi-profile-override-");
+    const providers = discoverInstalledAcpProviders({
+      piAgentDir: profilePiDir,
+      lookupExecutable: (name) => (name === "nous-pi-acp" ? "/usr/local/bin/nous-pi-acp" : null),
+      customProviders: [
+        {
+          id: "pi-acp",
+          command: "/usr/local/bin/nous-pi-acp",
+          args: [],
+          allowlistEnvKeys: ["CUSTOM_GATEWAY_KEY"],
+          extraEnv: {},
+          piMcpExposure: "codemode",
+        },
+      ],
+    });
+    expect(providers).toHaveLength(1);
+    const pi = providers[0]!;
+    expect(pi.id).toBe("pi-acp");
+    expect(pi.args).toContain("--agent-dir");
+    expect(pi.args).toContain(profilePiDir);
+    expect(pi.args).toContain("--mcp-exposure");
+    expect(pi.args).toContain("codemode");
+    expect(pi.extraEnv?.PI_CODING_AGENT_DIR).toBe(profilePiDir);
+    expect(pi.extraEnv?.PI_SKIP_VERSION_CHECK).toBe("1");
+    expect(pi.sandboxAllowWriteDirs).toContain(profilePiDir);
+    expect(pi.cliBypassArgs).toEqual(["--bypass-permissions"]);
+  });
 });
 
 describe("AcpProviderAdapter steering protocol negotiation (_session/steering Request vs session/steer Notification)", () => {

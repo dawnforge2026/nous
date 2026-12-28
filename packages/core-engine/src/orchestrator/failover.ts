@@ -18,11 +18,11 @@ import {
 } from "@nous/protocol";
 import {
   buildCoreHandoffPrompt,
-  resolveDefaultContextWindowTokens,
   type HandoffTurnSummary,
 } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
+import { resolveNodeModelContextWindowTokens } from "./helpers.js";
 import { GuardrailError, type BotRecord, type NodeRecord, type SessionRecord } from "./types.js";
 
 export interface CircuitTargetKey {
@@ -948,7 +948,12 @@ export class FailoverService {
       const modelChanged = target.model !== sess.model;
       const resolvedContextWindow =
         providerChanged || modelChanged
-          ? resolveDefaultContextWindowTokens(target.provider, target.model)
+          ? resolveNodeModelContextWindowTokens(
+              this.ctx.coreDb,
+              sess.nodeId,
+              target.provider,
+              target.model,
+            )
           : sess.contextWindowTokens;
       nextGen = sess.generation + 1;
 

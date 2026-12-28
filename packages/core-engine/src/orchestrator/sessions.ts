@@ -12,10 +12,12 @@ import {
   type WorkstreamRecord,
   type WorktreeRecord,
 } from "@nous/protocol";
-import { resolveDefaultContextWindowTokens } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
-import { deriveAutoSessionTitle } from "./helpers.js";
+import {
+  deriveAutoSessionTitle,
+  resolveNodeModelContextWindowTokens,
+} from "./helpers.js";
 import type { UpsertSessionWorktreeParams } from "./session-worktrees.js";
 import {
   GuardrailError,
@@ -142,6 +144,7 @@ export class SessionService {
     const cleanSource = params.source?.trim() || (params.parentSessionId ? "delegation" : null);
     const edgeKind: SessionEdgeKind = params.parentSessionId ? "delegation" : "root";
     const logicalLaneId = id;
+    const resolvedNodeId = params.nodeId ?? bot.defaultNodeId;
     const resolvedProvider = params.provider ?? bot.defaultProvider;
     const resolvedModel = params.model ?? bot.defaultModel;
     const resolvedContextWindowTokens =
@@ -149,7 +152,12 @@ export class SessionService {
       Number.isFinite(params.contextWindowTokens) &&
       params.contextWindowTokens > 0
         ? Math.trunc(params.contextWindowTokens)
-        : resolveDefaultContextWindowTokens(resolvedProvider, resolvedModel);
+        : resolveNodeModelContextWindowTokens(
+            this.ctx.coreDb,
+            resolvedNodeId,
+            resolvedProvider,
+            resolvedModel,
+          );
 
     const effectiveToolGroups = this.deps.computeEffectiveToolGroups(bot);
 
@@ -278,7 +286,9 @@ export class SessionService {
     const resolvedProvider = params.provider?.trim() || parent.provider || bot.defaultProvider;
     const resolvedModel = params.model?.trim() || parent.model || bot.defaultModel;
     const resolvedEffort = params.effort ?? parent.effort ?? bot.defaultEffort;
-    const resolvedContextWindowTokens = resolveDefaultContextWindowTokens(
+    const resolvedContextWindowTokens = resolveNodeModelContextWindowTokens(
+      this.ctx.coreDb,
+      parent.nodeId,
       resolvedProvider,
       resolvedModel,
     );

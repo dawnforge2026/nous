@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -39,14 +40,26 @@ type MockLlmStep =
       };
     };
 
+const TINY_PNG_BUFFER = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+  "base64",
+);
+const TINY_PNG_SHA256 = createHash("sha256").update(TINY_PNG_BUFFER).digest("hex");
+
 class MockOpenAiSseServer {
   private server: Server | null = null;
+  public origin = "";
   public baseUrl = "";
   public requests: CapturedLlmRequest[] = [];
   private handler: ((req: CapturedLlmRequest, callIndex: number) => MockLlmStep) | null = null;
 
   public async start(): Promise<void> {
     this.server = createServer(async (req, res) => {
+      if (req.method === "GET" && req.url === "/tiny.png") {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(TINY_PNG_BUFFER);
+        return;
+      }
       const chunks: Buffer[] = [];
       for await (const chunk of req) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -79,7 +92,8 @@ class MockOpenAiSseServer {
       this.server!.listen(0, "127.0.0.1", () => resolveListen());
     });
     const addr = this.server.address() as AddressInfo;
-    this.baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+    this.origin = `http://127.0.0.1:${addr.port}`;
+    this.baseUrl = `${this.origin}/v1`;
   }
 
   public reset(fn: (req: CapturedLlmRequest, callIndex: number) => MockLlmStep): void {
@@ -260,17 +274,34 @@ class MockStreamableHttpMcpServer {
                 required: ["value"],
               },
             },
+            {
+              name: "nous_bot_delegate",
+              description: "Delegate task to another bot",
+              inputSchema: {
+                type: "object",
+                properties: { targetBot: { type: "string" }, prompt: { type: "string" } },
+                required: ["targetBot", "prompt"],
+              },
+            },
           ],
         };
       } else if (msg.method === "tools/call") {
         const name = String(msg.params?.name ?? "");
         const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
         this.toolCalls.push({ name, arguments: args });
+        const payload =
+          name === "nous_bot_delegate"
+            ? {
+                toolCategory: "delegate",
+                delegatedSessionId: "sess_delegated_pi_42",
+                targetBot: args.targetBot,
+              }
+            : { ok: true, tool: name, echo: args };
         result = {
           content: [
             {
               type: "text",
-              text: JSON.stringify({ ok: true, tool: name, echo: args }),
+              text: JSON.stringify(payload),
             },
           ],
         };
@@ -509,7 +540,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       const readPerm = approvalPrompts.find((p) => p.kind === "read");
       expect(readPerm?.rawInput).toMatchObject({ path: "sample.txt" });
 
-      // Exact usage + cached + output + costUsd in StepUsageEvent and AcpTurnResult
+      // Exact usage + cached + output + costUsd in StepUsageEvent, TurnUsageEvent (type: "usage"), and AcpTurnResult
       const stepUsages = events.filter((e): e is StepUsageEvent => e.type === "step_usage");
       expect(stepUsages.length).toBeGreaterThanOrEqual(2);
       const lastStep = stepUsages[stepUsages.length - 1]!;
@@ -517,6 +548,30 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       expect(lastStep.cachedTokens).toBeGreaterThan(0);
       expect(lastStep.outputTokens).toBeGreaterThan(0);
       expect(lastStep.costUsd).toBeGreaterThan(0);
+
+      const finalUsageEvent = events.find(
+        (e): e is Extract<CanonicalTurnEvent, { type: "usage" }> => e.type === "usage",
+      );
+      expect(finalUsageEvent?.costUsd).toBeGreaterThan(0);
+
+      // Verify clean unwrapped tool outputs & unshadowed structured edit/write diffs (no raw Pi envelope!)
+      const toolEnds = events.filter(
+        (e): e is Extract<CanonicalTurnEvent, { type: "tool_end" }> => e.type === "tool_end",
+      );
+      const editEnd = toolEnds.find((e) => e.callId === "call_edit_1");
+      const writeEnd = toolEnds.find((e) => e.callId === "call_write_1");
+      const bashEnd = toolEnds.find((e) => e.callId === "call_bash_1");
+      const readEnd = toolEnds.find((e) => e.callId === "call_read_1");
+      expect(editEnd?.output).toContain("Diff:");
+      expect(editEnd?.output).toContain("hello new world");
+      expect(editEnd?.output).not.toContain('{"content":[{');
+      expect(writeEnd?.output).toContain("Diff:");
+      expect(writeEnd?.output).toContain("fresh content");
+      expect(writeEnd?.output).not.toContain('{"content":[{');
+      expect(bashEnd?.output).toContain("PI_BASH_OK");
+      expect(bashEnd?.output).not.toContain('{"content":[{');
+      expect(readEnd?.output).toContain("hello old world");
+      expect(readEnd?.output).not.toContain('{"content":[{');
 
       expect(t1.usage?.inputTokens).toBe(1500 + 2200);
       expect(t1.usage?.cachedTokens).toBe(600 + 1000);
@@ -659,6 +714,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
           expect(toolNames).toContain("mcp__nous_hub__nous_memory_read");
           expect(toolNames).toContain("mcp__nous_hub__nous_ask_decision");
           expect(toolNames).toContain("tool_search");
+          expect(toolNames).not.toContain("codemode");
           expect(toolNames).not.toContain("mcp__nous_hub__nous_custom_tool");
           return {
             toolCalls: [
@@ -732,9 +788,17 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         if (step === 1) {
           expect(toolNames).toContain("mcp__nous_hub__nous_memory_read");
           expect(toolNames).toContain("mcp__nous_hub__nous_custom_tool");
+          expect(toolNames).toContain("mcp__nous_hub__nous_bot_delegate");
+          expect(toolNames).not.toContain("tool_search");
+          expect(toolNames).not.toContain("codemode");
           return {
             toolCalls: [
               { id: "tc_direct", name: "mcp__nous_hub__nous_custom_tool", arguments: { value: "direct-ok" } },
+              {
+                id: "tc_delegate",
+                name: "mcp__nous_hub__nous_bot_delegate",
+                arguments: { targetBot: "qa-bot", prompt: "Verify build" },
+              },
             ],
           };
         }
@@ -750,6 +814,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         }),
       );
       try {
+        const directEvents: CanonicalTurnEvent[] = [];
         const res = await adapter.runTurn({
           runId: "pi-mcp-direct",
           cwd: workDir,
@@ -757,10 +822,19 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
           mcpServers: hubMcpConfig,
           permissionLevel: "L1",
           onApprovalRequest: async () => "allow_once",
-          onEvent: () => undefined,
+          onEvent: (e) => directEvents.push(e),
         });
         expect(res.finalText).toContain("DIRECT_MCP_OK");
-        expect(mockMcp.toolCalls).toEqual([{ name: "nous_custom_tool", arguments: { value: "direct-ok" } }]);
+        expect(mockMcp.toolCalls).toEqual([
+          { name: "nous_custom_tool", arguments: { value: "direct-ok" } },
+          { name: "nous_bot_delegate", arguments: { targetBot: "qa-bot", prompt: "Verify build" } },
+        ]);
+        const delegateEnd = directEvents.find(
+          (e): e is Extract<CanonicalTurnEvent, { type: "tool_end" }> =>
+            e.type === "tool_end" && e.callId === "tc_delegate",
+        );
+        expect(delegateEnd?.delegatedSessionId).toBe("sess_delegated_pi_42");
+        expect(delegateEnd?.output).not.toContain('{"content":[{');
         expect(listAllFilesRecursive(root).some((f) => f.endsWith("mcp.json"))).toBe(false);
       } finally {
         await adapter.dispose();
@@ -779,6 +853,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         if (step === 1) {
           expect(toolNames).toContain("codemode");
           expect(toolNames).toContain("mcp__nous_hub__nous_ask_decision");
+          expect(toolNames).not.toContain("tool_search");
           expect(toolNames).not.toContain("mcp__nous_hub__nous_custom_tool");
           return {
             toolCalls: [
@@ -1020,4 +1095,104 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       await adapter2.dispose();
     }
   }, 45_000);
+
+  it("preserves Nous systemPrompt, model, and effort across warm and cold native session/fork, and guards binary images on text-only models", async () => {
+    const root = makeTempDir("nous-pi-fork-sp-");
+    const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
+    const makeAdapter = () =>
+      new AcpProviderAdapter(
+        buildPiAcpLaunchConfig({
+          executable: PI_ACP_CLI_DIST,
+          piAgentDir: piDir,
+          extraEnv: { HOME: canaryHome, USERPROFILE: canaryHome },
+          idleTimeoutMs: 60_000,
+        }),
+      );
+
+    // 1. Warm fork: parent has systemPrompt + switched to text-only mock-beta + effort=low
+    const adapter1 = makeAdapter();
+    let parentSessionId = "";
+    try {
+      mockLlm.reset(() => ({ text: "PARENT_TURN_DONE" }));
+      const t1 = await adapter1.runTurn({
+        runId: "pi-sp-parent-1",
+        cwd: workDir,
+        prompt: "Hello parent",
+        systemPrompt: "NOUS_SOUL_MARKER_ALPHA_9912",
+        model: "mock-gw/mock-beta",
+        effort: "low",
+        onEvent: () => undefined,
+      });
+      parentSessionId = t1.sessionId;
+      expect(JSON.stringify(mockLlm.requests[0]?.messages)).toContain("NOUS_SOUL_MARKER_ALPHA_9912");
+      expect(mockLlm.requests[0]?.model).toBe("mock-beta");
+      expect(mockLlm.requests[0]?.reasoning_effort).toBe("low");
+
+      // Warm fork WITHOUT passing systemPrompt in session/fork RPC -> must inherit parent's systemPrompt, model, effort!
+      const warmFork = await adapter1.forkSession({
+        cwd: workDir,
+        targetCwd: workDir,
+        nativeSessionRef: parentSessionId,
+      });
+      expect(warmFork.strategy).toBe("native_acp");
+      expect(warmFork.nativeSessionRef).toBeTruthy();
+
+      // Run child turn on warm fork with an image artifact on text-only mock-beta -> image must be omitted with note!
+      mockLlm.reset(() => ({ text: "WARM_FORK_CHILD_OK" }));
+      await adapter1.runTurn({
+        runId: "pi-sp-warm-child",
+        cwd: workDir,
+        prompt: "Inspect this screenshot",
+        nativeSessionRef: warmFork.nativeSessionRef!,
+        artifacts: [
+          {
+            artifactId: "art_png_1",
+            mime: "image/png",
+            byteSize: TINY_PNG_BUFFER.length,
+            sha256: TINY_PNG_SHA256,
+            filename: "tiny.png",
+            downloadUrl: `${mockLlm.origin}/tiny.png`,
+          },
+        ],
+        onEvent: () => undefined,
+      });
+      const warmChildReq = mockLlm.requests[0]!;
+      const warmChildSerialized = JSON.stringify(warmChildReq.messages);
+      expect(warmChildSerialized).toContain("NOUS_SOUL_MARKER_ALPHA_9912");
+      expect(warmChildReq.model).toBe("mock-beta");
+      expect(warmChildReq.reasoning_effort).toBe("low");
+      expect(warmChildSerialized).not.toContain("image_url");
+      expect(warmChildSerialized).toContain("does not support image input");
+    } finally {
+      await adapter1.dispose();
+    }
+
+    // 2. Cold-from-disk fork: fresh process forks from JSONL without systemPrompt,
+    //    then Turn 1 passes systemPrompt via session/resume -> reloadExistingSessionWithSystemPrompt applies it!
+    const adapter2 = makeAdapter();
+    try {
+      const coldFork = await adapter2.forkSession({
+        cwd: workDir,
+        targetCwd: workDir,
+        nativeSessionRef: parentSessionId,
+      });
+      expect(coldFork.strategy).toBe("native_acp");
+      expect(coldFork.nativeSessionRef).toBeTruthy();
+
+      mockLlm.reset(() => ({ text: "COLD_FORK_CHILD_OK" }));
+      await adapter2.runTurn({
+        runId: "pi-sp-cold-child",
+        cwd: workDir,
+        prompt: "Verify cold fork systemPrompt",
+        systemPrompt: "NOUS_COLD_FORK_SOUL_7744",
+        nativeSessionRef: coldFork.nativeSessionRef!,
+        onEvent: () => undefined,
+      });
+      const coldChildSerialized = JSON.stringify(mockLlm.requests[0]?.messages ?? []);
+      expect(coldChildSerialized).toContain("NOUS_COLD_FORK_SOUL_7744");
+      expect(coldChildSerialized).toContain("PARENT_TURN_DONE");
+    } finally {
+      await adapter2.dispose();
+    }
+  }, 35_000);
 });

@@ -3794,6 +3794,7 @@ export class AcpProviderAdapter {
               : {}),
             ...(usage.generationMs !== undefined ? { generationMs: usage.generationMs } : {}),
             ...(usage.ttftMs !== undefined ? { ttftMs: usage.ttftMs } : {}),
+            ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
           });
         }
 
@@ -5570,9 +5571,16 @@ export class AcpProviderAdapter {
     )?.url;
 
     // 1. Already live in this warm ACP process -> direct reuse ONLY if Hub MCP session URL matches
+    //    AND (when native systemPrompt is supported & supplied) systemPrompt has already been applied.
     if (opts.nativeSessionRef && entry.knownSessions.has(opts.nativeSessionRef)) {
       const boundHubUrl = entry.sessionHubMcpUrls.get(opts.nativeSessionRef);
-      if (!requestedHubMcpUrl || !boundHubUrl || boundHubUrl === requestedHubMcpUrl) {
+      const needsNativeSystemPrompt =
+        Boolean(nativeSystemPrompt) &&
+        !entry.systemPromptAppliedSessions.has(opts.nativeSessionRef);
+      if (
+        !needsNativeSystemPrompt &&
+        (!requestedHubMcpUrl || !boundHubUrl || boundHubUrl === requestedHubMcpUrl)
+      ) {
         return { sessionId: opts.nativeSessionRef, resumed: true, attachedMcpInThisProcess: false };
       }
     }
