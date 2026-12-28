@@ -114,19 +114,21 @@ export function NodeCliVersionsSection({
     }
   }
 
-  async function handleRunNativeUpdate(entry: CliVersionEntry) {
+  async function handleRunSafeUpdate(entry: CliVersionEntry, forceIfBusy = false) {
     if (!entry.updatePlan?.runnable) return;
-    const ok = await confirm({
-      title: `在节点「${nodeDisplayName}」更新 ${entry.displayName}？`,
-      description: `将在该节点执行官方原生更新命令：${entry.updatePlan.command}。若该 Provider 当前有活跃会话正在运行，系统会自动保护并提示。`,
-      detail: `${entry.installedVersion ?? "unknown"} → ${entry.latestVersion ?? "latest"}`,
-      confirmLabel: "确认更新",
-    });
-    if (!ok) return;
+    if (!forceIfBusy) {
+      const ok = await confirm({
+        title: `在节点「${nodeDisplayName}」更新 ${entry.displayName}？`,
+        description: `将在该节点安全执行更新命令（无 shell 注入）：${entry.updatePlan.command}。若该 Provider 当前有活跃会话正在运行，系统会自动保护并提示。`,
+        detail: `${entry.installedVersion ?? "unknown"} → ${entry.latestVersion ?? "latest"}`,
+        confirmLabel: "确认更新",
+      });
+      if (!ok) return;
+    }
 
     setUpdatingCli(entry.id);
     try {
-      const res = await updateNodeCli(hubUrl, nodeId, { cli: entry.id });
+      const res = await updateNodeCli(hubUrl, nodeId, { cli: entry.id, forceIfBusy });
       if (res.ok) {
         toast.success(
           `${entry.displayName} 更新完成：${res.previousVersion ?? "?"} → ${res.newVersion ?? "?"}`,
@@ -136,8 +138,18 @@ export function NodeCliVersionsSection({
         toast.error(res.error || `${entry.displayName} 更新失败`);
       }
     } catch (err) {
-      if (err instanceof HubApiError && err.status === 409 && err.code === "PROVIDER_BUSY") {
-        toast.warning("该 Provider 当前有活跃会话正在运行，请等待会话结束后再执行更新。");
+      if (!forceIfBusy && err instanceof HubApiError && err.status === 409 && err.code === "PROVIDER_BUSY") {
+        const forceOk = await confirm({
+          title: `${entry.displayName} 当前有活跃会话`,
+          description: `节点「${nodeDisplayName}」上仍有使用该 Provider 的活跃会话正在运行。是否仍要强制执行更新？`,
+          detail: entry.updatePlan.command,
+          confirmLabel: "强制更新",
+        });
+        if (forceOk) {
+          setUpdatingCli(null);
+          await handleRunSafeUpdate(entry, true);
+          return;
+        }
       } else {
         toast.error(err instanceof Error ? err.message : "CLI 更新失败");
       }
@@ -318,7 +330,7 @@ export function NodeCliVersionsSection({
                             className="ui-btn ui-btn-primary ui-btn-xs"
                             data-testid={`node-cli-update-${nodeId}-${entry.id}`}
                             disabled={isUpdating}
-                            onClick={() => void handleRunNativeUpdate(entry)}
+                            onClick={() => void handleRunSafeUpdate(entry)}
                           >
                             {isUpdating ? (
                               <Loader2 size={11} className="nous-spin" />

@@ -1,8 +1,12 @@
+import https from "node:https";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import type { CloudPortEnvelope, RelayPeerRecord } from "@nous/protocol";
 import {
   createBlindRelayServer,
+  createHttpConnectProxyAgent,
   createSignedHandshakeHello,
   E2eeRelayCloudPort,
   E2eeRelayPeerClient,
@@ -242,5 +246,86 @@ describe("@nous/cloud-relay: Keepalive, TrustProxy, Handshake Replay & Tunnel Re
         (r) => r.peerId === "peer_replay" && r.reason === "PEER_REHANDSHAKE",
       ),
     ).toBe(true);
+  });
+
+  it("createHttpConnectProxyAgent handles immediate proxy TCP RST/FIN after HTTP 200 without uncaught TLSSocket errors", async () => {
+    const startResettingConnectProxy = async (mode: "rst" | "fin") => {
+      const server = net.createServer((socket) => {
+        socket.on("error", () => {});
+        let buf = "";
+        socket.on("data", (chunk) => {
+          buf += chunk.toString("latin1");
+          if (buf.includes("\r\n\r\n")) {
+            socket.write("HTTP/1.1 200 Connection Established\r\n\r\n", () => {
+              if (mode === "rst") {
+                socket.resetAndDestroy();
+              } else {
+                socket.end();
+              }
+            });
+          }
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const port = (server.address() as AddressInfo).port;
+      cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+      return `http://127.0.0.1:${port}`;
+    };
+
+    const uncaughtErrors: Error[] = [];
+    const onUncaught = (err: Error) => uncaughtErrors.push(err);
+    process.on("uncaughtException", onUncaught);
+    cleanups.push(() => {
+      process.removeListener("uncaughtException", onUncaught);
+    });
+
+    for (const mode of ["rst", "fin"] as const) {
+      const proxyUrl = await startResettingConnectProxy(mode);
+      const agent = createHttpConnectProxyAgent(proxyUrl, "wss:");
+
+      // Fire 10 concurrent WebSocket dials AND 5 https.request dials through the resetting proxy
+      const wsPromises = Array.from({ length: 10 }, () =>
+        new Promise<Error>((resolve, reject) => {
+          const ws = new WebSocket("wss://relay.example.test/ws", { agent });
+          ws.once("open", () => {
+            ws.terminate();
+            reject(new Error("Expected wss connection through resetting proxy to fail"));
+          });
+          ws.once("error", (err) => {
+            resolve(err);
+          });
+        }),
+      );
+
+      const httpsPromises = Array.from({ length: 5 }, () =>
+        new Promise<Error>((resolve, reject) => {
+          const req = https.request(
+            {
+              hostname: "relay.example.test",
+              port: 443,
+              path: "/health",
+              method: "GET",
+              agent,
+            },
+            () => {
+              req.destroy();
+              reject(new Error("Expected https request through resetting proxy to fail"));
+            },
+          );
+          req.once("error", (err) => resolve(err));
+          req.end();
+        }),
+      );
+
+      const results = await Promise.all([...wsPromises, ...httpsPromises]);
+      expect(results).toHaveLength(15);
+      for (const err of results) {
+        expect(err).toBeInstanceOf(Error);
+      }
+    }
+
+    // Give any queued nextTick / IO callbacks a chance to fire and confirm ZERO uncaught exceptions
+    await new Promise((r) => setTimeout(r, 50));
+    expect(uncaughtErrors).toEqual([]);
   });
 });

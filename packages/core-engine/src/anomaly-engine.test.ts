@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyMigrationV16,
+  applyMigrationV29,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -555,6 +556,96 @@ describe("@nous/core-engine Wave 2C: SQLite v16 Migration & Native AgentOps Anom
     expect(botStorm).toBeDefined();
     expect(botStorm?.evidence.scope).toBe("bot");
     expect(botStorm?.evidence.eventCount).toBe(3);
+
+    coreDb.close();
+  });
+
+  it("applies v29 migration (alerted_at backfill), claims critical alerts atomically, and tracks escalatedToCritical", () => {
+    const dbPath = makeTempDbPath("nous-anomaly-v29");
+
+    // 1. Seed a v28-shaped agent_anomalies table WITHOUT alerted_at containing pre-existing open critical rows
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE skill_drafts (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        source_session TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'proposed',
+        created_at INTEGER NOT NULL,
+        reviewed_at INTEGER
+      );
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '28');
+    `);
+    applyMigrationV16(legacy);
+    legacy
+      .prepare(
+        `INSERT INTO agent_anomalies (id, kind, severity, status, session_id, bot_id, fingerprint, title, summary, evidence_json, occurrence_count, first_seen_at, last_seen_at)
+         VALUES
+           ('anom_hist_crit', 'TOOL_ERROR_LOOP', 'critical', 'open', 'sess_h1', 'bot_1', 'fp_1', 'Historical Critical', 'Old open critical', '{}', 5, 1000, 2000),
+           ('anom_hist_warn', 'STALLED_RUN', 'warning', 'open', 'sess_h2', 'bot_1', 'fp_2', 'Historical Warning', 'Old open warning', '{}', 1, 1000, 2000)`,
+      )
+      .run();
+
+    // 2. Apply v29 migration idempotently
+    applyMigrationV29(legacy);
+    applyMigrationV29(legacy);
+
+    const critRow = legacy
+      .prepare("SELECT alerted_at FROM agent_anomalies WHERE id = 'anom_hist_crit'")
+      .get() as { alerted_at: number | null };
+    const warnRow = legacy
+      .prepare("SELECT alerted_at FROM agent_anomalies WHERE id = 'anom_hist_warn'")
+      .get() as { alerted_at: number | null };
+    expect(critRow.alerted_at).toBe(2000);
+    expect(warnRow.alerted_at).toBeNull();
+    legacy.close();
+
+    // 3. Full CoreDatabase bootstrap sets SCHEMA_VERSION >= 29 and supports atomic claim + escalation tracking
+    const { coreDb, orch, bot } = createFixture();
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(29);
+    const sStall = orch.createSession({ botId: bot.id, title: "Escalating stall" });
+    const t0 = 1_700_000_000_000;
+    coreDb.db
+      .prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE id = ?")
+      .run(t0, sStall.id);
+    insertRawEvent(coreDb, {
+      eventId: "st_1",
+      sessionId: sStall.id,
+      turnIndex: 1,
+      kind: "user_msg",
+      payload: { text: "go" },
+      createdAt: t0,
+    });
+
+    // At 6 minutes idle (>= 5m threshold, < 15m 3x threshold): created as warning
+    const scanWarn = orch.scanAgentAnomalies({ sessionId: sStall.id, now: t0 + 6 * 60_000 });
+    expect(scanWarn.created).toHaveLength(1);
+    expect(scanWarn.created[0]!.severity).toBe("warning");
+    expect(scanWarn.created[0]!.alertedAt).toBeNull();
+    expect(scanWarn.escalatedToCritical).toHaveLength(0);
+    // Cannot claim a warning anomaly
+    expect(orch.claimAgentAnomalyAlert(scanWarn.created[0]!.id, t0 + 6 * 60_000)).toBe(false);
+
+    // At 16 minutes idle (>= 3x threshold): escalates from warning -> critical!
+    const scanCrit = orch.scanAgentAnomalies({ sessionId: sStall.id, now: t0 + 16 * 60_000 });
+    expect(scanCrit.created).toHaveLength(0);
+    expect(scanCrit.escalatedToCritical).toHaveLength(1);
+    const escalated = scanCrit.escalatedToCritical[0]!;
+    expect(escalated.severity).toBe("critical");
+    expect(escalated.alertedAt).toBeNull();
+
+    // Atomic claim succeeds exactly once
+    expect(orch.claimAgentAnomalyAlert(escalated.id, t0 + 16 * 60_000)).toBe(true);
+    expect(orch.claimAgentAnomalyAlert(escalated.id, t0 + 17 * 60_000)).toBe(false);
+    expect(orch.getAgentAnomaly(escalated.id)?.alertedAt).toBe(t0 + 16 * 60_000);
+
+    // Subsequent scan sees already-critical anomaly: NOT in created, NOT in escalatedToCritical
+    const scanRepeat = orch.scanAgentAnomalies({ sessionId: sStall.id, now: t0 + 20 * 60_000 });
+    expect(scanRepeat.created).toHaveLength(0);
+    expect(scanRepeat.escalatedToCritical).toHaveLength(0);
 
     coreDb.close();
   });

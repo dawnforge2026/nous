@@ -32,6 +32,19 @@ function extractTargetHost(options: ProxyConnectionOptions): string {
   return rawHost;
 }
 
+const noopSocketError = (): void => {
+  // Intentional sink to prevent unhandled 'error' events during socket handoff or teardown.
+};
+
+function ensureErrorListener(emitter: {
+  listenerCount(eventName: string): number;
+  on(eventName: string, listener: () => void): unknown;
+}): void {
+  if (emitter.listenerCount("error") === 0) {
+    emitter.on("error", noopSocketError);
+  }
+}
+
 /**
  * Minimal zero-dependency HTTP `CONNECT` tunnel Agent for Node `ws`.
  * Allows `E2eeRelayCloudPort` and `E2eeRelayPeerClient` to dial `wss://` (or loopback `ws://`)
@@ -86,11 +99,38 @@ export function createHttpConnectProxyAgent(
 
     let settled = false;
     let headerBuf = Buffer.alloc(0);
+    let tlsSocket: tls.TLSSocket | null = null;
+
+    const onRawError = (err: Error) => {
+      fail(err);
+    };
+
+    const onEarlyClose = () => {
+      fail(new Error("PROXY_CONNECT_CLOSED_EARLY"));
+    };
+
+    const onTlsError = (err: Error) => {
+      fail(err);
+    };
+
+    const onTlsEarlyClose = () => {
+      fail(new Error("PROXY_TLS_CLOSED_BEFORE_HANDSHAKE"));
+    };
 
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
-      rawSocket.removeAllListeners();
+      rawSocket.removeListener("data", onData);
+      rawSocket.removeListener("close", onEarlyClose);
+      // Keep a silent error sink attached BEFORE removing onRawError / calling destroy()
+      rawSocket.on("error", noopSocketError);
+      rawSocket.removeListener("error", onRawError);
+      if (tlsSocket) {
+        tlsSocket.removeListener("close", onTlsEarlyClose);
+        tlsSocket.on("error", noopSocketError);
+        tlsSocket.removeListener("error", onTlsError);
+        tlsSocket.destroy();
+      }
       rawSocket.destroy();
       callback?.(err, undefined as unknown as Duplex);
     };
@@ -105,7 +145,6 @@ export function createHttpConnectProxyAgent(
         return;
       }
       rawSocket.removeListener("data", onData);
-      rawSocket.removeListener("error", fail);
       rawSocket.removeListener("close", onEarlyClose);
 
       const headerText = headerBuf.subarray(0, sepIdx).toString("latin1");
@@ -118,7 +157,6 @@ export function createHttpConnectProxyAgent(
         return;
       }
 
-      settled = true;
       if (remainder.byteLength > 0) {
         rawSocket.unshift(remainder);
       }
@@ -131,22 +169,35 @@ export function createHttpConnectProxyAgent(
         const servername = net.isIP(rawServername) ? undefined : rawServername;
         const rejectUnauthorized =
           options.rejectUnauthorized ?? agentOpts.rejectUnauthorized ?? true;
-        const tlsSocket = tls.connect({
+        const upgraded = tls.connect({
           socket: rawSocket,
           ...(servername ? { servername } : {}),
           rejectUnauthorized,
         });
-        callback?.(null, tlsSocket);
+        tlsSocket = upgraded;
+        // Guard tlsSocket immediately across TLS handshake AND callback handoff so an immediate
+        // proxy/upstream TCP RST after HTTP 200 never emits an unhandled 'error' event.
+        upgraded.on("error", onTlsError);
+        upgraded.on("close", onTlsEarlyClose);
+        upgraded.once("secureConnect", () => {
+          if (settled) return;
+          settled = true;
+          upgraded.removeListener("close", onTlsEarlyClose);
+          rawSocket.on("error", noopSocketError);
+          rawSocket.removeListener("error", onRawError);
+          callback?.(null, upgraded);
+          upgraded.removeListener("error", onTlsError);
+          ensureErrorListener(upgraded);
+        });
       } else {
+        settled = true;
         callback?.(null, rawSocket);
+        rawSocket.removeListener("error", onRawError);
+        ensureErrorListener(rawSocket);
       }
     };
 
-    const onEarlyClose = () => {
-      fail(new Error("PROXY_CONNECT_CLOSED_EARLY"));
-    };
-
-    rawSocket.on("error", fail);
+    rawSocket.on("error", onRawError);
     rawSocket.on("close", onEarlyClose);
     rawSocket.on("data", onData);
 

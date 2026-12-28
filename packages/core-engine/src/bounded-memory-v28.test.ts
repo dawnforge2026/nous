@@ -68,7 +68,7 @@ describe("@nous/core-engine SQLite v28 bounded state memory migration & stats", 
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
       expect(Number(versionRow.value)).toBe(SCHEMA_VERSION);
-      expect(SCHEMA_VERSION).toBe(28);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(28);
 
       // PRAGMA foreign_key_check must return 0 violations
       expect(upgraded.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);

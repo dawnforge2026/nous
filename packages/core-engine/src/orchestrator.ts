@@ -1753,6 +1753,10 @@ export class CoreOrchestrator {
     return this.anomalies.updateAgentAnomalyStatus(id, status, now);
   }
 
+  public claimAgentAnomalyAlert(id: string, now?: number): boolean {
+    return this.anomalies.claimAgentAnomalyAlert(id, now);
+  }
+
   public getAgentAnomalySummary(
     windowHours?: number,
     filters?: { botId?: string; sessionId?: string; now?: number },

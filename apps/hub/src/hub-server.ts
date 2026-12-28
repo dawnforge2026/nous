@@ -147,6 +147,7 @@ import {
 } from "./services/apns-provider.js";
 import {
   buildMobilePushDeepLink,
+  createProxyAwarePushFetch,
   encryptBarkPayloadAes256Cbc,
   isHardL2ApprovalPayload,
   isInQuietHours,
@@ -156,6 +157,7 @@ import {
   type DispatchPushOptions,
   type MobilePushDeliveryResult,
   type MobilePushPayload,
+  type ProxyAwarePushFetchOptions,
 } from "./services/mobile-push.js";
 import { RelayTunnelService } from "./services/relay-tunnel.js";
 import { HubCliQuotaService } from "./services/cli-quota-service.js";
@@ -216,6 +218,7 @@ export {
   classifyDesktopCuaError,
   compareSemver,
   createApnsJwt,
+  createProxyAwarePushFetch,
   DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
   DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
@@ -290,6 +293,7 @@ export {
   type LocalObserverHookHandler,
   type MobilePushDeliveryResult,
   type MobilePushPayload,
+  type ProxyAwarePushFetchOptions,
   type NodeHttp2ApnsProviderConfig,
   type NodeTransportSecurityInfo,
   type ObserverHookHandlerContext,
@@ -715,7 +719,14 @@ export class HubServer {
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
         wakeAffectedBatchParents: (affected) => services.delegation.wakeAffectedBatchParents(affected),
         onNodeReconciledRuns: (nodeId, retiredRuns) => {
-          const candidateSessionIds = new Set<string>(retiredRuns.map((r) => r.sessionId));
+          const retiredBySession = new Map<string, (typeof retiredRuns)[number]>();
+          for (const run of retiredRuns) {
+            const prev = retiredBySession.get(run.sessionId);
+            if (!prev || run.generation >= prev.generation) {
+              retiredBySession.set(run.sessionId, run);
+            }
+          }
+          const candidateSessionIds = new Set<string>(retiredBySession.keys());
           for (const sid of this.orchestrator.listSessionsWithPendingSteerRecoveries()) {
             const s = this.orchestrator.getSession(sid);
             if (s && s.nodeId === nodeId) {
@@ -723,7 +734,25 @@ export class HubServer {
             }
           }
           for (const sid of candidateSessionIds) {
-            void services.outboxAndEvents.drainPendingSteerRecoveriesIfIdle(sid);
+            const retired = retiredBySession.get(sid);
+            const hasPendingSteers =
+              this.orchestrator.listPendingSteerRecoveries(sid).length > 0;
+            if (hasPendingSteers) {
+              void services.outboxAndEvents
+                .drainPendingSteerRecoveriesIfIdle(sid)
+                .then((dispatched) => {
+                  if (!dispatched && retired) {
+                    services.federation.enqueueTerminalCallbackForReconciledRun(retired);
+                  }
+                })
+                .catch(() => {
+                  if (retired) {
+                    services.federation.enqueueTerminalCallbackForReconciledRun(retired);
+                  }
+                });
+            } else if (retired) {
+              services.federation.enqueueTerminalCallbackForReconciledRun(retired);
+            }
           }
         },
       },

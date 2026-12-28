@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { dirname } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type {
   CliInstallSource,
@@ -25,7 +25,7 @@ const execFileAsync = promisify(execFile);
 export const CLI_VERSION_CACHE_TTL_MS = 10 * 60_000;
 export const CLI_VERSION_PROBE_CONCURRENCY = 3;
 export const CLI_VERSION_PROBE_TIMEOUT_MS = 6_000;
-export const CLI_UPDATE_TIMEOUT_MS = 120_000;
+export const CLI_UPDATE_TIMEOUT_MS = 180_000;
 
 const SECRET_INLINE_PATTERNS: ReadonlyArray<{ re: RegExp; replace: string }> = [
   { re: /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi, replace: "$1 [REDACTED]" },
@@ -132,6 +132,41 @@ export interface DetectedInstallSource {
   npmPackage?: string;
 }
 
+const ALLOWED_BREW_CASKS: Readonly<Record<string, ReadonlySet<string>>> = {
+  claude: new Set(["claude-code", "claude-code@latest"]),
+  codex: new Set(["codex", "codex@latest"]),
+};
+
+const DEFAULT_BREW_CASK: Readonly<Record<string, string>> = {
+  claude: "claude-code",
+  codex: "codex",
+};
+
+const ALLOWED_BREW_FORMULAS: Readonly<Record<string, string>> = {
+  claude: "claude-code",
+  codex: "codex",
+};
+
+const ALLOWED_NPM_PACKAGES: Readonly<Record<string, string>> = {
+  claude: "@anthropic-ai/claude-code",
+  codex: "@openai/codex",
+  "claude-agent-acp": "@agentclientprotocol/claude-agent-acp",
+  "codex-acp": "@agentclientprotocol/codex-acp",
+};
+
+const ALLOWED_WINGET_IDS: Readonly<Record<string, string>> = {
+  claude: "Anthropic.ClaudeCode",
+  codex: "OpenAI.Codex",
+};
+
+function isExistingFilePath(p: string): boolean {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Classifies how an agent CLI was installed from its resolved `realPath` (falling back to `binaryPath`).
  */
@@ -140,43 +175,66 @@ export function detectCliInstallSource(
   binaryPath: string | null | undefined,
   realPath: string | null | undefined,
 ): DetectedInstallSource {
-  const norm = (realPath || binaryPath || "").replace(/\\/g, "/");
-  const lower = norm.toLowerCase();
+  const candidates = [realPath, binaryPath]
+    .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    .map((p) => p.replace(/\\/g, "/"));
 
-  if (!norm) {
+  if (candidates.length === 0) {
     return { installSource: "unknown" };
   }
 
+  const lowerCandidates = candidates.map((p) => p.toLowerCase());
+
   if (cliId === "claude") {
-    const caskMatch = /\/caskroom\/(claude-code(?:@latest)?)(?:\/|$)/i.exec(norm);
-    if (caskMatch?.[1]) {
-      return { installSource: "homebrew_cask", caskName: caskMatch[1].toLowerCase() };
+    for (const norm of candidates) {
+      const caskMatch = /\/caskroom\/(claude-code(?:@latest)?)(?:\/|$)/i.exec(norm);
+      if (caskMatch?.[1]) {
+        return { installSource: "homebrew_cask", caskName: caskMatch[1].toLowerCase() };
+      }
+      if (/\/cellar\/claude-code(?:\/|$)/i.test(norm)) {
+        return { installSource: "homebrew_formula" };
+      }
     }
-    if (/\/cellar\/claude-code(?:\/|$)/i.test(norm)) {
-      return { installSource: "homebrew_formula" };
+    for (const lower of lowerCandidates) {
+      if (lower.includes("/winget/packages/anthropic.claudecode_")) {
+        return { installSource: "winget" };
+      }
     }
-    if (lower.includes("/winget/packages/anthropic.claudecode_")) {
-      return { installSource: "winget" };
-    }
-    if (lower.includes("/node_modules/") || lower.includes("@anthropic-ai/claude-code")) {
-      return { installSource: "npm_global", npmPackage: "@anthropic-ai/claude-code" };
+    for (const lower of lowerCandidates) {
+      if (
+        lower.includes("/node_modules/") ||
+        lower.includes("@anthropic-ai/claude-code") ||
+        lower.includes("/appdata/roaming/npm/")
+      ) {
+        return { installSource: "npm_global", npmPackage: "@anthropic-ai/claude-code" };
+      }
     }
     return { installSource: "native" };
   }
 
   if (cliId === "codex") {
-    const caskMatch = /\/caskroom\/(codex(?:@latest)?)(?:\/|$)/i.exec(norm);
-    if (caskMatch?.[1]) {
-      return { installSource: "homebrew_cask", caskName: caskMatch[1].toLowerCase() };
+    for (const norm of candidates) {
+      const caskMatch = /\/caskroom\/(codex(?:@latest)?)(?:\/|$)/i.exec(norm);
+      if (caskMatch?.[1]) {
+        return { installSource: "homebrew_cask", caskName: caskMatch[1].toLowerCase() };
+      }
+      if (/\/cellar\/codex(?:\/|$)/i.test(norm)) {
+        return { installSource: "homebrew_formula" };
+      }
     }
-    if (/\/cellar\/codex(?:\/|$)/i.test(norm)) {
-      return { installSource: "homebrew_formula" };
+    for (const lower of lowerCandidates) {
+      if (lower.includes("/winget/packages/openai.codex_")) {
+        return { installSource: "winget" };
+      }
     }
-    if (lower.includes("/winget/packages/openai.codex_")) {
-      return { installSource: "winget" };
-    }
-    if (lower.includes("/node_modules/@openai/codex") || lower.includes("/node_modules/")) {
-      return { installSource: "npm_global", npmPackage: "@openai/codex" };
+    for (const lower of lowerCandidates) {
+      if (
+        lower.includes("/node_modules/@openai/codex") ||
+        lower.includes("/node_modules/") ||
+        lower.includes("/appdata/roaming/npm/")
+      ) {
+        return { installSource: "npm_global", npmPackage: "@openai/codex" };
+      }
     }
     return { installSource: "native" };
   }
@@ -202,21 +260,208 @@ export function detectCliInstallSource(
   return { installSource: "unknown" };
 }
 
-/**
- * Produces the safe update plan (either a runnable native updater or a copyable package-manager command).
- */
-export function buildCliUpdatePlan(input: {
+function resolveBrewExecutable(
+  lookupExecutable: (name: string, extraDirs?: string[]) => string | null,
+  checkPathExists?: (p: string) => boolean,
+): string | null {
+  const stdDirs = ["/opt/homebrew/bin", "/usr/local/bin"];
+  if (!checkPathExists && lookupExecutable !== findExecutableOnPath) {
+    return lookupExecutable("brew", stdDirs);
+  }
+  const existsFn = checkPathExists ?? isExistingFilePath;
+  for (const candidate of ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]) {
+    if (existsFn(candidate)) return candidate;
+  }
+  return lookupExecutable("brew");
+}
+
+function resolveNpmCandidateDirs(binaryPath?: string | null, realPath?: string | null): string[] {
+  const dirs: string[] = [];
+  const addDir = (d: string | null | undefined) => {
+    if (d && !dirs.includes(d)) dirs.push(d);
+  };
+  if (binaryPath) {
+    addDir(dirname(binaryPath));
+  }
+  if (realPath) {
+    const norm = realPath.replace(/\\/g, "/");
+    const libNmIdx = norm.toLowerCase().indexOf("/lib/node_modules/");
+    if (libNmIdx > 0) {
+      addDir(join(realPath.slice(0, libNmIdx), "bin"));
+    }
+    const nmIdx = norm.toLowerCase().indexOf("/node_modules/");
+    if (nmIdx > 0) {
+      addDir(realPath.slice(0, nmIdx));
+    }
+  }
+  if (process.execPath) {
+    addDir(dirname(process.execPath));
+  }
+  return dirs;
+}
+
+export interface BuildCliUpdatePlanInput {
   cliId: string;
   installSource: CliInstallSource;
   installedVersion: string | null;
   binaryPath?: string | null;
+  realPath?: string | null;
+  writable?: boolean;
   caskName?: string;
   npmPackage?: string;
   platform?: Platform;
-}): CliUpdatePlan | null {
-  const { cliId, installSource, installedVersion, binaryPath, caskName, npmPackage } = input;
+  lookupExecutable?: (name: string, extraDirs?: string[]) => string | null;
+  checkPathExists?: (p: string) => boolean;
+}
+
+/**
+ * Produces a strictly allowlisted update plan with `shell: false` execution arguments.
+ * Supports one-click runnable updates for Native, Homebrew Cask/Formula, npm global / ACP adapter,
+ * and Winget when the package manager binary is available and the install target is writable.
+ * Falls back to `runnable: false` (copyable command) when not writable, binary is missing,
+ * or install source is unknown.
+ */
+export function buildCliUpdatePlan(input: BuildCliUpdatePlanInput): CliUpdatePlan | null {
+  const { cliId, installSource, installedVersion, binaryPath, realPath, caskName } = input;
+  const platform = input.platform ?? currentPlatform();
+  const writable = input.writable ?? true;
+  const lookup = input.lookupExecutable ?? findExecutableOnPath;
+  const existsFn = input.checkPathExists ?? isExistingFilePath;
+
+  const nonWritableNote =
+    "Install directory is not writable by the current node user; run in terminal with elevated permissions.";
+
+  const buildHomebrewCaskPlan = (): CliUpdatePlan | null => {
+    const allowedSet = ALLOWED_BREW_CASKS[cliId];
+    const defaultCask = DEFAULT_BREW_CASK[cliId];
+    if (!allowedSet || !defaultCask) return null;
+    const normalizedCask = caskName?.trim().toLowerCase();
+    const safeCask = normalizedCask && allowedSet.has(normalizedCask) ? normalizedCask : defaultCask;
+    const command = `brew upgrade --cask ${safeCask}`;
+    if (!writable) {
+      return { runnable: false, command, execArgs: [], note: nonWritableNote };
+    }
+    const brewPath = resolveBrewExecutable(lookup, input.checkPathExists);
+    if (!brewPath) {
+      return {
+        runnable: false,
+        command,
+        execArgs: [],
+        note: "Homebrew (`brew`) executable was not found on this node; run in terminal.",
+      };
+    }
+    return {
+      runnable: true,
+      command,
+      execCommand: brewPath,
+      execArgs: ["upgrade", "--cask", safeCask],
+    };
+  };
+
+  const buildHomebrewFormulaPlan = (): CliUpdatePlan | null => {
+    const safeFormula = ALLOWED_BREW_FORMULAS[cliId];
+    if (!safeFormula) return null;
+    const command = `brew upgrade ${safeFormula}`;
+    if (!writable) {
+      return { runnable: false, command, execArgs: [], note: nonWritableNote };
+    }
+    const brewPath = resolveBrewExecutable(lookup, input.checkPathExists);
+    if (!brewPath) {
+      return {
+        runnable: false,
+        command,
+        execArgs: [],
+        note: "Homebrew (`brew`) executable was not found on this node; run in terminal.",
+      };
+    }
+    return {
+      runnable: true,
+      command,
+      execCommand: brewPath,
+      execArgs: ["upgrade", safeFormula],
+    };
+  };
+
+  const buildNpmPlan = (): CliUpdatePlan | null => {
+    const safePkg = ALLOWED_NPM_PACKAGES[cliId];
+    if (!safePkg) return null;
+    const command = `npm install -g ${safePkg}@latest`;
+    if (!writable) {
+      return { runnable: false, command, execArgs: [], note: nonWritableNote };
+    }
+    const candidateDirs = resolveNpmCandidateDirs(binaryPath, realPath);
+    const npmPath = lookup("npm", candidateDirs);
+    if (!npmPath) {
+      return {
+        runnable: false,
+        command,
+        execArgs: [],
+        note: "npm executable was not found on this node; run in terminal.",
+      };
+    }
+    let execCommand = npmPath;
+    let execArgs = ["install", "-g", `${safePkg}@latest`];
+    if (platform === "win32" && /\.(cmd|bat)$/i.test(npmPath) && existsFn(npmPath)) {
+      try {
+        const unwrapped = unwrapWindowsCommandShim(npmPath, {
+          platform: "win32",
+          rejectUnwrappedBatch: true,
+        });
+        execCommand = unwrapped.command;
+        execArgs = [...unwrapped.argsPrefix, ...execArgs];
+      } catch {
+        return {
+          runnable: false,
+          command,
+          execArgs: [],
+          note: "Unable to safely unwrap Windows npm shim without shell; run in terminal.",
+        };
+      }
+    }
+    return {
+      runnable: true,
+      command,
+      execCommand,
+      execArgs,
+    };
+  };
+
+  const buildWingetPlan = (): CliUpdatePlan | null => {
+    const safeId = ALLOWED_WINGET_IDS[cliId];
+    if (!safeId) return null;
+    const wingetArgs = [
+      "upgrade",
+      "--id",
+      safeId,
+      "-e",
+      "--accept-package-agreements",
+      "--accept-source-agreements",
+    ];
+    const command = `winget ${wingetArgs.join(" ")}`;
+    if (!writable) {
+      return { runnable: false, command, execArgs: [], note: nonWritableNote };
+    }
+    const wingetPath = lookup("winget.exe") ?? lookup("winget");
+    if (!wingetPath) {
+      return {
+        runnable: false,
+        command,
+        execArgs: [],
+        note: "Winget (`winget.exe`) was not found on PATH; run in terminal.",
+      };
+    }
+    return {
+      runnable: true,
+      command,
+      execCommand: wingetPath,
+      execArgs: wingetArgs,
+    };
+  };
 
   if (cliId === "agy") {
+    if (!writable) {
+      return { runnable: false, command: "agy update", execArgs: [], note: nonWritableNote };
+    }
     return {
       runnable: true,
       command: "agy update",
@@ -226,37 +471,13 @@ export function buildCliUpdatePlan(input: {
   }
 
   if (cliId === "claude") {
-    if (installSource === "homebrew_cask") {
-      const cask = caskName || "claude-code";
-      return {
-        runnable: false,
-        command: `brew upgrade --cask ${cask}`,
-        execArgs: [],
-        note: "Installed via Homebrew Cask; run in terminal to upgrade cleanly.",
-      };
-    }
-    if (installSource === "homebrew_formula") {
-      return {
-        runnable: false,
-        command: "brew upgrade claude-code",
-        execArgs: [],
-      };
-    }
-    if (installSource === "npm_global") {
-      return {
-        runnable: false,
-        command: "npm install -g @anthropic-ai/claude-code@latest",
-        execArgs: [],
-        note: "Installed via npm global; run in terminal to upgrade.",
-      };
-    }
-    if (installSource === "winget") {
-      return {
-        runnable: false,
-        command: "winget upgrade --id Anthropic.ClaudeCode -e",
-        execArgs: [],
-        note: "Installed via Winget; run in terminal to upgrade.",
-      };
+    if (installSource === "homebrew_cask") return buildHomebrewCaskPlan();
+    if (installSource === "homebrew_formula") return buildHomebrewFormulaPlan();
+    if (installSource === "npm_global") return buildNpmPlan();
+    if (installSource === "winget") return buildWingetPlan();
+    if (installSource !== "native") return null;
+    if (!writable) {
+      return { runnable: false, command: "claude update", execArgs: [], note: nonWritableNote };
     }
     return {
       runnable: true,
@@ -267,41 +488,17 @@ export function buildCliUpdatePlan(input: {
   }
 
   if (cliId === "codex") {
-    if (installSource === "homebrew_cask") {
-      const cask = caskName || "codex";
-      return {
-        runnable: false,
-        command: `brew upgrade --cask ${cask}`,
-        execArgs: [],
-        note: "Installed via Homebrew Cask; run in terminal to upgrade.",
-      };
-    }
-    if (installSource === "homebrew_formula") {
-      return {
-        runnable: false,
-        command: "brew upgrade codex",
-        execArgs: [],
-      };
-    }
-    if (installSource === "npm_global") {
-      return {
-        runnable: false,
-        command: "npm install -g @openai/codex@latest",
-        execArgs: [],
-        note: "Installed via npm global; run in terminal to upgrade.",
-      };
-    }
-    if (installSource === "winget") {
-      return {
-        runnable: false,
-        command: "winget upgrade --id OpenAI.Codex -e",
-        execArgs: [],
-        note: "Installed via Winget; run in terminal to upgrade.",
-      };
-    }
+    if (installSource === "homebrew_cask") return buildHomebrewCaskPlan();
+    if (installSource === "homebrew_formula") return buildHomebrewFormulaPlan();
+    if (installSource === "npm_global") return buildNpmPlan();
+    if (installSource === "winget") return buildWingetPlan();
+    if (installSource !== "native") return null;
     const supportsSelfUpdate =
       installedVersion !== null && (compareSemver(installedVersion, "0.126.0") ?? -1) >= 0;
     if (supportsSelfUpdate) {
+      if (!writable) {
+        return { runnable: false, command: "codex update", execArgs: [], note: nonWritableNote };
+      }
       return {
         runnable: true,
         command: "codex update",
@@ -318,17 +515,7 @@ export function buildCliUpdatePlan(input: {
   }
 
   if (cliId === "claude-agent-acp" || cliId === "codex-acp") {
-    const pkg =
-      npmPackage ??
-      (cliId === "claude-agent-acp"
-        ? "@agentclientprotocol/claude-agent-acp"
-        : "@agentclientprotocol/codex-acp");
-    return {
-      runnable: false,
-      command: `npm install -g ${pkg}@latest`,
-      execArgs: [],
-      note: "Managed ACP adapter package; upgrade via npm or `nous doctor --sync`.",
-    };
+    return buildNpmPlan();
   }
 
   return null;
@@ -569,139 +756,216 @@ export async function probeLocalCliVersions(
   let anyProbed = false;
 
   const tasks = AGENT_CLI_SPECS.map((spec) => async (): Promise<CliVersionEntry> => {
-    const binaryPath = lookup(spec.binName, searchDirs);
-    if (!binaryPath) {
+    let binaryPath: string | null = null;
+    let realPath: string | null = null;
+    let detected: DetectedInstallSource = { installSource: "unknown" };
+    let writable = false;
+
+    try {
+      binaryPath = lookup(spec.binName, searchDirs);
+      if (!binaryPath) {
+        return {
+          id: spec.id,
+          displayName: spec.displayName,
+          category: "agent_cli",
+          providerId: spec.providerId,
+          installed: false,
+          installedVersion: null,
+          rawVersionOutput: null,
+          latestVersion: null,
+          status: "not_installed",
+          installSource: "unknown",
+          binaryPath: null,
+          realPath: null,
+          writable: false,
+          updatePlan: null,
+          checkedAt,
+          lookupError: null,
+          probeError: null,
+        };
+      }
+
+      anyProbed = true;
+      realPath = resolveReal(binaryPath);
+      let effectiveRealPath = realPath;
+      if (platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath)) {
+        try {
+          const unwrapped = unwrapWindowsCommandShim(binaryPath, {
+            platform,
+            rejectUnwrappedBatch: false,
+          });
+          const target = unwrapped.argsPrefix[0] ?? unwrapped.command;
+          if (target && target !== binaryPath) {
+            effectiveRealPath = target;
+          }
+        } catch {
+          // ignore; execCli will surface any shim issue cleanly
+        }
+      }
+      detected = detectCliInstallSource(spec.id, binaryPath, effectiveRealPath);
+      writable = checkWritable(realPath);
+      const fingerprint = computeBinaryFingerprint(realPath, statFn);
+
+      let installedVersion: string | null = null;
+      let rawVersionOutput: string | null = null;
+      let probeError: string | null = null;
+      let entryCheckedAt = checkedAt;
+
+      const cached = opts.force ? null : cache.get(spec.id, fingerprint, checkedAt);
+      if (cached) {
+        installedVersion = cached.installedVersion;
+        rawVersionOutput = cached.rawVersionOutput;
+        probeError = cached.probeError;
+        entryCheckedAt = cached.checkedAt;
+      } else {
+        allCached = false;
+        const res = await execCli(binaryPath, ["--version"], {
+          timeoutMs: CLI_VERSION_PROBE_TIMEOUT_MS,
+          env: buildProbeEnv(),
+        });
+        const firstLine = (res.stdout.trim() || res.stderr.trim()).split(/\r?\n/)[0]?.trim() ?? "";
+        rawVersionOutput = firstLine ? redactCliOutput(firstLine).slice(0, 256) : null;
+        installedVersion = extractSemverString(rawVersionOutput);
+        if (res.exitCode !== 0 && !installedVersion) {
+          probeError = redactCliOutput(res.stderr.trim() || `Exit code ${res.exitCode ?? "unknown"}`).slice(
+            0,
+            256,
+          );
+        }
+        cache.set(spec.id, {
+          fingerprint,
+          installedVersion,
+          rawVersionOutput,
+          probeError,
+          checkedAt,
+        });
+      }
+
+      const updatePlan = buildCliUpdatePlan({
+        cliId: spec.id,
+        installSource: detected.installSource,
+        installedVersion,
+        binaryPath,
+        realPath: effectiveRealPath,
+        writable,
+        caskName: detected.caskName,
+        npmPackage: detected.npmPackage,
+        platform,
+        lookupExecutable: lookup,
+      });
+
       return {
         id: spec.id,
         displayName: spec.displayName,
         category: "agent_cli",
         providerId: spec.providerId,
-        installed: false,
+        installed: true,
+        installedVersion,
+        rawVersionOutput,
+        latestVersion: null,
+        status: probeError && !installedVersion ? "error" : "unknown",
+        installSource: detected.installSource,
+        ...(detected.caskName ? { caskName: detected.caskName } : {}),
+        ...(detected.npmPackage ? { npmPackage: detected.npmPackage } : {}),
+        binaryPath,
+        realPath,
+        writable,
+        updatePlan,
+        checkedAt: entryCheckedAt,
+        lookupError: null,
+        probeError,
+      };
+    } catch (err) {
+      allCached = false;
+      const safeErr = redactCliOutput(err instanceof Error ? err.message : String(err)).slice(0, 256);
+      return {
+        id: spec.id,
+        displayName: spec.displayName,
+        category: "agent_cli",
+        providerId: spec.providerId,
+        installed: Boolean(binaryPath),
         installedVersion: null,
         rawVersionOutput: null,
         latestVersion: null,
-        status: "not_installed",
-        installSource: "unknown",
-        binaryPath: null,
-        realPath: null,
-        writable: false,
+        status: "error",
+        installSource: detected.installSource,
+        ...(detected.caskName ? { caskName: detected.caskName } : {}),
+        ...(detected.npmPackage ? { npmPackage: detected.npmPackage } : {}),
+        binaryPath,
+        realPath,
+        writable,
         updatePlan: null,
         checkedAt,
         lookupError: null,
-        probeError: null,
+        probeError: safeErr,
       };
     }
-
-    anyProbed = true;
-    const realPath = resolveReal(binaryPath);
-    const detected = detectCliInstallSource(spec.id, binaryPath, realPath);
-    const writable = checkWritable(realPath);
-    const fingerprint = computeBinaryFingerprint(realPath, statFn);
-
-    let installedVersion: string | null = null;
-    let rawVersionOutput: string | null = null;
-    let probeError: string | null = null;
-    let entryCheckedAt = checkedAt;
-
-    const cached = opts.force ? null : cache.get(spec.id, fingerprint, checkedAt);
-    if (cached) {
-      installedVersion = cached.installedVersion;
-      rawVersionOutput = cached.rawVersionOutput;
-      probeError = cached.probeError;
-      entryCheckedAt = cached.checkedAt;
-    } else {
-      allCached = false;
-      const res = await execCli(binaryPath, ["--version"], {
-        timeoutMs: CLI_VERSION_PROBE_TIMEOUT_MS,
-        env: buildProbeEnv(),
-      });
-      const firstLine = (res.stdout.trim() || res.stderr.trim()).split(/\r?\n/)[0]?.trim() ?? "";
-      rawVersionOutput = firstLine ? redactCliOutput(firstLine).slice(0, 256) : null;
-      installedVersion = extractSemverString(rawVersionOutput);
-      if (res.exitCode !== 0 && !installedVersion) {
-        probeError = redactCliOutput(res.stderr.trim() || `Exit code ${res.exitCode ?? "unknown"}`).slice(
-          0,
-          256,
-        );
-      }
-      cache.set(spec.id, {
-        fingerprint,
-        installedVersion,
-        rawVersionOutput,
-        probeError,
-        checkedAt,
-      });
-    }
-
-    const updatePlan = buildCliUpdatePlan({
-      cliId: spec.id,
-      installSource: detected.installSource,
-      installedVersion,
-      binaryPath,
-      caskName: detected.caskName,
-      npmPackage: detected.npmPackage,
-      platform,
-    });
-
-    return {
-      id: spec.id,
-      displayName: spec.displayName,
-      category: "agent_cli",
-      providerId: spec.providerId,
-      installed: true,
-      installedVersion,
-      rawVersionOutput,
-      latestVersion: null,
-      status: probeError && !installedVersion ? "error" : "unknown",
-      installSource: detected.installSource,
-      ...(detected.caskName ? { caskName: detected.caskName } : {}),
-      ...(detected.npmPackage ? { npmPackage: detected.npmPackage } : {}),
-      binaryPath,
-      realPath,
-      writable,
-      updatePlan,
-      checkedAt: entryCheckedAt,
-      lookupError: null,
-      probeError,
-    };
   });
 
   const agentEntries = await runWithConcurrencyLimit(tasks, CLI_VERSION_PROBE_CONCURRENCY);
 
   const acpEntries: CliVersionEntry[] = [];
   for (const spec of ACP_ADAPTER_SPECS) {
-    const pkg = readNpm(spec.pkgName, {
-      npmToolsDir: opts.npmToolsDir,
-      extraBinDirs: searchDirs,
-    });
-    if (!pkg) continue;
-    const writable = checkWritable(pkg.path);
-    acpEntries.push({
-      id: spec.id,
-      displayName: spec.displayName,
-      category: "acp_adapter",
-      providerId: spec.providerId,
-      installed: true,
-      installedVersion: extractSemverString(pkg.version) ?? pkg.version,
-      rawVersionOutput: pkg.version,
-      latestVersion: null,
-      status: "unknown",
-      installSource: "acp_package",
-      npmPackage: spec.pkgName,
-      binaryPath: pkg.path,
-      realPath: pkg.path,
-      writable,
-      updatePlan: buildCliUpdatePlan({
-        cliId: spec.id,
+    try {
+      const pkg = readNpm(spec.pkgName, {
+        npmToolsDir: opts.npmToolsDir,
+        extraBinDirs: searchDirs,
+      });
+      if (!pkg) continue;
+      const writable = checkWritable(pkg.path);
+      acpEntries.push({
+        id: spec.id,
+        displayName: spec.displayName,
+        category: "acp_adapter",
+        providerId: spec.providerId,
+        installed: true,
+        installedVersion: extractSemverString(pkg.version) ?? pkg.version,
+        rawVersionOutput: pkg.version,
+        latestVersion: null,
+        status: "unknown",
         installSource: "acp_package",
-        installedVersion: pkg.version,
         npmPackage: spec.pkgName,
-        platform,
-      }),
-      checkedAt,
-      lookupError: null,
-      probeError: null,
-    });
+        binaryPath: pkg.path,
+        realPath: pkg.path,
+        writable,
+        updatePlan: buildCliUpdatePlan({
+          cliId: spec.id,
+          installSource: "acp_package",
+          installedVersion: pkg.version,
+          binaryPath: pkg.path,
+          realPath: pkg.path,
+          writable,
+          npmPackage: spec.pkgName,
+          platform,
+          lookupExecutable: lookup,
+        }),
+        checkedAt,
+        lookupError: null,
+        probeError: null,
+      });
+    } catch (err) {
+      const safeErr = redactCliOutput(err instanceof Error ? err.message : String(err)).slice(0, 256);
+      acpEntries.push({
+        id: spec.id,
+        displayName: spec.displayName,
+        category: "acp_adapter",
+        providerId: spec.providerId,
+        installed: false,
+        installedVersion: null,
+        rawVersionOutput: null,
+        latestVersion: null,
+        status: "error",
+        installSource: "acp_package",
+        npmPackage: spec.pkgName,
+        binaryPath: null,
+        realPath: null,
+        writable: false,
+        updatePlan: null,
+        checkedAt,
+        lookupError: null,
+        probeError: safeErr,
+      });
+    }
   }
 
   return {
@@ -722,8 +986,9 @@ export interface RunLocalCliUpdateOptions extends ProbeLocalCliVersionsOptions {
 }
 
 /**
- * Executes an owner-approved native self-update (`agy update`, `claude update`, `codex update`)
- * only after confirming `runnable === true` and `writable === true`, invalidates cache, and re-probes `--version`.
+ * Executes an owner-approved allowlisted update plan (Native, Homebrew Cask/Formula,
+ * npm global / ACP package, or Winget) only after confirming `runnable === true` and
+ * `writable === true`, invalidates cache, and re-probes `--version`.
  */
 export async function runLocalCliUpdate(
   opts: RunLocalCliUpdateOptions,
@@ -785,7 +1050,15 @@ export async function runLocalCliUpdate(
     };
   }
 
+  const execDir = dirname(entry.updatePlan.execCommand);
+  const currentPath = process.env.PATH ?? "";
+  const pathParts = currentPath.split(delimiter).filter(Boolean);
+  const augmentedPath =
+    execDir && execDir !== "." && !pathParts.includes(execDir)
+      ? [execDir, ...pathParts].join(delimiter)
+      : currentPath;
   const updateEnv = sanitizeSubprocessEnv(process.env, {
+    ...(augmentedPath ? { PATH: augmentedPath } : {}),
     AGENT_BROWSER_NO_VERSION_CHECK: "1",
   });
   const res = await execCli(entry.updatePlan.execCommand, entry.updatePlan.execArgs, {

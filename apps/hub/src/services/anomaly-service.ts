@@ -86,8 +86,11 @@ export class AnomalyService {
     const now = Date.now();
     for (const anom of candidates) {
       if (anom.status !== "open" || anom.severity !== "critical") continue;
+      if (anom.alertedAt !== null && anom.alertedAt !== undefined) continue;
       const key = this.anomalyAlertKey(anom.sessionId, anom.kind);
       if (this.alertedCriticalKeys.has(key)) continue;
+      // Durable cross-restart gate: atomically claim alerted_at in SQLite before emitting
+      if (!this.ctx.orchestrator.claimAgentAnomalyAlert(anom.id, now)) continue;
       this.alertedCriticalKeys.add(key);
 
       const safeTitle = redactSecrets(anom.title);
@@ -212,6 +215,7 @@ export class AnomalyService {
 
     const created = scan.created.map((a) => this.enrichAnomaly(a));
     const updated = scan.updated.map((a) => this.enrichAnomaly(a));
+    const escalatedToCritical = scan.escalatedToCritical.map((a) => this.enrichAnomaly(a));
     const autoResolved = scan.autoResolved.map((a) => this.enrichAnomaly(a));
     const anomalies = scan.anomalies.map((a) => this.enrichAnomaly(a));
 
@@ -250,7 +254,9 @@ export class AnomalyService {
       distilled = { createdDrafts, skipped };
     }
 
-    this.notifyCriticalAnomalies([...created, ...updated, ...anomalies], autoResolved);
+    // Only newly created or newly escalated-to-critical anomalies may emit critical alerts;
+    // historical pre-existing open anomalies must never re-alert across restarts.
+    this.notifyCriticalAnomalies([...created, ...escalatedToCritical], autoResolved);
 
     if (created.length > 0 || autoResolved.length > 0) {
       this.ctx.broadcastUi({
