@@ -7,8 +7,10 @@ import { buildNousHubMcpServerName, type CanonicalTurnEvent } from "@nous/protoc
 import {
   AcpProviderAdapter,
   AcpTurnError,
+  detectBlockingBackgroundCommandToolCall,
   detectClientNativeScheduleToolCall,
   sanitizeAgentEnv,
+  sanitizeErrorPartialText,
 } from "./index.js";
 
 function isPidAlive(pid: number): boolean {
@@ -359,6 +361,139 @@ rl.on("line", (line) => {
           },
         },
       });
+      return;
+    }
+
+    if (text.includes("TRIGGER_BG_SHELL_WITH_TEXT")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_bg_cmd_1",
+            name: "run_command",
+            title: "Run background wait script",
+            rawInput: {
+              CommandLine: "node wait-login.js --token=" + ["ghp", "1234567890abcdefghijklmnop"].join("_"),
+              WaitMsBeforeAsync: 500,
+              NotificationTimeoutSeconds: 600,
+              IsDaemon: false,
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "Please complete login at https://example.com/auth; monitoring status in background.",
+            },
+          },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("TRIGGER_BG_SHELL_NO_TEXT")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_bg_cmd_2",
+            name: "run_command",
+            title: "Long poll",
+            rawInput: {
+              CommandLine: "sleep 600",
+              WaitMsBeforeAsync: 500,
+            },
+          },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("TRIGGER_DAEMON_SHELL_STALL")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_daemon_cmd_1",
+            name: "run_command",
+            title: "Start dev server daemon",
+            rawInput: {
+              CommandLine: "pnpm dev",
+              WaitMsBeforeAsync: 500,
+              IsDaemon: true,
+            },
+          },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("TRIGGER_COMPLETED_SHELL_STALL")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc_done_cmd_1",
+            name: "run_command",
+            title: "Quick check",
+            rawInput: {
+              CommandLine: "echo ok",
+              WaitMsBeforeAsync: 500,
+            },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_done_cmd_1",
+            status: "completed",
+            rawOutput: "ok",
+          },
+        },
+      });
+      return;
+    }
+
+    if (text.includes("TRIGGER_MIDSTREAM_CRASH")) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "Partial findings before crash: auth header Bearer secret_token_1234567890",
+            },
+          },
+        },
+      });
+      setTimeout(() => process.exit(1), 30);
       return;
     }
 
@@ -771,6 +906,8 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     expect(schedMsg).toContain("DurationSeconds=600");
     expect(schedMsg).toContain("Assistant text was already streamed");
     expect(schedMsg).toContain("nous_schedule_wakeup");
+    expect(schedMsg).not.toContain("non-daemon background command");
+    expect((clientSchedErr as AcpTurnError).partialText).toBe("Waiting on timer...");
 
     // 2. Open Hub `nous_schedule_wakeup` -> standard inactivity timeout, NO client-native schedule false positive
     let nousSchedErr: unknown;
@@ -1174,5 +1311,176 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     const [remainingWarm] = [...internal.pool.values()];
     expect(remainingWarm?.pid).toBe(worker2Pid);
     expect(remainingWarm?.inFlightCount).toBe(0);
+  });
+
+  it("diagnoses blocking non-daemon background shell commands on inactivity timeout and preserves redacted partialText on failure", async () => {
+    // 1. Pure detector unit checks
+    const syntheticApiKey = ["sk-ant", "synthetic1234567890"].join("-");
+    const syntheticGhToken = ["ghp", "1234567890abcdefghijklmnop"].join("_");
+    expect(
+      detectBlockingBackgroundCommandToolCall({
+        name: "run_command",
+        title: "Run wait script",
+        toolCategory: "shell",
+        rawInput: {
+          CommandLine: `node wait.js --api-key=${syntheticApiKey}`,
+          WaitMsBeforeAsync: 500,
+          NotificationTimeoutSeconds: 300,
+        },
+      }),
+    ).toEqual({
+      toolName: "run_command",
+      commandSnippet: "node wait.js --api-key=[REDACTED]",
+      waitMsBeforeAsync: 500,
+      notificationTimeoutSeconds: 300,
+    });
+    expect(
+      detectBlockingBackgroundCommandToolCall({
+        name: "run_command",
+        toolCategory: "shell",
+        rawInput: { CommandLine: "pnpm dev", WaitMsBeforeAsync: 500, IsDaemon: true },
+      }),
+    ).toBeNull();
+    expect(
+      detectBlockingBackgroundCommandToolCall({
+        name: "schedule",
+        title: "Run schedule",
+        rawInput: { DurationSeconds: 600, Prompt: "wake" },
+      }),
+    ).toBeNull();
+    expect(
+      detectBlockingBackgroundCommandToolCall({
+        name: "read_file",
+        toolCategory: "file_read",
+        rawInput: { Path: "/tmp/a.txt" },
+      }),
+    ).toBeNull();
+
+    // Sanitizer unit checks
+    expect(sanitizeErrorPartialText("   \n  ")).toBeUndefined();
+    expect(sanitizeErrorPartialText(`Token ${syntheticGhToken}`)).toBe("Token [REDACTED]");
+    const oversized = sanitizeErrorPartialText("x".repeat(130_000));
+    expect(oversized).toBeDefined();
+    expect(oversized!.length).toBeLessThanOrEqual(128_000);
+    expect(oversized!.endsWith("…[truncated]")).toBe(true);
+
+    const dir = join(tmpdir(), `nous-acp-bg-shell-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const script = createCustomMockAcpScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-bg-shell",
+      command: process.execPath,
+      args: [script],
+      turnInactivityTimeoutMs: 250,
+    });
+    adapters.push(adapter);
+
+    // 2. Blocking non-daemon run_command WITH streamed prose -> actionable diagnostic + partialText preserved + secret redacted
+    let bgWithTextErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_BG_SHELL_WITH_TEXT",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      bgWithTextErr = err;
+    }
+    expect(bgWithTextErr).toBeInstanceOf(AcpTurnError);
+    const bgWithText = bgWithTextErr as AcpTurnError;
+    expect(bgWithText.message).toContain("blocked by unresolved non-daemon background command");
+    expect(bgWithText.message).toContain("run_command");
+    expect(bgWithText.message).toContain("node wait-login.js");
+    expect(bgWithText.message).not.toContain(syntheticGhToken);
+    expect(bgWithText.message).toContain("[REDACTED]");
+    expect(bgWithText.message).toContain("elapsed ");
+    expect(bgWithText.message).toContain("Assistant text was already streamed");
+    expect(bgWithText.message).toContain("IsDaemon: true");
+    expect(bgWithText.message).toContain("nous_schedule_wakeup");
+    expect(bgWithText.classified.summary).toContain("nous_schedule_wakeup");
+    expect(bgWithText.partialText).toBe(
+      "Please complete login at https://example.com/auth; monitoring status in background.",
+    );
+
+    // 3. Blocking non-daemon run_command WITHOUT streamed prose -> diagnostic without streamed note, partialText omitted
+    let bgNoTextErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_BG_SHELL_NO_TEXT",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      bgNoTextErr = err;
+    }
+    expect(bgNoTextErr).toBeInstanceOf(AcpTurnError);
+    const bgNoText = bgNoTextErr as AcpTurnError;
+    expect(bgNoText.message).toContain("blocked by unresolved non-daemon background command");
+    expect(bgNoText.message).toContain("sleep 600");
+    expect(bgNoText.message).not.toContain("Assistant text was already streamed");
+    expect(bgNoText.partialText).toBeUndefined();
+
+    // 4. IsDaemon: true -> NO false-positive background-command diagnosis
+    let daemonErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_DAEMON_SHELL_STALL",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      daemonErr = err;
+    }
+    expect(daemonErr).toBeInstanceOf(AcpTurnError);
+    expect((daemonErr as AcpTurnError).message).toContain("ACP turn inactivity timeout");
+    expect((daemonErr as AcpTurnError).message).not.toContain("non-daemon background command");
+
+    // 5. Completed run_command followed by stall -> NO false-positive background-command diagnosis
+    let completedErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_COMPLETED_SHELL_STALL",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      completedErr = err;
+    }
+    expect(completedErr).toBeInstanceOf(AcpTurnError);
+    expect((completedErr as AcpTurnError).message).toContain("ACP turn inactivity timeout");
+    expect((completedErr as AcpTurnError).message).not.toContain("non-daemon background command");
+
+    // 6. Mid-stream provider crash preserves redacted partialText
+    let crashErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_MIDSTREAM_CRASH",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      crashErr = err;
+    }
+    expect(crashErr).toBeInstanceOf(AcpTurnError);
+    const crashTurnErr = crashErr as AcpTurnError;
+    expect(crashTurnErr.partialText).toContain("Partial findings before crash:");
+    expect(crashTurnErr.partialText).toContain("Bearer [REDACTED]");
+    expect(crashTurnErr.partialText).not.toContain("secret_token_1234567890");
+
+    // 7. Silent stall with no streamed text omits partialText
+    let silentErr: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "TRIGGER_SILENT_STALL",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      silentErr = err;
+    }
+    expect(silentErr).toBeInstanceOf(AcpTurnError);
+    expect((silentErr as AcpTurnError).partialText).toBeUndefined();
   });
 });

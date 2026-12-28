@@ -442,6 +442,12 @@ public enum TranscriptExporter {
 
             case "error":
                 flushTools()
+                if let partial = ev.partialText {
+                    lines.append("")
+                    lines.append("### Assistant (Partial Output Before Error)")
+                    lines.append("")
+                    lines.append(sanitizeSecrets(partial))
+                }
                 let errText = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Turn error"
                 lines.append("")
                 lines.append("> **Error**: \(sanitizeSecrets(errText))")

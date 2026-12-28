@@ -255,6 +255,12 @@ export const PolicyRejectionRecordSchema = z.object({
 export type PolicyRejectionRecord = z.infer<typeof PolicyRejectionRecordSchema>;
 
 /**
+ * Maximum character length for optional `partialText` attached to terminal `error` events
+ * when already-streamed assistant prose is preserved on turn failure.
+ */
+export const MAX_ERROR_PARTIAL_TEXT_CHARS = 128_000;
+
+/**
  * Canonical turn events (`text_delta`, `thinking_delta`, `step_usage` are ephemeral hot-path only;
  * all other events are durably persisted in SQLite `session_events`).
  */
@@ -314,6 +320,8 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
     retryableForFailover: z.boolean().optional(),
     retryAfterMs: z.number().int().nonnegative().optional(),
     mutatingToolCalls: z.number().int().nonnegative().optional(),
+    /** Optional bounded assistant prose already streamed before the turn failed. */
+    partialText: z.string().max(MAX_ERROR_PARTIAL_TEXT_CHARS).optional(),
   }),
 ]);
 export type CanonicalTurnEvent = z.infer<typeof CanonicalTurnEventSchema>;

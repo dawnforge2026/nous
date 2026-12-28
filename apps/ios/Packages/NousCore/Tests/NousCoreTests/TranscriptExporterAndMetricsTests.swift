@@ -297,4 +297,73 @@ final class TranscriptExporterAndMetricsTests: XCTestCase {
         XCTAssertEqual(store.activeSessionEvents.count, countBefore + 1)
         XCTAssertEqual(store.activeSessionEvents.last?.textContent, "Run verification suite")
     }
+
+    func testSessionEventPartialTextDecodingAndTranscriptExport() {
+        let errWithPartial = SessionEvent(
+            seq: 2,
+            sessionId: "sess_partial",
+            turnIndex: 1,
+            generation: 1,
+            kind: "error",
+            payload: .object([
+                "code": .string("ACP_TURN_FAILED"),
+                "message": .string("ACP turn inactivity timeout (300000ms)"),
+                "partialText": .string("Partial report before timeout."),
+            ]),
+            createdAt: 200
+        )
+        XCTAssertEqual(errWithPartial.partialText, "Partial report before timeout.")
+        XCTAssertEqual(errWithPartial.textContent, "ACP turn inactivity timeout (300000ms)")
+
+        let errBlankPartial = SessionEvent(
+            seq: 3,
+            sessionId: "sess_partial",
+            turnIndex: 2,
+            generation: 1,
+            kind: "error",
+            payload: .object([
+                "code": .string("ACP_TURN_FAILED"),
+                "message": .string("Crashed"),
+                "partialText": .string("   \n  "),
+            ]),
+            createdAt: 300
+        )
+        XCTAssertNil(errBlankPartial.partialText)
+
+        let errWithoutPartial = SessionEvent(
+            seq: 4,
+            sessionId: "sess_partial",
+            turnIndex: 3,
+            generation: 1,
+            kind: "error",
+            payload: .object([
+                "code": .string("ACP_TURN_FAILED"),
+                "message": .string("No partial"),
+            ]),
+            createdAt: 400
+        )
+        XCTAssertNil(errWithoutPartial.partialText)
+
+        let sess = SessionSummary(
+            id: "sess_partial",
+            botId: "b1",
+            nodeId: "n1",
+            title: "Partial Error Export",
+            provider: "agy-acp",
+            model: "gemini-2.5-pro",
+            effort: "medium",
+            generation: 1,
+            status: "idle",
+            turnCount: 1,
+            createdAt: 100,
+            updatedAt: 200
+        )
+        let exported = TranscriptExporter.renderMarkdown(
+            session: sess,
+            botName: "DevBot",
+            events: [errWithPartial]
+        )
+        XCTAssertTrue(exported.contains("Partial report before timeout."))
+        XCTAssertTrue(exported.contains("> **Error**: ACP turn inactivity timeout (300000ms)"))
+    }
 }

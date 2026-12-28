@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -599,4 +599,132 @@ describe("PR #15 Multi-Component NodeAgent + Hub + Feishu E2E Hardening", () => 
       replyInThread: true,
     });
   });
+
+  it("forwards partialText and background-command timeout diagnosis end-to-end from NodeAgent to Hub SQLite without false assistant_final delivery", async () => {
+    const dir = makeDir("nous-bg-shell-partial-e2e");
+    const mockScriptPath = join(dir, "mock-bg-shell-acp.mjs");
+    writeFileSync(
+      mockScriptPath,
+      `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_bg_partial_1" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params?.sessionId || "acp_bg_partial_1";
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_bg_e2e_1",
+          name: "run_command",
+          title: "Wait for SSO",
+          rawInput: {
+            CommandLine: "node wait-sso.js --poll",
+            WaitMsBeforeAsync: 500,
+            NotificationTimeoutSeconds: 600,
+            IsDaemon: false,
+          },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "Step 1 complete. Open https://example.com/sso to continue.",
+          },
+        },
+      },
+    });
+    // Hold session/prompt open until turnInactivityTimeoutMs fires
+  }
+});
+`,
+      "utf-8",
+    );
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.sqlite"),
+      knowledgeDir: join(dir, "knowledge"),
+      port: 0,
+    });
+    cleanups.push(() => hub.stop());
+    const info = await hub.start();
+
+    const agent = new NodeAgent({
+      nodeId: "node-bg-partial",
+      hubWsUrl: info.localWsNodeUrl,
+      keyDir: join(dir, "keys"),
+      allowedRoots: [dir],
+      providers: [
+        {
+          id: "mock-bg-acp",
+          command: process.execPath,
+          args: [mockScriptPath],
+          turnInactivityTimeoutMs: 250,
+        },
+      ],
+    });
+    cleanups.push(() => agent.stop());
+    await agent.start();
+    await waitFor(() => hub.isNodeConnected("node-bg-partial"), 5_000);
+
+    const bot = hub.orchestrator.createBot({
+      name: "BG Partial Bot",
+      defaultNodeId: "node-bg-partial",
+      defaultProvider: "mock-bg-acp",
+      defaultModel: "mock-model",
+      defaultEffort: "medium",
+      homeDir: dir,
+      permissionPolicy: "L1",
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id, title: "BG Shell Timeout Partial" });
+    const submitted = hub.orchestrator.submitTurn({
+      callerId: "owner",
+      requestId: "bg-partial-req-1",
+      sessionId: sess.id,
+      cwd: dir,
+      userPrompt: "Start interactive check",
+    });
+
+    const errEvt = await waitFor(
+      () => hub.orchestrator.listSessionEvents(sess.id).find((e) => e.kind === "error"),
+      8_000,
+    );
+    const payload = errEvt.payload as { code?: string; message?: string; partialText?: string };
+    expect(payload.code).toBe("ACP_TURN_FAILED");
+    expect(payload.message).toContain("blocked by unresolved non-daemon background command");
+    expect(payload.message).toContain("node wait-sso.js --poll");
+    expect(payload.message).toContain("IsDaemon: true");
+    expect(payload.message).toContain("nous_schedule_wakeup");
+    expect(payload.partialText).toBe("Step 1 complete. Open https://example.com/sso to continue.");
+
+    const events = hub.orchestrator.listSessionEvents(sess.id);
+    expect(events.some((e) => e.kind === "assistant_final")).toBe(false);
+    expect(hub.orchestrator.getSession(sess.id)?.status).toBe("idle");
+    const jobRow = hub.coreDb.db
+      .prepare("SELECT state FROM jobs WHERE run_id = ?")
+      .get(submitted.runId) as { state?: string } | undefined;
+    expect(jobRow?.state).toBe("failed");
+  }, 15_000);
 });

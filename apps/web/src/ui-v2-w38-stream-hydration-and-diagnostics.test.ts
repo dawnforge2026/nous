@@ -783,4 +783,112 @@ describe("UI v2 Wave 3.8 — Stream Hydration, Independent Retention, Phase Pari
     expect(plainEmptyHtml).toContain("end_turn");
     expect(plainEmptyHtml).not.toContain(">复制<");
   });
+
+  // =========================================================================
+  // 7. Preserved partialText on terminal error events (live WS + SQLite reload)
+  // =========================================================================
+
+  it("hydrates error.partialText on live WS & reload, renders above error banner without duplicating liveText, and stays backward-compatible when omitted", () => {
+    const t0 = 1_700_000_020_000;
+    const rawWsError = {
+      seq: 2,
+      eventId: "err_partial_1",
+      sessionId: "sess_w38_001",
+      turnIndex: 1,
+      generation: 1,
+      kind: "error",
+      payload: {
+        code: "ACP_TURN_FAILED",
+        message: "ACP turn inactivity timeout (300000ms) — blocked by unresolved non-daemon background command",
+        partialText: "## 已完成分析\n\n请先访问 https://example.com/login 完成登录。",
+      },
+      createdAt: t0 + 5_000,
+    };
+
+    const hydrated = extractHydratableDurableEvent(rawWsError);
+    expect(hydrated).not.toBeNull();
+    expect(hydrated?.payload.partialText).toBe(rawWsError.payload.partialText);
+
+    const events: DurableEventRecord[] = [
+      {
+        seq: 1,
+        eventId: "u_err_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 1,
+        kind: "user_msg",
+        payload: { text: "帮我检查并启动登录流" },
+        createdAt: t0,
+      },
+      hydrated!,
+    ];
+
+    const turns = buildConversationTimeline(events, []);
+    expect(turns).toHaveLength(1);
+    const errTurn = turns[0]!;
+    expect(errTurn.error?.partialText).toBe(rawWsError.payload.partialText);
+
+    // Retained live text buffer clears immediately once turn.error hydrates -> zero duplication
+    const retainedRes = resolveRetainedLiveBuffers({
+      activeStreamSessionId: "sess_w38_001",
+      lastTurn: errTurn,
+      hasOptimisticMsg: false,
+      liveText: "",
+      liveThinking: "",
+      retained: {
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        text: rawWsError.payload.partialText,
+        thinking: "",
+      },
+    });
+    expect(retainedRes.effectiveLiveText).toBe("");
+    expect(retainedRes.shouldClearRetained).toBe(true);
+
+    // Renders preserved partial prose ABOVE red error banner with badge + copy button
+    const html = renderToStaticMarkup(
+      createElement(ConversationTurnBlock, {
+        ...makeTurnBlockBaseProps(makeSession()),
+        turn: errTurn,
+        turnEvents: events,
+      }),
+    );
+    const partialIdx = html.indexOf('data-testid="turn-error-partial-text"');
+    const bannerIdx = html.indexOf('data-testid="turn-error-banner"');
+    expect(partialIdx).toBeGreaterThan(-1);
+    expect(bannerIdx).toBeGreaterThan(partialIdx);
+    expect(html).toContain('data-testid="turn-error-partial-badge"');
+    expect(html).toContain('data-testid="copy-partial-text-btn"');
+    expect(html).toContain("已完成分析");
+    expect(html).toContain("ACP_TURN_FAILED");
+    // Rendered exactly once (never duplicated)
+    expect(html.split("已完成分析").length - 1).toBe(1);
+
+    // Backward-compatible when partialText is omitted
+    const legacyEvents: DurableEventRecord[] = [
+      events[0]!,
+      {
+        seq: 2,
+        eventId: "err_legacy_1",
+        sessionId: "sess_w38_001",
+        turnIndex: 1,
+        generation: 1,
+        kind: "error",
+        payload: { code: "ACP_TURN_FAILED", message: "Process exited unexpectedly" },
+        createdAt: t0 + 2_000,
+      },
+    ];
+    const legacyTurn = buildConversationTimeline(legacyEvents, [])[0]!;
+    expect(legacyTurn.error?.partialText).toBeUndefined();
+    const legacyHtml = renderToStaticMarkup(
+      createElement(ConversationTurnBlock, {
+        ...makeTurnBlockBaseProps(makeSession()),
+        turn: legacyTurn,
+        turnEvents: legacyEvents,
+      }),
+    );
+    expect(legacyHtml).not.toContain('data-testid="turn-error-partial-text"');
+    expect(legacyHtml).toContain('data-testid="turn-error-banner"');
+    expect(legacyHtml).toContain("Process exited unexpectedly");
+  });
 });

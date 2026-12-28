@@ -836,6 +836,7 @@ export interface ConversationTurn {
     eventId: string;
     code: string;
     message: string;
+    partialText?: string;
   };
   cancelled?: boolean;
   checkpoint?: CheckpointSummary;
@@ -3317,10 +3318,15 @@ export function buildConversationTimeline(
         break;
       }
       case "error": {
+        const partialText =
+          typeof p.partialText === "string" && p.partialText.trim().length > 0
+            ? p.partialText
+            : undefined;
         turn.error = {
           eventId: evt.eventId,
           code: String(p.code ?? "ERROR"),
           message: String(p.message ?? "执行失败"),
+          ...(partialText !== undefined ? { partialText } : {}),
         };
         settleTurnAsFailed(turn);
         break;

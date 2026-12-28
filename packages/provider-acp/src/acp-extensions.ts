@@ -60,7 +60,7 @@ const INLINE_SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replace: string }> = [
   },
   // Inline key=value secret strings
   {
-    re: /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|client[_-]?secret|password|passwd|secret|token|cookie)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s&,;}\]]+)/gi,
+    re: /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|client[_-]?secret|password|passwd|secret|token|cookie)\s*[:=]\s*(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s&,;}\]]+)/gi,
     replace: "$1=[REDACTED]",
   },
 ];
