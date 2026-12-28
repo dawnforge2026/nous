@@ -91,6 +91,17 @@ export class HubFailoverService implements FailoverServiceFacade {
       params.event,
     );
 
+    if (enrichedEvent.type === "acp_extension" && enrichedEvent.kind === "quota_status") {
+      const sess = this.ctx.orchestrator.getSession(params.sessionId);
+      if (sess) {
+        this.ctx.services.cliQuota.recordPassiveAcpQuotaEvent(
+          sess.nodeId,
+          enrichedEvent.provider ?? sess.provider,
+          enrichedEvent,
+        );
+      }
+    }
+
     if (enrichedEvent.type === "done") {
       this.turnFailoverBySession.delete(params.sessionId);
       const res = this.ctx.orchestrator.ingestTurnEvent({

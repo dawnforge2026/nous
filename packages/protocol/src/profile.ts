@@ -15,6 +15,7 @@ import {
   MemoryConfigSchema,
 } from "./knowledge.js";
 import { AcpPermissionPolicySchema, ApprovalRulesConfigSchema } from "./policy.js";
+import { ProviderQuotaPolicySchema } from "./cli-quota.js";
 
 export const ProfileNameSchema = z
   .string()
@@ -163,6 +164,8 @@ export const NousProfileConfigSchema = z.object({
     relay: HubRelayConfigSchema.optional(),
     /** Optional unidirectional cross-Hub federation peer registry (never stores plaintext tokens). */
     federationPeers: z.array(FederationPeerConfigSchema).default([]),
+    /** Optional account-safe provider quota monitor policy (claudeOAuthManualCheckEnabled defaults to false). */
+    providerQuota: ProviderQuotaPolicySchema.optional(),
   }),
   node: z.object({
     nodeId: z.string().min(1),

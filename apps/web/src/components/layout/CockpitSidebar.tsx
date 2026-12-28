@@ -61,6 +61,7 @@ import type { LocalProfileSummary } from "../../lib/tauri-bridge.js";
 import "../../styles/desktop-chrome-v2.css";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { HubSwitcherPopover } from "./HubSwitcherPopover.js";
+import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 
@@ -1948,6 +1949,11 @@ function CockpitSidebarInner({
         </button>
 
         <div style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}>
+          <ProviderQuotaPopover
+            hubUrl={hubUrl}
+            onNavigateNodes={() => onNavigate({ kind: "nodes" })}
+            onNavigateSettings={() => onNavigate({ kind: "settings" })}
+          />
           <button
             id="nav-observatory"
             type="button"
@@ -1987,6 +1993,7 @@ function CockpitSidebarInner({
 export const CockpitSidebar = memo(CockpitSidebarInner);
 
 export interface CollapsedSidebarRailProps {
+  hubUrl?: string;
   isMacOverlay: boolean;
   route: MainRoute;
   inboxBadgeCount: number;
@@ -2010,6 +2017,7 @@ export interface CollapsedSidebarRailProps {
  * (PR-C-2: >= 78px on macOS Overlay clears traffic lights).
  */
 export function CollapsedSidebarRail({
+  hubUrl,
   isMacOverlay,
   route,
   inboxBadgeCount,
@@ -2190,6 +2198,14 @@ export function CollapsedSidebarRail({
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 6 }}>
+        {hubUrl && (
+          <ProviderQuotaPopover
+            hubUrl={hubUrl}
+            compact
+            onNavigateNodes={() => onNavigate({ kind: "nodes" })}
+            onNavigateSettings={() => onNavigate({ kind: "settings" })}
+          />
+        )}
         <button
           type="button"
           className="nous-icon-btn"

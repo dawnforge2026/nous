@@ -182,20 +182,16 @@ struct QRScannerSheetView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(NousTheme.inkTertiary)
                     Spacer()
-                    Button {
+                    PasteButton(payloadType: String.self) { items in
                         Haptics.light()
-                        #if canImport(UIKit)
-                        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+                        if let clip = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
                             manualInput = clip
                             errorMessage = nil
                         }
-                        #endif
-                    } label: {
-                        Label(L10n.t("Paste from Clipboard", "从剪贴板粘贴"), systemImage: "doc.on.clipboard")
-                            .font(.caption.weight(.semibold))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
                     .controlSize(.mini)
+                    .tint(NousTheme.accent)
                     .accessibilityIdentifier("pairing-paste-clipboard-button")
                 }
 

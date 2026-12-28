@@ -56,6 +56,7 @@ import type {
   ProviderCatalogEntry,
   ProviderFailoverMode,
   ProviderHealthEntry,
+  ProviderQuotaPolicy,
   RolloverChainResponse,
   SessionContextMode,
   SessionForkResponse,
@@ -78,6 +79,7 @@ import type { ControlledToolGateway } from "./controlled-tools.js";
 import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
+import type { HubCliQuotaService } from "./services/cli-quota-service.js";
 import type {
   EnrichedMemoryConsolidationRun,
   MemoryConsolidationsListResponse,
@@ -308,6 +310,16 @@ export interface HubServerOptions {
   lifecycleResumeDelayMs?: number;
   /** Detached lifecycle runner launcher injected by CLI runtime (or mocked in tests). */
   lifecycleLauncher?: HubLifecycleLauncher;
+  /** Optional custom fetch implementation for CLI release metadata lookups (useful for deterministic testing). */
+  cliQuotaFetch?: typeof fetch;
+  /** Optional clock for deterministic CLI release cache & quota TTL/backoff tests. */
+  cliQuotaNow?: () => number;
+  /** Optional jitter function [0,1) for deterministic 429 exponential backoff tests. */
+  cliQuotaJitter?: () => number;
+  /** Optional initial provider quota policy seed (defaults to claudeOAuthManualCheckEnabled=false). */
+  providerQuotaPolicy?: Partial<ProviderQuotaPolicy>;
+  /** Background refresh interval for safe native CLI quota adapters (0 disables; minimum 15m when enabled). */
+  quotaBackgroundRefreshIntervalMs?: number;
 }
 
 export interface WorkstreamClosureReport {
@@ -918,6 +930,7 @@ export interface HubServices {
   sessionFork: SessionForkServiceFacade;
   mobilePush: MobilePushService;
   relayTunnel: RelayTunnelService;
+  cliQuota: HubCliQuotaService;
 }
 
 /**

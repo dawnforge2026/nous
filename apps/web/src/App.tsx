@@ -536,6 +536,7 @@ function AppShell() {
   const collapsedSidebarRail = !isMobileViewport && sidebarHidden && !nav.inspectorMaximized && (
     <div className="nous-vibrancy-sidebar-host" style={{ height: "100%", flexShrink: 0, display: "flex" }}>
       <CollapsedSidebarRail
+        hubUrl={conn.hubUrl}
         isMacOverlay={isMacOverlay}
         route={nav.route}
         inboxBadgeCount={cockpit.inboxBadgeCount}

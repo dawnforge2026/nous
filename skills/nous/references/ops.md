@@ -32,6 +32,10 @@ nous doctor --sync --dry-run --json
 # Remote Owner-only online node diagnostics & dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
 nous nodes doctor --node <nodeId> --json
 nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
+
+# Multi-node Agent CLI version audit & account-safe provider plan quota monitor
+nous nodes cli-status [--node <nodeId>] [--refresh] --json
+nous providers quota [--node <nodeId>] [--provider antigravity|codex|claude] [--refresh] --json
 ```
 
 ## Physically Isolated Dual Instances (`work` / `home`)
@@ -85,6 +89,7 @@ nous devices rotate-token --device <deviceId> --json
 nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] --json
 nous devices revoke <deviceId> --json
 nous providers models --json
+nous providers quota [--node <nodeId>] [--provider <name>] [--refresh] --json
 nous updates latest [--force] [--endpoint <http(s)Url>] --json
 
 # Plan B Permissions: Bot capability is two-state (`L0` hard read-only vs `L1` read/write with mandatory Owner approval on L2; legacy `L2` maps to `L1`).

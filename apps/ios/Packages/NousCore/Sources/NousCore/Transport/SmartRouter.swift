@@ -28,6 +28,10 @@ public actor SmartRouter {
     private var currentStatus: ConnectionStatus = ConnectionStatus(badge: .offline)
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "org.nous.ios.smartrouter.net")
+    private var hasStartedResolving = false
+    private var inFlightResolveTask: Task<any HubTransport, Error>?
+    private var resolveEpoch: Int = 0
+    private var isTransitionProbing = false
 
     public init(
         hub: HubProfile,
@@ -110,6 +114,9 @@ public actor SmartRouter {
     }
 
     public func markOfflineIfNeeded() async {
+        resolveEpoch &+= 1
+        inFlightResolveTask?.cancel()
+        inFlightResolveTask = nil
         if let stale = activeTransport {
             activeTransport = nil
             await stale.close()
@@ -118,11 +125,35 @@ public actor SmartRouter {
     }
 
     /// Resolves the best reachable transport using Happy Eyeballs (300ms Direct head-start).
+    /// Coalesces concurrent calls behind a single in-flight probe so duplicate transports never race.
     public func resolveTransport(forceReconnect: Bool = false) async throws -> any HubTransport {
+        hasStartedResolving = true
         if !forceReconnect, let existing = activeTransport {
             return existing
         }
+        if !forceReconnect, let inFlight = inFlightResolveTask {
+            return try await inFlight.value
+        }
+        if forceReconnect {
+            inFlightResolveTask?.cancel()
+            inFlightResolveTask = nil
+        }
 
+        resolveEpoch &+= 1
+        let myEpoch = resolveEpoch
+        let task = Task<any HubTransport, Error> {
+            try await self.performResolveTransport()
+        }
+        inFlightResolveTask = task
+        defer {
+            if resolveEpoch == myEpoch {
+                inFlightResolveTask = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func performResolveTransport() async throws -> any HubTransport {
         updateStatus(ConnectionStatus(badge: .connecting))
 
         let directUrls = hub.directUrls.compactMap { URL(string: $0) }
@@ -229,14 +260,25 @@ public actor SmartRouter {
     /// Silently probes Direct when currently connected via Relay (e.g. after returning to LAN or enabling VPN)
     /// and hot-switches to Direct without dropping UI state.
     public func handleNetworkTransition() async {
+        guard hasStartedResolving else { return }
+        guard inFlightResolveTask == nil, !isTransitionProbing else { return }
         guard currentStatus.badge == .e2eeRelay || currentStatus.badge == .offline else { return }
         let directUrls = hub.directUrls.compactMap { URL(string: $0) }
         guard !directUrls.isEmpty else { return }
+
+        isTransitionProbing = true
+        defer { isTransitionProbing = false }
 
         let revokedHandler: @Sendable (String) -> Void = { [weak self] reason in
             Task { await self?.handleRevocation(reason: reason) }
         }
         if let (direct, rtt) = try? await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler) {
+            guard hasStartedResolving,
+                  inFlightResolveTask == nil,
+                  (currentStatus.badge == .e2eeRelay || currentStatus.badge == .offline) else {
+                await direct.close()
+                return
+            }
             await setActiveTransport(direct, rttMs: rtt, notifyHotSwitch: true)
         }
     }
@@ -303,6 +345,10 @@ public actor SmartRouter {
     }
 
     public func stop() async {
+        hasStartedResolving = false
+        resolveEpoch &+= 1
+        inFlightResolveTask?.cancel()
+        inFlightResolveTask = nil
         pathMonitor?.cancel()
         pathMonitor = nil
         if let existing = activeTransport {

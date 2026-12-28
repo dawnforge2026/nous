@@ -4,6 +4,33 @@ import SwiftUI
 import UIKit
 #endif
 
+private final class ParsedMarkdownBlocksBox: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) {
+        self.blocks = blocks
+    }
+}
+
+private enum MarkdownBlockCache {
+    @MainActor private static let cache: NSCache<NSString, ParsedMarkdownBlocksBox> = {
+        let c = NSCache<NSString, ParsedMarkdownBlocksBox>()
+        c.countLimit = 64
+        c.totalCostLimit = 2 * 1024 * 1024
+        return c
+    }()
+
+    @MainActor static func blocks(for text: String) -> [MarkdownBlock] {
+        guard !text.isEmpty else { return [] }
+        let key = text as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = MarkdownBlockParser.parse(text)
+        cache.setObject(ParsedMarkdownBlocksBox(parsed), forKey: key, cost: text.utf8.count)
+        return parsed
+    }
+}
+
 /// True block-level Calm Precision SwiftUI Markdown renderer backed by `MarkdownBlockParser`
 /// & `CodeSyntaxTokenizer`:
 /// - H1–H4 headings, unordered/ordered/checkbox lists, accent-rail blockquotes, thematic breaks
@@ -11,15 +38,19 @@ import UIKit
 /// - Syntax-highlighted fenced code blocks (Swift, TS/JS, Python, Rust, Go, Bash, JSON, SQL)
 ///   with language pill, line-wrap toggle & haptic Copy button
 /// - Relay-safe `HubAuthenticatedImage` thumbnails + pinch/pan/double-tap/share `ImageLightboxSheet`
-struct MarkdownContentView: View {
+struct MarkdownContentView: View, Equatable {
     let text: String
     var artifacts: [ArtifactRef] = []
     var store: MultiHubStore? = nil
 
     @State private var lightboxArtifact: ArtifactRef? = nil
 
+    nonisolated static func == (lhs: MarkdownContentView, rhs: MarkdownContentView) -> Bool {
+        lhs.text == rhs.text && lhs.artifacts == rhs.artifacts
+    }
+
     private var blocks: [MarkdownBlock] {
-        MarkdownBlockParser.parse(text)
+        MarkdownBlockCache.blocks(for: text)
     }
 
     private var imageArtifacts: [ArtifactRef] {

@@ -158,6 +158,7 @@ import {
   type MobilePushPayload,
 } from "./services/mobile-push.js";
 import { RelayTunnelService } from "./services/relay-tunnel.js";
+import { HubCliQuotaService } from "./services/cli-quota-service.js";
 import {
   broadcastNodeStatus,
   broadcastWorkstreamUpdate,
@@ -927,6 +928,7 @@ export class HubServer {
     services.mobilePush = new MobilePushService(this.ctx, {
       fetchImpl: opts.pushFetch,
       apnsProvider: resolvedApnsProvider,
+      proxyUrl: parsedRelay?.proxyUrl,
       now: opts.pushNow,
     });
     services.relayTunnel = new RelayTunnelService(
@@ -934,6 +936,13 @@ export class HubServer {
       () => this.app,
       this.internalRelayDispatchSecret,
     );
+    services.cliQuota = new HubCliQuotaService(this.ctx, {
+      fetchImpl: opts.cliQuotaFetch,
+      now: opts.cliQuotaNow,
+      jitter: opts.cliQuotaJitter,
+      initialPolicy: opts.providerQuotaPolicy,
+      backgroundRefreshIntervalMs: opts.quotaBackgroundRefreshIntervalMs,
+    });
 
     // Register all 49 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);
@@ -1335,6 +1344,7 @@ export class HubServer {
     this.uiSockets.startHeartbeat();
     this.browserStream.startHeartbeat();
     this.ptyProxy.startHeartbeat();
+    this.ctx.services.cliQuota.startBackgroundRefresh();
 
     // Periodic SQLite maintenance (hourly prune of terminal outbox/receipts/hook_runs + PASSIVE WAL checkpoint)
     if (this.dbMaintenanceIntervalMs > 0) {
@@ -1433,6 +1443,7 @@ export class HubServer {
     this.unsubscribeBus();
     this.unsubscribeUiBridges();
     this.ctx.services.mobilePush.stop();
+    this.ctx.services.cliQuota.stopBackgroundRefresh();
     this.ctx.services.relayTunnel.dispose();
     await this.hooks.dispose();
     await this.cloudPort.stop();

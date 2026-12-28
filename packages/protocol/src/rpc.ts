@@ -53,6 +53,11 @@ import {
   WorktreeCopyCheckpointsParamsSchema,
 } from "./session-fork.js";
 import { PtyStatusSnapshotParamsSchema } from "./terminal-attention.js";
+import {
+  NodeCliUpdateParamsSchema,
+  NodeCliVersionsParamsSchema,
+  NodeProviderQuotaParamsSchema,
+} from "./cli-quota.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
 export type WirePriority = z.infer<typeof WirePrioritySchema>;
@@ -393,6 +398,9 @@ export const RpcMethodSchemas = {
   "node.heartbeat": NodeHeartbeatParamsSchema,
   "node.doctor": NodeDoctorParamsSchema,
   "node.doctor_sync": NodeDoctorSyncParamsSchema,
+  "node.cli_versions": NodeCliVersionsParamsSchema,
+  "node.cli_update": NodeCliUpdateParamsSchema,
+  "node.provider_quota": NodeProviderQuotaParamsSchema,
   "node.capabilities_update": NodeCapabilitiesUpdateParamsSchema,
   "session.run_turn": RunTurnParamsSchema,
   "session.steer": SessionSteerParamsSchema,

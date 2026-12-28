@@ -13,6 +13,7 @@ import {
   KeyRound,
   Lock,
   Monitor,
+  Package,
   RefreshCw,
   Server,
   Shield,
@@ -23,11 +24,14 @@ import {
 } from "lucide-react";
 import "../styles/views-v2.css";
 import {
+  checkNodeCliVersions,
   deleteNode,
+  fetchFleetCliVersions,
   formatNodeDisplay,
   formatRelativeTime,
   HubApiError,
   hubFetch,
+  type NodeCliVersionsReport,
   type NodeSummary,
   type ProjectSummary,
   type SessionSummary,
@@ -36,6 +40,7 @@ import { sanitizeSessionTitle } from "../lib/rollover-chains.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
+import { NodeCliVersionsSection } from "../components/NodeCliVersionsSection.js";
 import { NodeDoctorModal } from "../components/NodeDoctorModal.js";
 
 export interface NodesViewProps {
@@ -189,11 +194,72 @@ export function NodesView({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [expandedCuaNodeIds, setExpandedCuaNodeIds] = useState<Record<string, boolean>>({});
   const [doctorModalNodeId, setDoctorModalNodeId] = useState<string | null>(null);
+  const [cliReportsByNode, setCliReportsByNode] = useState<Record<string, NodeCliVersionsReport>>({});
+  const [cliFleetLoading, setCliFleetLoading] = useState(false);
+  const [cliNodeLoadingId, setCliNodeLoadingId] = useState<string | null>(null);
   const [, setHeartbeatTick] = useState(0);
 
   // Ref-stabilized callback ensures 60fps streaming re-renders NEVER reset or starve the 15s polling timer (PR-A-P0-8)
   const onRefreshNodesRef = useRef(onRefreshNodes);
   onRefreshNodesRef.current = onRefreshNodes;
+
+  useEffect(() => {
+    if (!hubUrl) return;
+    const ctrl = new AbortController();
+    setCliFleetLoading(true);
+    void fetchFleetCliVersions(hubUrl, { signal: ctrl.signal })
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const map: Record<string, NodeCliVersionsReport> = {};
+        for (const r of res.nodes) {
+          if (r.nodeId) map[r.nodeId] = r;
+        }
+        setCliReportsByNode(map);
+      })
+      .catch(() => {
+        // Non-blocking: node list remains fully usable even if CLI audit fails
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setCliFleetLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [hubUrl]);
+
+  async function handleRefreshFleetCliVersions() {
+    setCliFleetLoading(true);
+    try {
+      const res = await fetchFleetCliVersions(hubUrl, { refresh: true });
+      const map: Record<string, NodeCliVersionsReport> = {};
+      for (const r of res.nodes) {
+        if (r.nodeId) map[r.nodeId] = r;
+      }
+      setCliReportsByNode(map);
+      if (res.totalOutdated > 0) {
+        toast.info(`CLI 巡检完成：发现 ${res.totalOutdated} 项可更新`);
+      } else {
+        toast.success("CLI 巡检完成：已检测的 Agent CLI 均为最新");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "检查 CLI 更新失败");
+    } finally {
+      setCliFleetLoading(false);
+    }
+  }
+
+  async function handleRefreshSingleNodeCliVersions(targetNodeId: string) {
+    setCliNodeLoadingId(targetNodeId);
+    try {
+      const report = await checkNodeCliVersions(hubUrl, targetNodeId, { force: true });
+      setCliReportsByNode((prev) => ({
+        ...prev,
+        [targetNodeId]: { ...report, nodeId: targetNodeId },
+      }));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "节点 CLI 检测失败");
+    } finally {
+      setCliNodeLoadingId((prev) => (prev === targetNodeId ? null : prev));
+    }
+  }
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -280,6 +346,10 @@ export function NodesView({
   }
 
   const onlineCount = nodes.filter((n) => n.status === "online").length;
+  const totalOutdatedClis = Object.values(cliReportsByNode).reduce(
+    (sum, r) => sum + (r.outdatedCount ?? 0),
+    0,
+  );
   const doctorModalNode = doctorModalNodeId
     ? (nodes.find((n) => n.id === doctorModalNodeId) ?? null)
     : null;
@@ -315,6 +385,24 @@ export function NodesView({
         </div>
 
         <div className="nous-topbar-actions">
+          <button
+            type="button"
+            className="ui-btn ui-btn-sm"
+            data-testid="nodes-check-cli-updates-btn"
+            disabled={cliFleetLoading}
+            title="跨节点检查 Agent CLI 版本与最新官方发布"
+            aria-label="检查 CLI 更新"
+            onClick={() => void handleRefreshFleetCliVersions()}
+          >
+            <Package size={13} />
+            <span className="nous-topbar-btn-label">
+              {cliFleetLoading
+                ? "检查中..."
+                : totalOutdatedClis > 0
+                  ? `检查 CLI 更新 (${totalOutdatedClis})`
+                  : "检查 CLI 更新"}
+            </span>
+          </button>
           {onRefreshNodes && (
             <button
               type="button"
@@ -703,6 +791,17 @@ export function NodesView({
                       </div>
                     </div>
                   )}
+
+                  {/* Collapsible Agent CLI Versions & Safe Update Guidance */}
+                  <NodeCliVersionsSection
+                    hubUrl={hubUrl}
+                    nodeId={node.id}
+                    nodeDisplayName={formatNodeDisplay(node)}
+                    online={online}
+                    report={cliReportsByNode[node.id]}
+                    loading={cliFleetLoading || cliNodeLoadingId === node.id}
+                    onRefreshNode={handleRefreshSingleNodeCliVersions}
+                  />
 
                   {/* Collapsible macOS Desktop CUA Permission Drawer — keeps all OS node cards aligned in height */}
                   {node.platform === "darwin" && (

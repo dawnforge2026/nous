@@ -405,6 +405,9 @@ public enum MobilePushEventKind: String, Codable, Sendable, CaseIterable, Identi
     case turnFailed = "turn_failed"
     case approvalReq = "approval_req"
     case decisionRequested = "decision_requested"
+    case anomalyCritical = "anomaly_critical"
+    case browserTakeoverReq = "browser_takeover_req"
+    case terminalAttentionOpened = "terminal_attention_opened"
 
     public var id: String { rawValue }
 
@@ -414,7 +417,23 @@ public enum MobilePushEventKind: String, Codable, Sendable, CaseIterable, Identi
         case .turnFailed: return "Turn Failed"
         case .approvalReq: return "L2 Approval Needed"
         case .decisionRequested: return "Decision Card"
+        case .anomalyCritical: return "Critical Anomaly"
+        case .browserTakeoverReq: return "Browser Takeover"
+        case .terminalAttentionOpened: return "Terminal Attention"
         }
+    }
+
+    public static func decodeResilient(from rawValues: [String]) -> (known: [MobilePushEventKind], unknown: [String]) {
+        var known: [MobilePushEventKind] = []
+        var unknown: [String] = []
+        for raw in rawValues {
+            if let parsed = MobilePushEventKind(rawValue: raw) {
+                if !known.contains(parsed) { known.append(parsed) }
+            } else if !raw.isEmpty {
+                if !unknown.contains(raw) { unknown.append(raw) }
+            }
+        }
+        return (known, unknown)
     }
 }
 
@@ -505,7 +524,11 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         endpointUrl = try c.decodeIfPresent(String.self, forKey: .endpointUrl)
         deviceKeyOrToken = try c.decodeIfPresent(String.self, forKey: .deviceKeyOrToken)
         encryptionKeyB64 = try c.decodeIfPresent(String.self, forKey: .encryptionKeyB64)
-        events = try c.decodeIfPresent([MobilePushEventKind].self, forKey: .events) ?? MobilePushEventKind.allCases
+        if let rawEvents = try c.decodeIfPresent([String].self, forKey: .events) {
+            events = MobilePushEventKind.decodeResilient(from: rawEvents).known
+        } else {
+            events = MobilePushEventKind.allCases
+        }
         deepLinkScheme = try c.decodeIfPresent(String.self, forKey: .deepLinkScheme) ?? "nous"
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         quietHours = try c.decodeIfPresent(MobileQuietHours.self, forKey: .quietHours)
@@ -532,6 +555,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
     public let deviceKeyHint: String?
     public let hasEncryptionKey: Bool
     public let events: [MobilePushEventKind]
+    public let unknownEventKinds: [String]
     public let deepLinkScheme: String
     public let enabled: Bool
     public let updatedAt: Int64
@@ -545,6 +569,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         deviceKeyHint: String? = nil,
         hasEncryptionKey: Bool = false,
         events: [MobilePushEventKind] = MobilePushEventKind.allCases,
+        unknownEventKinds: [String] = [],
         deepLinkScheme: String = "nous",
         enabled: Bool = true,
         updatedAt: Int64 = 0,
@@ -557,6 +582,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         self.deviceKeyHint = deviceKeyHint
         self.hasEncryptionKey = hasEncryptionKey
         self.events = events
+        self.unknownEventKinds = unknownEventKinds
         self.deepLinkScheme = deepLinkScheme
         self.enabled = enabled
         self.updatedAt = updatedAt
@@ -575,7 +601,14 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         hasDeviceKeyOrToken = try c.decodeIfPresent(Bool.self, forKey: .hasDeviceKeyOrToken) ?? false
         deviceKeyHint = try c.decodeIfPresent(String.self, forKey: .deviceKeyHint)
         hasEncryptionKey = try c.decodeIfPresent(Bool.self, forKey: .hasEncryptionKey) ?? false
-        events = try c.decodeIfPresent([MobilePushEventKind].self, forKey: .events) ?? MobilePushEventKind.allCases
+        if let rawEvents = try c.decodeIfPresent([String].self, forKey: .events) {
+            let parsed = MobilePushEventKind.decodeResilient(from: rawEvents)
+            events = parsed.known
+            unknownEventKinds = parsed.unknown
+        } else {
+            events = MobilePushEventKind.allCases
+            unknownEventKinds = []
+        }
         deepLinkScheme = try c.decodeIfPresent(String.self, forKey: .deepLinkScheme) ?? "nous"
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
@@ -821,6 +854,16 @@ public struct SessionPlanSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct MobilePlanSummary: Codable, Sendable, Equatable {
+    public let completed: Int
+    public let total: Int
+
+    public init(completed: Int, total: Int) {
+        self.completed = max(0, completed)
+        self.total = max(0, total)
+    }
+}
+
 public enum SessionDerivedState: String, Codable, Sendable, Equatable {
     case running
     case needsYou = "needs_you"
@@ -850,8 +893,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public var effort: String?
     public let contextWindowTokens: Int?
     public let lastTurnInputTokens: Int?
-    public let lastTurnContextTokens: Int?
-    public let peakContextTokens: Int?
+    public var lastTurnContextTokens: Int?
+    public var peakContextTokens: Int?
     public let generation: Int
     public var status: String
     public var derivedState: SessionDerivedState?
@@ -866,6 +909,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public var totalOutputTokens: Int
     public var rolledOverTo: String?
     public var latestPlan: SessionPlanSnapshot?
+    public var planSummary: MobilePlanSummary?
     public var archived: Bool
     public var pinned: Bool
     public var firstUserPreview: String?
@@ -909,6 +953,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         totalOutputTokens: Int = 0,
         rolledOverTo: String? = nil,
         latestPlan: SessionPlanSnapshot? = nil,
+        planSummary: MobilePlanSummary? = nil,
         archived: Bool = false,
         pinned: Bool = false,
         firstUserPreview: String? = nil,
@@ -951,6 +996,7 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.totalOutputTokens = totalOutputTokens
         self.rolledOverTo = rolledOverTo
         self.latestPlan = latestPlan
+        self.planSummary = planSummary
         self.archived = archived
         self.pinned = pinned
         self.firstUserPreview = firstUserPreview
@@ -983,6 +1029,18 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
 
     public var isActiveTurn: Bool {
         status == "running" || status == "awaiting_approval" || status == "checkpointing"
+    }
+
+    public var effectivePlanProgress: MobilePlanSummary? {
+        if let plan = latestPlan, !plan.entries.isEmpty {
+            let prior = max(0, plan.priorCompletedCount ?? 0)
+            let done = prior + plan.entries.filter { $0.status == "completed" }.count
+            return MobilePlanSummary(completed: done, total: prior + plan.entries.count)
+        }
+        if let summary = planSummary, summary.total > 0 {
+            return summary
+        }
+        return nil
     }
 }
 
@@ -1068,14 +1126,200 @@ public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
             )
         }
     }
+    public var isConversationalVisible: Bool {
+        switch kind {
+        case "user_msg", "user_steer", "assistant_final", "thinking", "reasoning", "error",
+             "child_report", "approval_req", "approval_res",
+             "decision_requested", "decision_answered", "session_rolled_over":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var isToolEvent: Bool {
+        kind == "tool_call" || kind == "tool_result" || kind == "tool_start" || kind == "tool_end"
+    }
 }
 
 public struct SessionEventsResponse: Codable, Sendable, Equatable {
     public let session: SessionSummary?
     public let events: [SessionEvent]
     public let hasMore: Bool
+    public let liveText: String?
     public let liveThinking: String?
     public let activeTurnStartedAt: Int64?
+
+    public init(
+        session: SessionSummary? = nil,
+        events: [SessionEvent] = [],
+        hasMore: Bool = false,
+        liveText: String? = nil,
+        liveThinking: String? = nil,
+        activeTurnStartedAt: Int64? = nil
+    ) {
+        self.session = session
+        self.events = events
+        self.hasMore = hasMore
+        self.liveText = liveText
+        self.liveThinking = liveThinking
+        self.activeTurnStartedAt = activeTurnStartedAt
+    }
+}
+
+public struct RolloverChainGeneration: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { sessionId }
+    public let generationIndex: Int
+    public let sessionId: String
+    public let title: String?
+    public let status: String
+    public let turnCount: Int
+    public let stepCount: Int
+    public let rolledOverTo: String?
+    public let rolloverReason: String?
+    public let continuityBrief: String?
+    public let createdAt: Int64
+    public let updatedAt: Int64
+
+    public init(
+        generationIndex: Int,
+        sessionId: String,
+        title: String? = nil,
+        status: String = "closed",
+        turnCount: Int = 0,
+        stepCount: Int = 0,
+        rolledOverTo: String? = nil,
+        rolloverReason: String? = nil,
+        continuityBrief: String? = nil,
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.generationIndex = generationIndex
+        self.sessionId = sessionId
+        self.title = title
+        self.status = status
+        self.turnCount = turnCount
+        self.stepCount = stepCount
+        self.rolledOverTo = rolledOverTo
+        self.rolloverReason = rolloverReason
+        self.continuityBrief = continuityBrief
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case generationIndex, sessionId, title, status, turnCount, stepCount, rolledOverTo, rolloverReason, continuityBrief, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generationIndex = try c.decodeIfPresent(Int.self, forKey: .generationIndex) ?? 1
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "closed"
+        turnCount = try c.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
+        stepCount = try c.decodeIfPresent(Int.self, forKey: .stepCount) ?? 0
+        rolledOverTo = try c.decodeIfPresent(String.self, forKey: .rolledOverTo)
+        rolloverReason = try c.decodeIfPresent(String.self, forKey: .rolloverReason)
+        continuityBrief = try c.decodeIfPresent(String.self, forKey: .continuityBrief)
+        createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct RolloverChainResponse: Codable, Sendable, Equatable {
+    public let logicalLaneId: String
+    public let currentSessionId: String
+    public let latestSessionId: String
+    public let rolloverCount: Int
+    public let generations: [RolloverChainGeneration]
+
+    public init(
+        logicalLaneId: String,
+        currentSessionId: String,
+        latestSessionId: String,
+        rolloverCount: Int = 0,
+        generations: [RolloverChainGeneration] = []
+    ) {
+        self.logicalLaneId = logicalLaneId
+        self.currentSessionId = currentSessionId
+        self.latestSessionId = latestSessionId
+        self.rolloverCount = rolloverCount
+        self.generations = generations
+    }
+}
+
+public struct SearchSnippetSpan: Sendable, Equatable {
+    public let text: String
+    public let isHighlighted: Bool
+
+    public init(text: String, isHighlighted: Bool) {
+        self.text = text
+        self.isHighlighted = isHighlighted
+    }
+}
+
+/// Parses FTS5 `<mark>...</mark>` highlight tags into clean spans (never exposing raw HTML tags in UI).
+public enum SearchSnippetParser {
+    public static func containsMarkTags(_ snippet: String) -> Bool {
+        snippet.range(of: "<mark>", options: .caseInsensitive) != nil
+            || snippet.range(of: "</mark>", options: .caseInsensitive) != nil
+    }
+
+    public static func parse(_ snippet: String) -> [SearchSnippetSpan] {
+        guard !snippet.isEmpty else { return [] }
+        var spans: [SearchSnippetSpan] = []
+        var cursor = snippet.startIndex
+        var isHighlighted = false
+
+        while cursor < snippet.endIndex {
+            let openRange = snippet.range(of: "<mark>", options: .caseInsensitive, range: cursor..<snippet.endIndex)
+            let closeRange = snippet.range(of: "</mark>", options: .caseInsensitive, range: cursor..<snippet.endIndex)
+
+            let nextTag: (range: Range<String.Index>, nextHighlight: Bool)?
+            switch (openRange, closeRange) {
+            case let (o?, c?):
+                nextTag = o.lowerBound <= c.lowerBound ? (o, true) : (c, false)
+            case let (o?, nil):
+                nextTag = (o, true)
+            case let (nil, c?):
+                nextTag = (c, false)
+            case (nil, nil):
+                nextTag = nil
+            }
+
+            if let tag = nextTag {
+                if cursor < tag.range.lowerBound {
+                    let chunk = decodeBasicEntities(String(snippet[cursor..<tag.range.lowerBound]))
+                    if !chunk.isEmpty {
+                        spans.append(SearchSnippetSpan(text: chunk, isHighlighted: isHighlighted))
+                    }
+                }
+                isHighlighted = tag.nextHighlight
+                cursor = tag.range.upperBound
+            } else {
+                let tail = decodeBasicEntities(String(snippet[cursor..<snippet.endIndex]))
+                if !tail.isEmpty {
+                    spans.append(SearchSnippetSpan(text: tail, isHighlighted: isHighlighted))
+                }
+                break
+            }
+        }
+        return spans
+    }
+
+    public static func plainText(_ snippet: String) -> String {
+        parse(snippet).map(\.text).joined()
+    }
+
+    private static func decodeBasicEntities(_ input: String) -> String {
+        input
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+    }
 }
 
 public struct SessionSearchHit: Codable, Sendable, Equatable, Identifiable {

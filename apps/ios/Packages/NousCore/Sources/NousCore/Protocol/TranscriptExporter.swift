@@ -330,15 +330,20 @@ public enum TranscriptExporter {
 
         for ev in sortedEvents {
             switch ev.kind {
-            case "tool_start":
+            case "tool_start", "tool_call":
                 let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
                 let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
                 let key = callId ?? "\(name)-\(ev.seq)"
-                let summary = ev.payload["summary"]?.stringValue ?? ev.payload["command"]?.stringValue
+                let summary = ev.payload["summary"]?.stringValue
+                    ?? ev.payload["command"]?.stringValue
+                    ?? ev.payload["input"]?["toolSummary"]?.stringValue
+                    ?? ev.payload["input"]?["command"]?.stringValue
+                    ?? ev.payload["input"]?["CommandLine"]?.stringValue
+                    ?? ev.payload["input"]?["path"]?.stringValue
                 if toolMap[key] == nil { toolOrder.append(key) }
                 toolMap[key] = ExportedToolCall(name: name, summary: summary, durationMs: nil, isError: false)
 
-            case "tool_end":
+            case "tool_end", "tool_result":
                 let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
                 let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
                 let key: String
@@ -380,6 +385,15 @@ public enum TranscriptExporter {
                     lines.append(sanitizeSecrets(text))
                 }
 
+            case "child_report":
+                flushTools()
+                if let text = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    lines.append("")
+                    lines.append("### Child Report")
+                    lines.append("")
+                    lines.append(sanitizeSecrets(text))
+                }
+
             case "assistant_final":
                 flushTools()
                 if let text = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
@@ -388,6 +402,40 @@ public enum TranscriptExporter {
                     lines.append("")
                     lines.append(sanitizeSecrets(text))
                 }
+
+            case "approval_req":
+                flushTools()
+                let tool = ev.payload["toolName"]?.stringValue ?? "tool"
+                let summary = ev.payload["summary"]?.stringValue ?? ""
+                lines.append("")
+                lines.append("> **Approval Requested** (`\(tool)`): \(sanitizeSecrets(summary))")
+
+            case "approval_res":
+                flushTools()
+                let decision = ev.payload["decision"]?.stringValue ?? "resolved"
+                lines.append("")
+                lines.append("> **Approval Decision**: `\(decision)`")
+
+            case "decision_requested":
+                flushTools()
+                let title = ev.payload["title"]?.stringValue ?? "Decision"
+                let question = ev.payload["question"]?.stringValue ?? ""
+                lines.append("")
+                lines.append("> **Decision Requested** (\(sanitizeSecrets(title))): \(sanitizeSecrets(question))")
+
+            case "decision_answered":
+                flushTools()
+                let custom = ev.payload["customText"]?.stringValue
+                let labels = ev.payload["selectedLabels"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                let answerText = (labels + (custom.map { [$0] } ?? [])).joined(separator: ", ")
+                lines.append("")
+                lines.append("> **Decision Answered**: \(sanitizeSecrets(answerText.isEmpty ? "Answered" : answerText))")
+
+            case "session_rolled_over":
+                flushTools()
+                let reason = ev.payload["rolloverReason"]?.stringValue ?? ev.payload["reason"]?.stringValue ?? "context rollover"
+                lines.append("")
+                lines.append("> **Session Rolled Over**: \(sanitizeSecrets(reason))")
 
             case "error":
                 flushTools()

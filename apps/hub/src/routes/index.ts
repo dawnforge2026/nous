@@ -24,6 +24,7 @@ import {
   registerNodeProxyDataRoutes,
 } from "./node-proxy.js";
 import { registerNodeRoutes } from "./nodes.js";
+import { registerCliQuotaRoutes } from "./cli-quota.js";
 import { registerObservatoryRoutes } from "./observatory.js";
 import { registerProjectsAndWorkstreamsRoutes } from "./projects-workstreams.js";
 import { registerProviderRoutes } from "./providers.js";
@@ -49,6 +50,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerNodeProxyControlRoutes(app, ctx);
   registerBotRoutes(app, ctx);
   registerProviderRoutes(app, ctx);
+  registerCliQuotaRoutes(app, ctx);
   registerSessionRoutes(app, ctx);
   registerProjectsAndWorkstreamsRoutes(app, ctx);
   registerWorktreesGitPtyRoutes(app, ctx);

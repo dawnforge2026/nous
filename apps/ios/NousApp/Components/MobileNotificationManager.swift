@@ -1,0 +1,282 @@
+import Foundation
+import NousCore
+import Observation
+import SwiftUI
+import UserNotifications
+
+private final class NotificationCenterDelegateBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    var onDeepLink: (@Sendable (URL) -> Void)?
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        // In foreground, we render our non-blocking Calm Precision in-app banner; keep badge updated.
+        [.badge]
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        let userInfo = response.notification.request.content.userInfo
+        if let rawLink = userInfo["deepLink"] as? String, let url = URL(string: rawLink) {
+            onDeepLink?(url)
+        }
+    }
+}
+
+/// Manages local `UNUserNotificationCenter` permissions, App Icon badge syncing,
+/// background local alert delivery, and foreground floating alert banners.
+@MainActor
+@Observable
+final class MobileNotificationManager {
+    private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    private(set) var activeBanner: MobileAlertItem? = nil
+
+    private let delegateBridge = NotificationCenterDelegateBridge()
+    private weak var attachedStore: MultiHubStore?
+    private var bannerDismissTask: Task<Void, Never>?
+    private var didAutoPromptForPermission = false
+
+    init() {
+        UNUserNotificationCenter.current().delegate = delegateBridge
+        delegateBridge.onDeepLink = { [weak self] url in
+            Task { @MainActor [weak self] in
+                guard let store = self?.attachedStore else { return }
+                await store.handleDeepLink(url)
+            }
+        }
+    }
+
+    func attach(store: MultiHubStore) {
+        self.attachedStore = store
+        store.onBadgeCountChanged = { [weak self] count in
+            guard let self else { return }
+            Task { @MainActor in
+                await self.syncBadgeCount(count)
+            }
+        }
+        store.onAlert = { [weak self, weak store] alert in
+            guard let self, let store else { return }
+            self.handleIncomingAlert(alert, store: store)
+        }
+        Task {
+            await refreshAuthorizationStatus()
+            await syncBadgeCount(store.snapshot.inbox.actionableCount)
+        }
+    }
+
+    func refreshAuthorizationStatus() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        self.authorizationStatus = settings.authorizationStatus
+    }
+
+    func requestAuthorizationIfNeeded(isShowcaseMode: Bool) async {
+        guard !isShowcaseMode else { return }
+        await refreshAuthorizationStatus()
+        guard authorizationStatus == .notDetermined, !didAutoPromptForPermission else { return }
+        didAutoPromptForPermission = true
+        await requestAuthorization()
+    }
+
+    @discardableResult
+    func requestAuthorization() async -> Bool {
+        do {
+            let granted = try await UNUserNotificationCenter.current().requestAuthorization(
+                options: [.alert, .sound, .badge]
+            )
+            await refreshAuthorizationStatus()
+            return granted
+        } catch {
+            await refreshAuthorizationStatus()
+            return false
+        }
+    }
+
+    func syncBadgeCount(_ count: Int) async {
+        let safeCount = max(0, count)
+        try? await UNUserNotificationCenter.current().setBadgeCount(safeCount)
+    }
+
+    func dismissBanner() {
+        bannerDismissTask?.cancel()
+        bannerDismissTask = nil
+        activeBanner = nil
+    }
+
+    func openAlert(_ alert: MobileAlertItem, store: MultiHubStore) {
+        dismissBanner()
+        Task {
+            if let url = URL(string: alert.deepLinkUrl) {
+                await store.handleDeepLink(url)
+            } else if alert.prefersNeedsYouTab {
+                store.selectedTab = .needsYou
+            } else if !alert.sessionId.isEmpty {
+                store.selectedTab = .sessions
+                await store.openSession(alert.sessionId)
+            }
+        }
+    }
+
+    func handleIncomingAlert(_ alert: MobileAlertItem, store: MultiHubStore) {
+        guard !store.isShowcaseMode else { return }
+
+        if store.isAppActive {
+            guard !MobileAlertTracker.shouldSuppressForegroundBanner(
+                alert: alert,
+                isAppActive: true,
+                selectedTab: store.selectedTab,
+                selectedSessionId: store.selectedSessionId
+            ) else {
+                return
+            }
+            presentInAppBanner(alert)
+        } else {
+            scheduleLocalNotification(alert, badgeCount: store.snapshot.inbox.actionableCount)
+        }
+    }
+
+    private func presentInAppBanner(_ alert: MobileAlertItem) {
+        bannerDismissTask?.cancel()
+        if alert.isUrgent {
+            Haptics.warning()
+        } else {
+            Haptics.light()
+        }
+        activeBanner = alert
+        bannerDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self?.activeBanner?.id == alert.id {
+                    self?.activeBanner = nil
+                }
+            }
+        }
+    }
+
+    private func scheduleLocalNotification(_ alert: MobileAlertItem, badgeCount: Int) {
+        let content = UNMutableNotificationContent()
+        content.title = alert.title
+        content.body = alert.body
+        content.sound = .default
+        if badgeCount > 0 {
+            content.badge = NSNumber(value: badgeCount)
+        }
+        content.interruptionLevel = alert.isUrgent ? .timeSensitive : .active
+        content.threadIdentifier = alert.sessionId.isEmpty ? "nous-alerts" : alert.sessionId
+        content.userInfo = [
+            "deepLink": alert.deepLinkUrl,
+            "sessionId": alert.sessionId,
+            "hubId": alert.hubId,
+            "kind": alert.kind.rawValue,
+        ]
+        let req = UNNotificationRequest(
+            identifier: "nous-alert-\(alert.dedupeKey)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+}
+
+/// Non-blocking Calm Precision floating alert banner rendered at the top of the cockpit
+/// when an urgent approval, decision, error, or completed turn arrives in the foreground.
+struct InAppAlertBannerView: View {
+    let alert: MobileAlertItem
+    let onOpen: () -> Void
+    let onDismiss: () -> Void
+
+    private var accentColor: Color {
+        switch alert.kind {
+        case .approvalReq: return NousTheme.danger
+        case .decisionRequested: return NousTheme.warn
+        case .turnFailed, .anomalyCritical: return NousTheme.danger
+        case .turnCompleted: return NousTheme.ok
+        case .browserTakeoverReq, .terminalAttentionOpened: return NousTheme.delegation
+        }
+    }
+
+    private var iconName: String {
+        switch alert.kind {
+        case .approvalReq: return "exclamationmark.shield.fill"
+        case .decisionRequested: return "list.bullet.rectangle.portrait.fill"
+        case .turnFailed: return "exclamationmark.triangle.fill"
+        case .turnCompleted: return "checkmark.circle.fill"
+        case .anomalyCritical: return "bolt.trianglebadge.exclamationmark.fill"
+        case .browserTakeoverReq: return "safari.fill"
+        case .terminalAttentionOpened: return "terminal.fill"
+        }
+    }
+
+    private var actionLabel: String {
+        alert.prefersNeedsYouTab
+            ? L10n.t("Handle", "去处理")
+            : L10n.t("Open", "查看")
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(accentColor.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                Image(systemName: iconName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(accentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(alert.title)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(1)
+                Text(alert.body)
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.medium()
+                onOpen()
+            } label: {
+                Text(actionLabel)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(accentColor, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("in-app-alert-open-button")
+
+            Button {
+                Haptics.light()
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.t("Dismiss alert", "关闭提醒"))
+            .accessibilityIdentifier("in-app-alert-dismiss-button")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(accentColor.opacity(0.32), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 12, y: 6)
+        .padding(.horizontal, 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("in-app-alert-banner")
+    }
+}
