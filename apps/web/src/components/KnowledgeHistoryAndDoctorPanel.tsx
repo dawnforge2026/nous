@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  ArrowUpRight,
+  Brain,
   CheckCircle2,
   Clock,
   FileWarning,
@@ -12,21 +14,29 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sliders,
   Stethoscope,
+  Trash2,
   X,
 } from "lucide-react";
 import {
+  deleteMemoryCard,
   hubFetch,
   HubApiError,
   type KnowledgeCommitDiff,
   type KnowledgeDiagnosticsResult,
   type KnowledgeHistoryEntry,
   type KnowledgeHistoryResponse,
+  type KnowledgeMemoryExpiredDiagnostic,
+  type KnowledgeMemoryStaleDiagnostic,
   type KnowledgeRevertResult,
   type KnowledgeStaleInvariantDiagnostic,
   type KnowledgeVerifyInvariantResult,
+  type MemoryCardCategory,
+  type MemoryCardScope,
 } from "../lib/api.js";
 import { useConfirm } from "./ConfirmDialog.js";
+import type { MemoryCardFocusTarget } from "./MemoryCardsPanel.js";
 
 export type KnowledgePanelTab = "history" | "doctor";
 
@@ -45,8 +55,49 @@ export interface KnowledgeHistoryAndDoctorPanelProps {
   initialDiagnostics?: KnowledgeDiagnosticsResult | null;
   /** Invoked after a revert or invariant verification mutates the Knowledge Git repo. */
   onMutated?: () => void;
+  /** Optional navigation callback when user clicks a Memory diagnostic card to inspect/edit it. */
+  onNavigateToMemoryCard?: (target: MemoryCardFocusTarget) => void;
+  /** Optional navigation callback when user clicks a Memory quota warning to open Memory panel. */
+  onNavigateToMemory?: () => void;
   /** Invoked when the user closes the panel and returns to the editor. */
   onClose?: () => void;
+}
+
+export type KnowledgeCommitKind = "memory_consolidate" | "memory" | "revert" | "normal";
+
+export function classifyKnowledgeCommit(message: string): {
+  kind: KnowledgeCommitKind;
+  badgeLabel: string | null;
+} {
+  const trimmed = message.trim();
+  if (/^memory\(\s*consolidate\s*\)\s*:/i.test(trimmed)) {
+    return { kind: "memory_consolidate", badgeLabel: "记忆整合" };
+  }
+  if (/^memory(?:\([^)]*\))?\s*:/i.test(trimmed)) {
+    return { kind: "memory", badgeLabel: "现态记忆" };
+  }
+  if (/^revert\b/i.test(trimmed)) {
+    return { kind: "revert", badgeLabel: "回滚" };
+  }
+  return { kind: "normal", badgeLabel: null };
+}
+
+function normalizeDiagnosticMemoryScope(scope: string): MemoryCardScope {
+  if (scope === "project" || scope.startsWith("project:")) return "project";
+  if (scope === "bot" || scope.startsWith("bot:")) return "bot";
+  return "global";
+}
+
+function normalizeDiagnosticMemoryCategory(category: string): MemoryCardCategory {
+  if (
+    category === "preference" ||
+    category === "env" ||
+    category === "map" ||
+    category === "pitfall"
+  ) {
+    return category;
+  }
+  return "preference";
 }
 
 export type UnifiedDiffLineKind = "meta" | "hunk" | "add" | "del" | "context";
@@ -70,7 +121,19 @@ export function classifyDiffLine(line: string): UnifiedDiffLineKind {
 
 export function countDiagnosticsIssues(diag: KnowledgeDiagnosticsResult | null): number {
   if (!diag) return 0;
-  return diag.invalidSkills.length + diag.shadowedSkills.length + diag.staleInvariants.length;
+  const memIssues = diag.memoryDiagnostics
+    ? diag.memoryDiagnostics.expiredCards.length +
+      diag.memoryDiagnostics.staleCards.length +
+      diag.memoryDiagnostics.quotaWarnings.length
+    : 0;
+  const combinedIssues = diag.combinedInvariantsWarnings?.length ?? 0;
+  return (
+    diag.invalidSkills.length +
+    diag.shadowedSkills.length +
+    diag.staleInvariants.length +
+    memIssues +
+    combinedIssues
+  );
 }
 
 export function formatRelativeCommitTime(authoredAtMs: number, nowMs = Date.now()): string {
@@ -91,7 +154,10 @@ export function formatRelativeCommitTime(authoredAtMs: number, nowMs = Date.now(
 export function formatScopeLabel(scope: string): string {
   if (scope === "global") return "全局";
   if (scope === "external") return "外部只读";
+  if (scope === "project") return "项目";
+  if (scope === "bot") return "Bot";
   if (scope.startsWith("bot:")) return `Bot · ${scope.slice("bot:".length)}`;
+  if (scope.startsWith("project:")) return `项目 · ${scope.slice("project:".length)}`;
   return scope;
 }
 
@@ -104,6 +170,8 @@ export function KnowledgeHistoryAndDoctorPanel({
   initialDiff = null,
   initialDiagnostics = null,
   onMutated,
+  onNavigateToMemoryCard,
+  onNavigateToMemory,
   onClose,
 }: KnowledgeHistoryAndDoctorPanelProps) {
   const confirm = useConfirm();
@@ -129,6 +197,7 @@ export function KnowledgeHistoryAndDoctorPanel({
   const [doctorLoading, setDoctorLoading] = useState(!initialDiagnostics);
   const [doctorError, setDoctorError] = useState<string | null>(null);
   const [verifyingKey, setVerifyingKey] = useState<string | null>(null);
+  const [deletingMemoryKey, setDeletingMemoryKey] = useState<string | null>(null);
 
   const effectiveFilterPath =
     filterByActiveFile && activeFilePath && !activeFilePath.startsWith("external/")
@@ -303,7 +372,60 @@ export function KnowledgeHistoryAndDoctorPanel({
     [hubUrl, verifyingKey, onMutated, loadDiagnostics, loadHistory],
   );
 
+  const handleDeleteDiagnosticMemoryCard = useCallback(
+    async (
+      item: Pick<
+        KnowledgeMemoryExpiredDiagnostic | KnowledgeMemoryStaleDiagnostic,
+        "scope" | "scopeId" | "category" | "key"
+      >,
+      reason: string,
+    ) => {
+      const rowKey = `${item.scope}:${item.scopeId ?? ""}:${item.category}:${item.key}`;
+      if (deletingMemoryKey) return;
+      const ok = await confirm({
+        title: "删除诊断项中的现态记忆卡",
+        description: `确定删除现态记忆卡 ${item.key}？系统会生成一条可回滚的 Git 提交。`,
+        detail: `${formatScopeLabel(item.scope)}${item.scopeId ? ` (${item.scopeId})` : ""} · ${item.category}/${item.key}`,
+        confirmLabel: "确认删除",
+        cancelLabel: "取消",
+        variant: "danger",
+      });
+      if (!ok) return;
+
+      setDeletingMemoryKey(rowKey);
+      setDoctorError(null);
+      try {
+        const scope = normalizeDiagnosticMemoryScope(item.scope);
+        const category = normalizeDiagnosticMemoryCategory(item.category);
+        await deleteMemoryCard(hubUrl, {
+          scope,
+          category,
+          key: item.key,
+          projectId: scope === "project" ? item.scopeId : undefined,
+          botId: scope === "bot" ? item.scopeId : undefined,
+          reason,
+        });
+        toast.success(`已清理现态记忆卡 ${item.key}`);
+        onMutated?.();
+        await Promise.all([loadDiagnostics(), loadHistory()]);
+      } catch (err) {
+        const msg =
+          err instanceof HubApiError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : "删除现态记忆卡失败";
+        setDoctorError(msg);
+        toast.error(msg);
+      } finally {
+        setDeletingMemoryKey(null);
+      }
+    },
+    [hubUrl, deletingMemoryKey, confirm, onMutated, loadDiagnostics, loadHistory],
+  );
+
   const totalIssues = countDiagnosticsIssues(diagnostics);
+  const isHealthyOverall = Boolean(diagnostics && diagnostics.healthy && totalIssues === 0);
   const diffLines = useMemo(() => {
     if (!commitDiff?.diff) return [];
     return commitDiff.diff.split(/\r?\n/);
@@ -383,10 +505,10 @@ export function KnowledgeHistoryAndDoctorPanel({
               <span>知识体检</span>
               {diagnostics && (
                 <span
-                  className={`ui-badge ${diagnostics.healthy ? "ui-badge-ok" : "ui-badge-warn"}`}
+                  className={`ui-badge ${isHealthyOverall ? "ui-badge-ok" : "ui-badge-warn"}`}
                   style={{ padding: "0 5px", fontSize: 10, lineHeight: "16px" }}
                 >
-                  {diagnostics.healthy ? "健康" : totalIssues}
+                  {isHealthyOverall ? "健康" : totalIssues}
                 </span>
               )}
             </button>
@@ -503,6 +625,9 @@ export function KnowledgeHistoryAndDoctorPanel({
             ) : (
               history.map((entry) => {
                 const selected = entry.sha === selectedSha;
+                const commitMeta = classifyKnowledgeCommit(entry.message);
+                const isMemoryCommit =
+                  commitMeta.kind === "memory" || commitMeta.kind === "memory_consolidate";
                 const visibleFiles = entry.filesChanged.slice(0, 3);
                 const extraFiles = Math.max(0, entry.filesChanged.length - visibleFiles.length);
                 return (
@@ -511,6 +636,7 @@ export function KnowledgeHistoryAndDoctorPanel({
                     type="button"
                     data-testid="knowledge-commit-item"
                     data-commit-sha={entry.sha}
+                    data-commit-kind={commitMeta.kind}
                     data-selected={selected ? "true" : "false"}
                     onClick={() => setSelectedSha(entry.sha)}
                     style={{
@@ -536,18 +662,51 @@ export function KnowledgeHistoryAndDoctorPanel({
                       }}
                     >
                       <span
-                        className="mono"
                         style={{
                           display: "inline-flex",
                           alignItems: "center",
-                          gap: 4,
-                          fontSize: 11.5,
-                          fontWeight: 650,
-                          color: "var(--accent-primary)",
+                          gap: 5,
+                          minWidth: 0,
                         }}
                       >
-                        <GitCommitHorizontal size={12} />
-                        {entry.shortSha}
+                        <span
+                          className="mono"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 11.5,
+                            fontWeight: 650,
+                            color: "var(--accent-primary)",
+                          }}
+                        >
+                          <GitCommitHorizontal size={12} />
+                          {entry.shortSha}
+                        </span>
+                        {commitMeta.badgeLabel && (
+                          <span
+                            data-testid={
+                              isMemoryCommit ? "knowledge-commit-memory-badge" : undefined
+                            }
+                            className={`ui-badge ${
+                              commitMeta.kind === "memory_consolidate"
+                                ? "ui-badge-warn"
+                                : commitMeta.kind === "memory"
+                                  ? "ui-badge-ok"
+                                  : ""
+                            }`}
+                            style={{
+                              fontSize: 10,
+                              padding: "0 5px",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                            }}
+                          >
+                            {isMemoryCommit && <Brain size={10} />}
+                            <span>{commitMeta.badgeLabel}</span>
+                          </span>
+                        )}
                       </span>
                       <span
                         style={{
@@ -556,6 +715,7 @@ export function KnowledgeHistoryAndDoctorPanel({
                           gap: 3,
                           fontSize: 11,
                           color: "var(--text-faint)",
+                          flexShrink: 0,
                         }}
                       >
                         <Clock size={10} />
@@ -686,6 +846,30 @@ export function KnowledgeHistoryAndDoctorPanel({
                       >
                         {commitDiff.shortSha}
                       </span>
+                      {(() => {
+                        const diffMeta = classifyKnowledgeCommit(commitDiff.message);
+                        if (!diffMeta.badgeLabel) return null;
+                        const isMem =
+                          diffMeta.kind === "memory" || diffMeta.kind === "memory_consolidate";
+                        return (
+                          <span
+                            data-testid={
+                              isMem ? "knowledge-diff-memory-badge" : undefined
+                            }
+                            className={`ui-badge ${
+                              diffMeta.kind === "memory_consolidate"
+                                ? "ui-badge-warn"
+                                : diffMeta.kind === "memory"
+                                  ? "ui-badge-ok"
+                                  : ""
+                            }`}
+                            style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                          >
+                            {isMem && <Brain size={11} />}
+                            <span>{diffMeta.badgeLabel}</span>
+                          </span>
+                        );
+                      })()}
                       <span style={{ fontSize: 13.5, fontWeight: 650, wordBreak: "break-word" }}>
                         {commitDiff.message}
                       </span>
@@ -843,7 +1027,7 @@ export function KnowledgeHistoryAndDoctorPanel({
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                    {diagnostics.healthy ? (
+                    {isHealthyOverall ? (
                       <ShieldCheck size={20} color="var(--status-ok)" />
                     ) : (
                       <AlertTriangle size={20} color="var(--status-warn)" />
@@ -853,13 +1037,14 @@ export function KnowledgeHistoryAndDoctorPanel({
                         <strong style={{ fontSize: 14 }}>知识库新鲜度与格式体检</strong>
                         <span
                           data-testid="knowledge-doctor-health-badge"
-                          className={`ui-badge ${diagnostics.healthy ? "ui-badge-ok" : "ui-badge-warn"}`}
+                          className={`ui-badge ${isHealthyOverall ? "ui-badge-ok" : "ui-badge-warn"}`}
                         >
-                          {diagnostics.healthy ? "健康" : `发现 ${totalIssues} 项待处理`}
+                          {isHealthyOverall ? "健康" : `发现 ${totalIssues} 项待处理`}
                         </span>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 3 }}>
-                        已扫描全局与全部 Bot 的 SOUL.md、INVARIANTS.md 及 skills/*/SKILL.md
+                        已扫描全局与全部 Bot 的 SOUL.md、INVARIANTS.md、skills/*/SKILL.md
+                        {diagnostics.memoryDiagnostics ? " 及现态记忆卡" : ""}
                       </div>
                     </div>
                   </div>
@@ -867,6 +1052,14 @@ export function KnowledgeHistoryAndDoctorPanel({
                   <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                     <span className="ui-badge mono">Skills: {diagnostics.totalSkills}</span>
                     <span className="ui-badge mono">硬约束: {diagnostics.totalInvariants}</span>
+                    {diagnostics.memoryDiagnostics && (
+                      <span
+                        data-testid="knowledge-doctor-memory-total"
+                        className="ui-badge mono"
+                      >
+                        现态记忆: {diagnostics.memoryDiagnostics.totalCards}
+                      </span>
+                    )}
                     {diagnostics.invalidSkills.length > 0 && (
                       <span className="ui-badge ui-badge-danger mono">
                         异常 Skill: {diagnostics.invalidSkills.length}
@@ -882,10 +1075,15 @@ export function KnowledgeHistoryAndDoctorPanel({
                         过期约束: {diagnostics.staleInvariants.length}
                       </span>
                     )}
+                    {(diagnostics.combinedInvariantsWarnings?.length ?? 0) > 0 && (
+                      <span className="ui-badge ui-badge-danger mono">
+                        合并约束超限: {diagnostics.combinedInvariantsWarnings!.length}
+                      </span>
+                    )}
                   </div>
                 </section>
 
-                {diagnostics.healthy && (
+                {isHealthyOverall && (
                   <div
                     style={{
                       padding: "24px 18px",
@@ -903,10 +1101,78 @@ export function KnowledgeHistoryAndDoctorPanel({
                     <CheckCircle2 size={16} />
                     <span>
                       所有 Skill YAML 格式合规、无跨层同名遮蔽，且全部硬约束均在{" "}
-                      {diagnostics.staleInvariantDays ?? 90} 天内完成复核。
+                      {diagnostics.staleInvariantDays ?? 90} 天内完成复核
+                      {diagnostics.memoryDiagnostics ? "，现态记忆卡无过期/超配额告警" : ""}。
                     </span>
                   </div>
                 )}
+
+                {/* Combined Invariants Budget Warnings (optional backend field) */}
+                {diagnostics.combinedInvariantsWarnings &&
+                  diagnostics.combinedInvariantsWarnings.length > 0 && (
+                    <section
+                      data-testid="knowledge-doctor-combined-invariants"
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-surface)",
+                        padding: "13px 15px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5 }}>
+                        <ShieldAlert size={15} color="var(--status-danger)" />
+                        <span>
+                          合并硬约束预算告警 ({diagnostics.combinedInvariantsWarnings.length})
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {diagnostics.combinedInvariantsWarnings.map((warn) => (
+                          <div
+                            key={warn.scope}
+                            data-testid="knowledge-combined-invariant-warning-item"
+                            style={{
+                              padding: "9px 11px",
+                              borderRadius: "var(--radius-sm)",
+                              border: "1px solid var(--border-hairline)",
+                              background: "var(--bg-canvas)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              flexWrap: "wrap",
+                              fontSize: 12.5,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <span className="ui-badge">{formatScopeLabel(warn.scope)}</span>
+                              <span style={{ color: "var(--text-secondary)" }}>
+                                全局 + 作用域合并硬约束接近或超出系统提示词预算上限
+                              </span>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <span
+                                className={`ui-badge mono ${
+                                  warn.count > warn.maxCount ? "ui-badge-danger" : "ui-badge-warn"
+                                }`}
+                              >
+                                {warn.count} / {warn.maxCount} 条
+                              </span>
+                              <span
+                                className={`ui-badge mono ${
+                                  warn.byteSize > warn.maxBytes ? "ui-badge-danger" : "ui-badge-warn"
+                                }`}
+                              >
+                                {warn.byteSize} / {warn.maxBytes} B
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
 
                 {/* Invalid Skills */}
                 {diagnostics.invalidSkills.length > 0 && (
@@ -1084,6 +1350,285 @@ export function KnowledgeHistoryAndDoctorPanel({
                     </div>
                   </section>
                 )}
+
+                {/* Memory Diagnostics: Quota Warnings */}
+                {diagnostics.memoryDiagnostics &&
+                  diagnostics.memoryDiagnostics.quotaWarnings.length > 0 && (
+                    <section
+                      data-testid="knowledge-doctor-memory-quotas"
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-surface)",
+                        padding: "13px 15px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5 }}>
+                          <Sliders size={15} color="var(--status-warn)" />
+                          <span>
+                            现态记忆配额告警 ({diagnostics.memoryDiagnostics.quotaWarnings.length})
+                          </span>
+                        </div>
+                        {onNavigateToMemory && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-xs"
+                            data-testid="knowledge-doctor-open-memory-btn"
+                            onClick={onNavigateToMemory}
+                          >
+                            <span>管理现态记忆</span>
+                            <ArrowUpRight size={12} />
+                          </button>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {diagnostics.memoryDiagnostics.quotaWarnings.map((item) => {
+                          const full = item.limit > 0 && item.used >= item.limit;
+                          return (
+                            <div
+                              key={`${item.scope}:${item.scopeId ?? ""}`}
+                              data-testid="knowledge-memory-quota-warning-item"
+                              style={{
+                                padding: "9px 11px",
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px solid var(--border-hairline)",
+                                background: "var(--bg-canvas)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                                fontSize: 12.5,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className="ui-badge">
+                                  {formatScopeLabel(item.scope)}
+                                  {item.scopeId ? ` · ${item.scopeId}` : ""}
+                                </span>
+                                <span style={{ color: "var(--text-secondary)" }}>
+                                  {full
+                                    ? "现态记忆卡数量已满，建议清理陈旧项或升级为正式 Skill"
+                                    : "现态记忆卡数量已接近上限"}
+                                </span>
+                              </div>
+                              <span
+                                className={`ui-badge mono ${full ? "ui-badge-danger" : "ui-badge-warn"}`}
+                              >
+                                {item.used} / {item.limit}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
+                {/* Memory Diagnostics: Expired Cards */}
+                {diagnostics.memoryDiagnostics &&
+                  diagnostics.memoryDiagnostics.expiredCards.length > 0 && (
+                    <section
+                      data-testid="knowledge-doctor-memory-expired"
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-surface)",
+                        padding: "13px 15px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5 }}>
+                        <Brain size={15} color="var(--status-danger)" />
+                        <span>
+                          已过期的现态记忆卡 ({diagnostics.memoryDiagnostics.expiredCards.length})
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {diagnostics.memoryDiagnostics.expiredCards.map((item) => {
+                          const rowKey = `${item.scope}:${item.scopeId ?? ""}:${item.category}:${item.key}`;
+                          const busy = deletingMemoryKey === rowKey;
+                          return (
+                            <div
+                              key={rowKey}
+                              data-testid="knowledge-memory-expired-item"
+                              style={{
+                                padding: "9px 11px",
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px solid var(--border-hairline)",
+                                background: "var(--bg-canvas)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className="ui-badge">
+                                  {formatScopeLabel(item.scope)}
+                                  {item.scopeId ? ` · ${item.scopeId}` : ""}
+                                </span>
+                                <span className="ui-badge mono">{item.category}</span>
+                                <code className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
+                                  {item.key}
+                                </code>
+                                <span className="ui-badge ui-badge-danger mono">
+                                  过期于 {item.expiresAt.slice(0, 10)}
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                {onNavigateToMemoryCard && (
+                                  <button
+                                    type="button"
+                                    className="ui-btn ui-btn-xs"
+                                    data-testid="knowledge-memory-inspect-btn"
+                                    onClick={() =>
+                                      onNavigateToMemoryCard({
+                                        scope: normalizeDiagnosticMemoryScope(item.scope),
+                                        scopeId: item.scopeId,
+                                        category: normalizeDiagnosticMemoryCategory(item.category),
+                                        key: item.key,
+                                      })
+                                    }
+                                  >
+                                    <span>查看</span>
+                                    <ArrowUpRight size={11} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                                  data-testid="knowledge-memory-delete-expired-btn"
+                                  disabled={Boolean(deletingMemoryKey)}
+                                  onClick={() =>
+                                    void handleDeleteDiagnosticMemoryCard(item, "expired_cleanup")
+                                  }
+                                >
+                                  <Trash2 size={11} />
+                                  <span>{busy ? "清理中..." : "清理"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
+
+                {/* Memory Diagnostics: Stale / Zero-Hit Cards */}
+                {diagnostics.memoryDiagnostics &&
+                  diagnostics.memoryDiagnostics.staleCards.length > 0 && (
+                    <section
+                      data-testid="knowledge-doctor-memory-stale"
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-surface)",
+                        padding: "13px 15px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5 }}>
+                        <Clock size={15} color="var(--status-warn)" />
+                        <span>
+                          待复核 / 低命中现态记忆卡 (
+                          {diagnostics.memoryDiagnostics.staleCards.length})
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {diagnostics.memoryDiagnostics.staleCards.map((item) => {
+                          const rowKey = `${item.scope}:${item.scopeId ?? ""}:${item.category}:${item.key}`;
+                          const busy = deletingMemoryKey === rowKey;
+                          return (
+                            <div
+                              key={rowKey}
+                              data-testid="knowledge-memory-stale-item"
+                              style={{
+                                padding: "9px 11px",
+                                borderRadius: "var(--radius-sm)",
+                                border: "1px solid var(--border-hairline)",
+                                background: "var(--bg-canvas)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className="ui-badge">
+                                  {formatScopeLabel(item.scope)}
+                                  {item.scopeId ? ` · ${item.scopeId}` : ""}
+                                </span>
+                                <span className="ui-badge mono">{item.category}</span>
+                                <code className="mono" style={{ fontSize: 12, fontWeight: 650 }}>
+                                  {item.key}
+                                </code>
+                                <span className="ui-badge ui-badge-warn mono">
+                                  {item.verifiedAt.slice(0, 10)} · {item.ageDays} 天未复核
+                                </span>
+                                <span
+                                  className={`ui-badge mono ${
+                                    item.hitCount === 0 ? "ui-badge-warn" : ""
+                                  }`}
+                                >
+                                  命中 {item.hitCount} 次
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                {onNavigateToMemoryCard && (
+                                  <button
+                                    type="button"
+                                    className="ui-btn ui-btn-xs"
+                                    data-testid="knowledge-memory-inspect-btn"
+                                    onClick={() =>
+                                      onNavigateToMemoryCard({
+                                        scope: normalizeDiagnosticMemoryScope(item.scope),
+                                        scopeId: item.scopeId,
+                                        category: normalizeDiagnosticMemoryCategory(item.category),
+                                        key: item.key,
+                                      })
+                                    }
+                                  >
+                                    <span>查看/复核</span>
+                                    <ArrowUpRight size={11} />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                                  data-testid="knowledge-memory-delete-stale-btn"
+                                  disabled={Boolean(deletingMemoryKey)}
+                                  onClick={() =>
+                                    void handleDeleteDiagnosticMemoryCard(item, "stale_cleanup")
+                                  }
+                                >
+                                  <Trash2 size={11} />
+                                  <span>{busy ? "删除中..." : "删除"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  )}
               </>
             ) : null}
           </div>

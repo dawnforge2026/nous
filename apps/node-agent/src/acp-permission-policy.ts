@@ -11,6 +11,8 @@ import {
   type ApprovalRiskTier,
   type ApprovalRuleOverride,
   type ApprovalRulesConfig,
+  type InvariantGuardRule,
+  type MatchedInvariantGuard,
   type PermissionLevel,
 } from "@nous/protocol";
 import { resolveCanonicalPath, type AllowedRootsCheckOptions } from "./allowed-roots.js";
@@ -33,6 +35,8 @@ export interface AcpPermissionEvaluationInput {
   customL2Patterns?: string[];
   /** Optional merged Node + Bot fine-grained approval rules (`safeCleanRoots`, `protectedBranchPatterns`, `ruleOverrides`). */
   approvalRules?: ApprovalRulesConfig;
+  /** Optional declarative L2 Invariant hard guardrails compiled from global + bot INVARIANTS.md. */
+  invariantGuards?: readonly InvariantGuardRule[];
   /** Optional current Git branch name for classifying bare `git push` safely. */
   currentBranch?: string;
   /** Optional callback to check whether a scoped Soft L2 grant already covers `(matchedRule, targetScope)`. */
@@ -50,6 +54,7 @@ export type AcpPermissionVerdict =
       commandPreview?: string;
       matchedPath?: string;
       detail?: string;
+      matchedInvariantGuard?: MatchedInvariantGuard;
     }
   | {
       action: "ask_l2";
@@ -60,6 +65,7 @@ export type AcpPermissionVerdict =
       denyAllowSession?: boolean;
       riskTier?: ApprovalRiskTier;
       grantScopeHint?: string;
+      matchedInvariantGuard?: MatchedInvariantGuard;
     };
 
 const SHELL_INPUT_KEYS = ["command", "cmd", "CommandLine", "script"] as const;
@@ -2115,6 +2121,347 @@ function findHighRiskL2Match(
   });
 }
 
+const INVARIANT_GUARD_DIRECT_STACKED_QUANTIFIER_RE =
+  /(?:[+*]|\{\d+,\d*\})\s*(?:[+*]|\{\d+,\d*\})/;
+const INVARIANT_GUARD_NESTED_GROUP_QUANTIFIER_RE =
+  /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\d*\})/;
+const INVARIANT_GUARD_BACKREFERENCE_RE = /\\[1-9]/;
+
+const INVARIANT_GUARD_PATH_KEYS = [
+  "path",
+  "filePath",
+  "file_path",
+  "TargetFile",
+  "targetFile",
+  "AbsolutePath",
+  "absolutePath",
+  "destination",
+  "dest",
+  "target",
+  "targetPath",
+  "newPath",
+  "oldPath",
+  "file",
+  "dir",
+  "directory",
+] as const;
+
+function compileSafeInvariantGuardRegex(pattern: string): RegExp | null {
+  const clean = pattern.trim();
+  if (!clean || clean.length > 256) return null;
+  if (
+    INVARIANT_GUARD_DIRECT_STACKED_QUANTIFIER_RE.test(clean) ||
+    INVARIANT_GUARD_NESTED_GROUP_QUANTIFIER_RE.test(clean) ||
+    INVARIANT_GUARD_BACKREFERENCE_RE.test(clean)
+  ) {
+    return null;
+  }
+
+  // Deep nested-quantifier scanner
+  const groupStack: Array<{ hasRepeating: boolean }> = [];
+  let inCharClass = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ hasRepeating: false });
+      continue;
+    }
+    if (ch === ")") {
+      const closed = groupStack.pop();
+      if (!closed) continue;
+      const next = clean[i + 1];
+      const nextIsRepeat =
+        next === "+" ||
+        next === "*" ||
+        (next === "{" && /^\{\s*\d+\s*,\s*\d*\s*\}/.test(clean.slice(i + 1)));
+      if (nextIsRepeat) {
+        if (closed.hasRepeating) return null;
+        if (groupStack.length > 0) groupStack[groupStack.length - 1]!.hasRepeating = true;
+      } else if (closed.hasRepeating && groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasRepeating = true;
+      }
+      continue;
+    }
+    const isRepeat =
+      ch === "+" ||
+      ch === "*" ||
+      (ch === "{" && /^\{\s*\d+\s*,\s*\d*\s*\}/.test(clean.slice(i)));
+    if (isRepeat && groupStack.length > 0) {
+      groupStack[groupStack.length - 1]!.hasRepeating = true;
+    }
+  }
+
+  try {
+    return new RegExp(clean, "i");
+  } catch {
+    return null;
+  }
+}
+
+function normalizeCrossPlatformPath(raw: string): string {
+  const replaced = raw.trim().replaceAll("\\", "/");
+  if (!replaced) return "";
+  // Collapse redundant slashes while preserving leading `//` UNC or single `/`
+  const collapsed = replaced.replace(/\/{2,}/g, "/");
+  // Normalize `./` prefix for relative paths
+  const withoutDotPrefix = collapsed.replace(/^(?:\.\/)+/, "");
+  return withoutDotPrefix || collapsed;
+}
+
+function normalizePathPattern(rawPattern: string): {
+  normalized: string;
+  isAnchoredAbsolute: boolean;
+  isCaseInsensitive: boolean;
+} {
+  const norm = normalizeCrossPlatformPath(rawPattern);
+  const trimmed = norm === "/" ? "/" : norm.replace(/\/+$/, "");
+  const hasDrive = /^[a-zA-Z]:(?:\/|$)/.test(trimmed);
+  const isAnchoredAbsolute = trimmed.startsWith("/") || hasDrive;
+  return {
+    normalized: hasDrive ? trimmed.toLowerCase() : trimmed,
+    isAnchoredAbsolute,
+    isCaseInsensitive: hasDrive,
+  };
+}
+
+function matchesNormalizedGuardPath(
+  rawCandidate: string,
+  rawPattern: string,
+  cwd?: string,
+): boolean {
+  const patInfo = normalizePathPattern(rawPattern);
+  if (!patInfo.normalized) return false;
+
+  const candidates = new Set<string>();
+  const normRaw = normalizeCrossPlatformPath(rawCandidate);
+  if (normRaw) {
+    candidates.add(normRaw);
+    // Also resolve relative candidates against cwd when cwd is provided
+    if (cwd && !normRaw.startsWith("/") && !/^[a-zA-Z]:\//.test(normRaw)) {
+      const normCwd = normalizeCrossPlatformPath(cwd).replace(/\/+$/, "");
+      if (normCwd) {
+        const joined = posix.normalize(`${normCwd}/${normRaw}`);
+        candidates.add(joined);
+      }
+    }
+  }
+
+  for (const cand of candidates) {
+    const cleanCand = cand === "/" ? "/" : cand.replace(/\/+$/, "");
+    const candHasDrive = /^[a-zA-Z]:(?:\/|$)/.test(cleanCand);
+    const caseInsensitive = patInfo.isCaseInsensitive || candHasDrive;
+    const cmpCand = caseInsensitive ? cleanCand.toLowerCase() : cleanCand;
+    const cmpPat = caseInsensitive ? patInfo.normalized.toLowerCase() : patInfo.normalized;
+
+    if (cmpPat === "/") {
+      if (cmpCand.startsWith("/")) return true;
+      continue;
+    }
+
+    if (patInfo.isAnchoredAbsolute) {
+      if (cmpCand === cmpPat || cmpCand.startsWith(`${cmpPat}/`)) {
+        return true;
+      }
+    } else {
+      if (
+        cmpCand === cmpPat ||
+        cmpCand.startsWith(`${cmpPat}/`) ||
+        cmpCand.endsWith(`/${cmpPat}`) ||
+        cmpCand.includes(`/${cmpPat}/`)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function collectGuardCandidatePathsFromRawInput(raw: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || raw === null || raw === undefined) return;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim()) {
+        out.push(item.trim());
+      } else {
+        collectGuardCandidatePathsFromRawInput(item, out, depth + 1);
+      }
+    }
+    return;
+  }
+  const obj = asRecord(raw);
+  if (!obj) return;
+  for (const key of INVARIANT_GUARD_PATH_KEYS) {
+    const v = obj[key];
+    if (typeof v === "string" && v.trim()) {
+      out.push(v.trim());
+    }
+  }
+  for (const arrKey of ["files", "paths", "edits", "changes", "targets"]) {
+    if (obj[arrKey] !== undefined) {
+      collectGuardCandidatePathsFromRawInput(obj[arrKey], out, depth + 1);
+    }
+  }
+}
+
+function extractCommandPathCandidates(commandText: string): string[] {
+  const out: string[] = [];
+  const { lines } = splitShellLogicalLines(joinBackslashContinuations(commandText));
+  for (const entry of lines) {
+    if (entry.isHeredocBody && entry.isDataHeredoc) continue;
+    const { detailedSegments } = splitShellSegments(entry.text);
+    for (const seg of detailedSegments) {
+      const words = tokenizeSimpleShellWords(seg.text);
+      for (const word of words) {
+        const clean = word.trim();
+        if (!clean) continue;
+        // Handle redirection targets like `>/etc/hosts`, `>>infra/prod/a`, `2>/etc/err`
+        const redirStripped = clean.replace(/^(?:\d+)?(?:>>?|<)/, "").trim();
+        if (redirStripped) {
+          out.push(redirStripped);
+        }
+        // Handle `--output=/etc/hosts` or `DEST=infra/prod/app.yml`
+        const eqIdx = redirStripped.indexOf("=");
+        if (eqIdx > 0 && eqIdx < redirStripped.length - 1) {
+          out.push(redirStripped.slice(eqIdx + 1).trim());
+        }
+      }
+    }
+  }
+  return out;
+}
+
+interface InvariantGuardEvaluationHit {
+  guard: InvariantGuardRule;
+  matchedSnippet?: string;
+  matchedPath?: string;
+}
+
+/**
+ * Evaluates declarative `InvariantGuardRule[]` against an ACP tool call.
+ * Prioritizes `deny` matches over `escalate_l2` matches deterministically.
+ */
+function evaluateInvariantGuardsForAcpRequest(
+  guards: readonly InvariantGuardRule[],
+  req: AcpPermissionPromptInput,
+  fullCommand: string | undefined,
+  cwd?: string,
+): InvariantGuardEvaluationHit | null {
+  if (guards.length === 0) return null;
+
+  const isReadOnlyTool = !fullCommand && isReadOnlyAcpTool(req);
+  const effectiveCmd =
+    fullCommand ??
+    (req.kind?.trim().toLowerCase() === "execute" && req.title.trim() ? req.title.trim() : undefined);
+  const normalizedCmd = effectiveCmd
+    ? joinBackslashContinuations(effectiveCmd).replace(/\s+/g, " ").trim()
+    : undefined;
+  const rawCmdLower = effectiveCmd?.toLowerCase();
+  const normCmdLower = normalizedCmd?.toLowerCase();
+
+  // Lazily gather path candidates only if at least one `path` guard is configured
+  let pathCandidates: string[] | null = null;
+  const getPathCandidates = (): string[] => {
+    if (pathCandidates !== null) return pathCandidates;
+    const out: string[] = [];
+    if (!isReadOnlyTool) {
+      collectGuardCandidatePathsFromRawInput(req.rawInput, out);
+      if (out.length === 0 && !effectiveCmd && req.title.trim()) {
+        for (const tok of tokenizeSimpleShellWords(req.title)) {
+          if (tok.includes("/") || tok.includes("\\")) {
+            out.push(tok);
+          }
+        }
+      }
+    }
+    if (effectiveCmd) {
+      out.push(...extractCommandPathCandidates(effectiveCmd));
+    }
+    pathCandidates = out;
+    return pathCandidates;
+  };
+
+  let firstEscalateHit: InvariantGuardEvaluationHit | null = null;
+
+  for (const guard of guards) {
+    let matched = false;
+    let matchedSnippet: string | undefined;
+    let matchedPath: string | undefined;
+
+    if (guard.matchKind === "cmd") {
+      if (effectiveCmd && rawCmdLower && normCmdLower) {
+        const patLower = guard.pattern.trim().toLowerCase();
+        if (patLower) {
+          const rawIdx = rawCmdLower.indexOf(patLower);
+          const normIdx = normCmdLower.indexOf(patLower);
+          if (rawIdx >= 0 || normIdx >= 0) {
+            matched = true;
+            matchedSnippet =
+              rawIdx >= 0
+                ? formatMatchedSnippet(effectiveCmd, rawIdx, patLower.length)
+                : formatMatchedSnippet(normalizedCmd!, normIdx, patLower.length);
+          }
+        }
+      }
+    } else if (guard.matchKind === "cmd_regex") {
+      if (effectiveCmd && normalizedCmd) {
+        const re = compileSafeInvariantGuardRegex(guard.pattern);
+        if (re) {
+          const mRaw = re.exec(effectiveCmd);
+          const mNorm = mRaw ? null : re.exec(normalizedCmd);
+          const m = mRaw ?? mNorm;
+          if (m) {
+            matched = true;
+            matchedSnippet = formatMatchedSnippet(
+              mRaw ? effectiveCmd : normalizedCmd,
+              m.index,
+              m[0].length,
+            );
+          }
+        }
+      }
+    } else if (guard.matchKind === "path") {
+      const candidates = getPathCandidates();
+      for (const cand of candidates) {
+        if (matchesNormalizedGuardPath(cand, guard.pattern, cwd)) {
+          matched = true;
+          matchedPath = cand;
+          matchedSnippet = formatMatchedSnippet(effectiveCmd ?? cand);
+          break;
+        }
+      }
+    }
+
+    if (!matched) continue;
+
+    const hit: InvariantGuardEvaluationHit = {
+      guard,
+      ...(matchedSnippet ? { matchedSnippet } : {}),
+      ...(matchedPath ? { matchedPath } : {}),
+    };
+    if (guard.action === "deny") {
+      return hit;
+    }
+    if (!firstEscalateHit) {
+      firstEscalateHit = hit;
+    }
+  }
+
+  return firstEscalateHit;
+}
+
 /**
  * Evaluates an incoming ACP `session/request_permission` prompt under the unified 4-Tier Permission Model:
  * 1. Unconditional exemption for Hub's own `nous-hub` MCP tools (authoritatively governed by Hub `ControlledToolGateway`).
@@ -2137,6 +2484,7 @@ export function evaluateAcpPermissionRequest(
     readOnlyRoots,
     customL2Patterns,
     approvalRules,
+    invariantGuards,
     currentBranch,
     isSoftGrantActive,
     pathOpts,
@@ -2182,7 +2530,45 @@ export function evaluateAcpPermissionRequest(
     }
   }
 
-  // 3. Explicit bypass mode (still subject to L0 & readOnlyRoots Hard Deny above)
+  // 2c. Declarative L2 Invariant hard guardrails — evaluated BEFORE `bypass`, `auto_l1`, and Soft L2 grant bypass!
+  if (invariantGuards && invariantGuards.length > 0) {
+    const guardHit = evaluateInvariantGuardsForAcpRequest(invariantGuards, req, fullCommand, cwd);
+    if (guardHit) {
+      const { guard } = guardHit;
+      const matchedInvariantGuard: MatchedInvariantGuard = {
+        invariantId: guard.invariantId,
+        rule: guard.rule,
+        action: guard.action,
+        matchKind: guard.matchKind,
+        pattern: guard.pattern,
+      };
+      if (guard.action === "deny") {
+        return {
+          action: "reject",
+          decision: "reject",
+          reason: "invariant_guard_denied",
+          detail: `BLOCKED_BY_INVARIANT_GUARD [${guard.invariantId}]: ${guard.rule}`,
+          matchedInvariantGuard,
+          ...(commandPreview ? { commandPreview } : {}),
+          ...(guardHit.matchedPath ? { matchedPath: guardHit.matchedPath } : {}),
+        };
+      }
+      const matchedRule = `invariant_guard:${guard.invariantId}`;
+      return {
+        action: "ask_l2",
+        ...(commandPreview ? { commandPreview } : {}),
+        reason: "invariant_guard_escalate_l2",
+        matchedRule,
+        ...(guardHit.matchedSnippet ? { matchedSnippet: guardHit.matchedSnippet } : {}),
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+        grantScopeHint: formatApprovalGrantScopeHint(matchedRule),
+        matchedInvariantGuard,
+      };
+    }
+  }
+
+  // 3. Explicit bypass mode (still subject to L0, readOnlyRoots & Invariant Guards above)
   if (policy === "bypass") {
     return { action: "allow", decision: "allow_once", reason: "policy_bypass" };
   }

@@ -6,7 +6,9 @@ import {
   assertNoSecrets,
   distillSkillDraftFromFriction,
   extractFrictionEntries,
+  extractInvariantGuards,
   findSimilarSkillOrDraft,
+  formatInvariantGuardTag,
   hasExplicitFrictionHeading,
   KnowledgeGuardError,
   KnowledgeRegistry,
@@ -23,6 +25,7 @@ import {
   redactUrlSecrets,
   scanSkillScripts,
   toBotSlug,
+  validateInvariantGuardRegex,
 } from "./index.js";
 
 describe("@nous/knowledge three-layer anti-entropy system", () => {
@@ -1604,5 +1607,200 @@ describe("@nous/knowledge three-layer anti-entropy system", () => {
         invariantId: "nonexistent-inv",
       }),
     ).rejects.toMatchObject({ code: "INVARIANT_NOT_FOUND" });
+  });
+
+  it("always exposes Bot-private skills in listSkillIndex and hasBotPrivateSkill regardless of enabledSkills/skillPacks allowlist", async () => {
+    const repoDir = makeRepoDir("nous-bot-priv-auto");
+    const extDir = makeRepoDir("nous-bot-priv-ext");
+    mkdirSync(join(extDir, "ext-allowed"), { recursive: true });
+    mkdirSync(join(extDir, "ext-hidden"), { recursive: true });
+    writeFileSync(
+      join(extDir, "ext-allowed", "SKILL.md"),
+      "---\nname: ext-allowed\ndescription: Allowed external skill\n---\nAllowed ext body\n",
+      "utf-8",
+    );
+    writeFileSync(
+      join(extDir, "ext-hidden", "SKILL.md"),
+      "---\nname: ext-hidden\ndescription: Hidden external skill\n---\nHidden ext body\n",
+      "utf-8",
+    );
+
+    const registry = new KnowledgeRegistry(repoDir, {
+      externalSkillDirs: [extDir],
+      includeDefaultExternalSkills: false,
+    });
+    await registry.init();
+
+    // Global skill not in pack -> should remain hidden for restricted bot
+    mkdirSync(join(repoDir, "global", "skills", "global-hidden"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "global", "skills", "global-hidden", "SKILL.md"),
+      "---\nname: global-hidden\ndescription: Hidden global skill\n---\nHidden global body\n",
+      "utf-8",
+    );
+    registry.writeSkillPack("minimal-pack", ["ext-allowed"]);
+
+    // Bot-private skill NOT listed in enabledSkills or skillPacks -> MUST still be visible!
+    registry.ensureBotKnowledgeDir("qa-bot", { soulMd: "# QA Bot\n" });
+    mkdirSync(join(repoDir, "bots", "qa-bot", "skills", "bot-private-playbook"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "bots", "qa-bot", "skills", "bot-private-playbook", "SKILL.md"),
+      "---\nname: bot-private-playbook\ndescription: Bot-owned private skill\n---\nPrivate playbook body\n",
+      "utf-8",
+    );
+
+    const target = {
+      slug: "qa-bot",
+      enabledSkills: [],
+      skillPacks: ["minimal-pack"],
+    };
+
+    const indexed = registry.listSkillIndex(target);
+    expect(indexed.map((s) => s.name)).toEqual(["bot-private-playbook", "ext-allowed"]);
+    expect(indexed.find((s) => s.name === "bot-private-playbook")?.source).toBe("bot");
+    expect(registry.hasBotPrivateSkill("bot-private-playbook", target)).toBe(true);
+    expect(registry.hasBotPrivateSkill("global-hidden", target)).toBe(false);
+    expect(registry.hasBotPrivateSkill("ext-allowed", target)).toBe(false);
+  });
+
+  it("extracts declarative inline L2 invariant guards with backward compatibility, bot override, ReDoS protection, and non-blocking Doctor warnings", async () => {
+    const plainMd = [
+      "# INVARIANTS",
+      "",
+      "- [plain-rule] (verified_at: 2026-12-28) Always write concise commit messages.",
+    ].join("\n");
+    const parsedPlain = parseAndValidateInvariants(plainMd);
+    expect(parsedPlain.entries).toHaveLength(1);
+    const plainGuards = extractInvariantGuards(parsedPlain.entries);
+    expect(plainGuards.guards).toEqual([]);
+    expect(plainGuards.warnings).toEqual([]);
+
+    const guardedMd = [
+      "# INVARIANTS",
+      "",
+      "- [global-git-hygiene] (verified_at: 2026-12-28) Never bypass git hooks. [guard:deny:cmd=--no-verify]",
+      "- [global-protected-cfg] (verified_at: 2026-12-28) Always confirm before editing /etc/ configs. [guard:escalate_l2:path=/etc/]",
+      String.raw`- [global-no-force-push] (verified_at: 2026-12-28) Never force push. [guard:deny:cmd_regex=git\s+push\s+.*(--force|-[a-z]*f)\b]`,
+      "- [multi-guard] (verified_at: 2026-12-28) Guard env flags. [guard:deny:cmd=--env=prod] [guard:escalate_l2:path=infra/prod/]",
+    ].join("\n");
+    const parsedGuarded = parseAndValidateInvariants(guardedMd);
+    expect(parsedGuarded.entries).toHaveLength(4);
+
+    const extracted = extractInvariantGuards(parsedGuarded.entries);
+    expect(extracted.warnings).toEqual([]);
+    expect(extracted.guards).toEqual([
+      {
+        invariantId: "global-git-hygiene",
+        rule: "Never bypass git hooks.",
+        action: "deny",
+        matchKind: "cmd",
+        pattern: "--no-verify",
+      },
+      {
+        invariantId: "global-protected-cfg",
+        rule: "Always confirm before editing /etc/ configs.",
+        action: "escalate_l2",
+        matchKind: "path",
+        pattern: "/etc/",
+      },
+      {
+        invariantId: "global-no-force-push",
+        rule: "Never force push.",
+        action: "deny",
+        matchKind: "cmd_regex",
+        pattern: String.raw`git\s+push\s+.*(--force|-[a-z]*f)\b`,
+      },
+      {
+        invariantId: "multi-guard",
+        rule: "Guard env flags.",
+        action: "deny",
+        matchKind: "cmd",
+        pattern: "--env=prod",
+      },
+      {
+        invariantId: "multi-guard",
+        rule: "Guard env flags.",
+        action: "escalate_l2",
+        matchKind: "path",
+        pattern: "infra/prod/",
+      },
+    ]);
+
+    expect(
+      formatInvariantGuardTag({ action: "deny", matchKind: "cmd", pattern: "--no-verify" }),
+    ).toBe("[guard:deny:cmd=--no-verify]");
+
+    // ReDoS / length / invalid regex checks
+    expect(validateInvariantGuardRegex(String.raw`git\s+push\s+.*(--force|-f)\b`).ok).toBe(true);
+    expect(validateInvariantGuardRegex("(a+)+").ok).toBe(false);
+    expect(validateInvariantGuardRegex("([a-z]+)*").ok).toBe(false);
+    expect(validateInvariantGuardRegex("((foo+))+").ok).toBe(false);
+    expect(validateInvariantGuardRegex("a++").ok).toBe(false);
+    expect(validateInvariantGuardRegex("(foo)\\1").ok).toBe(false);
+    expect(validateInvariantGuardRegex("[unclosed").ok).toBe(false);
+    expect(validateInvariantGuardRegex("x".repeat(257)).ok).toBe(false);
+
+    // Malformed guard tags NEVER crash parseAndValidateInvariants or extractInvariantGuards
+    const malformedMd = [
+      "# INVARIANTS",
+      "",
+      "- [bad-action] (verified_at: 2026-12-28) Bad action. [guard:block:cmd=rm]",
+      "- [bad-kind] (verified_at: 2026-12-28) Bad kind. [guard:deny:glob=*.env]",
+      "- [empty-pat] (verified_at: 2026-12-28) Empty pat. [guard:deny:cmd=]",
+      "- [redos-pat] (verified_at: 2026-12-28) Unsafe regex. [guard:deny:cmd_regex=(a+)+$]",
+      "- [unclosed-tag] (verified_at: 2026-12-28) Unclosed. [guard:deny:cmd=--no-verify",
+      "- [valid-survivor] (verified_at: 2026-12-28) Still works. [guard:deny:cmd=--no-verify]",
+    ].join("\n");
+    const parsedMalformed = parseAndValidateInvariants(malformedMd);
+    expect(parsedMalformed.entries).toHaveLength(6);
+    const extractedMalformed = extractInvariantGuards(parsedMalformed.entries, { scope: "global" });
+    expect(extractedMalformed.guards).toHaveLength(1);
+    expect(extractedMalformed.guards[0]?.invariantId).toBe("valid-survivor");
+    expect(extractedMalformed.warnings).toHaveLength(5);
+
+    // KnowledgeRegistry.readInvariantGuards(target): bot overrides global by invariantId + diagnose() surfaces warnings
+    const repoDir = makeRepoDir("nous-inv-guards");
+    const registry = new KnowledgeRegistry(repoDir, { includeDefaultExternalSkills: false });
+    await registry.init({
+      invariantsMd: [
+        "# INVARIANTS",
+        "",
+        "- [shared-hook] (verified_at: 2026-12-28) Never skip hooks. [guard:deny:cmd=--no-verify]",
+        "- [global-etc] (verified_at: 2026-12-28) Confirm /etc edits. [guard:escalate_l2:path=/etc/]",
+        "- [global-bad] (verified_at: 2026-12-28) Broken tag. [guard:invalid:cmd=foo]",
+      ].join("\n") + "\n",
+    });
+
+    registry.ensureBotKnowledgeDir("dev-bot", {
+      invariantsMd: [
+        "# INVARIANTS",
+        "",
+        "- [shared-hook] (verified_at: 2026-12-28) Escalate hook skip for dev-bot. [guard:escalate_l2:cmd=--no-verify]",
+        "- [bot-prod] (verified_at: 2026-12-28) Never deploy to prod. [guard:deny:cmd=deploy --prod]",
+      ].join("\n") + "\n",
+    });
+
+    const globalGuards = registry.readInvariantGuards();
+    expect(globalGuards.map((g) => `${g.invariantId}:${g.action}:${g.pattern}`)).toEqual([
+      "shared-hook:deny:--no-verify",
+      "global-etc:escalate_l2:/etc/",
+    ]);
+
+    const botGuards = registry.readInvariantGuards({ slug: "dev-bot" });
+    expect(botGuards.map((g) => `${g.invariantId}:${g.action}:${g.pattern}`)).toEqual([
+      "shared-hook:escalate_l2:--no-verify",
+      "global-etc:escalate_l2:/etc/",
+      "bot-prod:deny:deploy --prod",
+    ]);
+
+    const diag = registry.diagnose({ now: new Date("2026-12-28T00:00:00Z") });
+    expect(diag.malformedInvariantGuards).toEqual([
+      expect.objectContaining({
+        scope: "global",
+        invariantId: "global-bad",
+        rawTag: "[guard:invalid:cmd=foo]",
+      }),
+    ]);
+    expect(diag.warnings.some((w) => w.includes("global-bad"))).toBe(true);
   });
 });

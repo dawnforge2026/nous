@@ -19,7 +19,9 @@ import {
   SKILL_SLUG_REGEX,
   type EffortLevel,
   type InvariantEntry,
+  type InvariantGuardRule,
   type InvariantsBudget,
+  type KnowledgeCombinedInvariantsWarning,
   type KnowledgeCommitDiff,
   type KnowledgeCommitSummary,
   type KnowledgeDiagnosticsResponse,
@@ -31,11 +33,17 @@ import {
   type KnowledgeFileWriteResult,
   type KnowledgeHistoryEntry,
   type KnowledgeInvalidSkillDiagnostic,
+  type KnowledgeMalformedGuardDiagnostic,
+  type KnowledgeMemoryDiagnostics,
   type KnowledgeRevertResult,
   type KnowledgeShadowedSkillDiagnostic,
   type KnowledgeStaleInvariantDiagnostic,
   type KnowledgeTreeResponse,
   type KnowledgeVerifyInvariantResult,
+  type MemoryCardDetail,
+  type MemoryCardRecord,
+  type MemoryQuotasConfig,
+  type MemoryQuotasSnapshot,
   type PermissionLevel,
   type PromptTemplate,
   type PromptTemplateScope,
@@ -44,11 +52,13 @@ import {
   type SkillIndexEntry,
 } from "@nous/protocol";
 import {
+  extractInvariantGuards,
   MAX_INVARIANTS_BYTES,
   MAX_INVARIANTS_COUNT,
   mergeInvariantLayers,
   mergeInvariantSnippet,
   parseAndValidateInvariants,
+  type ExtractedInvariantGuards,
 } from "./invariants.js";
 import { assertNoSecrets, KnowledgeGuardError, redactSecrets } from "./secret-guard.js";
 import {
@@ -76,6 +86,16 @@ import {
   parsePromptTemplateMarkdown,
   serializePromptTemplateMarkdown,
 } from "./templates.js";
+import {
+  MemoryStore,
+  toProjectSlug,
+  type MemoryCardDeleteParams,
+  type MemoryCardListFilter,
+  type MemoryCardLocation,
+  type MemoryCardUpsertParams,
+  type MemoryDeleteResult,
+  type MemoryUpsertResult,
+} from "./memory-store.js";
 
 const GIT_NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
 
@@ -165,6 +185,9 @@ export interface BotKnowledgeTarget {
   homeDir?: string;
   enabledSkills?: string[];
   skillPacks?: string[];
+  projectId?: string;
+  projectSlug?: string;
+  projectName?: string;
 }
 
 export interface ParsedBotBlueprint {
@@ -217,12 +240,28 @@ export interface ContextBudgetDiagnostic {
   invariantCount: number;
 }
 
+export interface CombinedInvariantsBudgetWarning extends KnowledgeCombinedInvariantsWarning {
+  entryCount: number;
+  maxEntries: number;
+  message: string;
+}
+
 export interface KnowledgeDiagnosticReport {
   invalidSkills: InvalidSkillDiagnostic[];
   shadowedSkills: ShadowedSkillDiagnostic[];
   staleInvariants: StaleInvariantDiagnostic[];
   contextBudget: ContextBudgetDiagnostic;
+  combinedInvariantsWarnings: KnowledgeCombinedInvariantsWarning[];
+  invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[];
+  malformedInvariantGuards: KnowledgeMalformedGuardDiagnostic[];
 }
+
+export type KnowledgeRepoDiagnosticReport = KnowledgeDiagnosticsResult & {
+  warnings: string[];
+  combinedInvariantsWarnings: KnowledgeCombinedInvariantsWarning[];
+  invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[];
+  malformedInvariantGuards: KnowledgeMalformedGuardDiagnostic[];
+};
 
 export interface KnowledgeDiagnoseOptions {
   staleInvariantDays?: number;
@@ -235,6 +274,7 @@ export interface CompiledKnowledgeContext {
   invariantsMd: string;
   invariants: InvariantEntry[];
   skillIndex: SkillIndexEntry[];
+  memoryIndex?: MemoryCardRecord[];
   systemPromptSection: string;
   byteSize: number;
   truncated: boolean;
@@ -250,6 +290,10 @@ export interface KnowledgeRegistryOptions {
   defaultExternalSkillsDir?: string;
   /** Soft byte budget for `compileTurnContext().systemPromptSection` (default 32 KB). */
   maxTurnContextBytes?: number;
+  /** Optional L4 bounded memory quotas override. */
+  memoryQuotas?: Partial<MemoryQuotasConfig>;
+  /** Enable L4 active memory index injection into `compileTurnContext` (default true). */
+  memoryEnabled?: boolean;
 }
 
 const SAFE_BOT_SLUG_RE = SKILL_SLUG_REGEX;
@@ -361,10 +405,12 @@ export function parseBotBlueprintDraft(draft: SkillDraft): ParsedBotBlueprint {
  */
 export class KnowledgeRegistry {
   public readonly rootDir: string;
+  public readonly memory: MemoryStore;
   private readonly externalSkillDirs: string[];
   private readonly includeDefaultExternalSkills: boolean;
   private readonly defaultExternalSkillsDir?: string;
   private readonly maxTurnContextBytes: number;
+  private readonly memoryEnabled: boolean;
 
   constructor(rootDir: string, opts: KnowledgeRegistryOptions = {}) {
     this.rootDir = resolve(rootDir);
@@ -377,6 +423,62 @@ export class KnowledgeRegistry {
       1024,
       opts.maxTurnContextBytes ?? DEFAULT_TURN_CONTEXT_SOFT_CAP_BYTES,
     );
+    this.memoryEnabled = opts.memoryEnabled ?? true;
+    this.memory = new MemoryStore(this.rootDir, {
+      quotas: opts.memoryQuotas,
+    });
+  }
+
+  public listMemoryCards(filter?: MemoryCardListFilter): MemoryCardDetail[] {
+    return this.memory.listCards(filter);
+  }
+
+  public readMemoryCard(
+    loc: MemoryCardLocation,
+    opts?: { now?: Date; staleDays?: number },
+  ): MemoryCardDetail | null {
+    return this.memory.readCard(loc, opts);
+  }
+
+  public upsertMemoryCard(params: MemoryCardUpsertParams): Promise<MemoryUpsertResult> {
+    return this.memory.upsertCard(params);
+  }
+
+  public deleteMemoryCard(params: MemoryCardDeleteParams): Promise<MemoryDeleteResult> {
+    return this.memory.deleteCard(params);
+  }
+
+  public getMemoryQuotas(): MemoryQuotasSnapshot {
+    return this.memory.getQuotas();
+  }
+
+  public diagnoseMemory(opts?: {
+    now?: Date;
+    staleDays?: number;
+    quotaWarningRatio?: number;
+  }): KnowledgeMemoryDiagnostics {
+    return this.memory.diagnose(opts);
+  }
+
+  private resolveTargetMemorySlugs(target?: BotKnowledgeTarget): {
+    botSlug: string | null;
+    projectSlug: string | null;
+  } {
+    const botSlug = target?.slug
+      ? assertSafeBotSlug(target.slug)
+      : target?.name
+        ? toBotSlug(target.name)
+        : target?.botId
+          ? toBotSlug(target.botId)
+          : null;
+    const projectSlug = target?.projectSlug?.trim()
+      ? target.projectSlug.trim()
+      : target?.projectName?.trim()
+        ? toProjectSlug(target.projectName)
+        : target?.projectId?.trim()
+          ? toProjectSlug(target.projectId)
+          : null;
+    return { botSlug, projectSlug };
   }
 
   /**
@@ -809,6 +911,25 @@ export class KnowledgeRegistry {
   }
 
   /**
+   * Compiles merged `global + bot` declarative L2 invariant guard rules (with Bot entries
+   * overriding Global entries by `invariantId`). Malformed guard tags are non-blocking and
+   * silently ignored here (surfaced in `diagnose()` / `readInvariantGuardsWithDiagnostics()`).
+   */
+  public readInvariantGuards(target?: BotKnowledgeTarget): InvariantGuardRule[] {
+    return this.readInvariantGuardsWithDiagnostics(target).guards;
+  }
+
+  public readInvariantGuardsWithDiagnostics(target?: BotKnowledgeTarget): ExtractedInvariantGuards {
+    const botSlug = target
+      ? target.slug ??
+        (target.name ? toBotSlug(target.name) : target.botId ? toBotSlug(target.botId) : null)
+      : null;
+    const scope = botSlug ? `bot:${botSlug}` : "global";
+    const { entries } = this.readInvariants(target);
+    return extractInvariantGuards(entries, { scope });
+  }
+
+  /**
    * Lists available skills with strict layering (`Bot Private > Global Managed > External Read-Only`)
    * and optional per-Bot allowlist filtering (`skillPacks` + `enabledSkills`, supporting `"*"`).
    */
@@ -861,7 +982,22 @@ export class KnowledgeRegistry {
       }
     }
 
-    return all.filter((entry) => allowed.has(entry.name));
+    // Bot-private skills under bots/<slug>/skills/ are ALWAYS visible to their owning Bot
+    return all.filter((entry) => entry.source === "bot" || allowed.has(entry.name));
+  }
+
+  /**
+   * Returns true when `skillName` exists in the target Bot's private `skills/` directory.
+   */
+  public hasBotPrivateSkill(skillName: string, target?: BotKnowledgeTarget): boolean {
+    const cleanName = skillName.trim();
+    if (!target || !cleanName) return false;
+    for (const dir of this.resolveBotDirs(target)) {
+      if (loadSkillFromDir(join(dir, "skills"), cleanName, "bot")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -976,7 +1112,18 @@ export class KnowledgeRegistry {
       }
     }
 
-    const systemPromptSection = `${headerBlock}\n${bodyLines.join("\n")}`;
+    let systemPromptSection = `${headerBlock}\n${bodyLines.join("\n")}`;
+
+    let memoryIndex: MemoryCardRecord[] | undefined;
+    if (this.memoryEnabled) {
+      const memSlugs = this.resolveTargetMemorySlugs(target);
+      const l4 = this.memory.compileL4IndexSection(memSlugs);
+      if (l4.section) {
+        systemPromptSection = `${systemPromptSection}\n\n${l4.section}`;
+        memoryIndex = l4.cards;
+      }
+    }
+
     const byteSize = Buffer.byteLength(systemPromptSection, "utf-8");
     if (byteSize > maxBytes && !truncated) {
       warnings.push(
@@ -989,10 +1136,40 @@ export class KnowledgeRegistry {
       invariantsMd,
       invariants,
       skillIndex,
+      ...(memoryIndex ? { memoryIndex } : {}),
       systemPromptSection,
       byteSize,
       truncated,
       warnings,
+    };
+  }
+
+  private buildCombinedInvariantsWarning(
+    scope: string,
+    mergedMarkdown: string,
+    entryCount: number,
+  ): CombinedInvariantsBudgetWarning | null {
+    const byteSize = Buffer.byteLength(mergedMarkdown, "utf-8");
+    const overBytes = byteSize > MAX_INVARIANTS_BYTES;
+    const overCount = entryCount > MAX_INVARIANTS_COUNT;
+    if (!overBytes && !overCount) return null;
+
+    const reasons: string[] = [];
+    if (overBytes) {
+      reasons.push(`${byteSize} bytes > ${MAX_INVARIANTS_BYTES}-byte soft budget`);
+    }
+    if (overCount) {
+      reasons.push(`${entryCount} entries > ${MAX_INVARIANTS_COUNT}-entry soft budget`);
+    }
+    return {
+      scope,
+      byteSize,
+      maxBytes: MAX_INVARIANTS_BYTES,
+      count: entryCount,
+      maxCount: MAX_INVARIANTS_COUNT,
+      entryCount,
+      maxEntries: MAX_INVARIANTS_COUNT,
+      message: `Combined global + bot INVARIANTS.md for ${scope} exceeds soft budget (${reasons.join("; ")}).`,
     };
   }
 
@@ -1002,8 +1179,9 @@ export class KnowledgeRegistry {
    * - `shadowedSkills`: lower-precedence skills shadowed by higher-precedence layers (`bot > global > external`)
    * - `staleInvariants`: invariants whose `verified_at` is older than `staleInvariantDays` (default 90)
    * - `contextBudget`: compiled L1+L2+L3 turn context size, ratio, truncation state, and warnings
+   * - `invariantsBudgetWarnings`: non-blocking warnings when merged global + bot INVARIANTS exceed soft caps
    */
-  public diagnose(opts?: { staleInvariantDays?: number; now?: Date }): KnowledgeDiagnosticsResult;
+  public diagnose(opts?: { staleInvariantDays?: number; now?: Date }): KnowledgeRepoDiagnosticReport;
   public diagnose(
     target: BotKnowledgeTarget | undefined,
     opts: KnowledgeDiagnoseOptions,
@@ -1011,7 +1189,7 @@ export class KnowledgeRegistry {
   public diagnose(
     arg1?: BotKnowledgeTarget | { staleInvariantDays?: number; now?: Date },
     arg2?: KnowledgeDiagnoseOptions,
-  ): KnowledgeDiagnosticsResult | KnowledgeDiagnosticReport {
+  ): KnowledgeRepoDiagnosticReport | KnowledgeDiagnosticReport {
     if (
       arg2 !== undefined ||
       (arg1 !== undefined && ("slug" in arg1 || "name" in arg1 || "botId" in arg1))
@@ -1091,12 +1269,31 @@ export class KnowledgeRegistry {
     }
 
     const maxBytes = Math.max(1024, opts.maxBytes ?? this.maxTurnContextBytes);
+    const warnings = [...compiled.warnings];
+    const scopeLabel = botSlug ? `bot:${botSlug}` : "global";
+    const guardExtract = extractInvariantGuards(compiled.invariants, { scope: scopeLabel });
+    for (const gw of guardExtract.warnings) {
+      warnings.push(
+        `Malformed invariant guard in ${gw.scope} [${gw.invariantId}]: ${gw.reason} (${redactSecrets(gw.rawTag)})`,
+      );
+    }
+    const combinedInvWarning = this.buildCombinedInvariantsWarning(
+      scopeLabel,
+      compiled.invariantsMd,
+      compiled.invariants.length,
+    );
+    const invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[] = [];
+    if (combinedInvWarning) {
+      invariantsBudgetWarnings.push(combinedInvWarning);
+      warnings.push(combinedInvWarning.message);
+    }
+
     const contextBudget: ContextBudgetDiagnostic = {
       byteSize: compiled.byteSize,
       maxBytes,
       utilizationRatio: Math.round((compiled.byteSize / maxBytes) * 1000) / 1000,
       truncated: compiled.truncated,
-      warnings: compiled.warnings,
+      warnings,
       skillCount: compiled.skillIndex.length,
       invariantCount: compiled.invariants.length,
     };
@@ -1106,6 +1303,18 @@ export class KnowledgeRegistry {
       shadowedSkills,
       staleInvariants,
       contextBudget,
+      combinedInvariantsWarnings: invariantsBudgetWarnings.map(
+        ({ scope, byteSize: bytes, maxBytes: mb, count, maxCount, message }) => ({
+          scope,
+          byteSize: bytes,
+          maxBytes: mb,
+          count,
+          maxCount,
+          message,
+        }),
+      ),
+      invariantsBudgetWarnings,
+      malformedInvariantGuards: guardExtract.warnings,
     };
   }
 
@@ -1145,6 +1354,46 @@ export class KnowledgeRegistry {
         description: inv.rule,
         body: inv.rule,
       });
+    }
+
+    if (this.memoryEnabled) {
+      const memSlugs = this.resolveTargetMemorySlugs(target);
+      const memoryCards: MemoryCardDetail[] = [];
+      if (memSlugs.botSlug) {
+        memoryCards.push(
+          ...this.memory.listCards({
+            scope: "bot",
+            botSlug: memSlugs.botSlug,
+            includeExpired: false,
+          }),
+        );
+      }
+      if (memSlugs.projectSlug) {
+        memoryCards.push(
+          ...this.memory.listCards({
+            scope: "project",
+            projectSlug: memSlugs.projectSlug,
+            includeExpired: false,
+          }),
+        );
+      }
+      memoryCards.push(
+        ...this.memory.listCards({
+          scope: "global",
+          includeExpired: false,
+        }),
+      );
+      for (const card of memoryCards) {
+        docs.push({
+          kind: "memory",
+          name: `${card.category}/${card.key}`,
+          source: card.scope,
+          path: card.relativePath,
+          description: card.summary,
+          headings: card.content ? extractMarkdownHeadings(card.content) : [],
+          body: card.content,
+        });
+      }
     }
 
     return runBilingualKnowledgeSearch(query, docs, opts);
@@ -1477,7 +1726,7 @@ export class KnowledgeRegistry {
    * Scans global + all bots' SOUL.md, INVARIANTS.md, and skills/SKILL.md to diagnose
    * malformed skills, shadowed skills across scopes, and stale invariants (> staleInvariantDays).
    */
-  private diagnoseRepo(opts: { staleInvariantDays?: number; now?: Date } = {}): KnowledgeDiagnosticsResult {
+  private diagnoseRepo(opts: { staleInvariantDays?: number; now?: Date } = {}): KnowledgeRepoDiagnosticReport {
     const staleInvariantDays = Math.max(1, Math.floor(opts.staleInvariantDays ?? 90));
     const nowDate = opts.now ?? new Date();
     const nowUtcDayMs = Date.UTC(
@@ -1489,6 +1738,9 @@ export class KnowledgeRegistry {
     const invalidSkills: KnowledgeInvalidSkillDiagnostic[] = [];
     const shadowedSkills: KnowledgeShadowedSkillDiagnostic[] = [];
     const staleInvariants: KnowledgeStaleInvariantDiagnostic[] = [];
+    const invariantsBudgetWarnings: CombinedInvariantsBudgetWarning[] = [];
+    const malformedInvariantGuards: KnowledgeMalformedGuardDiagnostic[] = [];
+    const warnings: string[] = [];
     let totalSkills = 0;
     let totalInvariants = 0;
 
@@ -1502,14 +1754,15 @@ export class KnowledgeRegistry {
       }
     };
 
-    const scanInvariantsFile = (absPath: string, relPath: string, scope: string) => {
+    const scanInvariantsFile = (absPath: string, relPath: string, scope: string): InvariantEntry[] => {
+      const entries: InvariantEntry[] = [];
       const st = this.statContainedFile(absPath, relPath);
-      if (!st) return;
+      if (!st) return entries;
       let raw: string;
       try {
         raw = readFileSync(absPath, "utf-8");
       } catch {
-        return;
+        return entries;
       }
       for (const rawLine of raw.split(/\r?\n/)) {
         const match = INVARIANT_VERIFY_LINE_RE.exec(rawLine.trim());
@@ -1517,6 +1770,7 @@ export class KnowledgeRegistry {
         const id = match[2]!;
         const verifiedAt = match[4]!;
         const text = match[6]!.trim();
+        entries.push({ id, verifiedAt, rule: text });
         const verifiedMs = parseIsoUtcDayMs(verifiedAt);
         totalInvariants += 1;
         if (verifiedMs === null) continue;
@@ -1531,6 +1785,20 @@ export class KnowledgeRegistry {
           });
         }
       }
+      const extractedGuards = extractInvariantGuards(entries, { scope });
+      for (const gw of extractedGuards.warnings) {
+        const redactedWarn: KnowledgeMalformedGuardDiagnostic = {
+          scope: gw.scope,
+          invariantId: gw.invariantId,
+          rawTag: redactSecrets(gw.rawTag),
+          reason: redactSecrets(gw.reason),
+        };
+        malformedInvariantGuards.push(redactedWarn);
+        warnings.push(
+          `Malformed invariant guard in ${redactedWarn.scope} [${redactedWarn.invariantId}]: ${redactedWarn.reason} (${redactedWarn.rawTag})`,
+        );
+      }
+      return entries;
     };
 
     const scanSkillsDir = (skillsDir: string, relPrefix: string, scope: string): Set<string> => {
@@ -1599,7 +1867,7 @@ export class KnowledgeRegistry {
     const globalInvRel = globalInvAbs.endsWith(join("global", "INVARIANTS.md"))
       ? "global/INVARIANTS.md"
       : "INVARIANTS.md";
-    scanInvariantsFile(globalInvAbs, globalInvRel, "global");
+    const globalInvEntries = scanInvariantsFile(globalInvAbs, globalInvRel, "global");
 
     // Track explicitly configured external skills for shadowing checks
     const explicitExternalNames = new Set<string>();
@@ -1659,7 +1927,23 @@ export class KnowledgeRegistry {
 
         const botScope = `bot:${ent.name}`;
         scanSoulFile(join(botDirAbs, "SOUL.md"), `${botDirRel}/SOUL.md`);
-        scanInvariantsFile(join(botDirAbs, "INVARIANTS.md"), `${botDirRel}/INVARIANTS.md`, botScope);
+        const botInvEntries = scanInvariantsFile(
+          join(botDirAbs, "INVARIANTS.md"),
+          `${botDirRel}/INVARIANTS.md`,
+          botScope,
+        );
+        if (botInvEntries.length > 0) {
+          const mergedInv = mergeInvariantLayers(globalInvEntries, botInvEntries);
+          const combinedWarn = this.buildCombinedInvariantsWarning(
+            botScope,
+            mergedInv.markdown,
+            mergedInv.entries.length,
+          );
+          if (combinedWarn) {
+            invariantsBudgetWarnings.push(combinedWarn);
+            warnings.push(combinedWarn.message);
+          }
+        }
         const botSkillNames = scanSkillsDir(
           join(botDirAbs, "skills"),
           `${botDirRel}/skills`,
@@ -1686,6 +1970,7 @@ export class KnowledgeRegistry {
     const healthy =
       invalidSkills.length === 0 && shadowedSkills.length === 0 && staleInvariants.length === 0;
     const checkedAt = nowDate.getTime();
+    const memoryDiagnostics = this.memory.diagnose({ now: nowDate });
 
     return {
       invalidSkills,
@@ -1703,6 +1988,20 @@ export class KnowledgeRegistry {
         shadowedSkillsCount: shadowedSkills.length,
         staleInvariantsCount: staleInvariants.length,
       },
+      warnings,
+      combinedInvariantsWarnings: invariantsBudgetWarnings.map(
+        ({ scope, byteSize, maxBytes, count, maxCount, message }) => ({
+          scope,
+          byteSize,
+          maxBytes,
+          count,
+          maxCount,
+          message,
+        }),
+      ),
+      invariantsBudgetWarnings,
+      malformedInvariantGuards,
+      memoryDiagnostics,
     };
   }
 

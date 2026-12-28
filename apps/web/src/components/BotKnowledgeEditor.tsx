@@ -15,6 +15,7 @@ import { toast } from "sonner";
 import {
   AlertTriangle,
   BookMarked,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -50,6 +51,7 @@ import "../styles/views-v2.css";
 import { useConfirm } from "./ConfirmDialog.js";
 import { KnowledgeHistoryAndDoctorPanel } from "./KnowledgeHistoryAndDoctorPanel.js";
 import { MarkdownRenderer } from "./MarkdownRenderer.js";
+import { MemoryCardsPanel, type MemoryCardFocusTarget } from "./MemoryCardsPanel.js";
 
 export const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -77,6 +79,7 @@ export interface BotKnowledgeEditorProps {
 }
 
 type ViewMode = "edit" | "split" | "preview";
+type KnowledgeWorkspaceMode = "files" | "memory" | "history";
 
 const cmBaseTheme = EditorView.theme({
   "&": {
@@ -379,7 +382,9 @@ export function BotKnowledgeEditor({
   const [extSkillsExpanded, setExtSkillsExpanded] = useState(false);
   const [compiledSkillNames, setCompiledSkillNames] = useState<Set<string> | null>(null);
   const [commitsExpanded, setCommitsExpanded] = useState(false);
-  const [historyDoctorOpen, setHistoryDoctorOpen] = useState(false);
+  const [workspaceMode, setWorkspaceMode] = useState<KnowledgeWorkspaceMode>("files");
+  const [memoryDirty, setMemoryDirty] = useState(false);
+  const [memoryFocusCard, setMemoryFocusCard] = useState<MemoryCardFocusTarget | null>(null);
 
   // Create Skill modal state
   const [newSkillOpen, setNewSkillOpen] = useState(false);
@@ -394,14 +399,15 @@ export function BotKnowledgeEditor({
   const isGlobalMode = !activeBotId;
   const isReadOnly = Boolean(fileMeta && (!fileMeta.editable || fileMeta.scope === "external"));
   const isDirty = !loadingFile && Boolean(fileMeta) && !isReadOnly && content !== savedContent;
+  const hasUnsavedChanges = isDirty || memoryDirty;
   const selectedPathRef = useRef(selectedPath);
   selectedPathRef.current = selectedPath;
   const isEditingGlobalFile = fileMeta?.scope === "global";
 
   // Notify parent views (BotHubView / SettingsView / App) whenever unsaved-edits state changes
   useEffect(() => {
-    onDirtyChangeRef.current?.(isDirty);
-  }, [isDirty]);
+    onDirtyChangeRef.current?.(hasUnsavedChanges);
+  }, [hasUnsavedChanges]);
 
   useEffect(() => {
     return () => {
@@ -613,7 +619,7 @@ export function BotKnowledgeEditor({
         });
         if (!ok) return;
       }
-      setHistoryDoctorOpen(false);
+      setWorkspaceMode("files");
       setSelectedPath(nextPath);
     },
     [selectedPath, isDirty, confirm],
@@ -738,8 +744,9 @@ export function BotKnowledgeEditor({
     loadTree,
   ]);
 
-  // Cmd/Ctrl+S keyboard shortcut inside editor (strictly gated by canSave)
+  // Cmd/Ctrl+S keyboard shortcut inside file editor (strictly gated by workspaceMode === "files" and canSave)
   useEffect(() => {
+    if (workspaceMode !== "files") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
@@ -752,7 +759,7 @@ export function BotKnowledgeEditor({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [canSave, handleSave, loadingFile, fileMeta, isEditingGlobalFile, confirmGlobalChecked, isDirty]);
+  }, [workspaceMode, canSave, handleSave, loadingFile, fileMeta, isEditingGlobalFile, confirmGlobalChecked, isDirty]);
 
   const trimmedSkillSlug = newSkillName.trim();
   const skillSlugValid = SKILL_SLUG_RE.test(trimmedSkillSlug);
@@ -981,7 +988,7 @@ export function BotKnowledgeEditor({
       ref={rootRef}
       style={{
         display: "flex",
-        flexDirection: isNarrow ? "column" : "row",
+        flexDirection: "column",
         height: "100%",
         minHeight: 0,
         border: "1px solid var(--border-hairline)",
@@ -990,6 +997,114 @@ export function BotKnowledgeEditor({
         background: "var(--bg-surface)",
       }}
     >
+      {/* Top-Level Workspace Mode Switcher: Files · Memory · History & Doctor */}
+      <div
+        data-testid="knowledge-workspace-tabs"
+        style={{
+          padding: "7px 12px",
+          borderBottom: "1px solid var(--border-hairline)",
+          background: "var(--bg-sidebar)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+          flexShrink: 0,
+        }}
+      >
+        <div className="nous-segmented" role="tablist" aria-label="知识库工作区视图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === "files"}
+            data-active={workspaceMode === "files"}
+            data-testid="knowledge-mode-files"
+            className="nous-segmented-item"
+            onClick={() => setWorkspaceMode("files")}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+          >
+            <FileText size={12} />
+            <span>{isNarrow ? "文件" : "文件 (SOUL / Invariants / Skills)"}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === "memory"}
+            data-active={workspaceMode === "memory"}
+            data-testid="knowledge-mode-memory"
+            className="nous-segmented-item"
+            onClick={() => setWorkspaceMode("memory")}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+          >
+            <Brain size={12} />
+            <span>{isNarrow ? "现态记忆" : "现态记忆 (Memory)"}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={workspaceMode === "history"}
+            data-active={workspaceMode === "history"}
+            data-testid="knowledge-history-doctor-toggle"
+            className="nous-segmented-item"
+            onClick={() => setWorkspaceMode((m) => (m === "history" ? "files" : "history"))}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+            title="查看知识库 Git 版本历史、差异对比、安全回滚与新鲜度体检"
+          >
+            <History size={12} />
+            <span>版本历史与体检</span>
+          </button>
+        </div>
+
+        {onOpenPromptPreview && !isGlobalMode && (
+          <button
+            type="button"
+            className="ui-btn ui-btn-xs"
+            onClick={onOpenPromptPreview}
+            title="预览最终注入模型的编译后完整 System Prompt (L1 + L2 + L3)"
+          >
+            <FileCode2 size={12} />
+            <span>编译后 Prompt</span>
+          </button>
+        )}
+      </div>
+
+      {workspaceMode === "memory" ? (
+        <MemoryCardsPanel
+          hubUrl={hubUrl}
+          botId={activeBotId}
+          theme={theme}
+          initialFocusCard={memoryFocusCard}
+          onDirtyChange={setMemoryDirty}
+          onMutated={() => void loadTree({ silent: true })}
+        />
+      ) : workspaceMode === "history" ? (
+        <KnowledgeHistoryAndDoctorPanel
+          hubUrl={hubUrl}
+          theme={theme}
+          activeFilePath={selectedPath || undefined}
+          onMutated={() => {
+            void loadTree({ silent: true });
+            if (selectedPathRef.current) {
+              void loadFile(selectedPathRef.current);
+            }
+          }}
+          onNavigateToMemoryCard={(target) => {
+            setMemoryFocusCard(target);
+            setWorkspaceMode("memory");
+          }}
+          onNavigateToMemory={() => setWorkspaceMode("memory")}
+          onClose={() => setWorkspaceMode("files")}
+        />
+      ) : (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: isNarrow ? "column" : "row",
+            flex: 1,
+            minHeight: 0,
+            overflow: "hidden",
+          }}
+        >
       {/* Mobile / Narrow (<640px) Top File Picker Bar */}
       {isNarrow ? (
         <div
@@ -1291,29 +1406,6 @@ export function BotKnowledgeEditor({
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               type="button"
-              className={`ui-btn ui-btn-xs ${historyDoctorOpen ? "ui-btn-primary" : ""}`}
-              data-testid="knowledge-history-doctor-toggle"
-              onClick={() => setHistoryDoctorOpen((v) => !v)}
-              title="查看知识库 Git 版本历史、差异对比、安全回滚与新鲜度体检"
-            >
-              <History size={12} />
-              <span>版本历史与体检</span>
-            </button>
-
-            {onOpenPromptPreview && !isGlobalMode && (
-              <button
-                type="button"
-                className="ui-btn ui-btn-xs"
-                onClick={onOpenPromptPreview}
-                title="预览最终注入模型的编译后完整 System Prompt (L1 + L2 + L3)"
-              >
-                <FileCode2 size={12} />
-                <span>编译后 Prompt</span>
-              </button>
-            )}
-
-            <button
-              type="button"
               className={`ui-btn ui-btn-xs ${wrapLines ? "ui-btn-ok" : ""}`}
               onClick={() => setWrapLines((v) => !v)}
               title={wrapLines ? "关闭自动换行" : "开启自动换行"}
@@ -1478,95 +1570,80 @@ export function BotKnowledgeEditor({
           </div>
         )}
 
-        {/* Editor & Live Preview Area — or Knowledge Time-Machine & Doctor Panel */}
-        {historyDoctorOpen ? (
-          <KnowledgeHistoryAndDoctorPanel
-            hubUrl={hubUrl}
-            theme={theme}
-            activeFilePath={selectedPath || undefined}
-            onMutated={() => {
-              void loadTree({ silent: true });
-              if (selectedPathRef.current) {
-                void loadFile(selectedPathRef.current);
-              }
-            }}
-            onClose={() => setHistoryDoctorOpen(false)}
-          />
-        ) : (
-          <div
-            style={{
-              flex: 1,
-              minHeight: 0,
-              overflow: "hidden",
-              display: "flex",
-              position: "relative",
-            }}
-          >
-            {loadingFile ? (
-              <div style={{ padding: 20, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="nous-skeleton" style={{ height: 18, width: "42%" }} />
-                <div className="nous-skeleton" style={{ height: 14, width: "92%" }} />
-                <div className="nous-skeleton" style={{ height: 14, width: "86%" }} />
-                <div className="nous-skeleton" style={{ height: 14, width: "74%" }} />
-                <div className="nous-skeleton" style={{ height: 14, width: "88%" }} />
+        {/* Editor & Live Preview Area */}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflow: "hidden",
+            display: "flex",
+            position: "relative",
+          }}
+        >
+          {loadingFile ? (
+            <div style={{ padding: 20, width: "100%", display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="nous-skeleton" style={{ height: 18, width: "42%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "92%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "86%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "74%" }} />
+              <div className="nous-skeleton" style={{ height: 14, width: "88%" }} />
+            </div>
+          ) : (
+            <>
+              <div
+                className="nous-cm-wrap"
+                style={{
+                  display: effectiveViewMode === "preview" ? "none" : "block",
+                  flex: 1,
+                  minWidth: 0,
+                  height: "100%",
+                }}
+              >
+                <CodeMirror
+                  value={content}
+                  height="100%"
+                  extensions={cmExtensions}
+                  theme={theme === "dark" ? oneDark : cmLightTheme}
+                  readOnly={isReadOnly}
+                  editable={!isReadOnly}
+                  onChange={(val) => {
+                    if (!isReadOnly) setContent(val);
+                  }}
+                  basicSetup={{
+                    lineNumbers: true,
+                    foldGutter: true,
+                    highlightActiveLine: !isReadOnly,
+                    syntaxHighlighting: theme === "dark",
+                  }}
+                />
               </div>
-            ) : (
-              <>
+
+              {(effectiveViewMode === "preview" || effectiveViewMode === "split") && (
                 <div
-                  className="nous-cm-wrap"
                   style={{
-                    display: effectiveViewMode === "preview" ? "none" : "block",
                     flex: 1,
                     minWidth: 0,
                     height: "100%",
+                    overflowY: "auto",
+                    padding: 18,
+                    borderLeft:
+                      effectiveViewMode === "split" ? "1px solid var(--border-hairline)" : undefined,
+                    background: "var(--bg-canvas)",
                   }}
                 >
-                  <CodeMirror
-                    value={content}
-                    height="100%"
-                    extensions={cmExtensions}
-                    theme={theme === "dark" ? oneDark : cmLightTheme}
-                    readOnly={isReadOnly}
-                    editable={!isReadOnly}
-                    onChange={(val) => {
-                      if (!isReadOnly) setContent(val);
-                    }}
-                    basicSetup={{
-                      lineNumbers: true,
-                      foldGutter: true,
-                      highlightActiveLine: !isReadOnly,
-                      syntaxHighlighting: theme === "dark",
-                    }}
+                  <MarkdownRenderer
+                    content={content || "_暂无内容_"}
+                    eventId={`preview_${selectedPath}`}
+                    theme={theme}
                   />
                 </div>
-
-                {(effectiveViewMode === "preview" || effectiveViewMode === "split") && (
-                  <div
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      height: "100%",
-                      overflowY: "auto",
-                      padding: 18,
-                      borderLeft:
-                        effectiveViewMode === "split" ? "1px solid var(--border-hairline)" : undefined,
-                      background: "var(--bg-canvas)",
-                    }}
-                  >
-                    <MarkdownRenderer
-                      content={content || "_暂无内容_"}
-                      eventId={`preview_${selectedPath}`}
-                      theme={theme}
-                    />
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        )}
+              )}
+            </>
+          )}
+        </div>
 
         {/* Default-Collapsed Single-Line Git Commit History Footer — maximizes CodeMirror vertical height (PR-C-5) */}
-        {!isReadOnly && !historyDoctorOpen && (
+        {!isReadOnly && (
           <div
             style={{
               borderTop: "1px solid var(--border-hairline)",
@@ -1713,6 +1790,8 @@ export function BotKnowledgeEditor({
           </div>
         )}
       </div>
+        </div>
+      )}
 
       {/* Create Skill Modal (accessible from top toolbar on both desktop and mobile) */}
       <Dialog.Root

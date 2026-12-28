@@ -1,9 +1,9 @@
 import type { SkillLayerSource } from "./skills-loader.js";
 
 export interface KnowledgeSearchDocument {
-  kind: "skill" | "invariant";
+  kind: "skill" | "invariant" | "memory";
   name: string;
-  source?: SkillLayerSource | "global" | "bot";
+  source?: SkillLayerSource | "global" | "bot" | "project";
   path?: string;
   description?: string;
   headings?: string[];
@@ -12,10 +12,10 @@ export interface KnowledgeSearchDocument {
 }
 
 export interface KnowledgeSearchHit {
-  kind: "skill" | "invariant";
+  kind: "skill" | "invariant" | "memory";
   name: string;
   score: number;
-  source?: SkillLayerSource | "global" | "bot";
+  source?: SkillLayerSource | "global" | "bot" | "project";
   path?: string;
   description?: string;
   matchedTerms: string[];

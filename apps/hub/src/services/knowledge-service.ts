@@ -1,6 +1,6 @@
 import { buildSkillDraftCard } from "@nous/channel-sdk";
 import type { BotRecord } from "@nous/core-engine";
-import type { BotKnowledgeTarget } from "@nous/knowledge";
+import { toProjectSlug, type BotKnowledgeTarget } from "@nous/knowledge";
 import {
   DraftApprovalScopeSchema,
   type DraftApprovalScope,
@@ -16,8 +16,15 @@ import { extractBindingChannelMeta } from "../utils/http-helpers.js";
 export class KnowledgeService implements KnowledgeServiceFacade {
   constructor(private readonly ctx: HubContext) {}
 
-  public botKnowledgeTarget(bot: BotRecord | null | undefined): BotKnowledgeTarget | undefined {
+  public botKnowledgeTarget(
+    bot: BotRecord | null | undefined,
+    opts?: { projectId?: string | null },
+  ): BotKnowledgeTarget | undefined {
     if (!bot) return undefined;
+    const effectiveProjectId = opts?.projectId ?? bot.defaultProjectId ?? null;
+    const project = effectiveProjectId
+      ? this.ctx.orchestrator.getProject(effectiveProjectId)
+      : null;
     return {
       botId: bot.id,
       slug: bot.slug,
@@ -25,21 +32,40 @@ export class KnowledgeService implements KnowledgeServiceFacade {
       homeDir: bot.homeDir,
       enabledSkills: bot.enabledSkills,
       skillPacks: bot.skillPacks,
+      ...(project
+        ? {
+            projectId: project.id,
+            projectSlug: toProjectSlug(project.name),
+            projectName: project.name,
+          }
+        : effectiveProjectId
+          ? {
+              projectId: effectiveProjectId,
+              projectSlug: toProjectSlug(effectiveProjectId),
+            }
+          : {}),
     };
   }
 
   public resolveSessionBotTarget(sessionId: string): BotKnowledgeTarget | undefined {
     const sess = this.ctx.orchestrator.getSession(sessionId);
     if (!sess) return undefined;
-    return this.botKnowledgeTarget(this.ctx.orchestrator.getBot(sess.botId));
+    const bot = this.ctx.orchestrator.getBot(sess.botId);
+    return this.botKnowledgeTarget(bot, {
+      projectId: sess.projectId ?? bot?.defaultProjectId ?? null,
+    });
   }
 
   /**
-   * Mirrors `KnowledgeRegistry.listSkillIndex` per-Bot allowlist rules (`enabledSkills` + `skillPacks`,
-   * with legacy/wildcard fallback when both are empty or `"*"` is included).
+   * Mirrors `KnowledgeRegistry.listSkillIndex` per-Bot allowlist rules:
+   * - Bot-private skills under `bots/<slug>/skills/` are ALWAYS allowed for their owning Bot
+   * - Global & external skills follow `enabledSkills` + `skillPacks` (or wildcard when both are empty or `"*"` is included)
    */
   public isSkillAllowedForBotTarget(skillName: string, target?: BotKnowledgeTarget): boolean {
     if (!target) return true;
+    if (this.ctx.knowledge.hasBotPrivateSkill(skillName, target)) {
+      return true;
+    }
     const enabled = target.enabledSkills ?? [];
     const packs = target.skillPacks ?? [];
     if ((enabled.length === 0 && packs.length === 0) || enabled.includes("*")) {
@@ -125,6 +151,29 @@ export class KnowledgeService implements KnowledgeServiceFacade {
         removeInvariantIds: params.removeInvariantIds,
         ...(targetBotSlug ? { targetBotSlug } : {}),
       });
+
+      // When approving a global skill draft from a source Bot that has an active non-wildcard
+      // allowlist (`enabledSkills` / `skillPacks` without `"*"`), auto-sync `enabledSkills` so
+      // the newly approved skill is immediately usable by that Bot.
+      if (draft.kind === "skill" && appliedScope === "global") {
+        const sourceSess = draft.sourceSession
+          ? this.ctx.orchestrator.getSession(draft.sourceSession)
+          : null;
+        const sourceBot = sourceSess ? this.ctx.orchestrator.getBot(sourceSess.botId) : null;
+        if (sourceBot) {
+          const enabled = sourceBot.enabledSkills ?? [];
+          const packs = sourceBot.skillPacks ?? [];
+          const hasRestrictedAllowlist =
+            (enabled.length > 0 || packs.length > 0) && !enabled.includes("*");
+          const slugMatch = /^global\/skills\/([^/]+)\/SKILL\.md$/.exec(applied.relativePath);
+          const approvedSkillSlug = slugMatch?.[1];
+          if (hasRestrictedAllowlist && approvedSkillSlug && !enabled.includes(approvedSkillSlug)) {
+            this.ctx.orchestrator.updateBot(sourceBot.id, {
+              enabledSkills: [...enabled, approvedSkillSlug],
+            });
+          }
+        }
+      }
 
       let createdBot: BotRecord | undefined;
       if (draft.kind === "bot_blueprint" && applied.botBlueprint) {

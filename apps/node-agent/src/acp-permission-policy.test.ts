@@ -1428,4 +1428,222 @@ rl.on("line", async (line) => {
       denyAllowSession: true,
     });
   });
+
+  it("enforces declarative L2 invariantGuards (deny, escalate_l2 overriding L1/bypass/Soft L2 grants, cmd_regex, and cross-platform path matching)", () => {
+    const guards = [
+      {
+        invariantId: "global-git-hygiene",
+        rule: "Never bypass git hooks.",
+        action: "deny" as const,
+        matchKind: "cmd" as const,
+        pattern: "--no-verify",
+      },
+      {
+        invariantId: "global-no-force-push",
+        rule: "Never force push branches.",
+        action: "deny" as const,
+        matchKind: "cmd_regex" as const,
+        pattern: String.raw`git\s+push\s+.*(--force|-f)\b`,
+      },
+      {
+        invariantId: "global-protected-cfg",
+        rule: "Always confirm before editing /etc/ configs.",
+        action: "escalate_l2" as const,
+        matchKind: "path" as const,
+        pattern: "/etc/",
+      },
+      {
+        invariantId: "bot-infra-prod",
+        rule: "Confirm edits under infra/prod/.",
+        action: "escalate_l2" as const,
+        matchKind: "path" as const,
+        pattern: "infra/prod/",
+      },
+      {
+        invariantId: "bot-win-sys",
+        rule: "Never write to Windows System32.",
+        action: "deny" as const,
+        matchKind: "path" as const,
+        pattern: "C:\\Windows\\System32\\",
+      },
+      {
+        invariantId: "malformed-redos",
+        rule: "Unsafe regex ignored safely.",
+        action: "deny" as const,
+        matchKind: "cmd_regex" as const,
+        pattern: "(a+)+$",
+      },
+    ];
+
+    // 1. deny:cmd hard-blocks even in L1 + bypass policy with exact descriptive error
+    const denyCmd = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "bypass",
+      invariantGuards: guards,
+      req: {
+        title: "Commit",
+        kind: "execute",
+        rawInput: { command: "git commit -m 'quick' --NO-VERIFY" },
+      },
+    });
+    expect(denyCmd).toMatchObject({
+      action: "reject",
+      decision: "reject",
+      reason: "invariant_guard_denied",
+      detail: "BLOCKED_BY_INVARIANT_GUARD [global-git-hygiene]: Never bypass git hooks.",
+      matchedInvariantGuard: {
+        invariantId: "global-git-hygiene",
+        rule: "Never bypass git hooks.",
+        action: "deny",
+        matchKind: "cmd",
+        pattern: "--no-verify",
+      },
+    });
+
+    // 2. deny:cmd_regex hard-blocks matching force push
+    const denyRegex = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Push",
+        kind: "execute",
+        rawInput: { command: "git push origin feat/x --force" },
+      },
+    });
+    expect(denyRegex).toMatchObject({
+      action: "reject",
+      reason: "invariant_guard_denied",
+      detail: "BLOCKED_BY_INVARIANT_GUARD [global-no-force-push]: Never force push branches.",
+    });
+
+    // 3. escalate_l2:path overrides L1, bypass, AND any matching Soft L2 grant!
+    const escalateEtc = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "bypass",
+      invariantGuards: guards,
+      isSoftGrantActive: () => true,
+      req: {
+        title: "Edit hosts file",
+        kind: "edit",
+        rawInput: { filePath: "/etc/hosts" },
+      },
+    });
+    expect(escalateEtc).toMatchObject({
+      action: "ask_l2",
+      reason: "invariant_guard_escalate_l2",
+      matchedRule: "invariant_guard:global-protected-cfg",
+      riskTier: "hard_l2",
+      denyAllowSession: true,
+      matchedInvariantGuard: {
+        invariantId: "global-protected-cfg",
+        rule: "Always confirm before editing /etc/ configs.",
+        action: "escalate_l2",
+      },
+    });
+
+    // 4. Cross-platform normalized path matching (Windows backslashes & relative segment containment)
+    const winInfra = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Write prod manifest",
+        kind: "write",
+        rawInput: { path: "C:\\workspace\\repo\\infra\\prod\\deploy.yaml" },
+      },
+    });
+    expect(winInfra).toMatchObject({
+      action: "ask_l2",
+      matchedRule: "invariant_guard:bot-infra-prod",
+      denyAllowSession: true,
+    });
+
+    const winSys32 = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Write system32",
+        kind: "execute",
+        rawInput: { command: "copy app.dll c:/windows/system32/app.dll" },
+      },
+    });
+    expect(winSys32).toMatchObject({
+      action: "reject",
+      reason: "invariant_guard_denied",
+      detail: "BLOCKED_BY_INVARIANT_GUARD [bot-win-sys]: Never write to Windows System32.",
+    });
+
+    // 5. Shell command path argument matching (redirection into /etc/)
+    const shellEtc = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Append hosts",
+        kind: "execute",
+        rawInput: { command: "echo 127.0.0.1 demo >> /etc/hosts" },
+      },
+    });
+    expect(shellEtc).toMatchObject({
+      action: "ask_l2",
+      matchedRule: "invariant_guard:global-protected-cfg",
+      denyAllowSession: true,
+    });
+
+    // 6. Sibling prefixes (/etc2/hosts, infra/production/) and pure read-only file reads MUST NOT falsely trigger
+    const siblingEtc = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Edit etc2",
+        kind: "edit",
+        rawInput: { filePath: "/etc2/hosts" },
+      },
+    });
+    expect(siblingEtc.action).toBe("allow");
+
+    const siblingProd = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Edit production docs",
+        kind: "edit",
+        rawInput: { filePath: "/workspace/infra/production/README.md" },
+      },
+    });
+    expect(siblingProd.action).toBe("allow");
+
+    const readOnlyEtc = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Read /etc/hosts",
+        kind: "read",
+        rawInput: { filePath: "/etc/hosts" },
+      },
+    });
+    expect(readOnlyEtc.action).toBe("allow");
+
+    // 7. When both escalate_l2 and deny match the same call, deny takes deterministic precedence
+    const bothMatch = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: [guards[2]!, guards[0]!],
+      req: {
+        title: "Combined",
+        kind: "execute",
+        rawInput: { command: "git commit --no-verify && echo x >> /etc/hosts" },
+      },
+    });
+    expect(bothMatch).toMatchObject({
+      action: "reject",
+      reason: "invariant_guard_denied",
+      detail: "BLOCKED_BY_INVARIANT_GUARD [global-git-hygiene]: Never bypass git hooks.",
+    });
+  });
 });

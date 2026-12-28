@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Copy, ShieldAlert } from "lucide-react";
+import { BookmarkPlus, Check, ChevronDown, ChevronRight, Copy, ShieldAlert } from "lucide-react";
 import type { ApprovalDecision } from "../../lib/api.js";
 import type { TurnApprovalItem } from "../../lib/chat-stream.js";
 import { copyTextToClipboard } from "../../lib/platform.js";
@@ -197,10 +197,12 @@ export function StructuredApprovalCard({
   approval,
   isCancelled,
   onResolve,
+  onQuickCapture,
 }: {
   approval: TurnApprovalItem;
   isCancelled: boolean;
   onResolve: (approvalId: string, decision: ApprovalDecision) => void;
+  onQuickCapture?: (approval: TurnApprovalItem, opts?: { rejected?: boolean }) => void;
 }) {
   const isPending = !approval.resolvedDecision && !isCancelled;
   const isHardL2 = Boolean(approval.denyAllowSession === true || approval.riskTier === "hard_l2");
@@ -612,11 +614,49 @@ export function StructuredApprovalCard({
           >
             拒绝
           </button>
+          {onQuickCapture && (
+            <button
+              type="button"
+              className="ui-btn ui-btn-ghost ui-btn-sm"
+              data-testid="approval-quick-capture-btn"
+              title="将此审批规则沉淀为现态记忆卡片或运行时硬红线草案"
+              onClick={() => onQuickCapture(approval, { rejected: false })}
+            >
+              <BookmarkPlus size={12} />
+              <span>沉淀规则 / 记忆</span>
+            </button>
+          )}
           {isHardL2 && (
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
               高危操作仅支持单次确认，不可跨次授权
             </span>
           )}
+        </div>
+      )}
+      {!isPending && !isCancelled && approval.resolvedDecision === "reject" && onQuickCapture && (
+        <div
+          data-testid="approval-post-reject-capture-bar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            paddingTop: 2,
+          }}
+        >
+          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            已拒绝该操作，可一键沉淀为避坑记忆或运行时硬红线
+          </span>
+          <button
+            type="button"
+            className="ui-btn ui-btn-sm"
+            data-testid="approval-post-reject-capture-btn"
+            onClick={() => onQuickCapture(approval, { rejected: true })}
+          >
+            <BookmarkPlus size={12} />
+            <span>沉淀规则 / 记忆</span>
+          </button>
         </div>
       )}
     </div>

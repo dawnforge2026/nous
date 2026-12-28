@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   BellOff,
+  BookmarkPlus,
   Bot,
   Check,
   CheckCheck,
@@ -53,11 +54,17 @@ import {
   type FailedJobRecord,
   type InboxPayload,
   type NodeSummary,
+  type PendingApprovalRecord,
   type SessionSummary,
   type TerminalAgentState,
   type TerminalAttentionRecord,
 } from "../lib/api.js";
 import { DecisionCard } from "../components/DecisionCard.js";
+import {
+  buildQuickCapturePrefillFromApproval,
+  QuickKnowledgeCaptureModal,
+  type QuickKnowledgeCapturePrefill,
+} from "../components/QuickKnowledgeCaptureModal.js";
 import { shouldShowGrantScopeHint } from "../components/conversation/StructuredApprovalCard.js";
 import {
   getTakeoverStatusMeta,
@@ -274,6 +281,7 @@ export function NeedsYouView({
   const [dismissingAllFailed, setDismissingAllFailed] = useState(false);
   const [showAllFailed, setShowAllFailed] = useState(false);
   const [filter, setFilter] = useState<InboxFilter>("all");
+  const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
@@ -290,6 +298,7 @@ export function NeedsYouView({
     approvalId: string,
     sessionId: string,
     decision: ApprovalDecision,
+    approvalRecord?: PendingApprovalRecord,
   ) {
     setBusyId(approvalId);
     try {
@@ -297,15 +306,25 @@ export function NeedsYouView({
         method: "POST",
         body: JSON.stringify({ sessionId, decision, resolvedBy: "owner-cockpit" }),
       });
-      toast.success(
-        decision === "reject"
-          ? "已拒绝操作"
-          : decision === "allow_tree"
-            ? "已批准操作（本任务树生效）"
-            : decision === "allow_session"
-              ? "已批准操作（本会话生效）"
-              : "已批准操作",
-      );
+      if (decision === "reject" && approvalRecord) {
+        const prefill = buildQuickCapturePrefillFromApproval(approvalRecord, { rejected: true });
+        toast.success("已拒绝操作", {
+          action: {
+            label: "沉淀规则 / 记忆",
+            onClick: () => setCapturePrefill(prefill),
+          },
+        });
+      } else {
+        toast.success(
+          decision === "reject"
+            ? "已拒绝操作"
+            : decision === "allow_tree"
+              ? "已批准操作（本任务树生效）"
+              : decision === "allow_session"
+                ? "已批准操作（本会话生效）"
+                : "已批准操作",
+        );
+      }
       triggerInboxRefresh();
     } catch (err) {
       const isSessionMissing =
@@ -1360,9 +1379,23 @@ export function NeedsYouView({
                         type="button"
                         className="ui-btn ui-btn-danger ui-btn-sm"
                         disabled={busyId === item.approvalId}
-                        onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "reject")}
+                        onClick={() => void handleResolveApproval(item.approvalId, item.sessionId, "reject", item)}
                       >
                         拒绝
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-ghost ui-btn-sm"
+                        data-testid="approval-quick-capture-btn"
+                        title="将此审批规则沉淀为现态记忆卡片或运行时硬红线草案"
+                        onClick={() =>
+                          setCapturePrefill(
+                            buildQuickCapturePrefillFromApproval(item, { rejected: false }),
+                          )
+                        }
+                      >
+                        <BookmarkPlus size={12} />
+                        <span>沉淀规则 / 记忆</span>
                       </button>
                       {isHardL2 && (
                         <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
@@ -1687,6 +1720,14 @@ export function NeedsYouView({
           )}
         </div>
       </div>
+      <QuickKnowledgeCaptureModal
+        open={Boolean(capturePrefill)}
+        hubUrl={hubUrl}
+        prefill={capturePrefill}
+        bots={bots}
+        onClose={() => setCapturePrefill(null)}
+        onSaved={triggerInboxRefresh}
+      />
     </div>
   );
 }

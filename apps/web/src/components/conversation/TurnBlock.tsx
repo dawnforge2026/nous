@@ -2,6 +2,7 @@ import { memo, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BookmarkPlus,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -76,6 +77,11 @@ import {
   type InspectorOpenContext,
 } from "./helpers.js";
 import { StructuredApprovalCard } from "./StructuredApprovalCard.js";
+import {
+  buildQuickCapturePrefillFromApproval,
+  buildQuickCapturePrefillFromChatMessage,
+  type QuickKnowledgeCapturePrefill,
+} from "../QuickKnowledgeCaptureModal.js";
 import { SystemEventCard } from "./SystemEventCard.js";
 import {
   AcpExtensionChipList,
@@ -386,6 +392,7 @@ export interface ConversationTurnBlockProps {
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onCopyText: (key: string, text: string) => Promise<void>;
   onSaveAsTemplate?: (text: string) => void;
+  onQuickCapture?: (prefill: QuickKnowledgeCapturePrefill) => void;
   onQuickReply: (optionText: string) => Promise<void>;
   onResolveApproval: (
     approvalId: string,
@@ -448,6 +455,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.onOpenBrowserTakeover !== next.onOpenBrowserTakeover ||
     prev.onCopyText !== next.onCopyText ||
     prev.onSaveAsTemplate !== next.onSaveAsTemplate ||
+    prev.onQuickCapture !== next.onQuickCapture ||
     prev.onQuickReply !== next.onQuickReply ||
     prev.onResolveApproval !== next.onResolveApproval ||
     prev.onCancelTakeover !== next.onCancelTakeover ||
@@ -554,6 +562,7 @@ function ConversationTurnBlockInner({
   onOpenBrowserTakeover,
   onCopyText,
   onSaveAsTemplate,
+  onQuickCapture,
   onQuickReply,
   onResolveApproval,
   onCancelTakeover,
@@ -887,6 +896,29 @@ function ConversationTurnBlockInner({
               >
                 <BookmarkPlus size={11} />
                 <span>存为模板</span>
+              </button>
+            )}
+            {onQuickCapture && parsedChannel.body.trim() && (
+              <button
+                type="button"
+                data-testid="user-quick-capture-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                onClick={() =>
+                  onQuickCapture(
+                    buildQuickCapturePrefillFromChatMessage({
+                      text: parsedChannel.body,
+                      role: "user",
+                      sessionId: segmentSessionId,
+                      botId: session.botId,
+                      projectId: session.projectId,
+                    }),
+                  )
+                }
+                title="一键沉淀为 L4 现态记忆或 L2 硬红线提案"
+              >
+                <Brain size={11} />
+                <span>记住 / 提红线</span>
               </button>
             )}
             {isCurrentSegment && onToggleBookmark && (
@@ -1245,6 +1277,21 @@ function ConversationTurnBlockInner({
                     turn.cancelled,
                 )}
                 onResolve={(id, decision) => void onResolveApproval(id, decision)}
+                onQuickCapture={
+                  onQuickCapture
+                    ? (appr, opts) =>
+                        onQuickCapture(
+                          buildQuickCapturePrefillFromApproval(
+                            {
+                              ...appr,
+                              sessionId: segmentSessionId,
+                              botId: session.botId,
+                            },
+                            { rejected: opts?.rejected, projectId: session.projectId },
+                          ),
+                        )
+                    : undefined
+                }
               />
             ) : (
               <BrowserTakeoverCard
@@ -1794,6 +1841,29 @@ function ConversationTurnBlockInner({
                     <span>
                       {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
                     </span>
+                  </button>
+                )}
+
+                {hasSettledFinalText && onQuickCapture && (
+                  <button
+                    type="button"
+                    data-testid="assistant-quick-capture-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() =>
+                      onQuickCapture(
+                        buildQuickCapturePrefillFromChatMessage({
+                          text: extractedFinal.cleanedMarkdown,
+                          role: "assistant",
+                          sessionId: segmentSessionId,
+                          botId: session.botId,
+                          projectId: session.projectId,
+                        }),
+                      )
+                    }
+                    title="将此回复要点一键沉淀为 L4 现态记忆或 L2 硬红线提案"
+                  >
+                    <Brain size={11} />
+                    <span>记住 / 提红线</span>
                   </button>
                 )}
 
