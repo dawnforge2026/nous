@@ -46,6 +46,7 @@ export {
 } from "./conversation/useConversationStream.js";
 
 const EMPTY_LIST: never[] = [];
+const MemoConversationHeader = memo(ConversationHeader);
 
 function ConversationStageInner({
   hubUrl,
@@ -222,6 +223,16 @@ function ConversationStageInner({
 
   const { races: parentRaces } = useParentSessionRaces(hubUrl, session.id);
 
+  const handleLoadPriorGen = useCallback(() => stream.handleLoadPriorGeneration(), [stream.handleLoadPriorGeneration]);
+  const handleOpenScheduleInspector = useCallback(() => onOpenInspector("schedule"), [onOpenInspector]);
+  const handleOpenCollaborationInspector = useCallback(() => onOpenInspector("child"), [onOpenInspector]);
+  const handleInspectChildSession = useCallback(
+    (childSessionId: string, focusBotId?: string) => onOpenInspector("child", { childSessionId, ...(focusBotId ? { focusBotId } : {}) }),
+    [onOpenInspector],
+  );
+  const handleOpenRenameTitle = useCallback(() => actions.setEditingTitle(true), [actions.setEditingTitle]);
+  const handleCloseCaptureModal = useCallback(() => setCapturePrefill(null), []);
+
   const sharedTurnProps = useMemo(() => ({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
     activeStreamSessionId: stream.activeStreamSessionId, flashedTurn: stream.flashedTurn,
@@ -232,14 +243,15 @@ function ConversationStageInner({
     liveAttachesToLastTurn: stream.liveAttachesToLastTurn, lastTurnIndex: stream.lastTurn?.turnIndex ?? null,
     latestFinalTurnIndex: stream.latestFinalTurnIndex, isRunning: stream.isRunning,
     sending: actions.sending, rollingBackTurn: actions.rollingBackTurn, forking: actions.forking,
-    runningElapsedMs: stream.runningElapsedMs, liveText: stream.effectiveLiveText, liveThinking: stream.effectiveLiveThinking,
-    liveStreamRate: stream.effectiveLiveStreamRate,
+    runningElapsedMs: stream.runningElapsedMs, anchoredTurnStartMs: stream.anchoredTurnStartMs,
+    replayedLiveThinking: stream.replayedLiveThinking, useLiveStore: stream.useLiveStoreForStream,
+    onLiveStreamFrame: stream.notifyLiveStreamFrame, liveText: stream.effectiveLiveText,
+    liveThinking: stream.effectiveLiveThinking, liveStreamRate: stream.effectiveLiveStreamRate,
     copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
     busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
     resolveBotIdForChildReport, onOpenInspector, onOpenSession, onOpenFile: handleOpenFile,
     linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
-    onSaveAsTemplate: handleSaveMessageAsTemplate,
-    onQuickCapture: handleQuickCapture,
+    onSaveAsTemplate: handleSaveMessageAsTemplate, onQuickCapture: handleQuickCapture,
     onQuickReply: actions.handleQuickReply, onResolveApproval: actions.handleResolveApproval,
     onCancelTakeover: actions.handleCancelTakeover, onAnswerDecision: actions.handleAnswerDecision,
     onDismissDecision: actions.handleDismissDecision, onInlineRollback: actions.handleInlineRollback,
@@ -248,7 +260,8 @@ function ConversationStageInner({
     hubUrl, theme, session, bot, bots, botById, nodeById, childSessionById, parentRaces,
     stream.activeStreamSessionId, stream.flashedTurn, stream.outlineFlashedTurn, stream.toggleBookmark, stream.liveAttachesToLastTurn,
     stream.lastTurn?.turnIndex, stream.latestFinalTurnIndex, stream.isRunning,
-    stream.runningElapsedMs, stream.effectiveLiveText, stream.effectiveLiveThinking, stream.effectiveLiveStreamRate, actions.editingTurn,
+    stream.runningElapsedMs, stream.anchoredTurnStartMs, stream.replayedLiveThinking, stream.useLiveStoreForStream, stream.notifyLiveStreamFrame,
+    stream.effectiveLiveText, stream.effectiveLiveThinking, stream.effectiveLiveStreamRate, actions.editingTurn,
     actions.setEditingTurn, actions.rollbackEdit?.turnIndex, actions.startRollbackEdit,
     actions.openRollbackOnlyFromTurn, actions.sending, actions.rollingBackTurn, actions.forking,
     actions.copiedKey, actions.cancellingTakeoverId, actions.busyDecisionId,
@@ -256,8 +269,7 @@ function ConversationStageInner({
     actions.handleCancelTakeover, actions.handleAnswerDecision, actions.handleDismissDecision,
     actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
     liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector, onOpenSession,
-    handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate,
-    handleQuickCapture,
+    handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate, handleQuickCapture,
   ]);
 
   return (
@@ -319,7 +331,7 @@ function ConversationStageInner({
         </div>
       )}
 
-      <ConversationHeader
+      <MemoConversationHeader
         session={session} bot={bot} node={node} project={project}
         activeStreamSessionId={stream.activeStreamSessionId}
         topBarLeftInset={topBarLeftInset} isMacOverlay={isMacOverlay} inspectorOpen={inspectorOpen}
@@ -366,7 +378,7 @@ function ConversationStageInner({
         isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
         unloadedPriorGenerationsCount={stream.unloadedPriorGenerations.length}
         loadingPriorGen={stream.loadingPriorGen} unloadedPriorAnchorLabel={stream.unloadedPriorAnchorLabel}
-        onLoadPriorGeneration={() => stream.handleLoadPriorGeneration()}
+        onLoadPriorGeneration={handleLoadPriorGen}
         priorSegmentTimelines={stream.priorSegmentTimelines} priorChainGenerations={stream.priorChainGenerations}
         currentChainGen={stream.currentChainGen} resolveRolloverDividerMeta={enrichedResolveRolloverDividerMeta}
         hasMoreEvents={stream.hasMoreEvents} loadingEvents={stream.loadingEvents}
@@ -376,6 +388,8 @@ function ConversationStageInner({
         hasLiveStream={stream.hasLiveStream} liveAttachesToLastTurn={stream.liveAttachesToLastTurn}
         liveText={stream.effectiveLiveText} liveThinking={stream.effectiveLiveThinking}
         liveStreamRate={stream.effectiveLiveStreamRate} runningElapsedMs={stream.runningElapsedMs}
+        anchoredTurnStartMs={stream.anchoredTurnStartMs} replayedLiveThinking={stream.replayedLiveThinking}
+        useLiveStore={stream.useLiveStoreForStream} onLiveStreamFrame={stream.notifyLiveStreamFrame}
         isFocusedPane={isFocusedPane} onOpenFile={handleOpenFile} linkContext={sessionLinkContext}
         sharedTurnProps={sharedTurnProps} outlineJumpTarget={stream.outlineJumpTarget}
         bookmarkedTurns={stream.bookmarkedTurns} visibleTurnCount={stream.visibleTurnCount}
@@ -390,7 +404,7 @@ function ConversationStageInner({
         pendingWakeup={actions.activeSessionWakeup} priorCompletedCount={rolloverPriorPlanProgress.count}
         priorCompletedSummaries={rolloverPriorPlanProgress.summaries} wakeupActionBusy={actions.wakeupActionBusy}
         onTriggerWakeupNow={actions.handleTriggerWakeupNow} onCancelWakeup={actions.handleCancelWakeup}
-        onOpenScheduleInspector={() => onOpenInspector("schedule")} onOpenCollaborationInspector={() => onOpenInspector("child")}
+        onOpenScheduleInspector={handleOpenScheduleInspector} onOpenCollaborationInspector={handleOpenCollaborationInspector}
       />
 
       {/* Sticky In-Session Action Dock directly above Composer (delegated children + drafts + non-inline fallback; never duplicates inline cards) */}
@@ -401,7 +415,7 @@ function ConversationStageInner({
         pendingDecisions={pendingDecisions} pendingTakeovers={pendingTakeovers} pendingDrafts={pendingDrafts}
         excludeInlineKeys={renderedInlineDockKeys} showInlineJumpBar={stream.showScrollBottomBtn}
         onJumpToInlineCard={handleJumpToInlineCard}
-        onInspectChildSession={(childSessionId, focusBotId) => onOpenInspector("child", { childSessionId, ...(focusBotId ? { focusBotId } : {}) })}
+        onInspectChildSession={handleInspectChildSession}
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
@@ -439,7 +453,7 @@ function ConversationStageInner({
           onSetConfigOption={nativeCaps.handleSetConfigOption}
           onTriggerCompact={nativeCaps.handleTriggerCompact}
           onSendImmediateCommand={actions.handleSendImmediateCommand}
-          onOpenRenameTitle={() => actions.setEditingTitle(true)}
+          onOpenRenameTitle={handleOpenRenameTitle}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}
@@ -458,7 +472,7 @@ function ConversationStageInner({
         hubUrl={hubUrl}
         prefill={capturePrefill}
         bots={bots}
-        onClose={() => setCapturePrefill(null)}
+        onClose={handleCloseCaptureModal}
         onSaved={onRefresh}
       />
     </div>

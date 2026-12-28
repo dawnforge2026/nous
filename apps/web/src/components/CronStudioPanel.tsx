@@ -1065,7 +1065,7 @@ export function CronStudioPanel({
             </div>
 
             {/* Name + Target Bot */}
-            <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 10 }}>
+            <div className="nous-form-grid-2">
               <div>
                 <label
                   htmlFor="cron-editor-name-input"
@@ -1109,7 +1109,7 @@ export function CronStudioPanel({
             </div>
 
             {/* Cron Expression + IANA Timezone */}
-            <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 10 }}>
+            <div className="nous-form-grid-2">
               <div>
                 <label
                   htmlFor="cron-editor-expr-input"

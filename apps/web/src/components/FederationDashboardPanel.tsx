@@ -221,7 +221,7 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
           onClick={() => void loadOverview()}
           aria-label="刷新跨 Hub 联邦状态"
         >
-          {loading ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+          {loading ? <Loader2 size={12} className="nous-spin" /> : <RefreshCw size={12} />}
           <span>刷新</span>
         </button>
       </div>
@@ -260,7 +260,19 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
           <span>已配置联邦对端 ({peers.length})</span>
         </div>
 
-        {peers.length === 0 ? (
+        {loading && !overview ? (
+          <div
+            data-testid="federation-peers-skeleton"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
+              gap: 10,
+            }}
+          >
+            <div className="nous-skeleton" style={{ height: 108, borderRadius: "var(--radius-sm)" }} />
+            <div className="nous-skeleton" style={{ height: 108, borderRadius: "var(--radius-sm)" }} />
+          </div>
+        ) : peers.length === 0 ? (
           <div
             data-testid="federation-peers-empty"
             style={{
@@ -282,7 +294,7 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
             data-testid="federation-peers-grid"
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
               gap: 10,
             }}
           >
@@ -430,7 +442,12 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
         </div>
 
         <div data-testid="federation-delegations-feed" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {filteredDelegations.length === 0 ? (
+          {loading && !overview ? (
+            <div data-testid="federation-delegations-skeleton" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="nous-skeleton" style={{ height: 56, borderRadius: "var(--radius-sm)" }} />
+              <div className="nous-skeleton" style={{ height: 56, borderRadius: "var(--radius-sm)" }} />
+            </div>
+          ) : filteredDelegations.length === 0 ? (
             <div
               data-testid="federation-delegations-empty"
               style={{
