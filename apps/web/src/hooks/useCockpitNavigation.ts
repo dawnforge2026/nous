@@ -277,8 +277,12 @@ export function useCockpitNavigation(params: {
   );
   const [inspectorMaximized, setInspectorMaximized] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>(() => readSavedInspectorTab());
+  const prevPersistedInspectorTabRef = useRef<InspectorTab>(inspectorTab);
   useEffect(() => {
-    saveInspectorTab(inspectorTab);
+    if (prevPersistedInspectorTabRef.current !== inspectorTab) {
+      prevPersistedInspectorTabRef.current = inspectorTab;
+      saveInspectorTab(inspectorTab);
+    }
   }, [inspectorTab]);
   const [inspectorDiffRange, setInspectorDiffRange] = useState<{
     fromRef?: string;

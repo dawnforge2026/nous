@@ -26,6 +26,7 @@ import {
   resolveBotGroupExpanded,
   sliceChainsRevealingActive,
 } from "./components/layout/CockpitSidebar.js";
+import { resolveInspectorTabOnSmartToggle } from "./hooks/useCockpitSessions.js";
 import {
   captureScrollAnchorFromContainer,
   clearSessionEventsCache,
@@ -1162,6 +1163,40 @@ describe("P1 · Composer Auto-Focus Guards, Inspector Persistence & Workstream S
       diffSelectedWorkspaceKey: "node_1::/repo",
     });
     expect(getInspectorPaneState("sess_other")).toBeNull();
+
+    // Smart toggle (Cmd+. / Ctrl+\) preserves user's active/saved tab instead of resetting to info/diff
+    expect(
+      resolveInspectorTabOnSmartToggle({
+        routeKind: "session",
+        hasWorktree: false,
+        currentTab: "files",
+        hasExplicitOrSavedTab: true,
+      }),
+    ).toBe("files");
+    expect(
+      resolveInspectorTabOnSmartToggle({
+        routeKind: "session",
+        hasWorktree: true,
+        currentTab: "web",
+        hasExplicitOrSavedTab: true,
+      }),
+    ).toBe("web");
+    expect(
+      resolveInspectorTabOnSmartToggle({
+        routeKind: "session",
+        hasWorktree: true,
+        currentTab: "info",
+        hasExplicitOrSavedTab: false,
+      }),
+    ).toBe("diff");
+    expect(
+      resolveInspectorTabOnSmartToggle({
+        routeKind: "session",
+        hasWorktree: false,
+        currentTab: "info",
+        hasExplicitOrSavedTab: false,
+      }),
+    ).toBe("info");
   });
 
   it("remembers Workstream sub-tab across switches and falls back archive -> brief for active workstreams", () => {

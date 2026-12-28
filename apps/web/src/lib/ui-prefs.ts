@@ -196,6 +196,21 @@ export function saveInspectorOpen(open: boolean, storage?: Pick<Storage, "setIte
   saveBoolPref(INSPECTOR_OPEN_STORAGE_KEY, open, storage);
 }
 
+export function hasSavedInspectorTab(storage?: Pick<Storage, "getItem"> | null): boolean {
+  try {
+    const target =
+      storage !== undefined
+        ? storage
+        : typeof localStorage !== "undefined"
+          ? localStorage
+          : null;
+    const raw = target?.getItem(INSPECTOR_TAB_STORAGE_KEY) as InspectorTab | null;
+    return Boolean(raw && VALID_INSPECTOR_TABS.has(raw));
+  } catch {
+    return false;
+  }
+}
+
 export function readSavedInspectorTab(storage?: Pick<Storage, "getItem"> | null): InspectorTab {
   try {
     const target =
