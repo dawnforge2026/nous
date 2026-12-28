@@ -175,6 +175,7 @@ export function RaceOverviewDiffView({
       data-testid="race-overview-diff-view"
       style={{
         flex: 1,
+        minHeight: 0,
         overflowY: "auto",
         padding: "14px 16px 24px",
         display: "flex",

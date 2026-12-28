@@ -886,7 +886,18 @@ export function CenterStage({
         )}
 
         {route.kind === "session" && activeSession && (
-          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}>
+          <div
+            data-testid="session-stage-shell"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              height: "100%",
+              width: "100%",
+              minHeight: 0,
+              minWidth: 0,
+              overflow: "hidden",
+            }}
+          >
             {activeRace && (
               <RaceStageBar
                 hubUrl={hubUrl}
@@ -924,7 +935,16 @@ export function CenterStage({
               />
             ) : (
               <>
-                <div style={{ flex: 1, minHeight: 0, display: "flex" }}>
+                <div
+                  style={{
+                    flex: 1,
+                    minHeight: 0,
+                    minWidth: 0,
+                    width: "100%",
+                    overflow: "hidden",
+                    display: "flex",
+                  }}
+                >
                   <Group
                     orientation="horizontal"
                     className="nous-split-group"
