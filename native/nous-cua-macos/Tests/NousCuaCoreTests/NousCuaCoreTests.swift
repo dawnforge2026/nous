@@ -47,6 +47,7 @@ private final class MockDesktopCuaDriver: DesktopCuaDriver {
     var actionHandler: ((ActionParams) throws -> ActionResult)?
     var windowsById: [String: WindowInfo] = [:]
     var cache = SnapshotCache()
+    var focusedSecureByWindow: [String: Bool] = [:]
     var shutdownCalled = false
     var actionCallCount = 0
 
@@ -95,6 +96,18 @@ private final class MockDesktopCuaDriver: DesktopCuaDriver {
 
     func lookupCachedElement(windowId: String, ref: String, snapshotId: String?) -> CachedElementEntry? {
         cache.lookupElement(windowId: windowId, ref: ref, snapshotId: snapshotId)
+    }
+
+    func isFocusedElementSecure(windowId: String) -> Bool {
+        focusedSecureByWindow[windowId] ?? false
+    }
+
+    func cachedPasswordRects(windowId: String) -> [Rect] {
+        cache.latestSnapshot(forWindow: windowId)?.passwordRects ?? []
+    }
+
+    func lookupScreenshotSpace(screenshotId: String) -> ScreenshotCoordinateSpace? {
+        cache.screenshotSpace(byId: screenshotId)
     }
 
     func shutdown() {
@@ -1248,5 +1261,252 @@ final class NousCuaCoreTests: XCTestCase {
                 FilteredWindowResult(windowId: "win_macos_5005_952", minimized: false, focused: false)
             ]
         )
+    }
+
+    // MARK: - P0/P1 Security & Reliability Regression Tests
+
+    func testPointOnlyAndTargetlessTypeTextAndSetValueBlockFocusedSecureTextField() throws {
+        let driver = MockDesktopCuaDriver()
+        let appIdentity = VerifiedAppIdentity(
+            appId: "com.example.browser",
+            pid: 6100,
+            bundleId: "com.example.browser",
+            executablePath: "/Applications/Browser.app/Contents/MacOS/Browser",
+            sensitiveCategory: .browser
+        )
+        let win = WindowInfo(
+            windowId: "win_macos_6100_101",
+            pid: 6100,
+            title: "Sign In",
+            app: appIdentity,
+            bounds: Rect(x: 100, y: 100, width: 800, height: 600),
+            dpiScale: 2.0,
+            minimized: false,
+            focused: true
+        )
+        driver.windowsById[win.windowId] = win
+        driver.focusedSecureByWindow[win.windowId] = true
+
+        // Store a cached password rect for point-only hit testing too.
+        driver.cache.storeSnapshot(
+            snapshotId: "snap_pw_1",
+            windowId: win.windowId,
+            pid: win.pid,
+            processStartTimeMs: nil,
+            app: appIdentity,
+            bounds: win.bounds,
+            dpiScale: win.dpiScale,
+            tree: [
+                A11yNode(
+                    ref: "@u1",
+                    role: "secure_text_field",
+                    name: "Password",
+                    value: desktopCuaPasswordRedacted,
+                    bounds: Rect(x: 200, y: 150, width: 240, height: 32),
+                    isPassword: true,
+                    interactive: true
+                )
+            ],
+            passwordRects: [Rect(x: 200, y: 150, width: 240, height: 32)]
+        )
+
+        let router = Router(driver: driver)
+
+        // 1. Targetless type_text on focused AXSecureTextField -> PASSWORD_FIELD_BLOCKED.
+        let targetlessTypeReq = JsonRpcRequest(
+            id: .int(1),
+            method: "action",
+            params: [
+                "action": .string("type_text"),
+                "windowId": .string(win.windowId),
+                "text": .string("s3cr3t"),
+                "focusPolicy": .string("allow_focus")
+            ]
+        )
+        let targetlessTypeRes = router.handleRequest(targetlessTypeReq)
+        XCTAssertEqual(targetlessTypeRes.response.error?.data?.errorCode, .passwordFieldBlocked)
+        XCTAssertEqual(driver.actionCallCount, 0)
+
+        // 2. Targetless set_value on focused AXSecureTextField -> PASSWORD_FIELD_BLOCKED.
+        let targetlessSetReq = JsonRpcRequest(
+            id: .int(2),
+            method: "action",
+            params: [
+                "action": .string("set_value"),
+                "windowId": .string(win.windowId),
+                "text": .string("s3cr3t"),
+                "focusPolicy": .string("allow_focus")
+            ]
+        )
+        let targetlessSetRes = router.handleRequest(targetlessSetReq)
+        XCTAssertEqual(targetlessSetRes.response.error?.data?.errorCode, .passwordFieldBlocked)
+        XCTAssertEqual(driver.actionCallCount, 0)
+
+        // 3. Point-only type_text & set_value targeting cached password rect -> PASSWORD_FIELD_BLOCKED.
+        let pointParams: [String: AnyCodable] = [
+            "x": .double(0.4), // 0.4 * 800 = 320 (inside x=200..440)
+            "y": .double(0.28), // 0.28 * 600 = 168 (inside y=150..182)
+            "space": .string("window_norm")
+        ]
+        for (idx, actName) in ["type_text", "set_value"].enumerated() {
+            let req = JsonRpcRequest(
+                id: .int(10 + idx),
+                method: "action",
+                params: [
+                    "action": .string(actName),
+                    "windowId": .string(win.windowId),
+                    "point": .object(pointParams),
+                    "text": .string("s3cr3t"),
+                    "focusPolicy": .string("allow_focus")
+                ]
+            )
+            let res = router.handleRequest(req)
+            XCTAssertEqual(res.response.error?.data?.errorCode, .passwordFieldBlocked, "Expected block for point-only \(actName)")
+        }
+        XCTAssertEqual(driver.actionCallCount, 0)
+
+        // 4. Point-only background_only when focused element is secure -> PASSWORD_FIELD_BLOCKED.
+        let bgPointReq = JsonRpcRequest(
+            id: .int(20),
+            method: "action",
+            params: [
+                "action": .string("type_text"),
+                "windowId": .string(win.windowId),
+                "point": .object(["x": .double(0.05), "y": .double(0.05), "space": .string("window_norm")]),
+                "text": .string("s3cr3t"),
+                "focusPolicy": .string("background_only")
+            ]
+        )
+        let bgPointRes = router.handleRequest(bgPointReq)
+        XCTAssertEqual(bgPointRes.response.error?.data?.errorCode, .passwordFieldBlocked)
+        XCTAssertEqual(driver.actionCallCount, 0)
+
+        // 5. Direct FocusedElementSecurityGuard check (invoked post-click by MacOSDriver.assertFocusedElementNotSecure).
+        XCTAssertThrowsError(
+            try FocusedElementSecurityGuard.assertFocusedElementNotSecure(
+                role: "AXSecureTextField",
+                subrole: nil,
+                windowId: win.windowId
+            )
+        ) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .passwordFieldBlocked)
+            XCTAssertEqual(failure?.retryable, false)
+        }
+        XCTAssertThrowsError(
+            try FocusedElementSecurityGuard.assertFocusedElementNotSecure(
+                role: "AXTextField",
+                subrole: "AXSecureTextField",
+                windowId: win.windowId
+            )
+        ) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .passwordFieldBlocked)
+        }
+        XCTAssertNoThrow(
+            try FocusedElementSecurityGuard.assertFocusedElementNotSecure(
+                role: "AXTextField",
+                subrole: "AXSearchField",
+                windowId: win.windowId
+            )
+        )
+    }
+
+    func testNdjsonFrameBufferRejectsOversized16MiBFrames() throws {
+        var buffer = NdjsonFrameBuffer()
+        XCTAssertEqual(buffer.maxBufferBytes, 16 * 1024 * 1024)
+
+        // Normal multi-chunk frame under limit succeeds.
+        let part1 = try buffer.append(Data("{\"jsonrpc\":\"2.0\",\"id\":1,".utf8))
+        XCTAssertTrue(part1.isEmpty)
+        let part2 = try buffer.append(Data("\"method\":\"ping\"}\n".utf8))
+        XCTAssertEqual(part2, ["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"])
+        XCTAssertEqual(buffer.bufferedByteCount, 0)
+
+        // Exceeding 16 MiB without newline throws .frameTooLarge and clears buffer.
+        let chunk4MiB = Data(repeating: 0x61, count: 4 * 1024 * 1024)
+        for _ in 0..<4 {
+            let lines = try buffer.append(chunk4MiB)
+            XCTAssertTrue(lines.isEmpty)
+        }
+        XCTAssertEqual(buffer.bufferedByteCount, 16 * 1024 * 1024)
+
+        XCTAssertThrowsError(try buffer.append(Data([0x61]))) { err in
+            XCTAssertEqual(
+                err as? NdjsonFrameBuffer.FrameBufferError,
+                .frameTooLarge(maxBytes: 16 * 1024 * 1024)
+            )
+        }
+        XCTAssertEqual(buffer.bufferedByteCount, 0)
+    }
+
+    func testMoveResizeGuardPropagatesAXErrorsAsRetryableFailure() throws {
+        XCTAssertNoThrow(
+            try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: 0,
+                sizeErrorRaw: 0,
+                windowId: "win_macos_1_1"
+            )
+        )
+
+        XCTAssertThrowsError(
+            try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: -25205, // kAXErrorAttributeUnsupported
+                sizeErrorRaw: 0,
+                windowId: "win_macos_1_1"
+            )
+        ) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .helperUnavailable)
+            XCTAssertEqual(failure?.retryable, true)
+            XCTAssertEqual(failure?.windowId, "win_macos_1_1")
+            XCTAssertTrue(failure?.message.contains("-25205") ?? false)
+        }
+
+        XCTAssertThrowsError(
+            try MoveResizeStatusGuard.validateMoveResize(
+                positionErrorRaw: 0,
+                sizeErrorRaw: -25204, // kAXErrorCannotComplete
+                windowId: "win_macos_1_2"
+            )
+        ) { err in
+            let failure = err as? DesktopCuaFailure
+            XCTAssertEqual(failure?.code, .helperUnavailable)
+            XCTAssertEqual(failure?.retryable, true)
+            XCTAssertEqual(failure?.windowId, "win_macos_1_2")
+            XCTAssertTrue(failure?.message.contains("-25204") ?? false)
+        }
+    }
+
+    func testPasteboardSnapshotFilterCapsBytesAndSkipsBinaryAndFilePromiseUTIs() {
+        XCTAssertEqual(PasteboardSnapshotFilter.defaultMaxSavedBytes, 4 * 1024 * 1024)
+        XCTAssertEqual(PasteboardSnapshotFilter.postPasteSettleInterval, 0.22, accuracy: 0.001)
+
+        XCTAssertTrue(PasteboardSnapshotFilter.shouldSkipType("com.apple.NSFilePromiseItemMetaData"))
+        XCTAssertTrue(PasteboardSnapshotFilter.shouldSkipType("public.file-url"))
+        XCTAssertTrue(PasteboardSnapshotFilter.shouldSkipType("public.tiff"))
+        XCTAssertTrue(PasteboardSnapshotFilter.shouldSkipType("public.png"))
+        XCTAssertFalse(PasteboardSnapshotFilter.shouldSkipType("public.utf8-plain-text"))
+        XCTAssertFalse(PasteboardSnapshotFilter.shouldSkipType("public.html"))
+
+        let items: [[PasteboardSnapshotFilter.Representation]] = [
+            [
+                .init(typeIdentifier: "public.tiff", data: Data(repeating: 0xFF, count: 1024)),
+                .init(typeIdentifier: "com.apple.pasteboard.promised-file-url", data: Data(repeating: 0xAA, count: 128)),
+                .init(typeIdentifier: "public.utf8-plain-text", data: Data(repeating: 0x41, count: 2 * 1024 * 1024)),
+                .init(typeIdentifier: "public.rtf", data: Data(repeating: 0x42, count: 1_500_000)),
+                // Adding 1 MiB more would exceed 4 MiB total cap (2 MiB + 1.5 MiB + 1 MiB > 4 MiB) -> skipped!
+                .init(typeIdentifier: "public.html", data: Data(repeating: 0x43, count: 1024 * 1024))
+            ]
+        ]
+
+        let filtered = PasteboardSnapshotFilter.filterItems(items)
+        XCTAssertEqual(filtered.count, 1)
+        XCTAssertEqual(
+            filtered[0].map(\.typeIdentifier),
+            ["public.utf8-plain-text", "public.rtf"]
+        )
+        let savedBytes = filtered.flatMap { $0 }.reduce(0) { $0 + $1.data.count }
+        XCTAssertLessThanOrEqual(savedBytes, PasteboardSnapshotFilter.defaultMaxSavedBytes)
     }
 }
