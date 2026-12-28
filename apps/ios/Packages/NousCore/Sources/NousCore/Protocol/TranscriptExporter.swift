@@ -183,8 +183,11 @@ public enum TranscriptExporter {
         let regex: NSRegularExpression
         let template: String
 
-        init(_ pattern: String, options: NSRegularExpression.Options = [], template: String) {
-            self.regex = try! NSRegularExpression(pattern: pattern, options: options)
+        init?(_ pattern: String, options: NSRegularExpression.Options = [], template: String) {
+            guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else {
+                return nil
+            }
+            self.regex = compiled
             self.template = template
         }
     }
@@ -235,7 +238,7 @@ public enum TranscriptExporter {
             #"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|COOKIE)[A-Z0-9_]*\s*[:=]\s*["']?)([^\s"'`,;]{8,})(["']?)"#,
             template: "$1[REDACTED]$3"
         ),
-    ]
+    ].compactMap { $0 }
 
     /// Belt-and-suspenders defensive secret redaction before copying or sharing any transcript text.
     public static func sanitizeSecrets(_ text: String) -> String {

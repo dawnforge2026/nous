@@ -1,3 +1,4 @@
+import ImageIO
 import NousCore
 import PhotosUI
 import SwiftUI
@@ -5,15 +6,15 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Timeline Grouping Models (Eliminates 40-Row Tool Spam)
+// MARK: - Timeline Grouping & Memoized Snapshot Models
 
 private struct PairedToolCall: Identifiable, Equatable {
     let id: String
     let toolCallId: String?
     let name: String
     let summary: String?
-    let argumentsText: String?
-    let outputText: String?
+    let rawArguments: JSONValue?
+    let rawOutput: JSONValue?
     let durationMs: Int?
     let isRunning: Bool
     let isError: Bool
@@ -22,13 +23,31 @@ private struct PairedToolCall: Identifiable, Equatable {
 private enum ConversationTimelineItem: Identifiable {
     case event(SessionEvent)
     case toolGroup(id: String, calls: [PairedToolCall])
+    case subagentOverview(id: String, lanes: [SubagentLaneViewModel])
 
     var id: String {
         switch self {
         case .event(let ev): return "ev-\(ev.id)"
         case .toolGroup(let id, _): return id
+        case .subagentOverview(let id, _): return id
         }
     }
+}
+
+private struct SubagentRowItem: Identifiable, Equatable {
+    let id: String
+    let role: String
+    let status: String
+}
+
+private struct MemoizedTimelineData {
+    var items: [ConversationTimelineItem] = []
+    var priorChapterItems: [String: [ConversationTimelineItem]] = [:]
+    var turnsWithDedicatedThinking: Set<Int> = []
+    var approvalResolutionsById: [String: SessionEvent] = [:]
+    var decisionResolutionsById: [String: SessionEvent] = [:]
+    var subagents: [SubagentRowItem] = []
+    var latestErrorEventId: String? = nil
 }
 
 private struct PendingPhotoAttachment: Identifiable {
@@ -39,23 +58,56 @@ private struct PendingPhotoAttachment: Identifiable {
     #endif
 }
 
+private struct DownsampledPhotoPayload: Sendable {
+    let uploadData: Data
+    let mimeType: String
+    let fileExtension: String
+    let thumbnailCGImage: CGImage?
+}
+
+// MARK: - Conversation Detail View
+
 struct ConversationDetailView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String
     var startAtTop: Bool = false
+    var highlightTurnIndex: Int? = nil
+    var showInlineOfflineBanner: Bool = true
+
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var composerText: String = ""
     @State private var pendingAttachments: [PendingPhotoAttachment] = []
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var isUploadingAttachment = false
+    @State private var isSendingTurn = false
+    @FocusState private var isComposerFocused: Bool
 
+    // Memoized timeline & O(1) find match map
+    @State private var cachedTimeline = MemoizedTimelineData()
+    @State private var cachedFindMatchIds: [String] = []
+    @State private var cachedFindMatchIndexById: [String: Int] = [:]
+
+    // Scroll, pagination & search-jump state
+    @State private var isPinnedToBottom = true
+    @State private var isViewportShort = false
+    @State private var hasSettledInitialScroll = false
+    @State private var pendingPrependAnchorId: String? = nil
+    @State private var lastLegacyPaginateAt: Date = .distantPast
+    @State private var didScrollToHighlightTurn = false
+    @State private var highlightedEventId: String? = nil
+
+    // Unified floating tray (Action Dock + Session Plan Bar)
     @State private var showPlanExpanded = false
-    @State private var showSubagentsExpanded = false
+    @State private var inspectedSubagent: SubagentLaneViewModel? = nil
+    @State private var fetchedSubagentSummaries: [SubagentSummaryRecord] = []
     @State private var isActionDockExpanded = false
     @State private var actionDockIndex = 0
-    @State private var isPinnedToBottom = true
-    @State private var pendingPrependAnchorId: String? = nil
+    @State private var knownDockItemIds: Set<String> = []
+    @State private var didSeedDockItems = false
+    @State private var showSubagentsExpanded = false
 
+    // Sheets, alerts & dialogs
     @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var showModelSwitcher = false
     @State private var showSessionInspector = false
@@ -68,12 +120,17 @@ struct ConversationDetailView: View {
     @State private var lightboxArtifact: ArtifactRef? = nil
     @State private var pendingSharePayload: LazySharePayload? = nil
 
+    // Voice hold-to-speak (150ms hold gate + error toast + lifecycle cleanup)
     @State private var voiceDispatcher = VoiceDispatcher()
     @State private var isHoldingVoice = false
     @State private var isCancellingVoiceDrag = false
     @State private var voiceHoldStartedAt: Date? = nil
+    @State private var voiceHoldDelayTask: Task<Void, Never>? = nil
     @State private var showVoiceConfirmBar = false
     @State private var voiceConfirmText: String = ""
+    @State private var voiceErrorToast: String? = nil
+
+    // MARK: - Lightweight Derived Accessors
 
     private var session: SessionSummary? {
         store.snapshot.sessions.first(where: { $0.id == sessionId })
@@ -89,6 +146,17 @@ struct ConversationDetailView: View {
         return store.snapshot.nodes.first(where: { $0.id == nodeId })
     }
 
+    private var filePreviewContext: FilePreviewTarget {
+        let projectRepo = session?.projectId.flatMap { pid in
+            store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+        }
+        return FilePreviewTarget(
+            sessionId: sessionId,
+            nodeId: session?.nodeId,
+            cwd: session?.worktreePath ?? projectRepo
+        )
+    }
+
     private var catalogContextWindow: Int? {
         guard let s = session else { return nil }
         for provider in store.providerCatalog {
@@ -100,31 +168,10 @@ struct ConversationDetailView: View {
         return nil
     }
 
-    /// Lazily renders the full sanitized Markdown transcript ONLY when explicitly triggered by user tap.
-    private func buildFullTranscriptMarkdown() -> String {
-        guard let s = session else { return "" }
-        return TranscriptExporter.renderMarkdown(
-            session: s,
-            botName: bot?.name,
-            events: store.activeSessionEvents,
-            nodeName: node?.name,
-            catalogContextWindowTokens: catalogContextWindow
-        )
-    }
-
-    private var matchingFindEventIds: [String] {
-        guard isFindBarPresented else { return [] }
-        return ConversationSearchMatcher.matchingEventIds(query: findQuery, in: store.activeSessionEvents)
-    }
-
     private var activeFindEventId: String? {
-        guard !matchingFindEventIds.isEmpty else { return nil }
-        let clamped = min(max(0, activeFindIndex), matchingFindEventIds.count - 1)
-        return matchingFindEventIds[clamped]
-    }
-
-    private var latestErrorEventId: String? {
-        store.activeSessionEvents.last(where: { $0.kind == "error" })?.id
+        guard !cachedFindMatchIds.isEmpty else { return nil }
+        let clamped = min(max(0, activeFindIndex), cachedFindMatchIds.count - 1)
+        return cachedFindMatchIds[clamped]
     }
 
     private var relatedSessionIds: Set<String> {
@@ -147,381 +194,270 @@ struct ConversationDetailView: View {
         sessionApprovals.count + sessionDecisions.count
     }
 
-    private var subagentEvents: [(id: String, role: String, status: String)] {
-        var map: [String: (role: String, status: String)] = [:]
-        var order: [String] = []
-        for ev in store.activeSessionEvents {
-            if ev.kind == "subagent_spawn", let sid = ev.payload["subagentId"]?.stringValue {
-                if map[sid] == nil { order.append(sid) }
-                map[sid] = (ev.payload["role"]?.stringValue ?? "Subagent", "running")
-            } else if ev.kind == "subagent_done", let sid = ev.payload["subagentId"]?.stringValue {
-                let prevRole = map[sid]?.role ?? ev.payload["role"]?.stringValue ?? "Subagent"
-                if map[sid] == nil { order.append(sid) }
-                map[sid] = (prevRole, ev.payload["status"]?.stringValue ?? "completed")
-            }
-        }
-        return order.compactMap { id in
-            guard let item = map[id] else { return nil }
-            return (id: id, role: item.role, status: item.status)
-        }
+    private var currentDockItemIds: Set<String> {
+        var ids = Set<String>()
+        for a in sessionApprovals { ids.insert("appr:\(a.approvalId)") }
+        for d in sessionDecisions { ids.insert("dec:\(d.id)") }
+        return ids
     }
 
-    /// Groups consecutive `tool_call`/`tool_result` (and `tool_start`/`tool_end`) events
-    /// and pairs them by `callId`/`toolCallId` into compact collapsible timeline cards.
-    private var timelineItems: [ConversationTimelineItem] {
-        buildTimelineItems(from: store.activeSessionEvents)
+    private var earliestChapterWithMore: LoadedRolloverChapter? {
+        store.priorChapters.first(where: { $0.hasMore })
     }
 
-    private func buildTimelineItems(from events: [SessionEvent], idPrefix: String = "") -> [ConversationTimelineItem] {
-        var result: [ConversationTimelineItem] = []
-        var activeToolOrder: [String] = []
-        var activeToolMap: [String: PairedToolCall] = [:]
-        var groupFirstSeq: Int? = nil
-
-        func flushToolGroup() {
-            guard !activeToolOrder.isEmpty else { return }
-            let calls = activeToolOrder.compactMap { activeToolMap[$0] }
-            result.append(.toolGroup(id: "\(idPrefix)tools-\(groupFirstSeq ?? 0)-\(calls.count)", calls: calls))
-            activeToolOrder.removeAll()
-            activeToolMap.removeAll()
-            groupFirstSeq = nil
-        }
-
-        for ev in events {
-            if ev.kind == "tool_start" || ev.kind == "tool_call" || ev.kind == "tool_end" || ev.kind == "tool_result" {
-                if groupFirstSeq == nil { groupFirstSeq = ev.seq }
-                let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
-                let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
-                let key = callId ?? "\(name)-\(ev.seq)"
-
-                if ev.kind == "tool_start" || ev.kind == "tool_call" {
-                    let inputVal = ev.payload["arguments"] ?? ev.payload["input"] ?? ev.payload["args"]
-                    let args = formatJsonField(inputVal)
-                    let summary = ev.payload["summary"]?.stringValue
-                        ?? ev.payload["command"]?.stringValue
-                        ?? inputVal?["toolSummary"]?.stringValue
-                        ?? inputVal?["command"]?.stringValue
-                        ?? inputVal?["CommandLine"]?.stringValue
-                        ?? inputVal?["path"]?.stringValue
-                        ?? inputVal?["file_path"]?.stringValue
-                        ?? inputVal?["query"]?.stringValue
-                        ?? inputVal?["url"]?.stringValue
-                    let call = PairedToolCall(
-                        id: key,
-                        toolCallId: callId,
-                        name: name,
-                        summary: summary,
-                        argumentsText: args,
-                        outputText: nil,
-                        durationMs: nil,
-                        isRunning: true,
-                        isError: false
-                    )
-                    if activeToolMap[key] == nil { activeToolOrder.append(key) }
-                    activeToolMap[key] = call
-                } else {
-                    // Match existing start by callId/toolCallId, or fallback to latest running tool with same name
-                    let targetKey: String
-                    if let callId, activeToolMap[callId] != nil {
-                        targetKey = callId
-                    } else if let matchKey = activeToolOrder.last(where: { activeToolMap[$0]?.name == name && activeToolMap[$0]?.isRunning == true }) {
-                        targetKey = matchKey
-                    } else {
-                        targetKey = key
-                    }
-                    let existing = activeToolMap[targetKey]
-                    let outText = formatJsonField(ev.payload["output"] ?? ev.payload["result"] ?? ev.payload["error"])
-                    let isErr = (ev.payload["ok"]?.boolValue == false)
-                        || (ev.payload["isError"]?.boolValue == true)
-                        || (ev.payload["error"]?.stringValue != nil)
-                    let updated = PairedToolCall(
-                        id: targetKey,
-                        toolCallId: callId ?? existing?.toolCallId,
-                        name: existing?.name ?? name,
-                        summary: existing?.summary ?? ev.payload["summary"]?.stringValue,
-                        argumentsText: existing?.argumentsText,
-                        outputText: outText,
-                        durationMs: ev.payload["durationMs"]?.intValue,
-                        isRunning: false,
-                        isError: isErr
-                    )
-                    if activeToolMap[targetKey] == nil { activeToolOrder.append(targetKey) }
-                    activeToolMap[targetKey] = updated
-                }
-            } else if ev.isConversationalVisible {
-                flushToolGroup()
-                result.append(.event(ev))
-            }
-        }
-        flushToolGroup()
-        return result
+    private var canLoadMoreHistory: Bool {
+        earliestChapterWithMore != nil
+            || store.hasMoreSessionEvents
+            || store.nextPreviousChapterGeneration != nil
     }
+
+    private var isLoadingMoreHistory: Bool {
+        store.isLoadingEarlierEvents
+            || store.isLoadingPreviousChapter
+            || store.isLoadingEarlierChapterEvents
+    }
+
+    private var isSessionReadOnly: Bool {
+        guard let s = session else { return false }
+        return s.archived || s.status == "closed"
+    }
+
+    private var hasDraftContent: Bool {
+        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+    }
+
+    private var isInitialLoadingState: Bool {
+        (store.loadedSessionId != sessionId || store.isSyncing)
+            && cachedTimeline.items.isEmpty
+            && store.priorChapters.isEmpty
+    }
+
+    // MARK: - Body
 
     var body: some View {
-        VStack(spacing: 0) {
-            stickyStatusBar
+        GeometryReader { outerGeo in
+            let trayMaxHeight = min(360, max(180, outerGeo.size.height * 0.45))
 
-            if !store.hubs.isEmpty && store.connectionStatus.badge == .offline {
-                OfflineReconnectBanner(store: store)
-            }
+            VStack(spacing: 0) {
+                if let s = session {
+                    stickyStatusBar(s)
+                }
 
-            ScrollViewReader { proxy in
-                VStack(spacing: 0) {
-                    if isFindBarPresented {
-                        inlineFindBar(proxy: proxy)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
+                if showInlineOfflineBanner && !store.hubs.isEmpty && store.connectionStatus.badge == .offline {
+                    OfflineReconnectBanner(store: store)
+                }
 
-                    ZStack(alignment: .bottomTrailing) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            if store.hasMoreSessionEvents {
-                                HStack {
-                                    Spacer()
-                                    Button {
-                                        Haptics.light()
-                                        let anchorId = timelineItems.first?.id
-                                        pendingPrependAnchorId = anchorId
-                                        Task {
-                                            await store.loadEarlierSessionEvents(sessionId: sessionId)
-                                            if let anchorId {
-                                                // Preserve reading viewport without snapping back to bottom
-                                                await MainActor.run {
-                                                    proxy.scrollTo(anchorId, anchor: .top)
-                                                    pendingPrependAnchorId = nil
+                ScrollViewReader { proxy in
+                    VStack(spacing: 0) {
+                        if isFindBarPresented {
+                            inlineFindBar(proxy: proxy)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+
+                        ZStack(alignment: .bottomTrailing) {
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 14) {
+                                    // Top pagination status / iOS 17 sentinel / end-cap
+                                    historyPaginationHeader(proxy: proxy)
+
+                                    if isInitialLoadingState {
+                                        initialConversationLoadingView
+                                    } else if cachedTimeline.items.isEmpty && store.priorChapters.isEmpty && session?.isActiveTurn != true {
+                                        emptyConversationView
+                                    } else {
+                                        // Loaded Prior Rollover Chapters
+                                        ForEach(store.priorChapters) { chapter in
+                                            let chapterItems = cachedTimeline.priorChapterItems[chapter.id] ?? []
+                                            VStack(alignment: .leading, spacing: 14) {
+                                                HStack(spacing: 8) {
+                                                    Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                                                    Text(L10n.t(
+                                                        "Chapter Gen \(chapter.generation.generationIndex)",
+                                                        "第 \(chapter.generation.generationIndex) 代章节"
+                                                    ))
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(NousTheme.inkTertiary)
+                                                    .fixedSize()
+                                                    Rectangle().fill(NousTheme.hairline).frame(height: 1)
                                                 }
-                                            } else {
-                                                pendingPrependAnchorId = nil
-                                            }
-                                        }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            if store.isLoadingEarlierEvents {
-                                                ProgressView().controlSize(.mini)
-                                            } else {
-                                                Image(systemName: "clock.arrow.circlepath")
-                                            }
-                                            Text(L10n.t("Load Earlier Messages", "加载更早的消息"))
-                                                .font(.caption.weight(.semibold))
-                                        }
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(NousTheme.surfaceElevated, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(store.isLoadingEarlierEvents)
-                                    .accessibilityIdentifier("conversation-load-earlier-button")
-                                    Spacer()
-                                }
-                                .padding(.top, 2)
-                            } else if let prevGen = store.nextPreviousChapterGeneration {
-                                HStack {
-                                    Spacer()
-                                    Button {
-                                        Haptics.light()
-                                        let anchorId = store.priorChapters.first.map { "chapter-header-\($0.id)" } ?? timelineItems.first?.id
-                                        pendingPrependAnchorId = anchorId
-                                        Task {
-                                            await store.loadPreviousRolloverChapter(for: sessionId)
-                                            if let anchorId {
-                                                await MainActor.run {
-                                                    proxy.scrollTo(anchorId, anchor: .top)
-                                                    pendingPrependAnchorId = nil
+                                                .id("chapter-header-\(chapter.id)")
+
+                                                ForEach(chapterItems) { item in
+                                                    switch item {
+                                                    case .event(let ev):
+                                                        eventRow(ev)
+                                                            .id("ch-\(chapter.id)-\(item.id)")
+                                                    case .toolGroup(_, let calls):
+                                                        GroupedToolTimelineCard(calls: calls, initiallyExpanded: false) { tapped in
+                                                            Haptics.light()
+                                                            inspectedToolCall = tapped
+                                                        }
+                                                        .id(item.id)
+                                                    case .subagentOverview(_, let lanes):
+                                                        SubagentOverviewCardView(lanes: lanes) { tapped in
+                                                            Haptics.light()
+                                                            inspectedSubagent = tapped
+                                                        }
+                                                        .id(item.id)
+                                                    }
                                                 }
-                                            } else {
-                                                pendingPrependAnchorId = nil
                                             }
                                         }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            if store.isLoadingPreviousChapter {
-                                                ProgressView().controlSize(.mini)
-                                            } else {
-                                                Image(systemName: "book.pages")
-                                            }
-                                            Text(L10n.t(
-                                                "Load Previous Chapter (Gen \(prevGen.generationIndex))",
-                                                "加载上一章节 (第 \(prevGen.generationIndex) 代)"
-                                            ))
-                                            .font(.caption.weight(.semibold))
-                                        }
-                                        .foregroundStyle(NousTheme.accent)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7)
-                                        .background(NousTheme.accentSoft, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(store.isLoadingPreviousChapter)
-                                    .accessibilityIdentifier("conversation-load-previous-chapter-button")
-                                    Spacer()
-                                }
-                                .padding(.top, 2)
-                            }
 
-                            // Loaded Prior Rollover Chapters
-                            ForEach(store.priorChapters) { chapter in
-                                let chapterItems = buildTimelineItems(from: chapter.events, idPrefix: "ch-\(chapter.id)-")
-                                VStack(alignment: .leading, spacing: 14) {
-                                    HStack(spacing: 8) {
-                                        Rectangle().fill(NousTheme.hairline).frame(height: 1)
-                                        Text(L10n.t(
-                                            "Chapter Gen \(chapter.generation.generationIndex)",
-                                            "第 \(chapter.generation.generationIndex) 代章节"
-                                        ))
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(NousTheme.inkTertiary)
-                                        .fixedSize()
-                                        Rectangle().fill(NousTheme.hairline).frame(height: 1)
-                                    }
-                                    .id("chapter-header-\(chapter.id)")
-
-                                    ForEach(chapterItems) { item in
-                                        switch item {
-                                        case .event(let ev):
-                                            eventRow(ev)
-                                                .id("ch-\(chapter.id)-\(item.id)")
-                                        case .toolGroup(_, let calls):
-                                            GroupedToolTimelineCard(calls: calls, initiallyExpanded: false) { tapped in
-                                                Haptics.light()
-                                                inspectedToolCall = tapped
+                                        ForEach(cachedTimeline.items) { item in
+                                            switch item {
+                                            case .event(let ev):
+                                                eventRow(ev)
+                                                    .id(item.id)
+                                            case .toolGroup(_, let calls):
+                                                GroupedToolTimelineCard(calls: calls, initiallyExpanded: startAtTop) { tapped in
+                                                    Haptics.light()
+                                                    inspectedToolCall = tapped
+                                                }
+                                                .id(item.id)
+                                            case .subagentOverview(_, let lanes):
+                                                SubagentOverviewCardView(lanes: lanes) { tapped in
+                                                    Haptics.light()
+                                                    inspectedSubagent = tapped
+                                                }
+                                                .id(item.id)
                                             }
-                                            .id(item.id)
                                         }
                                     }
+
+                                    // Dedicated child view isolates 60Hz streaming updates from historical rows
+                                    StreamingTailView(
+                                        store: store,
+                                        botName: bot?.name ?? "Nous",
+                                        botSeed: bot?.slug ?? session?.botId ?? "nous",
+                                        modelLabel: session.map { shortModelLabel($0.model) },
+                                        isPinnedToBottom: isPinnedToBottom,
+                                        onScrollToBottom: {
+                                            proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+                                        }
+                                    )
+
+                                    // Invisible bottom scroll anchor
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("conversation-bottom-anchor")
+                                        .modifier(LegacyBottomPinFallbackModifier(isPinnedToBottom: $isPinnedToBottom))
                                 }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 14)
                             }
+                            .contentMargins(.bottom, 16, for: .scrollContent)
+                            .modifier(ConversationScrollGeometryModifier(
+                                isPinnedToBottom: $isPinnedToBottom,
+                                isViewportShort: $isViewportShort,
+                                hasSettledInitialScroll: hasSettledInitialScroll,
+                                canLoadMore: canLoadMoreHistory,
+                                isLoadingMore: isLoadingMoreHistory,
+                                onTriggerLoadMore: {
+                                    triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
+                                }
+                            ))
+                            .background(NousTheme.canvas)
+                            .scrollDismissesKeyboard(.interactively)
+                            .accessibilityIdentifier("conversation-scroll-view")
 
-                            if !subagentEvents.isEmpty {
-                                subagentParallelCard
-                            }
-
-                            ForEach(timelineItems) { item in
-                                switch item {
-                                case .event(let ev):
-                                    eventRow(ev)
-                                        .id(item.id)
-                                case .toolGroup(_, let calls):
-                                    GroupedToolTimelineCard(calls: calls, initiallyExpanded: startAtTop) { tapped in
-                                        Haptics.light()
-                                        inspectedToolCall = tapped
+                            // Floating Scroll-to-Bottom Pill when user scrolls up and viewport is tall enough
+                            if !isPinnedToBottom && !isViewportShort {
+                                Button {
+                                    Haptics.light()
+                                    withAnimation(.easeOut(duration: 0.22)) {
+                                        proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                                     }
-                                    .id(item.id)
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(NousTheme.inkPrimary)
+                                        .frame(width: 38, height: 38)
+                                        .background(.regularMaterial, in: Circle())
+                                        .overlay(Circle().strokeBorder(NousTheme.hairline, lineWidth: 1))
+                                        .shadow(color: Color.black.opacity(0.14), radius: 8, y: 4)
+                                }
+                                .buttonStyle(CalmPressButtonStyle())
+                                .padding(.trailing, 16)
+                                .padding(.bottom, 12)
+                                .transition(.scale.combined(with: .opacity))
+                                .accessibilityLabel(L10n.t("Scroll to bottom", "回到底部"))
+                                .accessibilityIdentifier("conversation-scroll-bottom-button")
+                            }
+                        }
+                        .onAppear {
+                            rebuildTimelineCache()
+                            rebuildFindMatchCache()
+                            seedDockStateIfNeeded()
+                            performInitialScroll(proxy: proxy)
+                        }
+                        .onChange(of: store.activeSessionEvents) { _, _ in
+                            let prevLastId = cachedTimeline.items.last?.id
+                            rebuildTimelineCache()
+                            rebuildFindMatchCache()
+                            tryScrollToHighlightTurnIfNeeded(proxy: proxy)
+
+                            let nextLastId = cachedTimeline.items.last?.id
+                            if nextLastId != prevLastId,
+                               isPinnedToBottom,
+                               !isLoadingMoreHistory,
+                               pendingPrependAnchorId == nil,
+                               highlightTurnIndex == nil || didScrollToHighlightTurn {
+                                withAnimation(.easeOut(duration: 0.16)) {
+                                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                                 }
                             }
-
-                            // Live Streaming Thinking Disclosure
-                            if !store.streamingThinking.isEmpty {
-                                ThinkingDisclosureCard(
-                                    text: store.streamingThinking,
-                                    isLive: true,
-                                    initiallyExpanded: true
-                                )
-                                .id("streaming-thinking")
+                        }
+                        .onChange(of: store.priorChapters) { _, _ in
+                            rebuildTimelineCache()
+                        }
+                        .onChange(of: findQuery) { _, _ in
+                            rebuildFindMatchCache()
+                            activeFindIndex = 0
+                            if let firstMatchId = cachedFindMatchIds.first {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    proxy.scrollTo("ev-\(firstMatchId)", anchor: .center)
+                                }
                             }
-
-                            // Live Streaming Assistant Prose
-                            if !store.streamingText.isEmpty {
-                                assistantHeader
-                                MarkdownContentView(text: store.streamingText, artifacts: [], store: store)
-                                    .equatable()
-                                    .id("streaming-tail")
-                            }
-
-                            // Invisible bottom scroll anchor (bottom-pin tracking uses scroll geometry on iOS 18+
-                            // to prevent LazyVStack onAppear/onDisappear layout feedback loops)
-                            Color.clear
-                                .frame(height: 1)
-                                .id("conversation-bottom-anchor")
-                                .modifier(LegacyBottomPinFallbackModifier(isPinnedToBottom: $isPinnedToBottom))
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                    }
-                    .modifier(ScrollGeometryBottomPinModifier(isPinnedToBottom: $isPinnedToBottom))
-                    .background(NousTheme.canvas)
-                    .scrollDismissesKeyboard(.interactively)
-                    .accessibilityIdentifier("conversation-scroll-view")
-
-                    // Floating Scroll-to-Bottom Pill when user scrolls up
-                    if !isPinnedToBottom {
-                        Button {
-                            Haptics.light()
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                            }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .frame(width: 38, height: 38)
-                                .background(.regularMaterial, in: Circle())
-                                .overlay(Circle().strokeBorder(NousTheme.hairline, lineWidth: 1))
-                                .shadow(color: Color.black.opacity(0.14), radius: 8, y: 4)
-                        }
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 12)
-                        .transition(.scale.combined(with: .opacity))
-                        .accessibilityLabel(L10n.t("Scroll to bottom", "回到底部"))
-                        .accessibilityIdentifier("conversation-scroll-bottom-button")
-                    }
-                }
-                .onAppear {
-                    guard !startAtTop else { return }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                    }
-                }
-                .onChange(of: store.activeSessionEvents.last?.id) { _, _ in
-                    if isPinnedToBottom
-                        && !store.isLoadingEarlierEvents
-                        && !store.isLoadingPreviousChapter
-                        && pendingPrependAnchorId == nil {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+                        .onChange(of: isFindBarPresented) { _, _ in
+                            rebuildFindMatchCache()
                         }
                     }
                 }
-                .onChange(of: store.streamingText) { _, newText in
-                    if !newText.isEmpty && isPinnedToBottom {
-                        proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                    }
+
+                // Unified Inset Floating Card Tray (Action Dock + Session Plan Bar — Mutually Exclusive)
+                if totalDockItems > 0 || (session?.latestPlan?.entries.isEmpty == false) {
+                    unifiedFloatingTray(maxExpandedHeight: trayMaxHeight)
                 }
-                .onChange(of: findQuery) { _, _ in
-                    activeFindIndex = 0
-                    if let firstMatchId = matchingFindEventIds.first {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo("ev-\(firstMatchId)", anchor: .center)
-                        }
-                    }
+
+                // Dismissible Voice Error Toast
+                if let voiceErr = voiceErrorToast, !voiceErr.isEmpty {
+                    voiceErrorBanner(voiceErr)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+
+                // Live Hold-to-Speak Recording HUD
+                if isHoldingVoice {
+                    holdToSpeakHUD
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                // Compact Voice Confirm-Bar
+                if showVoiceConfirmBar {
+                    voiceConfirmBar
+                }
+
+                if isSessionReadOnly {
+                    archivedComposerBanner
+                } else {
+                    composerBar
                 }
             }
-
-            // Floating Collapsible Multi-Item Action Dock
-            if totalDockItems > 0 {
-                inSessionActionDock
-            }
-
-            // Floating Collapsible SessionPlanBar directly above Composer
-            if let plan = session?.latestPlan, !plan.entries.isEmpty {
-                floatingSessionPlanBar(plan)
-            }
-
-            // Live Hold-to-Speak Recording HUD
-            if isHoldingVoice {
-                holdToSpeakHUD
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            // Compact Voice Confirm-Bar
-            if showVoiceConfirmBar {
-                voiceConfirmBar
-            }
-
-            composerBar
+            .animation(.easeInOut(duration: 0.18), value: voiceErrorToast)
         }
         .background(NousTheme.canvas)
+        .environment(\.nousFilePreviewContext, filePreviewContext)
         .navigationTitle(session?.displayTitle ?? L10n.t("Session", "会话"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -560,7 +496,58 @@ struct ConversationDetailView: View {
             }
         }
         .task(id: sessionId) {
+            hasSettledInitialScroll = false
+            didScrollToHighlightTurn = false
+            didSeedDockItems = false
+            fetchedSubagentSummaries = []
             await store.openSession(sessionId)
+            if let res = try? await store.fetchSessionSubagents(sessionId: sessionId) {
+                fetchedSubagentSummaries = res.subagents
+            }
+            rebuildTimelineCache()
+            rebuildFindMatchCache()
+        }
+        .onChange(of: fetchedSubagentSummaries) { _, _ in
+            rebuildTimelineCache()
+        }
+        .onChange(of: isComposerFocused) { _, focused in
+            if focused && (isActionDockExpanded || showPlanExpanded) {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    isActionDockExpanded = false
+                    showPlanExpanded = false
+                }
+            }
+        }
+        .onChange(of: currentDockItemIds) { _, nextIds in
+            if !didSeedDockItems {
+                knownDockItemIds = nextIds
+                didSeedDockItems = true
+                return
+            }
+            let arrivedNew = !nextIds.subtracting(knownDockItemIds).isEmpty
+            knownDockItemIds = nextIds
+            if arrivedNew && !isComposerFocused {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                    showPlanExpanded = false
+                    isActionDockExpanded = true
+                }
+            }
+            if nextIds.isEmpty {
+                isActionDockExpanded = false
+            }
+        }
+        .onChange(of: voiceDispatcher.errorMessage) { _, err in
+            guard let err, !err.isEmpty else { return }
+            Haptics.error()
+            voiceErrorToast = err
+        }
+        .onChange(of: scenePhase) { _, nextPhase in
+            if nextPhase != .active {
+                cancelActiveVoiceHold()
+            }
+        }
+        .onDisappear {
+            cancelActiveVoiceHold()
         }
         .onChange(of: selectedPhotoItem) { _, item in
             guard let item else { return }
@@ -568,6 +555,15 @@ struct ConversationDetailView: View {
                 await uploadPickedPhoto(item)
                 selectedPhotoItem = nil
             }
+        }
+        .sheet(item: $inspectedSubagent) { lane in
+            SubagentDetailSheetView(
+                store: store,
+                sessionId: sessionId,
+                lane: lane,
+                localEvents: store.activeSessionEvents
+            )
+            .environment(\.nousFilePreviewContext, filePreviewContext)
         }
         .sheet(item: $inspectedToolCall) { call in
             ToolCallDetailSheet(call: call)
@@ -614,60 +610,530 @@ struct ConversationDetailView: View {
         }
     }
 
-    // MARK: - Sticky Compact Status Bar
+    // MARK: - Timeline Memoization & Find Cache
 
-    private var stickyStatusBar: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                if let s = session {
-                    SessionStateBadge(state: s.effectiveDerivedState)
-                    if let started = store.activeTurnStartedAtMs ?? s.activeTurnStartedAt, s.isActiveTurn {
-                        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                            let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
-                            HStack(spacing: 3) {
-                                Image(systemName: "timer")
-                                    .font(.caption2)
-                                Text(ActiveTurnTimer(startedAtMs: started).formattedElapsed(nowMs: nowMs))
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
+    private func rebuildTimelineCache() {
+        let events = store.activeSessionEvents
+        let chapters = store.priorChapters
+
+        var turnsWithThinking = Set<Int>()
+        var approvalResById: [String: SessionEvent] = [:]
+        var decisionResById: [String: SessionEvent] = [:]
+        var subagentMap: [String: (role: String, status: String)] = [:]
+        var subagentOrder: [String] = []
+        var latestErrId: String? = nil
+
+        let allEvents = chapters.flatMap(\.events) + events
+        for ev in allEvents where ev.payload["superseded"]?.boolValue != true {
+            if ev.kind == "thinking" || ev.kind == "reasoning",
+               let txt = ev.textContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !txt.isEmpty {
+                turnsWithThinking.insert(ev.turnIndex)
+            } else if ev.kind == "approval_res",
+                      let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue,
+                      !apprId.isEmpty {
+                approvalResById[apprId] = ev
+            } else if (ev.kind == "decision_answered" || ev.kind == "decision_dismissed"),
+                      let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue,
+                      !decId.isEmpty {
+                decisionResById[decId] = ev
+            }
+        }
+
+        for ev in events where ev.payload["superseded"]?.boolValue != true {
+            if ev.kind == "error" {
+                latestErrId = ev.id
+            } else if ev.kind == "subagent_spawn", let sid = ev.payload["subagentId"]?.stringValue {
+                if subagentMap[sid] == nil { subagentOrder.append(sid) }
+                subagentMap[sid] = (ev.payload["role"]?.stringValue ?? "Subagent", "running")
+            } else if ev.kind == "subagent_done", let sid = ev.payload["subagentId"]?.stringValue {
+                let prevRole = subagentMap[sid]?.role ?? ev.payload["role"]?.stringValue ?? "Subagent"
+                if subagentMap[sid] == nil { subagentOrder.append(sid) }
+                subagentMap[sid] = (prevRole, ev.payload["status"]?.stringValue ?? "completed")
+            }
+        }
+
+        let mainItems = buildTimelineItems(
+            from: events,
+            summaries: fetchedSubagentSummaries,
+            idPrefix: "",
+            approvalResolutions: approvalResById,
+            decisionResolutions: decisionResById
+        )
+
+        var chapterItemsMap: [String: [ConversationTimelineItem]] = [:]
+        for ch in chapters {
+            chapterItemsMap[ch.id] = buildTimelineItems(
+                from: ch.events,
+                summaries: [],
+                idPrefix: "ch-\(ch.id)-",
+                approvalResolutions: approvalResById,
+                decisionResolutions: decisionResById
+            )
+        }
+
+        let subagentRows = subagentOrder.compactMap { sid -> SubagentRowItem? in
+            guard let item = subagentMap[sid] else { return nil }
+            return SubagentRowItem(id: sid, role: item.role, status: item.status)
+        }
+
+        cachedTimeline = MemoizedTimelineData(
+            items: mainItems,
+            priorChapterItems: chapterItemsMap,
+            turnsWithDedicatedThinking: turnsWithThinking,
+            approvalResolutionsById: approvalResById,
+            decisionResolutionsById: decisionResById,
+            subagents: subagentRows,
+            latestErrorEventId: latestErrId
+        )
+    }
+
+    private func buildTimelineItems(
+        from events: [SessionEvent],
+        summaries: [SubagentSummaryRecord] = [],
+        idPrefix: String,
+        approvalResolutions: [String: SessionEvent],
+        decisionResolutions: [String: SessionEvent]
+    ) -> [ConversationTimelineItem] {
+        // Track which approval/decision request IDs are present in this event slice
+        // so paired resolution events do not render duplicate standalone rows.
+        var approvalReqIdsInSlice = Set<String>()
+        var decisionReqIdsInSlice = Set<String>()
+        for ev in events where ev.payload["superseded"]?.boolValue != true {
+            if ev.kind == "approval_req",
+               let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue,
+               !apprId.isEmpty {
+                approvalReqIdsInSlice.insert(apprId)
+            } else if ev.kind == "decision_requested",
+                      let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue,
+                      !decId.isEmpty {
+                decisionReqIdsInSlice.insert(decId)
+            }
+        }
+
+        let lanesByTurn = SubagentTimelineParser.buildLanesByTurn(events: events, summaries: summaries)
+        var emittedSubagentTurns: Set<Int> = []
+        var currentTurnIndex: Int? = nil
+
+        var result: [ConversationTimelineItem] = []
+        var activeToolOrder: [String] = []
+        var activeToolMap: [String: PairedToolCall] = [:]
+        var groupLastSeq: Int? = nil
+
+        func flushToolGroup() {
+            guard !activeToolOrder.isEmpty else { return }
+            let calls = activeToolOrder.compactMap { activeToolMap[$0] }
+            // Immutable anchor anchored to the LAST seq in the group so prepended history never mutates IDs
+            result.append(.toolGroup(id: "\(idPrefix)tools-end-\(groupLastSeq ?? 0)", calls: calls))
+            activeToolOrder.removeAll()
+            activeToolMap.removeAll()
+            groupLastSeq = nil
+        }
+
+        func emitSubagentsIfNeeded(for turnIndex: Int) {
+            guard !emittedSubagentTurns.contains(turnIndex),
+                  let lanes = lanesByTurn[turnIndex],
+                  !lanes.isEmpty else { return }
+            emittedSubagentTurns.insert(turnIndex)
+            result.append(.subagentOverview(id: "\(idPrefix)subagents-turn-\(turnIndex)", lanes: lanes))
+        }
+
+        for ev in events {
+            if ev.payload["superseded"]?.boolValue == true {
+                continue
+            }
+
+            if let prevTurn = currentTurnIndex, ev.turnIndex != prevTurn {
+                flushToolGroup()
+                emitSubagentsIfNeeded(for: prevTurn)
+            }
+            currentTurnIndex = ev.turnIndex
+
+            if SubagentTimelineParser.isSubagentInternalEvent(ev) {
+                continue
+            }
+
+            if ev.isToolEvent {
+                groupLastSeq = max(groupLastSeq ?? ev.seq, ev.seq)
+                let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
+                let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
+                let key = callId ?? "\(name)-\(ev.seq)"
+
+                if ev.kind == "tool_start" || ev.kind == "tool_call" {
+                    let inputVal = ev.payload["arguments"] ?? ev.payload["input"] ?? ev.payload["args"]
+                    let summary = ev.payload["summary"]?.stringValue
+                        ?? ev.payload["command"]?.stringValue
+                        ?? inputVal?["toolSummary"]?.stringValue
+                        ?? inputVal?["command"]?.stringValue
+                        ?? inputVal?["CommandLine"]?.stringValue
+                        ?? inputVal?["path"]?.stringValue
+                        ?? inputVal?["file_path"]?.stringValue
+                        ?? inputVal?["query"]?.stringValue
+                        ?? inputVal?["url"]?.stringValue
+                    let call = PairedToolCall(
+                        id: key,
+                        toolCallId: callId,
+                        name: name,
+                        summary: summary,
+                        rawArguments: inputVal,
+                        rawOutput: nil,
+                        durationMs: nil,
+                        isRunning: true,
+                        isError: false
+                    )
+                    if activeToolMap[key] == nil { activeToolOrder.append(key) }
+                    activeToolMap[key] = call
+                } else {
+                    let targetKey: String
+                    if let callId, activeToolMap[callId] != nil {
+                        targetKey = callId
+                    } else if let matchKey = activeToolOrder.last(where: { activeToolMap[$0]?.name == name && activeToolMap[$0]?.isRunning == true }) {
+                        targetKey = matchKey
+                    } else {
+                        targetKey = key
+                    }
+                    let existing = activeToolMap[targetKey]
+                    let rawOut = ev.payload["output"] ?? ev.payload["result"] ?? ev.payload["error"]
+                    let isErr = (ev.payload["ok"]?.boolValue == false)
+                        || (ev.payload["isError"]?.boolValue == true)
+                        || (ev.payload["error"]?.stringValue != nil)
+                    let updated = PairedToolCall(
+                        id: targetKey,
+                        toolCallId: callId ?? existing?.toolCallId,
+                        name: existing?.name ?? name,
+                        summary: existing?.summary ?? ev.payload["summary"]?.stringValue,
+                        rawArguments: existing?.rawArguments,
+                        rawOutput: rawOut,
+                        durationMs: ev.payload["durationMs"]?.intValue,
+                        isRunning: false,
+                        isError: isErr
+                    )
+                    if activeToolMap[targetKey] == nil { activeToolOrder.append(targetKey) }
+                    activeToolMap[targetKey] = updated
+                }
+            } else if ev.isConversationalVisible || ev.kind == "decision_dismissed" {
+                // Skip paired resolution events when their request card renders the paired status inline
+                if ev.kind == "approval_res",
+                   let apprId = ev.payload["approvalId"]?.stringValue ?? ev.payload["id"]?.stringValue,
+                   approvalReqIdsInSlice.contains(apprId),
+                   approvalResolutions[apprId] != nil {
+                    continue
+                }
+                if (ev.kind == "decision_answered" || ev.kind == "decision_dismissed"),
+                   let decId = ev.payload["decisionId"]?.stringValue ?? ev.payload["id"]?.stringValue,
+                   decisionReqIdsInSlice.contains(decId),
+                   decisionResolutions[decId] != nil {
+                    continue
+                }
+
+                flushToolGroup()
+                if ev.kind == "assistant_final" {
+                    emitSubagentsIfNeeded(for: ev.turnIndex)
+                }
+                result.append(.event(ev))
+            }
+        }
+        flushToolGroup()
+        if let lastTurn = currentTurnIndex {
+            emitSubagentsIfNeeded(for: lastTurn)
+        }
+        for turnIdx in lanesByTurn.keys.sorted() where !emittedSubagentTurns.contains(turnIdx) {
+            emitSubagentsIfNeeded(for: turnIdx)
+        }
+        return result
+    }
+
+    private func rebuildFindMatchCache() {
+        guard isFindBarPresented else {
+            if !cachedFindMatchIds.isEmpty {
+                cachedFindMatchIds = []
+                cachedFindMatchIndexById = [:]
+            }
+            return
+        }
+        let ids = ConversationSearchMatcher.matchingEventIds(query: findQuery, in: store.activeSessionEvents)
+        cachedFindMatchIds = ids
+        var map: [String: Int] = [:]
+        map.reserveCapacity(ids.count)
+        for (idx, id) in ids.enumerated() {
+            map[id] = idx
+        }
+        cachedFindMatchIndexById = map
+    }
+
+    private func seedDockStateIfNeeded() {
+        guard !didSeedDockItems else { return }
+        knownDockItemIds = currentDockItemIds
+        didSeedDockItems = true
+    }
+
+    // MARK: - Initial Scroll, Highlight Jump & Infinite History Pagination
+
+    private func performInitialScroll(proxy: ScrollViewProxy) {
+        if highlightTurnIndex != nil {
+            tryScrollToHighlightTurnIfNeeded(proxy: proxy)
+            return
+        }
+        if startAtTop {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                hasSettledInitialScroll = true
+            }
+            return
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            hasSettledInitialScroll = true
+        }
+    }
+
+    private func tryScrollToHighlightTurnIfNeeded(proxy: ScrollViewProxy) {
+        guard let targetTurn = highlightTurnIndex, !didScrollToHighlightTurn else { return }
+        // Prefer matching assistant_final or user_msg on the target turn
+        let matchingEvents = store.activeSessionEvents.filter {
+            $0.turnIndex == targetTurn && $0.isConversationalVisible && $0.payload["superseded"]?.boolValue != true
+        }
+        guard let targetEvent = matchingEvents.first(where: { $0.kind == "user_msg" || $0.kind == "assistant_final" })
+            ?? matchingEvents.first else {
+            return
+        }
+        didScrollToHighlightTurn = true
+        highlightedEventId = targetEvent.id
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            withAnimation(.easeInOut(duration: 0.24)) {
+                proxy.scrollTo("ev-\(targetEvent.id)", anchor: .center)
+            }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            hasSettledInitialScroll = true
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            if highlightedEventId == targetEvent.id {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    highlightedEventId = nil
+                }
+            }
+        }
+    }
+
+    private func triggerLoadEarlierHistory(proxy: ScrollViewProxy, isManualTap: Bool) {
+        guard canLoadMoreHistory, !isLoadingMoreHistory else { return }
+        if isManualTap { Haptics.light() }
+
+        let anchorId: String? = {
+            if let firstChapter = store.priorChapters.first {
+                if let firstItem = cachedTimeline.priorChapterItems[firstChapter.id]?.first {
+                    return firstItem.id.hasPrefix("ch-") ? firstItem.id : "ch-\(firstChapter.id)-\(firstItem.id)"
+                }
+                return "chapter-header-\(firstChapter.id)"
+            }
+            return cachedTimeline.items.first?.id
+        }()
+        pendingPrependAnchorId = anchorId
+
+        Task { @MainActor in
+            if let chapter = earliestChapterWithMore {
+                await store.loadEarlierChapterEvents(chapterSessionId: chapter.id)
+            } else if store.hasMoreSessionEvents {
+                await store.loadEarlierSessionEvents(sessionId: sessionId)
+            } else if store.nextPreviousChapterGeneration != nil {
+                await store.loadPreviousRolloverChapter(for: sessionId)
+            }
+
+            // On iOS 17 fallback (without iOS 18 ScrollPosition contentHeight delta restore),
+            // restore viewport anchor with animations disabled.
+            if #unavailable(iOS 18.0), let anchorId {
+                var txn = Transaction()
+                txn.disablesAnimations = true
+                withTransaction(txn) {
+                    proxy.scrollTo(anchorId, anchor: .top)
+                }
+            }
+            pendingPrependAnchorId = nil
+        }
+    }
+
+    @ViewBuilder
+    private func historyPaginationHeader(proxy: ScrollViewProxy) -> some View {
+        if canLoadMoreHistory {
+            VStack(spacing: 6) {
+                // iOS 17 automatic scroll-to-top sentinel fallback
+                Color.clear
+                    .frame(height: 1)
+                    .modifier(LegacyTopPaginationSentinelModifier(
+                        hasSettledInitialScroll: hasSettledInitialScroll,
+                        canLoadMore: canLoadMoreHistory,
+                        isLoadingMore: isLoadingMoreHistory,
+                        lastTriggerAt: $lastLegacyPaginateAt
+                    ) {
+                        triggerLoadEarlierHistory(proxy: proxy, isManualTap: false)
+                    })
+
+                HStack {
+                    Spacer()
+                    if let prevGen = (earliestChapterWithMore == nil && !store.hasMoreSessionEvents)
+                        ? store.nextPreviousChapterGeneration
+                        : nil {
+                        Button {
+                            triggerLoadEarlierHistory(proxy: proxy, isManualTap: true)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isLoadingMoreHistory {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "book.pages")
+                                        .font(.caption2)
+                                }
+                                Text(L10n.t(
+                                    "Load Previous Chapter (Gen \(prevGen.generationIndex))",
+                                    "加载上一章节 (第 \(prevGen.generationIndex) 代)"
+                                ))
+                                .font(.caption.weight(.semibold))
                             }
                             .foregroundStyle(NousTheme.accent)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.accentSoft, in: Capsule())
                         }
-                    }
-                    if let branch = s.branchName, !branch.isEmpty {
-                        HStack(spacing: 3) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.caption2)
-                            Text(branch)
-                                .font(.caption2.monospaced())
-                                .lineLimit(1)
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(isLoadingMoreHistory)
+                        .accessibilityIdentifier("conversation-load-previous-chapter-button")
+                    } else {
+                        Button {
+                            triggerLoadEarlierHistory(proxy: proxy, isManualTap: true)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isLoadingMoreHistory {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.caption2)
+                                }
+                                Text(
+                                    isLoadingMoreHistory
+                                        ? L10n.t("Loading earlier messages…", "正在加载更早的消息…")
+                                        : L10n.t("Load Earlier Messages", "加载更早的消息")
+                                )
+                                .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.surfaceElevated, in: Capsule())
                         }
-                        .foregroundStyle(NousTheme.inkSecondary)
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(isLoadingMoreHistory)
+                        .accessibilityIdentifier("conversation-load-earlier-button")
                     }
-                    Spacer(minLength: 4)
-                    Button {
-                        Haptics.light()
-                        showModelSwitcher = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text(shortModelLabel(s.model))
-                                .font(.caption2.monospaced().weight(.medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8, weight: .bold))
-                        }
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(NousTheme.surfaceElevated, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize(horizontal: true, vertical: false)
-                    Text(L10n.t("\(s.stepCount) steps", "\(s.stepCount) 步"))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(NousTheme.inkTertiary)
-                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer()
                 }
+            }
+            .padding(.top, 2)
+        } else if !cachedTimeline.items.isEmpty || !store.priorChapters.isEmpty {
+            HStack(spacing: 8) {
+                Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                Text(L10n.t("Beginning of conversation", "已到达会话起点"))
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .fixedSize()
+                Rectangle().fill(NousTheme.hairline).frame(height: 1)
+            }
+            .padding(.vertical, 4)
+            .accessibilityIdentifier("conversation-beginning-cap")
+        }
+    }
+
+    // MARK: - Calm Loading & Empty States
+
+    private var initialConversationLoadingView: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .controlSize(.regular)
+                .tint(NousTheme.accent)
+            Text(L10n.t("Loading conversation…", "正在加载对话…"))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(NousTheme.inkSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 72)
+    }
+
+    private var emptyConversationView: some View {
+        VStack(spacing: 12) {
+            BotMonogramAvatar(
+                name: bot?.name ?? session?.botId ?? "Nous",
+                seed: bot?.slug ?? session?.botId ?? "nous",
+                size: 46
+            )
+            Text(bot?.name ?? L10n.t("Ready to collaborate", "已就绪"))
+                .font(.headline)
+                .foregroundStyle(NousTheme.inkPrimary)
+            if let model = session?.model, !model.isEmpty {
+                SystemCardMetaPill(text: shortModelLabel(model), isMonospaced: true)
+            }
+            Text(L10n.t(
+                "Send a message below or hold the microphone to start working.",
+                "在下方输入指令，或按住麦克风语音派单开始协作。"
+            ))
+            .font(.footnote)
+            .foregroundStyle(NousTheme.inkSecondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 280)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 64)
+    }
+
+    // MARK: - Streamlined 3-Item Sticky Compact Status Bar
+
+    private func stickyStatusBar(_ s: SessionSummary) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.light()
+                    showSessionInspector = true
+                } label: {
+                    HStack(spacing: 8) {
+                        SessionStateBadge(state: s.effectiveDerivedState)
+                        if let started = store.activeTurnStartedAtMs ?? s.activeTurnStartedAt, s.isActiveTurn {
+                            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                                let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
+                                HStack(spacing: 3) {
+                                    Image(systemName: "timer")
+                                        .font(.caption2)
+                                    Text(ActiveTurnTimer(startedAtMs: started).formattedElapsed(nowMs: nowMs))
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                }
+                                .foregroundStyle(NousTheme.accent)
+                                .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Haptics.light()
+                    showModelSwitcher = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(shortModelLabel(s.model))
+                            .font(.caption2.monospaced().weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                    }
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.surfaceElevated, in: Capsule())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("conversation-model-pill")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
@@ -679,7 +1145,7 @@ struct ConversationDetailView: View {
     // MARK: - Inline In-Conversation Find Bar
 
     private func inlineFindBar(proxy: ScrollViewProxy) -> some View {
-        let matches = matchingFindEventIds
+        let matches = cachedFindMatchIds
         let trimmedQuery = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayIndex = matches.isEmpty ? 0 : (min(max(0, activeFindIndex), matches.count - 1) + 1)
 
@@ -785,7 +1251,7 @@ struct ConversationDetailView: View {
     }
 
     private func stepFindMatch(delta: Int, proxy: ScrollViewProxy) {
-        let matches = matchingFindEventIds
+        let matches = cachedFindMatchIds
         guard !matches.isEmpty else { return }
         Haptics.selection()
         let nextIndex = (activeFindIndex + delta + matches.count) % matches.count
@@ -815,9 +1281,147 @@ struct ConversationDetailView: View {
         return Text(attr)
     }
 
-    // MARK: - Floating Session Plan Bar (Directly Above Composer)
+    // MARK: - Unified Inset Floating Card Tray (Action Dock + Session Plan Bar)
 
-    private func floatingSessionPlanBar(_ plan: SessionPlanSnapshot) -> some View {
+    private func unifiedFloatingTray(maxExpandedHeight: CGFloat) -> some View {
+        let hasDock = totalDockItems > 0
+        let plan = session?.latestPlan
+        let hasPlan = (plan?.entries.isEmpty == false)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if hasDock {
+                actionDockTraySection(maxExpandedHeight: maxExpandedHeight)
+            }
+            if hasDock && hasPlan {
+                Divider().overlay(NousTheme.hairline)
+            }
+            if let plan, hasPlan {
+                sessionPlanTraySection(plan, maxExpandedHeight: min(190, maxExpandedHeight))
+            }
+        }
+        .calmCard(
+            cornerRadius: 14,
+            fill: NousTheme.surface,
+            border: hasDock
+                ? (!sessionApprovals.isEmpty ? NousTheme.danger.opacity(0.32) : NousTheme.accent.opacity(0.28))
+                : NousTheme.hairline
+        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(NousTheme.canvas)
+    }
+
+    private func actionDockTraySection(maxExpandedHeight: CGFloat) -> some View {
+        let clampedIdx = min(max(0, actionDockIndex), max(0, totalDockItems - 1))
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    Haptics.selection()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        let willExpand = !isActionDockExpanded
+                        isActionDockExpanded = willExpand
+                        if willExpand {
+                            showPlanExpanded = false
+                            isComposerFocused = false
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: !sessionApprovals.isEmpty ? "exclamationmark.shield.fill" : "list.bullet.rectangle.portrait")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(!sessionApprovals.isEmpty ? NousTheme.danger : NousTheme.accent)
+                        Text(L10n.t("Needs Your Action (\(totalDockItems))", "待你处理 (\(totalDockItems))"))
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                        Image(systemName: isActionDockExpanded ? "chevron.down" : "chevron.up")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if totalDockItems > 1 && isActionDockExpanded {
+                    HStack(spacing: 6) {
+                        Button {
+                            Haptics.selection()
+                            actionDockIndex = (clampedIdx - 1 + totalDockItems) % totalDockItems
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.caption2.weight(.bold))
+                                .padding(5)
+                        }
+                        Text("\(clampedIdx + 1)/\(totalDockItems)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(NousTheme.inkSecondary)
+                        Button {
+                            Haptics.selection()
+                            actionDockIndex = (clampedIdx + 1) % totalDockItems
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                                .padding(5)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(NousTheme.inkPrimary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            if isActionDockExpanded {
+                Divider().overlay(NousTheme.hairline)
+                ScrollView {
+                    Group {
+                        if clampedIdx < sessionApprovals.count {
+                            let approval = sessionApprovals[clampedIdx]
+                            let resolvedBot = approval.botId.flatMap { bid in
+                                store.snapshot.bots.first(where: { $0.id == bid })
+                            } ?? bot
+                            ApprovalCardView(
+                                approval: approval,
+                                bot: resolvedBot,
+                                requireFaceId: store.requireFaceIdForHardL2,
+                                onResolve: { decision in
+                                    await store.resolveApproval(approval, decision: decision)
+                                }
+                            )
+                            .id(approval.approvalId)
+                        } else {
+                            let decIdx = clampedIdx - sessionApprovals.count
+                            if decIdx < sessionDecisions.count {
+                                let decision = sessionDecisions[decIdx]
+                                let resolvedBot = store.snapshot.bots.first(where: { $0.id == decision.botId }) ?? bot
+                                DecisionCardView(
+                                    decision: decision,
+                                    bot: resolvedBot,
+                                    store: store,
+                                    onSubmit: { optionIds, customText in
+                                        await store.answerDecision(decision, optionIds: optionIds, customText: customText)
+                                    },
+                                    onDismiss: {
+                                        await store.dismissDecision(decision)
+                                    }
+                                )
+                                .id(decision.id)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+                .frame(maxHeight: maxExpandedHeight)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("conversation-action-dock")
+    }
+
+    private func sessionPlanTraySection(_ plan: SessionPlanSnapshot, maxExpandedHeight: CGFloat) -> some View {
         let total = plan.entries.count
         let done = plan.entries.filter { $0.status == "completed" }.count
         let activeEntry = plan.entries.first(where: { $0.status == "in_progress" })
@@ -829,7 +1433,12 @@ struct ConversationDetailView: View {
             Button {
                 Haptics.selection()
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                    showPlanExpanded.toggle()
+                    let willExpand = !showPlanExpanded
+                    showPlanExpanded = willExpand
+                    if willExpand {
+                        isActionDockExpanded = false
+                        isComposerFocused = false
+                    }
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
@@ -867,6 +1476,7 @@ struct ConversationDetailView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -891,138 +1501,36 @@ struct ConversationDetailView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                 }
-                .frame(maxHeight: 160)
+                .frame(maxHeight: maxExpandedHeight)
             }
         }
-        .calmCard(cornerRadius: 14, fill: NousTheme.surface, border: NousTheme.hairline)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(NousTheme.canvas)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-plan-bar")
-    }
-
-    // MARK: - Collapsible Subagent Parallel Card
-
-    private var subagentParallelCard: some View {
-        DisclosureGroup(isExpanded: $showSubagentsExpanded) {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(subagentEvents, id: \.id) { item in
-                    HStack(spacing: 8) {
-                        Image(systemName: item.status == "running" ? "circle.dotted" : (item.status == "completed" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"))
-                            .font(.caption)
-                            .foregroundStyle(item.status == "running" ? NousTheme.delegation : (item.status == "completed" ? NousTheme.ok : NousTheme.danger))
-                        Text(item.role)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(NousTheme.inkPrimary)
-                        Spacer()
-                        Text(item.status)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(NousTheme.inkSecondary)
-                    }
-                }
-            }
-            .padding(.top, 8)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.delegation)
-                Text(L10n.t("Parallel Subagents (\(subagentEvents.count))", "并行子智能体 (\(subagentEvents.count))"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.inkPrimary)
-            }
-        }
-        .tint(NousTheme.inkSecondary)
-        .padding(12)
-        .calmCard(cornerRadius: 14, fill: NousTheme.delegation.opacity(0.06), border: NousTheme.delegation.opacity(0.22))
-        .accessibilityIdentifier("conversation-subagent-card")
     }
 
     // MARK: - Event Row Renderer
 
     private var assistantHeader: some View {
-        HStack(spacing: 7) {
-            BotMonogramAvatar(name: bot?.name ?? "Nous", seed: bot?.slug ?? session?.botId ?? "nous", size: 22)
-            Text(bot?.name ?? "Nous")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(NousTheme.inkPrimary)
-            if let model = session?.model, !model.isEmpty {
-                Text(shortModelLabel(model))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(NousTheme.inkTertiary)
-            }
-            Spacer()
-        }
+        AssistantMessageHeaderView(
+            botName: bot?.name ?? "Nous",
+            botSeed: bot?.slug ?? session?.botId ?? "nous",
+            modelLabel: session.map { shortModelLabel($0.model) }
+        )
     }
 
     @ViewBuilder
     private func eventRow(_ event: SessionEvent) -> some View {
-        let matchIndex = matchingFindEventIds.firstIndex(of: event.id)
+        let matchIndex = cachedFindMatchIndexById[event.id]
         let isFindMatch = matchIndex != nil
-        let isActiveFindMatch = (activeFindEventId == event.id)
+        let isActiveFindMatch = (activeFindEventId == event.id) || (highlightedEventId == event.id)
 
         switch event.kind {
         case "user_msg", "user_steer":
-            HStack {
-                Spacer(minLength: 44)
-                VStack(alignment: .trailing, spacing: 6) {
-                    if event.kind == "user_steer" {
-                        Label(L10n.t("Mid-Turn Steer", "运行中插话"), systemImage: "arrow.triangle.turn.up.right.diamond")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.warn)
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        let imageArts = event.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
-                        if !imageArts.isEmpty {
-                            ArtifactThumbnailStrip(artifacts: imageArts, store: store) { tapped in
-                                lightboxArtifact = tapped
-                            }
-                        }
-                        if let text = event.textContent, !text.isEmpty {
-                            highlightedFindText(text, query: findQuery)
-                                .font(.body)
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background(
-                        isActiveFindMatch ? NousTheme.accentSoft : NousTheme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
-                            .strokeBorder(
-                                isActiveFindMatch
-                                    ? NousTheme.accent
-                                    : (isFindMatch ? NousTheme.warn.opacity(0.65) : NousTheme.hairline),
-                                lineWidth: isActiveFindMatch ? 1.8 : 1
-                            )
-                    )
-                    .contextMenu {
-                        if let text = event.textContent, !text.isEmpty {
-                            Button {
-                                Haptics.light()
-                                #if canImport(UIKit)
-                                UIPasteboard.general.string = text
-                                #endif
-                            } label: {
-                                Label(L10n.t("Copy", "复制"), systemImage: "doc.on.doc")
-                            }
-                        }
-                        if event.turnIndex > 0 {
-                            Button(role: .destructive) {
-                                pendingRollbackTarget = (max(0, event.turnIndex - 1), event.textContent ?? "")
-                            } label: {
-                                Label(L10n.t("Edit & Resend (Rollback)", "回滚并重新编辑"), systemImage: "arrow.uturn.backward")
-                            }
-                        }
-                    }
-                }
-            }
+            userEventRow(
+                event,
+                isFindMatch: isFindMatch,
+                isActiveFindMatch: isActiveFindMatch
+            )
 
         case "thinking", "reasoning":
             if let text = event.textContent, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1030,434 +1538,819 @@ struct ConversationDetailView: View {
             }
 
         case "assistant_final":
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    assistantHeader
-                    if let idx = matchIndex {
-                        Text("\(idx + 1)/\(matchingFindEventIds.count)")
-                            .font(.caption2.monospacedDigit().weight(.bold))
-                            .foregroundStyle(isActiveFindMatch ? NousTheme.primaryButtonFg : NousTheme.warn)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                isActiveFindMatch ? NousTheme.accent : NousTheme.warn.opacity(0.15),
-                                in: Capsule()
+            assistantFinalEventRow(
+                event,
+                matchIndex: matchIndex,
+                isFindMatch: isFindMatch,
+                isActiveFindMatch: isActiveFindMatch
+            )
+
+        case "assistant_narration", "assistant_segment":
+            if let text = event.textContent?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(NousTheme.accent.opacity(0.45))
+                        .frame(width: 2.5)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 5) {
+                            Image(systemName: event.kind == "assistant_narration" ? "text.bubble" : "ellipsis.bubble")
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            Text(
+                                event.kind == "assistant_narration"
+                                    ? L10n.t("Update", "阶段进展")
+                                    : L10n.t("Intermediate Output", "阶段输出")
                             )
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                        MarkdownContentView(text: text, artifacts: event.artifacts, store: store, density: .compact)
+                            .equatable()
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                MarkdownContentView(text: event.textContent ?? "", artifacts: event.artifacts, store: store)
-                    .equatable()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(isFindMatch ? 10 : 0)
-            .background(
-                isFindMatch
-                    ? AnyShapeStyle(isActiveFindMatch ? NousTheme.accentSoft : NousTheme.warn.opacity(0.06))
-                    : AnyShapeStyle(Color.clear),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        isActiveFindMatch
-                            ? NousTheme.accent
-                            : (isFindMatch ? NousTheme.warn.opacity(0.5) : Color.clear),
-                        lineWidth: isActiveFindMatch ? 1.5 : 1
-                    )
-            )
-            .contextMenu {
-                if let text = event.textContent, !text.isEmpty {
-                    Button {
-                        Haptics.light()
-                        let sanitizedReply = TranscriptExporter.sanitizeSecrets(text)
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = sanitizedReply
-                        #endif
-                    } label: {
-                        Label(L10n.t("Copy Reply", "复制回复"), systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        Haptics.light()
-                        let sanitizedReply = TranscriptExporter.sanitizeSecrets(text)
-                        pendingSharePayload = LazySharePayload(
-                            subject: session?.displayTitle ?? "Nous",
-                            text: sanitizedReply
-                        )
-                    } label: {
-                        Label(L10n.t("Share Reply", "分享回复"), systemImage: "square.and.arrow.up")
-                    }
-                    Divider()
-                    Button {
-                        Haptics.light()
-                        let transcript = buildFullTranscriptMarkdown()
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = transcript
-                        #endif
-                    } label: {
-                        Label(L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"), systemImage: "doc.text")
-                    }
-                    Button {
-                        Haptics.light()
-                        let transcript = buildFullTranscriptMarkdown()
-                        pendingSharePayload = LazySharePayload(
-                            subject: session?.displayTitle ?? "Nous",
-                            text: transcript
-                        )
-                    } label: {
-                        Label(L10n.t("Share Full Transcript", "分享全文 Markdown"), systemImage: "square.and.arrow.up.on.square")
-                    }
-                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .calmCard(cornerRadius: 11, fill: NousTheme.surface, border: NousTheme.hairline)
             }
 
         case "error":
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(NousTheme.danger)
-                    Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
-                        .font(.footnote)
-                        .foregroundStyle(NousTheme.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack {
-                    Spacer()
-                    Button {
-                        guard !isRetryingFailedTurn else { return }
-                        Haptics.medium()
-                        isRetryingFailedTurn = true
-                        Task {
-                            _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
-                            isRetryingFailedTurn = false
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isRetryingFailedTurn {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .tint(NousTheme.danger)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            Text(L10n.t("Retry Last Turn", "重试上一轮"))
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(NousTheme.danger)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(NousTheme.danger.opacity(0.12), in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isRetryingFailedTurn || (session?.isActiveTurn ?? false))
-                    .accessibilityIdentifier(
-                        event.id == latestErrorEventId
-                            ? "retry-failed-turn-button"
-                            : "retry-failed-turn-button-\(event.seq)"
-                    )
-                }
-            }
-            .padding(11)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .calmCard(
-                cornerRadius: 12,
-                fill: NousTheme.danger.opacity(0.08),
-                border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
-            )
+            errorEventRow(event, isActiveFindMatch: isActiveFindMatch)
 
         case "child_report":
-            let reportText = event.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !reportText.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.turn.down.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(NousTheme.delegation)
-                        Text(
-                            event.payload["fromBotName"]?.stringValue
-                                ?? event.payload["botName"]?.stringValue
-                                ?? L10n.t("Child Agent Report", "子智能体汇报")
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.delegation)
-                        Spacer()
-                        Text(L10n.relativeTime(fromMs: event.createdAt))
-                            .font(.caption2)
-                            .foregroundStyle(NousTheme.inkTertiary)
-                    }
-                    MarkdownContentView(text: reportText, artifacts: event.artifacts, store: store)
-                        .equatable()
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .calmCard(
-                    cornerRadius: 12,
-                    fill: NousTheme.delegation.opacity(0.06),
-                    border: NousTheme.delegation.opacity(0.24)
-                )
-            }
+            childReportEventRow(event)
 
         case "approval_req":
-            let toolName = event.payload["toolName"]?.stringValue ?? "Tool"
-            let summary = event.payload["summary"]?.stringValue ?? L10n.t("Approval requested", "请求执行审批")
-            let isHard = (event.payload["riskTier"]?.stringValue == "hard_l2")
-                || (event.payload["denyAllowSession"]?.boolValue == true)
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: isHard ? "exclamationmark.shield.fill" : "checkmark.shield")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isHard ? NousTheme.danger : NousTheme.warn)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.t("Approval Requested · \(toolName)", "请求审批 · \(toolName)"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isHard ? NousTheme.danger : NousTheme.warn)
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .calmCard(
-                cornerRadius: 11,
-                fill: (isHard ? NousTheme.danger : NousTheme.warn).opacity(0.08),
-                border: (isHard ? NousTheme.danger : NousTheme.warn).opacity(0.24)
-            )
+            pairedApprovalEventRow(event)
 
         case "approval_res":
-            let decision = event.payload["decision"]?.stringValue ?? "resolved"
-            let isRejected = decision == "reject"
-            let resolver = event.payload["resolvedBy"]?.stringValue
-            HStack(spacing: 7) {
-                Image(systemName: isRejected ? "xmark.shield.fill" : "checkmark.shield.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(isRejected ? NousTheme.danger : NousTheme.ok)
-                Text(
-                    isRejected
-                        ? L10n.t("Approval Rejected", "审批已拒绝")
-                        : L10n.t("Approved (\(decision))", "已批准 (\(decision))")
-                )
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isRejected ? NousTheme.danger : NousTheme.ok)
-                if let resolver, !resolver.isEmpty {
-                    Text("· \(resolver)")
-                        .font(.caption2)
-                        .foregroundStyle(NousTheme.inkTertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 7)
-            .calmCard(
-                cornerRadius: 10,
-                fill: (isRejected ? NousTheme.danger : NousTheme.ok).opacity(0.08),
-                border: (isRejected ? NousTheme.danger : NousTheme.ok).opacity(0.22)
-            )
+            standaloneApprovalResRow(event)
 
         case "decision_requested":
-            let title = event.payload["title"]?.stringValue ?? L10n.t("Decision Requested", "待你决策")
-            let question = event.payload["question"]?.stringValue ?? ""
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: "list.bullet.rectangle.portrait.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.accent)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.accent)
-                    if !question.isEmpty {
-                        Text(question)
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .calmCard(cornerRadius: 11, fill: NousTheme.accentSoft, border: NousTheme.accent.opacity(0.24))
+            pairedDecisionEventRow(event)
 
         case "decision_answered":
-            let labels = event.payload["selectedLabels"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            let custom = event.payload["customText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summaryParts = labels + ((custom?.isEmpty == false) ? [custom!] : [])
-            let summary = summaryParts.isEmpty ? L10n.t("Decision answered", "已完成决策") : summaryParts.joined(separator: ", ")
-            HStack(alignment: .top, spacing: 7) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(NousTheme.ok)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.t("Decision Answered", "已回复决策"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.ok)
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .calmCard(cornerRadius: 10, fill: NousTheme.ok.opacity(0.08), border: NousTheme.ok.opacity(0.22))
+            standaloneDecisionAnsweredRow(event)
+
+        case "decision_dismissed":
+            standaloneDecisionDismissedRow(event)
+
+        case "browser_takeover_req":
+            browserTakeoverPillRow(event)
+
+        case "provider_failover":
+            providerFailoverPillRow(event)
+
+        case "cancelled":
+            cancelledPillRow(event)
+
+        case "model_switch":
+            modelSwitchPillRow(event)
 
         case "session_rolled_over":
-            let reason = event.payload["rolloverReason"]?.stringValue
-                ?? event.payload["reason"]?.stringValue
-                ?? L10n.t("Context rolled over to a fresh chapter", "上下文已结转至新章节")
-            let nextSid = event.payload["successorSessionId"]?.stringValue
-                ?? event.payload["newSessionId"]?.stringValue
-                ?? event.payload["rolledOverTo"]?.stringValue
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(NousTheme.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.t("Chapter Rolled Over", "会话已自动结转"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                    Text(reason)
-                        .font(.caption2)
-                        .foregroundStyle(NousTheme.inkSecondary)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 4)
-                if let nextSid, !nextSid.isEmpty, nextSid != sessionId {
-                    Button {
-                        Haptics.light()
-                        Task { await store.openSession(nextSid) }
-                    } label: {
-                        Text(L10n.t("Next Chapter", "打开新章"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.accent)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(NousTheme.accentSoft, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.accent.opacity(0.28))
+            sessionRolledOverCardRow(event)
 
         default:
             EmptyView()
         }
     }
 
-    // MARK: - Collapsible Multi-Item In-Session Action Dock
+    // MARK: - User / System Envelope / Channel Message Rendering
 
-    private var inSessionActionDock: some View {
-        let clampedIdx = min(max(0, actionDockIndex), max(0, totalDockItems - 1))
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    Haptics.selection()
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        isActionDockExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: !sessionApprovals.isEmpty ? "exclamationmark.shield.fill" : "list.bullet.rectangle.portrait")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(!sessionApprovals.isEmpty ? NousTheme.danger : NousTheme.accent)
-                        Text(L10n.t("Needs Your Action (\(totalDockItems))", "待你处理 (\(totalDockItems))"))
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(NousTheme.inkPrimary)
-                        Image(systemName: isActionDockExpanded ? "chevron.down" : "chevron.up")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(NousTheme.inkTertiary)
-                    }
-                }
-                .buttonStyle(.plain)
+    @ViewBuilder
+    private func userEventRow(
+        _ event: SessionEvent,
+        isFindMatch: Bool,
+        isActiveFindMatch: Bool
+    ) -> some View {
+        let rawText = event.textContent ?? ""
 
-                Spacer()
+        // 1. Hub-injected synthetic system turns -> ALWAYS full-width left-aligned SystemEventCardView
+        if event.kind == "user_msg",
+           !rawText.isEmpty,
+           let envelope = SystemTurnEnvelopeParser.parse(rawText) {
+            SystemEventCardView(
+                envelope: envelope,
+                turnIndex: event.turnIndex,
+                createdAtMs: event.createdAt,
+                store: store
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isActiveFindMatch ? NousTheme.accent : (isFindMatch ? NousTheme.warn.opacity(0.6) : Color.clear),
+                        lineWidth: isActiveFindMatch ? 1.8 : 1
+                    )
+            )
+        } else {
+            // 2. Channel / Delegation / Human classification
+            let parsed = ChannelMessageParser.parse(
+                rawText,
+                sessionSource: event.payload["source"]?.stringValue ?? session?.edgeKind,
+                isDelegationSession: (session?.parentSessionId != nil || session?.edgeKind == "delegation")
+            )
+            let imageArts = event.artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
 
-                if totalDockItems > 1 && isActionDockExpanded {
-                    HStack(spacing: 6) {
-                        Button {
-                            Haptics.selection()
-                            actionDockIndex = (clampedIdx - 1 + totalDockItems) % totalDockItems
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.caption2.weight(.bold))
-                                .padding(5)
+            switch parsed.source {
+            case .channel, .delegation:
+                ChannelOrDelegationMessageCard(
+                    parsed: parsed,
+                    isSteer: event.kind == "user_steer",
+                    imageArtifacts: imageArts,
+                    store: store,
+                    isFindMatch: isFindMatch,
+                    isActiveFindMatch: isActiveFindMatch,
+                    findQuery: isFindBarPresented ? findQuery : "",
+                    onTapArtifact: { tapped in lightboxArtifact = tapped },
+                    onRollback: event.turnIndex > 0 ? {
+                        pendingRollbackTarget = (max(0, event.turnIndex - 1), rawText)
+                    } : nil
+                )
+
+            case .human:
+                HStack {
+                    Spacer(minLength: 44)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if event.kind == "user_steer" {
+                            Label(L10n.t("Mid-Turn Steer", "运行中插话"), systemImage: "arrow.triangle.turn.up.right.diamond")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(NousTheme.warn)
                         }
-                        Text("\(clampedIdx + 1)/\(totalDockItems)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(NousTheme.inkSecondary)
-                        Button {
-                            Haptics.selection()
-                            actionDockIndex = (clampedIdx + 1) % totalDockItems
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.bold))
-                                .padding(5)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(NousTheme.inkPrimary)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
 
-            if isActionDockExpanded {
-                Divider().overlay(NousTheme.hairline)
-                ScrollView {
-                    Group {
-                        if clampedIdx < sessionApprovals.count {
-                            let approval = sessionApprovals[clampedIdx]
-                            ApprovalCardView(
-                                approval: approval,
-                                bot: bot,
-                                requireFaceId: store.requireFaceIdForHardL2,
-                                onResolve: { decision in
-                                    await store.resolveApproval(approval, decision: decision)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !imageArts.isEmpty {
+                                ArtifactThumbnailStrip(artifacts: imageArts, store: store) { tapped in
+                                    lightboxArtifact = tapped
                                 }
-                            )
-                        } else {
-                            let decIdx = clampedIdx - sessionApprovals.count
-                            if decIdx < sessionDecisions.count {
-                                let decision = sessionDecisions[decIdx]
-                                DecisionCardView(
-                                    decision: decision,
-                                    bot: bot,
-                                    store: store,
-                                    onSubmit: { optionIds, customText in
-                                        await store.answerDecision(decision, optionIds: optionIds, customText: customText)
-                                    },
-                                    onDismiss: {
-                                        await store.dismissDecision(decision)
-                                    }
+                            }
+                            if !parsed.body.isEmpty {
+                                if isFindMatch && isFindBarPresented && !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    highlightedFindText(parsed.body, query: findQuery)
+                                        .font(.body)
+                                        .foregroundStyle(NousTheme.inkPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else if parsed.hasMarkdownSyntax {
+                                    MarkdownContentView(text: parsed.body, store: store, density: .compact)
+                                        .equatable()
+                                } else {
+                                    Text(parsed.body)
+                                        .font(.body)
+                                        .foregroundStyle(NousTheme.inkPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            isActiveFindMatch ? NousTheme.accentSoft : NousTheme.surfaceElevated,
+                            in: RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: NousTheme.radiusBubble, style: .continuous)
+                                .strokeBorder(
+                                    isActiveFindMatch
+                                        ? NousTheme.accent
+                                        : (isFindMatch ? NousTheme.warn.opacity(0.65) : NousTheme.hairline),
+                                    lineWidth: isActiveFindMatch ? 1.8 : 1
                                 )
+                        )
+                        .contextMenu {
+                            if !rawText.isEmpty {
+                                Button {
+                                    Haptics.light()
+                                    #if canImport(UIKit)
+                                    UIPasteboard.general.string = parsed.body.isEmpty ? rawText : parsed.body
+                                    #endif
+                                } label: {
+                                    Label(L10n.t("Copy", "复制"), systemImage: "doc.on.doc")
+                                }
+                            }
+                            if event.turnIndex > 0 {
+                                Button(role: .destructive) {
+                                    pendingRollbackTarget = (max(0, event.turnIndex - 1), rawText)
+                                } label: {
+                                    Label(L10n.t("Edit & Resend (Rollback)", "回滚并重新编辑"), systemImage: "arrow.uturn.backward")
+                                }
                             }
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
                 }
-                .frame(maxHeight: 270)
             }
         }
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("conversation-action-dock")
     }
 
-    // MARK: - Hold-to-Speak Recording HUD
+    // MARK: - Assistant Final (Thinking + Markdown + Quick-Reply Chips + Policy Rejections)
+
+    @ViewBuilder
+    private func assistantFinalEventRow(
+        _ event: SessionEvent,
+        matchIndex: Int?,
+        isFindMatch: Bool,
+        isActiveFindMatch: Bool
+    ) -> some View {
+        let rawText = event.textContent ?? ""
+        let directives = AssistantDirectiveParser.parse(rawText)
+        // Preserve inline <!-- OUTBOUND_DRAFT --> blocks for MarkdownContentView while stripping [OPTIONS: ...]
+        let displayMarkdown = AssistantDirectiveParser.extractQuickReplyOptions(rawText).cleanedMarkdown
+        let embeddedThinking = event.payload["thinkingText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldShowEmbeddedThinking = (embeddedThinking?.isEmpty == false)
+            && !cachedTimeline.turnsWithDedicatedThinking.contains(event.turnIndex)
+        let policyRejections = event.payload["policyRejections"]?.arrayValue ?? []
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                assistantHeader
+                if let idx = matchIndex {
+                    Text("\(idx + 1)/\(cachedFindMatchIds.count)")
+                        .font(.caption2.monospacedDigit().weight(.bold))
+                        .foregroundStyle(isActiveFindMatch ? NousTheme.primaryButtonFg : NousTheme.warn)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            isActiveFindMatch ? NousTheme.accent : NousTheme.warn.opacity(0.15),
+                            in: Capsule()
+                        )
+                }
+            }
+
+            if shouldShowEmbeddedThinking, let thinking = embeddedThinking {
+                ThinkingDisclosureCard(text: thinking, isLive: false, initiallyExpanded: false)
+            }
+
+            if !displayMarkdown.isEmpty || !event.artifacts.isEmpty {
+                MarkdownContentView(text: displayMarkdown, artifacts: event.artifacts, store: store)
+                    .equatable()
+            }
+
+            if !policyRejections.isEmpty {
+                PolicyRejectionDiagnosticPill(rejections: policyRejections)
+            }
+
+            if !directives.quickReplyOptions.isEmpty && !isSessionReadOnly {
+                FlowPillLayout(spacing: 6) {
+                    ForEach(directives.quickReplyOptions, id: \.self) { option in
+                        Button {
+                            guard !isSendingTurn else { return }
+                            Haptics.medium()
+                            isSendingTurn = true
+                            Task {
+                                _ = await store.sendTurnOrSteer(sessionId: sessionId, text: option)
+                                isSendingTurn = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(option)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(2)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(NousTheme.accent.opacity(0.28), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(isSendingTurn)
+                    }
+                }
+                .padding(.top, 2)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("conversation-quick-replies")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(isFindMatch || isActiveFindMatch ? 10 : 0)
+        .background(
+            (isFindMatch || isActiveFindMatch)
+                ? AnyShapeStyle(isActiveFindMatch ? NousTheme.accentSoft : NousTheme.warn.opacity(0.06))
+                : AnyShapeStyle(Color.clear),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    isActiveFindMatch
+                        ? NousTheme.accent
+                        : (isFindMatch ? NousTheme.warn.opacity(0.5) : Color.clear),
+                    lineWidth: isActiveFindMatch ? 1.5 : 1
+                )
+        )
+        .contextMenu {
+            if !rawText.isEmpty {
+                Button {
+                    Haptics.light()
+                    let sanitizedReply = TranscriptExporter.sanitizeSecrets(rawText)
+                    #if canImport(UIKit)
+                    UIPasteboard.general.string = sanitizedReply
+                    #endif
+                } label: {
+                    Label(L10n.t("Copy Reply", "复制回复"), systemImage: "doc.on.doc")
+                }
+                Button {
+                    Haptics.light()
+                    let sanitizedReply = TranscriptExporter.sanitizeSecrets(rawText)
+                    pendingSharePayload = LazySharePayload(
+                        subject: session?.displayTitle ?? "Nous",
+                        text: sanitizedReply
+                    )
+                } label: {
+                    Label(L10n.t("Share Reply", "分享回复"), systemImage: "square.and.arrow.up")
+                }
+                Divider()
+                Button {
+                    Haptics.light()
+                    Task {
+                        let transcript = await resolveFullTranscriptMarkdown()
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = transcript
+                        #endif
+                    }
+                } label: {
+                    Label(L10n.t("Copy Full Transcript Markdown", "复制全文 Markdown"), systemImage: "doc.text")
+                }
+                Button {
+                    Haptics.light()
+                    Task {
+                        let transcript = await resolveFullTranscriptMarkdown()
+                        pendingSharePayload = LazySharePayload(
+                            subject: session?.displayTitle ?? "Nous",
+                            text: transcript
+                        )
+                    }
+                } label: {
+                    Label(L10n.t("Share Full Transcript", "分享全文 Markdown"), systemImage: "square.and.arrow.up.on.square")
+                }
+            }
+        }
+    }
+
+    // MARK: - Child Reports, Error, Approvals, Decisions & System Pills
+
+    @ViewBuilder
+    private func childReportEventRow(_ event: SessionEvent) -> some View {
+        let batch = ChildReportParser.parse(event: event)
+        if batch.batchOverride != nil || !batch.reports.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if let overrideEnv = batch.batchOverride {
+                    SystemEventCardView(
+                        envelope: .batchOverride(overrideEnv),
+                        turnIndex: event.turnIndex,
+                        createdAtMs: event.createdAt,
+                        store: store
+                    )
+                }
+                ForEach(batch.reports) { report in
+                    ChildReportCardView(
+                        report: report,
+                        store: store,
+                        onOpenChildSession: { childId in
+                            Haptics.light()
+                            Task { await store.openSession(childId) }
+                        }
+                    )
+                }
+            }
+        } else if let fallbackText = event.textContent?.trimmingCharacters(in: .whitespacesAndNewlines), !fallbackText.isEmpty {
+            let fallbackBot = event.payload["fromBotName"]?.stringValue
+                ?? event.payload["botName"]?.stringValue
+                ?? L10n.t("Child Agent", "子智能体")
+            ChildReportCardView(
+                report: ChildReportItem(
+                    id: event.id,
+                    botName: fallbackBot,
+                    childSessionId: event.payload["childSessionId"]?.stringValue,
+                    status: event.payload["status"]?.stringValue,
+                    finalBody: fallbackText,
+                    createdAt: event.createdAt
+                ),
+                store: store,
+                onOpenChildSession: { childId in
+                    Haptics.light()
+                    Task { await store.openSession(childId) }
+                }
+            )
+        }
+    }
+
+    private func errorEventRow(_ event: SessionEvent, isActiveFindMatch: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(NousTheme.danger)
+                Text(event.textContent ?? L10n.t("Turn error", "执行异常"))
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    guard !isRetryingFailedTurn else { return }
+                    Haptics.medium()
+                    isRetryingFailedTurn = true
+                    Task {
+                        _ = await store.retryFailedTurn(sessionId: sessionId, errorTurnIndex: event.turnIndex)
+                        isRetryingFailedTurn = false
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isRetryingFailedTurn {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(NousTheme.danger)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Text(L10n.t("Retry Last Turn", "重试上一轮"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(NousTheme.danger)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(NousTheme.danger.opacity(0.32), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isRetryingFailedTurn || (session?.isActiveTurn ?? false))
+                .accessibilityIdentifier(
+                    event.id == cachedTimeline.latestErrorEventId
+                        ? "retry-failed-turn-button"
+                        : "retry-failed-turn-button-\(event.seq)"
+                )
+            }
+        }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .calmCard(
+            cornerRadius: 12,
+            fill: NousTheme.danger.opacity(0.08),
+            border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
+        )
+    }
+
+    private func pairedApprovalEventRow(_ event: SessionEvent) -> some View {
+        let apprId = event.payload["approvalId"]?.stringValue ?? event.payload["id"]?.stringValue
+        let resolution = apprId.flatMap { cachedTimeline.approvalResolutionsById[$0] }
+        let toolName = event.payload["toolName"]?.stringValue ?? "Tool"
+        let summary = event.payload["summary"]?.stringValue ?? L10n.t("Approval requested", "请求执行审批")
+        let isHard = (event.payload["riskTier"]?.stringValue == "hard_l2")
+            || (event.payload["denyAllowSession"]?.boolValue == true)
+
+        let resolvedDecision = resolution?.payload["decision"]?.stringValue
+        let isRejected = resolvedDecision?.lowercased() == "reject" || resolvedDecision?.lowercased() == "rejected"
+        let resolver = resolution?.payload["resolvedBy"]?.stringValue
+        let accentTint: Color = {
+            if resolution != nil {
+                return isRejected ? NousTheme.danger : NousTheme.ok
+            }
+            return isHard ? NousTheme.danger : NousTheme.warn
+        }()
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(
+                systemName: resolution != nil
+                    ? (isRejected ? "xmark.shield.fill" : "checkmark.shield.fill")
+                    : (isHard ? "exclamationmark.shield.fill" : "checkmark.shield")
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(accentTint)
+            .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                FlowPillLayout(spacing: 6) {
+                    Text(L10n.t("Approval · \(toolName)", "审批 · \(toolName)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentTint)
+                    if let resolvedDecision {
+                        SystemCardMetaPill(
+                            text: L10n.approvalDecision(resolvedDecision),
+                            tint: accentTint,
+                            background: accentTint.opacity(0.14)
+                        )
+                    } else if isHard {
+                        SystemCardMetaPill(
+                            text: "Hard L2",
+                            tint: NousTheme.danger,
+                            background: NousTheme.danger.opacity(0.14)
+                        )
+                    }
+                    if let resolver, !resolver.isEmpty {
+                        Text("· \(resolver)")
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .calmCard(
+            cornerRadius: 11,
+            fill: accentTint.opacity(0.08),
+            border: accentTint.opacity(0.24)
+        )
+    }
+
+    private func standaloneApprovalResRow(_ event: SessionEvent) -> some View {
+        let decision = event.payload["decision"]?.stringValue ?? "resolved"
+        let isRejected = decision.lowercased() == "reject" || decision.lowercased() == "rejected"
+        let resolver = event.payload["resolvedBy"]?.stringValue
+        let tint = isRejected ? NousTheme.danger : NousTheme.ok
+        return HStack(spacing: 7) {
+            Image(systemName: isRejected ? "xmark.shield.fill" : "checkmark.shield.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(L10n.approvalDecision(decision))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            if let resolver, !resolver.isEmpty {
+                Text("· \(resolver)")
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .calmCard(cornerRadius: 10, fill: tint.opacity(0.08), border: tint.opacity(0.22))
+    }
+
+    private func pairedDecisionEventRow(_ event: SessionEvent) -> some View {
+        let decId = event.payload["decisionId"]?.stringValue ?? event.payload["id"]?.stringValue
+        let resolution = decId.flatMap { cachedTimeline.decisionResolutionsById[$0] }
+        let title = event.payload["title"]?.stringValue ?? L10n.t("Decision Requested", "待你决策")
+        let question = event.payload["question"]?.stringValue ?? ""
+        let isDismissed = resolution?.kind == "decision_dismissed"
+        let tint: Color = {
+            if resolution == nil { return NousTheme.accent }
+            return isDismissed ? NousTheme.inkSecondary : NousTheme.ok
+        }()
+
+        let answerSummary: String? = {
+            guard let res = resolution else { return nil }
+            if res.kind == "decision_dismissed" {
+                let reason = res.payload["reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (reason?.isEmpty == false) ? reason : L10n.t("Dismissed", "已忽略")
+            }
+            let labels = res.payload["selectedLabels"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let custom = res.payload["customText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = labels + ((custom?.isEmpty == false) ? [custom!] : [])
+            return parts.isEmpty ? L10n.t("Answered", "已完成决策") : parts.joined(separator: ", ")
+        }()
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(
+                systemName: resolution == nil
+                    ? "list.bullet.rectangle.portrait.fill"
+                    : (isDismissed ? "minus.circle.fill" : "checkmark.circle.fill")
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                FlowPillLayout(spacing: 6) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tint)
+                    if resolution != nil {
+                        SystemCardMetaPill(
+                            text: isDismissed ? L10n.t("Dismissed", "已忽略") : L10n.t("Answered", "已决策"),
+                            tint: tint,
+                            background: tint.opacity(0.14)
+                        )
+                    }
+                }
+                if !question.isEmpty {
+                    Text(question)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let answerSummary, !answerSummary.isEmpty {
+                    Text(answerSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .calmCard(cornerRadius: 11, fill: tint.opacity(0.08), border: tint.opacity(0.24))
+    }
+
+    private func standaloneDecisionAnsweredRow(_ event: SessionEvent) -> some View {
+        let labels = event.payload["selectedLabels"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let custom = event.payload["customText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryParts = labels + ((custom?.isEmpty == false) ? [custom!] : [])
+        let summary = summaryParts.isEmpty ? L10n.t("Decision answered", "已完成决策") : summaryParts.joined(separator: ", ")
+        return HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.ok)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.t("Decision Answered", "已回复决策"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.ok)
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .calmCard(cornerRadius: 10, fill: NousTheme.ok.opacity(0.08), border: NousTheme.ok.opacity(0.22))
+    }
+
+    private func standaloneDecisionDismissedRow(_ event: SessionEvent) -> some View {
+        let reason = event.payload["reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return compactSystemPill(
+            icon: "minus.circle",
+            tint: NousTheme.inkSecondary,
+            title: L10n.t("Decision Dismissed", "决策已忽略"),
+            detail: reason
+        )
+    }
+
+    private func browserTakeoverPillRow(_ event: SessionEvent) -> some View {
+        let reason = event.payload["reason"]?.stringValue ?? L10n.t("Human browser takeover requested", "请求人工接管浏览器")
+        let profile = event.payload["profileId"]?.stringValue
+        let tabLabel = event.payload["tabLabel"]?.stringValue
+        let subtitle = [tabLabel, profile, reason].compactMap { s -> String? in
+            guard let s, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return s
+        }.joined(separator: " · ")
+
+        return compactSystemPill(
+            icon: "globe.badge.chevron.backward",
+            tint: NousTheme.warn,
+            title: L10n.t("Browser Takeover", "浏览器接管"),
+            detail: subtitle
+        )
+    }
+
+    private func providerFailoverPillRow(_ event: SessionEvent) -> some View {
+        let fromProv = event.payload["fromProvider"]?.stringValue
+        let toProv = event.payload["toProvider"]?.stringValue
+        let toModel = event.payload["toModel"]?.stringValue
+        let reason = event.payload["reason"]?.stringValue ?? event.payload["errorMessage"]?.stringValue ?? event.payload["message"]?.stringValue
+        let route: String = {
+            if let fromProv, let toProv {
+                return "\(fromProv) → \(toProv)\(toModel.map { " (\($0))" } ?? "")"
+            }
+            return toProv ?? toModel ?? ""
+        }()
+        let detail = [route, reason].compactMap { s -> String? in
+            guard let s, !s.isEmpty else { return nil }
+            return s
+        }.joined(separator: " · ")
+
+        return compactSystemPill(
+            icon: "arrow.triangle.swap",
+            tint: NousTheme.warn,
+            title: L10n.t("Provider Failover", "模型通道自动切换"),
+            detail: detail.isEmpty ? nil : detail
+        )
+    }
+
+    private func cancelledPillRow(_ event: SessionEvent) -> some View {
+        let reason = event.payload["reason"]?.stringValue ?? event.payload["message"]?.stringValue
+        return compactSystemPill(
+            icon: "stop.circle",
+            tint: NousTheme.inkSecondary,
+            title: L10n.t("Turn Cancelled", "本轮已中止"),
+            detail: reason
+        )
+    }
+
+    private func modelSwitchPillRow(_ event: SessionEvent) -> some View {
+        let model = event.payload["model"]?.stringValue ?? ""
+        let toProvider = event.payload["toProvider"]?.stringValue
+        let effort = event.payload["effort"]?.stringValue
+        var parts: [String] = []
+        if !model.isEmpty { parts.append(model) }
+        if let toProvider, !toProvider.isEmpty { parts.append(toProvider) }
+        if let effort, !effort.isEmpty { parts.append(L10n.effortLevel(effort)) }
+
+        return compactSystemPill(
+            icon: "cpu",
+            tint: NousTheme.accent,
+            title: L10n.t("Model Switched", "已切换模型"),
+            detail: parts.isEmpty ? nil : parts.joined(separator: " · ")
+        )
+    }
+
+    private func compactSystemPill(icon: String, tint: Color, title: String, detail: String?) -> some View {
+        HStack(alignment: .center, spacing: 7) {
+            Image(systemName: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+                .fixedSize(horizontal: true, vertical: false)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .calmCard(cornerRadius: 10, fill: tint.opacity(0.07), border: tint.opacity(0.20))
+    }
+
+    private func sessionRolledOverCardRow(_ event: SessionEvent) -> some View {
+        let reason = event.payload["rolloverReason"]?.stringValue
+            ?? event.payload["reason"]?.stringValue
+            ?? L10n.t("Context rolled over to a fresh chapter", "上下文已结转至新章节")
+        let nextSid = event.payload["successorSessionId"]?.stringValue
+            ?? event.payload["newSessionId"]?.stringValue
+            ?? event.payload["rolledOverTo"]?.stringValue
+        let fromSid = event.payload["fromSessionId"]?.stringValue
+        let matchedGen = fromSid.flatMap { sid in
+            store.activeRolloverChain?.generations.first(where: { $0.sessionId == sid })
+        }
+        let brief = event.payload["continuityBrief"]?.stringValue
+            ?? matchedGen?.continuityBrief
+        let priorTurns = event.payload["priorTurnCount"]?.intValue
+            ?? event.payload["turnCount"]?.intValue
+            ?? matchedGen?.turnCount
+        let priorSteps = event.payload["priorStepCount"]?.intValue
+            ?? event.payload["stepCount"]?.intValue
+            ?? matchedGen?.stepCount
+
+        return SessionRolloverEventCard(
+            reason: reason,
+            continuityBrief: brief,
+            priorTurns: priorTurns,
+            priorSteps: priorSteps,
+            nextSessionId: (nextSid != nil && nextSid != sessionId) ? nextSid : nil,
+            store: store,
+            onOpenNextChapter: { sid in
+                Haptics.light()
+                Task { await store.openSession(sid) }
+            }
+        )
+    }
+
+    // MARK: - Voice Error Toast, Hold-to-Speak HUD & Confirm Bar
+
+    private func voiceErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "mic.slash.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.danger)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(NousTheme.danger)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                voiceErrorToast = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.28))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 4)
+    }
 
     private var holdToSpeakHUD: some View {
         VStack(spacing: 8) {
@@ -1496,8 +2389,6 @@ struct ConversationDetailView: View {
         .padding(.bottom, 4)
     }
 
-    // MARK: - Voice Confirm Bar
-
     private var voiceConfirmBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "waveform")
@@ -1507,21 +2398,33 @@ struct ConversationDetailView: View {
                 .font(.subheadline)
             Button(L10n.t("Send", "发送")) {
                 let text = voiceConfirmText.trimmingCharacters(in: .whitespacesAndNewlines)
-                showVoiceConfirmBar = false
-                voiceConfirmText = ""
-                guard !text.isEmpty else { return }
+                guard !text.isEmpty, !isSendingTurn else { return }
                 Haptics.medium()
-                Task { await store.sendTurnOrSteer(sessionId: sessionId, text: text) }
+                isSendingTurn = true
+                Task {
+                    let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: text)
+                    isSendingTurn = false
+                    if ok {
+                        showVoiceConfirmBar = false
+                        voiceConfirmText = ""
+                    } else {
+                        Haptics.error()
+                    }
+                }
             }
             .buttonStyle(.borderedProminent)
             .tint(NousTheme.primaryButtonBg)
             .controlSize(.small)
+            .disabled(isSendingTurn)
+
             Button {
                 showVoiceConfirmBar = false
                 voiceConfirmText = ""
             } label: {
                 Image(systemName: "xmark")
                     .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
         }
@@ -1530,16 +2433,53 @@ struct ConversationDetailView: View {
         .background(NousTheme.accentSoft)
     }
 
-    // MARK: - Composer Bar
+    // MARK: - Archived / Closed Banner & Composer Bar
+
+    private var archivedComposerBanner: some View {
+        let isArchived = session?.archived == true
+        return HStack(spacing: 10) {
+            Image(systemName: isArchived ? "archivebox.fill" : "lock.fill")
+                .font(.subheadline)
+                .foregroundStyle(NousTheme.inkTertiary)
+            Text(
+                isArchived
+                    ? L10n.t("This session is archived and read-only.", "该会话已归档，当前为只读状态。")
+                    : L10n.t("This session is closed and read-only.", "该会话已关闭，当前为只读状态。")
+            )
+            .font(.footnote)
+            .foregroundStyle(NousTheme.inkSecondary)
+            Spacer(minLength: 4)
+            if isArchived {
+                Button {
+                    Haptics.medium()
+                    Task { await store.updateSession(sessionId: sessionId, archived: false) }
+                } label: {
+                    Text(L10n.t("Unarchive", "恢复会话"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(CalmPressButtonStyle())
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
+        .accessibilityIdentifier("conversation-archived-banner")
+    }
 
     private var composerBar: some View {
         let isRunning = session?.isActiveTurn ?? false
         let uploading = isUploadingAttachment
+
         return VStack(spacing: 6) {
-            // Real Image Thumbnail Preview Chips
+            // Downsampled Image Thumbnail Preview Chips with 32x32pt delete hit targets
             if !pendingAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         ForEach(pendingAttachments) { item in
                             ZStack(alignment: .topTrailing) {
                                 #if canImport(UIKit)
@@ -1562,29 +2502,37 @@ struct ConversationDetailView: View {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption)
                                         .symbolRenderingMode(.palette)
-                                        .foregroundStyle(.white, Color.black.opacity(0.75))
+                                        .foregroundStyle(.white, Color.black.opacity(0.78))
+                                        .frame(width: 32, height: 32)
+                                        .contentShape(Rectangle())
                                 }
-                                .offset(x: 4, y: -4)
+                                .buttonStyle(.plain)
+                                .offset(x: 10, y: -10)
+                                .accessibilityLabel(L10n.t("Remove attachment", "移除附件"))
                             }
-                            .padding(.top, 4)
-                            .padding(.trailing, 4)
+                            .padding(.top, 8)
+                            .padding(.trailing, 8)
                         }
                     }
                     .padding(.horizontal, 14)
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 6) {
                 PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                    if uploading {
-                        ProgressView()
-                            .frame(width: 28, height: 28)
-                    } else {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title2)
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(NousTheme.inkSecondary)
+                    Group {
+                        if uploading {
+                            ProgressView()
+                                .frame(width: 28, height: 28)
+                        } else {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title2)
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
                     }
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
                 }
                 .disabled(uploading)
                 .accessibilityLabel(L10n.t("Attach image", "添加图片附件"))
@@ -1597,8 +2545,9 @@ struct ConversationDetailView: View {
                     axis: .vertical
                 )
                 .lineLimit(1...5)
+                .focused($isComposerFocused)
                 .padding(.horizontal, 13)
-                .padding(.vertical, 8)
+                .padding(.vertical, 9)
                 .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -1606,100 +2555,78 @@ struct ConversationDetailView: View {
                 )
                 .accessibilityIdentifier("conversation-composer-input")
 
-                // Hold-to-Speak with Slide-Up Cancel
-                Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(isHoldingVoice ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.danger) : NousTheme.accent)
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                if !isHoldingVoice {
-                                    Haptics.medium()
-                                    isHoldingVoice = true
-                                    isCancellingVoiceDrag = false
-                                    voiceHoldStartedAt = Date()
-                                    Task {
-                                        await voiceDispatcher.startListening(
-                                            bots: store.snapshot.bots,
-                                            projects: store.snapshot.projects,
-                                            preferredBot: bot
-                                        )
-                                    }
-                                }
-                                let nextCancel = value.translation.height < -60
-                                if nextCancel != isCancellingVoiceDrag {
-                                    Haptics.selection()
-                                    isCancellingVoiceDrag = nextCancel
-                                }
-                            }
-                            .onEnded { _ in
-                                let cancelled = isCancellingVoiceDrag
-                                isHoldingVoice = false
-                                isCancellingVoiceDrag = false
-                                voiceHoldStartedAt = nil
-                                if cancelled {
-                                    Haptics.warning()
-                                    voiceDispatcher.cancel()
-                                    return
-                                }
-                                Haptics.light()
-                                Task {
-                                    let routed = await voiceDispatcher.stopListeningAndFinalize()
-                                    let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                    guard !spoken.isEmpty else { return }
-                                    if store.voiceReleaseToSend {
-                                        await store.sendTurnOrSteer(sessionId: sessionId, text: spoken)
-                                    } else {
-                                        voiceConfirmText = spoken
-                                        showVoiceConfirmBar = true
-                                    }
-                                }
-                            }
-                    )
-                    .accessibilityLabel(L10n.t("Hold to speak", "按住说话"))
-
-                if isRunning && composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty {
+                // Dedicated Stop button ALWAYS accessible during a running turn (even while drafting text)
+                if isRunning {
                     Button {
                         Haptics.warning()
                         Task { await store.cancelSession(sessionId) }
                     } label: {
                         Image(systemName: "stop.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(NousTheme.danger)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 34, height: 34)
+                            .foregroundStyle(NousTheme.dangerButtonFill)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(CalmPressButtonStyle())
                     .accessibilityLabel(L10n.t("Cancel Turn", "中止当前任务"))
                     .accessibilityIdentifier("conversation-cancel-button")
-                } else {
+                }
+
+                // Single morphing trailing 36x36pt (44x44pt hit area) slot:
+                // Send/Steer when text/attachments exist, or Hold-to-Speak Mic when idle & empty
+                if hasDraftContent {
                     Button {
-                        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let refs = pendingAttachments.map(\.ref)
-                        guard !text.isEmpty || !refs.isEmpty else { return }
-                        Haptics.medium()
-                        composerText = ""
-                        pendingAttachments = []
-                        Task {
-                            await store.sendTurnOrSteer(
-                                sessionId: sessionId,
-                                text: text.isEmpty ? "[Attached image]" : text,
-                                artifacts: refs
-                            )
-                        }
+                        submitComposerDraft()
                     } label: {
-                        Image(systemName: isRunning ? "arrow.triangle.turn.up.right.circle.fill" : "arrow.up.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(
-                                (composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
-                                    ? NousTheme.inkTertiary
-                                    : NousTheme.accent
-                            )
+                        Group {
+                            if isSendingTurn {
+                                ProgressView()
+                                    .tint(NousTheme.accent)
+                                    .frame(width: 36, height: 36)
+                            } else {
+                                Image(systemName: isRunning ? "arrow.triangle.turn.up.right.circle.fill" : "arrow.up.circle.fill")
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 36, height: 36)
+                                    .foregroundStyle(NousTheme.primaryButtonBg)
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                     }
-                    .disabled(composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
-                    .accessibilityLabel(L10n.t("Send", "发送"))
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(isSendingTurn)
+                    .accessibilityLabel(isRunning ? L10n.t("Steer", "插话") : L10n.t("Send", "发送"))
                     .accessibilityIdentifier("conversation-send-button")
+                } else if !isRunning {
+                    Image(systemName: isHoldingVoice ? "waveform.circle.fill" : "mic.circle.fill")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 36, height: 36)
+                        .foregroundStyle(
+                            isHoldingVoice
+                                ? (isCancellingVoiceDrag ? NousTheme.inkTertiary : NousTheme.dangerButtonFill)
+                                : NousTheme.accent
+                        )
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { value in
+                                    handleVoiceDragChanged(translationHeight: value.translation.height)
+                                }
+                                .onEnded { _ in
+                                    handleVoiceDragEnded()
+                                }
+                        )
+                        .accessibilityLabel(L10n.t("Hold to speak", "按住说话"))
+                        .accessibilityIdentifier("conversation-voice-hold-button")
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
         }
         .background(.bar)
         .overlay(alignment: .top) { Divider().overlay(NousTheme.hairline) }
@@ -1712,41 +2639,151 @@ struct ConversationDetailView: View {
             .overlay(Image(systemName: "photo").foregroundStyle(NousTheme.inkSecondary))
     }
 
-    // MARK: - Smart Photo Upload (Real MIME Detection + Clean HEIC Transcoding)
+    // MARK: - Composer Submission & Voice Lifecycle Helpers
+
+    private func submitComposerDraft() {
+        let text = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refs = pendingAttachments.map(\.ref)
+        guard (!text.isEmpty || !refs.isEmpty), !isSendingTurn else { return }
+
+        Haptics.medium()
+        isSendingTurn = true
+        let payloadText = text.isEmpty ? "[Attached image]" : text
+        Task {
+            let ok = await store.sendTurnOrSteer(
+                sessionId: sessionId,
+                text: payloadText,
+                artifacts: refs
+            )
+            isSendingTurn = false
+            if ok {
+                composerText = ""
+                pendingAttachments = []
+            } else {
+                // Preserve unsent draft and attachments on failure!
+                Haptics.error()
+            }
+        }
+    }
+
+    private func handleVoiceDragChanged(translationHeight: CGFloat) {
+        if !isHoldingVoice && voiceHoldDelayTask == nil {
+            voiceErrorToast = nil
+            voiceHoldDelayTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled else { return }
+                Haptics.medium()
+                isHoldingVoice = true
+                isCancellingVoiceDrag = false
+                voiceHoldStartedAt = Date()
+                await voiceDispatcher.startListening(
+                    bots: store.snapshot.bots,
+                    projects: store.snapshot.projects,
+                    preferredBot: bot
+                )
+            }
+        }
+
+        if isHoldingVoice {
+            let nextCancel = translationHeight < -60
+            if nextCancel != isCancellingVoiceDrag {
+                Haptics.selection()
+                isCancellingVoiceDrag = nextCancel
+            }
+        }
+    }
+
+    private func handleVoiceDragEnded() {
+        voiceHoldDelayTask?.cancel()
+        voiceHoldDelayTask = nil
+
+        guard isHoldingVoice else {
+            return
+        }
+
+        let cancelled = isCancellingVoiceDrag
+        isHoldingVoice = false
+        isCancellingVoiceDrag = false
+        voiceHoldStartedAt = nil
+
+        if cancelled {
+            Haptics.warning()
+            voiceDispatcher.cancel()
+            return
+        }
+
+        Haptics.light()
+        Task {
+            let routed = await voiceDispatcher.stopListeningAndFinalize()
+            let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !spoken.isEmpty else { return }
+            if store.voiceReleaseToSend {
+                let ok = await store.sendTurnOrSteer(sessionId: sessionId, text: spoken)
+                if !ok {
+                    voiceConfirmText = spoken
+                    showVoiceConfirmBar = true
+                }
+            } else {
+                voiceConfirmText = spoken
+                showVoiceConfirmBar = true
+            }
+        }
+    }
+
+    private func cancelActiveVoiceHold() {
+        voiceHoldDelayTask?.cancel()
+        voiceHoldDelayTask = nil
+        if isHoldingVoice || voiceDispatcher.isListening {
+            isHoldingVoice = false
+            isCancellingVoiceDrag = false
+            voiceHoldStartedAt = nil
+            voiceDispatcher.cancel()
+        }
+    }
+
+    // MARK: - Transcript Export (Hub API Primary + Offline Local Fallback)
+
+    private func buildLocalTranscriptMarkdown() -> String {
+        guard let s = session else { return "" }
+        return TranscriptExporter.renderMarkdown(
+            session: s,
+            botName: bot?.name,
+            events: store.activeSessionEvents,
+            nodeName: node?.name,
+            catalogContextWindowTokens: catalogContextWindow
+        )
+    }
+
+    private func resolveFullTranscriptMarkdown() async -> String {
+        if let remote = try? await store.exportSessionMarkdown(sessionId: sessionId, includeRolloverChain: true),
+           !remote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return TranscriptExporter.sanitizeSecrets(remote)
+        }
+        return buildLocalTranscriptMarkdown()
+    }
+
+    // MARK: - 48MP Memory-Safe ImageIO Photo Downsampling & Upload
 
     private func uploadPickedPhoto(_ item: PhotosPickerItem) async {
         isUploadingAttachment = true
         defer { isUploadingAttachment = false }
-        guard let rawData = try? await item.loadTransferable(type: Data.self) else { return }
+        guard let rawData = try? await item.loadTransferable(type: Data.self), !rawData.isEmpty else { return }
 
-        var uploadData = rawData
-        var mime = detectImageMime(from: rawData)
-        var ext = "jpg"
-        #if canImport(UIKit)
-        let uiImg = UIImage(data: rawData)
-        if mime == "image/png" {
-            ext = "png"
-        } else if mime == "image/webp" {
-            ext = "webp"
-        } else if mime == "image/jpeg" {
-            ext = "jpg"
-        } else if let img = uiImg, let transcoded = img.jpegData(compressionQuality: 0.86) {
-            // Transcode HEIC / TIFF / exotic formats cleanly to JPEG for universal Hub & ACP compatibility
-            uploadData = transcoded
-            mime = "image/jpeg"
-            ext = "jpg"
-        }
-        #endif
+        // Offload decoding & thumbnail generation off MainActor via ImageIO (prevents 48MP ~192MB OOM)
+        let processed = await Task.detached(priority: .userInitiated) {
+            Self.downsamplePhotoWithImageIO(rawData: rawData)
+        }.value
 
         do {
             let uploaded = try await store.uploadAttachment(
-                data: uploadData,
-                mimeType: mime,
+                data: processed.uploadData,
+                mimeType: processed.mimeType,
                 sessionId: sessionId,
-                filename: "photo-\(Int(Date().timeIntervalSince1970)).\(ext)"
+                filename: "photo-\(Int(Date().timeIntervalSince1970)).\(processed.fileExtension)"
             )
             #if canImport(UIKit)
-            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: uiImg))
+            let thumbImage = processed.thumbnailCGImage.map { UIImage(cgImage: $0) }
+            pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded, thumbnail: thumbImage))
             #else
             pendingAttachments.append(PendingPhotoAttachment(id: uploaded.id, ref: uploaded))
             #endif
@@ -1756,39 +2793,526 @@ struct ConversationDetailView: View {
         }
     }
 
-    private func detectImageMime(from data: Data) -> String {
+    private nonisolated static func downsamplePhotoWithImageIO(rawData: Data) -> DownsampledPhotoPayload {
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return DownsampledPhotoPayload(
+                uploadData: rawData,
+                mimeType: detectImageMime(from: rawData),
+                fileExtension: "jpg",
+                thumbnailCGImage: nil
+            )
+        }
+
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 168,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        let thumbCG = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+
+        let uploadOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let uploadCG = CGImageSourceCreateThumbnailAtIndex(source, 0, uploadOptions as CFDictionary),
+           let jpegData = encodeCGImageToJPEG(uploadCG, quality: 0.82) {
+            return DownsampledPhotoPayload(
+                uploadData: jpegData,
+                mimeType: "image/jpeg",
+                fileExtension: "jpg",
+                thumbnailCGImage: thumbCG
+            )
+        }
+
+        let mime = detectImageMime(from: rawData)
+        let ext: String = switch mime {
+        case "image/png": "png"
+        case "image/webp": "webp"
+        default: "jpg"
+        }
+        return DownsampledPhotoPayload(
+            uploadData: rawData,
+            mimeType: mime,
+            fileExtension: ext,
+            thumbnailCGImage: thumbCG
+        )
+    }
+
+    private nonisolated static func encodeCGImageToJPEG(_ cgImage: CGImage, quality: CGFloat) -> Data? {
+        #if canImport(UIKit)
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: quality)
+        #else
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, "public.jpeg" as CFString, 1, nil) else {
+            return nil
+        }
+        let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+        #endif
+    }
+
+    private nonisolated static func detectImageMime(from data: Data) -> String {
         guard data.count >= 12 else { return "image/jpeg" }
         let bytes = [UInt8](data.prefix(12))
-        // PNG: 89 50 4E 47
         if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
             return "image/png"
         }
-        // JPEG: FF D8 FF
         if bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
             return "image/jpeg"
         }
-        // WebP: RIFF....WEBP
         if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
             && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
             return "image/webp"
         }
-        return "application/octet-stream"
+        return "image/jpeg"
     }
 
+    /// Caps model label cleanly to 14 characters for the streamlined sticky status bar.
     private func shortModelLabel(_ model: String) -> String {
-        if model.count <= 18 { return model }
-        return String(model.prefix(16)) + "…"
+        if model.count <= 14 { return model }
+        return String(model.prefix(13)) + "…"
+    }
+}
+
+// MARK: - Dedicated Assistant Header & Isolated 60fps Streaming Tail View
+
+private struct AssistantMessageHeaderView: View {
+    let botName: String
+    let botSeed: String
+    let modelLabel: String?
+
+    var body: some View {
+        HStack(spacing: 7) {
+            BotMonogramAvatar(name: botName, seed: botSeed, size: 22)
+            Text(botName)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+            if let modelLabel, !modelLabel.isEmpty {
+                Text(modelLabel)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(NousTheme.inkTertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// Isolated child view reading `store.streamingText` and `store.streamingThinking` so 60Hz live
+/// delta updates NEVER re-evaluate historical `ForEach(timelineItems)` rows in the parent view.
+private struct StreamingTailView: View {
+    @Bindable var store: MultiHubStore
+    let botName: String
+    let botSeed: String
+    let modelLabel: String?
+    let isPinnedToBottom: Bool
+    let onScrollToBottom: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !store.streamingThinking.isEmpty {
+                ThinkingDisclosureCard(
+                    text: store.streamingThinking,
+                    isLive: true,
+                    initiallyExpanded: true
+                )
+                .id("streaming-thinking")
+            }
+
+            if !store.streamingText.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    AssistantMessageHeaderView(
+                        botName: botName,
+                        botSeed: botSeed,
+                        modelLabel: modelLabel
+                    )
+                    MarkdownContentView(
+                        text: store.streamingText,
+                        artifacts: [],
+                        store: store,
+                        isStreaming: true
+                    )
+                    .equatable()
+                }
+                .id("streaming-tail")
+            }
+        }
+        .onChange(of: store.streamingText) { _, newText in
+            if !newText.isEmpty && isPinnedToBottom {
+                onScrollToBottom()
+            }
+        }
+        .onChange(of: store.streamingThinking) { _, newThinking in
+            if !newThinking.isEmpty && isPinnedToBottom {
+                onScrollToBottom()
+            }
+        }
+    }
+}
+
+// MARK: - Channel & Delegation Message Card (Collapsible Quotes, Bridge Notes & >8-Line Collapse)
+
+private struct ChannelOrDelegationMessageCard: View {
+    let parsed: ParsedUserMessage
+    let isSteer: Bool
+    let imageArtifacts: [ArtifactRef]
+    let store: MultiHubStore
+    let isFindMatch: Bool
+    let isActiveFindMatch: Bool
+    let findQuery: String
+    let onTapArtifact: (ArtifactRef) -> Void
+    let onRollback: (() -> Void)?
+
+    @State private var isBodyExpanded = false
+    @State private var isBridgeNotesOpen = false
+
+    private var estimatedVisualLines: Int {
+        parsed.body.components(separatedBy: "\n").reduce(0) { acc, line in
+            acc + max(1, Int(ceil(Double(max(1, line.count)) / 38.0)))
+        }
     }
 
-    private func formatJsonField(_ value: JSONValue?) -> String? {
-        guard let value, value != .null else { return nil }
-        if let str = value.stringValue { return str }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(value), let str = String(data: data, encoding: .utf8) {
-            return str
+    private var shouldCollapseBody: Bool {
+        estimatedVisualLines > 8
+    }
+
+    private var collapsedPreviewBody: String {
+        let lines = parsed.body.components(separatedBy: "\n")
+        if lines.count > 8 {
+            return lines.prefix(8).joined(separator: "\n")
         }
-        return nil
+        return String(parsed.body.prefix(320)) + "…"
+    }
+
+    private var sourceMeta: (label: String, subtitle: String?, icon: String, tint: Color) {
+        switch parsed.source {
+        case .channel(let label, let sender, _):
+            let cleanSender = (sender != nil && sender != label) ? sender : nil
+            return (label, cleanSender, "bubble.left.and.text.bubble.right.fill", NousTheme.accent)
+        case .delegation(let fromBot):
+            return (
+                L10n.t("Delegated · \(fromBot)", "委派 · \(fromBot)"),
+                nil,
+                "arrow.triangle.branch",
+                NousTheme.delegation
+            )
+        case .human:
+            return (L10n.t("Message", "消息"), nil, "person.fill", NousTheme.accent)
+        }
+    }
+
+    var body: some View {
+        let meta = sourceMeta
+        let trimmedQuery = findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        VStack(alignment: .leading, spacing: 8) {
+            FlowPillLayout(spacing: 6) {
+                SystemCardMetaPill(
+                    text: meta.label,
+                    icon: meta.icon,
+                    tint: meta.tint,
+                    background: meta.tint.opacity(0.14)
+                )
+                if let sub = meta.subtitle, !sub.isEmpty {
+                    Text(sub)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+                if isSteer {
+                    SystemCardMetaPill(
+                        text: L10n.t("Mid-Turn Steer", "运行中插话"),
+                        icon: "arrow.triangle.turn.up.right.diamond",
+                        tint: NousTheme.warn,
+                        background: NousTheme.warn.opacity(0.14)
+                    )
+                }
+            }
+
+            if !imageArtifacts.isEmpty {
+                ArtifactThumbnailStrip(artifacts: imageArtifacts, store: store) { tapped in
+                    onTapArtifact(tapped)
+                }
+            }
+
+            ForEach(parsed.quotedBlocks) { block in
+                QuotedChannelBlockDisclosure(block: block, store: store)
+            }
+
+            if !parsed.body.isEmpty {
+                if isFindMatch && !trimmedQuery.isEmpty {
+                    highlightedQueryText(parsed.body, query: trimmedQuery)
+                        .font(.subheadline)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    let displayText = (shouldCollapseBody && !isBodyExpanded) ? collapsedPreviewBody : parsed.body
+                    MarkdownContentView(text: displayText, store: store, density: .compact)
+                        .equatable()
+
+                    if shouldCollapseBody {
+                        Button {
+                            Haptics.selection()
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isBodyExpanded.toggle()
+                            }
+                        } label: {
+                            Label(
+                                isBodyExpanded ? L10n.t("Show less", "收起全文") : L10n.t("Show full message", "展开全部内容"),
+                                systemImage: isBodyExpanded ? "chevron.up" : "chevron.down"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(meta.tint)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if let bridge = parsed.bridgeInstructions, !bridge.isEmpty {
+                DisclosureGroup(isExpanded: $isBridgeNotesOpen) {
+                    Text(bridge)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.top, 4)
+                } label: {
+                    Text(L10n.t("Bridge & Execution Notes", "通道桥接与执行说明"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
+                .tint(NousTheme.inkTertiary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .calmCard(
+            cornerRadius: 14,
+            fill: isActiveFindMatch ? NousTheme.accentSoft : NousTheme.surface,
+            border: isActiveFindMatch
+                ? NousTheme.accent
+                : (isFindMatch ? NousTheme.warn.opacity(0.6) : meta.tint.opacity(0.24))
+        )
+        .contextMenu {
+            Button {
+                Haptics.light()
+                #if canImport(UIKit)
+                UIPasteboard.general.string = parsed.body.isEmpty ? parsed.rawText : parsed.body
+                #endif
+            } label: {
+                Label(L10n.t("Copy", "复制"), systemImage: "doc.on.doc")
+            }
+            if let onRollback {
+                Button(role: .destructive) {
+                    onRollback()
+                } label: {
+                    Label(L10n.t("Edit & Resend (Rollback)", "回滚并重新编辑"), systemImage: "arrow.uturn.backward")
+                }
+            }
+        }
+    }
+
+    private func highlightedQueryText(_ text: String, query: String) -> Text {
+        var attr = AttributedString(text)
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: query, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<text.endIndex) {
+            if let attrRange = Range(range, in: attr) {
+                attr[attrRange].backgroundColor = NousTheme.warn.opacity(0.28)
+                attr[attrRange].foregroundColor = NousTheme.inkPrimary
+                attr[attrRange].font = .subheadline.weight(.semibold)
+            }
+            searchStart = range.upperBound
+        }
+        return Text(attr)
+    }
+}
+
+private struct QuotedChannelBlockDisclosure: View {
+    let block: QuotedChannelBlock
+    let store: MultiHubStore
+    @State private var isExpanded = false
+
+    private var summaryTitle: String {
+        if let title = block.title, !title.isEmpty {
+            return block.header.map { "\($0) · \(title)" } ?? title
+        }
+        return block.header ?? L10n.t("Quoted Message", "引用消息")
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 5) {
+                if let subtitle = block.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                }
+                if !block.body.isEmpty {
+                    MarkdownContentView(text: block.body, store: store, density: .compact)
+                        .equatable()
+                }
+            }
+            .padding(.top, 5)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "quote.opening")
+                    .font(.caption2)
+                    .foregroundStyle(NousTheme.inkTertiary)
+                Text(summaryTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .tint(NousTheme.inkTertiary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(NousTheme.hairline, lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Policy Rejection Diagnostic Pill
+
+private struct PolicyRejectionDiagnosticPill: View {
+    let rejections: [JSONValue]
+    @State private var isExpanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(rejections.enumerated()), id: \.offset) { _, item in
+                    let tool = item["toolName"]?.stringValue ?? "policy"
+                    let reason = item["reason"]?.stringValue ?? L10n.t("Blocked by policy", "策略拦截")
+                    let summary = item["summary"]?.stringValue ?? item["matchedPath"]?.stringValue
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(tool)
+                                .font(.caption2.monospaced().weight(.semibold))
+                                .foregroundStyle(NousTheme.warn)
+                            Text(reason)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+                        if let summary, !summary.isEmpty {
+                            Text(summary)
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkTertiary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NousTheme.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            .padding(.top, 5)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "shield.lefthalf.filled.trianglebadge.exclamationmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+                Text(L10n.t(
+                    "\(rejections.count) policy rejection\(rejections.count == 1 ? "" : "s")",
+                    "\(rejections.count) 项策略拦截记录"
+                ))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(NousTheme.warn)
+            }
+        }
+        .tint(NousTheme.warn)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .calmCard(cornerRadius: 10, fill: NousTheme.warn.opacity(0.08), border: NousTheme.warn.opacity(0.24))
+    }
+}
+
+// MARK: - Expandable Session Rollover Card (Continuity Brief + Prior Metrics)
+
+private struct SessionRolloverEventCard: View {
+    let reason: String
+    let continuityBrief: String?
+    let priorTurns: Int?
+    let priorSteps: Int?
+    let nextSessionId: String?
+    let store: MultiHubStore
+    let onOpenNextChapter: (String) -> Void
+
+    @State private var isBriefExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(NousTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Chapter Rolled Over", "会话已自动结转"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                if let nextSessionId {
+                    Button {
+                        onOpenNextChapter(nextSessionId)
+                    } label: {
+                        Text(L10n.t("Next Chapter", "打开新章"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                }
+            }
+
+            if (priorTurns ?? 0) > 0 || (priorSteps ?? 0) > 0 {
+                FlowPillLayout(spacing: 6) {
+                    if let t = priorTurns, t > 0 {
+                        SystemCardMetaPill(text: L10n.t("\(t) turns", "\(t) 轮对话"), isMonospaced: true)
+                    }
+                    if let st = priorSteps, st > 0 {
+                        SystemCardMetaPill(text: L10n.t("\(st) steps", "\(st) 步执行"), isMonospaced: true)
+                    }
+                }
+            }
+
+            if let brief = continuityBrief?.trimmingCharacters(in: .whitespacesAndNewlines), !brief.isEmpty {
+                DisclosureGroup(isExpanded: $isBriefExpanded) {
+                    MarkdownContentView(text: brief, store: store, density: .compact)
+                        .equatable()
+                        .padding(.top, 6)
+                } label: {
+                    Label(L10n.t("Continuity Brief", "上下文交接摘要"), systemImage: "doc.text.magnifyingglass")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                }
+                .tint(NousTheme.accent)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.accent.opacity(0.28))
     }
 }
 
@@ -1912,6 +3436,7 @@ private struct GroupedToolTimelineCard: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -1970,11 +3495,14 @@ private struct GroupedToolTimelineCard: View {
     }
 }
 
-// MARK: - Tool Call Inspector Sheet
+// MARK: - Tool Call Inspector Sheet (Deferred JSON Pretty-Printing)
 
 private struct ToolCallDetailSheet: View {
     let call: PairedToolCall
     @Environment(\.dismiss) private var dismiss
+
+    @State private var formattedArgs: String? = nil
+    @State private var formattedOutput: String? = nil
 
     var body: some View {
         NavigationStack {
@@ -1998,10 +3526,10 @@ private struct ToolCallDetailSheet: View {
                     if let summary = call.summary, !summary.isEmpty {
                         sectionBox(title: L10n.t("Summary", "摘要"), content: summary, isMono: false)
                     }
-                    if let args = call.argumentsText, !args.isEmpty {
+                    if let args = formattedArgs, !args.isEmpty {
                         sectionBox(title: L10n.t("Arguments", "输入参数"), content: args, isMono: true)
                     }
-                    if let output = call.outputText, !output.isEmpty {
+                    if let output = formattedOutput, !output.isEmpty {
                         sectionBox(title: L10n.t("Output", "执行输出"), content: output, isMono: true)
                     }
                 }
@@ -2014,6 +3542,15 @@ private struct ToolCallDetailSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.t("Done", "完成")) { dismiss() }
                 }
+            }
+            .task(id: call.id) {
+                let rawArgs = call.rawArguments
+                let rawOut = call.rawOutput
+                let (argsStr, outStr) = await Task.detached(priority: .userInitiated) {
+                    (Self.formatJsonField(rawArgs), Self.formatJsonField(rawOut))
+                }.value
+                formattedArgs = argsStr
+                formattedOutput = outStr
             }
         }
         .presentationDetents([.medium, .large])
@@ -2035,9 +3572,20 @@ private struct ToolCallDetailSheet: View {
             .calmCard(cornerRadius: 10, fill: NousTheme.codeBackground, border: NousTheme.hairline)
         }
     }
+
+    private nonisolated static func formatJsonField(_ value: JSONValue?) -> String? {
+        guard let value, value != .null else { return nil }
+        if let str = value.stringValue { return str }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(value), let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return nil
+    }
 }
 
-// MARK: - Compact Model & Effort Switcher Sheet
+// MARK: - Compact Model & Effort Switcher Sheet (Node-Aware + Default Effort Reset)
 
 private struct ModelSwitcherSheet: View {
     @Bindable var store: MultiHubStore
@@ -2047,37 +3595,54 @@ private struct ModelSwitcherSheet: View {
     @State private var selectedModel: String = ""
     @State private var selectedProvider: String = ""
     @State private var selectedEffort: String = ""
+    @State private var showUnavailableProviders = false
     @State private var isSaving = false
 
     private let efforts = ["", "low", "medium", "high", "xhigh"]
+
+    private var availableProvidersOnNode: [ProviderCatalogEntry] {
+        store.providerCatalog.filter { entry in
+            entry.availableOnNodes.isEmpty || entry.availableOnNodes.contains(session.nodeId)
+        }
+    }
+
+    private var unavailableProvidersOnNode: [ProviderCatalogEntry] {
+        store.providerCatalog.filter { entry in
+            !entry.availableOnNodes.isEmpty && !entry.availableOnNodes.contains(session.nodeId)
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 if !store.providerCatalog.isEmpty {
-                    ForEach(store.providerCatalog) { provider in
-                        Section(provider.label) {
-                            ForEach(provider.models) { model in
+                    ForEach(availableProvidersOnNode) { provider in
+                        providerSection(provider, isAvailableOnNode: true)
+                    }
+
+                    if !unavailableProvidersOnNode.isEmpty {
+                        if showUnavailableProviders || availableProvidersOnNode.isEmpty {
+                            ForEach(unavailableProvidersOnNode) { provider in
+                                providerSection(provider, isAvailableOnNode: false)
+                            }
+                        } else {
+                            Section {
                                 Button {
                                     Haptics.selection()
-                                    selectedProvider = provider.id
-                                    selectedModel = model.id
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(model.label)
-                                                .font(.subheadline.weight(.medium))
-                                                .foregroundStyle(NousTheme.inkPrimary)
-                                            Text(model.id)
-                                                .font(.caption2.monospaced())
-                                                .foregroundStyle(NousTheme.inkTertiary)
-                                        }
-                                        Spacer()
-                                        if selectedModel == model.id {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(NousTheme.accent)
-                                        }
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showUnavailableProviders = true
                                     }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "eye")
+                                            .font(.caption)
+                                        Text(L10n.t(
+                                            "Show \(unavailableProvidersOnNode.count) provider(s) unavailable on this node",
+                                            "显示当前节点不可用的 \(unavailableProvidersOnNode.count) 个提供商"
+                                        ))
+                                        .font(.caption.weight(.medium))
+                                    }
+                                    .foregroundStyle(NousTheme.inkSecondary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -2095,10 +3660,10 @@ private struct ModelSwitcherSheet: View {
                 Section(L10n.t("Reasoning Effort", "推理深度")) {
                     Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
                         ForEach(efforts, id: \.self) { level in
-                            Text(level.isEmpty ? L10n.t("Default", "默认") : level.capitalized).tag(level)
+                            Text(L10n.effortLevel(level)).tag(level)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
                 }
             }
             .navigationTitle(L10n.t("Switch Model", "切换模型"))
@@ -2112,11 +3677,12 @@ private struct ModelSwitcherSheet: View {
                         Haptics.medium()
                         isSaving = true
                         Task {
+                            // Pass "" when Default is selected so Hub resets effort instead of keeping the old override
                             await store.switchSessionModel(
                                 sessionId: session.id,
                                 provider: selectedProvider.isEmpty ? nil : selectedProvider,
                                 model: selectedModel,
-                                effort: selectedEffort.isEmpty ? nil : selectedEffort
+                                effort: selectedEffort
                             )
                             isSaving = false
                             dismiss()
@@ -2133,26 +3699,204 @@ private struct ModelSwitcherSheet: View {
         }
         .presentationDetents([.medium, .large])
     }
+
+    @ViewBuilder
+    private func providerSection(_ provider: ProviderCatalogEntry, isAvailableOnNode: Bool) -> some View {
+        Section {
+            ForEach(provider.models) { model in
+                Button {
+                    Haptics.selection()
+                    selectedProvider = provider.id
+                    selectedModel = model.id
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.label)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(isAvailableOnNode ? NousTheme.inkPrimary : NousTheme.inkSecondary)
+                            Text(model.id)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                        Spacer()
+                        if selectedModel == model.id && (selectedProvider.isEmpty || selectedProvider == provider.id) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(NousTheme.accent)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text(provider.label)
+                Spacer(minLength: 4)
+                if !provider.availableOnNodes.isEmpty {
+                    Text(
+                        isAvailableOnNode
+                            ? L10n.t("On Node", "节点可用")
+                            : L10n.t("Unavailable on Node", "节点未安装")
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isAvailableOnNode ? NousTheme.ok : NousTheme.warn)
+                    .textCase(nil)
+                }
+            }
+        }
+    }
 }
 
-// MARK: - Oscillation-Free Bottom-Pin Scroll Tracking
+// MARK: - Hysteresis Bottom-Pin & WeChat-Style Infinite History Scroll Geometry
 
-private struct ScrollGeometryBottomPinModifier: ViewModifier {
+private struct ConversationScrollGeometryModifier: ViewModifier {
     @Binding var isPinnedToBottom: Bool
+    @Binding var isViewportShort: Bool
+    let hasSettledInitialScroll: Bool
+    let canLoadMore: Bool
+    let isLoadingMore: Bool
+    let onTriggerLoadMore: () -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.onScrollGeometryChange(for: Bool.self) { geo in
-                let maxY = geo.contentOffset.y + geo.containerSize.height
-                let distanceFromBottom = geo.contentSize.height - maxY
-                return geo.contentSize.height <= geo.containerSize.height + 1 || distanceFromBottom < 80
-            } action: { _, nextPinned in
-                if isPinnedToBottom != nextPinned {
-                    isPinnedToBottom = nextPinned
-                }
-            }
+            content.modifier(IOS18ScrollGeometryModifier(
+                isPinnedToBottom: $isPinnedToBottom,
+                isViewportShort: $isViewportShort,
+                hasSettledInitialScroll: hasSettledInitialScroll,
+                canLoadMore: canLoadMore,
+                isLoadingMore: isLoadingMore,
+                onTriggerLoadMore: onTriggerLoadMore
+            ))
         } else {
             content
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct IOS18ScrollGeometryModifier: ViewModifier {
+    @Binding var isPinnedToBottom: Bool
+    @Binding var isViewportShort: Bool
+    let hasSettledInitialScroll: Bool
+    let canLoadMore: Bool
+    let isLoadingMore: Bool
+    let onTriggerLoadMore: () -> Void
+
+    @State private var scrollPosition = ScrollPosition()
+    @State private var lastContentHeight: CGFloat = 0
+    @State private var lastOffsetY: CGFloat = 0
+    @State private var heightBeforePrepend: CGFloat? = nil
+    @State private var offsetBeforePrepend: CGFloat? = nil
+    @State private var lastTriggerAt: Date = .distantPast
+
+    private struct ScrollMetrics: Equatable {
+        let offsetY: CGFloat
+        let contentHeight: CGFloat
+        let containerHeight: CGFloat
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: ScrollMetrics.self) { geo in
+                ScrollMetrics(
+                    offsetY: geo.contentOffset.y + geo.contentInsets.top,
+                    contentHeight: geo.contentSize.height,
+                    containerHeight: geo.containerSize.height
+                )
+            } action: { old, new in
+                // Hide scroll-to-bottom pill on cramped viewports (<240pt)
+                let shortNow = new.containerHeight > 0 && new.containerHeight < 240
+                if isViewportShort != shortNow {
+                    isViewportShort = shortNow
+                }
+
+                // Hysteresis bottom-pin tracking (unpin > 180pt, repin < 40pt)
+                let maxY = new.offsetY + new.containerHeight
+                let distanceFromBottom = new.contentHeight - maxY
+                if new.contentHeight <= new.containerHeight + 1 {
+                    if !isPinnedToBottom { isPinnedToBottom = true }
+                } else if isPinnedToBottom {
+                    if distanceFromBottom > 180 {
+                        isPinnedToBottom = false
+                    }
+                } else {
+                    if distanceFromBottom < 40 {
+                        isPinnedToBottom = true
+                    }
+                }
+
+                // Preserve exact reading offset when prepended history grows contentHeight
+                if let prevH = heightBeforePrepend,
+                   let prevY = offsetBeforePrepend,
+                   new.contentHeight > prevH + 4 {
+                    let delta = new.contentHeight - prevH
+                    heightBeforePrepend = nil
+                    offsetBeforePrepend = nil
+                    let targetY = max(0, prevY + delta)
+                    var txn = Transaction()
+                    txn.disablesAnimations = true
+                    withTransaction(txn) {
+                        scrollPosition.scrollTo(y: targetY)
+                    }
+                }
+
+                lastContentHeight = new.contentHeight
+                lastOffsetY = new.offsetY
+
+                // WeChat-style automatic scroll-to-top pagination with 600ms cooldown
+                if hasSettledInitialScroll,
+                   canLoadMore,
+                   !isLoadingMore,
+                   new.offsetY < 220,
+                   new.offsetY < old.offsetY,
+                   Date().timeIntervalSince(lastTriggerAt) >= 0.6 {
+                    lastTriggerAt = Date()
+                    heightBeforePrepend = new.contentHeight
+                    offsetBeforePrepend = new.offsetY
+                    onTriggerLoadMore()
+                }
+            }
+            .onChange(of: isLoadingMore) { wasLoading, nowLoading in
+                if !wasLoading && nowLoading {
+                    if heightBeforePrepend == nil && lastContentHeight > 0 {
+                        heightBeforePrepend = lastContentHeight
+                        offsetBeforePrepend = lastOffsetY
+                    }
+                } else if wasLoading && !nowLoading {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        if !isLoadingMore {
+                            heightBeforePrepend = nil
+                            offsetBeforePrepend = nil
+                        }
+                    }
+                }
+            }
+    }
+}
+
+private struct LegacyTopPaginationSentinelModifier: ViewModifier {
+    let hasSettledInitialScroll: Bool
+    let canLoadMore: Bool
+    let isLoadingMore: Bool
+    @Binding var lastTriggerAt: Date
+    let onTrigger: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+        } else {
+            content.onAppear {
+                guard hasSettledInitialScroll,
+                      canLoadMore,
+                      !isLoadingMore,
+                      Date().timeIntervalSince(lastTriggerAt) >= 0.6 else {
+                    return
+                }
+                lastTriggerAt = Date()
+                onTrigger()
+            }
         }
     }
 }

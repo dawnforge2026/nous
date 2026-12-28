@@ -1504,6 +1504,9 @@ export class NodeAgent {
               nativeSessionRef: parsed.nativeSessionRef,
               permissionLevel: parsed.permissionLevel,
               acpPermissionPolicy: effectiveAcpPolicy,
+              ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
+                ? { additionalReadDirs: parsed.additionalReadDirs }
+                : {}),
               artifacts: parsed.artifacts,
               sandbox: parsed.useSandbox
                 ? buildTurnSandboxSpec({
@@ -1562,7 +1565,10 @@ export class NodeAgent {
                       outboundEvent.type === "error" ||
                       outboundEvent.type === "plan_update" ||
                       outboundEvent.type === "subagent_spawn" ||
+                      outboundEvent.type === "subagent_progress" ||
                       outboundEvent.type === "subagent_done" ||
+                      outboundEvent.type === "subagent_thought" ||
+                      outboundEvent.type === "subagent_message" ||
                       outboundEvent.type === "acp_extension" ||
                       outboundEvent.type === "provider_failover"
                     ? "normal"

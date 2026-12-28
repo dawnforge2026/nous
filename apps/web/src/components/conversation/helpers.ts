@@ -1309,6 +1309,7 @@ export interface LoadedPriorSegment {
   sessionId: string;
   generationIndex: number;
   events: DurableEventRecord[];
+  subagentSummaries?: import("../../lib/api.js").SubagentSummaryRecord[];
   generation: RolloverChainGeneration;
 }
 

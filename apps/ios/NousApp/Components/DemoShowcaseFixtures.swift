@@ -12,6 +12,8 @@ enum ShowcaseRoute: String {
     case conversationTop
     case conversationError
     case sessionInspector
+    case filePreview
+    case filePreviewCode
     case offline
     case fleet
     case workstreamDetail
@@ -27,7 +29,7 @@ struct DebugLaunchConfig {
 
     var modalRoute: String? {
         switch route {
-        case .settings, .pairing, .voice, .sessionInspector: return route.rawValue
+        case .settings, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode: return route.rawValue
         default: return nil
         }
     }
@@ -543,6 +545,8 @@ enum DemoShowcaseFixtures {
 
         > Relay-to-Direct hot-switches now migrate `/ws/ui` seamlessly without flashing offline.
 
+        Review the full plan in [reader_plan.md](file:///workspace/nous/docs/reader_plan.md) or inspect `apps/ios/NousApp/Views/FilePreviewSheetView.swift:18-26`.
+
         - [x] Pre-validate `PairingQrPayload.exp` before dialing
         - [x] Preserve `latestPlan` across `view=mobile` delta sync
         - [ ] Complete final Simulator screenshot review
@@ -936,7 +940,7 @@ enum DemoShowcaseFixtures {
             targetTab = .needsYou
         case .sessions:
             targetTab = .sessions
-        case .conversation, .conversationTop, .conversationError, .sessionInspector:
+        case .conversation, .conversationTop, .conversationError, .sessionInspector, .filePreview, .filePreviewCode:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
@@ -976,6 +980,223 @@ enum DemoShowcaseFixtures {
             ? ConnectionStatus(badge: .offline)
             : ConnectionStatus(badge: .directLan, rttMs: 9, endpointDescription: "http://192.168.1.42:8788")
 
+        let showcaseReaderPlanMd = """
+        # Mobile File & Markdown Reader Plan
+
+        A reading-first document previewer built for reviewing RFCs, architecture plans, diffs, and source code directly on iPhone and iPad over Direct LAN or E2EE Relay.
+
+        > [!NOTE]
+        > All endpoints reuse the existing Hub file-preview routes (`/api/v1/sessions/:id/files/preview`, `/raw`, and `/open`) with strict `allowedRoots` enforcement.
+
+        ## Reading Experience & Typography
+
+        Long-form Markdown documents use generous margins (`18pt` on iPhone, centered `740pt` column on iPad), balanced Chinese/English line spacing, and persisted font-size presets.
+
+        > [!TIP]
+        > Tap the Outline icon in the toolbar to jump directly to any section, or open [architecture.md](./architecture.md) to test nested document push navigation.
+
+        ### Supported Content Formats
+
+        | Format | Renderer | Highlights |
+        | :--- | :--- | :--- |
+        | Markdown | Native AST Reader | GitHub Callouts, TOC, Find-in-Doc |
+        | Source Code | Virtualized `LazyVStack` | Line numbers, `#L` highlight, Wrap |
+        | Images | ImageIO Downsampled Canvas | Pinch, double-tap zoom, E2EE safe |
+        | PDF | Native `PDFKit` | Continuous scroll, selection, Share |
+
+        ## Code & Security Invariants
+
+        > [!WARNING]
+        > Never fabricate synthetic `ack` frames or expose `.env` / `.git` paths. Sensitive files are blocked server-side with `SENSITIVE_FILE_BLOCKED`.
+
+        ```swift
+        // Virtualized line-numbered code row with #L range highlight
+        let highlightRange = startLine...max(startLine, endLine ?? startLine)
+        ```
+
+        > [!IMPORTANT]
+        > Binary previews stream raw bytes through `HubTransport` so E2EE Relay connections never leak unauthenticated URLs.
+
+        ## Verification Checklist
+
+        - [x] Pure-Swift `ClickableFileRefParser` with strict scheme & traversal guards
+        - [x] GitHub Alert Callouts (`NOTE`, `TIP`, `IMPORTANT`, `WARNING`, `CAUTION`)
+        - [x] Virtualized line-numbered syntax viewer with `#L` auto-scroll
+        - [ ] Capture Light & Dark Simulator verification snapshots
+        """
+
+        let showcaseArchitectureMd = """
+        # File Preview Transport Architecture
+
+        Documents resolve automatically against the active session's `nodeId` and `worktreePath`.
+
+        > [!CAUTION]
+        > Relative path traversal (`..`) and dangerous schemes (`javascript:`, `data:`) are rejected before any request leaves the device.
+
+        ## Request Pipeline
+
+        1. `ClickableFileRefParser` normalizes `file://`, POSIX, Windows, and repo-relative refs.
+        2. `SyncEngine.fetchFilePreview` routes over `SmartRouter` (Direct LAN or E2EE Relay).
+        3. `FilePreviewSheetView` renders Markdown, Code, Image, or PDF natively.
+        """
+
+        let showcaseSwiftCode = """
+        import NousCore
+        import SwiftUI
+
+        /// Lightweight preview of a Swift source file rendered in the virtualized code viewer.
+        struct FilePreviewSample {
+            let path: String
+            let startLine: Int?
+            let endLine: Int?
+
+            func formattedRef() -> String {
+                guard let startLine else { return path }
+                if let endLine, endLine != startLine {
+                    return "\\(path)#L\\(startLine)-L\\(endLine)"
+                }
+                return "\\(path)#L\\(startLine)"
+            }
+        }
+
+        // Highlighted target block (#L18-L26)
+        enum ReaderMode: String, Sendable {
+            case rendered
+            case rawSource
+            case code
+            case image
+            case pdf
+        }
+
+        func formatByteCount(_ bytes: Int) -> String {
+            if bytes >= 1024 {
+                return String(format: "%.1f KB", Double(bytes) / 1024.0)
+            }
+            return "\\(bytes) B"
+        }
+        """
+
+        let showcaseFilePreviews: [String: FilePreviewResponse] = [
+            "/workspace/nous/docs/reader_plan.md": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/docs/reader_plan.md",
+                name: "reader_plan.md",
+                ext: ".md",
+                kind: .markdown,
+                mimeType: "text/markdown",
+                language: "markdown",
+                size: showcaseReaderPlanMd.utf8.count,
+                mtimeMs: nowMs - 120_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseReaderPlanMd.components(separatedBy: "\n").count,
+                content: showcaseReaderPlanMd,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2Fdocs%2Freader_plan.md"
+            ),
+            "docs/reader_plan.md": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/docs/reader_plan.md",
+                name: "reader_plan.md",
+                ext: ".md",
+                kind: .markdown,
+                mimeType: "text/markdown",
+                language: "markdown",
+                size: showcaseReaderPlanMd.utf8.count,
+                mtimeMs: nowMs - 120_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseReaderPlanMd.components(separatedBy: "\n").count,
+                content: showcaseReaderPlanMd,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2Fdocs%2Freader_plan.md"
+            ),
+            "/workspace/nous/docs/architecture.md": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/docs/architecture.md",
+                name: "architecture.md",
+                ext: ".md",
+                kind: .markdown,
+                mimeType: "text/markdown",
+                language: "markdown",
+                size: showcaseArchitectureMd.utf8.count,
+                mtimeMs: nowMs - 300_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseArchitectureMd.components(separatedBy: "\n").count,
+                content: showcaseArchitectureMd,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2Fdocs%2Farchitecture.md"
+            ),
+            "apps/ios/NousApp/Views/FilePreviewSheetView.swift": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/apps/ios/NousApp/Views/FilePreviewSheetView.swift",
+                name: "FilePreviewSheetView.swift",
+                ext: ".swift",
+                kind: .text,
+                mimeType: "text/x-swift",
+                language: "swift",
+                size: showcaseSwiftCode.utf8.count,
+                mtimeMs: nowMs - 90_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseSwiftCode.components(separatedBy: "\n").count,
+                content: showcaseSwiftCode,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2Fapps%2Fios%2FNousApp%2FViews%2FFilePreviewSheetView.swift"
+            ),
+            "README.md": FilePreviewResponse(
+                nodeId: "node_mac_studio",
+                path: "/workspace/nous/README.md",
+                name: "README.md",
+                ext: ".md",
+                kind: .markdown,
+                mimeType: "text/markdown",
+                language: "markdown",
+                size: showcaseReaderPlanMd.utf8.count,
+                mtimeMs: nowMs - 600_000,
+                truncated: false,
+                tooLarge: false,
+                maxBytes: 262_144,
+                lineCount: showcaseReaderPlanMd.components(separatedBy: "\n").count,
+                content: showcaseReaderPlanMd,
+                rawUrl: "/api/v1/sessions/sess_showcase_main/files/raw?path=%2Fworkspace%2Fnous%2FREADME.md"
+            ),
+        ]
+
+        let showcaseWorkspaceTrees: [String: WorkspaceTreeResponse] = [
+            "": WorkspaceTreeResponse(
+                relPath: "",
+                entries: [
+                    WorkspaceTreeEntry(name: "docs", path: "docs", kind: .dir),
+                    WorkspaceTreeEntry(name: "apps", path: "apps", kind: .dir),
+                    WorkspaceTreeEntry(name: "README.md", path: "README.md", kind: .file, size: 4_820),
+                    WorkspaceTreeEntry(name: "package.json", path: "package.json", kind: .file, size: 1_920),
+                ],
+                truncated: false
+            ),
+            "docs": WorkspaceTreeResponse(
+                relPath: "docs",
+                entries: [
+                    WorkspaceTreeEntry(name: "reader_plan.md", path: "docs/reader_plan.md", kind: .file, size: showcaseReaderPlanMd.utf8.count),
+                    WorkspaceTreeEntry(name: "architecture.md", path: "docs/architecture.md", kind: .file, size: showcaseArchitectureMd.utf8.count),
+                ],
+                truncated: false
+            ),
+            "apps": WorkspaceTreeResponse(
+                relPath: "apps",
+                entries: [
+                    WorkspaceTreeEntry(
+                        name: "FilePreviewSheetView.swift",
+                        path: "apps/ios/NousApp/Views/FilePreviewSheetView.swift",
+                        kind: .file,
+                        size: showcaseSwiftCode.utf8.count
+                    ),
+                ],
+                truncated: false
+            ),
+        ]
+
         store.loadShowcaseState(
             hubs: [hubHome, hubWork],
             activeHubId: hubHome.id,
@@ -987,6 +1208,8 @@ enum DemoShowcaseFixtures {
             pairedDevices: pairedDevices,
             workstreamDetailsById: workstreamDetailsById,
             workstreamDocsByKey: workstreamDocsByKey,
+            filePreviewsByPath: showcaseFilePreviews,
+            workspaceTreesByKey: showcaseWorkspaceTrees,
             selectedTab: targetTab,
             selectedSessionId: targetSessionId,
             selectedWorkstreamId: targetWorkstreamId

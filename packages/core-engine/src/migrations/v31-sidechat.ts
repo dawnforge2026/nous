@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-const SESSIONS_V30_COLUMNS = [
+const SESSIONS_V31_COLUMNS = [
   "id",
   "bot_id",
   "node_id",
@@ -50,10 +50,10 @@ const SESSIONS_V30_COLUMNS = [
   "updated_at",
 ] as const;
 
-const SESSIONS_V30_COLUMN_SET = new Set<string>(SESSIONS_V30_COLUMNS);
+const SESSIONS_V31_COLUMN_SET = new Set<string>(SESSIONS_V31_COLUMNS);
 
-const SESSIONS_V30_NEW_TABLE_SQL = `
-CREATE TABLE sessions_v30_new (
+const SESSIONS_V31_NEW_TABLE_SQL = `
+CREATE TABLE sessions_v31_new (
   id                         TEXT PRIMARY KEY,
   bot_id                     TEXT NOT NULL REFERENCES bots(id),
   node_id                    TEXT NOT NULL REFERENCES nodes(id),
@@ -105,7 +105,7 @@ CREATE TABLE sessions_v30_new (
 );
 `;
 
-export interface MigrationV30Result {
+export interface MigrationV31Result {
   rebuiltSessions: boolean;
 }
 
@@ -178,13 +178,13 @@ function recreateSessionSyncTriggersIfNeeded(db: DatabaseSync): void {
 }
 
 /**
- * Standalone, 100% idempotent SQLite migration v30 (Side Chat / Non-Intrusive Contextual Sidecar):
+ * Standalone, 100% idempotent SQLite migration v31 (Side Chat / Non-Intrusive Contextual Sidecar):
  * - Transactionally rebuilds `sessions` to expand `edge_kind CHECK` with `'sidechat'` and add
  *   `sidechat_can_run` (default 0) and `sidechat_closed` (default 0), preserving all existing
  *   rows, columns (including v25 inline previews), indexes, v25 sync triggers, and foreign keys.
  * - Creates composite index `idx_sessions_parent_edge_kind` for fast parent-scoped sidechat lookups.
  */
-export function applyMigrationV30(db: DatabaseSync): MigrationV30Result {
+export function applyMigrationV31(db: DatabaseSync): MigrationV31Result {
   const needsRebuild = tableExists(db, "sessions") && !sessionsTableSupportsSidechat(db);
 
   if (needsRebuild) {
@@ -196,24 +196,24 @@ export function applyMigrationV30(db: DatabaseSync): MigrationV30Result {
     try {
       db.exec("BEGIN IMMEDIATE;");
       try {
-        db.exec("DROP TABLE IF EXISTS sessions_v30_new;");
-        db.exec(SESSIONS_V30_NEW_TABLE_SQL);
+        db.exec("DROP TABLE IF EXISTS sessions_v31_new;");
+        db.exec(SESSIONS_V31_NEW_TABLE_SQL);
 
         const existingCols = (
           db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>
         )
           .map((c) => c.name)
-          .filter((name) => SESSIONS_V30_COLUMN_SET.has(name));
+          .filter((name) => SESSIONS_V31_COLUMN_SET.has(name));
 
         if (existingCols.length > 0) {
           const colList = existingCols.join(", ");
           db.exec(
-            `INSERT INTO sessions_v30_new (${colList}) SELECT ${colList} FROM sessions;`,
+            `INSERT INTO sessions_v31_new (${colList}) SELECT ${colList} FROM sessions;`,
           );
         }
 
         db.exec("DROP TABLE sessions;");
-        db.exec("ALTER TABLE sessions_v30_new RENAME TO sessions;");
+        db.exec("ALTER TABLE sessions_v31_new RENAME TO sessions;");
 
         db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_root ON sessions(root_session_id);");
         db.exec("CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);");
@@ -230,7 +230,7 @@ export function applyMigrationV30(db: DatabaseSync): MigrationV30Result {
         const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
         if (fkViolations.length > 0) {
           throw new Error(
-            `SQLite v30 migration foreign_key_check failed with ${fkViolations.length} violation(s): ${JSON.stringify(fkViolations.slice(0, 5))}`,
+            `SQLite v31 migration foreign_key_check failed with ${fkViolations.length} violation(s): ${JSON.stringify(fkViolations.slice(0, 5))}`,
           );
         }
 

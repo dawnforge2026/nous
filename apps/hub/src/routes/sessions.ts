@@ -6,7 +6,7 @@ import {
   IdempotencyConflictError,
   type SessionRecord,
 } from "@nous/core-engine";
-import { redactSecrets } from "@nous/knowledge";
+import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
@@ -21,6 +21,7 @@ import {
   type SessionBroadcastCreatedItem,
   type SessionBroadcastErrorItem,
   type SessionBroadcastResponse,
+  type SubagentSummaryRecord,
   type WorktreeLiveDiffResult,
   type WorktreeStatus,
 } from "@nous/protocol";
@@ -71,6 +72,136 @@ function resignEventPayloadArtifacts(
     };
   });
   return changed ? { ...obj, artifacts: refreshed } : payload;
+}
+
+function redactSubagentSummary(summary: SubagentSummaryRecord): SubagentSummaryRecord {
+  return {
+    ...summary,
+    ...(summary.promptPreview ? { promptPreview: redactSecrets(summary.promptPreview) } : {}),
+    ...(summary.prompt ? { prompt: redactSecrets(summary.prompt) } : {}),
+    ...(summary.summaryPreview ? { summaryPreview: redactSecrets(summary.summaryPreview) } : {}),
+    ...(summary.finalReport ? { finalReport: redactSecrets(summary.finalReport) } : {}),
+    ...(summary.currentAction ? { currentAction: redactSecrets(summary.currentAction) } : {}),
+    ...(summary.thinkingPreview ? { thinkingPreview: redactSecrets(summary.thinkingPreview) } : {}),
+    errorGroups: summary.errorGroups.map((g) => ({
+      ...g,
+      key: redactSecrets(g.key),
+      ...(g.sampleMessage ? { sampleMessage: redactSecrets(g.sampleMessage) } : {}),
+    })),
+  };
+}
+
+function redactErrorGroupsPayload(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const g = item as Record<string, unknown>;
+    return {
+      ...g,
+      ...(typeof g.key === "string" ? { key: redactSecrets(g.key) } : {}),
+      ...(typeof g.sampleMessage === "string" ? { sampleMessage: redactSecrets(g.sampleMessage) } : {}),
+    };
+  });
+}
+
+function sanitizeEventForHttp<T extends { kind: string; payload: unknown }>(
+  ev: T,
+  reqBaseUrl: string,
+  ctx: HubContext,
+): T {
+  let nextPayload: unknown = ev.payload;
+  if (
+    ev.kind === "session_rolled_over" &&
+    nextPayload &&
+    typeof nextPayload === "object" &&
+    !Array.isArray(nextPayload) &&
+    typeof (nextPayload as { continuityBrief?: unknown }).continuityBrief === "string"
+  ) {
+    const p = nextPayload as Record<string, unknown>;
+    nextPayload = {
+      ...p,
+      continuityBrief: redactSecrets(String(p.continuityBrief)),
+    };
+  }
+  if (ev.kind === "browser_takeover_req") {
+    nextPayload = ctx.services.browser.enrichTakeoverEventPayload(nextPayload);
+  }
+  if (
+    ev.kind === "tool_call" &&
+    nextPayload &&
+    typeof nextPayload === "object" &&
+    !Array.isArray(nextPayload)
+  ) {
+    const p = nextPayload as Record<string, unknown>;
+    nextPayload = {
+      ...p,
+      ...(typeof p.name === "string" ? { name: redactSecrets(p.name) } : {}),
+      ...(typeof p.subagentPromptPreview === "string"
+        ? { subagentPromptPreview: redactSecrets(p.subagentPromptPreview) }
+        : {}),
+      ...(p.input !== undefined ? { input: redactUnknownPayload(p.input) } : {}),
+    };
+  }
+  if (
+    ev.kind === "tool_result" &&
+    nextPayload &&
+    typeof nextPayload === "object" &&
+    !Array.isArray(nextPayload)
+  ) {
+    const p = nextPayload as Record<string, unknown>;
+    const rawOutput = typeof p.output === "string" ? p.output : undefined;
+    const safeOutput =
+      rawOutput !== undefined ? ctx.services.turnLifecycle.redactToolOutputString(rawOutput) : undefined;
+    const rawName = typeof p.name === "string" ? p.name : undefined;
+    const safeName = rawName !== undefined ? redactSecrets(rawName) : undefined;
+    const hasInput = p.input !== undefined;
+    const safeInput = hasInput ? redactUnknownPayload(p.input) : undefined;
+    if (safeOutput !== rawOutput || safeName !== rawName || hasInput) {
+      nextPayload = {
+        ...p,
+        ...(safeOutput !== undefined ? { output: safeOutput } : {}),
+        ...(safeName !== undefined ? { name: safeName } : {}),
+        ...(hasInput ? { input: safeInput } : {}),
+      };
+    }
+  }
+  if (
+    (ev.kind === "subagent_spawn" ||
+      ev.kind === "subagent_progress" ||
+      ev.kind === "subagent_done") &&
+    nextPayload &&
+    typeof nextPayload === "object" &&
+    !Array.isArray(nextPayload)
+  ) {
+    const p = nextPayload as Record<string, unknown>;
+    nextPayload = {
+      ...p,
+      ...(typeof p.promptPreview === "string" ? { promptPreview: redactSecrets(p.promptPreview) } : {}),
+      ...(typeof p.prompt === "string" ? { prompt: redactSecrets(p.prompt) } : {}),
+      ...(typeof p.summaryPreview === "string" ? { summaryPreview: redactSecrets(p.summaryPreview) } : {}),
+      ...(typeof p.finalReport === "string" ? { finalReport: redactSecrets(p.finalReport) } : {}),
+      ...(typeof p.currentAction === "string" ? { currentAction: redactSecrets(p.currentAction) } : {}),
+      ...(typeof p.thinkingPreview === "string" ? { thinkingPreview: redactSecrets(p.thinkingPreview) } : {}),
+      ...(typeof p.errorMessage === "string" ? { errorMessage: redactSecrets(p.errorMessage) } : {}),
+      ...(Array.isArray(p.errorGroups) ? { errorGroups: redactErrorGroupsPayload(p.errorGroups) } : {}),
+    };
+  }
+  if (
+    (ev.kind === "subagent_thought" || ev.kind === "subagent_message") &&
+    nextPayload &&
+    typeof nextPayload === "object" &&
+    !Array.isArray(nextPayload) &&
+    typeof (nextPayload as { text?: unknown }).text === "string"
+  ) {
+    const p = nextPayload as Record<string, unknown>;
+    const rawText = String(p.text);
+    const safeText = redactSecrets(rawText);
+    if (safeText !== rawText) {
+      nextPayload = { ...p, text: safeText };
+    }
+  }
+  nextPayload = resignEventPayloadArtifacts(nextPayload, reqBaseUrl, ctx);
+  return nextPayload === ev.payload ? ev : { ...ev, payload: nextPayload };
 }
 
 export interface SessionContextMeter {
@@ -1184,6 +1315,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         permissionLevel: body.permissionLevel,
         acpPermissionPolicy: body.acpPermissionPolicy,
         mcpServers: body.mcpServers && body.mcpServers.length > 0 ? body.mcpServers : undefined,
+        ...(body.additionalReadDirs && body.additionalReadDirs.length > 0
+          ? { additionalReadDirs: body.additionalReadDirs }
+          : {}),
         useSandbox: body.useSandbox ?? ctx.defaultUseSandbox,
         ...(body.completionCallback ? { completionCallback: body.completionCallback } : {}),
       });
@@ -1427,12 +1561,20 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const rawAfterSeq = c.req.query("afterSeq");
     const rawBeforeSeq = c.req.query("beforeSeq");
     const rawTail = c.req.query("tail");
+    const rawTurnsLimit = c.req.query("turnsLimit");
+    const rawMaxEvents = c.req.query("maxEvents");
     const includeSuperseded =
       c.req.query("includeSuperseded") === "1" || c.req.query("includeSuperseded") === "true";
+    const includeSubagentDetails =
+      c.req.query("includeSubagentDetails") === "1" ||
+      c.req.query("includeSubagentDetails") === "true";
+    const excludeSubagentDetails = !includeSubagentDetails;
     const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
     const afterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : undefined;
     const beforeSeq = rawBeforeSeq !== undefined ? Number(rawBeforeSeq) : undefined;
     const tail = rawTail !== undefined ? Number(rawTail) : undefined;
+    const turnsLimit = rawTurnsLimit !== undefined ? Number(rawTurnsLimit) : undefined;
+    const maxEvents = rawMaxEvents !== undefined ? Number(rawMaxEvents) : undefined;
     if (
       rawBeforeSeq !== undefined &&
       (beforeSeq === undefined ||
@@ -1450,17 +1592,26 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
       ...(beforeSeq !== undefined && Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
       ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
+      ...(turnsLimit !== undefined && Number.isFinite(turnsLimit)
+        ? { turnsLimit: Math.max(1, Math.min(50, Math.trunc(turnsLimit))) }
+        : {}),
+      ...(maxEvents !== undefined && Number.isFinite(maxEvents)
+        ? { maxEvents: Math.max(1, Math.min(2000, Math.trunc(maxEvents))) }
+        : {}),
       ...(includeSuperseded ? { includeSuperseded: true } : {}),
+      excludeSubagentDetails,
     });
     const earliestSeq = events.length > 0 ? events[0]!.seq : undefined;
     const hasMore =
       earliestSeq !== undefined
         ? ctx.orchestrator.countSessionEventsBefore(sessionId, earliestSeq, {
             includeSuperseded,
+            excludeSubagentDetails,
           }) > 0
         : afterSeq !== undefined && Number.isFinite(afterSeq) && afterSeq > 0
           ? ctx.orchestrator.countSessionEventsBefore(sessionId, afterSeq + 1, {
               includeSuperseded,
+              excludeSubagentDetails,
             }) > 0
           : false;
     const rawSession = ctx.orchestrator.getSession(sessionId);
@@ -1488,35 +1639,109 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
     });
-    const safeEvents = events.map((ev) => {
-      let nextPayload: unknown = ev.payload;
-      if (
-        ev.kind === "session_rolled_over" &&
-        nextPayload &&
-        typeof nextPayload === "object" &&
-        !Array.isArray(nextPayload) &&
-        typeof (nextPayload as { continuityBrief?: unknown }).continuityBrief === "string"
-      ) {
-        const p = nextPayload as Record<string, unknown>;
-        nextPayload = {
-          ...p,
-          continuityBrief: redactSecrets(String(p.continuityBrief)),
-        };
-      }
-      if (ev.kind === "browser_takeover_req") {
-        nextPayload = ctx.services.browser.enrichTakeoverEventPayload(nextPayload);
-      }
-      nextPayload = resignEventPayloadArtifacts(nextPayload, reqBaseUrl, ctx);
-      return nextPayload === ev.payload ? ev : { ...ev, payload: nextPayload };
-    });
+    const safeEvents = events.map((ev) => sanitizeEventForHttp(ev, reqBaseUrl, ctx));
+    const turnIndices = new Set<number>();
+    for (const ev of events) {
+      turnIndices.add(ev.turnIndex);
+    }
+    if (isRunningSession && rawSession && rawSession.turnCount > 0) {
+      turnIndices.add(rawSession.turnCount);
+    }
+    const subagentSummaries =
+      turnIndices.size > 0
+        ? ctx.orchestrator
+            .listSubagentSummaries(sessionId, { turnIndices: [...turnIndices] })
+            .map(redactSubagentSummary)
+        : [];
     return c.json({
       session: safeSession,
       events: safeEvents,
+      subagentSummaries,
       hasMore,
       ...(contextMeter ? { contextMeter } : {}),
       ...(liveTextSnapshot?.text ? { liveText: liveTextSnapshot.text } : {}),
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
+    });
+  });
+
+  app.get("/api/v1/sessions/:id/subagents", (c) => {
+    const sessionId = c.req.param("id");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const rawTurnIndex = c.req.query("turnIndex");
+    let turnIndex: number | undefined;
+    if (rawTurnIndex !== undefined && rawTurnIndex.trim() !== "") {
+      const parsed = Number(rawTurnIndex);
+      if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+        return c.json(
+          { error: "VALIDATION_ERROR", message: "turnIndex must be a non-negative integer" },
+          400,
+        );
+      }
+      turnIndex = parsed;
+    }
+    const subagents = ctx.orchestrator
+      .listSubagentSummaries(sessionId, turnIndex !== undefined ? { turnIndex } : undefined)
+      .map(redactSubagentSummary);
+    return c.json({ sessionId, subagents });
+  });
+
+  app.get("/api/v1/sessions/:id/subagents/:subagentId/events", (c) => {
+    const sessionId = c.req.param("id");
+    const subagentId = c.req.param("subagentId");
+    const session = ctx.orchestrator.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+    }
+    const onlyErrors =
+      c.req.query("onlyErrors") === "1" || c.req.query("onlyErrors") === "true";
+    const includeSuperseded =
+      c.req.query("includeSuperseded") === "1" || c.req.query("includeSuperseded") === "true";
+    const rawLimit = c.req.query("limit");
+    const rawBeforeSeq = c.req.query("beforeSeq");
+    const rawAfterSeq = c.req.query("afterSeq");
+    const rawTail = c.req.query("tail");
+    const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+    const beforeSeq = rawBeforeSeq !== undefined ? Number(rawBeforeSeq) : undefined;
+    const afterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : undefined;
+    const tail = rawTail !== undefined ? Number(rawTail) : undefined;
+    if (
+      rawBeforeSeq !== undefined &&
+      (beforeSeq === undefined ||
+        !Number.isFinite(beforeSeq) ||
+        !Number.isInteger(beforeSeq) ||
+        beforeSeq < 0)
+    ) {
+      return c.json(
+        { error: "VALIDATION_ERROR", message: "beforeSeq must be a non-negative integer" },
+        400,
+      );
+    }
+    const res = ctx.orchestrator.listSubagentEvents(sessionId, subagentId, {
+      onlyErrors,
+      ...(limit !== undefined && Number.isFinite(limit) ? { limit } : {}),
+      ...(beforeSeq !== undefined && Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
+      ...(afterSeq !== undefined && Number.isFinite(afterSeq) ? { afterSeq } : {}),
+      ...(tail !== undefined && Number.isFinite(tail) ? { tail } : {}),
+      ...(includeSuperseded ? { includeSuperseded: true } : {}),
+    });
+    const reqBaseUrl = ctx.resolveRequestBaseUrl({
+      host: c.req.header("host"),
+      xForwardedProto: c.req.header("x-forwarded-proto"),
+    });
+    const safeEvents = res.events.map((ev) => sanitizeEventForHttp(ev, reqBaseUrl, ctx));
+    const safeSummary = res.summary ? redactSubagentSummary(res.summary) : null;
+    return c.json({
+      sessionId,
+      subagentId,
+      summary: safeSummary,
+      events: safeEvents,
+      hasMore: res.hasMore,
+      totalCount: res.totalCount,
+      errorCount: res.errorCount,
     });
   });
 
@@ -1526,7 +1751,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     const limit =
       Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(200, Math.trunc(parsedLimit)) : 50;
     const sessionId = c.req.query("sessionId")?.trim() || undefined;
-    const all = ctx.orchestrator.listPendingApprovals(limit);
+    const all = ctx.orchestrator.listPendingApprovals(limit).map((a) => ({
+      ...a,
+      expiresAt: a.expiresAt ?? a.createdAt + ctx.approvalTimeoutMs,
+    }));
     const approvals = sessionId ? all.filter((a) => a.sessionId === sessionId) : all;
     return c.json({ approvals });
   });

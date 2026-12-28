@@ -84,6 +84,9 @@ export const PairDeviceResponseSchema = z.object({
   device: ClientDeviceRecordSchema,
   deviceToken: z.string().min(1),
   hubFingerprint: z.string().nullable(),
+  hubName: z.string().min(1).optional(),
+  profileName: z.string().min(1).optional(),
+  hubInstanceId: z.string().min(1).optional(),
   latestSyncSeq: z.number().int().nonnegative(),
 });
 export type PairDeviceResponse = z.infer<typeof PairDeviceResponseSchema>;
@@ -181,12 +184,35 @@ export const DevicePushPreferencesSchema = z.object({
 });
 export type DevicePushPreferences = z.infer<typeof DevicePushPreferencesSchema>;
 
+/**
+ * Decodes a Bark AES-256-CBC encryption key in either:
+ * - Official Bark iOS 32-byte UTF-8 ASCII format (e.g. 32 printable alphanumeric chars), OR
+ * - Standard Base64 encoding of 32 raw bytes (43–44 chars).
+ * Returns `null` if the input does not resolve to exactly 32 bytes.
+ */
+export function decodeBarkAes256Key(rawKey: string): Buffer | null {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return null;
+  const utf8Buf = Buffer.from(trimmed, "utf8");
+  if (utf8Buf.byteLength === 32) {
+    return utf8Buf;
+  }
+  if (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && trimmed.length >= 43 && trimmed.length <= 44) {
+    const b64Buf = Buffer.from(trimmed, "base64");
+    if (b64Buf.byteLength === 32) {
+      return b64Buf;
+    }
+  }
+  return null;
+}
+
 export const UpsertDevicePushChannelInputSchema = z
   .object({
     provider: DevicePushProviderSchema,
     endpointUrl: z.string().trim().url().nullable().optional(),
     deviceKeyOrToken: z.string().trim().min(1).max(1024).nullable().optional(),
     encryptionKeyB64: z.string().trim().max(512).nullable().optional(),
+    clearEncryptionKey: z.boolean().optional(),
     events: z.array(MobilePushEventKindSchema).min(1).optional(),
     deepLinkScheme: z
       .string()
@@ -219,13 +245,13 @@ export const UpsertDevicePushChannelInputSchema = z
         });
       }
     }
-    if (val.encryptionKeyB64 && val.encryptionKeyB64.length > 0) {
-      const decoded = Buffer.from(val.encryptionKeyB64, "base64");
-      if (decoded.byteLength !== 32) {
+    if (val.clearEncryptionKey !== true && val.encryptionKeyB64 && val.encryptionKeyB64.length > 0) {
+      if (!decodeBarkAes256Key(val.encryptionKeyB64)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["encryptionKeyB64"],
-          message: "encryptionKeyB64 must decode to exactly 32 bytes (AES-256)",
+          message:
+            "encryptionKeyB64 must be a 32-byte UTF-8 key (Bark iOS format) or Base64 encoding of 32 bytes (AES-256)",
         });
       }
     }

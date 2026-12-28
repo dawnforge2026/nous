@@ -8,15 +8,45 @@ private enum SessionFilter: Hashable {
     case bot(String)
 }
 
+private struct PartitionedSessions {
+    var pinned: [SessionSummary] = []
+    var running: [SessionSummary] = []
+    var needsYou: [SessionSummary] = []
+    var waiting: [SessionSummary] = []
+    var recent: [SessionSummary] = []
+
+    var totalCount: Int {
+        pinned.count + running.count + needsYou.count + waiting.count + recent.count
+    }
+}
+
+private enum SessionTrailingBadge: Identifiable {
+    case attention(Int)
+    case timer(Int64)
+    case plan(MobilePlanSummary)
+    case branch(String)
+
+    var id: String {
+        switch self {
+        case .attention: return "attention"
+        case .timer: return "timer"
+        case .plan: return "plan"
+        case .branch: return "branch"
+        }
+    }
+}
+
 struct SessionsListView: View {
     @Bindable var store: MultiHubStore
     var startConversationAtTop: Bool = false
     var useInlineNavigationDestination: Bool = true
+
     @State private var selectedFilter: SessionFilter = .all
     @State private var searchText: String = ""
     @State private var searchHits: [SessionSearchHit] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>? = nil
+    @State private var pendingHighlightTurnIndex: Int? = nil
 
     @State private var showNewSessionSheet = false
     @State private var renamingSession: SessionSummary? = nil
@@ -25,69 +55,64 @@ struct SessionsListView: View {
     @State private var archivingSession: SessionSummary? = nil
     @State private var archivePreview: ArchiveLeakGuardSummary? = nil
 
-    private var baseSessions: [SessionSummary] {
-        store.snapshot.sessions
-            .filter { $0.rolledOverTo == nil || $0.rolledOverTo?.isEmpty == true }
-            .sorted(by: { $0.updatedAt > $1.updatedAt })
+    private var trimmedSearchQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var filteredSessions: [SessionSummary] {
-        switch selectedFilter {
-        case .all:
-            return baseSessions.filter { !$0.archived }
-        case .active:
-            return baseSessions.filter {
-                !$0.archived && (
-                    $0.effectiveDerivedState == .running
-                        || $0.effectiveDerivedState == .needsYou
-                        || $0.effectiveDerivedState == .waitingWakeup
-                        || $0.effectiveDerivedState == .waitingDelegation
-                )
+    private var botsById: [String: BotSummary] {
+        Dictionary(store.snapshot.bots.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Single-pass O(N) filter & section partitioner (eliminates repeated chained filters/sorts).
+    private func computePartitionedSessions() -> PartitionedSessions {
+        var result = PartitionedSessions()
+        let sessions = store.snapshot.sessions
+
+        for session in sessions {
+            if let rolled = session.rolledOverTo, !rolled.isEmpty {
+                continue
             }
-        case .archived:
-            return baseSessions.filter { $0.archived }
-        case .bot(let botId):
-            return baseSessions.filter { !$0.archived && $0.botId == botId }
+
+            let state = session.effectiveDerivedState
+            switch selectedFilter {
+            case .all:
+                guard !session.archived else { continue }
+            case .active:
+                guard !session.archived else { continue }
+                guard state == .running
+                    || state == .needsYou
+                    || state == .waitingWakeup
+                    || state == .waitingDelegation else {
+                    continue
+                }
+            case .archived:
+                guard session.archived else { continue }
+            case .bot(let botId):
+                guard !session.archived && session.botId == botId else { continue }
+            }
+
+            if selectedFilter != .archived && session.pinned {
+                result.pinned.append(session)
+            } else {
+                switch state {
+                case .running:
+                    result.running.append(session)
+                case .needsYou:
+                    result.needsYou.append(session)
+                case .waitingWakeup, .waitingDelegation:
+                    result.waiting.append(session)
+                case .idle, .error, .closed:
+                    result.recent.append(session)
+                }
+            }
         }
-    }
 
-    private var pinnedSessions: [SessionSummary] {
-        guard selectedFilter != .archived else { return [] }
-        return filteredSessions.filter { $0.pinned }
-    }
-
-    private var unpinnedSessions: [SessionSummary] {
-        let pinnedIds = Set(pinnedSessions.map(\.id))
-        return filteredSessions.filter { !pinnedIds.contains($0.id) }
-    }
-
-    private var runningSessions: [SessionSummary] {
-        unpinnedSessions.filter { $0.effectiveDerivedState == .running }
-    }
-
-    private var needsYouSessions: [SessionSummary] {
-        unpinnedSessions.filter { $0.effectiveDerivedState == .needsYou }
-    }
-
-    private var waitingSessions: [SessionSummary] {
-        unpinnedSessions.filter {
-            $0.effectiveDerivedState == .waitingWakeup || $0.effectiveDerivedState == .waitingDelegation
-        }
-    }
-
-    private var recentSessions: [SessionSummary] {
-        unpinnedSessions.filter {
-            let s = $0.effectiveDerivedState
-            return s != .running && s != .needsYou && s != .waitingWakeup && s != .waitingDelegation
-        }
-    }
-
-    private var allRunningCount: Int {
-        baseSessions.filter { !$0.archived && $0.effectiveDerivedState == .running }.count
-    }
-
-    private var onlineNodesCount: Int {
-        store.snapshot.nodes.filter { $0.status == "online" }.count
+        result.pinned.sort { $0.updatedAt > $1.updatedAt }
+        result.running.sort { $0.updatedAt > $1.updatedAt }
+        result.needsYou.sort { $0.updatedAt > $1.updatedAt }
+        result.waiting.sort { $0.updatedAt > $1.updatedAt }
+        result.recent.sort { $0.updatedAt > $1.updatedAt }
+        return result
     }
 
     private var needsYouBreakdownText: String {
@@ -106,95 +131,84 @@ struct SessionsListView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Horizontal Bot/Status Filter Chips
-            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                filterChipStrip
-            }
+        let botLookup = botsById
+        let partitioned = trimmedSearchQuery.isEmpty ? computePartitionedSessions() : PartitionedSessions()
 
-            List {
-                if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    searchResultsSection
+        List {
+            if !trimmedSearchQuery.isEmpty {
+                searchResultsSection
+            } else {
+                // Edge-to-edge borderless horizontal filter strip as the first row inside List
+                Section {
+                    filterChipStrip
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+
+                // Prominent actionable Needs You banner ONLY when actionable items exist
+                if store.snapshot.inbox.actionableCount > 0 {
+                    needsYouBannerSection
+                }
+
+                if store.isSyncing && store.snapshot.sessions.isEmpty {
+                    initialLoadingSection
                 } else {
-                    liveOverviewSection
-
-                    if !pinnedSessions.isEmpty {
+                    if !partitioned.pinned.isEmpty {
                         Section {
-                            ForEach(pinnedSessions) { sessionRow($0) }
+                            ForEach(partitioned.pinned) { sessionRow($0, botLookup: botLookup) }
                         } header: {
-                            Label(L10n.t("Pinned (\(pinnedSessions.count))", "置顶 (\(pinnedSessions.count))"), systemImage: "pin.fill")
-                                .font(.caption.weight(.semibold))
+                            Label(
+                                L10n.t("Pinned (\(partitioned.pinned.count))", "置顶 (\(partitioned.pinned.count))"),
+                                systemImage: "pin.fill"
+                            )
+                            .font(.caption.weight(.semibold))
                         }
                     }
 
-                    if !runningSessions.isEmpty {
-                        Section(L10n.t("Running (\(runningSessions.count))", "运行中 (\(runningSessions.count))")) {
-                            ForEach(runningSessions) { sessionRow($0) }
+                    if !partitioned.running.isEmpty {
+                        Section(L10n.t("Running (\(partitioned.running.count))", "运行中 (\(partitioned.running.count))")) {
+                            ForEach(partitioned.running) { sessionRow($0, botLookup: botLookup) }
                         }
                     }
 
-                    if !needsYouSessions.isEmpty {
-                        Section(L10n.t("Needs You (\(needsYouSessions.count))", "待确认 (\(needsYouSessions.count))")) {
-                            ForEach(needsYouSessions) { sessionRow($0) }
+                    if !partitioned.needsYou.isEmpty {
+                        Section(L10n.t("Needs You (\(partitioned.needsYou.count))", "待确认 (\(partitioned.needsYou.count))")) {
+                            ForEach(partitioned.needsYou) { sessionRow($0, botLookup: botLookup) }
                         }
                     }
 
-                    if !waitingSessions.isEmpty {
-                        Section(L10n.t("Waiting (\(waitingSessions.count))", "等待唤醒/协作 (\(waitingSessions.count))")) {
-                            ForEach(waitingSessions) { sessionRow($0) }
+                    if !partitioned.waiting.isEmpty {
+                        Section(L10n.t("Waiting (\(partitioned.waiting.count))", "等待唤醒/协作 (\(partitioned.waiting.count))")) {
+                            ForEach(partitioned.waiting) { sessionRow($0, botLookup: botLookup) }
                         }
                     }
 
-                    if !recentSessions.isEmpty {
+                    if !partitioned.recent.isEmpty {
                         Section(
                             selectedFilter == .archived
-                                ? L10n.t("Archived (\(recentSessions.count))", "已归档 (\(recentSessions.count))")
-                                : L10n.t("Recent (\(recentSessions.count))", "最近 (\(recentSessions.count))")
+                                ? L10n.t("Archived (\(partitioned.recent.count))", "已归档 (\(partitioned.recent.count))")
+                                : L10n.t("Recent (\(partitioned.recent.count))", "最近 (\(partitioned.recent.count))")
                         ) {
-                            ForEach(recentSessions) { sessionRow($0) }
+                            ForEach(partitioned.recent) { sessionRow($0, botLookup: botLookup) }
                         }
                     }
 
-                    if filteredSessions.isEmpty {
-                        Section {
-                            VStack(spacing: 12) {
-                                Image(systemName: "bubble.left.and.bubble.right")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(NousTheme.inkTertiary)
-                                Text(L10n.t("No Matching Sessions", "暂无会话"))
-                                    .font(.headline)
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                Text(L10n.t(
-                                    "Tap + to start a new session with any Bot, or use Voice Dispatch.",
-                                    "点击右上角 + 发起新会话，或使用语音派单快速启动任务。"
-                                ))
-                                .font(.footnote)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                                .multilineTextAlignment(.center)
-                                Button {
-                                    Haptics.medium()
-                                    showNewSessionSheet = true
-                                } label: {
-                                    Label(L10n.t("New Session", "新建会话"), systemImage: "plus")
-                                        .font(.subheadline.weight(.semibold))
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(NousTheme.primaryButtonBg)
-                                .padding(.top, 4)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 32)
-                            .listRowBackground(Color.clear)
-                        }
+                    if partitioned.totalCount == 0 {
+                        filterAwareEmptyStateSection(botLookup: botLookup)
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(NousTheme.surface)
         }
-        .background(NousTheme.surface)
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(12)
+        .contentMargins(.top, 4, for: .scrollContent)
+        .contentMargins(.bottom, 24, for: .scrollContent)
+        .modifier(SoftBottomScrollEdgeModifier())
+        .scrollContentBackground(.hidden)
+        .background(NousTheme.surface.ignoresSafeArea())
         .navigationTitle(L10n.tabSessions())
+        .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("sessions-list")
         .toolbar {
             ToolbarItem(placement: useInlineNavigationDestination ? .topBarLeading : .topBarTrailing) {
@@ -229,11 +243,17 @@ struct SessionsListView: View {
                 isSearching = false
             }
         }
+        .onChange(of: store.selectedSessionId) { _, nextId in
+            if nextId == nil {
+                pendingHighlightTurnIndex = nil
+            }
+        }
         .modifier(ConditionalSessionNavigationDestination(
             enabled: useInlineNavigationDestination,
             selectedSessionId: $store.selectedSessionId,
             store: store,
-            startConversationAtTop: startConversationAtTop
+            startConversationAtTop: startConversationAtTop,
+            highlightTurnIndex: pendingHighlightTurnIndex
         ))
         .refreshable {
             await store.refreshActiveHub()
@@ -307,139 +327,224 @@ struct SessionsListView: View {
         }
     }
 
-    // MARK: - Live Overview Header (Actionable Needs You Banner + Fleet Pulse)
+    // MARK: - Actionable Needs You Banner
 
-    @ViewBuilder
-    private var liveOverviewSection: some View {
+    private var needsYouBannerSection: some View {
         let actionable = store.snapshot.inbox.actionableCount
         let hasHardL2 = store.snapshot.inbox.pendingApprovals.contains(where: { $0.isHardL2 })
-        let totalNodes = store.snapshot.nodes.count
+        let tint = hasHardL2 ? NousTheme.danger : NousTheme.warn
 
-        Section {
-            VStack(spacing: 10) {
-                if actionable > 0 {
-                    Button {
-                        Haptics.medium()
-                        store.selectedTab = .needsYou
-                    } label: {
-                        HStack(spacing: 10) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill((hasHardL2 ? NousTheme.danger : NousTheme.warn).opacity(0.15))
-                                    .frame(width: 36, height: 36)
-                                Image(systemName: hasHardL2 ? "exclamationmark.shield.fill" : "bell.badge.fill")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(hasHardL2 ? NousTheme.danger : NousTheme.warn)
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(L10n.t(
-                                    "\(actionable) item\(actionable == 1 ? "" : "s") need\(actionable == 1 ? "s" : "") your attention",
-                                    "有 \(actionable) 项需要你处理"
-                                ))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                if !needsYouBreakdownText.isEmpty {
-                                    Text(needsYouBreakdownText)
-                                        .font(.caption)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .lineLimit(1)
-                                }
-                            }
-
-                            Spacer(minLength: 4)
-
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(hasHardL2 ? NousTheme.danger : NousTheme.warn)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .calmCard(
-                            cornerRadius: 14,
-                            fill: (hasHardL2 ? NousTheme.danger : NousTheme.warn).opacity(0.08),
-                            border: (hasHardL2 ? NousTheme.danger : NousTheme.warn).opacity(0.28)
-                        )
+        return Section {
+            Button {
+                Haptics.medium()
+                store.selectedTab = .needsYou
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(tint.opacity(0.15))
+                            .frame(width: 36, height: 36)
+                        Image(systemName: hasHardL2 ? "exclamationmark.shield.fill" : "bell.badge.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(tint)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sessions-needs-you-banner")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t(
+                            "\(actionable) item\(actionable == 1 ? "" : "s") need\(actionable == 1 ? "s" : "") your attention",
+                            "有 \(actionable) 项需要你处理"
+                        ))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        if !needsYouBreakdownText.isEmpty {
+                            Text(needsYouBreakdownText)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(tint)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .calmCard(
+                    cornerRadius: 14,
+                    fill: tint.opacity(0.08),
+                    border: tint.opacity(0.28)
+                )
+            }
+            .buttonStyle(CalmPressButtonStyle())
+            .accessibilityIdentifier("sessions-needs-you-banner")
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
 
-                HStack(spacing: 8) {
+    // MARK: - Initial Loading & Filter-Aware Empty States
+
+    private var initialLoadingSection: some View {
+        Section {
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(NousTheme.accent)
+                Text(L10n.t("Syncing sessions…", "正在同步会话…"))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(NousTheme.inkSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 44)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
+    }
+
+    @ViewBuilder
+    private func filterAwareEmptyStateSection(botLookup: [String: BotSummary]) -> some View {
+        Section {
+            VStack(spacing: 12) {
+                switch selectedFilter {
+                case .archived:
+                    Image(systemName: "archivebox")
+                        .font(.largeTitle)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Text(L10n.t("No Archived Sessions", "暂无已归档会话"))
+                        .font(.headline)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(L10n.t(
+                        "Archived sessions will appear here and can be restored anytime.",
+                        "归档后的会话会显示在这里，可随时恢复到活跃列表。"
+                    ))
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
                     Button {
                         Haptics.selection()
-                        selectedFilter = (selectedFilter == .active) ? .all : .active
+                        selectedFilter = .all
                     } label: {
-                        HStack(spacing: 5) {
-                            PulsingStatusDot(
-                                color: allRunningCount > 0 ? NousTheme.accent : NousTheme.inkTertiary,
-                                isPulsing: allRunningCount > 0,
-                                size: 6
-                            )
-                            Text(L10n.t("\(allRunningCount) running", "\(allRunningCount) 运行中"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(selectedFilter == .active ? NousTheme.accent : NousTheme.inkPrimary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .calmCard(
-                            cornerRadius: 10,
-                            fill: selectedFilter == .active ? NousTheme.accentSoft : NousTheme.cardBackground,
-                            border: selectedFilter == .active ? NousTheme.accent.opacity(0.35) : NousTheme.hairline
-                        )
+                        Label(L10n.t("Show All", "查看全部"), systemImage: "tray.full")
+                            .font(.subheadline.weight(.semibold))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sessions-pulse-running-pill")
+                    .buttonStyle(.borderedProminent)
+                    .tint(NousTheme.primaryButtonBg)
+                    .padding(.top, 4)
 
-                    Button {
-                        Haptics.selection()
-                        store.selectedTab = .fleet
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "server.rack")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(onlineNodesCount > 0 ? NousTheme.ok : NousTheme.inkTertiary)
-                            Text(L10n.t("\(onlineNodesCount)/\(totalNodes) nodes", "\(onlineNodesCount)/\(totalNodes) 节点在线"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .calmCard(cornerRadius: 10, fill: NousTheme.cardBackground, border: NousTheme.hairline)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sessions-pulse-nodes-pill")
-
-                    if !store.snapshot.bots.isEmpty {
+                case .active:
+                    Image(systemName: "sparkles")
+                        .font(.largeTitle)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Text(L10n.t("No Active Sessions", "暂无活跃会话"))
+                        .font(.headline)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(L10n.t(
+                        "All sessions are idle right now. View all sessions or start a new one.",
+                        "当前没有运行中或待处理的会话。可以查看全部会话，或发起新任务。"
+                    ))
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    HStack(spacing: 10) {
                         Button {
                             Haptics.selection()
-                            store.selectedTab = .fleet
+                            selectedFilter = .all
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "cpu")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(NousTheme.delegation)
-                                Text(L10n.t("\(store.snapshot.bots.count) bots", "\(store.snapshot.bots.count) 助手"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .calmCard(cornerRadius: 10, fill: NousTheme.cardBackground, border: NousTheme.hairline)
+                            Text(L10n.t("Show All", "查看全部"))
+                                .font(.subheadline.weight(.semibold))
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("sessions-pulse-bots-pill")
+                        .buttonStyle(.bordered)
+                        .tint(NousTheme.accent)
+
+                        Button {
+                            Haptics.medium()
+                            showNewSessionSheet = true
+                        } label: {
+                            Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(NousTheme.primaryButtonBg)
                     }
+                    .padding(.top, 4)
+
+                case .bot(let botId):
+                    let botName = botLookup[botId]?.name ?? botId
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.largeTitle)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Text(L10n.t("No Sessions for \(botName)", "\(botName) 暂无会话"))
+                        .font(.headline)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(L10n.t(
+                        "Start a fresh session with \(botName), or switch back to all sessions.",
+                        "立即与 \(botName) 发起新会话，或切回查看全部会话。"
+                    ))
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.selection()
+                            selectedFilter = .all
+                        } label: {
+                            Text(L10n.t("Show All", "查看全部"))
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(NousTheme.accent)
+
+                        Button {
+                            Haptics.medium()
+                            showNewSessionSheet = true
+                        } label: {
+                            Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(NousTheme.primaryButtonBg)
+                    }
+                    .padding(.top, 4)
+
+                case .all:
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.largeTitle)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Text(L10n.t("No Sessions Yet", "暂无会话"))
+                        .font(.headline)
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(
+                        useInlineNavigationDestination
+                            ? L10n.t(
+                                "Tap the compose button in the top-left corner to start a new session with any Bot, or use Voice Dispatch.",
+                                "点击左上角编辑按钮发起新会话，或使用语音派单快速启动任务。"
+                            )
+                            : L10n.t(
+                                "Tap the compose button above to start a new session with any Bot, or use Voice Dispatch.",
+                                "点击上方编辑按钮发起新会话，或使用语音派单快速启动任务。"
+                            )
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    Button {
+                        Haptics.medium()
+                        showNewSessionSheet = true
+                    } label: {
+                        Label(L10n.t("New Session", "新建会话"), systemImage: "square.and.pencil")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(NousTheme.primaryButtonBg)
+                    .padding(.top, 4)
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("sessions-live-pulse-header")
             }
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 32)
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         }
@@ -465,10 +570,10 @@ struct SessionsListView: View {
                     selectedFilter = .archived
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
         }
-        .background(NousTheme.surface)
+        .scrollClipDisabled()
     }
 
     private func filterChip(_ title: String, isSelected: Bool, id: String, action: @escaping () -> Void) -> some View {
@@ -477,10 +582,10 @@ struct SessionsListView: View {
             action()
         } label: {
             Text(title)
-                .font(.caption.weight(.semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 13)
+                .frame(minHeight: 32)
                 .background(
                     isSelected ? NousTheme.primaryButtonBg : NousTheme.cardBackground,
                     in: Capsule()
@@ -489,8 +594,10 @@ struct SessionsListView: View {
                     Capsule()
                         .strokeBorder(isSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
                 )
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CalmPressButtonStyle())
         .accessibilityIdentifier(id)
     }
 
@@ -505,27 +612,41 @@ struct SessionsListView: View {
                         .font(.footnote)
                         .foregroundStyle(NousTheme.inkSecondary)
                 }
+                .listRowBackground(NousTheme.cardBackground)
             } else if searchHits.isEmpty {
                 Text(L10n.t("No matching sessions", "未找到匹配的会话"))
                     .font(.footnote)
                     .foregroundStyle(NousTheme.inkSecondary)
+                    .listRowBackground(NousTheme.cardBackground)
             } else {
                 ForEach(searchHits) { hit in
                     Button {
                         Haptics.light()
+                        pendingHighlightTurnIndex = hit.turnIndex > 0 ? hit.turnIndex : nil
                         store.selectedSessionId = hit.sessionId
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(hit.sessionTitle ?? "Session \(hit.sessionId.prefix(8))")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NousTheme.inkPrimary)
+                            HStack(spacing: 6) {
+                                Text(hit.sessionTitle ?? "Session \(hit.sessionId.prefix(8))")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NousTheme.inkPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                if hit.turnIndex > 0 {
+                                    Text(L10n.t("Turn \(hit.turnIndex)", "第 \(hit.turnIndex) 轮"))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(NousTheme.inkTertiary)
+                                }
+                            }
                             highlightedSnippet(hit.snippet, query: searchText)
                                 .font(.caption)
                                 .lineLimit(2)
                         }
                         .padding(.vertical, 2)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .listRowBackground(NousTheme.cardBackground)
                 }
             }
         }
@@ -564,13 +685,83 @@ struct SessionsListView: View {
 
     // MARK: - Session Row
 
+    /// Caps trailing metadata badges to 2, strictly prioritizing Attention > Timer > Plan > Branch.
+    private func prioritizedTrailingBadges(for session: SessionSummary) -> [SessionTrailingBadge] {
+        var badges: [SessionTrailingBadge] = []
+        if let attention = session.pendingAttentionCount, attention > 0 {
+            badges.append(.attention(attention))
+        }
+        if let started = session.activeTurnStartedAt, session.isActiveTurn {
+            badges.append(.timer(started))
+        }
+        if let progress = session.effectivePlanProgress {
+            badges.append(.plan(progress))
+        }
+        if let branch = session.branchName, !branch.isEmpty {
+            badges.append(.branch(branch))
+        }
+        return Array(badges.prefix(2))
+    }
+
     @ViewBuilder
-    private func sessionRow(_ session: SessionSummary) -> some View {
-        let bot = store.snapshot.bots.first(where: { $0.id == session.botId })
+    private func trailingBadgeView(_ badge: SessionTrailingBadge) -> some View {
+        switch badge {
+        case .attention(let count):
+            HStack(spacing: 3) {
+                Image(systemName: "bell.badge.fill")
+                    .font(.system(size: 10))
+                Text("\(count)")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+            }
+            .foregroundStyle(NousTheme.warn)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(NousTheme.warn.opacity(0.14), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+
+        case .timer(let started):
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
+                Text(ActiveTurnTimer(startedAtMs: started).formattedElapsed(nowMs: nowMs))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+        case .plan(let progress):
+            HStack(spacing: 3) {
+                Image(systemName: "checklist")
+                    .font(.system(size: 10))
+                Text("\(progress.completed)/\(progress.total)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+            }
+            .foregroundStyle(NousTheme.inkSecondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(NousTheme.surfaceSubtle, in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+
+        case .branch(let branch):
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10))
+                Text(branch)
+                    .font(.caption2)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(NousTheme.inkTertiary)
+        }
+    }
+
+    @ViewBuilder
+    private func sessionRow(_ session: SessionSummary, botLookup: [String: BotSummary]) -> some View {
+        let bot = botLookup[session.botId]
         let botName = bot?.name ?? session.botId
+        let trailingBadges = prioritizedTrailingBadges(for: session)
 
         Button {
             Haptics.light()
+            pendingHighlightTurnIndex = nil
             store.selectedSessionId = session.id
         } label: {
             HStack(alignment: .top, spacing: 11) {
@@ -605,58 +796,21 @@ struct SessionsListView: View {
                         SessionStateBadge(state: session.effectiveDerivedState)
                             .fixedSize(horizontal: true, vertical: false)
 
-                        if let attention = session.pendingAttentionCount, attention > 0 {
-                            HStack(spacing: 3) {
-                                Image(systemName: "bell.badge.fill")
-                                    .font(.system(size: 10))
-                                Text("\(attention)")
-                                    .font(.caption2.monospacedDigit().weight(.bold))
-                            }
-                            .foregroundStyle(NousTheme.warn)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(NousTheme.warn.opacity(0.14), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
-
-                        if let progress = session.effectivePlanProgress {
-                            HStack(spacing: 3) {
-                                Image(systemName: "checklist")
-                                    .font(.system(size: 10))
-                                Text("\(progress.completed)/\(progress.total)")
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                            }
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(NousTheme.surfaceSubtle, in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                        }
+                        Text(botName)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(1)
 
                         Spacer(minLength: 4)
 
-                        if let started = session.activeTurnStartedAt, session.isActiveTurn {
-                            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                                let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
-                                Text(ActiveTurnTimer(startedAtMs: started).formattedElapsed(nowMs: nowMs))
-                                    .font(.caption2.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(NousTheme.accent)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                        } else if let branch = session.branchName, !branch.isEmpty {
-                            HStack(spacing: 3) {
-                                Image(systemName: "arrow.triangle.branch")
-                                    .font(.system(size: 10))
-                                Text(branch)
-                                    .font(.caption2)
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(NousTheme.inkTertiary)
+                        ForEach(trailingBadges) { badge in
+                            trailingBadgeView(badge)
                         }
                     }
                 }
             }
             .padding(.vertical, 3)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -752,16 +906,22 @@ struct NewSessionSheetView: View {
 
     @State private var selectedBotId: String = ""
     @State private var selectedProjectId: String = ""
+    @State private var selectedWorkstreamId: String = ""
     @State private var selectedModel: String = ""
     @State private var selectedEffort: String = ""
     @State private var initialTitle: String = ""
     @State private var initialPrompt: String = ""
     @State private var isCreating = false
+    @State private var createErrorMessage: String? = nil
 
     private let efforts = ["", "low", "medium", "high", "xhigh"]
 
     private var selectedBot: BotSummary? {
         store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
+    }
+
+    private var activeWorkstreams: [WorkstreamSummary] {
+        store.snapshot.workstreams.filter { $0.status != "archived" }
     }
 
     private var availableModels: [ProviderModelOption] {
@@ -775,44 +935,87 @@ struct NewSessionSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(L10n.t("Select Bot", "选择智能体")) {
-                    ForEach(store.snapshot.bots) { bot in
-                        let isSelected = (selectedBot?.id == bot.id)
-                        Button {
-                            Haptics.selection()
-                            selectedBotId = bot.id
-                            selectedModel = bot.defaultModel
-                            selectedEffort = bot.defaultEffort ?? ""
-                            selectedProjectId = bot.defaultProjectId ?? ""
-                        } label: {
-                            HStack(spacing: 10) {
-                                BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 32)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(bot.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                    Text(bot.description ?? bot.defaultModel)
-                                        .font(.caption)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(NousTheme.accent)
-                                }
-                            }
+                if let errorMsg = createErrorMessage, !errorMsg.isEmpty {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(NousTheme.danger)
+                            Text(errorMsg)
+                                .font(.footnote)
+                                .foregroundStyle(NousTheme.danger)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .buttonStyle(.plain)
+                        .padding(.vertical, 2)
+                    }
+                    .listRowBackground(NousTheme.danger.opacity(0.08))
+                }
+
+                Section(L10n.t("Select Bot", "选择智能体")) {
+                    if store.snapshot.bots.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "cpu")
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            Text(L10n.t(
+                                "No bots available on this Hub yet. Check your Hub connection or configure a Bot first.",
+                                "当前 Hub 暂无可用智能体，请先检查 Hub 连接或配置智能体。"
+                            ))
+                            .font(.footnote)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        ForEach(store.snapshot.bots) { bot in
+                            let isSelected = (selectedBot?.id == bot.id)
+                            Button {
+                                Haptics.selection()
+                                selectedBotId = bot.id
+                                selectedModel = bot.defaultModel
+                                selectedEffort = bot.defaultEffort ?? ""
+                                selectedProjectId = bot.defaultProjectId ?? ""
+                            } label: {
+                                HStack(spacing: 10) {
+                                    BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 32)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(bot.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(NousTheme.inkPrimary)
+                                        Text(bot.description ?? bot.defaultModel)
+                                            .font(.caption)
+                                            .foregroundStyle(NousTheme.inkSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(NousTheme.accent)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
 
-                if !store.snapshot.projects.isEmpty {
-                    Section(L10n.t("Project (Optional)", "关联项目（可选）")) {
-                        Picker(L10n.t("Project", "项目"), selection: $selectedProjectId) {
-                            Text(L10n.t("Default Workspace", "默认工作区")).tag("")
-                            ForEach(store.snapshot.projects) { project in
-                                Text(project.name).tag(project.id)
+                if !store.snapshot.projects.isEmpty || !activeWorkstreams.isEmpty {
+                    Section(L10n.t("Context (Optional)", "工作上下文（可选）")) {
+                        if !store.snapshot.projects.isEmpty {
+                            Picker(L10n.t("Project", "关联项目"), selection: $selectedProjectId) {
+                                Text(L10n.t("Default Workspace", "默认工作区")).tag("")
+                                ForEach(store.snapshot.projects) { project in
+                                    Text(project.name).tag(project.id)
+                                }
+                            }
+                        }
+
+                        if !activeWorkstreams.isEmpty {
+                            Picker(L10n.t("Workstream", "所属工作流"), selection: $selectedWorkstreamId) {
+                                Text(L10n.t("None", "不关联")).tag("")
+                                ForEach(activeWorkstreams) { ws in
+                                    Text(ws.title).tag(ws.id)
+                                }
                             }
                         }
                     }
@@ -834,18 +1037,23 @@ struct NewSessionSheetView: View {
 
                     Picker(L10n.t("Effort", "推理深度"), selection: $selectedEffort) {
                         ForEach(efforts, id: \.self) { level in
-                            Text(level.isEmpty ? L10n.t("Default", "默认") : level.capitalized).tag(level)
+                            Text(L10n.effortLevel(level)).tag(level)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
                 }
 
                 Section(L10n.t("Title & Opening Prompt (Optional)", "标题与首条消息（可选）")) {
                     TextField(L10n.t("Session title", "会话标题"), text: $initialTitle)
-                    TextField(L10n.t("Ask the agent to start working…", "输入首条指令让智能体立即开始…"), text: $initialPrompt, axis: .vertical)
-                        .lineLimit(2...5)
+                    TextField(
+                        L10n.t("Ask the agent to start working…", "输入首条指令让智能体立即开始…"),
+                        text: $initialPrompt,
+                        axis: .vertical
+                    )
+                    .lineLimit(2...5)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(L10n.t("New Session", "新建会话"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -882,22 +1090,44 @@ struct NewSessionSheetView: View {
         guard let bot = selectedBot else { return }
         Haptics.medium()
         isCreating = true
+        createErrorMessage = nil
         let cleanTitle = initialTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let proj = selectedProjectId.isEmpty ? nil : selectedProjectId
+        let wsId = selectedWorkstreamId.isEmpty ? nil : selectedWorkstreamId
         let model = selectedModel.isEmpty ? nil : selectedModel
         let effort = selectedEffort.isEmpty ? nil : selectedEffort
         Task {
-            await store.startNewSession(
+            let ok = await store.startNewSession(
                 botId: bot.id,
                 title: cleanTitle.isEmpty ? nil : cleanTitle,
                 projectId: proj,
                 model: model,
                 effort: effort,
+                workstreamId: wsId,
                 initialPrompt: cleanPrompt.isEmpty ? nil : cleanPrompt
             )
             isCreating = false
-            dismiss()
+            if ok {
+                dismiss()
+            } else {
+                Haptics.error()
+                createErrorMessage = store.lastErrorMessage
+                    ?? L10n.t(
+                        "Unable to start session while offline. Your prompt has been kept so you can retry.",
+                        "当前处于离线状态，无法创建会话。你的输入已保留，重连后可直接重试。"
+                    )
+            }
+        }
+    }
+}
+
+private struct SoftBottomScrollEdgeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .bottom)
+        } else {
+            content
         }
     }
 }
@@ -907,11 +1137,17 @@ private struct ConditionalSessionNavigationDestination: ViewModifier {
     @Binding var selectedSessionId: String?
     let store: MultiHubStore
     let startConversationAtTop: Bool
+    let highlightTurnIndex: Int?
 
     func body(content: Content) -> some View {
         if enabled {
             content.navigationDestination(item: $selectedSessionId) { sessionId in
-                ConversationDetailView(store: store, sessionId: sessionId, startAtTop: startConversationAtTop)
+                ConversationDetailView(
+                    store: store,
+                    sessionId: sessionId,
+                    startAtTop: startConversationAtTop,
+                    highlightTurnIndex: highlightTurnIndex
+                )
             }
         } else {
             content

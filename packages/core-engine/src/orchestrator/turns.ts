@@ -484,7 +484,23 @@ export class TurnService {
       const runId = `run_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const jobId = `job_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
       const effectId = `eff_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      const effectiveCwd = params.cwd?.trim() || activeSess.worktreePath || bot.homeDir;
+      let projectRepoPath: string | undefined;
+      if (!params.cwd?.trim() && !activeSess.worktreePath && activeSess.projectId) {
+        const projRow = this.ctx.coreDb.db
+          .prepare("SELECT repo_path FROM projects WHERE id = ?")
+          .get(activeSess.projectId) as { repo_path?: string | null } | undefined;
+        if (typeof projRow?.repo_path === "string" && projRow.repo_path.trim().length > 0) {
+          projectRepoPath = projRow.repo_path.trim();
+        }
+      }
+      const effectiveCwd = params.cwd?.trim() || activeSess.worktreePath || projectRepoPath || bot.homeDir;
+      const mergedAdditionalReadDirs = [
+        ...new Set(
+          [...(bot.additionalReadDirs ?? []), ...(params.additionalReadDirs ?? [])]
+            .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+            .map((d) => d.trim()),
+        ),
+      ];
       const eventKind = params.eventKind ?? "user_msg";
       const autoTitle =
         !activeSess.title && eventKind !== "child_report"
@@ -646,6 +662,7 @@ export class TurnService {
             artifacts: params.artifacts ?? [],
             permissionLevel: effectivePermission,
             ...(effectiveAcpPermissionPolicy ? { acpPermissionPolicy: effectiveAcpPermissionPolicy } : {}),
+            ...(mergedAdditionalReadDirs.length > 0 ? { additionalReadDirs: mergedAdditionalReadDirs } : {}),
             mcpServers: params.mcpServers ?? [],
             useSandbox: params.useSandbox ?? false,
           }),
@@ -1119,6 +1136,7 @@ export class TurnService {
               now,
               undefined,
               dedupKey,
+              isSubagentTool && subagentId ? subagentId : null,
             ),
           );
           break;
@@ -1142,26 +1160,108 @@ export class TurnService {
               now,
               ev.durationMs,
               dedupKey,
+              isSubagentTool && subagentId ? subagentId : null,
             ),
           );
           break;
         }
 
         case "subagent_spawn":
-        case "subagent_done":
+        case "subagent_progress":
+        case "subagent_done": {
+          // Lifecycle summary events ALWAYS keep `subagent_id = NULL` so they appear on the main session timeline.
+          // Apply optional orchestrator-level secret redactor before persisting so secrets never enter `session_events`.
+          const redact = this.ctx.options.redactSecrets;
+          let safeEv: CanonicalTurnEvent = ev;
+          if (redact) {
+            if (ev.type === "subagent_spawn") {
+              safeEv = {
+                ...ev,
+                ...(ev.promptPreview ? { promptPreview: redact(ev.promptPreview) } : {}),
+                ...(ev.prompt ? { prompt: redact(ev.prompt) } : {}),
+              };
+            } else if (ev.type === "subagent_progress") {
+              safeEv = {
+                ...ev,
+                ...(ev.currentAction ? { currentAction: redact(ev.currentAction) } : {}),
+                ...(ev.thinkingPreview ? { thinkingPreview: redact(ev.thinkingPreview) } : {}),
+                ...(ev.errorGroups
+                  ? {
+                      errorGroups: ev.errorGroups.map((g) => ({
+                        ...g,
+                        key: redact(g.key),
+                        ...(g.sampleMessage ? { sampleMessage: redact(g.sampleMessage) } : {}),
+                      })),
+                    }
+                  : {}),
+              };
+            } else {
+              safeEv = {
+                ...ev,
+                ...(ev.summaryPreview ? { summaryPreview: redact(ev.summaryPreview) } : {}),
+                ...(ev.finalReport ? { finalReport: redact(ev.finalReport) } : {}),
+                ...(ev.errorMessage ? { errorMessage: redact(ev.errorMessage) } : {}),
+                ...(ev.errorGroups
+                  ? {
+                      errorGroups: ev.errorGroups.map((g) => ({
+                        ...g,
+                        key: redact(g.key),
+                        ...(g.sampleMessage ? { sampleMessage: redact(g.sampleMessage) } : {}),
+                      })),
+                    }
+                  : {}),
+              };
+            }
+          }
           published.push(
             this.ctx.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
-              ev.type,
-              ev,
+              safeEv.type,
+              safeEv,
               now,
-              ev.type === "subagent_done" ? ev.durationMs : undefined,
+              safeEv.type === "subagent_done" ? safeEv.durationMs : undefined,
               dedupKey,
+              null,
             ),
           );
           break;
+        }
+
+        case "subagent_thought":
+        case "subagent_message": {
+          // Persist subagent reasoning & conversational prose scoped to `subagent_id` so the
+          // main session timeline stays clean while `/subagents/:subagentId/events` renders a
+          // complete interleaved conversation + tool stream.
+          const redact = this.ctx.options.redactSecrets;
+          const safeText = redact ? redact(ev.text) : ev.text;
+          const safeEv =
+            ev.type === "subagent_message"
+              ? { ...ev, role: ev.role ?? ("assistant" as const), text: safeText }
+              : { ...ev, text: safeText };
+          const eventTs =
+            typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) && ev.createdAt > 0
+              ? Math.trunc(ev.createdAt)
+              : now;
+          this.ctx.coreDb.db
+            .prepare("UPDATE sessions SET updated_at = ? WHERE id = ?")
+            .run(now, locked.id);
+          published.push(
+            this.ctx.appendEventInTx(
+              locked.id,
+              locked.turnCount,
+              params.generation,
+              safeEv.type,
+              safeEv,
+              eventTs,
+              undefined,
+              dedupKey,
+              safeEv.subagentId,
+            ),
+          );
+          break;
+        }
 
         case "steer_consumed":
           published.push(
@@ -1856,6 +1956,9 @@ export class TurnService {
           ...(typeof p.source === "string" ? { source: p.source } : {}),
           ...(p.rawInput !== undefined ? { rawInput: p.rawInput } : {}),
           createdAt: Number(row.created_at),
+          ...(typeof p.expiresAt === "number" && Number.isFinite(p.expiresAt) && p.expiresAt > 0
+            ? { expiresAt: Math.trunc(p.expiresAt) }
+            : {}),
         });
       } catch {
         // ignore malformed json

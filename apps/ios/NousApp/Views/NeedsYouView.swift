@@ -8,6 +8,8 @@ struct NeedsYouView: View {
     @Bindable var store: MultiHubStore
     var onSelectSession: ((String) -> Void)? = nil
 
+    @State private var isDismissingAllFailedJobs = false
+
     private var hardApprovals: [ApprovalRequest] {
         store.snapshot.inbox.pendingApprovals.filter { $0.isHardL2 }
     }
@@ -58,11 +60,13 @@ struct NeedsYouView: View {
                                 approval: approval,
                                 bot: botFor(approval.botId),
                                 requireFaceId: store.requireFaceIdForHardL2,
+                                store: store,
                                 onOpenSession: { jumpToSession(approval.sessionId) },
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }
                             )
+                            .listRowBackground(NousTheme.cardBackground)
                         }
                     } header: {
                         Label(
@@ -82,11 +86,13 @@ struct NeedsYouView: View {
                                 approval: approval,
                                 bot: botFor(approval.botId),
                                 requireFaceId: false,
+                                store: store,
                                 onOpenSession: { jumpToSession(approval.sessionId) },
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }
                             )
+                            .listRowBackground(NousTheme.cardBackground)
                         }
                     } header: {
                         Label(
@@ -114,6 +120,7 @@ struct NeedsYouView: View {
                                     await store.dismissDecision(decision)
                                 }
                             )
+                            .listRowBackground(NousTheme.cardBackground)
                         }
                     } header: {
                         Label(
@@ -125,7 +132,7 @@ struct NeedsYouView: View {
                     }
                 }
 
-                // 4. Failed Jobs (One-Tap Retry + Swipe-to-Dismiss + Jump-to-Session)
+                // 4. Failed Jobs (One-Tap Retry + Explicit Dismiss + Swipe-to-Dismiss + Dismiss All)
                 if !inbox.failedJobs.isEmpty {
                     Section {
                         ForEach(inbox.failedJobs) { job in
@@ -134,10 +141,13 @@ struct NeedsYouView: View {
                                 bot: botFor(job.botId),
                                 onOpenSession: { jumpToSession(job.sessionId) },
                                 onRetry: {
-                                    Haptics.medium()
-                                    Task { await store.retryFailedJob(job) }
+                                    await store.retryFailedJob(job)
+                                },
+                                onDismiss: {
+                                    await store.dismissFailedJob(job)
                                 }
                             )
+                            .listRowBackground(NousTheme.cardBackground)
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 Button(role: .destructive) {
                                     Haptics.light()
@@ -148,46 +158,57 @@ struct NeedsYouView: View {
                             }
                         }
                     } header: {
-                        Label(
-                            L10n.t("Failed Jobs (\(inbox.failedJobs.count))", "失败任务 (\(inbox.failedJobs.count))"),
-                            systemImage: "xmark.octagon.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(NousTheme.danger)
+                        HStack {
+                            Label(
+                                L10n.t("Failed Jobs (\(inbox.failedJobs.count))", "失败任务 (\(inbox.failedJobs.count))"),
+                                systemImage: "xmark.octagon.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.danger)
+
+                            Spacer()
+
+                            Button {
+                                guard !isDismissingAllFailedJobs else { return }
+                                Haptics.light()
+                                isDismissingAllFailedJobs = true
+                                Task {
+                                    await store.dismissAllFailedJobs()
+                                    isDismissingAllFailedJobs = false
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isDismissingAllFailedJobs {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                    }
+                                    Text(L10n.t("Dismiss All", "全部忽略"))
+                                        .font(.caption2.weight(.semibold))
+                                        .textCase(nil)
+                                }
+                                .foregroundStyle(NousTheme.danger)
+                            }
+                            .buttonStyle(CalmPressButtonStyle())
+                            .disabled(isDismissingAllFailedJobs)
+                            .opacity(isDismissingAllFailedJobs ? 0.45 : 1.0)
+                            .accessibilityIdentifier("failed-jobs-dismiss-all")
+                        }
                     }
                 }
 
-                // 5. Knowledge Drafts
+                // 5. Knowledge Drafts (Expandable Markdown + Approve Bot / Global / Reject)
                 if !inbox.pendingDrafts.isEmpty {
                     Section {
                         ForEach(inbox.pendingDrafts) { draft in
-                            HStack(alignment: .top, spacing: 10) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .fill(NousTheme.delegation.opacity(0.13))
-                                        .frame(width: 32, height: 32)
-                                    Image(systemName: "sparkles")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(NousTheme.delegation)
+                            KnowledgeDraftRowView(
+                                draft: draft,
+                                store: store,
+                                onOpenSession: draft.sourceSession.isEmpty ? nil : { jumpToSession(draft.sourceSession) },
+                                onReview: { approve, scope in
+                                    await store.reviewDraft(draft, approve: approve, scope: scope)
                                 }
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(draft.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                    if let botName = draft.sourceBotName {
-                                        Text(L10n.t("From \(botName) · \(draft.kind)", "来自 \(botName) · \(draft.kind)"))
-                                            .font(.caption2)
-                                            .foregroundStyle(NousTheme.inkSecondary)
-                                    }
-                                    Text(draft.contentMd.replacingOccurrences(of: "\n", with: " "))
-                                        .font(.caption)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer(minLength: 6)
-                                desktopOnlyPill
-                            }
-                            .padding(.vertical, 3)
+                            )
+                            .listRowBackground(NousTheme.cardBackground)
                         }
                     } header: {
                         Label(
@@ -199,33 +220,113 @@ struct NeedsYouView: View {
                     }
                 }
 
-                // 6. Offline Nodes
+                // 6. Browser Takeovers (Screenshot Preview, Open in Safari, Jump to Session, Complete / Cancel)
+                if !inbox.pendingTakeovers.isEmpty {
+                    Section {
+                        ForEach(inbox.pendingTakeovers) { takeover in
+                            BrowserTakeoverRowView(
+                                takeover: takeover,
+                                bot: botFor(takeover.botId),
+                                store: store,
+                                onOpenSession: { jumpToSession(takeover.sessionId) },
+                                onComplete: {
+                                    await store.completeBrowserTakeover(takeover)
+                                },
+                                onCancel: {
+                                    await store.cancelBrowserTakeover(takeover)
+                                }
+                            )
+                            .listRowBackground(NousTheme.cardBackground)
+                        }
+                    } header: {
+                        Label(
+                            L10n.t("Browser Takeovers (\(inbox.pendingTakeovers.count))", "浏览器接管 (\(inbox.pendingTakeovers.count))"),
+                            systemImage: "safari"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.warn)
+                    }
+                }
+
+                // 7. Terminal Attention (Inline Quick Reply + Send & Dismiss)
+                if !inbox.pendingTerminalAttention.isEmpty {
+                    Section {
+                        ForEach(inbox.pendingTerminalAttention) { term in
+                            TerminalAttentionRowView(
+                                item: term,
+                                onReply: { text in
+                                    await store.replyTerminalAttention(term, text: text)
+                                },
+                                onDismiss: {
+                                    await store.dismissTerminalAttention(term)
+                                }
+                            )
+                            .listRowBackground(NousTheme.cardBackground)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    Haptics.light()
+                                    Task { await store.dismissTerminalAttention(term) }
+                                } label: {
+                                    Label(L10n.t("Dismiss", "忽略"), systemImage: "xmark.circle")
+                                }
+                            }
+                        }
+                    } header: {
+                        Label(
+                            L10n.t("Terminal Attention (\(inbox.pendingTerminalAttention.count))", "终端待关注 (\(inbox.pendingTerminalAttention.count))"),
+                            systemImage: "terminal"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.warn)
+                    }
+                }
+
+                // 8. Offline Nodes (Swipe-to-Dismiss + Tap to Jump to Fleet)
                 if !inbox.offlineNodes.isEmpty {
                     Section {
                         ForEach(inbox.offlineNodes) { node in
-                            HStack(spacing: 10) {
-                                Image(systemName: "wifi.slash")
-                                    .font(.subheadline)
-                                    .foregroundStyle(NousTheme.danger)
-                                    .frame(width: 28, height: 28)
-                                    .background(NousTheme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(node.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(NousTheme.inkPrimary)
-                                    Text("\(node.platform)/\(node.arch) · \(L10n.t("Last seen", "上次在线")) \(L10n.relativeTime(fromMs: node.lastHeartbeat))")
-                                        .font(.caption2)
-                                        .foregroundStyle(NousTheme.inkSecondary)
+                            Button {
+                                Haptics.light()
+                                store.selectedTab = .fleet
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "wifi.slash")
+                                        .font(.subheadline)
+                                        .foregroundStyle(NousTheme.danger)
+                                        .frame(width: 28, height: 28)
+                                        .background(NousTheme.danger.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(node.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(NousTheme.inkPrimary)
+                                        Text("\(node.platform)/\(node.arch) · \(L10n.t("Last seen", "上次在线")) \(L10n.relativeTime(fromMs: node.lastHeartbeat))")
+                                            .font(.caption2)
+                                            .foregroundStyle(NousTheme.inkSecondary)
+                                    }
+                                    Spacer()
+                                    Text(L10n.t("Offline", "离线"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(NousTheme.danger)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(NousTheme.inkTertiary)
                                 }
-                                Spacer()
-                                Text(L10n.t("Offline", "离线"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(NousTheme.danger)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.vertical, 2)
+                            .buttonStyle(.plain)
+                            .listRowBackground(NousTheme.cardBackground)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    Haptics.light()
+                                    Task { await store.dismissOfflineNode(node) }
+                                } label: {
+                                    Label(L10n.t("Dismiss", "忽略"), systemImage: "xmark.circle")
+                                }
+                            }
                         }
                     } header: {
                         Label(
@@ -236,67 +337,21 @@ struct NeedsYouView: View {
                         .foregroundStyle(NousTheme.danger)
                     }
                 }
-
-                // 7. Desktop-Only Notices (Browser Takeovers & Terminal Attention)
-                if !inbox.pendingTakeovers.isEmpty || !inbox.pendingTerminalAttention.isEmpty {
-                    Section {
-                        ForEach(inbox.pendingTakeovers) { takeover in
-                            HStack(spacing: 10) {
-                                Image(systemName: "safari")
-                                    .foregroundStyle(NousTheme.warn)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(takeover.tabLabel ?? takeover.profileId)
-                                        .font(.subheadline.weight(.medium))
-                                    Text(takeover.reason)
-                                        .font(.caption)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                                desktopOnlyPill
-                            }
-                        }
-
-                        ForEach(inbox.pendingTerminalAttention) { term in
-                            HStack(spacing: 10) {
-                                Image(systemName: "terminal")
-                                    .foregroundStyle(NousTheme.warn)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(term.terminalName ?? term.terminalAddress)
-                                        .font(.subheadline.weight(.medium))
-                                    Text(term.snippet ?? term.state)
-                                        .font(.caption)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                                desktopOnlyPill
-                            }
-                        }
-                    } header: {
-                        Text(L10n.t("Desktop Attention", "需桌面端处理"))
-                            .font(.caption.weight(.semibold))
-                    }
-                }
             }
         }
         .listStyle(.insetGrouped)
+        .contentMargins(.top, 4, for: .scrollContent)
+        .contentMargins(.bottom, 24, for: .scrollContent)
+        .modifier(NeedsYouBottomScrollEdgeEffect())
         .scrollContentBackground(.hidden)
-        .background(NousTheme.surface)
+        .scrollDismissesKeyboard(.interactively)
+        .background(NousTheme.surface.ignoresSafeArea())
         .navigationTitle(L10n.tabNeedsYou())
+        .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("needs-you-list")
         .refreshable {
             await store.refreshActiveHub()
         }
-    }
-
-    private var desktopOnlyPill: some View {
-        Text(L10n.t("Desktop", "桌面端"))
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(NousTheme.surfaceSubtle, in: Capsule())
-            .foregroundStyle(NousTheme.inkSecondary)
     }
 
     private func botFor(_ botId: String?) -> BotSummary? {
@@ -315,18 +370,63 @@ struct NeedsYouView: View {
     }
 }
 
+private struct NeedsYouBottomScrollEdgeEffect: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .bottom)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Scoped Countdown Label (1Hz TimelineView Isolated Strictly to Timer Badge)
+
+private struct ApprovalCountdownLabel: View {
+    let expiresAtMs: Int64
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
+            let remainingSec = max(0, Int((expiresAtMs - nowMs) / 1000))
+            let isExpired = remainingSec == 0
+
+            if isExpired {
+                Text(L10n.t("Expired", "已超时"))
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(NousTheme.danger)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(NousTheme.danger.opacity(0.12), in: Capsule())
+            } else {
+                HStack(spacing: 3) {
+                    Image(systemName: "timer")
+                        .font(.caption2)
+                    Text("\(remainingSec)s")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                }
+                .foregroundStyle(remainingSec < 45 ? NousTheme.danger : NousTheme.inkSecondary)
+            }
+        }
+    }
+}
+
 // MARK: - Approval Card (Hard L2 + Soft L2 Overhaul)
 
 struct ApprovalCardView: View {
     let approval: ApprovalRequest
     var bot: BotSummary? = nil
     let requireFaceId: Bool
+    var store: MultiHubStore? = nil
     var onOpenSession: (() -> Void)? = nil
     let onResolve: (ApprovalDecision) async -> Void
 
     @State private var isSubmitting = false
     @State private var isCommandExpanded = false
     @State private var copiedCommand = false
+    @State private var isExpired = false
+    @State private var didAutoRefreshOnExpiry = false
+    @State private var biometricCancelledHint = false
 
     private var commandText: String? {
         let preview = approval.commandPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -345,115 +445,160 @@ struct ApprovalCardView: View {
         return true
     }
 
+    private var actionDisabled: Bool {
+        isSubmitting || isExpired
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
-            let remainingSec = max(0, Int((approval.expiresAtMs - nowMs) / 1000))
-            let isExpired = remainingSec == 0
-
-            VStack(alignment: .leading, spacing: 10) {
-                // Header: Risk Tier Pill + Countdown
-                HStack(spacing: 8) {
-                    if approval.isHardL2 {
-                        HStack(spacing: 5) {
-                            Image(systemName: "exclamationmark.shield.fill")
-                                .font(.caption2.weight(.bold))
-                            Text(approval.matchedRule ?? "Hard L2")
-                                .font(.caption2.weight(.bold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(NousTheme.dangerButtonFill, in: Capsule())
-                    } else {
-                        HStack(spacing: 5) {
-                            Image(systemName: "checkmark.shield")
-                                .font(.caption2.weight(.semibold))
-                            Text(approval.matchedRule ?? approval.toolName)
-                                .font(.caption2.weight(.semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(NousTheme.warn)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(NousTheme.warn.opacity(0.14), in: Capsule())
-                    }
-
-                    Spacer()
-
-                    if isExpired {
-                        Text(L10n.t("Expired", "已超时"))
+        VStack(alignment: .leading, spacing: 10) {
+            // Header: Risk Tier Pill + Scoped Countdown
+            HStack(spacing: 8) {
+                if approval.isHardL2 {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.shield.fill")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(NousTheme.danger)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(NousTheme.danger.opacity(0.12), in: Capsule())
-                    } else {
-                        HStack(spacing: 3) {
-                            Image(systemName: "timer")
-                                .font(.caption2)
-                            Text("\(remainingSec)s")
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                        }
-                        .foregroundStyle(remainingSec < 45 ? NousTheme.danger : NousTheme.inkSecondary)
+                        Text(approval.matchedRule ?? "Hard L2")
+                            .font(.caption2.weight(.bold))
+                            .lineLimit(1)
                     }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.dangerButtonFill, in: Capsule())
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.caption2.weight(.semibold))
+                        Text(approval.matchedRule ?? approval.toolName)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(NousTheme.warn)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.warn.opacity(0.14), in: Capsule())
                 }
 
-                // Bot & Session Context Row + View Session Jump
-                if bot != nil || approval.sessionTitle != nil || onOpenSession != nil {
-                    HStack(spacing: 8) {
+                Spacer()
+
+                ApprovalCountdownLabel(expiresAtMs: approval.expiresAtMs)
+            }
+
+            // Bot & Session Context Row + View Session Jump
+            if bot != nil || approval.sessionTitle != nil || onOpenSession != nil {
+                HStack(spacing: 8) {
+                    if let bot {
+                        BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 24)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
                         if let bot {
-                            BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 24)
+                            Text(bot.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.inkPrimary)
                         }
-                        VStack(alignment: .leading, spacing: 1) {
-                            if let bot {
-                                Text(bot.name)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                            }
-                            if let title = approval.sessionTitle, !title.isEmpty {
-                                Text(title)
-                                    .font(.caption2)
-                                    .foregroundStyle(NousTheme.inkSecondary)
+                        if let title = approval.sessionTitle, !title.isEmpty {
+                            Text(title)
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    if let onOpenSession {
+                        Button {
+                            onOpenSession()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption2.weight(.semibold))
+                                Text(L10n.t("View Session", "查看会话"))
+                                    .font(.caption2.weight(.semibold))
                                     .lineLimit(1)
                             }
+                            .foregroundStyle(NousTheme.accent)
                         }
-                        Spacer(minLength: 6)
-                        if let onOpenSession {
-                            Button {
-                                onOpenSession()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.up.right.square")
-                                        .font(.caption2.weight(.semibold))
-                                    Text(L10n.t("View Session", "查看会话"))
-                                        .font(.caption2.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(NousTheme.accent)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("approval-view-session-\(approval.approvalId)")
-                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .accessibilityIdentifier("approval-view-session-\(approval.approvalId)")
                     }
                 }
+            }
 
-                if shouldShowSummary {
-                    Text(approval.summary)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
+            if shouldShowSummary {
+                Text(approval.summary)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Command Preview Box with Crimson Danger Rail, `▶` Matched Line Highlight, Collapsible >8 Lines & Copy
+            if let cmd = commandText {
+                commandPreviewBox(cmd)
+            }
+
+            if biometricCancelledHint {
+                HStack(spacing: 6) {
+                    Image(systemName: "faceid")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                    Text(L10n.t("Biometric check cancelled — tap again to authorize.", "已取消生物识别验证，可再次点击授权。"))
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
                 }
+                .transition(.opacity)
+            }
 
-                // Command Preview Box with Crimson Danger Rail, `▶` Matched Line Highlight, Collapsible >8 Lines & Copy
-                if let cmd = commandText {
-                    commandPreviewBox(cmd)
+            // Action Buttons
+            if approval.isHardL2 {
+                // Hard L2: STRICTLY Allow Once + Reject (allow_session / allow_tree NEVER shown)
+                HStack(spacing: 10) {
+                    Button(role: .destructive) {
+                        submit(.reject)
+                    } label: {
+                        Text(L10n.t("Reject", "拒绝"))
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .foregroundStyle(NousTheme.danger)
+                            .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(actionDisabled)
+                    .opacity(actionDisabled ? 0.45 : 1.0)
+                    .accessibilityIdentifier("approval-reject-\(approval.approvalId)")
+
+                    Button {
+                        submit(.allowOnce)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isSubmitting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: requireFaceId ? "faceid" : "checkmark")
+                                    .font(.footnote.weight(.semibold))
+                                Text(requireFaceId
+                                    ? L10n.t("Face ID · Allow Once", "面容 ID · 仅此一次")
+                                    : L10n.t("Allow Once", "仅此一次"))
+                                    .font(.footnote.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(NousTheme.dangerButtonFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(actionDisabled)
+                    .opacity(actionDisabled ? 0.45 : 1.0)
+                    .accessibilityIdentifier("approval-allow-once-\(approval.approvalId)")
                 }
-
-                // Action Buttons
-                if approval.isHardL2 {
-                    // Hard L2: STRICTLY Allow Once + Reject (allow_session / allow_tree NEVER shown)
+            } else {
+                // Soft L2: Clean 2-row non-overflow layout with matched heights
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         Button(role: .destructive) {
                             submit(.reject)
@@ -461,135 +606,116 @@ struct ApprovalCardView: View {
                             Text(L10n.t("Reject", "拒绝"))
                                 .font(.footnote.weight(.semibold))
                                 .lineLimit(1)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
                                 .foregroundStyle(NousTheme.danger)
-                                .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isSubmitting || isExpired)
-                        .accessibilityIdentifier("approval-reject-\(approval.approvalId)")
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(actionDisabled)
+                        .opacity(actionDisabled ? 0.45 : 1.0)
 
                         Button {
                             submit(.allowOnce)
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 if isSubmitting {
                                     ProgressView()
-                                        .controlSize(.small)
+                                        .controlSize(.mini)
                                         .tint(.white)
-                                } else {
-                                    Image(systemName: requireFaceId ? "faceid" : "checkmark")
-                                        .font(.footnote.weight(.semibold))
-                                    Text(requireFaceId
-                                        ? L10n.t("Face ID · Allow Once", "面容 ID · 仅此一次")
-                                        : L10n.t("Allow Once", "仅此一次"))
-                                        .font(.footnote.weight(.semibold))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.85)
                                 }
-                            }
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(NousTheme.dangerButtonFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isSubmitting || isExpired)
-                        .accessibilityIdentifier("approval-allow-once-\(approval.approvalId)")
-                    }
-                } else {
-                    // Soft L2: Clean 2-row non-overflow layout with matched heights
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 10) {
-                            Button(role: .destructive) {
-                                submit(.reject)
-                            } label: {
-                                Text(L10n.t("Reject", "拒绝"))
-                                    .font(.footnote.weight(.semibold))
+                                Text(L10n.t("Allow Once", "仅此一次"))
                                     .lineLimit(1)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 9)
-                                    .foregroundStyle(NousTheme.danger)
-                                    .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isSubmitting || isExpired)
-
-                            Button {
-                                submit(.allowOnce)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if isSubmitting {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .tint(.white)
-                                    }
-                                    Text(L10n.t("Allow Once", "仅此一次"))
-                                        .lineLimit(1)
-                                }
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(NousTheme.primaryButtonFg)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isSubmitting || isExpired)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(NousTheme.primaryButtonFg)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(actionDisabled)
+                        .opacity(actionDisabled ? 0.45 : 1.0)
+                    }
 
-                        HStack(spacing: 8) {
-                            Button {
-                                submit(.allowSession)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "checkmark.circle")
-                                        .font(.caption2)
-                                    Text(L10n.t("Allow Session", "本会话放行"))
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    HStack(spacing: 8) {
+                        Button {
+                            submit(.allowSession)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle")
+                                    .font(.caption2)
+                                Text(L10n.t("Allow Session", "本会话放行"))
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isSubmitting || isExpired)
-                            .accessibilityIdentifier("approval-allow-session-\(approval.approvalId)")
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(actionDisabled)
+                        .opacity(actionDisabled ? 0.45 : 1.0)
+                        .accessibilityIdentifier("approval-allow-session-\(approval.approvalId)")
 
-                            Button {
-                                submit(.allowTree)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                                        .font(.caption2)
-                                    Text(L10n.t("Task Tree", "整条任务树"))
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(NousTheme.inkPrimary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 7)
-                                .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        Button {
+                            submit(.allowTree)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "point.3.connected.trianglepath.dotted")
+                                    .font(.caption2)
+                                Text(L10n.t("Task Tree", "整条任务树"))
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isSubmitting || isExpired)
-                            .accessibilityIdentifier("approval-allow-tree-\(approval.approvalId)")
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .disabled(actionDisabled)
+                        .opacity(actionDisabled ? 0.45 : 1.0)
+                        .accessibilityIdentifier("approval-allow-tree-\(approval.approvalId)")
+                    }
 
-                        if let scopeHint = approval.grantScopeHint, !scopeHint.isEmpty {
-                            Text(scopeHint)
-                                .font(.caption2)
-                                .foregroundStyle(NousTheme.inkTertiary)
-                                .lineLimit(2)
-                        }
+                    if let scopeHint = approval.grantScopeHint, !scopeHint.isEmpty {
+                        Text(scopeHint)
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                            .lineLimit(2)
                     }
                 }
             }
-            .padding(.vertical, 6)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("approval-card-\(approval.approvalId)")
+        }
+        .padding(.vertical, 6)
+        .task(id: "\(approval.approvalId)-\(approval.expiresAtMs)") {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let remainingMs = approval.expiresAtMs - nowMs
+            if remainingMs <= 0 {
+                isExpired = true
+                await triggerOneTimeExpiryRefresh()
+                return
+            }
+            isExpired = false
+            do {
+                try await Task.sleep(for: .milliseconds(remainingMs))
+            } catch {
+                return
+            }
+            isExpired = true
+            await triggerOneTimeExpiryRefresh()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("approval-card-\(approval.approvalId)")
+    }
+
+    private func triggerOneTimeExpiryRefresh() async {
+        guard !didAutoRefreshOnExpiry else { return }
+        didAutoRefreshOnExpiry = true
+        if let store {
+            await store.refreshActiveHub()
         }
     }
 
@@ -656,9 +782,21 @@ struct ApprovalCardView: View {
                             )
                         }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 20)
                     .padding(.vertical, 8)
                 }
+                .mask(
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 22)
+                    }
+                )
             }
 
             if isLong {
@@ -694,7 +832,8 @@ struct ApprovalCardView: View {
     }
 
     private func submit(_ decision: ApprovalDecision) {
-        guard !isSubmitting else { return }
+        guard !isSubmitting, !isExpired else { return }
+        biometricCancelledHint = false
         if decision == .reject {
             Haptics.warning()
         } else {
@@ -703,8 +842,25 @@ struct ApprovalCardView: View {
         isSubmitting = true
         Task {
             await onResolve(decision)
+            if let store, let msg = store.lastErrorMessage, Self.isBiometricCancellation(msg) {
+                store.clearError()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    biometricCancelledHint = true
+                }
+            }
             isSubmitting = false
         }
+    }
+
+    private static func isBiometricCancellation(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("biometric authorization cancelled")
+            || (lower.contains("biometric") && lower.contains("cancel"))
+            || lower.contains("usercancel")
+            || lower.contains("systemcancel")
+            || lower.contains("appcancel")
+            || lower.contains("canceled by user")
+            || lower.contains("cancelled by user")
     }
 }
 
@@ -722,6 +878,21 @@ struct DecisionCardView: View {
     @State private var customText: String = ""
     @State private var isSubmitting = false
 
+    private var canSubmit: Bool {
+        !isSubmitting && (!selectedIds.isEmpty || !customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private var subtitleLine: String? {
+        let botName = (decision.botName ?? bot?.name)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sessionTitle = decision.sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (botName?.isEmpty == false ? botName : nil, sessionTitle?.isEmpty == false ? sessionTitle : nil) {
+        case let (b?, s?): return "\(b) · \(s)"
+        case let (b?, nil): return b
+        case let (nil, s?): return s
+        case (nil, nil): return nil
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
@@ -734,10 +905,11 @@ struct DecisionCardView: View {
                     Text(decision.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(NousTheme.inkPrimary)
-                    if let botName = decision.botName ?? bot?.name {
-                        Text(botName)
+                    if let subtitle = subtitleLine {
+                        Text(subtitle)
                             .font(.caption2)
                             .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
                     }
                 }
                 Spacer()
@@ -749,13 +921,26 @@ struct DecisionCardView: View {
                             .font(.subheadline)
                             .foregroundStyle(NousTheme.accent)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CalmPressButtonStyle())
                     .accessibilityLabel(L10n.t("View Session", "查看会话"))
                 }
             }
 
             if let ctxMd = decision.contextMd?.trimmingCharacters(in: .whitespacesAndNewlines), !ctxMd.isEmpty {
-                MarkdownContentView(text: ctxMd, artifacts: [], store: store)
+                let sess = store?.snapshot.sessions.first(where: { $0.id == decision.sessionId })
+                let repo = sess?.projectId.flatMap { pid in
+                    store?.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+                }
+                MarkdownContentView(text: ctxMd, artifacts: [], store: store, density: .compact)
+                    .equatable()
+                    .environment(
+                        \.nousFilePreviewContext,
+                        FilePreviewTarget(
+                            sessionId: decision.sessionId,
+                            nodeId: sess?.nodeId,
+                            cwd: sess?.worktreePath ?? repo
+                        )
+                    )
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -766,7 +951,7 @@ struct DecisionCardView: View {
                 .foregroundStyle(NousTheme.inkPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            // Rich Selectable Option Cards (Radio vs Multi-Check)
+            // Rich Selectable Option Cards (Radio with re-tap deselect vs Multi-Check)
             VStack(spacing: 8) {
                 ForEach(decision.options) { opt in
                     let isSelected = selectedIds.contains(opt.id)
@@ -776,7 +961,8 @@ struct DecisionCardView: View {
                             if isSelected { selectedIds.remove(opt.id) }
                             else { selectedIds.insert(opt.id) }
                         } else {
-                            selectedIds = [opt.id]
+                            if isSelected { selectedIds.removeAll() }
+                            else { selectedIds = [opt.id] }
                         }
                     } label: {
                         HStack(alignment: .top, spacing: 10) {
@@ -793,10 +979,10 @@ struct DecisionCardView: View {
                                     if opt.recommended == true {
                                         Text(L10n.t("Recommended", "推荐"))
                                             .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(NousTheme.ok)
-                                            .padding(.horizontal, 6)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
                                             .padding(.vertical, 2)
-                                            .background(NousTheme.ok.opacity(0.13), in: Capsule())
+                                            .background(NousTheme.okButtonBg, in: Capsule())
                                     }
                                 }
                                 if let desc = opt.description, !desc.isEmpty {
@@ -819,7 +1005,7 @@ struct DecisionCardView: View {
                                 .strokeBorder(isSelected ? NousTheme.accent : NousTheme.hairline, lineWidth: isSelected ? 1.5 : 1)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CalmPressButtonStyle())
                     .accessibilityIdentifier("decision-option-\(opt.id)")
                 }
             }
@@ -848,10 +1034,14 @@ struct DecisionCardView: View {
                     } label: {
                         Text(L10n.t("Dismiss", "暂不处理"))
                             .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(CalmPressButtonStyle())
                     .disabled(isSubmitting)
+                    .opacity(isSubmitting ? 0.45 : 1.0)
                     .accessibilityIdentifier("decision-dismiss-\(decision.id)")
                 }
 
@@ -872,12 +1062,14 @@ struct DecisionCardView: View {
                         Text(L10n.t("Submit Decision", "提交决策"))
                             .font(.subheadline.weight(.semibold))
                     }
+                    .foregroundStyle(NousTheme.primaryButtonFg)
                     .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(NousTheme.primaryButtonBg)
-                .controlSize(.small)
-                .disabled(isSubmitting || (selectedIds.isEmpty && customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(!canSubmit)
+                .opacity(canSubmit ? 1.0 : 0.45)
                 .accessibilityIdentifier("decision-submit-\(decision.id)")
             }
         }
@@ -894,16 +1086,24 @@ struct DecisionCardView: View {
     }
 }
 
-// MARK: - Failed Job Row
+// MARK: - Failed Job Row (Spinner Guard + Explicit Dismiss)
 
 private struct FailedJobRowView: View {
     let job: FailedJob
     var bot: BotSummary?
     let onOpenSession: () -> Void
-    let onRetry: () -> Void
+    let onRetry: () async -> Void
+    let onDismiss: () async -> Void
+
+    @State private var isRetrying = false
+    @State private var isDismissing = false
+
+    private var isBusy: Bool {
+        isRetrying || isDismissing
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 10) {
                 if let bot {
                     BotMonogramAvatar(name: bot.name, seed: bot.slug, size: 28)
@@ -931,23 +1131,583 @@ private struct FailedJobRowView: View {
                 } label: {
                     Label(L10n.t("View Session", "查看会话"), systemImage: "arrow.up.right.square")
                         .font(.caption.weight(.medium))
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(NousTheme.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isBusy)
+                .opacity(isBusy ? 0.45 : 1.0)
 
                 Spacer()
 
                 Button {
-                    onRetry()
+                    guard !isBusy else { return }
+                    Haptics.light()
+                    isDismissing = true
+                    Task {
+                        await onDismiss()
+                        isDismissing = false
+                    }
                 } label: {
-                    Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
+                    HStack(spacing: 4) {
+                        if isDismissing {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(L10n.t("Dismiss", "忽略"))
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(NousTheme.primaryButtonBg)
-                .controlSize(.small)
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isBusy)
+                .opacity(isBusy ? 0.45 : 1.0)
+
+                Button {
+                    guard !isBusy else { return }
+                    Haptics.medium()
+                    isRetrying = true
+                    Task {
+                        await onRetry()
+                        isRetrying = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isRetrying {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text(L10n.t("Retry", "重试"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(NousTheme.primaryButtonFg)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isBusy)
+                .opacity(isBusy ? 0.45 : 1.0)
             }
         }
         .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Knowledge Draft Row (Expandable Markdown + Approve Bot / Global / Reject)
+
+private struct KnowledgeDraftRowView: View {
+    let draft: SkillDraftSummary
+    var store: MultiHubStore
+    var onOpenSession: (() -> Void)?
+    let onReview: (Bool, String?) async -> Void
+
+    @State private var isExpanded = false
+    @State private var isSubmitting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                Haptics.selection()
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(NousTheme.delegation.opacity(0.13))
+                            .frame(width: 32, height: 32)
+                        Image(systemName: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.delegation)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(draft.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .multilineTextAlignment(.leading)
+                        if let botName = draft.sourceBotName, !botName.isEmpty {
+                            Text(L10n.t("From \(botName) · \(draft.kind)", "来自 \(botName) · \(draft.kind)"))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        } else {
+                            Text(draft.kind)
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        if !isExpanded {
+                            Text(draft.contentMd.replacingOccurrences(of: "\n", with: " "))
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                        .padding(.top, 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                let sourceSess = store.snapshot.sessions.first(where: { $0.id == draft.sourceSession })
+                let sourceRepo = sourceSess?.projectId.flatMap { pid in
+                    store.snapshot.projects.first(where: { $0.id == pid })?.repoPath
+                }
+                MarkdownContentView(text: draft.contentMd, artifacts: [], store: store, density: .compact)
+                    .equatable()
+                    .environment(
+                        \.nousFilePreviewContext,
+                        FilePreviewTarget(
+                            sessionId: draft.sourceSession,
+                            nodeId: sourceSess?.nodeId,
+                            cwd: sourceSess?.worktreePath ?? sourceRepo
+                        )
+                    )
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                    )
+
+                if let onOpenSession {
+                    Button {
+                        onOpenSession()
+                    } label: {
+                        Label(L10n.t("View Source Session", "查看来源会话"), systemImage: "arrow.up.right.square")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button(role: .destructive) {
+                    submitReview(approve: false, scope: nil)
+                } label: {
+                    Text(L10n.t("Reject", "拒绝"))
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(NousTheme.danger)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.45 : 1.0)
+
+                Spacer(minLength: 0)
+
+                Button {
+                    submitReview(approve: true, scope: "bot")
+                } label: {
+                    HStack(spacing: 4) {
+                        if isSubmitting {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        }
+                        Text(L10n.t("Approve (Bot)", "批准 (Bot)"))
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.45 : 1.0)
+
+                Button {
+                    submitReview(approve: true, scope: "global")
+                } label: {
+                    Text(L10n.t("Approve (Global)", "批准 (全局)"))
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(NousTheme.delegationButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.45 : 1.0)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func submitReview(approve: Bool, scope: String?) {
+        guard !isSubmitting else { return }
+        if approve {
+            Haptics.medium()
+        } else {
+            Haptics.warning()
+        }
+        isSubmitting = true
+        Task {
+            await onReview(approve, scope)
+            isSubmitting = false
+        }
+    }
+}
+
+// MARK: - Browser Takeover Row (Screenshot Preview + Safari Link + Complete / Cancel)
+
+private struct BrowserTakeoverRowView: View {
+    let takeover: BrowserTakeover
+    var bot: BotSummary?
+    var store: MultiHubStore
+    let onOpenSession: () -> Void
+    let onComplete: () async -> Void
+    let onCancel: () async -> Void
+
+    @Environment(\.openURL) private var openURL
+    @State private var isSubmitting = false
+    @State private var lightboxArtifact: ArtifactRef? = nil
+
+    private var screenshotArtifact: ArtifactRef? {
+        guard let raw = takeover.screenshotUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return ArtifactRef(
+            artifactId: "takeover-\(takeover.id)",
+            mime: "image/png",
+            byteSize: 0,
+            sha256: "",
+            filename: takeover.tabLabel ?? "browser-takeover.png",
+            downloadUrl: raw
+        )
+    }
+
+    private var safariHintURL: URL? {
+        guard let raw = takeover.hintUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(NousTheme.warn.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: "safari")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.warn)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(takeover.tabLabel ?? takeover.profileId)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    if let meta = metadataSubtitle {
+                        Text(meta)
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                    Text(takeover.reason)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    onOpenSession()
+                } label: {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.subheadline)
+                        .foregroundStyle(NousTheme.accent)
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .accessibilityLabel(L10n.t("View Session", "查看会话"))
+            }
+
+            if let artifact = screenshotArtifact {
+                Button {
+                    Haptics.light()
+                    lightboxArtifact = artifact
+                } label: {
+                    HubAuthenticatedImage(
+                        artifact: artifact,
+                        store: store,
+                        contentMode: .fill,
+                        maxThumbnailPixelSize: 640
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 136)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(CalmPressButtonStyle())
+            }
+
+            if let url = safariHintURL {
+                Button {
+                    Haptics.light()
+                    openURL(url)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "safari.fill")
+                            .font(.caption2.weight(.semibold))
+                        Text(url.host ?? url.absoluteString)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(L10n.t("Open in Safari", "在 Safari 打开"))
+                            .font(.caption2.weight(.semibold))
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(NousTheme.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(NousTheme.accentSoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+            }
+
+            HStack(spacing: 8) {
+                Button(role: .destructive) {
+                    guard !isSubmitting else { return }
+                    Haptics.warning()
+                    isSubmitting = true
+                    Task {
+                        await onCancel()
+                        isSubmitting = false
+                    }
+                } label: {
+                    Text(L10n.t("Cancel", "取消"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.danger)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.45 : 1.0)
+
+                Button {
+                    guard !isSubmitting else { return }
+                    Haptics.medium()
+                    isSubmitting = true
+                    Task {
+                        await onComplete()
+                        isSubmitting = false
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isSubmitting {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.caption2.weight(.bold))
+                        }
+                        Text(L10n.t("Mark Complete", "已完成接管"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.45 : 1.0)
+            }
+        }
+        .padding(.vertical, 4)
+        .sheet(item: $lightboxArtifact) { artifact in
+            ImageLightboxSheet(artifact: artifact, store: store)
+        }
+    }
+
+    private var metadataSubtitle: String? {
+        var parts: [String] = []
+        if let botName = takeover.botName ?? bot?.name, !botName.isEmpty {
+            parts.append(botName)
+        }
+        if let title = takeover.sessionTitle, !title.isEmpty {
+            parts.append(title)
+        }
+        if let node = takeover.nodeName, !node.isEmpty {
+            parts.append(node)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Terminal Attention Row (Inline Quick Reply + Send & Dismiss)
+
+private struct TerminalAttentionRowView: View {
+    let item: TerminalAttention
+    let onReply: (String) async -> Void
+    let onDismiss: () async -> Void
+
+    @State private var replyText: String = ""
+    @State private var isSubmitting = false
+
+    private var canSend: Bool {
+        !isSubmitting && !replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(NousTheme.warn.opacity(0.14))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: "terminal")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.warn)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.terminalName ?? item.terminalAddress)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    HStack(spacing: 6) {
+                        if let node = item.nodeName, !node.isEmpty {
+                            Text(node)
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        if let kind = item.agentKind, !kind.isEmpty {
+                            Text(kind)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        Text(item.state)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(NousTheme.warnButtonBg, in: Capsule())
+                    }
+                }
+                Spacer()
+            }
+
+            if let snippet = item.snippet?.trimmingCharacters(in: .whitespacesAndNewlines), !snippet.isEmpty {
+                Text(snippet)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .lineLimit(4)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(NousTheme.codeBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                    )
+            }
+
+            HStack(spacing: 8) {
+                TextField(
+                    L10n.t("Quick reply to terminal…", "快速回复终端…"),
+                    text: $replyText
+                )
+                .font(.footnote)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.send)
+                .onSubmit {
+                    if canSend { sendReply() }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                )
+
+                Button {
+                    sendReply()
+                } label: {
+                    HStack(spacing: 4) {
+                        if isSubmitting {
+                            ProgressView().controlSize(.mini).tint(.white)
+                        } else {
+                            Image(systemName: "paperplane.fill")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text(L10n.t("Send", "发送"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(NousTheme.primaryButtonFg)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(!canSend)
+                .opacity(canSend ? 1.0 : 0.45)
+
+                Button {
+                    guard !isSubmitting else { return }
+                    Haptics.light()
+                    isSubmitting = true
+                    Task {
+                        await onDismiss()
+                        isSubmitting = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .frame(width: 30, height: 32)
+                        .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(CalmPressButtonStyle())
+                .disabled(isSubmitting)
+                .opacity(isSubmitting ? 0.45 : 1.0)
+                .accessibilityLabel(L10n.t("Dismiss", "忽略"))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func sendReply() {
+        let trimmed = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isSubmitting, !trimmed.isEmpty else { return }
+        Haptics.medium()
+        isSubmitting = true
+        Task {
+            await onReply(trimmed)
+            replyText = ""
+            isSubmitting = false
+        }
     }
 }

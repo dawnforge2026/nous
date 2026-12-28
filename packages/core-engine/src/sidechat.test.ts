@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { CoreDatabase, SCHEMA_VERSION } from "./database.js";
-import { applyMigrationV30 } from "./migrations/v30-sidechat.js";
+import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
 import { CoreEventBus } from "./event-bus.js";
 import { CoreOrchestrator } from "./orchestrator.js";
 import { GuardrailError } from "./orchestrator/types.js";
@@ -24,15 +24,15 @@ afterEach(() => {
   }
 });
 
-describe("CoreEngine Side Chat (v30 migration, unlisted semantics, permissions & isolation)", () => {
-  it("migrates a pre-v30 database transactionally, preserves data + sync triggers, and supports sidechat rows", () => {
-    const dir = createTempDir("nous-v30-mig-");
-    const dbPath = join(dir, "pre-v30.db");
+describe("CoreEngine Side Chat (v31 migration, unlisted semantics, permissions & isolation)", () => {
+  it("migrates a pre-v31 (v30) database transactionally, preserves data + sync triggers, and supports sidechat rows", () => {
+    const dir = createTempDir("nous-v31-mig-");
+    const dbPath = join(dir, "pre-v31.db");
     const raw = new DatabaseSync(dbPath);
     raw.exec(`
       PRAGMA foreign_keys = ON;
       CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      INSERT INTO schema_meta VALUES ('schema_version', '29');
+      INSERT INTO schema_meta VALUES ('schema_version', '30');
       CREATE TABLE nodes (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
         public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'online',
@@ -79,7 +79,7 @@ describe("CoreEngine Side Chat (v30 migration, unlisted semantics, permissions &
       VALUES ('sess_legacy', 'bot_1', 'node_1', 'sess_legacy', 'root', 'sess_legacy', 'Legacy', 'codex-acp', 'gpt-5.4', 'medium', 'hi', 'bye', 1700000000000, 1700000000000);
     `);
 
-    // Pre-v29 rejects edge_kind='sidechat'
+    // Pre-v31 rejects edge_kind='sidechat'
     expect(() =>
       raw.exec(
         `INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, provider, model, effort, created_at, updated_at)
@@ -87,9 +87,9 @@ describe("CoreEngine Side Chat (v30 migration, unlisted semantics, permissions &
       ),
     ).toThrow();
 
-    const res1 = applyMigrationV30(raw);
+    const res1 = applyMigrationV31(raw);
     expect(res1.rebuiltSessions).toBe(true);
-    const res2 = applyMigrationV30(raw);
+    const res2 = applyMigrationV31(raw);
     expect(res2.rebuiltSessions).toBe(false);
 
     const legacy = raw
@@ -104,13 +104,13 @@ describe("CoreEngine Side Chat (v30 migration, unlisted semantics, permissions &
 
     raw.close();
 
-    // Open through full CoreDatabase to verify SCHEMA_VERSION >= 30
+    // Open through full CoreDatabase to verify SCHEMA_VERSION >= 31
     const coreDb = new CoreDatabase(dbPath);
     const ver = coreDb.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
       value: string;
     };
     expect(Number(ver.value)).toBe(SCHEMA_VERSION);
-    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(30);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(31);
     coreDb.close();
   });
 

@@ -33,6 +33,13 @@
 		A100001A2C00000100000001 /* WorkstreamDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001B2C00000100000001 /* WorkstreamDetailView.swift */; };
 		A100001B2C00000100000001 /* CronEditorSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C2C00000100000001 /* CronEditorSheetView.swift */; };
 		A100001C2C00000100000001 /* MobileNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001D2C00000100000001 /* MobileNotificationManager.swift */; };
+		A100001D2C00000100000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */; };
+		A100001E2C00000100000001 /* SystemEventCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001F2C00000100000001 /* SystemEventCardView.swift */; };
+		A100001F2C00000100000001 /* ChildReportCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000202C00000100000001 /* ChildReportCardView.swift */; };
+		A10000202C00000100000001 /* FilePreviewSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000212C00000100000001 /* FilePreviewSheetView.swift */; };
+		A10000212C00000100000001 /* WorkspaceFilesBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */; };
+		A10000222C00000100000001 /* SubagentOverviewCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000232C00000100000001 /* SubagentOverviewCardView.swift */; };
+		A10000232C00000100000001 /* SubagentDetailSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000242C00000100000001 /* SubagentDetailSheetView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -75,6 +82,13 @@
 		A200001B2C00000100000001 /* WorkstreamDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkstreamDetailView.swift; sourceTree = "<group>"; };
 		A200001C2C00000100000001 /* CronEditorSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CronEditorSheetView.swift; sourceTree = "<group>"; };
 		A200001D2C00000100000001 /* MobileNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileNotificationManager.swift; sourceTree = "<group>"; };
+		A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		A200001F2C00000100000001 /* SystemEventCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemEventCardView.swift; sourceTree = "<group>"; };
+		A20000202C00000100000001 /* ChildReportCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChildReportCardView.swift; sourceTree = "<group>"; };
+		A20000212C00000100000001 /* FilePreviewSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreviewSheetView.swift; sourceTree = "<group>"; };
+		A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceFilesBrowserView.swift; sourceTree = "<group>"; };
+		A20000232C00000100000001 /* SubagentOverviewCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubagentOverviewCardView.swift; sourceTree = "<group>"; };
+		A20000242C00000100000001 /* SubagentDetailSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubagentDetailSheetView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -111,6 +125,7 @@
 			children = (
 				A20000012C00000100000001 /* NousApp.swift */,
 				A200000D2C00000100000001 /* Info.plist */,
+				A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */,
 				A200000C2C00000100000001 /* Assets.xcassets */,
 				A40000032C00000100000001 /* Components */,
 				A40000072C00000100000001 /* Intents */,
@@ -142,8 +157,14 @@
 				A20000042C00000100000001 /* NeedsYouView.swift */,
 				A20000052C00000100000001 /* SessionsListView.swift */,
 				A20000062C00000100000001 /* ConversationDetailView.swift */,
+				A20000232C00000100000001 /* SubagentOverviewCardView.swift */,
+				A20000242C00000100000001 /* SubagentDetailSheetView.swift */,
 				A200001A2C00000100000001 /* SessionInspectorSheetView.swift */,
 				A20000072C00000100000001 /* MarkdownContentView.swift */,
+				A20000212C00000100000001 /* FilePreviewSheetView.swift */,
+				A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */,
+				A200001F2C00000100000001 /* SystemEventCardView.swift */,
+				A20000202C00000100000001 /* ChildReportCardView.swift */,
 				A20000082C00000100000001 /* FleetView.swift */,
 				A200001B2C00000100000001 /* WorkstreamDetailView.swift */,
 				A200001C2C00000100000001 /* CronEditorSheetView.swift */,
@@ -271,6 +292,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A100000C2C00000100000001 /* Assets.xcassets in Resources */,
+				A100001D2C00000100000001 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -295,8 +317,14 @@
 				A10000042C00000100000001 /* NeedsYouView.swift in Sources */,
 				A10000052C00000100000001 /* SessionsListView.swift in Sources */,
 				A10000062C00000100000001 /* ConversationDetailView.swift in Sources */,
+				A10000222C00000100000001 /* SubagentOverviewCardView.swift in Sources */,
+				A10000232C00000100000001 /* SubagentDetailSheetView.swift in Sources */,
 				A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */,
 				A10000072C00000100000001 /* MarkdownContentView.swift in Sources */,
+				A10000202C00000100000001 /* FilePreviewSheetView.swift in Sources */,
+				A10000212C00000100000001 /* WorkspaceFilesBrowserView.swift in Sources */,
+				A100001E2C00000100000001 /* SystemEventCardView.swift in Sources */,
+				A100001F2C00000100000001 /* ChildReportCardView.swift in Sources */,
 				A10000082C00000100000001 /* FleetView.swift in Sources */,
 				A100001A2C00000100000001 /* WorkstreamDetailView.swift in Sources */,
 				A100001B2C00000100000001 /* CronEditorSheetView.swift in Sources */,

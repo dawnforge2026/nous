@@ -93,6 +93,31 @@ function validateBotMcpServers(servers: readonly McpServerConfig[]): McpServerCo
   return validated;
 }
 
+function validateAdditionalReadDirs(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    throw new GuardrailError(
+      "INVALID_ADDITIONAL_READ_DIRS",
+      "additionalReadDirs must be an array of non-empty directory paths",
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string" || entry.trim().length === 0) {
+      throw new GuardrailError(
+        "INVALID_ADDITIONAL_READ_DIRS",
+        "Each additionalReadDirs entry must be a non-empty string",
+      );
+    }
+    const clean = entry.trim();
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 export class BotProjectService {
   constructor(
     private readonly ctx: OrchestratorContext,
@@ -115,6 +140,7 @@ export class BotProjectService {
     maxDelegationDepth?: number;
     tokenBudgetPerRoot?: number;
     homeDir: string;
+    additionalReadDirs?: string[];
     enabledSkills?: string[];
     skillPacks?: string[];
     mcpServers?: McpServerConfig[];
@@ -209,6 +235,10 @@ export class BotProjectService {
     const tokenBudgetPerRoot =
       params.tokenBudgetPerRoot !== undefined ? Math.trunc(params.tokenBudgetPerRoot) : 10_000_000;
     const now = Date.now();
+    const validatedAdditionalReadDirs =
+      params.additionalReadDirs !== undefined
+        ? validateAdditionalReadDirs(params.additionalReadDirs)
+        : undefined;
     const baseConfigObj: Record<string, unknown> = {
       slug,
       skillPacks: params.skillPacks ?? [],
@@ -216,6 +246,9 @@ export class BotProjectService {
       ...(validatedApprovalRules ? { approvalRules: validatedApprovalRules } : {}),
       ...(validatedMcpServers.length > 0 ? { mcpServers: validatedMcpServers } : {}),
       ...(validatedToolGroups && validatedToolGroups.length > 0 ? { toolGroups: validatedToolGroups } : {}),
+      ...(validatedAdditionalReadDirs && validatedAdditionalReadDirs.length > 0
+        ? { additionalReadDirs: validatedAdditionalReadDirs }
+        : {}),
       ...(normalizedDescription ? { description: normalizedDescription } : {}),
       ...(normalizedDefaultProjectId ? { defaultProjectId: normalizedDefaultProjectId } : {}),
     };
@@ -267,6 +300,7 @@ export class BotProjectService {
       maxDelegationDepth?: number;
       tokenBudgetPerRoot?: number;
       homeDir?: string;
+      additionalReadDirs?: string[] | null;
       enabledSkills?: string[];
       skillPacks?: string[];
       mcpServers?: McpServerConfig[];
@@ -390,6 +424,14 @@ export class BotProjectService {
       nextDefaultProjectId = trimmed.length > 0 ? trimmed : null;
     }
 
+    let nextAdditionalReadDirs: string[] | undefined = existing.additionalReadDirs;
+    if (patch.additionalReadDirs === null) {
+      nextAdditionalReadDirs = undefined;
+    } else if (patch.additionalReadDirs !== undefined) {
+      const validated = validateAdditionalReadDirs(patch.additionalReadDirs);
+      nextAdditionalReadDirs = validated.length > 0 ? validated : undefined;
+    }
+
     const nextName = patch.name?.trim() || existing.name;
     const nextProvider = patch.defaultProvider?.trim() || existing.defaultProvider;
     const nextModel = patch.defaultModel?.trim() || existing.defaultModel;
@@ -424,6 +466,9 @@ export class BotProjectService {
       ...(nextApprovalRules ? { approvalRules: nextApprovalRules } : {}),
       ...(nextMcpServers.length > 0 ? { mcpServers: nextMcpServers } : {}),
       ...(nextToolGroups && nextToolGroups.length > 0 ? { toolGroups: nextToolGroups } : {}),
+      ...(nextAdditionalReadDirs && nextAdditionalReadDirs.length > 0
+        ? { additionalReadDirs: nextAdditionalReadDirs }
+        : {}),
       ...(nextDescription ? { description: nextDescription } : {}),
       ...(nextDefaultProjectId ? { defaultProjectId: nextDefaultProjectId } : {}),
       ...(existing.fallbackProviders && existing.fallbackProviders.length > 0
@@ -567,6 +612,7 @@ export class BotProjectService {
       approvalRules?: ApprovalRulesConfig;
       mcpServers?: McpServerConfig[];
       toolGroups?: McpToolGroup[];
+      additionalReadDirs?: string[];
       description?: string;
       defaultProjectId?: string | null;
     } = {};
@@ -613,6 +659,15 @@ export class BotProjectService {
         toolGroups = [...validGroups].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       }
     }
+    const additionalReadDirs = Array.isArray(parsedCfg.additionalReadDirs)
+      ? [
+          ...new Set(
+            parsedCfg.additionalReadDirs
+              .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+              .map((d) => d.trim()),
+          ),
+        ]
+      : undefined;
     const description =
       typeof parsedCfg.description === "string" && parsedCfg.description.trim().length > 0
         ? parsedCfg.description.trim()
@@ -642,6 +697,7 @@ export class BotProjectService {
       maxDelegationDepth: row.max_delegation_depth,
       tokenBudgetPerRoot: row.token_budget_per_root,
       homeDir: row.home_dir,
+      ...(additionalReadDirs && additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
       enabledSkills: JSON.parse(row.enabled_skills) as string[],
       skillPacks: Array.isArray(parsedCfg.skillPacks) ? parsedCfg.skillPacks : [],
       mcpServers,

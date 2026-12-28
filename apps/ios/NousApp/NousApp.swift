@@ -98,15 +98,24 @@ struct NousApp: App {
 
                 // Privacy Shield: restrict strictly to `.background` so Face ID Hard L2 prompts,
                 // system permission sheets, and Control Center (`.inactive`) are NEVER obscured!
-                if scenePhase == .background {
-                    PrivacyShieldView()
-                        .transition(.opacity)
+                Group {
+                    if scenePhase == .background {
+                        PrivacyShieldView()
+                            .transition(.opacity)
+                    }
                 }
+                .animation(.easeInOut(duration: 0.16), value: scenePhase == .background)
             }
             .preferredColorScheme(effectiveColorScheme)
-            .animation(.easeInOut(duration: 0.16), value: scenePhase)
             .onChange(of: scenePhase) { _, nextPhase in
-                store.handleScenePhaseChanged(isActive: nextPhase == .active)
+                let mapped: AppScenePhase
+                switch nextPhase {
+                case .active: mapped = .active
+                case .inactive: mapped = .inactive
+                case .background: mapped = .background
+                @unknown default: mapped = .inactive
+                }
+                store.handleScenePhaseChanged(mapped)
             }
         }
     }

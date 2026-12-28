@@ -171,6 +171,10 @@ export class RelayTunnelService {
       return;
     }
 
+    // Any authenticated E2EE frame from this peer (especially 25s `tunnel_ping` keepalives)
+    // proves tunnel liveness and refreshes virtual `/ws/ui` idle timestamps.
+    this.ctx.uiSockets.touchPeerVirtualClients(peerId);
+
     switch (envelope.type) {
       case "tunnel_ping":
         await this.ctx.cloudPort.sendToPeer(peerId, {

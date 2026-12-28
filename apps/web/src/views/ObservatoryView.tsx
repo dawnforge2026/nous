@@ -470,6 +470,7 @@ export const OBSERVATORY_CATEGORY_META: Record<
   file_edit: { code: "file_edit", label: "文件编辑与写入" },
   mcp: { code: "mcp", label: "MCP 工具调用" },
   delegate: { code: "delegate", label: "跨 Bot 委派" },
+  subagent: { code: "subagent", label: "原生子代理" },
   browser: { code: "browser", label: "浏览器操控" },
   computer: { code: "computer", label: "桌面操控" },
   approval_wait: { code: "approval_wait", label: "L2 审批等待", isWait: true },

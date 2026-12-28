@@ -156,6 +156,8 @@ export const RunTurnParamsSchema = z.object({
   activeApprovalGrants: z.array(ActiveApprovalGrantSchema).default([]),
   useSandbox: z.boolean().default(false),
   allowedDomains: z.array(z.string()).default([]),
+  /** Optional extra read-only workspace directories mounted for ACP sandboxes (e.g. `agy acp --add-dir`). */
+  additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
   mcpServers: z.array(McpServerConfigSchema).default([]),
 });
 export type RunTurnParams = z.infer<typeof RunTurnParamsSchema>;

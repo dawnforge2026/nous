@@ -85,26 +85,126 @@ export const ToolResultEventSchema = z.object({
 });
 export type ToolResultEvent = z.infer<typeof ToolResultEventSchema>;
 
+export const SubagentErrorGroupSchema = z.object({
+  key: z.string().min(1),
+  toolName: z.string().min(1).optional(),
+  count: z.number().int().nonnegative(),
+  sampleMessage: z.string().optional(),
+});
+export type SubagentErrorGroup = z.infer<typeof SubagentErrorGroupSchema>;
+
+export const SubagentUsageMetricsSchema = z.object({
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  cachedTokens: z.number().int().nonnegative().optional(),
+});
+export type SubagentUsageMetrics = z.infer<typeof SubagentUsageMetricsSchema>;
+
+export const SubagentStatusSchema = z.enum(["running", "completed", "error", "cancelled"]);
+export type SubagentStatus = z.infer<typeof SubagentStatusSchema>;
+
+export const SubagentSummaryRecordSchema = z.object({
+  subagentId: z.string().min(1),
+  turnIndex: z.number().int().nonnegative(),
+  parentCallId: z.string().min(1).optional(),
+  role: z.string().min(1).optional(),
+  agentType: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  status: SubagentStatusSchema,
+  promptPreview: z.string().optional(),
+  prompt: z.string().optional(),
+  summaryPreview: z.string().optional(),
+  finalReport: z.string().optional(),
+  workspaceUris: z.array(z.string().min(1)).optional(),
+  startedAt: z.number().int().nonnegative(),
+  completedAt: z.number().int().nonnegative().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  stepCount: z.number().int().nonnegative(),
+  successCount: z.number().int().nonnegative(),
+  errorCount: z.number().int().nonnegative(),
+  highErrorRate: z.boolean(),
+  errorGroups: z.array(SubagentErrorGroupSchema),
+  currentAction: z.string().optional(),
+  thinkingPreview: z.string().optional(),
+  usage: SubagentUsageMetricsSchema.optional(),
+});
+export type SubagentSummaryRecord = z.infer<typeof SubagentSummaryRecordSchema>;
+
 export const SubagentSpawnEventSchema = z.object({
   type: z.literal("subagent_spawn"),
   subagentId: z.string().min(1),
   parentCallId: z.string().min(1).optional(),
   role: z.string().min(1).max(128).optional(),
   agentType: z.string().min(1).max(64).optional(),
+  model: z.string().min(1).max(128).optional(),
   promptPreview: z.string().max(320).optional(),
+  prompt: z.string().max(8000).optional(),
+  workspaceUris: z.array(z.string().min(1)).optional(),
+  startedAt: z.number().int().nonnegative().optional(),
 });
 export type SubagentSpawnEvent = z.infer<typeof SubagentSpawnEventSchema>;
+
+export const SubagentProgressEventSchema = z.object({
+  type: z.literal("subagent_progress"),
+  subagentId: z.string().min(1),
+  status: z.literal("running").default("running"),
+  stepCount: z.number().int().nonnegative(),
+  successCount: z.number().int().nonnegative(),
+  errorCount: z.number().int().nonnegative(),
+  consecutiveErrorCount: z.number().int().nonnegative().optional(),
+  currentAction: z.string().max(240).optional(),
+  thinkingPreview: z.string().max(400).optional(),
+  errorGroups: z.array(SubagentErrorGroupSchema).optional(),
+  usage: SubagentUsageMetricsSchema.optional(),
+  updatedAt: z.number().int().nonnegative(),
+});
+export type SubagentProgressEvent = z.infer<typeof SubagentProgressEventSchema>;
 
 export const SubagentDoneEventSchema = z.object({
   type: z.literal("subagent_done"),
   subagentId: z.string().min(1),
   parentCallId: z.string().min(1).optional(),
   role: z.string().min(1).max(128).optional(),
-  status: z.enum(["completed", "failed", "cancelled"]).default("completed"),
+  agentType: z.string().min(1).max(64).optional(),
+  model: z.string().min(1).max(128).optional(),
+  status: z.preprocess(
+    (v) => (v === "failed" ? "error" : v),
+    z.enum(["completed", "error", "cancelled"]).default("completed"),
+  ),
+  startedAt: z.number().int().nonnegative().optional(),
+  completedAt: z.number().int().nonnegative().optional(),
   durationMs: z.number().int().nonnegative().optional(),
+  stepCount: z.number().int().nonnegative().optional(),
+  successCount: z.number().int().nonnegative().optional(),
+  errorCount: z.number().int().nonnegative().optional(),
+  highErrorRate: z.boolean().optional(),
+  errorGroups: z.array(SubagentErrorGroupSchema).optional(),
   summaryPreview: z.string().max(400).optional(),
+  finalReport: z.string().max(32_000).optional(),
+  usage: SubagentUsageMetricsSchema.optional(),
+  errorMessage: z.string().max(2000).optional(),
 });
 export type SubagentDoneEvent = z.infer<typeof SubagentDoneEventSchema>;
+
+export const SubagentThoughtEventSchema = z.object({
+  type: z.literal("subagent_thought"),
+  subagentId: z.string().min(1),
+  text: z.string().max(8_000),
+  stepIndex: z.number().int().nonnegative().optional(),
+  createdAt: z.number().int().nonnegative().optional(),
+});
+export type SubagentThoughtEvent = z.infer<typeof SubagentThoughtEventSchema>;
+
+export const SubagentMessageEventSchema = z.object({
+  type: z.literal("subagent_message"),
+  subagentId: z.string().min(1),
+  text: z.string().max(32_000),
+  role: z.literal("assistant").optional(),
+  isFinalReport: z.boolean().optional(),
+  stepIndex: z.number().int().nonnegative().optional(),
+  createdAt: z.number().int().nonnegative().optional(),
+});
+export type SubagentMessageEvent = z.infer<typeof SubagentMessageEventSchema>;
 
 export const SteerConsumedEventSchema = z.object({
   type: z.literal("steer_consumed"),
@@ -165,7 +265,10 @@ export const CanonicalTurnEventSchema = z.discriminatedUnion("type", [
   ToolCallEventSchema,
   ToolResultEventSchema,
   SubagentSpawnEventSchema,
+  SubagentProgressEventSchema,
   SubagentDoneEventSchema,
+  SubagentThoughtEventSchema,
+  SubagentMessageEventSchema,
   SteerConsumedEventSchema,
   TurnUsageEventSchema,
   PlanUpdateEventSchema,

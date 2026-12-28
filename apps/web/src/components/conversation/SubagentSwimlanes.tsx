@@ -1,41 +1,42 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  Brain,
+  ArrowUpRight,
   Check,
-  ChevronDown,
-  ChevronRight,
-  FileText,
-  Globe,
+  Clock,
   Layers,
   OctagonX,
   Sparkles,
-  Terminal,
-  Wrench,
 } from "lucide-react";
 import {
   formatDurationHuman,
-  formatToolPayload,
+  isHighErrorRate,
   type NativeSubagentLane,
-  type ToolExecutionStep,
 } from "../../lib/chat-stream.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
+import { formatTokenCompact } from "../../lib/rollover-chains.js";
 import { cleanToolDisplayPath } from "./helpers.js";
+import { SubagentDetailDrawer } from "./SubagentDetailDrawer.js";
 import {
   classifyToolTimelineErrors,
   formatHumanToolSummary,
 } from "./ToolTimelineGroup.js";
 
 const RAW_INTERNAL_ID_RE =
-  /\b(?:ws|sess|bot|node|run|turn|chk)_[a-f0-9-]{6,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+  /\b(?:ws|sess|bot|node|run|turn|chk)_[a-f0-9-]{6,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{32}\b|\b(?:subagent|agent|worker|swarm)[-_][0-9a-f]{6,32}\b/gi;
+const TRUNCATED_AGENT_HEX_RE =
+  /\b(subagent|agent|worker)\s*[:#_-]?\s*(?=[0-9a-f]{6,16}\b)(?:[0-9a-f]*\d[0-9a-f]*|[0-9a-f]{8,16})\b/gi;
 
 /**
- * Strips raw internal IDs (`ws_98b7...`, `sess_...`, UUIDs) from displayed titles & labels
+ * Strips raw internal IDs (`ws_98b7...`, `sess_...`, UUIDs, 32-char hex, and truncated
+ * 8-hex fallback labels like `Subagent 2c1f07ac` / `Agent a1b2c3d4`) from displayed titles & labels
  * so delegation/subagent cards emphasize Bot/Role names and concise human task descriptions.
  */
 export function sanitizeInternalIds(text: string): string {
   if (!text) return "";
   return text
     .replace(RAW_INTERNAL_ID_RE, "")
+    .replace(TRUNCATED_AGENT_HEX_RE, "$1")
     .replace(/\(\s*\)/g, "")
     .replace(/\[\s*\]/g, "")
     .replace(/\s*[·•|-]\s*(?=[·•|-]|$)/g, "")
@@ -44,33 +45,25 @@ export function sanitizeInternalIds(text: string): string {
     .trim();
 }
 
-function resolveCleanSubagentRole(lane: NativeSubagentLane, idx: number): string {
+export function resolveCleanSubagentRole(lane: NativeSubagentLane, idx: number): string {
   const cleaned = sanitizeInternalIds(lane.role || "");
-  if (!cleaned || /^subagent$/i.test(cleaned)) {
+  if (!cleaned || /^(?:subagent|agent|worker)$/i.test(cleaned)) {
     return `子代理 #${idx + 1}`;
   }
   return cleaned;
 }
 
-function SubagentStepIcon({ category }: { category: ToolExecutionStep["category"] }) {
-  switch (category) {
-    case "read":
-    case "edit":
-      return <FileText size={12} style={{ flexShrink: 0 }} />;
-    case "exec":
-      return <Terminal size={12} style={{ flexShrink: 0 }} />;
-    case "delegate":
-      return <Sparkles size={12} style={{ flexShrink: 0 }} />;
-    case "browser":
-      return <Globe size={12} style={{ flexShrink: 0 }} />;
-    case "knowledge":
-      return <Brain size={12} style={{ flexShrink: 0 }} />;
-    default:
-      return <Wrench size={12} style={{ flexShrink: 0 }} />;
-  }
+function getShortModelName(model?: string): string {
+  if (!model) return "";
+  const trimmed = model.trim();
+  if (trimmed.length <= 24) return trimmed;
+  return `${trimmed.slice(0, 22)}…`;
 }
 
-function getLaneStatusDisplay(status: NativeSubagentLane["status"]): {
+function getLaneStatusDisplay(
+  status: NativeSubagentLane["status"],
+  highErrorRate: boolean,
+): {
   label: string;
   badgeClass: string;
 } {
@@ -83,18 +76,37 @@ function getLaneStatusDisplay(status: NativeSubagentLane["status"]): {
       return { label: "已中止", badgeClass: "" };
     case "done":
     default:
-      return { label: "已完成", badgeClass: "ui-badge-ok" };
+      return highErrorRate
+        ? { label: "高错完成", badgeClass: "ui-badge-warn" }
+        : { label: "已完成", badgeClass: "ui-badge-ok" };
   }
 }
 
 export interface SubagentSwimlanesProps {
   lanes: NativeSubagentLane[];
   compact?: boolean;
+  sessionId?: string;
+  hubUrl?: string;
+  theme?: "light" | "dark";
+  onOpenFile?: (filePath: string) => void;
+  onOpenWebPreview?: (url: string) => void;
+  linkContext?: ActiveLinkContext;
+  /** Optional hook if parent wants to handle drill-down instead of built-in drawer. */
+  onSelectLane?: (lane: NativeSubagentLane) => void;
 }
 
-export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesProps) {
-  const [expandedLanes, setExpandedLanes] = useState<Record<string, boolean>>({});
-  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+export function SubagentSwimlanes({
+  lanes,
+  compact = false,
+  sessionId,
+  hubUrl,
+  theme = "light",
+  onOpenFile,
+  onOpenWebPreview,
+  linkContext,
+  onSelectLane,
+}: SubagentSwimlanesProps) {
+  const [selectedLaneId, setSelectedLaneId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const hasRunningLane = lanes.some((lane) => lane.status === "running");
@@ -108,122 +120,242 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
     return () => window.clearInterval(timer);
   }, [hasRunningLane]);
 
+  const laneMetrics = useMemo(() => {
+    return lanes.map((lane, idx) => {
+      const cleanRole = resolveCleanSubagentRole(lane, idx);
+      const localErrorInfo = classifyToolTimelineErrors(lane.tools);
+      const stepCount = Math.max(lane.stepCount ?? 0, lane.tools.length);
+      const errorCount = Math.max(lane.errorCount ?? 0, localErrorInfo.errorCount);
+      const successCount =
+        lane.successCount !== undefined
+          ? lane.successCount
+          : Math.max(0, stepCount - errorCount);
+      const highError = Boolean(
+        lane.highErrorRate ||
+          localErrorInfo.severity === "warning" ||
+          (localErrorInfo.severity === "fatal" && errorCount > 0) ||
+          isHighErrorRate(stepCount, errorCount, localErrorInfo.maxConsecutiveErrors),
+      );
+      const endTs =
+        lane.status === "running"
+          ? nowMs
+          : (lane.completedAt ??
+            lane.finishedAt ??
+            (lane.startedAt > 0 && lane.durationMs !== undefined
+              ? lane.startedAt + lane.durationMs
+              : 0));
+      const elapsedMs =
+        lane.status === "running" && lane.startedAt > 0
+          ? Math.max(0, nowMs - lane.startedAt)
+          : (lane.durationMs ??
+            (lane.startedAt > 0 && endTs >= lane.startedAt
+              ? endTs - lane.startedAt
+              : lane.tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0)));
+      const laneTokens =
+        (lane.usage?.inputTokens ?? 0) + (lane.usage?.outputTokens ?? 0);
+      return {
+        lane,
+        idx,
+        cleanRole,
+        localErrorInfo,
+        stepCount,
+        successCount,
+        errorCount,
+        highError,
+        elapsedMs,
+        startTs: lane.startedAt,
+        endTs,
+        laneTokens,
+      };
+    });
+  }, [lanes, nowMs]);
+
   if (lanes.length === 0) return null;
 
-  const runningCount = lanes.filter((l) => l.status === "running").length;
-  const totalIsolatedSteps = lanes.reduce((acc, l) => acc + l.tools.length, 0);
+  const runningCount = laneMetrics.filter((m) => m.lane.status === "running").length;
+  const completedCount = laneMetrics.filter(
+    (m) => m.lane.status === "done" && !m.highError,
+  ).length;
+  const warningOrFailedCount = laneMetrics.filter(
+    (m) => m.lane.status === "error" || m.highError,
+  ).length;
+
+  // Wall-clock elapsed & parallel time saved when >= 2 lanes have independent durations
+  const timedLanes = laneMetrics.filter((m) => m.elapsedMs > 0);
+  const sumDurationMs = timedLanes.reduce((acc, m) => acc + m.elapsedMs, 0);
+  const validStarts = laneMetrics.map((m) => m.startTs).filter((ts) => ts > 0);
+  const validEnds = laneMetrics.map((m) => m.endTs).filter((ts) => ts > 0);
+  const wallClockMs =
+    validStarts.length > 0 && validEnds.length > 0
+      ? Math.max(0, Math.max(...validEnds) - Math.min(...validStarts))
+      : timedLanes.length > 0
+        ? Math.max(...timedLanes.map((m) => m.elapsedMs))
+        : 0;
+  const parallelSavedMs =
+    timedLanes.length >= 2 && wallClockMs > 0 && sumDurationMs > wallClockMs
+      ? sumDurationMs - wallClockMs
+      : 0;
+  const totalTokens = laneMetrics.reduce((acc, m) => acc + m.laneTokens, 0);
+
+  const selectedMetric = selectedLaneId
+    ? (laneMetrics.find((m) => m.lane.subagentId === selectedLaneId) ?? null)
+    : null;
+
+  const handleOpenLane = (lane: NativeSubagentLane) => {
+    if (onSelectLane) {
+      onSelectLane(lane);
+      return;
+    }
+    setSelectedLaneId(lane.subagentId);
+  };
 
   return (
-    <div
-      data-testid="subagent-swimlanes"
-      style={{
-        border: "1px solid var(--border-hairline)",
-        borderRadius: 10,
-        background: "color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-surface))",
-        padding: compact ? "8px 9px" : "9px 11px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-      }}
-    >
-      {/* Header Summary Strip */}
+    <>
       <div
+        data-testid="subagent-overview-card"
+        className="nous-subagent-overview"
         style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-          fontSize: 12,
+          padding: compact ? "8px 9px" : "10px 12px",
         }}
       >
-        <span
+        {/* Compact Overview Header Strip */}
+        <div
           style={{
-            display: "inline-flex",
+            display: "flex",
             alignItems: "center",
-            gap: 6,
-            fontWeight: 600,
-            color: "var(--text-primary)",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+            fontSize: 12,
           }}
         >
-          <Layers size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
-          <span>并发子代理 · {lanes.length} 路</span>
-          {runningCount > 0 && (
-            <span className="ui-badge ui-badge-accent" style={{ fontSize: 10.5 }}>
-              <span className="status-dot running" />
-              <span>{runningCount} 运行中</span>
-            </span>
-          )}
-        </span>
-        <span
-          className="mono"
-          style={{ fontSize: 11, color: "var(--text-muted)" }}
-          title="子代理内部工具调用与主会话步数隔离，不计入主会话滚新阈值"
-        >
-          {totalIsolatedSteps} 步隔离调用
-        </span>
-      </div>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+              fontWeight: 600,
+              color: "var(--text-primary)",
+            }}
+          >
+            <Layers size={13} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+            <span>并发子代理 · {lanes.length} 路</span>
+            {runningCount > 0 && (
+              <span className="ui-badge ui-badge-accent" style={{ fontSize: 10.5 }}>
+                <span className="status-dot running" />
+                <span>{runningCount} 运行中</span>
+              </span>
+            )}
+            {completedCount > 0 && (
+              <span className="ui-badge ui-badge-ok" style={{ fontSize: 10.5 }}>
+                <Check size={10} />
+                <span>{completedCount} 完成</span>
+              </span>
+            )}
+            {warningOrFailedCount > 0 && (
+              <span className="ui-badge ui-badge-warn" style={{ fontSize: 10.5 }}>
+                <AlertTriangle size={10} />
+                <span>{warningOrFailedCount} 告警</span>
+              </span>
+            )}
+          </span>
 
-      {/* Responsive 2-column desktop (>= 680px) / 1-column narrow grid */}
-      <div
-        className="nous-subagent-grid"
-        data-compact={compact ? "true" : "false"}
-      >
-        {lanes.map((lane, laneIdx) => {
-          const laneOpen = Boolean(expandedLanes[lane.subagentId]);
-          const statusMeta = getLaneStatusDisplay(lane.status);
-          const errorInfo = classifyToolTimelineErrors(lane.tools);
-          const runningStep = lane.tools.find((t) => t.status === "running");
-          const elapsedMs =
-            lane.status === "running" && lane.startedAt > 0
-              ? Math.max(0, nowMs - lane.startedAt)
-              : (lane.durationMs ??
-                (lane.startedAt > 0 && lane.finishedAt && lane.finishedAt >= lane.startedAt
-                  ? lane.finishedAt - lane.startedAt
-                  : lane.tools.reduce((acc, t) => acc + (t.durationMs ?? 0), 0)));
-          const humanSummary = lane.tools.length > 0 ? formatHumanToolSummary(lane.tools) : "";
-          const cleanRole = resolveCleanSubagentRole(lane, laneIdx);
-          const cleanPromptPreview = lane.promptPreview
-            ? sanitizeInternalIds(lane.promptPreview)
-            : "";
-
-          return (
-            <div
-              key={lane.subagentId}
-              data-testid="subagent-swimlane-card"
-              data-subagent-id={lane.subagentId}
-              data-status={lane.status}
-              style={{
-                border:
-                  lane.status === "running"
-                    ? "1px solid color-mix(in srgb, var(--accent-primary) 38%, var(--border-hairline))"
-                    : "1px solid var(--border-hairline)",
-                borderRadius: 9,
-                background: "var(--bg-surface)",
-                overflow: "hidden",
-                display: "flex",
-                flexDirection: "column",
-                minWidth: 0,
-              }}
-            >
-              <button
-                type="button"
-                data-testid="subagent-lane-toggle"
-                onClick={() =>
-                  setExpandedLanes((prev) => ({ ...prev, [lane.subagentId]: !prev[lane.subagentId] }))
-                }
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+              fontSize: 11,
+              color: "var(--text-muted)",
+            }}
+          >
+            {wallClockMs > 0 && (
+              <span
+                className="mono"
+                data-testid="subagent-timing-summary"
                 style={{
-                  width: "100%",
-                  border: "none",
-                  background: "transparent",
-                  padding: compact ? "7px 9px" : "8px 10px",
-                  cursor: "pointer",
-                  display: "flex",
-                  flexDirection: "column",
+                  display: "inline-flex",
+                  alignItems: "center",
                   gap: 4,
-                  textAlign: "left",
+                  fontVariantNumeric: "tabular-nums",
                 }}
               >
+                <Clock size={11} style={{ flexShrink: 0 }} />
+                <span>
+                  墙钟 {formatDurationHuman(wallClockMs)}
+                  {parallelSavedMs >= 1000
+                    ? ` · 并行节省 ${formatDurationHuman(parallelSavedMs)}`
+                    : ""}
+                </span>
+              </span>
+            )}
+            {totalTokens > 0 && (
+              <span className="ui-badge mono" data-testid="subagent-token-pill" style={{ fontSize: 10.5 }}>
+                <Sparkles size={10} />
+                <span>{formatTokenCompact(totalTokens)} tokens</span>
+              </span>
+            )}
+          </span>
+        </div>
+
+        {/* Responsive Per-Subagent Card Matrix */}
+        <div
+          className="nous-subagent-grid"
+          data-compact={compact ? "true" : "false"}
+        >
+          {laneMetrics.map((m) => {
+            const {
+              lane,
+              cleanRole,
+              localErrorInfo,
+              stepCount,
+              successCount,
+              errorCount,
+              highError,
+              elapsedMs,
+            } = m;
+            const statusMeta = getLaneStatusDisplay(lane.status, highError);
+            const runningStep = lane.tools.find((t) => t.status === "running");
+            const cleanPromptPreview = lane.promptPreview
+              ? sanitizeInternalIds(lane.promptPreview)
+              : lane.prompt
+                ? sanitizeInternalIds(lane.prompt).slice(0, 140)
+                : "";
+            const liveActivityText =
+              lane.currentAction ||
+              (runningStep ? cleanToolDisplayPath(runningStep.label) : "");
+            const conclusionPreview = (lane.summaryPreview || lane.finalReport || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            const topErrorGroup = lane.errorGroups?.[0];
+            const topErrorSample = topErrorGroup?.sampleMessage || topErrorGroup?.key || "";
+            const humanSummary =
+              lane.tools.length > 0 ? formatHumanToolSummary(lane.tools) : "";
+            const shortModel = getShortModelName(lane.model);
+
+            return (
+              <button
+                key={lane.subagentId}
+                type="button"
+                data-testid="subagent-lane-card"
+                data-subagent-id={lane.subagentId}
+                data-status={lane.status}
+                data-high-error-rate={highError ? "true" : "false"}
+                className="nous-subagent-lane-card"
+                onClick={() => handleOpenLane(lane)}
+                style={{
+                  padding: compact ? "8px 9px" : "10px 11px",
+                  borderColor:
+                    lane.status === "error" || highError
+                      ? "color-mix(in srgb, var(--status-danger) 36%, var(--border-hairline))"
+                      : lane.status === "running"
+                        ? "color-mix(in srgb, var(--accent-primary) 40%, var(--border-hairline))"
+                        : undefined,
+                }}
+              >
+                {/* 1. Identity & Status Row */}
                 <div
                   style={{
                     width: "100%",
@@ -237,24 +369,28 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
-                      gap: 6,
+                      gap: 5,
                       minWidth: 0,
                       flex: 1,
                     }}
                   >
                     {lane.status === "running" ? (
                       <span className="status-dot running" style={{ flexShrink: 0 }} />
-                    ) : lane.status === "error" ? (
-                      <AlertTriangle size={12} color="var(--status-danger)" style={{ flexShrink: 0 }} />
+                    ) : lane.status === "error" || highError ? (
+                      <AlertTriangle
+                        size={12.5}
+                        color={lane.status === "error" ? "var(--status-danger)" : "var(--status-warn)"}
+                        style={{ flexShrink: 0 }}
+                      />
                     ) : lane.status === "cancelled" ? (
-                      <OctagonX size={12} color="var(--text-muted)" style={{ flexShrink: 0 }} />
+                      <OctagonX size={12.5} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                     ) : (
-                      <Check size={12} color="var(--status-ok)" style={{ flexShrink: 0 }} />
+                      <Check size={12.5} color="var(--status-ok)" style={{ flexShrink: 0 }} />
                     )}
                     <span
                       style={{
                         fontSize: 12.5,
-                        fontWeight: 600,
+                        fontWeight: 650,
                         color: "var(--text-primary)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
@@ -264,20 +400,99 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                     >
                       {cleanRole}
                     </span>
+                    {lane.agentType && (
+                      <span
+                        className="ui-badge mono"
+                        style={{ fontSize: 9.5, padding: "0 5px", flexShrink: 0 }}
+                      >
+                        {lane.agentType}
+                      </span>
+                    )}
+                    {shortModel && (
+                      <span
+                        className="ui-badge mono"
+                        style={{ fontSize: 9.5, padding: "0 5px", flexShrink: 0 }}
+                        title={lane.model}
+                      >
+                        {shortModel}
+                      </span>
+                    )}
                   </span>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {m.laneTokens > 0 && (
+                      <span
+                        className="mono"
+                        data-testid="subagent-lane-tokens"
+                        style={{
+                          fontSize: 10,
+                          color: "var(--text-muted)",
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                        title={`Token 用量：${formatTokenCompact(m.laneTokens)}`}
+                      >
+                        {formatTokenCompact(m.laneTokens)} tok
+                      </span>
+                    )}
+                    {elapsedMs > 0 && (
+                      <span
+                        className="mono"
+                        data-testid="subagent-lane-duration"
+                        style={{
+                          fontSize: 10.5,
+                          color: "var(--text-muted)",
+                          fontVariantNumeric: "tabular-nums",
+                        }}
+                      >
+                        {formatDurationHuman(elapsedMs)}
+                      </span>
+                    )}
                     <span className={`ui-badge ${statusMeta.badgeClass}`} style={{ fontSize: 10 }}>
                       {statusMeta.label}
                     </span>
-                    {laneOpen ? (
-                      <ChevronDown size={13} color="var(--text-muted)" />
-                    ) : (
-                      <ChevronRight size={13} color="var(--text-muted)" />
-                    )}
                   </span>
                 </div>
 
-                {cleanPromptPreview && (
+                {/* 2. Goal / Live Activity Line */}
+                {lane.status === "running" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2, width: "100%" }}>
+                    {(liveActivityText || cleanPromptPreview) && (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          color: "var(--text-secondary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={liveActivityText || cleanPromptPreview}
+                      >
+                        {liveActivityText || cleanPromptPreview}
+                      </div>
+                    )}
+                    {lane.thinkingPreview && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                          fontStyle: "italic",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={lane.thinkingPreview}
+                      >
+                        {lane.thinkingPreview}
+                      </div>
+                    )}
+                  </div>
+                ) : cleanPromptPreview ? (
                   <div
                     style={{
                       width: "100%",
@@ -291,9 +506,9 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                   >
                     {cleanPromptPreview}
                   </div>
-                )}
+                ) : null}
 
-                {/* Isolated Step Count, Human Activity Summary & Elapsed Time */}
+                {/* 3. Health & Progress Strip */}
                 <div
                   style={{
                     width: "100%",
@@ -301,6 +516,7 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 6,
+                    flexWrap: "wrap",
                     fontSize: 11,
                     color: "var(--text-muted)",
                   }}
@@ -313,225 +529,89 @@ export function SubagentSwimlanes({ lanes, compact = false }: SubagentSwimlanesP
                       minWidth: 0,
                       flex: 1,
                     }}
-                    title={runningStep ? `${runningStep.label} · ${runningStep.detail}` : humanSummary}
+                    title={humanSummary || `${stepCount} 步 · 成功 ${successCount}`}
                   >
-                    {lane.tools.length} 步
-                    {runningStep
-                      ? ` · ${cleanToolDisplayPath(runningStep.label)}`
-                      : humanSummary
-                        ? ` · ${humanSummary}`
+                    {stepCount} 步
+                    {humanSummary
+                      ? ` · ${humanSummary}`
+                      : successCount > 0 || errorCount > 0
+                        ? ` · 成功 ${successCount}${errorCount > 0 ? ` · ${errorCount} 次失败` : ""}`
                         : ""}
                   </span>
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                    {errorInfo.severity === "recovered" && (
-                      <span className="nous-tool-recovered-note" style={{ fontSize: 10 }}>
-                        {errorInfo.recoveredCount} 恢复
-                      </span>
-                    )}
-                    {errorInfo.severity === "fatal" && (
-                      <span className="ui-badge ui-badge-danger" style={{ fontSize: 10 }}>
-                        {errorInfo.errorCount} 错
-                      </span>
-                    )}
-                    {elapsedMs > 0 && (
-                      <span
-                        className="mono"
-                        style={{ fontSize: 10.5, fontVariantNumeric: "tabular-nums" }}
-                      >
-                        {formatDurationHuman(elapsedMs)}
-                      </span>
-                    )}
-                  </span>
-                </div>
-              </button>
 
-              {/* Expandable Per-Subagent Tool Trace */}
-              {laneOpen && (
+                  {(highError || lane.status === "error") && errorCount > 0 ? (
+                    <span
+                      data-testid="subagent-error-alert-badge"
+                      className={`ui-badge ${lane.status === "error" || (stepCount > 0 && errorCount / stepCount >= 0.5) ? "ui-badge-danger" : "ui-badge-warn"}`}
+                      style={{
+                        fontSize: 10,
+                        maxWidth: "100%",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={`${errorCount} 次失败${topErrorSample ? ` · ${topErrorSample}` : ""}`}
+                    >
+                      <AlertTriangle size={10} style={{ flexShrink: 0 }} />
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        ⚠ {errorCount} 次失败{topErrorSample ? ` · ${topErrorSample}` : ""}
+                      </span>
+                    </span>
+                  ) : !highError && localErrorInfo.severity === "recovered" && errorCount > 0 ? (
+                    <span className="nous-tool-recovered-note" style={{ fontSize: 10 }}>
+                      {localErrorInfo.recoveredCount} 恢复
+                    </span>
+                  ) : null}
+                </div>
+
+                {/* 4. Conclusion Preview (2-line clamp) */}
+                {conclusionPreview && lane.status !== "running" && (
+                  <div
+                    data-testid="subagent-conclusion-preview"
+                    className="nous-subagent-conclusion-preview"
+                    title={conclusionPreview}
+                  >
+                    {conclusionPreview}
+                  </div>
+                )}
+
+                {/* 5. Drill-Down Affordance */}
                 <div
-                  data-testid="subagent-lane-trace"
                   style={{
-                    borderTop: "1px solid var(--border-hairline)",
-                    background: "var(--bg-subtle)",
+                    width: "100%",
                     display: "flex",
-                    flexDirection: "column",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 6,
+                    paddingTop: 4,
+                    borderTop: "1px dashed var(--border-hairline)",
+                    fontSize: 11,
+                    color: "var(--accent-primary)",
+                    fontWeight: 500,
                   }}
                 >
-                  {lane.tools.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "7px 10px",
-                        fontSize: 11.5,
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      {lane.summaryPreview ||
-                        (lane.status === "running" ? "子代理正在启动或思考中…" : "无内部工具调用")}
-                    </div>
-                  ) : (
-                    lane.tools.map((step, stepIdx) => {
-                      const stepKey = `${lane.subagentId}:${step.id}`;
-                      const stepOpen = Boolean(expandedSteps[stepKey]);
-                      const isStepError = step.status === "error" || Boolean(step.isError);
-                      const isRecoveredStepError =
-                        isStepError &&
-                        errorInfo.severity === "recovered" &&
-                        stepIdx < lane.tools.length - 1;
-                      const cleanDetail = step.detail ? cleanToolDisplayPath(step.detail) : "";
-                      const formattedInput = step.input !== undefined ? formatToolPayload(step.input) : "";
-                      const formattedOutput = step.output !== undefined ? formatToolPayload(step.output) : "";
-                      return (
-                        <div
-                          key={step.id}
-                          style={{ borderBottom: "1px solid var(--border-hairline)" }}
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedSteps((prev) => ({ ...prev, [stepKey]: !prev[stepKey] }))
-                            }
-                            style={{
-                              width: "100%",
-                              border: "none",
-                              background: "transparent",
-                              padding: "6px 10px",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 6,
-                              cursor: "pointer",
-                              fontSize: 11.5,
-                              color:
-                                step.status === "cancelled"
-                                  ? "var(--text-muted)"
-                                  : "var(--text-primary)",
-                              textAlign: "left",
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                minWidth: 0,
-                                flex: 1,
-                                overflow: "hidden",
-                              }}
-                            >
-                              <SubagentStepIcon category={step.category} />
-                              <span style={{ fontWeight: 500, flexShrink: 0, whiteSpace: "nowrap" }}>
-                                {cleanToolDisplayPath(step.label)}
-                              </span>
-                              {cleanDetail && (
-                                <span
-                                  className="mono"
-                                  title={step.detail}
-                                  style={{
-                                    fontSize: 10.5,
-                                    color: "var(--text-muted)",
-                                    flex: 1,
-                                    minWidth: 0,
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {cleanDetail}
-                                </span>
-                              )}
-                            </span>
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 5,
-                                flexShrink: 0,
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {step.durationMs !== undefined && step.durationMs > 0 && (
-                                <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                                  {formatDurationHuman(step.durationMs)}
-                                </span>
-                              )}
-                              {step.status === "running" && <span className="status-dot running" />}
-                              {isRecoveredStepError ? (
-                                <span className="ui-badge ui-badge-warn">已恢复</span>
-                              ) : isStepError ? (
-                                <span className="ui-badge ui-badge-danger">error</span>
-                              ) : null}
-                              {stepOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                            </span>
-                          </button>
-                          {stepOpen && (
-                            <div
-                              style={{
-                                padding: "0 10px 8px",
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: 6,
-                              }}
-                            >
-                              {formattedInput && (
-                                <pre
-                                  className="mono"
-                                  style={{
-                                    margin: 0,
-                                    padding: 6,
-                                    borderRadius: 6,
-                                    background: "var(--bg-code)",
-                                    fontSize: 11,
-                                    overflowX: "auto",
-                                    maxHeight: 160,
-                                    whiteSpace: "pre-wrap",
-                                    wordBreak: "break-word",
-                                  }}
-                                >
-                                  {formattedInput.length > 2500
-                                    ? `${formattedInput.slice(0, 2500)}\n…(已截断)`
-                                    : formattedInput}
-                                </pre>
-                              )}
-                              {formattedOutput && (
-                                <pre
-                                  className="mono"
-                                  style={{
-                                    margin: 0,
-                                    padding: 6,
-                                    borderRadius: 6,
-                                    background: isRecoveredStepError
-                                      ? "var(--status-warn-bg)"
-                                      : isStepError
-                                        ? "var(--status-danger-bg)"
-                                        : "var(--bg-code)",
-                                    color: isRecoveredStepError
-                                      ? "var(--status-warn)"
-                                      : isStepError
-                                        ? "var(--status-danger)"
-                                        : "var(--text-primary)",
-                                    fontSize: 11,
-                                    overflowX: "auto",
-                                    maxHeight: 180,
-                                    whiteSpace: "pre-wrap",
-                                    wordBreak: "break-word",
-                                  }}
-                                >
-                                  {formattedOutput.length > 2500
-                                    ? `${formattedOutput.slice(0, 2500)}\n…(已截断)`
-                                    : formattedOutput}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
+                  <span>查看轨迹与汇报</span>
+                  <ArrowUpRight size={12} style={{ flexShrink: 0 }} />
                 </div>
-              )}
-            </div>
-          );
-        })}
+              </button>
+            );
+          })}
+        </div>
       </div>
-    </div>
+
+      {selectedMetric && (
+        <SubagentDetailDrawer
+          lane={selectedMetric.lane}
+          cleanRole={selectedMetric.cleanRole}
+          sessionId={sessionId}
+          hubUrl={hubUrl}
+          theme={theme}
+          onClose={() => setSelectedLaneId(null)}
+          onOpenFile={onOpenFile}
+          onOpenWebPreview={onOpenWebPreview}
+          linkContext={linkContext}
+        />
+      )}
+    </>
   );
 }

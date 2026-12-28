@@ -5,31 +5,98 @@ import UserNotifications
 import UIKit
 #endif
 
+// MARK: - Local Bark Push Form State
+
+private struct BarkPushFormState {
+    var endpoint: String = ""
+    var deviceKey: String = ""
+    var encryptionKey: String = ""
+    var hasServerEncryptionKey: Bool = false
+    var clearEncryptionKeyRequested: Bool = false
+    var hasServerDeviceKey: Bool = false
+    var serverDeviceKeyHint: String? = nil
+    var configured: Bool = false
+    var enabled: Bool = true
+    var events: Set<MobilePushEventKind> = Set(MobilePushEventKind.allCases)
+    var statusText: String? = nil
+    var statusIsError: Bool = false
+    var parseFeedbackText: String? = nil
+    var parseFeedbackIsWarning: Bool = false
+    var isSaving: Bool = false
+    var quietHoursEnabled: Bool = false
+    var quietStartTime: Date = BarkPushFormState.makeTimeDate(hour: 23, minute: 0)
+    var quietEndTime: Date = BarkPushFormState.makeTimeDate(hour: 8, minute: 0)
+    var quietBypassHardL2: Bool = true
+
+    var effectiveHasEncryptionKey: Bool {
+        let hasDraft = !encryptionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasDraft || (hasServerEncryptionKey && !clearEncryptionKeyRequested)
+    }
+
+    mutating func reset() {
+        self = BarkPushFormState()
+    }
+
+    func currentQuietHours() -> MobileQuietHours {
+        let startComps = Calendar.current.dateComponents([.hour, .minute], from: quietStartTime)
+        let endComps = Calendar.current.dateComponents([.hour, .minute], from: quietEndTime)
+        return MobileQuietHours(
+            enabled: quietHoursEnabled,
+            startHour: startComps.hour ?? 23,
+            startMinute: startComps.minute ?? 0,
+            endHour: endComps.hour ?? 8,
+            endMinute: endComps.minute ?? 0,
+            timezone: TimeZone.current.identifier,
+            bypassHardL2: quietBypassHardL2
+        )
+    }
+
+    static func makeTimeDate(hour: Int, minute: Int) -> Date {
+        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        comps.hour = hour
+        comps.minute = minute
+        return Calendar.current.date(from: comps) ?? Date()
+    }
+}
+
+@MainActor
+private func dismissActiveKeyboard() {
+    #if canImport(UIKit)
+    UIApplication.shared.sendAction(
+        #selector(UIResponder.resignFirstResponder),
+        to: nil,
+        from: nil,
+        for: nil
+    )
+    #endif
+}
+
+// MARK: - Main Settings Sheet
+
 struct SettingsSheetView: View {
     @Bindable var store: MultiHubStore
     var notificationManager: MobileNotificationManager? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var showQRScanner = false
-    @State private var barkEndpoint: String = ""
-    @State private var barkDeviceKey: String = ""
-    @State private var barkEncryptionKeyB64: String = ""
-    @State private var revealBarkEncKey = false
-    @State private var copiedBarkEncKey = false
-    @State private var pushConfigured: Bool = false
-    @State private var pushEnabled: Bool = true
-    @State private var pushEvents: Set<MobilePushEventKind> = Set(MobilePushEventKind.allCases)
-    @State private var pushStatusText: String? = nil
-    @State private var isSavingPush = false
+    @State private var pushForm = BarkPushFormState()
 
-    @State private var quietHoursEnabled: Bool = false
-    @State private var quietStartTime: Date = SettingsSheetView.makeTimeDate(hour: 23, minute: 0)
-    @State private var quietEndTime: Date = SettingsSheetView.makeTimeDate(hour: 8, minute: 0)
-    @State private var quietBypassHardL2: Bool = true
-
+    // Hub management dialogs
+    @State private var renameHubTarget: HubProfile? = nil
+    @State private var renameHubDraft: String = ""
+    @State private var editUrlsHub: HubProfile? = nil
     @State private var confirmClearCacheHub: HubProfile? = nil
     @State private var confirmRemoveHub: HubProfile? = nil
+
+    // Paired device actions
+    @State private var renameDeviceTarget: ClientDeviceRecord? = nil
+    @State private var renameDeviceDraft: String = ""
+    @State private var confirmRotateTokenDevice: ClientDeviceRecord? = nil
+    @State private var isRotatingToken = false
+    @State private var deviceActionNotice: String? = nil
+    @State private var deviceActionIsError = false
     @State private var confirmRevokeDevice: ClientDeviceRecord? = nil
+
     @State private var copiedDiagnostics = false
 
     private let ttlOptions = [1, 3, 7, 14, 30]
@@ -61,38 +128,7 @@ struct SettingsSheetView: View {
                 // 2. Multi-Hub Management & QR Pairing
                 Section(L10n.t("Paired Hubs", "已配对的 Hub")) {
                     ForEach(store.hubs) { hub in
-                        HStack(spacing: 10) {
-                            PrismFacetMark(size: 28, showTileBackground: true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(hub.name)
-                                    .font(.subheadline.weight(.semibold))
-                                HStack(spacing: 6) {
-                                    Text(hub.profileName)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                    Text("·")
-                                        .foregroundStyle(NousTheme.inkTertiary)
-                                    Text(L10n.networkBoundary(hub.networkBoundary))
-                                        .font(.caption2)
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                }
-                            }
-                            Spacer()
-                            if hub.id == store.activeHub?.id {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(NousTheme.ok)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            Haptics.selection()
-                            Task { await store.switchHub(to: hub.id) }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(L10n.t("Remove", "移除"), role: .destructive) {
-                                confirmRemoveHub = hub
-                            }
-                        }
+                        pairedHubRow(hub)
                     }
 
                     Button {
@@ -107,7 +143,7 @@ struct SettingsSheetView: View {
 
                 // 3. Per-Hub Storage Policy, Cache TTL & Clear Cache
                 if let hub = store.activeHub {
-                    Section(L10n.t("Local Storage (\(hub.name))", "本地存储 (\(hub.name))")) {
+                    Section(L10n.t("Local Storage (\(hub.cleanDisplayName))", "本地存储 (\(hub.cleanDisplayName))")) {
                         Picker(L10n.t("Cache Mode", "缓存模式"), selection: Binding(
                             get: { hub.storagePolicy },
                             set: { nextPolicy in
@@ -143,7 +179,7 @@ struct SettingsSheetView: View {
                         .tint(NousTheme.danger)
                     }
 
-                    // 4. Local Alerts & Background Push Notifications (Self-Hosted Bark + AES-256-CBC)
+                    // 4. Local Alerts & Background Push Notifications (Pushed Sub-View)
                     Section(L10n.t("Alerts & Push Notifications", "提醒与消息推送")) {
                         if let nm = notificationManager {
                             HStack(spacing: 10) {
@@ -184,201 +220,34 @@ struct SettingsSheetView: View {
                             .padding(.vertical, 2)
                         }
 
-                        // Background Push Status Indicator
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(pushConfigured && pushEnabled ? NousTheme.ok : NousTheme.warn)
-                                .frame(width: 8, height: 8)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(L10n.t("Background Push (Self-Hosted Bark)", "后台离线推送（自托管 Bark）"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                Text(
-                                    pushConfigured
-                                        ? L10n.t("Configured for closed-app delivery", "已配置，应用退出后仍可接收推送")
-                                        : L10n.t("Not configured · Paste your full Bark URL below to auto-fill", "未配置 · 粘贴完整 Bark 链接即可自动拆分地址与 Key")
-                                )
-                                .font(.caption2)
-                                .foregroundStyle(NousTheme.inkSecondary)
+                        NavigationLink {
+                            BarkPushSettingsView(
+                                store: store,
+                                hub: hub,
+                                form: $pushForm,
+                                onSave: { await savePush() },
+                                onTest: { await sendTestPush() }
+                            )
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: pushForm.configured && pushForm.enabled ? "paperplane.circle.fill" : "paperplane.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(pushStatusColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(L10n.t("Background Push (Self-Hosted Bark)", "后台离线推送（自托管 Bark）"))
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(NousTheme.inkPrimary)
+                                    Text(barkRowSubtitle)
+                                        .font(.caption2)
+                                        .foregroundStyle(NousTheme.inkSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                barkStatusPill
                             }
-                            Spacer()
+                            .padding(.vertical, 2)
                         }
                         .accessibilityIdentifier("settings-bark-status-row")
-
-                        Toggle(L10n.t("Enable Background Push", "启用后台推送"), isOn: $pushEnabled)
-
-                        HStack(spacing: 8) {
-                            TextField("https://bark.example.org/<deviceKey>", text: $barkEndpoint)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .onChange(of: barkEndpoint) { _, newValue in
-                                    applyBarkUrlAutoSplit(from: newValue)
-                                }
-                                .accessibilityIdentifier("settings-bark-endpoint-field")
-
-                            PasteButton(payloadType: String.self) { items in
-                                if let pasted = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !pasted.isEmpty {
-                                    Haptics.light()
-                                    if let parsed = BarkUrlParser.parse(pasted) {
-                                        barkEndpoint = parsed.endpointUrl
-                                        barkDeviceKey = parsed.deviceKey
-                                        pushStatusText = L10n.t("Auto-filled Bark server & device key", "已自动识别 Bark 服务器地址与设备 Key")
-                                    } else {
-                                        barkEndpoint = pasted
-                                    }
-                                }
-                            }
-                            .labelStyle(.iconOnly)
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.mini)
-                            .accessibilityIdentifier("settings-bark-paste-url-button")
-                        }
-                        SecureField(L10n.t("Bark Device Key", "Bark 设备 Key"), text: $barkDeviceKey)
-                            .accessibilityIdentifier("settings-bark-device-key-field")
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                if revealBarkEncKey {
-                                    TextField(L10n.t("AES-256-CBC Key (Base64)", "AES-256-CBC 密钥 (Base64)"), text: $barkEncryptionKeyB64)
-                                        .font(.caption.monospaced())
-                                        .textInputAutocapitalization(.never)
-                                        .autocorrectionDisabled()
-                                } else {
-                                    SecureField(L10n.t("Optional AES-256-CBC Key (Base64)", "可选 AES-256-CBC 加密密钥 (Base64)"), text: $barkEncryptionKeyB64)
-                                        .font(.caption.monospaced())
-                                }
-
-                                Button {
-                                    revealBarkEncKey.toggle()
-                                } label: {
-                                    Image(systemName: revealBarkEncKey ? "eye.slash" : "eye")
-                                        .foregroundStyle(NousTheme.inkSecondary)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(L10n.t("Reveal encryption key", "显示或隐藏密钥"))
-                                .accessibilityIdentifier("settings-reveal-bark-key-button")
-                            }
-
-                            HStack(spacing: 8) {
-                                Button {
-                                    Haptics.light()
-                                    barkEncryptionKeyB64 = BarkCrypto.generateRandomKeyBase64()
-                                    revealBarkEncKey = true
-                                } label: {
-                                    Label(L10n.t("Generate Key", "生成随机密钥"), systemImage: "key.fill")
-                                        .font(.caption.weight(.medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                                .accessibilityIdentifier("settings-generate-bark-key-button")
-
-                                if !barkEncryptionKeyB64.isEmpty {
-                                    Button {
-                                        Haptics.success()
-                                        #if canImport(UIKit)
-                                        UIPasteboard.general.string = barkEncryptionKeyB64
-                                        #endif
-                                        copiedBarkEncKey = true
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { copiedBarkEncKey = false }
-                                    } label: {
-                                        Label(
-                                            copiedBarkEncKey ? L10n.t("Copied!", "已复制") : L10n.t("Copy Key", "复制密钥"),
-                                            systemImage: copiedBarkEncKey ? "checkmark" : "doc.on.doc"
-                                        )
-                                        .font(.caption.weight(.semibold))
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(copiedBarkEncKey ? NousTheme.okButtonBg : NousTheme.primaryButtonBg)
-                                    .controlSize(.mini)
-                                    .accessibilityIdentifier("settings-copy-bark-key-button")
-                                }
-                            }
-                        }
-
-                        ForEach(MobilePushEventKind.allCases) { kind in
-                            Toggle(L10n.pushEvent(kind), isOn: Binding(
-                                get: { pushEvents.contains(kind) },
-                                set: { enabled in
-                                    if enabled { pushEvents.insert(kind) }
-                                    else { pushEvents.remove(kind) }
-                                }
-                            ))
-                        }
-
-                        // Quiet Hours (Do Not Disturb) sub-section
-                        VStack(alignment: .leading, spacing: 8) {
-                            Toggle(isOn: $quietHoursEnabled) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "moon.zzz.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(quietHoursEnabled ? NousTheme.delegation : NousTheme.inkTertiary)
-                                    Text(L10n.t("Quiet Hours (DND)", "免打扰时段"))
-                                        .font(.subheadline.weight(.medium))
-                                }
-                            }
-                            .accessibilityIdentifier("settings-quiet-hours-toggle")
-
-                            if quietHoursEnabled {
-                                DatePicker(
-                                    L10n.t("Start Time", "开始时间"),
-                                    selection: $quietStartTime,
-                                    displayedComponents: .hourAndMinute
-                                )
-                                .font(.subheadline)
-                                .accessibilityIdentifier("settings-quiet-hours-start")
-
-                                DatePicker(
-                                    L10n.t("End Time", "结束时间"),
-                                    selection: $quietEndTime,
-                                    displayedComponents: .hourAndMinute
-                                )
-                                .font(.subheadline)
-                                .accessibilityIdentifier("settings-quiet-hours-end")
-
-                                Toggle(
-                                    L10n.t("Allow Hard L2 Approvals to Bypass DND", "高危 L2 审批允许穿透免打扰"),
-                                    isOn: $quietBypassHardL2
-                                )
-                                .font(.footnote)
-                                .accessibilityIdentifier("settings-quiet-hours-bypass-l2")
-
-                                Text(L10n.t(
-                                    "Window: \(currentQuietHours().formattedWindow) (\(TimeZone.current.identifier))",
-                                    "生效时段：\(currentQuietHours().formattedWindow)（\(TimeZone.current.identifier)）"
-                                ))
-                                .font(.caption2)
-                                .foregroundStyle(NousTheme.inkTertiary)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("settings-quiet-hours-section")
-
-                        HStack {
-                            Button(L10n.t("Save Push Config", "保存推送配置")) {
-                                Haptics.medium()
-                                Task { await savePush() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(NousTheme.primaryButtonBg)
-                            .disabled(isSavingPush || barkEndpoint.trimmingCharacters(in: .whitespaces).isEmpty)
-
-                            Spacer()
-
-                            Button(L10n.t("Test Push", "发送测试推送")) {
-                                Haptics.light()
-                                Task { await sendTestPush() }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(isSavingPush)
-                        }
-
-                        if let status = pushStatusText {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(NousTheme.inkSecondary)
-                        }
                     }
                 }
 
@@ -390,86 +259,17 @@ struct SettingsSheetView: View {
 
                 // 6. Paired Devices on Active Hub
                 if !store.pairedDevices.isEmpty {
-                    Section(L10n.t("Paired Devices (\(store.pairedDevices.count))", "此 Hub 已配对设备 (\(store.pairedDevices.count))")) {
+                    Section {
                         ForEach(store.pairedDevices) { dev in
-                            let isThisDevice = dev.deviceId == store.activeHub?.deviceId
-                            let isRevoked = dev.status.lowercased() == "revoked"
-                            HStack(spacing: 10) {
-                                Image(systemName: devicePlatformIcon(dev.platform))
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(isRevoked ? NousTheme.inkTertiary : (isThisDevice ? NousTheme.accent : NousTheme.inkSecondary))
-                                    .frame(width: 24)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(dev.label)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(isRevoked ? NousTheme.inkSecondary : NousTheme.inkPrimary)
-                                            .lineLimit(1)
-
-                                        if isThisDevice {
-                                            Text(L10n.t("This Device", "本机"))
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(NousTheme.accent)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(NousTheme.accentSoft, in: Capsule())
-                                        }
-
-                                        if isRevoked {
-                                            Text(L10n.t("Revoked", "已吊销"))
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(NousTheme.danger)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(NousTheme.danger.opacity(0.13), in: Capsule())
-                                        }
-                                    }
-
-                                    HStack(spacing: 6) {
-                                        Text("\(dev.fingerprint.prefix(12))…")
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(NousTheme.inkTertiary)
-                                        if let lastSeen = dev.lastSeenAt, lastSeen > 0 {
-                                            Text("·")
-                                                .foregroundStyle(NousTheme.inkTertiary)
-                                            Text(L10n.relativeTime(fromMs: lastSeen))
-                                                .font(.caption2)
-                                                .foregroundStyle(NousTheme.inkTertiary)
-                                        }
-                                    }
-                                }
-
-                                Spacer(minLength: 4)
-
-                                if currentDeviceHasAdminScope && !isThisDevice && !isRevoked {
-                                    Button(role: .destructive) {
-                                        Haptics.warning()
-                                        confirmRevokeDevice = dev
-                                    } label: {
-                                        Text(L10n.t("Revoke", "吊销"))
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(NousTheme.danger)
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 4)
-                                            .background(NousTheme.danger.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityIdentifier("settings-revoke-device-\(dev.deviceId)")
-                                }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if currentDeviceHasAdminScope && !isThisDevice && !isRevoked {
-                                    Button(role: .destructive) {
-                                        Haptics.warning()
-                                        confirmRevokeDevice = dev
-                                    } label: {
-                                        Label(L10n.t("Revoke", "吊销"), systemImage: "xmark.shield")
-                                    }
-                                }
-                            }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("settings-device-row-\(dev.deviceId)")
+                            pairedDeviceRow(dev)
+                        }
+                    } header: {
+                        Text(L10n.t("Paired Devices (\(store.pairedDevices.count))", "此 Hub 已配对设备 (\(store.pairedDevices.count))"))
+                    } footer: {
+                        if let notice = deviceActionNotice {
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundStyle(deviceActionIsError ? NousTheme.danger : NousTheme.ok)
                         }
                     }
                 }
@@ -484,11 +284,17 @@ struct SettingsSheetView: View {
                             Text(endpoint)
                                 .font(.caption.monospaced())
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
                     if let hub = store.activeHub {
                         LabeledContent(L10n.t("Boundary", "网络边界"), value: L10n.networkBoundary(hub.networkBoundary))
-                        LabeledContent(L10n.t("Device ID", "设备 ID"), value: hub.deviceId)
+                        LabeledContent(L10n.t("Device ID", "设备 ID")) {
+                            Text(hub.deviceId)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                         LabeledContent(L10n.t("Sync Seq", "同步游标"), value: "\(store.snapshot.latestSyncSeq)")
                     }
                     if let err = store.lastErrorMessage {
@@ -516,7 +322,10 @@ struct SettingsSheetView: View {
                             UIPasteboard.general.string = diagnosticsSummaryText()
                             #endif
                             copiedDiagnostics = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedDiagnostics = false }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copiedDiagnostics = false
+                            }
                         } label: {
                             Label(
                                 copiedDiagnostics ? L10n.t("Copied", "已复制") : L10n.t("Copy Diagnostics", "复制诊断信息"),
@@ -528,15 +337,134 @@ struct SettingsSheetView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(NousTheme.surface)
             .navigationTitle(L10n.t("Settings", "设置"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.t("Done", "完成")) { dismiss() }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(L10n.t("Done", "完成")) {
+                        dismissActiveKeyboard()
+                    }
+                }
             }
             .sheet(isPresented: $showQRScanner) {
                 QRScannerSheetView(store: store)
+            }
+            .sheet(item: $editUrlsHub) { hub in
+                EditDirectUrlsSheetView(hub: hub) { updatedUrls in
+                    await store.updateDirectUrls(updatedUrls, for: hub.id)
+                }
+            }
+            .alert(
+                L10n.t("Rename Hub", "重命名 Hub"),
+                isPresented: Binding(
+                    get: { renameHubTarget != nil },
+                    set: { if !$0 { renameHubTarget = nil } }
+                )
+            ) {
+                TextField(L10n.t("Hub Name", "Hub 名称"), text: $renameHubDraft)
+                    .autocorrectionDisabled()
+                Button(L10n.t("Cancel", "取消"), role: .cancel) {
+                    renameHubTarget = nil
+                }
+                Button(L10n.t("Save", "保存")) {
+                    if let hub = renameHubTarget {
+                        let trimmed = renameHubDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            Haptics.success()
+                            store.renameHub(hub.id, to: trimmed)
+                        }
+                    }
+                    renameHubTarget = nil
+                }
+            } message: {
+                Text(L10n.t(
+                    "Choose a friendly display name for this Hub on this device.",
+                    "为本设备上的此 Hub 设置一个易识别的名称。"
+                ))
+            }
+            .alert(
+                L10n.t("Rename This Device", "重命名本机"),
+                isPresented: Binding(
+                    get: { renameDeviceTarget != nil },
+                    set: { if !$0 { renameDeviceTarget = nil } }
+                )
+            ) {
+                TextField(L10n.t("Device Label", "设备名称"), text: $renameDeviceDraft)
+                    .autocorrectionDisabled()
+                Button(L10n.t("Cancel", "取消"), role: .cancel) {
+                    renameDeviceTarget = nil
+                }
+                Button(L10n.t("Save", "保存")) {
+                    if let dev = renameDeviceTarget {
+                        let trimmed = renameDeviceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            Task {
+                                await store.updateDeviceLabel(deviceId: dev.deviceId, label: trimmed)
+                                if let err = store.lastErrorMessage {
+                                    Haptics.error()
+                                    deviceActionIsError = true
+                                    deviceActionNotice = err
+                                } else {
+                                    Haptics.success()
+                                    deviceActionIsError = false
+                                    deviceActionNotice = L10n.t("Device renamed to \"\(trimmed)\"", "设备已重命名为“\(trimmed)”")
+                                }
+                            }
+                        }
+                    }
+                    renameDeviceTarget = nil
+                }
+            } message: {
+                Text(L10n.t(
+                    "Update how this iOS device appears in your Hub's paired devices list.",
+                    "更新此 iOS 设备在 Hub 已配对设备列表中的显示名称。"
+                ))
+            }
+            .alert(
+                L10n.t("Rotate Device Token?", "轮换设备令牌？"),
+                isPresented: Binding(
+                    get: { confirmRotateTokenDevice != nil },
+                    set: { if !$0 { confirmRotateTokenDevice = nil } }
+                )
+            ) {
+                Button(L10n.t("Cancel", "取消"), role: .cancel) {
+                    confirmRotateTokenDevice = nil
+                }
+                Button(L10n.t("Rotate Token", "确认轮换"), role: .destructive) {
+                    if let dev = confirmRotateTokenDevice, !isRotatingToken {
+                        isRotatingToken = true
+                        Task {
+                            defer { isRotatingToken = false }
+                            let ok = await store.rotateDeviceToken(deviceId: dev.deviceId)
+                            if ok {
+                                Haptics.success()
+                                deviceActionIsError = false
+                                deviceActionNotice = L10n.t(
+                                    "Device token rotated and reconnected securely.",
+                                    "设备令牌已轮换，并已使用新令牌重新连接。"
+                                )
+                            } else {
+                                Haptics.error()
+                                deviceActionIsError = true
+                                deviceActionNotice = store.lastErrorMessage
+                                    ?? L10n.t("Failed to rotate device token.", "设备令牌轮换失败。")
+                            }
+                        }
+                    }
+                    confirmRotateTokenDevice = nil
+                }
+            } message: {
+                Text(L10n.t(
+                    "Your current device token will be invalidated immediately and replaced with a newly minted token in Keychain. Active connections will briefly reconnect.",
+                    "当前设备令牌将立即失效，并在钥匙串中替换为新签发的令牌。当前连接会短暂重连。"
+                ))
             }
             .alert(
                 L10n.t("Clear Local Cache?", "清空本地缓存？"),
@@ -603,13 +531,299 @@ struct SettingsSheetView: View {
                     ))
                 }
             }
-            .task {
+            .task(id: store.activeHubId) {
+                pushForm.reset()
+                deviceActionNotice = nil
+                deviceActionIsError = false
                 await notificationManager?.refreshAuthorizationStatus()
                 await loadExistingPushConfig()
                 await store.refreshAuxiliaryData()
             }
         }
     }
+
+    // MARK: - Subviews
+
+    @ViewBuilder
+    private func pairedHubRow(_ hub: HubProfile) -> some View {
+        let isActive = hub.id == store.activeHub?.id
+        HStack(spacing: 10) {
+            Button {
+                Haptics.selection()
+                if !isActive {
+                    Task { await store.switchHub(to: hub.id) }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    PrismFacetMark(size: 28, showTileBackground: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hub.cleanDisplayName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text(hub.profileName)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkSecondary)
+                            Text("·")
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            Text(L10n.networkBoundary(hub.networkBoundary))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(NousTheme.ok)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    renameHubDraft = hub.cleanDisplayName
+                    renameHubTarget = hub
+                } label: {
+                    Label(L10n.t("Rename Hub", "重命名 Hub"), systemImage: "pencil")
+                }
+
+                Button {
+                    editUrlsHub = hub
+                } label: {
+                    Label(L10n.t("Edit Direct URLs", "编辑直连地址"), systemImage: "link")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    confirmRemoveHub = hub
+                } label: {
+                    Label(L10n.t("Remove Hub", "移除 Hub"), systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(L10n.t("Manage \(hub.cleanDisplayName)", "管理 \(hub.cleanDisplayName)"))
+            .accessibilityIdentifier("settings-hub-menu-\(hub.id)")
+        }
+        .contextMenu {
+            Button {
+                renameHubDraft = hub.cleanDisplayName
+                renameHubTarget = hub
+            } label: {
+                Label(L10n.t("Rename Hub", "重命名 Hub"), systemImage: "pencil")
+            }
+
+            Button {
+                editUrlsHub = hub
+            } label: {
+                Label(L10n.t("Edit Direct URLs", "编辑直连地址"), systemImage: "link")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                confirmRemoveHub = hub
+            } label: {
+                Label(L10n.t("Remove Hub", "移除 Hub"), systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(L10n.t("Remove", "移除"), role: .destructive) {
+                confirmRemoveHub = hub
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pairedDeviceRow(_ dev: ClientDeviceRecord) -> some View {
+        let isThisDevice = dev.deviceId == store.activeHub?.deviceId
+        let isRevoked = dev.status.lowercased() == "revoked"
+        HStack(spacing: 10) {
+            Image(systemName: devicePlatformIcon(dev.platform))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isRevoked ? NousTheme.inkTertiary : (isThisDevice ? NousTheme.accent : NousTheme.inkSecondary))
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(dev.label)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isRevoked ? NousTheme.inkSecondary : NousTheme.inkPrimary)
+                        .lineLimit(1)
+
+                    if isThisDevice {
+                        Text(L10n.t("This Device", "本机"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+
+                    if isRevoked {
+                        Text(L10n.t("Revoked", "已吊销"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.danger)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(NousTheme.danger.opacity(0.13), in: Capsule())
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Text("\(dev.fingerprint.prefix(12))…")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    if let lastSeen = dev.lastSeenAt, lastSeen > 0 {
+                        Text("·")
+                            .foregroundStyle(NousTheme.inkTertiary)
+                        Text(L10n.relativeTime(fromMs: lastSeen))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if isThisDevice && !isRevoked {
+                Menu {
+                    Button {
+                        renameDeviceDraft = dev.label
+                        renameDeviceTarget = dev
+                    } label: {
+                        Label(L10n.t("Rename This Device", "重命名本机"), systemImage: "pencil")
+                    }
+                    .accessibilityIdentifier("settings-rename-this-device-button")
+
+                    Button(role: .destructive) {
+                        Haptics.warning()
+                        confirmRotateTokenDevice = dev
+                    } label: {
+                        Label(L10n.t("Rotate Token", "轮换令牌"), systemImage: "key.radiowaves.forward")
+                    }
+                    .disabled(isRotatingToken)
+                    .accessibilityIdentifier("settings-rotate-device-token-button")
+                } label: {
+                    if isRotatingToken {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.body)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(L10n.t("Manage This Device", "管理本机"))
+                .accessibilityIdentifier("settings-own-device-actions-menu")
+            } else if currentDeviceHasAdminScope && !isThisDevice && !isRevoked {
+                Button(role: .destructive) {
+                    Haptics.warning()
+                    confirmRevokeDevice = dev
+                } label: {
+                    Text(L10n.t("Revoke", "吊销"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.danger)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(NousTheme.danger.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings-revoke-device-\(dev.deviceId)")
+            }
+        }
+        .contextMenu {
+            if isThisDevice && !isRevoked {
+                Button {
+                    renameDeviceDraft = dev.label
+                    renameDeviceTarget = dev
+                } label: {
+                    Label(L10n.t("Rename This Device", "重命名本机"), systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    Haptics.warning()
+                    confirmRotateTokenDevice = dev
+                } label: {
+                    Label(L10n.t("Rotate Token", "轮换令牌"), systemImage: "key.radiowaves.forward")
+                }
+                .disabled(isRotatingToken)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if currentDeviceHasAdminScope && !isThisDevice && !isRevoked {
+                Button(role: .destructive) {
+                    Haptics.warning()
+                    confirmRevokeDevice = dev
+                } label: {
+                    Label(L10n.t("Revoke", "吊销"), systemImage: "xmark.shield")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings-device-row-\(dev.deviceId)")
+    }
+
+    private var pushStatusColor: Color {
+        if pushForm.configured && pushForm.enabled {
+            return NousTheme.ok
+        }
+        if pushForm.configured && !pushForm.enabled {
+            return NousTheme.warn
+        }
+        return NousTheme.inkTertiary
+    }
+
+    private var barkStatusPillText: String {
+        if pushForm.configured && pushForm.enabled {
+            return pushForm.effectiveHasEncryptionKey
+                ? L10n.t("Enabled · E2EE", "已启用 · E2EE")
+                : L10n.t("Enabled", "已启用")
+        }
+        if pushForm.configured && !pushForm.enabled {
+            return L10n.t("Paused", "已暂停")
+        }
+        return L10n.t("Not Configured", "未配置")
+    }
+
+    private var barkStatusPill: some View {
+        let isEnabled = pushForm.configured && pushForm.enabled
+        let isPaused = pushForm.configured && !pushForm.enabled
+        let fg: Color = isEnabled ? NousTheme.ok : (isPaused ? NousTheme.warn : NousTheme.inkSecondary)
+        let bg: Color = isEnabled
+            ? NousTheme.ok.opacity(0.13)
+            : (isPaused ? NousTheme.warn.opacity(0.13) : NousTheme.surfaceSubtle)
+
+        return Text(barkStatusPillText)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(bg, in: Capsule())
+            .fixedSize()
+    }
+
+    private var barkRowSubtitle: String {
+        let ep = pushForm.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pushForm.configured, !ep.isEmpty {
+            return ep
+        }
+        return L10n.t("Closed-app push alerts via Bark", "应用退出后通过 Bark 接收离线推送")
+    }
+
+    // MARK: - Helpers & Push Actions
 
     private func diagnosticsSummaryText() -> String {
         var lines: [String] = [
@@ -620,7 +834,7 @@ struct SettingsSheetView: View {
             "SyncSeq: \(store.snapshot.latestSyncSeq)",
         ]
         if let hub = store.activeHub {
-            lines.append("Hub: \(hub.name) (\(hub.profileName))")
+            lines.append("Hub: \(hub.cleanDisplayName) (\(hub.profileName))")
             lines.append("Boundary: \(hub.networkBoundary.rawValue)")
             lines.append("Storage: \(hub.storagePolicy.rawValue) (TTL \(hub.cacheTtlDays)d)")
             lines.append("DeviceID: \(hub.deviceId)")
@@ -629,27 +843,6 @@ struct SettingsSheetView: View {
             lines.append("LastError: \(err)")
         }
         return lines.joined(separator: "\n")
-    }
-
-    private static func makeTimeDate(hour: Int, minute: Int) -> Date {
-        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
-        comps.hour = hour
-        comps.minute = minute
-        return Calendar.current.date(from: comps) ?? Date()
-    }
-
-    private func currentQuietHours() -> MobileQuietHours {
-        let startComps = Calendar.current.dateComponents([.hour, .minute], from: quietStartTime)
-        let endComps = Calendar.current.dateComponents([.hour, .minute], from: quietEndTime)
-        return MobileQuietHours(
-            enabled: quietHoursEnabled,
-            startHour: startComps.hour ?? 23,
-            startMinute: startComps.minute ?? 0,
-            endHour: endComps.hour ?? 8,
-            endMinute: endComps.minute ?? 0,
-            timezone: TimeZone.current.identifier,
-            bypassHardL2: quietBypassHardL2
-        )
     }
 
     private func devicePlatformIcon(_ platform: String) -> String {
@@ -674,36 +867,33 @@ struct SettingsSheetView: View {
         }
     }
 
-    private func applyBarkUrlAutoSplit(from raw: String) {
-        guard let parsed = BarkUrlParser.parse(raw), parsed.endpointUrl != raw else { return }
-        barkEndpoint = parsed.endpointUrl
-        if barkDeviceKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || barkDeviceKey != parsed.deviceKey {
-            barkDeviceKey = parsed.deviceKey
-        }
-        pushStatusText = L10n.t(
-            "Detected Bark URL — split server & device key automatically",
-            "已识别完整 Bark 链接，并自动拆分服务器地址与设备 Key"
-        )
-    }
-
     private func loadExistingPushConfig() async {
+        let targetHubId = store.activeHubId
         guard let res = try? await store.fetchPushChannel() else { return }
-        pushConfigured = res.configured && res.channel != nil
+        guard store.activeHubId == targetHubId else { return }
+
+        pushForm.configured = res.configured && res.channel != nil
         guard let ch = res.channel else {
-            pushStatusText = nil
+            pushForm.statusText = nil
+            pushForm.statusIsError = false
             return
         }
-        barkEndpoint = ch.endpointUrl ?? ""
-        pushEnabled = ch.enabled
-        pushEvents = Set(ch.events)
+        pushForm.endpoint = ch.endpointUrl ?? ""
+        pushForm.enabled = ch.enabled
+        pushForm.events = ch.events.isEmpty ? Set(MobilePushEventKind.allCases) : Set(ch.events)
+        pushForm.hasServerEncryptionKey = ch.hasEncryptionKey
+        pushForm.clearEncryptionKeyRequested = false
+        pushForm.hasServerDeviceKey = ch.hasDeviceKeyOrToken
+        pushForm.serverDeviceKeyHint = ch.deviceKeyHint
         if let qh = ch.quietHours {
-            quietHoursEnabled = qh.enabled
-            quietStartTime = Self.makeTimeDate(hour: qh.startHour, minute: qh.startMinute)
-            quietEndTime = Self.makeTimeDate(hour: qh.endHour, minute: qh.endMinute)
-            quietBypassHardL2 = qh.bypassHardL2
+            pushForm.quietHoursEnabled = qh.enabled
+            pushForm.quietStartTime = BarkPushFormState.makeTimeDate(hour: qh.startHour, minute: qh.startMinute)
+            pushForm.quietEndTime = BarkPushFormState.makeTimeDate(hour: qh.endHour, minute: qh.endMinute)
+            pushForm.quietBypassHardL2 = qh.bypassHardL2
         }
         if ch.hasDeviceKeyOrToken, let hint = ch.deviceKeyHint {
-            pushStatusText = L10n.t(
+            pushForm.statusIsError = false
+            pushForm.statusText = L10n.t(
                 "Configured (\(ch.provider.rawValue), key \(hint)\(ch.hasEncryptionKey ? ", AES-256-CBC E2EE" : ""))",
                 "已配置 (\(ch.provider.rawValue), 密钥 \(hint)\(ch.hasEncryptionKey ? ", AES-256-CBC 加密" : ""))"
             )
@@ -711,45 +901,820 @@ struct SettingsSheetView: View {
     }
 
     private func savePush() async {
-        isSavingPush = true
-        defer { isSavingPush = false }
-        applyBarkUrlAutoSplit(from: barkEndpoint)
+        pushForm.isSaving = true
+        defer { pushForm.isSaving = false }
+
+        // Parse full Bark URL or curl snippet on Save if not yet split
+        let rawEndpoint = pushForm.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = BarkUrlParser.parse(rawEndpoint), parsed.endpointUrl != rawEndpoint {
+            pushForm.endpoint = parsed.endpointUrl
+            if pushForm.deviceKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pushForm.deviceKey != parsed.deviceKey {
+                pushForm.deviceKey = parsed.deviceKey
+            }
+        }
+
+        let trimmedEndpoint = pushForm.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDeviceKey = pushForm.deviceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEncKey = pushForm.encryptionKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldClearEnc = pushForm.clearEncryptionKeyRequested && trimmedEncKey.isEmpty
+        let safeEvents = pushForm.events.isEmpty ? MobilePushEventKind.allCases : Array(pushForm.events)
+
         let config = DevicePushChannelConfig(
             provider: .bark,
-            endpointUrl: barkEndpoint.trimmingCharacters(in: .whitespacesAndNewlines),
-            deviceKeyOrToken: barkDeviceKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : barkDeviceKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            encryptionKeyB64: barkEncryptionKeyB64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : barkEncryptionKeyB64.trimmingCharacters(in: .whitespacesAndNewlines),
-            events: Array(pushEvents),
+            endpointUrl: trimmedEndpoint,
+            deviceKeyOrToken: trimmedDeviceKey.isEmpty ? nil : trimmedDeviceKey,
+            encryptionKeyB64: trimmedEncKey.isEmpty ? nil : trimmedEncKey,
+            clearEncryptionKey: shouldClearEnc ? true : nil,
+            events: safeEvents,
             deepLinkScheme: "nous",
-            enabled: pushEnabled,
-            quietHours: currentQuietHours()
+            enabled: pushForm.enabled,
+            quietHours: pushForm.currentQuietHours()
         )
         do {
             let summary = try await store.savePushChannel(config)
-            pushConfigured = true
+            pushForm.configured = true
+            pushForm.hasServerEncryptionKey = summary.hasEncryptionKey
+            pushForm.clearEncryptionKeyRequested = false
+            pushForm.hasServerDeviceKey = summary.hasDeviceKeyOrToken
+            pushForm.serverDeviceKeyHint = summary.deviceKeyHint
+
+            // Auto-save reusable Bark template in Keychain when a complete endpoint + device key was saved
+            if !trimmedEndpoint.isEmpty && !trimmedDeviceKey.isEmpty {
+                let templateEncKey: String? = if !trimmedEncKey.isEmpty {
+                    trimmedEncKey
+                } else if summary.hasEncryptionKey,
+                          store.savedBarkTemplate?.endpointUrl == trimmedEndpoint,
+                          store.savedBarkTemplate?.deviceKey == trimmedDeviceKey {
+                    store.savedBarkTemplate?.encryptionKey
+                } else {
+                    nil
+                }
+                store.saveBarkTemplate(
+                    SavedBarkTemplate(
+                        endpointUrl: trimmedEndpoint,
+                        deviceKey: trimmedDeviceKey,
+                        encryptionKey: templateEncKey
+                    )
+                )
+            }
+
             Haptics.success()
-            pushStatusText = L10n.t(
+            pushForm.statusIsError = false
+            pushForm.statusText = L10n.t(
                 "Saved (\(summary.provider.rawValue), \(summary.hasEncryptionKey ? "AES-256-CBC E2EE" : "plaintext"))",
                 "已保存 (\(summary.provider.rawValue), \(summary.hasEncryptionKey ? "AES-256-CBC 加密" : "明文"))"
             )
         } catch {
             Haptics.error()
-            pushStatusText = L10n.t("Save failed: \(error.localizedDescription)", "保存失败：\(error.localizedDescription)")
+            pushForm.statusIsError = true
+            pushForm.statusText = L10n.t("Save failed: \(error.localizedDescription)", "保存失败：\(error.localizedDescription)")
         }
     }
 
     private func sendTestPush() async {
-        isSavingPush = true
-        defer { isSavingPush = false }
+        pushForm.isSaving = true
+        defer { pushForm.isSaving = false }
         do {
             let res = try await store.testPushNotification()
-            if res.ok { Haptics.success() } else { Haptics.error() }
-            pushStatusText = res.ok
-                ? L10n.t("Test push sent (\(res.provider.rawValue), encrypted=\(res.encrypted == true))", "测试推送已发送 (\(res.provider.rawValue), 加密=\(res.encrypted == true))")
-                : L10n.t("Test push error: \(res.error ?? "unknown")", "测试推送失败：\(res.error ?? "未知错误")")
+            if res.ok {
+                Haptics.success()
+                pushForm.statusIsError = false
+                pushForm.statusText = L10n.t(
+                    "Test push sent (\(res.provider.rawValue), encrypted=\(res.encrypted == true))",
+                    "测试推送已发送 (\(res.provider.rawValue), 加密=\(res.encrypted == true))"
+                )
+            } else {
+                Haptics.error()
+                pushForm.statusIsError = true
+                pushForm.statusText = L10n.t(
+                    "Test push error: \(res.error ?? "unknown")",
+                    "测试推送失败：\(res.error ?? "未知错误")"
+                )
+            }
         } catch {
             Haptics.error()
-            pushStatusText = L10n.t("Test failed: \(error.localizedDescription)", "测试失败：\(error.localizedDescription)")
+            pushForm.statusIsError = true
+            pushForm.statusText = L10n.t("Test failed: \(error.localizedDescription)", "测试失败：\(error.localizedDescription)")
+        }
+    }
+}
+
+// MARK: - Pushed Background Push (Self-Hosted Bark) Configuration View
+
+private struct BarkPushSettingsView: View {
+    @Bindable var store: MultiHubStore
+    let hub: HubProfile
+    @Binding var form: BarkPushFormState
+    let onSave: @MainActor () async -> Void
+    let onTest: @MainActor () async -> Void
+
+    @State private var revealBarkEncKey = false
+    @State private var copiedBarkEncKey = false
+    @State private var encryptionExpanded = false
+    @State private var suppressNextEndpointParse = false
+
+    private enum Field: Hashable {
+        case endpoint
+        case deviceKey
+        case encryptionKey
+    }
+
+    @FocusState private var focusedField: Field?
+
+    private var needsNetworkBoundaryNote: Bool {
+        hub.networkBoundary == .intranetOnly || hub.networkBoundary == .localOnly
+    }
+
+    private var hasAnyEncryptionKey: Bool {
+        !form.encryptionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (form.hasServerEncryptionKey && !form.clearEncryptionKeyRequested)
+    }
+
+    var body: some View {
+        Form {
+            // Network Boundary Advisory for Intranet-Only / Local-Only Hubs
+            if needsNetworkBoundaryNote {
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(NousTheme.warn)
+                            .font(.subheadline)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(L10n.networkBoundary(hub.networkBoundary))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.warn)
+                            Text(networkBoundaryNoteText)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            // 1-Tap Saved Bark Template Banner
+            if let template = store.savedBarkTemplate {
+                Section(L10n.t("Saved Bark Template", "已保存的 Bark 模板")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.on.clipboard.fill")
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.accent)
+                            Text(template.endpointUrl)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(NousTheme.inkPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            if template.encryptionKey != nil {
+                                Text("E2EE")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(NousTheme.ok)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(NousTheme.ok.opacity(0.13), in: Capsule())
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                applySavedTemplate(template)
+                            } label: {
+                                Label(
+                                    L10n.t("Apply Saved Bark Template", "一键套用已保存的 Bark 模板"),
+                                    systemImage: "sparkles"
+                                )
+                                .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(NousTheme.primaryButtonBg)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("settings-apply-bark-template-button")
+
+                            Spacer()
+
+                            Button(role: .destructive) {
+                                Haptics.light()
+                                store.clearBarkTemplate()
+                            } label: {
+                                Text(L10n.t("Forget", "清除模板"))
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            // Master Toggle & Endpoint / Device Key
+            Section {
+                Toggle(L10n.t("Enable Background Push", "启用后台推送"), isOn: $form.enabled)
+
+                HStack(spacing: 8) {
+                    TextField("https://bark.example.org/<deviceKey>", text: $form.endpoint)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .submitLabel(.done)
+                        .focused($focusedField, equals: .endpoint)
+                        .onSubmit {
+                            parseBarkInput(form.endpoint, showFailureFeedback: false)
+                        }
+                        .onChange(of: form.endpoint) { oldValue, newValue in
+                            if suppressNextEndpointParse {
+                                suppressNextEndpointParse = false
+                                return
+                            }
+                            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                form.parseFeedbackText = nil
+                                form.parseFeedbackIsWarning = false
+                                return
+                            }
+                            // Only auto-parse paste-sized deltas; NEVER while typing char-by-char
+                            if newValue.count - oldValue.count >= 6 {
+                                parseBarkInput(newValue, showFailureFeedback: true)
+                            }
+                        }
+                        .accessibilityIdentifier("settings-bark-endpoint-field")
+
+                    PasteButton(payloadType: String.self) { items in
+                        guard let raw = items.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !raw.isEmpty else {
+                            return
+                        }
+                        Haptics.light()
+                        parseBarkInput(raw, showFailureFeedback: true, assignRawOnFailure: true)
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("settings-bark-paste-url-button")
+                }
+
+                if let feedback = form.parseFeedbackText {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: form.parseFeedbackIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(form.parseFeedbackIsWarning ? NousTheme.warn : NousTheme.ok)
+                            .padding(.top, 2)
+                        Text(feedback)
+                            .font(.caption2)
+                            .foregroundStyle(form.parseFeedbackIsWarning ? NousTheme.warn : NousTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                TextField(deviceKeyPlaceholder, text: $form.deviceKey)
+                    .font(.caption.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textContentType(.oneTimeCode)
+                    .privacySensitive()
+                    .focused($focusedField, equals: .deviceKey)
+                    .accessibilityIdentifier("settings-bark-device-key-field")
+            } header: {
+                Text(L10n.t("Bark Server Configuration", "Bark 服务器配置"))
+            } footer: {
+                Text(L10n.t(
+                    "Paste a full Bark URL or copied curl command to split the server URL and device key automatically.",
+                    "粘贴完整 Bark 推送链接或 curl 命令，将自动拆分服务器地址与设备 Key。"
+                ))
+            }
+
+            // Collapsible AES-256-CBC E2EE Encryption Section
+            Section {
+                DisclosureGroup(isExpanded: $encryptionExpanded) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            if revealBarkEncKey {
+                                TextField(encryptionPlaceholder, text: $form.encryptionKey)
+                                    .font(.caption.monospaced())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .textContentType(.oneTimeCode)
+                                    .privacySensitive()
+                                    .focused($focusedField, equals: .encryptionKey)
+                            } else {
+                                SecureField(encryptionPlaceholder, text: $form.encryptionKey)
+                                    .font(.caption.monospaced())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .textContentType(.oneTimeCode)
+                                    .privacySensitive()
+                                    .focused($focusedField, equals: .encryptionKey)
+                            }
+
+                            Button {
+                                revealBarkEncKey.toggle()
+                            } label: {
+                                Image(systemName: revealBarkEncKey ? "eye.slash" : "eye")
+                                    .foregroundStyle(NousTheme.inkSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.t("Reveal encryption key", "显示或隐藏密钥"))
+                            .accessibilityIdentifier("settings-reveal-bark-key-button")
+                        }
+                        .onChange(of: form.encryptionKey) { _, newValue in
+                            if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                form.clearEncryptionKeyRequested = false
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                Haptics.light()
+                                form.encryptionKey = BarkCrypto.generateRandomBarkAsciiKey32()
+                                form.clearEncryptionKeyRequested = false
+                                revealBarkEncKey = true
+                            } label: {
+                                Label(L10n.t("Generate Key", "生成随机密钥"), systemImage: "key.fill")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .accessibilityIdentifier("settings-generate-bark-key-button")
+
+                            if !form.encryptionKey.isEmpty {
+                                Button {
+                                    Haptics.success()
+                                    copyEncryptionKeySecurely(form.encryptionKey)
+                                } label: {
+                                    Label(
+                                        copiedBarkEncKey ? L10n.t("Copied!", "已复制") : L10n.t("Copy Key", "复制密钥"),
+                                        systemImage: copiedBarkEncKey ? "checkmark" : "doc.on.doc"
+                                    )
+                                    .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(copiedBarkEncKey ? NousTheme.okButtonBg : NousTheme.primaryButtonBg)
+                                .controlSize(.mini)
+                                .accessibilityIdentifier("settings-copy-bark-key-button")
+                            }
+
+                            Spacer(minLength: 0)
+                        }
+
+                        if hasAnyEncryptionKey {
+                            Button(role: .destructive) {
+                                Haptics.warning()
+                                form.encryptionKey = ""
+                                revealBarkEncKey = false
+                                if form.hasServerEncryptionKey {
+                                    form.clearEncryptionKeyRequested = true
+                                    form.statusIsError = false
+                                    form.statusText = L10n.t(
+                                        "Encryption key will be cleared when you save.",
+                                        "保存后将清除端到端加密密钥。"
+                                    )
+                                }
+                            } label: {
+                                Label(L10n.t("Clear Encryption Key", "清除加密密钥"), systemImage: "trash")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(NousTheme.danger)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(NousTheme.danger)
+                            .controlSize(.mini)
+                            .accessibilityIdentifier("settings-clear-bark-key-button")
+                        }
+
+                        if form.clearEncryptionKeyRequested {
+                            Text(L10n.t(
+                                "Pending removal on Save — future pushes will revert to plaintext.",
+                                "已标记移除——点击保存后将恢复为明文推送。"
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.warn)
+                        } else {
+                            Text(L10n.t(
+                                "32-char ASCII key compatible with Bark iOS (Settings → Push Encryption · AES-256-CBC). Copied keys stay local-only and expire after 2 minutes.",
+                                "32 位 ASCII 密钥，直接兼容 Bark iOS（设置 → 推送加密 · AES-256-CBC）。复制后仅限本机剪贴板，2 分钟后自动清除。"
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: form.effectiveHasEncryptionKey ? "lock.fill" : "lock.open")
+                            .foregroundStyle(form.effectiveHasEncryptionKey ? NousTheme.ok : NousTheme.inkSecondary)
+                            .font(.subheadline)
+                        Text(L10n.t("End-to-End Encryption (AES-256-CBC)", "端到端加密（AES-256-CBC）"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                        Spacer(minLength: 4)
+                        Text(
+                            form.effectiveHasEncryptionKey
+                                ? L10n.t("E2EE", "已加密")
+                                : L10n.t("Optional", "可选")
+                        )
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(form.effectiveHasEncryptionKey ? NousTheme.ok : NousTheme.inkTertiary)
+                    }
+                    .accessibilityIdentifier("settings-bark-encryption-disclosure")
+                }
+            }
+
+            // Event Triggers & Quiet Hours (hidden when Background Push is disabled)
+            if form.enabled {
+                Section {
+                    ForEach(MobilePushEventKind.allCases) { kind in
+                        let isSelected = form.events.contains(kind)
+                        let isLastSelected = isSelected && form.events.count <= 1
+                        Toggle(L10n.pushEvent(kind), isOn: Binding(
+                            get: { isSelected },
+                            set: { enabled in
+                                if enabled {
+                                    form.events.insert(kind)
+                                } else if form.events.count > 1 {
+                                    form.events.remove(kind)
+                                } else {
+                                    Haptics.warning()
+                                }
+                            }
+                        ))
+                        .disabled(isLastSelected)
+                    }
+                } header: {
+                    Text(L10n.t("Push Event Triggers", "推送事件触发"))
+                } footer: {
+                    Text(L10n.t(
+                        "At least one event must stay enabled. Toggle off Enable Background Push above to pause all pushes.",
+                        "至少保留一项推送事件；如需暂停所有推送，请关闭上方的「启用后台推送」开关。"
+                    ))
+                }
+
+                Section(L10n.t("Quiet Hours (DND)", "免打扰时段")) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(isOn: $form.quietHoursEnabled) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "moon.zzz.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(form.quietHoursEnabled ? NousTheme.delegation : NousTheme.inkTertiary)
+                                Text(L10n.t("Quiet Hours (DND)", "免打扰时段"))
+                                    .font(.subheadline.weight(.medium))
+                            }
+                        }
+                        .accessibilityIdentifier("settings-quiet-hours-toggle")
+
+                        if form.quietHoursEnabled {
+                            DatePicker(
+                                L10n.t("Start Time", "开始时间"),
+                                selection: $form.quietStartTime,
+                                displayedComponents: .hourAndMinute
+                            )
+                            .font(.subheadline)
+                            .accessibilityIdentifier("settings-quiet-hours-start")
+
+                            DatePicker(
+                                L10n.t("End Time", "结束时间"),
+                                selection: $form.quietEndTime,
+                                displayedComponents: .hourAndMinute
+                            )
+                            .font(.subheadline)
+                            .accessibilityIdentifier("settings-quiet-hours-end")
+
+                            Toggle(
+                                L10n.t("Allow Hard L2 Approvals to Bypass DND", "高危 L2 审批允许穿透免打扰"),
+                                isOn: $form.quietBypassHardL2
+                            )
+                            .font(.footnote)
+                            .accessibilityIdentifier("settings-quiet-hours-bypass-l2")
+
+                            Text(L10n.t(
+                                "Window: \(form.currentQuietHours().formattedWindow) (\(TimeZone.current.identifier))",
+                                "生效时段：\(form.currentQuietHours().formattedWindow)（\(TimeZone.current.identifier)）"
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings-quiet-hours-section")
+                }
+            }
+
+            // Save & Test Actions
+            Section {
+                HStack(spacing: 12) {
+                    Button {
+                        Haptics.medium()
+                        focusedField = nil
+                        Task { await onSave() }
+                    } label: {
+                        if form.isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(L10n.t("Save Push Config", "保存推送配置"))
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(NousTheme.primaryButtonBg)
+                    .disabled(form.isSaving || form.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("settings-save-push-button")
+
+                    Spacer()
+
+                    Button(L10n.t("Test Push", "发送测试推送")) {
+                        Haptics.light()
+                        focusedField = nil
+                        Task { await onTest() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(form.isSaving || !form.configured)
+                    .accessibilityIdentifier("settings-test-push-button")
+                }
+
+                if let status = form.statusText {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(form.statusIsError ? NousTheme.danger : NousTheme.inkSecondary)
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .scrollContentBackground(.hidden)
+        .background(NousTheme.surface)
+        .navigationTitle(L10n.t("Background Push", "后台离线推送"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: hub.id) { _, _ in
+            revealBarkEncKey = false
+            copiedBarkEncKey = false
+            encryptionExpanded = false
+            suppressNextEndpointParse = false
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button(L10n.t("Done", "完成")) {
+                    focusedField = nil
+                    dismissActiveKeyboard()
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var networkBoundaryNoteText: String {
+        switch hub.networkBoundary {
+        case .intranetOnly:
+            return L10n.t(
+                "This Hub is restricted to Intranet Only. Ensure your self-hosted Bark server is reachable from the Hub's internal network.",
+                "此 Hub 处于「仅限内网」模式，请确保自托管 Bark 服务器可从 Hub 所在内网直接访问。"
+            )
+        case .localOnly:
+            return L10n.t(
+                "This Hub is restricted to Local Only. Background pushes require the Bark server URL to be reachable from the Hub machine.",
+                "此 Hub 处于「仅限本机」模式，离线推送需要 Hub 本机能够访问所配置的 Bark 地址。"
+            )
+        default:
+            return ""
+        }
+    }
+
+    private var deviceKeyPlaceholder: String {
+        if form.hasServerDeviceKey, let hint = form.serverDeviceKeyHint {
+            return L10n.t("Saved (\(hint)) — enter new key to replace", "已保存 (\(hint)) — 输入新 Key 可替换")
+        }
+        return L10n.t("Bark Device Key", "Bark 设备 Key")
+    }
+
+    private var encryptionPlaceholder: String {
+        if form.hasServerEncryptionKey && !form.clearEncryptionKeyRequested {
+            return L10n.t("Key saved on Hub (leave blank to keep)", "Hub 已保存密钥（留空保持不变）")
+        }
+        return L10n.t("32-char Bark ASCII key or Base64", "32 位 Bark ASCII 密钥或 Base64")
+    }
+
+    private func setEndpointProgrammatically(_ value: String) {
+        if form.endpoint != value {
+            suppressNextEndpointParse = true
+            form.endpoint = value
+        }
+    }
+
+    private func parseBarkInput(
+        _ raw: String,
+        showFailureFeedback: Bool,
+        assignRawOnFailure: Bool = false
+    ) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            form.parseFeedbackText = nil
+            form.parseFeedbackIsWarning = false
+            return
+        }
+
+        if let parsed = BarkUrlParser.parse(trimmed) {
+            setEndpointProgrammatically(parsed.endpointUrl)
+            form.deviceKey = parsed.deviceKey
+            form.parseFeedbackIsWarning = false
+            form.parseFeedbackText = L10n.t(
+                "Auto-filled Bark server & device key.",
+                "已自动识别并拆分 Bark 服务器地址与设备 Key。"
+            )
+        } else {
+            if assignRawOnFailure {
+                setEndpointProgrammatically(trimmed)
+            }
+            if showFailureFeedback {
+                form.parseFeedbackIsWarning = true
+                form.parseFeedbackText = L10n.t(
+                    "Couldn't extract a Bark device key from pasted text. Paste a full https://host/<deviceKey> URL or curl command, or enter the Device Key below.",
+                    "未能从粘贴内容中自动识别设备 Key。请粘贴完整的 https://host/<deviceKey> 链接或 curl 命令，或直接在下方填写设备 Key。"
+                )
+            }
+        }
+    }
+
+    private func applySavedTemplate(_ template: SavedBarkTemplate) {
+        Haptics.success()
+        setEndpointProgrammatically(template.endpointUrl)
+        form.deviceKey = template.deviceKey
+        form.encryptionKey = template.encryptionKey ?? ""
+        form.clearEncryptionKeyRequested = false
+        form.enabled = true
+        form.parseFeedbackIsWarning = false
+        form.parseFeedbackText = L10n.t(
+            "Applied saved Bark template — tap Save Push Config to activate on \(hub.cleanDisplayName).",
+            "已套用 Bark 模板——点击「保存推送配置」即可在 \(hub.cleanDisplayName) 上启用。"
+        )
+    }
+
+    private func copyEncryptionKeySecurely(_ key: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: key]],
+            options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(120),
+            ]
+        )
+        #endif
+        copiedBarkEncKey = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            copiedBarkEncKey = false
+        }
+    }
+}
+
+// MARK: - Edit Hub Direct URLs Sheet
+
+private struct EditableDirectUrlRow: Identifiable {
+    let id = UUID()
+    var text: String
+}
+
+private struct EditDirectUrlsSheetView: View {
+    let hub: HubProfile
+    let onSave: @MainActor ([String]) async -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var rows: [EditableDirectUrlRow]
+    @State private var isSaving = false
+    @FocusState private var focusedRowId: UUID?
+
+    init(hub: HubProfile, onSave: @escaping @MainActor ([String]) async -> Void) {
+        self.hub = hub
+        self.onSave = onSave
+        let initial = hub.directUrls.isEmpty
+            ? [EditableDirectUrlRow(text: "")]
+            : hub.directUrls.map { EditableDirectUrlRow(text: $0) }
+        _rows = State(initialValue: initial)
+    }
+
+    private var cleanedValidUrls: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for row in rows {
+            let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let comps = URLComponents(string: trimmed),
+                  let scheme = comps.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = comps.host,
+                  !host.isEmpty else {
+                continue
+            }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private var hasInvalidNonEmptyRow: Bool {
+        rows.contains { row in
+            let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            guard let comps = URLComponents(string: trimmed),
+                  let scheme = comps.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = comps.host,
+                  !host.isEmpty else {
+                return true
+            }
+            return false
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ForEach($rows) { $row in
+                        HStack(spacing: 8) {
+                            TextField("http://192.168.1.10:8787", text: $row.text)
+                                .font(.caption.monospaced())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .textContentType(.URL)
+                                .focused($focusedRowId, equals: row.id)
+
+                            if rows.count > 1 {
+                                Button(role: .destructive) {
+                                    Haptics.light()
+                                    rows.removeAll(where: { $0.id == row.id })
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(NousTheme.danger)
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(L10n.t("Remove URL", "移除地址"))
+                            }
+                        }
+                    }
+
+                    Button {
+                        Haptics.light()
+                        let newRow = EditableDirectUrlRow(text: "")
+                        rows.append(newRow)
+                        focusedRowId = newRow.id
+                    } label: {
+                        Label(L10n.t("Add Direct URL", "添加直连地址"), systemImage: "plus.circle")
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                } header: {
+                    Text(L10n.t("Direct Endpoints (\(hub.cleanDisplayName))", "直连端点 (\(hub.cleanDisplayName))"))
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if hasInvalidNonEmptyRow {
+                            Text(L10n.t(
+                                "Each URL must start with http:// or https:// and include a valid host.",
+                                "每个地址必须以 http:// 或 https:// 开头并包含有效主机名。"
+                            ))
+                            .foregroundStyle(NousTheme.danger)
+                        }
+                        Text(L10n.t(
+                            "SmartRouter tries direct LAN/VPN URLs in order before falling back to E2EE Relay. Saving immediately reconnects if this Hub is active.",
+                            "SmartRouter 将按顺序尝试局域网 / VPN 直连地址，失败时回退到端到端中继。保存后若为当前 Hub 会立即重连。"
+                        ))
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(NousTheme.surface)
+            .navigationTitle(L10n.t("Edit Direct URLs", "编辑直连地址"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L10n.t("Cancel", "取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("Save", "保存")) {
+                        let urls = cleanedValidUrls
+                        guard !urls.isEmpty else { return }
+                        isSaving = true
+                        Task {
+                            await onSave(urls)
+                            isSaving = false
+                            Haptics.success()
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(isSaving || cleanedValidUrls.isEmpty || hasInvalidNonEmptyRow)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(L10n.t("Done", "完成")) {
+                        focusedRowId = nil
+                        dismissActiveKeyboard()
+                    }
+                }
+            }
         }
     }
 }

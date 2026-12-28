@@ -274,6 +274,8 @@ export interface HubServerOptions {
   allowInsecureDesktopCuaTransport?: boolean;
   /** Optional profile name for lifecycle status/reports (defaults to NOUS_PROFILE or "default"). */
   profileName?: string;
+  /** Optional friendly Hub display name shown in mobile pairing & bootstrap metadata. */
+  hubDisplayName?: string;
   /** Optional profile network boundary (`intranet_only` | `local_only` | `lan`). Defaults to `intranet_only` for `work` profile and `local_only` otherwise. */
   networkBoundary?: NetworkBoundary;
   /** Optional self-hosted E2EE blind relay configuration (`home`/non-work ONLY; throws `CLOUD_PORT_FORBIDDEN_BY_BOUNDARY` on `work`/`intranet_only`). */
@@ -970,6 +972,9 @@ export interface HubContext {
   readonly configuredPublicBaseUrl?: string;
   readonly webDistDir?: string;
   readonly profileName: string;
+  readonly hubDisplayName?: string;
+  readonly hubInstanceId: string;
+  readonly approvalTimeoutMs: number;
   readonly networkBoundary: NetworkBoundary;
   readonly cloudPortAllowed: boolean;
   readonly profileLogsDir?: string;

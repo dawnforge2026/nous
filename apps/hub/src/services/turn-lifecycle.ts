@@ -348,6 +348,24 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       return {
         ...event,
         ...(event.promptPreview ? { promptPreview: redactSecrets(event.promptPreview) } : {}),
+        ...(event.prompt ? { prompt: redactSecrets(event.prompt) } : {}),
+      };
+    }
+
+    if (event.type === "subagent_progress") {
+      return {
+        ...event,
+        ...(event.currentAction ? { currentAction: redactSecrets(event.currentAction) } : {}),
+        ...(event.thinkingPreview ? { thinkingPreview: redactSecrets(event.thinkingPreview) } : {}),
+        ...(event.errorGroups
+          ? {
+              errorGroups: event.errorGroups.map((g) => ({
+                ...g,
+                key: redactSecrets(g.key),
+                ...(g.sampleMessage ? { sampleMessage: redactSecrets(g.sampleMessage) } : {}),
+              })),
+            }
+          : {}),
       };
     }
 
@@ -355,6 +373,24 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       return {
         ...event,
         ...(event.summaryPreview ? { summaryPreview: redactSecrets(event.summaryPreview) } : {}),
+        ...(event.finalReport ? { finalReport: redactSecrets(event.finalReport) } : {}),
+        ...(event.errorMessage ? { errorMessage: redactSecrets(event.errorMessage) } : {}),
+        ...(event.errorGroups
+          ? {
+              errorGroups: event.errorGroups.map((g) => ({
+                ...g,
+                key: redactSecrets(g.key),
+                ...(g.sampleMessage ? { sampleMessage: redactSecrets(g.sampleMessage) } : {}),
+              })),
+            }
+          : {}),
+      };
+    }
+
+    if (event.type === "subagent_thought" || event.type === "subagent_message") {
+      return {
+        ...event,
+        text: redactSecrets(event.text),
       };
     }
 

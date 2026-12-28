@@ -34,11 +34,13 @@ import type {
   SessionForkStrategy,
   SessionPlanSnapshot,
   SessionStatus,
+  SubagentSummaryRecord,
   TerminalAttentionRecord,
   TerminalAttentionStatus,
   WorkstreamRecord,
 } from "@nous/protocol";
 import type { ContinuityBriefGenerator } from "../continuity.js";
+import type { DurableEventBroadcast } from "../event-bus.js";
 
 /**
  * Default reconnect revival window for dead-lettered control-lane effects (`policy.approval_resolve`,
@@ -51,7 +53,28 @@ export interface ListSessionEventsOptions {
   afterSeq?: number;
   beforeSeq?: number;
   tail?: number;
+  turnsLimit?: number;
+  maxEvents?: number;
   includeSuperseded?: boolean;
+  /** When true, excludes granular internal subagent execution rows (`subagent_id IS NOT NULL`). */
+  excludeSubagentDetails?: boolean;
+}
+
+export interface ListSubagentEventsOptions {
+  onlyErrors?: boolean;
+  limit?: number;
+  beforeSeq?: number;
+  afterSeq?: number;
+  tail?: number;
+  includeSuperseded?: boolean;
+}
+
+export interface ListSubagentEventsResult {
+  summary: SubagentSummaryRecord | null;
+  events: DurableEventBroadcast[];
+  hasMore: boolean;
+  totalCount: number;
+  errorCount: number;
 }
 
 export interface ObservatoryQueryOptions {
@@ -143,6 +166,7 @@ export interface SubmitTurnParams {
   permissionLevel?: PermissionLevel;
   acpPermissionPolicy?: AcpPermissionPolicy;
   mcpServers?: McpServerConfig[];
+  additionalReadDirs?: string[];
   useSandbox?: boolean;
   eventKind?: "user_msg" | "child_report";
   eventMeta?: Record<string, unknown>;
@@ -199,6 +223,7 @@ export interface PendingApprovalSummary {
   source?: string;
   rawInput?: unknown;
   createdAt: number;
+  expiresAt?: number;
 }
 
 export interface FailedJobSummary {
@@ -316,6 +341,7 @@ export interface BotRecord {
   maxDelegationDepth: number;
   tokenBudgetPerRoot: number;
   homeDir: string;
+  additionalReadDirs?: string[];
   enabledSkills: string[];
   skillPacks: string[];
   mcpServers: McpServerConfig[];

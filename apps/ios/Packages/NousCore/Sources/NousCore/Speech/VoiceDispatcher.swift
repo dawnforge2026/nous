@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import os
 import Speech
 
 public struct VoiceRoutingResult: Sendable, Equatable {
@@ -64,7 +65,6 @@ public enum VoiceHotwordRouter {
         let withoutLeadingAt = trimmed.hasPrefix("@")
             ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             : trimmed
-        let lowerCandidate = withoutLeadingAt.lowercased()
 
         // Sort candidates longest-first so more specific Bot names take precedence
         var patterns: [(token: String, bot: BotSummary)] = []
@@ -81,9 +81,15 @@ public enum VoiceHotwordRouter {
         let delimiters = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，:：;；!！?？-—"))
 
         for (token, bot) in patterns {
-            let lowerToken = token.lowercased()
-            guard lowerCandidate.hasPrefix(lowerToken) else { continue }
-            let afterIdx = withoutLeadingAt.index(withoutLeadingAt.startIndex, offsetBy: token.count)
+            // Use Unicode-safe anchored case-insensitive range lookup instead of lowercased index offset
+            // (avoids Swift out-of-bounds fatalError on characters like "İ" / combining diacritics).
+            guard let matchRange = withoutLeadingAt.range(
+                of: token,
+                options: [.anchored, .caseInsensitive]
+            ) else {
+                continue
+            }
+            let afterIdx = matchRange.upperBound
             if afterIdx == withoutLeadingAt.endIndex {
                 return VoiceRoutingResult(targetBot: bot, prompt: "", matchedPrefix: true)
             }
@@ -107,8 +113,124 @@ public enum VoiceHotwordRouter {
     }
 }
 
+/// Lock-based CoreAudio realtime throttle preventing audio tap callbacks from flooding the main actor.
+private final class VoiceAudioLevelThrottle: Sendable {
+    private let state = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let minIntervalNs: UInt64
+
+    init(minIntervalNs: UInt64 = 66_000_000) {
+        self.minIntervalNs = minIntervalNs
+    }
+
+    func shouldEmit(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        state.withLock { lastNs in
+            if lastNs == 0 || nowNs >= lastNs &+ minIntervalNs {
+                lastNs = nowNs
+                return true
+            }
+            return false
+        }
+    }
+
+    func reset() {
+        state.withLock { $0 = 0 }
+    }
+}
+
+/// Thread-safe teardown container so `deinit` (nonisolated under Swift 6) can unconditionally
+/// release `AVAudioEngine` taps, recognition tasks, and NotificationCenter observers.
+private final class VoiceTeardownBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var audioEngine: AVAudioEngine?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var observers: [NSObjectProtocol] = []
+
+    func setAudioEngine(_ engine: AVAudioEngine?) {
+        lock.lock()
+        audioEngine = engine
+        lock.unlock()
+    }
+
+    func setRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        recognitionRequest = request
+        lock.unlock()
+    }
+
+    func setRecognitionTask(_ task: SFSpeechRecognitionTask?) {
+        lock.lock()
+        recognitionTask = task
+        lock.unlock()
+    }
+
+    func getRecognitionTask() -> SFSpeechRecognitionTask? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recognitionTask
+    }
+
+    func clearRecognitionTaskIfSame(_ target: SFSpeechRecognitionTask) {
+        lock.lock()
+        if recognitionTask === target {
+            recognitionTask = nil
+        }
+        lock.unlock()
+    }
+
+    func replaceObservers(_ next: [NSObjectProtocol]) {
+        lock.lock()
+        let old = observers
+        observers = next
+        lock.unlock()
+        for obs in old {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func stopAudioEngineAndObservers() {
+        lock.lock()
+        let engine = audioEngine
+        audioEngine = nil
+        let oldObservers = observers
+        observers = []
+        lock.unlock()
+        for obs in oldObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            engine.reset()
+        }
+    }
+
+    func endRecognitionRequest() {
+        lock.lock()
+        let req = recognitionRequest
+        recognitionRequest = nil
+        lock.unlock()
+        req?.endAudio()
+    }
+
+    func teardownAll() {
+        stopAudioEngineAndObservers()
+        endRecognitionRequest()
+        lock.lock()
+        let task = recognitionTask
+        recognitionTask = nil
+        lock.unlock()
+        task?.cancel()
+        #if os(iOS)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
+    }
+}
+
 /// Option A · On-Device Voice-to-Task Dispatcher using Apple `SFSpeechRecognizer` + `AVAudioEngine`.
 /// Prefers `requiresOnDeviceRecognition = true` whenever supported by the device locale.
+/// All Apple Obj-C framework callback blocks are registered via `private nonisolated static` helpers
+/// so Swift 6 `@MainActor` isolation checks NEVER trap (`SIGTRAP`) when invoked on background queues.
 @MainActor
 @Observable
 public final class VoiceDispatcher {
@@ -119,9 +241,8 @@ public final class VoiceDispatcher {
     public private(set) var audioLevel: Float = 0
     public private(set) var errorMessage: String?
 
-    private let audioEngine = AVAudioEngine()
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
+    private let teardownBox = VoiceTeardownBox()
+    private let levelThrottle = VoiceAudioLevelThrottle(minIntervalNs: 66_000_000)
     private var activeBots: [BotSummary] = []
     private var preferredBot: BotSummary?
     /// Monotonic generation token preventing Hold-to-Speak quick-release races.
@@ -129,6 +250,10 @@ public final class VoiceDispatcher {
     private var pendingFinalizeTask: Task<Void, Never>?
 
     public init() {}
+
+    deinit {
+        teardownBox.teardownAll()
+    }
 
     /// Guard helper preventing `AVAudioEngine.installTap` ObjC exceptions when no audio input device exists (e.g. Simulator).
     public nonisolated static func isValidAudioInputFormat(channelCount: UInt32, sampleRate: Double) -> Bool {
@@ -150,6 +275,48 @@ public final class VoiceDispatcher {
         return min(1, max(0, normalized))
     }
 
+    // MARK: - Nonisolated Apple Framework Callback Bridges (Zero @MainActor Isolation Traps)
+
+    private nonisolated static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { cont in
+            SFSpeechRecognizer.requestAuthorization { status in
+                cont.resume(returning: status)
+            }
+        }
+    }
+
+    private nonisolated static func installAudioTap(
+        on inputNode: AVAudioInputNode,
+        bufferSize: AVAudioFrameCount,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        levelStorage: VoiceAudioLevelThrottle,
+        onLevelThrottled: @escaping @Sendable (Float) -> Void
+    ) {
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { buffer, _ in
+            request.append(buffer)
+            guard levelStorage.shouldEmit() else { return }
+            if let channelData = buffer.floatChannelData?[0] {
+                let frameLength = Int(buffer.frameLength)
+                let level = VoiceDispatcher.computeNormalizedLevel(
+                    from: UnsafeBufferPointer(start: channelData, count: frameLength)
+                )
+                onLevelThrottled(level)
+            }
+        }
+    }
+
+    private nonisolated static func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onUpdate: @escaping @Sendable (String?, Error?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let transcript = result?.bestTranscription.formattedString
+            onUpdate(transcript, error)
+        }
+    }
+
     public func startListening(
         bots: [BotSummary],
         projects: [ProjectSummary],
@@ -167,6 +334,7 @@ public final class VoiceDispatcher {
         self.routedResult = nil
         self.audioLevel = 0
         self.errorMessage = nil
+        self.levelThrottle.reset()
 
         // 1. Request Microphone permission alongside Speech Recognition authorization
         let micGranted = await AVAudioApplication.requestRecordPermission()
@@ -176,18 +344,16 @@ public final class VoiceDispatcher {
             return
         }
 
-        let authStatus = await withCheckedContinuation { cont in
-            SFSpeechRecognizer.requestAuthorization { status in
-                cont.resume(returning: status)
-            }
-        }
+        let authStatus = await Self.requestSpeechAuthorization()
         guard myGen == listenGeneration else { return }
         guard authStatus == .authorized else {
             self.errorMessage = "Speech recognition permission is required."
             return
         }
 
-        guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
+        // Fallback to system default recognizer when regional locale (e.g. en_CN) is unsupported
+        guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
             self.errorMessage = "Speech recognizer is unavailable for the current locale."
             return
         }
@@ -195,7 +361,11 @@ public final class VoiceDispatcher {
         #if os(iOS)
         do {
             let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: [.duckOthers, .defaultToSpeaker, .allowBluetooth]
+            )
             try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
             self.errorMessage = "Audio session failed: \(error.localizedDescription)"
@@ -203,7 +373,24 @@ public final class VoiceDispatcher {
         }
         #endif
 
-        guard myGen == listenGeneration else { return }
+        guard myGen == listenGeneration else {
+            deactivateAudioSession()
+            return
+        }
+
+        // Instantiate AVAudioEngine fresh AFTER AVAudioSession is active so hardware bus formats are valid
+        let engine = AVAudioEngine()
+        teardownBox.setAudioEngine(engine)
+
+        let inputNode = engine.inputNode
+        let hwInputFormat = inputNode.inputFormat(forBus: 0)
+        let busOutputFormat = inputNode.outputFormat(forBus: 0)
+        guard Self.isValidAudioInputFormat(channelCount: hwInputFormat.channelCount, sampleRate: hwInputFormat.sampleRate),
+              Self.isValidAudioInputFormat(channelCount: busOutputFormat.channelCount, sampleRate: busOutputFormat.sampleRate) else {
+            teardownRecognitionImmediate()
+            self.errorMessage = "Audio input device is unavailable in this environment."
+            return
+        }
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
@@ -214,52 +401,43 @@ public final class VoiceDispatcher {
         } else {
             self.usingOnDeviceRecognition = false
         }
-        self.recognitionRequest = request
+        teardownBox.setRecognitionRequest(request)
 
-        let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard Self.isValidAudioInputFormat(channelCount: format.channelCount, sampleRate: format.sampleRate) else {
-            self.recognitionRequest = nil
-            self.errorMessage = "Audio input device is unavailable in this environment."
-            return
-        }
+        installLifecycleObservers(for: engine, generation: myGen)
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            request.append(buffer)
-            if let channelData = buffer.floatChannelData?[0] {
-                let frameLength = Int(buffer.frameLength)
-                let level = Self.computeNormalizedLevel(from: UnsafeBufferPointer(start: channelData, count: frameLength))
-                Task { @MainActor [weak self] in
-                    guard let self, self.isListening else { return }
-                    self.audioLevel = self.audioLevel * 0.45 + level * 0.55
-                }
+        Self.installAudioTap(
+            on: inputNode,
+            bufferSize: 1024,
+            request: request,
+            levelStorage: levelThrottle
+        ) { [weak self] level in
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening, self.listenGeneration == myGen else { return }
+                self.audioLevel = self.audioLevel * 0.45 + level * 0.55
             }
         }
 
-        audioEngine.prepare()
+        engine.prepare()
         do {
-            try audioEngine.start()
+            try engine.start()
             guard myGen == listenGeneration else {
                 teardownRecognitionImmediate()
                 return
             }
             self.isListening = true
         } catch {
-            inputNode.removeTap(onBus: 0)
-            self.recognitionRequest = nil
+            teardownRecognitionImmediate()
             self.errorMessage = "Could not start microphone: \(error.localizedDescription)"
             return
         }
 
-        self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            Task { @MainActor in
+        let task = Self.startRecognitionTask(recognizer: recognizer, request: request) { [weak self] transcript, error in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
-                    self.partialTranscript = text
+                if let transcript {
+                    self.partialTranscript = transcript
                     self.routedResult = VoiceHotwordRouter.route(
-                        transcript: text,
+                        transcript: transcript,
                         bots: self.activeBots,
                         defaultBot: self.preferredBot
                     )
@@ -270,6 +448,7 @@ public final class VoiceDispatcher {
                 }
             }
         }
+        teardownBox.setRecognitionTask(task)
     }
 
     /// Stops audio capture immediately and allows a brief (~300ms) recognition finalization window
@@ -279,26 +458,23 @@ public final class VoiceDispatcher {
         listenGeneration &+= 1
         let stopGen = listenGeneration
         stopAudioEngineOnly()
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
+        teardownBox.endRecognitionRequest()
         isListening = false
         audioLevel = 0
 
-        let taskToFinalize = recognitionTask
+        let taskToFinalize = teardownBox.getRecognitionTask()
         pendingFinalizeTask?.cancel()
         if let taskToFinalize, finalizationGraceMs > 0 {
             pendingFinalizeTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: finalizationGraceMs * 1_000_000)
                 guard let self, self.listenGeneration == stopGen else { return }
                 taskToFinalize.cancel()
-                if self.recognitionTask === taskToFinalize {
-                    self.recognitionTask = nil
-                }
+                self.teardownBox.clearRecognitionTaskIfSame(taskToFinalize)
                 self.deactivateAudioSession()
             }
         } else {
             taskToFinalize?.cancel()
-            recognitionTask = nil
+            teardownBox.setRecognitionTask(nil)
             deactivateAudioSession()
         }
 
@@ -310,19 +486,18 @@ public final class VoiceDispatcher {
         listenGeneration &+= 1
         let stopGen = listenGeneration
         stopAudioEngineOnly()
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
+        teardownBox.endRecognitionRequest()
         isListening = false
         audioLevel = 0
 
-        if recognitionTask != nil && finalizationGraceMs > 0 {
+        if teardownBox.getRecognitionTask() != nil && finalizationGraceMs > 0 {
             try? await Task.sleep(nanoseconds: finalizationGraceMs * 1_000_000)
         }
         guard stopGen == listenGeneration else {
             return currentRoutedResult()
         }
-        recognitionTask?.cancel()
-        recognitionTask = nil
+        teardownBox.getRecognitionTask()?.cancel()
+        teardownBox.setRecognitionTask(nil)
         deactivateAudioSession()
         return currentRoutedResult()
     }
@@ -334,6 +509,41 @@ public final class VoiceDispatcher {
         routedResult = nil
         audioLevel = 0
         errorMessage = nil
+    }
+
+    private func installLifecycleObservers(for engine: AVAudioEngine, generation: UInt64) {
+        var tokens: [NSObjectProtocol] = []
+
+        let configObs = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening, self.listenGeneration == generation else { return }
+                _ = self.stopListening(finalizationGraceMs: 0)
+            }
+        }
+        tokens.append(configObs)
+
+        #if os(iOS)
+        let interruptionObs = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let isBegan = typeRaw == AVAudioSession.InterruptionType.began.rawValue
+            guard isBegan else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening, self.listenGeneration == generation else { return }
+                _ = self.stopListening(finalizationGraceMs: 0)
+            }
+        }
+        tokens.append(interruptionObs)
+        #endif
+
+        teardownBox.replaceObservers(tokens)
     }
 
     private func currentRoutedResult() -> VoiceRoutingResult? {
@@ -350,10 +560,7 @@ public final class VoiceDispatcher {
     }
 
     private func stopAudioEngineOnly() {
-        if audioEngine.isRunning {
-            audioEngine.stop()
-            audioEngine.inputNode.removeTap(onBus: 0)
-        }
+        teardownBox.stopAudioEngineAndObservers()
     }
 
     private func deactivateAudioSession() {
@@ -365,13 +572,8 @@ public final class VoiceDispatcher {
     private func teardownRecognitionImmediate() {
         pendingFinalizeTask?.cancel()
         pendingFinalizeTask = nil
-        stopAudioEngineOnly()
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
-        recognitionTask?.cancel()
-        recognitionTask = nil
+        teardownBox.teardownAll()
         isListening = false
         audioLevel = 0
-        deactivateAudioSession()
     }
 }

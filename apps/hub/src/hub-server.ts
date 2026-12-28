@@ -441,6 +441,8 @@ export class HubServer {
 
     const webDistDir = opts.webDistDir ? resolve(opts.webDistDir) : undefined;
     const profileName = opts.profileName?.trim() || process.env.NOUS_PROFILE?.trim() || "default";
+    const hubDisplayName = opts.hubDisplayName?.trim() || undefined;
+    const approvalTimeoutMs = Math.max(1_000, opts.approvalTimeoutMs ?? 300_000);
     const envBoundaryRaw = process.env.NOUS_NETWORK_BOUNDARY?.trim();
     const defaultBoundary: NetworkBoundary =
       profileName.toLowerCase() === "work" ? "intranet_only" : "local_only";
@@ -494,6 +496,21 @@ export class HubServer {
       hmacSecret = row?.value && row.value.trim().length > 0 ? row.value : generated;
     } else {
       hmacSecret = randomUUID();
+    }
+
+    let hubInstanceId: string;
+    if (opts.dbPath !== ":memory:") {
+      const generatedInstanceId = `hub_${randomBytes(8).toString("hex")}`;
+      this.coreDb.db
+        .prepare("INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('hub_instance_id', ?)")
+        .run(generatedInstanceId);
+      const row = this.coreDb.db
+        .prepare("SELECT value FROM schema_meta WHERE key = 'hub_instance_id'")
+        .get() as { value?: string } | undefined;
+      hubInstanceId =
+        row?.value && row.value.trim().length > 0 ? row.value.trim() : generatedInstanceId;
+    } else {
+      hubInstanceId = `hub_${randomBytes(8).toString("hex")}`;
     }
 
     this.apiToken = opts.apiToken ?? process.env.NOUS_API_TOKEN ?? generateApiToken();
@@ -625,7 +642,7 @@ export class HubServer {
       sanitizedToolOrchestrator,
       this.eventBus,
       hmacSecret,
-      opts.approvalTimeoutMs ?? 300_000,
+      approvalTimeoutMs,
       this.hooks,
     );
 
@@ -825,6 +842,9 @@ export class HubServer {
       configuredPublicBaseUrl: this.configuredPublicBaseUrl,
       webDistDir,
       profileName,
+      hubDisplayName,
+      hubInstanceId,
+      approvalTimeoutMs,
       networkBoundary: this.networkBoundary,
       cloudPortAllowed: this.cloudPortAllowed,
       profileLogsDir,

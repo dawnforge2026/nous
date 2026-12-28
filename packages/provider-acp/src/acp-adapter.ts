@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
@@ -14,6 +15,7 @@ import {
   isNativeSubagentSpawnTool,
   isNousHubMcpServerName,
   isToolCallMutating,
+  normalizeSubagentErrorToolName,
   parseSubagentCallId,
   type AcpExtensionEventPayload,
   type AcpPermissionPolicy,
@@ -29,6 +31,8 @@ import {
   type PlanUpdateEvent,
   type ProviderCapabilities,
   type StepUsageEvent,
+  type SubagentErrorGroup,
+  type SubagentUsageMetrics,
   type ToolCategory,
 } from "@nous/protocol";
 import { GenerationPhaseTimer } from "./generation-timer.js";
@@ -44,6 +48,12 @@ import {
 } from "./acp-fork.js";
 import { sanitizeAgentEnv } from "./env-sanitizer.js";
 import { AcpTurnError, classifyProviderError } from "./error-classifier.js";
+import {
+  deriveAgySubagentLogUri,
+  readSubagentInitialPromptFromTranscript,
+  SubagentTranscriptReader,
+  unwrapJsonQuotedString,
+} from "./subagent-transcript.js";
 
 export interface AcpServerLaunchConfig {
   id: string;
@@ -53,6 +63,8 @@ export interface AcpServerLaunchConfig {
   extraEnv?: Record<string, string>;
   /** Provider-specific writable state/auth dirs merged when explicit OS sandboxing (`useSandbox: true`) is enabled. */
   sandboxAllowWriteDirs?: string[];
+  /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
+  additionalReadDirs?: string[];
   /** Optional provider-level ACP permission policy (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy?: AcpPermissionPolicy;
   /**
@@ -99,6 +111,8 @@ export interface AcpRunTurnOptions {
   permissionLevel?: PermissionLevel;
   /** Optional per-turn ACP permission policy override (`auto_l1` | `strict_ask` | `bypass`). */
   acpPermissionPolicy?: AcpPermissionPolicy;
+  /** Optional extra read-only workspace directories mounted via `--add-dir` for AGY ACP sandboxes. */
+  additionalReadDirs?: string[];
   artifacts?: ArtifactRef[];
   sandbox?: SandboxSpec | null;
   mcpServers?: McpServerConfig[];
@@ -146,17 +160,41 @@ interface TrackedSubagentState {
   parentCallId?: string;
   role?: string;
   agentType?: string;
+  model?: string;
   promptPreview?: string;
+  prompt?: string;
+  workspaceUris?: string[];
+  logAbsoluteUri?: string;
   startedAt: number;
+  lastActivityAt: number;
+  completedAt?: number;
+  stepCount: number;
+  successCount: number;
+  errorCount: number;
+  consecutiveErrorCount: number;
+  maxConsecutiveErrors: number;
+  errorGroups: Map<string, SubagentErrorGroup>;
+  currentAction?: string;
+  thinkingPreview?: string;
+  summaryPreview?: string;
+  finalReport?: string;
+  errorMessage?: string;
+  usage?: SubagentUsageMetrics;
+  lastProgressEmittedAt: number;
+  reportedBack: boolean;
   spawnEmitted: boolean;
   doneEmitted: boolean;
   isAsyncLauncher: boolean;
+  lastEmittedThoughtText?: string;
+  lastEmittedMessageText?: string;
 }
 
 interface PendingSubagentSpawnMeta {
   role?: string;
   agentType?: string;
+  model?: string;
   promptPreview?: string;
+  prompt?: string;
   isAsyncLauncher: boolean;
   startedAt: number;
   subagentId?: string;
@@ -174,11 +212,15 @@ interface ActiveTurnContext {
   runId: string;
   sessionId: string;
   hubSessionId?: string;
+  providerConfig: AcpServerLaunchConfig;
   onEvent: (event: CanonicalTurnEvent) => void;
   onApprovalRequest?: (req: AcpApprovalPrompt) => Promise<ApprovalDecision>;
   textChunks: string[];
   toolStartTimes: Map<string, number>;
-  toolNamesByCallId: Map<string, { name?: string; title?: string; toolCategory?: ToolCategory }>;
+  toolNamesByCallId: Map<
+    string,
+    { name?: string; title?: string; toolCategory?: ToolCategory; rawInput?: unknown }
+  >;
   openClientScheduleTimers: Map<string, OpenClientScheduleTimerInfo>;
   toolSubagentMetaByCallId: Map<
     string,
@@ -186,6 +228,9 @@ interface ActiveTurnContext {
   >;
   subagentsById: Map<string, TrackedSubagentState>;
   subagentSpawnByParentCallId: Map<string, PendingSubagentSpawnMeta>;
+  unlinkedPendingSpawns: Array<{ callId: string; meta: PendingSubagentSpawnMeta }>;
+  transcriptReaders: Map<string, SubagentTranscriptReader>;
+  transcriptPollTimer: ReturnType<typeof setInterval> | null;
   lastToolPlanSignatureByCallId: Map<string, string>;
   hasNativePlan: boolean;
   usageUpdates: AcpUsageMetrics[];
@@ -439,10 +484,59 @@ export function isAgyAcpConfig(config: Pick<AcpServerLaunchConfig, "id" | "comma
   );
 }
 
+function normalizeAdditionalReadDirsForSpawn(
+  dirs?: readonly string[],
+  opts: { ignoreMissing?: boolean } = {},
+): string[] {
+  if (!Array.isArray(dirs) || dirs.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of dirs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const abs = resolve(trimmed);
+    const key =
+      process.platform === "win32" || process.platform === "darwin" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) continue;
+    if (opts.ignoreMissing && !existsSync(abs)) continue;
+    seen.add(key);
+    out.push(abs);
+  }
+  return out;
+}
+
+function stripAndCollectAddDirFlags(args: readonly string[]): {
+  argsWithoutAddDir: string[];
+  existingAddDirs: string[];
+} {
+  const argsWithoutAddDir: string[] = [];
+  const existingAddDirs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--add-dir") {
+      const next = args[i + 1];
+      if (typeof next === "string" && next.trim().length > 0) {
+        existingAddDirs.push(next.trim());
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--add-dir=")) {
+      const val = arg.slice("--add-dir=".length).trim();
+      if (val) existingAddDirs.push(val);
+      continue;
+    }
+    argsWithoutAddDir.push(arg);
+  }
+  return { argsWithoutAddDir, existingAddDirs };
+}
+
 /**
  * Computes the warm ACP child process pool key, strictly partitioning processes by
- * `(providerId, cwd, sandbox, permissionLevel, effectiveAcpPolicy)` so `L0` read-only
+ * `(providerId, cwd, sandbox, permissionLevel, effectiveAcpPolicy[, additionalReadDirs])` so `L0` read-only
  * sessions can NEVER share a warm process with `L1`/`L2` or CLI-bypass workers.
+ * When `additionalReadDirs` is empty/omitted, the key digest is unchanged to preserve shared warm worker reuse.
  */
 export function computePoolKey(
   providerId: string,
@@ -450,6 +544,7 @@ export function computePoolKey(
   sandbox: SandboxSpec | null | undefined,
   permissionLevel?: PermissionLevel,
   acpPermissionPolicy: AcpPermissionPolicy = "auto_l1",
+  additionalReadDirs?: readonly string[],
 ): string {
   const normCwd = resolve(cwd);
   const permBucket = permissionLevel ?? "unspecified";
@@ -466,8 +561,11 @@ export function computePoolKey(
         allowedDomains: [...(sandbox.allowedDomains ?? [])].sort(),
       })
     : "unsandboxed";
+  const normAddDirs = normalizeAdditionalReadDirsForSpawn(additionalReadDirs);
+  const addDirsSuffix =
+    normAddDirs.length > 0 ? `\0addDirs:${[...normAddDirs].sort().join("\0")}` : "";
   const digest = createHash("sha256")
-    .update(`${providerId}\0${normCwd}\0${sandboxSig}\0${permBucket}\0${effectivePolicy}`)
+    .update(`${providerId}\0${normCwd}\0${sandboxSig}\0${permBucket}\0${effectivePolicy}${addDirsSuffix}`)
     .digest("hex")
     .slice(0, 16);
   return `${providerId}:${digest}`;
@@ -479,13 +577,31 @@ export function computePoolKey(
  * - Any CLI bypass flags present in `config.args` are ALWAYS stripped first (single, `=value`, and paired forms).
  * - CLI bypass flags are ONLY appended when `permissionLevel` is explicitly non-`L0` (`"L1"` or `"L2"`)
  *   AND `effectiveAcpPolicy === "bypass"`.
+ * - For `agy-acp`, merges & deduplicates repeatable `--add-dir <dir>` args (skipping non-existent paths when
+ *   `opts.ignoreMissingReadDirs` is true so startup never crashes).
  */
 export function resolveEffectiveSpawnArgs(
   config: AcpServerLaunchConfig,
   permissionLevel: PermissionLevel | undefined,
   effectiveAcpPolicy: AcpPermissionPolicy,
+  extraAdditionalReadDirs?: readonly string[],
+  opts?: { ignoreMissingReadDirs?: boolean },
 ): string[] {
-  const { cleanArgs: baseArgs, extractedBypassArgs } = stripCliBypassFlags(config.args ?? []);
+  const { cleanArgs: strippedArgs, extractedBypassArgs } = stripCliBypassFlags(config.args ?? []);
+  let baseArgs = strippedArgs;
+  if (isAgyAcpConfig(config)) {
+    const { argsWithoutAddDir, existingAddDirs } = stripAndCollectAddDirFlags(strippedArgs);
+    const mergedDirs = normalizeAdditionalReadDirsForSpawn(
+      [...existingAddDirs, ...(config.additionalReadDirs ?? []), ...(extraAdditionalReadDirs ?? [])],
+      { ignoreMissing: opts?.ignoreMissingReadDirs === true },
+    );
+    if (existingAddDirs.length > 0 || mergedDirs.length > 0) {
+      baseArgs = [...argsWithoutAddDir];
+      for (const dir of mergedDirs) {
+        baseArgs.push("--add-dir", dir);
+      }
+    }
+  }
   const allowCliBypass =
     permissionLevel !== undefined &&
     permissionLevel !== "L0" &&
@@ -918,16 +1034,122 @@ export function resolveTurnUsageMetrics(opts: {
 export function resolveAcpToolCategory(
   name?: string | null,
   title?: string | null,
+  rawInput?: unknown,
 ): ToolCategory {
   if (typeof name === "string" && name.trim().length > 0) {
-    const byName = classifyToolCategory(name);
+    const byName = classifyToolCategory(name, rawInput);
     if (byName !== "other") return byName;
   }
   if (typeof title === "string" && title.trim().length > 0) {
-    const byTitle = classifyToolCategory(title);
+    const byTitle = classifyToolCategory(title, rawInput);
     if (byTitle !== "other") return byTitle;
   }
-  return classifyToolCategory(name ?? title ?? "");
+  return classifyToolCategory(name ?? title ?? "", rawInput);
+}
+
+function isEmptyToolOutput(val: unknown): boolean {
+  if (val === undefined || val === null) return true;
+  if (typeof val === "string") return val.trim().length === 0;
+  if (Array.isArray(val)) return val.length === 0;
+  if (typeof val === "object") {
+    return Object.keys(val as Record<string, unknown>).length === 0;
+  }
+  return false;
+}
+
+function extractTextFromContentBlock(block: unknown): string {
+  if (typeof block === "string") return block;
+  if (!block || typeof block !== "object" || Array.isArray(block)) return "";
+  const b = block as Record<string, unknown>;
+  if (b.type === "text" && typeof b.text === "string") {
+    return b.text;
+  }
+  if (b.type === "resource" && b.resource && typeof b.resource === "object") {
+    const res = b.resource as Record<string, unknown>;
+    if (typeof res.text === "string") return res.text;
+    if (typeof res.uri === "string") return res.uri;
+  }
+  if (b.type === "resource_link") {
+    if (typeof b.name === "string" && b.name.trim()) return b.name;
+    if (typeof b.uri === "string" && b.uri.trim()) return b.uri;
+  }
+  if (typeof b.text === "string") return b.text;
+  try {
+    return JSON.stringify(b);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Extracts structured output from an ACP `tool_call_update` payload:
+ * - Returns `update.rawOutput` when non-empty (treating `{}` / `""` / `[]` as empty if `update.content` has items).
+ * - Otherwise extracts text/JSON from `update.content` (`Array<ToolCallContent>` supporting nested
+ *   `type: "content"` blocks, plain text blocks, diff/terminal/session fallbacks).
+ */
+export function extractToolCallUpdateOutput(update: {
+  rawOutput?: unknown;
+  content?: unknown;
+}): unknown {
+  if (!isEmptyToolOutput(update.rawOutput)) {
+    return update.rawOutput;
+  }
+  const content = update.content;
+  if (Array.isArray(content) && content.length > 0) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        if (item.trim()) parts.push(item);
+        continue;
+      }
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.type === "content" && rec.content !== undefined) {
+        const extracted = extractTextFromContentBlock(rec.content);
+        if (extracted.trim()) parts.push(extracted);
+      } else if (rec.type === "text" && typeof rec.text === "string") {
+        if (rec.text.trim()) parts.push(rec.text);
+      } else if (rec.type === "diff") {
+        const p = typeof rec.path === "string" ? rec.path : "";
+        const newText = typeof rec.newText === "string" ? rec.newText : "";
+        const summary = p ? `Diff: ${p}` : "Diff";
+        parts.push(newText ? `${summary}\n${newText.slice(0, 500)}` : summary);
+      } else if (rec.type === "terminal") {
+        const tid = typeof rec.terminalId === "string" ? rec.terminalId : "";
+        const out = typeof rec.output === "string" ? rec.output : "";
+        parts.push(out || (tid ? `Terminal: ${tid}` : "Terminal"));
+      } else if (rec.type === "session") {
+        const sid = typeof rec.sessionId === "string" ? rec.sessionId : "";
+        if (sid) parts.push(`Session: ${sid}`);
+      } else if (typeof rec.text === "string" && rec.text.trim()) {
+        parts.push(rec.text);
+      } else if (rec.content !== undefined) {
+        const extracted = extractTextFromContentBlock(rec.content);
+        if (extracted.trim()) parts.push(extracted);
+      } else {
+        try {
+          const serialized = JSON.stringify(rec);
+          if (serialized && serialized !== "{}") parts.push(serialized);
+        } catch {
+          // ignore unserializable item
+        }
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join("\n");
+    }
+  }
+  return update.rawOutput;
+}
+
+function formatToolCallOutputString(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (output === undefined || output === null) return "{}";
+  try {
+    return JSON.stringify(output);
+  } catch {
+    return String(output);
+  }
 }
 
 function tryParseJsonRecord(raw: unknown): Record<string, unknown> | null {
@@ -1165,8 +1387,85 @@ function pickNonEmptyString(rec: Record<string, unknown> | null, keys: readonly 
   return undefined;
 }
 
+const SUBAGENT_PROGRESS_THROTTLE_MS = 1_500;
+const SUBAGENT_TRANSCRIPT_POLL_INTERVAL_MS = 2_000;
+const SUBAGENT_MAX_PROMPT_CHARS = 8_000;
+const SUBAGENT_MAX_PROMPT_PREVIEW_CHARS = 280;
+const SUBAGENT_MAX_SUMMARY_PREVIEW_CHARS = 400;
+const SUBAGENT_MAX_FINAL_REPORT_CHARS = 32_000;
+
+export function computeSubagentHighErrorRate(
+  stepCount: number,
+  errorCount: number,
+  maxConsecutiveErrors: number,
+): boolean {
+  if (errorCount <= 0) return false;
+  if (maxConsecutiveErrors >= 5) return true;
+  if (stepCount > 0 && errorCount / stepCount >= 0.3) return true;
+  return false;
+}
+
+export function classifySubagentErrorGroup(
+  toolName: string | undefined,
+  outputText: string,
+): { key: string; toolName?: string; sampleMessage?: string } {
+  const cleanTool = normalizeSubagentErrorToolName(toolName);
+  const cleanedOut = outputText.replace(/\s+/g, " ").trim();
+  const sampleMessage = cleanedOut ? cleanedOut.slice(0, 240) : undefined;
+  const lower = cleanedOut.toLowerCase();
+
+  let reason = "error";
+  if (/command not found|not recognized as an internal|exit code 127/i.test(lower)) {
+    reason = "command not found";
+  } else if (/file does not exist|no such file or directory|enoent|not found|cannot find/i.test(lower)) {
+    reason = "file does not exist";
+  } else if (/permission denied|eacces|eperm|operation not permitted|read-only file system|erofs/i.test(lower)) {
+    reason = "permission denied";
+  } else if (/is a directory|eisdir/i.test(lower)) {
+    reason = "is a directory";
+  } else if (/timed?\s*out|etimedout|timeout/i.test(lower)) {
+    reason = "timeout";
+  } else if (/syntax error|invalid json|unexpected token|parse error/i.test(lower)) {
+    reason = "syntax/parse error";
+  } else if (cleanedOut) {
+    // Strip volatile paths, line numbers, and UUIDs to cluster structurally identical errors
+    const normalized = cleanedOut
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<id>")
+      .replace(/(?:\/[\w.@+-]+){2,}/g, "<path>")
+      .replace(/\bline\s+\d+\b/gi, "line <n>")
+      .slice(0, 80)
+      .trim();
+    if (normalized) reason = normalized;
+  }
+
+  const key = cleanTool ? `${cleanTool}: ${reason}` : reason;
+  return {
+    key,
+    ...(cleanTool ? { toolName: cleanTool } : {}),
+    ...(sampleMessage ? { sampleMessage } : {}),
+  };
+}
+
+function toSortedSubagentErrorGroups(map: Map<string, SubagentErrorGroup>): SubagentErrorGroup[] {
+  return [...map.values()]
+    .sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+    .slice(0, 20);
+}
+
+function extractStringArrayField(rec: Record<string, unknown> | null, keys: readonly string[]): string[] | undefined {
+  if (!rec) return undefined;
+  for (const k of keys) {
+    const val = rec[k];
+    if (Array.isArray(val)) {
+      const items = [...new Set(val.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()))];
+      if (items.length > 0) return items;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Extracts structured role, type, and prompt preview metadata from a native subagent spawn tool input.
+ * Extracts structured role, type, model, prompt, and promptPreview metadata from a native subagent spawn tool input.
  */
 export function extractSubagentSpawnInputMeta(
   name: string | null | undefined,
@@ -1190,6 +1489,7 @@ export function extractSubagentSpawnInputMeta(
     0,
     64,
   );
+  const model = pickNonEmptyString(rec, ["Model", "model"])?.slice(0, 128);
   const rawPrompt = pickNonEmptyString(rec, [
     "Prompt",
     "prompt",
@@ -1200,7 +1500,10 @@ export function extractSubagentSpawnInputMeta(
     "instruction",
     "description",
   ]);
-  const promptPreview = rawPrompt ? rawPrompt.replace(/\s+/g, " ").trim().slice(0, 280) : undefined;
+  const prompt = rawPrompt ? rawPrompt.trim().slice(0, SUBAGENT_MAX_PROMPT_CHARS) : undefined;
+  const promptPreview = rawPrompt
+    ? rawPrompt.replace(/\s+/g, " ").trim().slice(0, SUBAGENT_MAX_PROMPT_PREVIEW_CHARS)
+    : undefined;
   const explicitSubagentId = pickNonEmptyString(rec, [
     "subagentId",
     "subagent_id",
@@ -1214,13 +1517,15 @@ export function extractSubagentSpawnInputMeta(
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     .map((v) => v.trim());
   const isAsyncLauncher = candidates.some((c) =>
-    /(?:^|[:/__])(?:invoke_subagent|spawn_subagent|launch_subagent|swarm)$/i.test(c),
+    /(?:^|[:/__\s])(?:invoke_subagent|spawn_subagent|launch_subagent|swarm)$/i.test(c),
   );
 
   return {
     ...(role ? { role } : {}),
     ...(agentType ? { agentType } : {}),
+    ...(model ? { model } : {}),
     ...(promptPreview ? { promptPreview } : {}),
+    ...(prompt ? { prompt } : {}),
     isAsyncLauncher,
     startedAt: Date.now(),
     ...(explicitSubagentId ? { explicitSubagentId } : {}),
@@ -1259,15 +1564,511 @@ export function extractSubagentIdFromOutput(rawOutput: unknown): string | undefi
   return undefined;
 }
 
-function extractSubagentSummaryPreview(rawOutput: unknown): string | undefined {
+/**
+ * Extracts full structured metadata (`subagentId`, `workspaceUris`, `logAbsoluteUri`) from
+ * `invoke_subagent` output (supporting both JSON object and JSON-stringified/text outputs).
+ */
+export function extractSubagentOutputMeta(rawOutput: unknown): {
+  subagentId?: string;
+  workspaceUris?: string[];
+  logAbsoluteUri?: string;
+} {
+  const subagentId = extractSubagentIdFromOutput(rawOutput);
+  const rec = tryParseJsonRecord(rawOutput);
+  let workspaceUris = extractStringArrayField(rec, [
+    "workspaceUris",
+    "workspace_uris",
+    "workspaces",
+    "additionalDirectories",
+  ]);
+  const logAbsoluteUri = pickNonEmptyString(rec, ["logAbsoluteUri", "log_absolute_uri"]);
+
+  if (!workspaceUris && typeof rawOutput === "string") {
+    const m = /"workspaceUris"\s*:\s*(\[[^\]]*\])/i.exec(rawOutput);
+    if (m?.[1]) {
+      try {
+        const parsed = JSON.parse(m[1]) as unknown;
+        if (Array.isArray(parsed)) {
+          const uris = [
+            ...new Set(
+              parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim()),
+            ),
+          ];
+          if (uris.length > 0) workspaceUris = uris;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  return {
+    ...(subagentId ? { subagentId } : {}),
+    ...(workspaceUris && workspaceUris.length > 0 ? { workspaceUris } : {}),
+    ...(logAbsoluteUri ? { logAbsoluteUri } : {}),
+  };
+}
+
+function extractSubagentReportAndSummary(rawOutput: unknown): {
+  finalReport?: string;
+  summaryPreview?: string;
+} {
   const rawText =
     typeof rawOutput === "string"
       ? rawOutput
       : rawOutput !== undefined && rawOutput !== null
         ? JSON.stringify(rawOutput)
         : "";
-  const cleaned = rawText.replace(/\s+/g, " ").trim();
-  return cleaned ? cleaned.slice(0, 380) : undefined;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed === "{}") return {};
+  const finalReport = trimmed.slice(0, SUBAGENT_MAX_FINAL_REPORT_CHARS);
+  const cleaned = trimmed.replace(/\s+/g, " ").trim();
+  const summaryPreview = cleaned ? cleaned.slice(0, SUBAGENT_MAX_SUMMARY_PREVIEW_CHARS) : undefined;
+  return {
+    ...(finalReport ? { finalReport } : {}),
+    ...(summaryPreview ? { summaryPreview } : {}),
+  };
+}
+
+function createTrackedSubagentState(params: {
+  subagentId: string;
+  parentCallId?: string;
+  role?: string;
+  agentType?: string;
+  model?: string;
+  promptPreview?: string;
+  prompt?: string;
+  workspaceUris?: string[];
+  logAbsoluteUri?: string;
+  startedAt?: number;
+  isAsyncLauncher?: boolean;
+}): TrackedSubagentState {
+  const startedAt = params.startedAt ?? Date.now();
+  return {
+    subagentId: params.subagentId,
+    ...(params.parentCallId ? { parentCallId: params.parentCallId } : {}),
+    ...(params.role ? { role: params.role } : {}),
+    ...(params.agentType ? { agentType: params.agentType } : {}),
+    ...(params.model ? { model: params.model } : {}),
+    ...(params.promptPreview ? { promptPreview: params.promptPreview } : {}),
+    ...(params.prompt ? { prompt: params.prompt } : {}),
+    ...(params.workspaceUris && params.workspaceUris.length > 0
+      ? { workspaceUris: [...params.workspaceUris] }
+      : {}),
+    ...(params.logAbsoluteUri ? { logAbsoluteUri: params.logAbsoluteUri } : {}),
+    startedAt,
+    lastActivityAt: startedAt,
+    stepCount: 0,
+    successCount: 0,
+    errorCount: 0,
+    consecutiveErrorCount: 0,
+    maxConsecutiveErrors: 0,
+    errorGroups: new Map(),
+    lastProgressEmittedAt: 0,
+    reportedBack: false,
+    spawnEmitted: false,
+    doneEmitted: false,
+    isAsyncLauncher: params.isAsyncLauncher ?? true,
+  };
+}
+
+function emitSubagentSpawnEvent(turn: ActiveTurnContext, state: TrackedSubagentState): void {
+  state.spawnEmitted = true;
+  turn.onEvent({
+    type: "subagent_spawn",
+    subagentId: state.subagentId,
+    ...(state.parentCallId ? { parentCallId: state.parentCallId } : {}),
+    ...(state.role ? { role: state.role } : {}),
+    ...(state.agentType ? { agentType: state.agentType } : {}),
+    ...(state.model ? { model: state.model } : {}),
+    ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
+    ...(state.prompt ? { prompt: state.prompt } : {}),
+    ...(state.workspaceUris && state.workspaceUris.length > 0
+      ? { workspaceUris: [...state.workspaceUris] }
+      : {}),
+    startedAt: state.startedAt,
+  });
+}
+
+function emitSubagentProgressIfDue(
+  turn: ActiveTurnContext,
+  state: TrackedSubagentState,
+  now: number,
+  force = false,
+): void {
+  if (state.doneEmitted) return;
+  if (!force && now - state.lastProgressEmittedAt < SUBAGENT_PROGRESS_THROTTLE_MS) {
+    return;
+  }
+  state.lastProgressEmittedAt = now;
+  const errorGroups = toSortedSubagentErrorGroups(state.errorGroups);
+  turn.onEvent({
+    type: "subagent_progress",
+    subagentId: state.subagentId,
+    status: "running",
+    stepCount: state.stepCount,
+    successCount: state.successCount,
+    errorCount: state.errorCount,
+    ...(state.consecutiveErrorCount > 0 ? { consecutiveErrorCount: state.consecutiveErrorCount } : {}),
+    ...(state.currentAction ? { currentAction: state.currentAction.slice(0, 240) } : {}),
+    ...(state.thinkingPreview ? { thinkingPreview: state.thinkingPreview.slice(0, 400) } : {}),
+    ...(errorGroups.length > 0 ? { errorGroups } : {}),
+    ...(state.usage ? { usage: state.usage } : {}),
+    updatedAt: now,
+  });
+}
+
+function emitSubagentDoneEvent(
+  turn: ActiveTurnContext,
+  state: TrackedSubagentState,
+  opts: {
+    status: "completed" | "error" | "cancelled";
+    completedAt: number;
+    summaryPreview?: string;
+    finalReport?: string;
+    errorMessage?: string;
+  },
+): void {
+  if (state.doneEmitted) return;
+  state.doneEmitted = true;
+  const completedAt = Math.max(state.startedAt, opts.completedAt);
+  state.completedAt = completedAt;
+  const durationMs = Math.max(0, completedAt - state.startedAt);
+  const errorGroups = toSortedSubagentErrorGroups(state.errorGroups);
+  const highErrorRate = computeSubagentHighErrorRate(
+    state.stepCount,
+    state.errorCount,
+    state.maxConsecutiveErrors,
+  );
+  const finalReport = (opts.finalReport ?? state.finalReport)?.slice(0, SUBAGENT_MAX_FINAL_REPORT_CHARS);
+  const summaryPreview = (opts.summaryPreview ?? state.summaryPreview)?.slice(
+    0,
+    SUBAGENT_MAX_SUMMARY_PREVIEW_CHARS,
+  );
+  const errorMessage = (opts.errorMessage ?? state.errorMessage)?.slice(0, 2000);
+  if (finalReport) state.finalReport = finalReport;
+  if (summaryPreview) state.summaryPreview = summaryPreview;
+  if (errorMessage) state.errorMessage = errorMessage;
+
+  turn.onEvent({
+    type: "subagent_done",
+    subagentId: state.subagentId,
+    ...(state.parentCallId ? { parentCallId: state.parentCallId } : {}),
+    ...(state.role ? { role: state.role } : {}),
+    ...(state.agentType ? { agentType: state.agentType } : {}),
+    ...(state.model ? { model: state.model } : {}),
+    status: opts.status,
+    startedAt: state.startedAt,
+    completedAt,
+    durationMs,
+    stepCount: state.stepCount,
+    successCount: state.successCount,
+    errorCount: state.errorCount,
+    highErrorRate,
+    ...(errorGroups.length > 0 ? { errorGroups } : {}),
+    ...(summaryPreview ? { summaryPreview } : {}),
+    ...(finalReport ? { finalReport } : {}),
+    ...(state.usage ? { usage: state.usage } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+  });
+}
+
+function stopSubagentTranscriptPoller(turn: ActiveTurnContext): void {
+  if (turn.transcriptPollTimer) {
+    clearInterval(turn.transcriptPollTimer);
+    turn.transcriptPollTimer = null;
+  }
+}
+
+function pollSubagentTranscripts(
+  turn: ActiveTurnContext,
+  opts?: { subagentId?: string; flushFinal?: boolean },
+): void {
+  if (turn.transcriptReaders.size === 0) return;
+  const peerIds = new Set<string>(turn.subagentsById.keys());
+  const targetIds = opts?.subagentId
+    ? [opts.subagentId]
+    : [...turn.transcriptReaders.keys()];
+
+  let hasActiveOpenReader = false;
+  for (const subId of targetIds) {
+    const reader = turn.transcriptReaders.get(subId);
+    const state = turn.subagentsById.get(subId);
+    if (!reader || !state) continue;
+    if (state.doneEmitted && !opts?.flushFinal) continue;
+
+    const prevModel = state.model;
+    const prevUsageKey = state.usage
+      ? `${state.usage.inputTokens ?? 0}:${state.usage.cachedTokens ?? 0}:${state.usage.outputTokens ?? 0}`
+      : "";
+
+    const res = reader.poll({
+      peerSubagentIds: peerIds,
+      flushFinal: opts?.flushFinal,
+    });
+
+    if (res.model) state.model = res.model;
+    if (res.usage) state.usage = res.usage;
+    if (res.thinkingPreview) state.thinkingPreview = res.thinkingPreview;
+    if (res.finalReport) state.finalReport = res.finalReport;
+    if (res.summaryPreview) state.summaryPreview = res.summaryPreview;
+
+    for (const ev of res.events) {
+      if (ev.type === "subagent_thought") {
+        state.lastEmittedThoughtText = ev.text;
+      } else {
+        state.lastEmittedMessageText = ev.text;
+      }
+      turn.onEvent(ev);
+    }
+
+    if (res.reportCompletedAt !== undefined && !state.doneEmitted) {
+      state.reportedBack = true;
+      emitSubagentDoneEvent(turn, state, {
+        status: "completed",
+        completedAt: res.reportCompletedAt,
+        ...(res.summaryPreview ? { summaryPreview: res.summaryPreview } : {}),
+        ...(res.finalReport ? { finalReport: res.finalReport } : {}),
+      });
+    } else if (!state.doneEmitted) {
+      hasActiveOpenReader = true;
+      const nextUsageKey = state.usage
+        ? `${state.usage.inputTokens ?? 0}:${state.usage.cachedTokens ?? 0}:${state.usage.outputTokens ?? 0}`
+        : "";
+      const significantMetaChange =
+        (Boolean(state.model) && state.model !== prevModel) || nextUsageKey !== prevUsageKey;
+      if (res.metadataChanged || res.events.length > 0) {
+        emitSubagentProgressIfDue(turn, state, Date.now(), significantMetaChange);
+      }
+    }
+  }
+
+  if (!opts?.subagentId && !hasActiveOpenReader) {
+    stopSubagentTranscriptPoller(turn);
+  }
+}
+
+function ensureSubagentTranscriptReader(
+  turn: ActiveTurnContext,
+  state: TrackedSubagentState,
+): void {
+  if (state.doneEmitted) return;
+  if (!state.logAbsoluteUri?.trim()) {
+    const derived = deriveAgySubagentLogUri(turn.providerConfig, state.subagentId);
+    if (derived) {
+      state.logAbsoluteUri = derived;
+    }
+  }
+  const uri = state.logAbsoluteUri?.trim();
+  if (!uri) return;
+  const existing = turn.transcriptReaders.get(state.subagentId);
+  if (!existing || existing.logAbsoluteUri !== uri) {
+    turn.transcriptReaders.set(
+      state.subagentId,
+      new SubagentTranscriptReader(state.subagentId, uri),
+    );
+  }
+  // Immediate incremental poll to hydrate early thinking/model/usage right away
+  pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: false });
+  if (!state.doneEmitted && !turn.transcriptPollTimer) {
+    const timer = setInterval(() => {
+      try {
+        pollSubagentTranscripts(turn, { flushFinal: false });
+      } catch {
+        // Never allow background transcript poll errors to disturb active turns
+      }
+    }, SUBAGENT_TRANSCRIPT_POLL_INTERVAL_MS);
+    timer.unref?.();
+    turn.transcriptPollTimer = timer;
+  }
+}
+
+function normalizePromptForMatch(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function linkFifoPendingSpawnIfAvailable(
+  turn: ActiveTurnContext,
+  subagentId: string,
+  state?: TrackedSubagentState,
+): { linked: boolean; meta?: PendingSubagentSpawnMeta; parentCallId?: string } {
+  // Never re-link if this subagent already has a parentCallId
+  if (state?.parentCallId) return { linked: false };
+  // Drop any entries that already got linked to another subagentId
+  for (let i = turn.unlinkedPendingSpawns.length - 1; i >= 0; i--) {
+    if (turn.unlinkedPendingSpawns[i]!.meta.subagentId) {
+      turn.unlinkedPendingSpawns.splice(i, 1);
+    }
+  }
+  if (turn.unlinkedPendingSpawns.length === 0) return { linked: false };
+
+  // Prefer exact prompt-matched correlation via transcript line 1 (`SYSTEM_MESSAGE`) BEFORE
+  // falling back to FIFO so racing concurrent subagents never swap roles/prompts!
+  const candidateUri =
+    state?.logAbsoluteUri?.trim() || deriveAgySubagentLogUri(turn.providerConfig, subagentId);
+  if (candidateUri) {
+    const transcriptPrompt = readSubagentInitialPromptFromTranscript(candidateUri);
+    if (transcriptPrompt) {
+      const normTranscript = normalizePromptForMatch(transcriptPrompt);
+      if (normTranscript.length > 0) {
+        let matchedIdx = -1;
+        // Pass 1: exact normalized prompt match
+        for (let i = 0; i < turn.unlinkedPendingSpawns.length; i++) {
+          const pending = turn.unlinkedPendingSpawns[i]!.meta;
+          const candidatePrompt = pending.prompt ?? pending.promptPreview;
+          if (!candidatePrompt) continue;
+          if (normalizePromptForMatch(candidatePrompt) === normTranscript) {
+            matchedIdx = i;
+            break;
+          }
+        }
+        // Pass 2: prefix match (handles long prompts truncated in promptPreview or capped at 8KB)
+        if (matchedIdx < 0) {
+          for (let i = 0; i < turn.unlinkedPendingSpawns.length; i++) {
+            const pending = turn.unlinkedPendingSpawns[i]!.meta;
+            const candidatePrompt = pending.prompt ?? pending.promptPreview;
+            if (!candidatePrompt) continue;
+            const normPending = normalizePromptForMatch(candidatePrompt);
+            const minLen = Math.min(normTranscript.length, normPending.length);
+            if (
+              minLen >= 16 &&
+              (normTranscript.startsWith(normPending) || normPending.startsWith(normTranscript))
+            ) {
+              matchedIdx = i;
+              break;
+            }
+          }
+        }
+        if (matchedIdx >= 0) {
+          const [matched] = turn.unlinkedPendingSpawns.splice(matchedIdx, 1);
+          if (matched) {
+            matched.meta.subagentId = subagentId;
+            return { linked: true, meta: matched.meta, parentCallId: matched.callId };
+          }
+        }
+      }
+    }
+  }
+
+  const next = turn.unlinkedPendingSpawns.shift();
+  if (!next) return { linked: false };
+  next.meta.subagentId = subagentId;
+  return { linked: true, meta: next.meta, parentCallId: next.callId };
+}
+
+function isManageSubagentsTool(name?: string | null, title?: string | null): boolean {
+  for (const c of [name, title]) {
+    if (typeof c !== "string") continue;
+    if (/^(?:run\s+)?(?:(?:[^\s:/]+[:/])*)?manage_subagents(?:\s*\(.*\)|\s*[:：].*)?$/i.test(c.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSendMessageTool(name?: string | null, title?: string | null): boolean {
+  for (const c of [name, title]) {
+    if (typeof c !== "string") continue;
+    if (/^(?:run\s+)?(?:(?:[^\s:/]+[:/])*)?send_message(?:\s*\(.*\)|\s*[:：].*)?$/i.test(c.trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function mapRawSubagentStateToTerminalStatus(
+  rawState: string | undefined,
+): "completed" | "error" | "cancelled" | null {
+  if (!rawState) return null;
+  const s = rawState.trim().toLowerCase();
+  if (s === "completed" || s === "idle" || s === "done" || s === "finished" || s === "stopped" || s === "waiting") {
+    return "completed";
+  }
+  if (s === "error" || s === "failed" || s === "crashed") {
+    return "error";
+  }
+  if (s === "cancelled" || s === "canceled" || s === "killed" || s === "aborted") {
+    return "cancelled";
+  }
+  return null;
+}
+
+function parseManageSubagentsListStates(
+  rawOutput: unknown,
+): Array<{ subagentId: string; status: "completed" | "error" | "cancelled"; summary?: string }> {
+  const results: Array<{ subagentId: string; status: "completed" | "error" | "cancelled"; summary?: string }> = [];
+  const seen = new Set<string>();
+  const add = (id: string | undefined, rawStatus: string | undefined, summary?: string) => {
+    const cleanId = id?.trim();
+    const mapped = mapRawSubagentStateToTerminalStatus(rawStatus);
+    if (!cleanId || !mapped || seen.has(cleanId)) return;
+    seen.add(cleanId);
+    results.push({ subagentId: cleanId, status: mapped, ...(summary ? { summary } : {}) });
+  };
+
+  const rec = tryParseJsonRecord(rawOutput);
+  const items = Array.isArray(rawOutput)
+    ? rawOutput
+    : rec
+      ? Array.isArray(rec.subagents)
+        ? rec.subagents
+        : Array.isArray(rec.items)
+          ? rec.items
+          : Array.isArray(rec.agents)
+            ? rec.agents
+            : null
+      : null;
+
+  if (items) {
+    for (const item of items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const r = item as Record<string, unknown>;
+      const id = pickNonEmptyString(r, ["conversationId", "conversation_id", "subagentId", "subagent_id", "id"]);
+      const st = pickNonEmptyString(r, ["state", "status", "liveState", "live_state"]);
+      const summary = pickNonEmptyString(r, ["summary", "result", "finalReport", "error"]);
+      add(id, st, summary);
+    }
+    if (results.length > 0) return results;
+  }
+
+  const text =
+    typeof rawOutput === "string"
+      ? rawOutput
+      : rawOutput !== undefined && rawOutput !== null
+        ? JSON.stringify(rawOutput)
+        : "";
+  if (text) {
+    for (const line of text.split(/\r?\n/)) {
+      const idMatch =
+        /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}|(?:subagent|agent|swarm|worker)[-_][a-zA-Z0-9_-]{3,64})\b/i.exec(
+          line,
+        );
+      if (!idMatch?.[1]) continue;
+      const stateMatch =
+        /\b(completed|idle|done|finished|stopped|failed|error|cancelled|canceled|killed)\b/i.exec(
+          line,
+        );
+      if (stateMatch?.[1]) {
+        add(idMatch[1], stateMatch[1]);
+      }
+    }
+  }
+  return results;
+}
+
+function formatSubagentCurrentAction(
+  name: string | null | undefined,
+  title: string | null | undefined,
+  rawInput: unknown,
+): string | undefined {
+  const base = (title?.trim() || name?.trim() || "").replace(/\s+/g, " ");
+  if (!base) return undefined;
+  const rec = tryParseJsonRecord(rawInput);
+  const target = pickNonEmptyString(rec, ["Path", "path", "file_path", "CommandLine", "command", "query", "pattern"]);
+  if (target && !base.includes(target.slice(0, 24))) {
+    return `${base} ${target.replace(/\s+/g, " ").trim()}`.slice(0, 240);
+  }
+  return base.slice(0, 240);
 }
 
 function extractSubagentMetaFromUpdateEnvelope(
@@ -1277,39 +2078,74 @@ function extractSubagentMetaFromUpdateEnvelope(
   spawnByParentCallId: Map<string, PendingSubagentSpawnMeta>,
   isSpawnTool: boolean,
 ): { subagentId: string; role?: string } | null {
-  const parsed = parseSubagentCallId(toolCallId);
-  if (parsed) {
-    const metaObj =
-      rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
-        ? (rawMeta as Record<string, unknown>)
-        : null;
-    const role = pickNonEmptyString(metaObj, ["subagentRole", "role", "Role"])?.slice(0, 128);
-    return { subagentId: parsed.subagentId, ...(role ? { role } : {}) };
-  }
-  if (isSpawnTool) return null;
-
   const metaObj =
     rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
       ? (rawMeta as Record<string, unknown>)
       : null;
-  const metaSubagentId = pickNonEmptyString(metaObj, [
-    "subagentId",
-    "subagent_id",
-    "conversationId",
-    "conversation_id",
-    "agentId",
-    "agent_id",
-  ]);
+  const nestedMetaObj =
+    metaObj &&
+    ((metaObj.claudeCode && typeof metaObj.claudeCode === "object" && !Array.isArray(metaObj.claudeCode)
+      ? (metaObj.claudeCode as Record<string, unknown>)
+      : null) ??
+      (metaObj.codex && typeof metaObj.codex === "object" && !Array.isArray(metaObj.codex)
+        ? (metaObj.codex as Record<string, unknown>)
+        : null));
+
+  const parsed = parseSubagentCallId(toolCallId);
+  if (parsed) {
+    const role = (
+      pickNonEmptyString(metaObj, ["subagentRole", "role", "Role"]) ??
+      pickNonEmptyString(nestedMetaObj, ["subagentRole", "role", "Role"])
+    )?.slice(0, 128);
+    return { subagentId: parsed.subagentId, ...(role ? { role } : {}) };
+  }
+  if (isSpawnTool) return null;
+
+  const metaSubagentId =
+    pickNonEmptyString(metaObj, [
+      "subagentId",
+      "subagent_id",
+      "subagentSessionId",
+      "subagent_session_id",
+      "conversationId",
+      "conversation_id",
+      "agentId",
+      "agent_id",
+      "AIR_SUBAGENT_KEY",
+      "airSubagentKey",
+    ]) ??
+    pickNonEmptyString(nestedMetaObj, [
+      "subagentId",
+      "subagent_id",
+      "subagentSessionId",
+      "conversationId",
+      "agentId",
+      "AIR_SUBAGENT_KEY",
+      "airSubagentKey",
+    ]);
   if (metaSubagentId) {
-    const role = pickNonEmptyString(metaObj, ["subagentRole", "role", "Role"])?.slice(0, 128);
+    const role = (
+      pickNonEmptyString(metaObj, ["subagentRole", "role", "Role"]) ??
+      pickNonEmptyString(nestedMetaObj, ["subagentRole", "role", "Role"])
+    )?.slice(0, 128);
     return { subagentId: metaSubagentId, ...(role ? { role } : {}) };
   }
 
-  const parentToolCallId = pickNonEmptyString(metaObj, [
-    "parentToolCallId",
-    "parent_tool_call_id",
-    "parentCallId",
-  ]);
+  const parentToolCallId =
+    pickNonEmptyString(metaObj, [
+      "parentToolCallId",
+      "parent_tool_call_id",
+      "parentCallId",
+      "parent_tool_use_id",
+      "parentToolUseId",
+    ]) ??
+    pickNonEmptyString(nestedMetaObj, [
+      "parentToolCallId",
+      "parent_tool_call_id",
+      "parentCallId",
+      "parent_tool_use_id",
+      "parentToolUseId",
+    ]);
   if (parentToolCallId) {
     const parentSpawn = spawnByParentCallId.get(parentToolCallId);
     if (parentSpawn) {
@@ -1317,10 +2153,16 @@ function extractSubagentMetaFromUpdateEnvelope(
       parentSpawn.subagentId = id;
       return { subagentId: id, ...(parentSpawn.role ? { role: parentSpawn.role } : {}) };
     }
+    return { subagentId: parentToolCallId };
   }
 
   const inputObj = tryParseJsonRecord(rawInput);
-  const inputSubagentId = pickNonEmptyString(inputObj, ["subagentId", "subagent_id"]);
+  const inputSubagentId = pickNonEmptyString(inputObj, [
+    "subagentId",
+    "subagent_id",
+    "AIR_SUBAGENT_KEY",
+    "parent_tool_use_id",
+  ]);
   if (inputSubagentId) {
     const role = pickNonEmptyString(inputObj, ["subagentRole", "role", "Role"])?.slice(0, 128);
     return { subagentId: inputSubagentId, ...(role ? { role } : {}) };
@@ -2014,17 +2856,26 @@ export class AcpProviderAdapter {
 
     const effectiveAcpPolicy: AcpPermissionPolicy =
       opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const effectiveAdditionalReadDirs = isAgyAcpConfig(this.config)
+      ? normalizeAdditionalReadDirsForSpawn(
+          [...(this.config.additionalReadDirs ?? []), ...(opts.additionalReadDirs ?? [])],
+          { ignoreMissing: true },
+        )
+      : [];
     const poolKey = computePoolKey(
       this.config.id,
       opts.cwd,
       opts.sandbox,
       opts.permissionLevel,
       effectiveAcpPolicy,
+      effectiveAdditionalReadDirs,
     );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
+      opts.additionalReadDirs,
+      { ignoreMissingReadDirs: true },
     );
 
     let entry: WarmProcessEntry;
@@ -2174,17 +3025,26 @@ export class AcpProviderAdapter {
 
     const effectiveAcpPolicy: AcpPermissionPolicy =
       opts.acpPermissionPolicy ?? this.config.acpPermissionPolicy ?? "auto_l1";
+    const effectiveAdditionalReadDirs = isAgyAcpConfig(this.config)
+      ? normalizeAdditionalReadDirsForSpawn(
+          [...(this.config.additionalReadDirs ?? []), ...(opts.additionalReadDirs ?? [])],
+          { ignoreMissing: true },
+        )
+      : [];
     const poolKey = computePoolKey(
       this.config.id,
       opts.cwd,
       opts.sandbox,
       opts.permissionLevel,
       effectiveAcpPolicy,
+      effectiveAdditionalReadDirs,
     );
     const spawnArgs = resolveEffectiveSpawnArgs(
       this.config,
       opts.permissionLevel,
       effectiveAcpPolicy,
+      opts.additionalReadDirs,
+      { ignoreMissingReadDirs: true },
     );
     let entry: WarmProcessEntry;
     try {
@@ -2298,6 +3158,7 @@ export class AcpProviderAdapter {
         runId,
         sessionId,
         hubSessionId: extractHubSessionIdFromMcpServers(opts.mcpServers),
+        providerConfig: this.config,
         onEvent: opts.onEvent,
         onApprovalRequest: opts.onApprovalRequest,
         textChunks: [],
@@ -2307,6 +3168,9 @@ export class AcpProviderAdapter {
         toolSubagentMetaByCallId: new Map(),
         subagentsById: new Map(),
         subagentSpawnByParentCallId: new Map(),
+        unlinkedPendingSpawns: [],
+        transcriptReaders: new Map(),
+        transcriptPollTimer: null,
         lastToolPlanSignatureByCallId: new Map(),
         hasNativePlan: false,
         usageUpdates: [],
@@ -2422,6 +3286,7 @@ export class AcpProviderAdapter {
 
       const onAbort = () => {
         clearInactivityTimer();
+        stopSubagentTranscriptPoller(turnCtx);
         void entry.conn.agent
           .notify(acp.methods.agent.session.cancel, { sessionId })
           .catch(() => undefined);
@@ -2529,19 +3394,40 @@ export class AcpProviderAdapter {
           });
         }
 
-        // Settle any still-open async native subagents before finalizing the parent turn
-        const settleStatus = promptRes.stopReason === "cancelled" ? "cancelled" : "completed";
+        // Final synchronous transcript flush before settling any still-open async native subagents
+        // so final send_message reports, prose, thoughts, model, and usage are captured cleanly.
+        for (const sub of turnCtx.subagentsById.values()) {
+          if (!sub.doneEmitted) {
+            ensureSubagentTranscriptReader(turnCtx, sub);
+          }
+        }
+        pollSubagentTranscripts(turnCtx, { flushFinal: true });
+        stopSubagentTranscriptPoller(turnCtx);
+
+        // Fallback sweep: settle any still-open async native subagents before finalizing the parent turn,
+        // preferring each subagent's last observed activity timestamp if idle rather than stamping identical parent end times.
+        const settleStatus: "completed" | "cancelled" =
+          promptRes.stopReason === "cancelled" ? "cancelled" : "completed";
         const settleNow = Date.now();
         for (const sub of turnCtx.subagentsById.values()) {
           if (sub.doneEmitted) continue;
-          sub.doneEmitted = true;
-          opts.onEvent({
-            type: "subagent_done",
-            subagentId: sub.subagentId,
-            ...(sub.parentCallId ? { parentCallId: sub.parentCallId } : {}),
-            ...(sub.role ? { role: sub.role } : {}),
+          const fallbackProse = !sub.finalReport
+            ? turnCtx.transcriptReaders.get(sub.subagentId)?.getLatestProse()
+            : undefined;
+          const fallbackReport = fallbackProse
+            ? extractSubagentReportAndSummary(fallbackProse)
+            : {};
+          const effectiveCompletedAt =
+            settleStatus === "cancelled"
+              ? settleNow
+              : sub.lastActivityAt > sub.startedAt
+                ? sub.lastActivityAt
+                : settleNow;
+          emitSubagentDoneEvent(turnCtx, sub, {
             status: settleStatus,
-            durationMs: Math.max(0, settleNow - sub.startedAt),
+            completedAt: effectiveCompletedAt,
+            ...(fallbackReport.summaryPreview ? { summaryPreview: fallbackReport.summaryPreview } : {}),
+            ...(fallbackReport.finalReport ? { finalReport: fallbackReport.finalReport } : {}),
           });
         }
 
@@ -2602,6 +3488,7 @@ export class AcpProviderAdapter {
         throw turnErr;
       } finally {
         clearInactivityTimer();
+        stopSubagentTranscriptPoller(turnCtx);
         if (cancelGraceTimer) clearTimeout(cancelGraceTimer);
         opts.signal?.removeEventListener("abort", onAbort);
         entry.activeTurnsBySession.delete(sessionId);
@@ -3013,6 +3900,32 @@ export class AcpProviderAdapter {
         switch (u.sessionUpdate) {
           case "agent_message_chunk":
             if (u.content.type === "text") {
+              const rawChunk = u as unknown as Record<string, unknown>;
+              const chunkMeta =
+                rawChunk._meta && typeof rawChunk._meta === "object" && !Array.isArray(rawChunk._meta)
+                  ? (rawChunk._meta as Record<string, unknown>)
+                  : null;
+              const chunkSubId =
+                pickNonEmptyString(rawChunk, ["subagentId", "subagent_id", "parentToolUseId", "parent_tool_use_id"]) ??
+                pickNonEmptyString(chunkMeta, ["subagentId", "subagent_id", "parentToolUseId", "parent_tool_use_id", "AIR_SUBAGENT_KEY"]);
+              if (chunkSubId && chunkSubId !== turn.sessionId) {
+                const subText = u.content.text.trim();
+                if (subText) {
+                  const subState = turn.subagentsById.get(chunkSubId);
+                  if (subState) {
+                    subState.lastActivityAt = Date.now();
+                    subState.lastEmittedMessageText = subText.slice(0, 24_000);
+                  }
+                  turn.onEvent({
+                    type: "subagent_message",
+                    subagentId: chunkSubId,
+                    text: subText.slice(0, 24_000),
+                    role: "assistant",
+                    createdAt: Date.now(),
+                  });
+                }
+                break;
+              }
               if (u.content.text.length > 0) {
                 turn.genTimer.onTokenDelta(Date.now());
               }
@@ -3022,6 +3935,32 @@ export class AcpProviderAdapter {
             break;
           case "agent_thought_chunk":
             if (u.content.type === "text") {
+              const rawChunk = u as unknown as Record<string, unknown>;
+              const chunkMeta =
+                rawChunk._meta && typeof rawChunk._meta === "object" && !Array.isArray(rawChunk._meta)
+                  ? (rawChunk._meta as Record<string, unknown>)
+                  : null;
+              const chunkSubId =
+                pickNonEmptyString(rawChunk, ["subagentId", "subagent_id", "parentToolUseId", "parent_tool_use_id"]) ??
+                pickNonEmptyString(chunkMeta, ["subagentId", "subagent_id", "parentToolUseId", "parent_tool_use_id", "AIR_SUBAGENT_KEY"]);
+              if (chunkSubId && chunkSubId !== turn.sessionId) {
+                const subThought = u.content.text.trim();
+                if (subThought) {
+                  const subState = turn.subagentsById.get(chunkSubId);
+                  if (subState) {
+                    subState.lastActivityAt = Date.now();
+                    subState.thinkingPreview = subThought.replace(/\s+/g, " ").trim().slice(0, 400);
+                    subState.lastEmittedThoughtText = subThought.slice(0, 8_000);
+                  }
+                  turn.onEvent({
+                    type: "subagent_thought",
+                    subagentId: chunkSubId,
+                    text: subThought.slice(0, 8_000),
+                    createdAt: Date.now(),
+                  });
+                }
+                break;
+              }
               if (u.content.text.length > 0) {
                 turn.genTimer.onTokenDelta(Date.now());
               }
@@ -3085,8 +4024,9 @@ export class AcpProviderAdapter {
             break;
           }
           case "tool_call": {
-            turn.genTimer.pauseForExternalWait(Date.now());
-            const toolCategory = resolveAcpToolCategory(u.name, u.title);
+            const now = Date.now();
+            turn.genTimer.pauseForExternalWait(now);
+            const toolCategory = resolveAcpToolCategory(u.name, u.title, u.rawInput);
             const toolKind =
               typeof (u as Record<string, unknown>).kind === "string"
                 ? String((u as Record<string, unknown>).kind)
@@ -3115,29 +4055,49 @@ export class AcpProviderAdapter {
               subagentId = subagentChildCtx.subagentId;
               let state = turn.subagentsById.get(subagentId);
               if (!state) {
-                state = {
+                const fifo = linkFifoPendingSpawnIfAvailable(turn, subagentId);
+                state = createTrackedSubagentState({
                   subagentId,
-                  ...(subagentChildCtx.role ? { role: subagentChildCtx.role } : {}),
-                  startedAt: Date.now(),
-                  spawnEmitted: false,
-                  doneEmitted: false,
-                  isAsyncLauncher: true,
-                };
+                  ...(fifo.parentCallId ? { parentCallId: fifo.parentCallId } : {}),
+                  ...(fifo.meta?.role ?? subagentChildCtx.role
+                    ? { role: fifo.meta?.role ?? subagentChildCtx.role }
+                    : {}),
+                  ...(fifo.meta?.agentType ? { agentType: fifo.meta.agentType } : {}),
+                  ...(fifo.meta?.model ? { model: fifo.meta.model } : {}),
+                  ...(fifo.meta?.promptPreview ? { promptPreview: fifo.meta.promptPreview } : {}),
+                  ...(fifo.meta?.prompt ? { prompt: fifo.meta.prompt } : {}),
+                  startedAt: fifo.meta?.startedAt ?? now,
+                  isAsyncLauncher: fifo.meta?.isAsyncLauncher ?? true,
+                });
                 turn.subagentsById.set(subagentId, state);
-              } else if (!state.role && subagentChildCtx.role) {
-                state.role = subagentChildCtx.role;
+              } else {
+                if (!state.parentCallId) {
+                  const fifo = linkFifoPendingSpawnIfAvailable(turn, subagentId, state);
+                  if (fifo.linked && fifo.meta) {
+                    state.parentCallId = fifo.parentCallId;
+                    if (!state.role && fifo.meta.role) state.role = fifo.meta.role;
+                    if (!state.agentType && fifo.meta.agentType) state.agentType = fifo.meta.agentType;
+                    if (!state.model && fifo.meta.model) state.model = fifo.meta.model;
+                    if (!state.promptPreview && fifo.meta.promptPreview) state.promptPreview = fifo.meta.promptPreview;
+                    if (!state.prompt && fifo.meta.prompt) state.prompt = fifo.meta.prompt;
+                    if (fifo.meta.startedAt < state.startedAt) state.startedAt = fifo.meta.startedAt;
+                    emitSubagentSpawnEvent(turn, state);
+                  }
+                }
+                if (!state.role && subagentChildCtx.role) {
+                  state.role = subagentChildCtx.role;
+                }
               }
+              state.lastActivityAt = now;
+              const actionText = formatSubagentCurrentAction(u.name, u.title, u.rawInput);
+              if (actionText) state.currentAction = actionText;
               subagentRole = state.role;
               if (!state.spawnEmitted) {
-                state.spawnEmitted = true;
-                turn.onEvent({
-                  type: "subagent_spawn",
-                  subagentId: state.subagentId,
-                  ...(state.parentCallId ? { parentCallId: state.parentCallId } : {}),
-                  ...(state.role ? { role: state.role } : {}),
-                  ...(state.agentType ? { agentType: state.agentType } : {}),
-                  ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
-                });
+                emitSubagentSpawnEvent(turn, state);
+              }
+              ensureSubagentTranscriptReader(turn, state);
+              if (!state.doneEmitted) {
+                emitSubagentProgressIfDue(turn, state, now, state.lastProgressEmittedAt === 0);
               }
               turn.toolSubagentMetaByCallId.set(u.toolCallId, {
                 isSubagentTool: true,
@@ -3146,47 +4106,49 @@ export class AcpProviderAdapter {
               });
             } else if (isSpawnTool) {
               const spawnMeta = extractSubagentSpawnInputMeta(u.name, u.title, u.rawInput);
-              turn.subagentSpawnByParentCallId.set(u.toolCallId, {
+              const pendingMeta: PendingSubagentSpawnMeta = {
                 ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
                 ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                ...(spawnMeta.model ? { model: spawnMeta.model } : {}),
                 ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                ...(spawnMeta.prompt ? { prompt: spawnMeta.prompt } : {}),
                 isAsyncLauncher: spawnMeta.isAsyncLauncher,
                 startedAt: spawnMeta.startedAt,
                 ...(spawnMeta.explicitSubagentId ? { subagentId: spawnMeta.explicitSubagentId } : {}),
-              });
+              };
+              turn.subagentSpawnByParentCallId.set(u.toolCallId, pendingMeta);
+              if (spawnMeta.isAsyncLauncher && !spawnMeta.explicitSubagentId) {
+                turn.unlinkedPendingSpawns.push({ callId: u.toolCallId, meta: pendingMeta });
+              }
               subagentRole = spawnMeta.role;
               subagentPromptPreview = spawnMeta.promptPreview;
               if (spawnMeta.explicitSubagentId) {
                 subagentId = spawnMeta.explicitSubagentId;
                 const existing = turn.subagentsById.get(subagentId);
-                const state: TrackedSubagentState = existing ?? {
-                  subagentId,
-                  parentCallId: u.toolCallId,
-                  ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
-                  ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
-                  ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
-                  startedAt: spawnMeta.startedAt,
-                  spawnEmitted: false,
-                  doneEmitted: false,
-                  isAsyncLauncher: spawnMeta.isAsyncLauncher,
-                };
+                const state =
+                  existing ??
+                  createTrackedSubagentState({
+                    subagentId,
+                    parentCallId: u.toolCallId,
+                    ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
+                    ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                    ...(spawnMeta.model ? { model: spawnMeta.model } : {}),
+                    ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                    ...(spawnMeta.prompt ? { prompt: spawnMeta.prompt } : {}),
+                    startedAt: spawnMeta.startedAt,
+                    isAsyncLauncher: spawnMeta.isAsyncLauncher,
+                  });
                 if (existing) {
                   state.parentCallId = state.parentCallId ?? u.toolCallId;
                   if (spawnMeta.role) state.role = spawnMeta.role;
                   if (spawnMeta.agentType) state.agentType = spawnMeta.agentType;
+                  if (spawnMeta.model) state.model = spawnMeta.model;
                   if (spawnMeta.promptPreview) state.promptPreview = spawnMeta.promptPreview;
+                  if (spawnMeta.prompt) state.prompt = spawnMeta.prompt;
                 }
                 turn.subagentsById.set(subagentId, state);
                 if (!state.spawnEmitted) {
-                  state.spawnEmitted = true;
-                  turn.onEvent({
-                    type: "subagent_spawn",
-                    subagentId: state.subagentId,
-                    parentCallId: u.toolCallId,
-                    ...(state.role ? { role: state.role } : {}),
-                    ...(state.agentType ? { agentType: state.agentType } : {}),
-                    ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
-                  });
+                  emitSubagentSpawnEvent(turn, state);
                 }
               }
             }
@@ -3202,11 +4164,12 @@ export class AcpProviderAdapter {
             if (!isSubagentTool) {
               turn.roundToolCallIds.add(u.toolCallId);
             }
-            turn.toolStartTimes.set(u.toolCallId, Date.now());
+            turn.toolStartTimes.set(u.toolCallId, now);
             turn.toolNamesByCallId.set(u.toolCallId, {
               ...(u.name ? { name: u.name } : {}),
               ...(u.title ? { title: u.title } : {}),
               toolCategory,
+              ...(u.rawInput !== undefined ? { rawInput: u.rawInput } : {}),
             });
             const detectedScheduleTimer = detectClientNativeScheduleToolCall({
               name: u.name,
@@ -3223,7 +4186,7 @@ export class AcpProviderAdapter {
                 ...(detectedScheduleTimer.cronExpression
                   ? { cronExpression: detectedScheduleTimer.cronExpression }
                   : {}),
-                startedAt: Date.now(),
+                startedAt: now,
               });
             }
             turn.onEvent({
@@ -3247,29 +4210,58 @@ export class AcpProviderAdapter {
             break;
           }
           case "tool_call_update": {
+            const now = Date.now();
             const prevMeta = turn.toolNamesByCallId.get(u.toolCallId);
             const effName = u.name ?? prevMeta?.name;
             const effTitle = u.title ?? prevMeta?.title;
-            const resolvedCategory = resolveAcpToolCategory(effName, effTitle);
+            const effRawInput = u.rawInput !== undefined ? u.rawInput : prevMeta?.rawInput;
+            const resolvedCategory = resolveAcpToolCategory(effName, effTitle, effRawInput);
             const effCategory: ToolCategory =
               resolvedCategory !== "other" ? resolvedCategory : (prevMeta?.toolCategory ?? "other");
-            if (effName || effTitle || effCategory !== "other") {
+            if (effName || effTitle || effCategory !== "other" || effRawInput !== undefined) {
               turn.toolNamesByCallId.set(u.toolCallId, {
                 ...(effName ? { name: effName } : {}),
                 ...(effTitle ? { title: effTitle } : {}),
                 toolCategory: effCategory,
+                ...(effRawInput !== undefined ? { rawInput: effRawInput } : {}),
               });
             }
 
             let trackedChildMeta = turn.toolSubagentMetaByCallId.get(u.toolCallId);
             if (!trackedChildMeta) {
-              const parsed = parseSubagentCallId(u.toolCallId);
-              if (parsed) {
-                const state = turn.subagentsById.get(parsed.subagentId);
+              const rawUpdateMeta = (u as Record<string, unknown>)._meta;
+              const childCtx = extractSubagentMetaFromUpdateEnvelope(
+                u.toolCallId,
+                rawUpdateMeta,
+                effRawInput,
+                turn.subagentSpawnByParentCallId,
+                false,
+              );
+              if (childCtx) {
+                let state = turn.subagentsById.get(childCtx.subagentId);
+                if (!state) {
+                  const fifo = linkFifoPendingSpawnIfAvailable(turn, childCtx.subagentId);
+                  state = createTrackedSubagentState({
+                    subagentId: childCtx.subagentId,
+                    ...(fifo.parentCallId ? { parentCallId: fifo.parentCallId } : {}),
+                    ...(fifo.meta?.role ?? childCtx.role
+                      ? { role: fifo.meta?.role ?? childCtx.role }
+                      : {}),
+                    ...(fifo.meta?.agentType ? { agentType: fifo.meta.agentType } : {}),
+                    ...(fifo.meta?.model ? { model: fifo.meta.model } : {}),
+                    ...(fifo.meta?.promptPreview ? { promptPreview: fifo.meta.promptPreview } : {}),
+                    ...(fifo.meta?.prompt ? { prompt: fifo.meta.prompt } : {}),
+                    startedAt: fifo.meta?.startedAt ?? now,
+                    isAsyncLauncher: fifo.meta?.isAsyncLauncher ?? true,
+                  });
+                  turn.subagentsById.set(childCtx.subagentId, state);
+                  emitSubagentSpawnEvent(turn, state);
+                }
+                ensureSubagentTranscriptReader(turn, state);
                 trackedChildMeta = {
                   isSubagentTool: true,
-                  subagentId: parsed.subagentId,
-                  ...(state?.role ? { subagentRole: state.role } : {}),
+                  subagentId: childCtx.subagentId,
+                  ...(state.role ? { subagentRole: state.role } : {}),
                 };
                 turn.toolSubagentMetaByCallId.set(u.toolCallId, trackedChildMeta);
               }
@@ -3313,7 +4305,7 @@ export class AcpProviderAdapter {
                   ...(updatedScheduleTimer.cronExpression
                     ? { cronExpression: updatedScheduleTimer.cronExpression }
                     : {}),
-                  startedAt: prevTimer?.startedAt ?? Date.now(),
+                  startedAt: prevTimer?.startedAt ?? now,
                 });
               } else {
                 turn.openClientScheduleTimers.delete(u.toolCallId);
@@ -3321,73 +4313,228 @@ export class AcpProviderAdapter {
             }
             if (u.status === "completed" || u.status === "failed") {
               turn.openClientScheduleTimers.delete(u.toolCallId);
-              const started = turn.toolStartTimes.get(u.toolCallId) ?? Date.now();
-              const durationMs = Math.max(0, Date.now() - started);
+              const started = turn.toolStartTimes.get(u.toolCallId) ?? now;
+              const durationMs = Math.max(0, now - started);
+              const extractedOutput = extractToolCallUpdateOutput(
+                u as { rawOutput?: unknown; content?: unknown },
+              );
+              const formattedOutput = formatToolCallOutputString(extractedOutput);
 
               let resolvedSubagentId = trackedChildMeta?.subagentId;
               let resolvedSubagentRole =
                 trackedChildMeta?.subagentRole ??
                 (resolvedSubagentId ? turn.subagentsById.get(resolvedSubagentId)?.role : undefined);
 
+              // Update live stats & check for immediate subagent report-back (send_message -> parent)
+              if (isSubagentTool && resolvedSubagentId) {
+                const state = turn.subagentsById.get(resolvedSubagentId);
+                if (state) {
+                  const prevHighErr = computeSubagentHighErrorRate(
+                    state.stepCount,
+                    state.errorCount,
+                    state.maxConsecutiveErrors,
+                  );
+                  state.lastActivityAt = now;
+                  state.stepCount += 1;
+                  if (u.status === "failed") {
+                    state.errorCount += 1;
+                    state.consecutiveErrorCount += 1;
+                    if (state.consecutiveErrorCount > state.maxConsecutiveErrors) {
+                      state.maxConsecutiveErrors = state.consecutiveErrorCount;
+                    }
+                    const grp = classifySubagentErrorGroup(effName ?? effTitle, formattedOutput);
+                    const existingGrp = state.errorGroups.get(grp.key);
+                    if (existingGrp) {
+                      existingGrp.count += 1;
+                      if (!existingGrp.sampleMessage && grp.sampleMessage) {
+                        existingGrp.sampleMessage = grp.sampleMessage;
+                      }
+                    } else {
+                      state.errorGroups.set(grp.key, {
+                        key: grp.key,
+                        ...(grp.toolName ? { toolName: grp.toolName } : {}),
+                        count: 1,
+                        ...(grp.sampleMessage ? { sampleMessage: grp.sampleMessage } : {}),
+                      });
+                    }
+                  } else {
+                    state.successCount += 1;
+                    state.consecutiveErrorCount = 0;
+                  }
+
+                  // Trigger #1: subagent calls `send_message` to report back to parent
+                  if (u.status === "completed" && isSendMessageTool(effName, effTitle)) {
+                    const inputRec = tryParseJsonRecord(effRawInput);
+                    const recipient = pickNonEmptyString(inputRec, ["Recipient", "recipient", "to"]);
+                    const isPeerSubagent = Boolean(recipient && turn.subagentsById.has(recipient));
+                    const rawMsgText = pickNonEmptyString(inputRec, ["Message", "message", "content", "text"]);
+                    const msgText = rawMsgText ? unwrapJsonQuotedString(rawMsgText).trim() : undefined;
+                    if (!isPeerSubagent && msgText) {
+                      // Flush local transcript first so model/usage/thoughts are attached before done
+                      pollSubagentTranscripts(turn, { subagentId: state.subagentId, flushFinal: true });
+                      const report = extractSubagentReportAndSummary(msgText);
+                      state.reportedBack = true;
+                      if (
+                        report.finalReport &&
+                        state.lastEmittedMessageText !== report.finalReport
+                      ) {
+                        state.lastEmittedMessageText = report.finalReport;
+                        turn.onEvent({
+                          type: "subagent_message",
+                          subagentId: state.subagentId,
+                          text: report.finalReport,
+                          role: "assistant",
+                          isFinalReport: true,
+                          createdAt: now,
+                        });
+                      }
+                      emitSubagentDoneEvent(turn, state, {
+                        status: "completed",
+                        completedAt: now,
+                        ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                        ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                      });
+                    }
+                  }
+
+                  if (!state.doneEmitted) {
+                    const nextHighErr = computeSubagentHighErrorRate(
+                      state.stepCount,
+                      state.errorCount,
+                      state.maxConsecutiveErrors,
+                    );
+                    const hitErrorMilestone =
+                      u.status === "failed" &&
+                      (state.consecutiveErrorCount === 3 ||
+                        state.consecutiveErrorCount === 5 ||
+                        (!prevHighErr && nextHighErr));
+                    emitSubagentProgressIfDue(turn, state, now, hitErrorMilestone);
+                  }
+                }
+              }
+
+              // Trigger #2: parent calls `manage_subagents(list | kill | kill_all)`
+              if (!isSubagentTool && u.status === "completed" && isManageSubagentsTool(effName, effTitle)) {
+                for (const sub of turn.subagentsById.values()) {
+                  if (!sub.doneEmitted) {
+                    ensureSubagentTranscriptReader(turn, sub);
+                  }
+                }
+                pollSubagentTranscripts(turn, { flushFinal: true });
+                const inputRec = tryParseJsonRecord(effRawInput);
+                const action = pickNonEmptyString(inputRec, ["Action", "action"])?.toLowerCase();
+                if (action === "kill" || action === "kill_all") {
+                  const targetIds =
+                    action === "kill_all"
+                      ? [...turn.subagentsById.keys()]
+                      : (extractStringArrayField(inputRec, [
+                          "ConversationIds",
+                          "conversationIds",
+                          "subagentIds",
+                          "ids",
+                        ]) ?? []);
+                  for (const tid of targetIds) {
+                    const sub = turn.subagentsById.get(tid);
+                    if (!sub || sub.doneEmitted) continue;
+                    emitSubagentDoneEvent(turn, sub, {
+                      status: sub.reportedBack ? "completed" : "cancelled",
+                      completedAt: now,
+                    });
+                  }
+                } else if (action === "list") {
+                  const reportedStates = parseManageSubagentsListStates(extractedOutput);
+                  for (const item of reportedStates) {
+                    const sub = turn.subagentsById.get(item.subagentId);
+                    if (!sub || sub.doneEmitted) continue;
+                    const report = item.summary ? extractSubagentReportAndSummary(item.summary) : {};
+                    emitSubagentDoneEvent(turn, sub, {
+                      status: item.status,
+                      completedAt: sub.lastActivityAt > sub.startedAt ? sub.lastActivityAt : now,
+                      ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                      ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                    });
+                  }
+                }
+              }
+
               const spawnMeta = !isSubagentTool
                 ? turn.subagentSpawnByParentCallId.get(u.toolCallId)
                 : undefined;
               if (spawnMeta) {
-                const outputSubagentId = extractSubagentIdFromOutput(u.rawOutput);
+                const outputMeta = extractSubagentOutputMeta(extractedOutput);
                 const subId =
-                  outputSubagentId ??
+                  outputMeta.subagentId ??
                   spawnMeta.subagentId ??
                   (!spawnMeta.isAsyncLauncher ? u.toolCallId : undefined);
                 if (subId) {
                   spawnMeta.subagentId = subId;
+                  // Remove from FIFO unlinked queue once explicitly linked
+                  const unlinkedIdx = turn.unlinkedPendingSpawns.findIndex(
+                    (entry) => entry.callId === u.toolCallId,
+                  );
+                  if (unlinkedIdx >= 0) {
+                    turn.unlinkedPendingSpawns.splice(unlinkedIdx, 1);
+                  }
                   resolvedSubagentId = subId;
                   const existing = turn.subagentsById.get(subId);
                   const hadRoleBefore = Boolean(existing?.role);
-                  const state: TrackedSubagentState = existing ?? {
-                    subagentId: subId,
-                    parentCallId: u.toolCallId,
-                    ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
-                    ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
-                    ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
-                    startedAt: spawnMeta.startedAt,
-                    spawnEmitted: false,
-                    doneEmitted: false,
-                    isAsyncLauncher: spawnMeta.isAsyncLauncher,
-                  };
+                  const hadWorkspacesBefore = Boolean(existing?.workspaceUris?.length);
+                  const state =
+                    existing ??
+                    createTrackedSubagentState({
+                      subagentId: subId,
+                      parentCallId: u.toolCallId,
+                      ...(spawnMeta.role ? { role: spawnMeta.role } : {}),
+                      ...(spawnMeta.agentType ? { agentType: spawnMeta.agentType } : {}),
+                      ...(spawnMeta.model ? { model: spawnMeta.model } : {}),
+                      ...(spawnMeta.promptPreview ? { promptPreview: spawnMeta.promptPreview } : {}),
+                      ...(spawnMeta.prompt ? { prompt: spawnMeta.prompt } : {}),
+                      ...(outputMeta.workspaceUris ? { workspaceUris: outputMeta.workspaceUris } : {}),
+                      ...(outputMeta.logAbsoluteUri ? { logAbsoluteUri: outputMeta.logAbsoluteUri } : {}),
+                      startedAt: spawnMeta.startedAt,
+                      isAsyncLauncher: spawnMeta.isAsyncLauncher,
+                    });
                   if (existing) {
                     state.parentCallId = state.parentCallId ?? u.toolCallId;
                     if (spawnMeta.role) state.role = spawnMeta.role;
                     if (spawnMeta.agentType) state.agentType = spawnMeta.agentType;
+                    if (spawnMeta.model) state.model = spawnMeta.model;
                     if (spawnMeta.promptPreview) state.promptPreview = spawnMeta.promptPreview;
+                    if (spawnMeta.prompt) state.prompt = spawnMeta.prompt;
+                    if (outputMeta.workspaceUris && outputMeta.workspaceUris.length > 0) {
+                      state.workspaceUris = [...outputMeta.workspaceUris];
+                    }
+                    if (outputMeta.logAbsoluteUri) state.logAbsoluteUri = outputMeta.logAbsoluteUri;
+                    if (spawnMeta.startedAt < state.startedAt) state.startedAt = spawnMeta.startedAt;
                   }
                   turn.subagentsById.set(subId, state);
                   resolvedSubagentRole = state.role;
 
-                  // Emit subagent_spawn on first discovery OR when spawn output newly enriches an earlier bare child-tool spawn
-                  if (!state.spawnEmitted || (!hadRoleBefore && Boolean(state.role))) {
-                    state.spawnEmitted = true;
-                    turn.onEvent({
-                      type: "subagent_spawn",
-                      subagentId: state.subagentId,
-                      parentCallId: u.toolCallId,
-                      ...(state.role ? { role: state.role } : {}),
-                      ...(state.agentType ? { agentType: state.agentType } : {}),
-                      ...(state.promptPreview ? { promptPreview: state.promptPreview } : {}),
-                    });
+                  // Emit subagent_spawn on first discovery OR when spawn output newly enriches role/workspaceUris
+                  if (
+                    !state.spawnEmitted ||
+                    (!hadRoleBefore && Boolean(state.role)) ||
+                    (!hadWorkspacesBefore && Boolean(state.workspaceUris?.length))
+                  ) {
+                    emitSubagentSpawnEvent(turn, state);
                   }
 
-                  // For synchronous subagent tools (e.g. Claude Agent/Task) or failed launches, finalize immediately
+                  // Start local incremental transcript tailer (explicit or derived AGY URI)
+                  if (!state.doneEmitted) {
+                    ensureSubagentTranscriptReader(turn, state);
+                  }
+
+                  // Trigger #3: synchronous subagent tools (e.g. Claude Agent/Task) or failed launches finalize immediately
                   if ((!spawnMeta.isAsyncLauncher || u.status === "failed") && !state.doneEmitted) {
-                    state.doneEmitted = true;
-                    const summaryPreview = extractSubagentSummaryPreview(u.rawOutput);
-                    turn.onEvent({
-                      type: "subagent_done",
-                      subagentId: state.subagentId,
-                      parentCallId: u.toolCallId,
-                      ...(state.role ? { role: state.role } : {}),
-                      status: u.status === "failed" ? "failed" : "completed",
-                      durationMs,
-                      ...(summaryPreview ? { summaryPreview } : {}),
+                    const report = extractSubagentReportAndSummary(extractedOutput);
+                    emitSubagentDoneEvent(turn, state, {
+                      status: u.status === "failed" ? "error" : "completed",
+                      completedAt: now,
+                      ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                      ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                      ...(u.status === "failed" && formattedOutput && formattedOutput !== "{}"
+                        ? { errorMessage: formattedOutput.slice(0, 2000) }
+                        : {}),
                     });
                   }
                 }
@@ -3395,7 +4542,7 @@ export class AcpProviderAdapter {
 
               const delegationOutputMeta =
                 !isSubagentTool && !spawnMeta
-                  ? extractDelegationMetaFromToolOutput(u.rawOutput, {
+                  ? extractDelegationMetaFromToolOutput(extractedOutput, {
                       toolName: effName,
                       toolTitle: effTitle,
                       toolCategory: effCategory,
@@ -3405,10 +4552,7 @@ export class AcpProviderAdapter {
               turn.onEvent({
                 type: "tool_end",
                 callId: u.toolCallId,
-                output:
-                  typeof u.rawOutput === "string"
-                    ? u.rawOutput
-                    : JSON.stringify(u.rawOutput ?? {}),
+                output: formattedOutput,
                 isError: u.status === "failed",
                 durationMs,
                 toolCategory: effCategory,
@@ -3420,6 +4564,189 @@ export class AcpProviderAdapter {
                 ...(resolvedSubagentId ? { subagentId: resolvedSubagentId } : {}),
                 ...(resolvedSubagentRole ? { subagentRole: resolvedSubagentRole } : {}),
               });
+            }
+            break;
+          }
+          case "subagent_update": {
+            const now = Date.now();
+            const raw = u as unknown as Record<string, unknown>;
+            const rawMeta =
+              raw._meta && typeof raw._meta === "object" && !Array.isArray(raw._meta)
+                ? (raw._meta as Record<string, unknown>)
+                : null;
+            const subId =
+              pickNonEmptyString(raw, [
+                "sessionId",
+                "subagentId",
+                "subagent_id",
+                "agentId",
+                "agent_id",
+                "id",
+                "parentToolUseId",
+                "parent_tool_use_id",
+              ]) ??
+              pickNonEmptyString(rawMeta, [
+                "subagentId",
+                "subagent_id",
+                "conversationId",
+                "parent_tool_use_id",
+                "parentToolUseId",
+                "AIR_SUBAGENT_KEY",
+              ]);
+            if (!subId) break;
+
+            const role = (
+              pickNonEmptyString(raw, ["role", "Role", "title", "name"]) ??
+              pickNonEmptyString(rawMeta, ["role", "Role", "subagentRole"])
+            )?.slice(0, 128);
+            const agentType = (
+              pickNonEmptyString(raw, ["agentType", "subagentType", "typeName", "type"]) ??
+              pickNonEmptyString(rawMeta, ["agentType", "subagentType", "type"])
+            )?.slice(0, 64);
+            const model = (
+              pickNonEmptyString(raw, ["model"]) ?? pickNonEmptyString(rawMeta, ["model"])
+            )?.slice(0, 128);
+            const rawDesc =
+              pickNonEmptyString(raw, ["prompt", "description", "task"]) ??
+              pickNonEmptyString(rawMeta, ["prompt", "description"]);
+            const prompt = rawDesc ? rawDesc.slice(0, SUBAGENT_MAX_PROMPT_CHARS) : undefined;
+            const promptPreview = rawDesc
+              ? rawDesc.replace(/\s+/g, " ").trim().slice(0, SUBAGENT_MAX_PROMPT_PREVIEW_CHARS)
+              : undefined;
+            const parentCallId =
+              pickNonEmptyString(raw, ["parentCallId", "parentToolCallId", "parent_tool_use_id", "parentToolUseId"]) ??
+              pickNonEmptyString(rawMeta, ["parentCallId", "parentToolCallId", "parent_tool_use_id", "parentToolUseId"]);
+            const extraDirs = extractStringArrayField(raw, ["workspaceUris", "additionalDirectories"]);
+            const cwdStr = pickNonEmptyString(raw, ["cwd"]);
+            const workspaceUris = extraDirs ?? (cwdStr ? [cwdStr] : undefined);
+
+            let state = turn.subagentsById.get(subId);
+            const wasNew = !state;
+            if (!state) {
+              const parentSpawn = parentCallId
+                ? turn.subagentSpawnByParentCallId.get(parentCallId)
+                : undefined;
+              const fifo = !parentSpawn ? linkFifoPendingSpawnIfAvailable(turn, subId) : { linked: false };
+              const linkedMeta = parentSpawn ?? fifo.meta;
+              const linkedParentId = parentCallId ?? fifo.parentCallId;
+              state = createTrackedSubagentState({
+                subagentId: subId,
+                ...(linkedParentId ? { parentCallId: linkedParentId } : {}),
+                ...(role ?? linkedMeta?.role ? { role: role ?? linkedMeta?.role } : {}),
+                ...(agentType ?? linkedMeta?.agentType ? { agentType: agentType ?? linkedMeta?.agentType } : {}),
+                ...(model ?? linkedMeta?.model ? { model: model ?? linkedMeta?.model } : {}),
+                ...(promptPreview ?? linkedMeta?.promptPreview
+                  ? { promptPreview: promptPreview ?? linkedMeta?.promptPreview }
+                  : {}),
+                ...(prompt ?? linkedMeta?.prompt ? { prompt: prompt ?? linkedMeta?.prompt } : {}),
+                ...(workspaceUris ? { workspaceUris } : {}),
+                startedAt: linkedMeta?.startedAt ?? now,
+                isAsyncLauncher: true,
+              });
+              turn.subagentsById.set(subId, state);
+            } else {
+              if (parentCallId && !state.parentCallId) state.parentCallId = parentCallId;
+              if (role && !state.role) state.role = role;
+              if (agentType && !state.agentType) state.agentType = agentType;
+              if (model && !state.model) state.model = model;
+              if (promptPreview && !state.promptPreview) state.promptPreview = promptPreview;
+              if (prompt && !state.prompt) state.prompt = prompt;
+              if (workspaceUris && workspaceUris.length > 0) state.workspaceUris = [...workspaceUris];
+            }
+            state.lastActivityAt = now;
+
+            const currentAction = pickNonEmptyString(raw, ["currentAction", "action", "toolName"]);
+            if (currentAction) state.currentAction = currentAction.slice(0, 240);
+            const thinkingText = pickNonEmptyString(raw, ["thinkingPreview", "thinking", "thought"]);
+            if (thinkingText) {
+              const cappedThought = thinkingText.slice(0, 8_000);
+              state.thinkingPreview = cappedThought.replace(/\s+/g, " ").trim().slice(0, 400);
+              const rawFullThought = pickNonEmptyString(raw, ["thinking", "thought"]);
+              if (rawFullThought && state.lastEmittedThoughtText !== cappedThought) {
+                state.lastEmittedThoughtText = cappedThought;
+                turn.onEvent({
+                  type: "subagent_thought",
+                  subagentId: subId,
+                  text: cappedThought,
+                  createdAt: now,
+                });
+              }
+            }
+            const subagentProse = pickNonEmptyString(raw, ["message", "assistantMessage", "text"]);
+            if (subagentProse) {
+              const cappedProse = subagentProse.slice(0, 24_000);
+              if (state.lastEmittedMessageText !== cappedProse) {
+                state.lastEmittedMessageText = cappedProse;
+                turn.onEvent({
+                  type: "subagent_message",
+                  subagentId: subId,
+                  text: cappedProse,
+                  role: "assistant",
+                  createdAt: now,
+                });
+              }
+            }
+
+            const rawUsage = raw.usage ?? rawMeta?.usage;
+            const parsedUsage = normalizeAcpUsage(rawUsage, this.config.id);
+            if (parsedUsage) {
+              state.usage = {
+                inputTokens: parsedUsage.inputTokens,
+                outputTokens: parsedUsage.outputTokens,
+                cachedTokens: parsedUsage.cachedTokens,
+              };
+            }
+
+            if (wasNew || !state.spawnEmitted) {
+              emitSubagentSpawnEvent(turn, state);
+            }
+
+            const rawStateObj =
+              raw.state && typeof raw.state === "object" && !Array.isArray(raw.state)
+                ? (raw.state as Record<string, unknown>)
+                : null;
+            const rawStateMeta =
+              rawStateObj?._meta && typeof rawStateObj._meta === "object" && !Array.isArray(rawStateObj._meta)
+                ? (rawStateObj._meta as Record<string, unknown>)
+                : null;
+            const rawStateStr =
+              pickNonEmptyString(rawStateObj, ["state", "status"]) ??
+              (typeof raw.state === "string" ? raw.state : undefined) ??
+              pickNonEmptyString(raw, ["status"]) ??
+              pickNonEmptyString(rawMeta, ["status", "state"]);
+            const terminalStatus = mapRawSubagentStateToTerminalStatus(rawStateStr);
+            if (terminalStatus && !state.doneEmitted) {
+              const rawResult =
+                raw.finalReport ??
+                raw.summary ??
+                raw.result ??
+                raw.output ??
+                raw.content ??
+                rawMeta?.finalReport ??
+                rawMeta?.summary ??
+                rawMeta?.result ??
+                rawMeta?.output ??
+                rawStateObj?.summary ??
+                rawStateObj?.result ??
+                rawStateMeta?.finalReport ??
+                rawStateMeta?.summary ??
+                rawStateMeta?.result;
+              const report = extractSubagentReportAndSummary(rawResult);
+              const errMsg =
+                pickNonEmptyString(raw, ["errorMessage", "error"]) ??
+                pickNonEmptyString(rawMeta, ["errorMessage", "error"]) ??
+                pickNonEmptyString(rawStateObj, ["errorMessage", "error"]) ??
+                pickNonEmptyString(rawStateMeta, ["errorMessage", "error"]);
+              state.reportedBack = terminalStatus === "completed";
+              emitSubagentDoneEvent(turn, state, {
+                status: terminalStatus,
+                completedAt: now,
+                ...(report.summaryPreview ? { summaryPreview: report.summaryPreview } : {}),
+                ...(report.finalReport ? { finalReport: report.finalReport } : {}),
+                ...(errMsg ? { errorMessage: errMsg } : {}),
+              });
+            } else if (!state.doneEmitted) {
+              emitSubagentProgressIfDue(turn, state, now, false);
             }
             break;
           }

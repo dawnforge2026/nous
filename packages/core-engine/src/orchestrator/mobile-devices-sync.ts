@@ -662,9 +662,14 @@ export class MobileDevicesSyncService {
       input.deviceKeyOrToken !== undefined
         ? input.deviceKeyOrToken
         : (existing?.deviceKeyOrToken ?? null);
-    const encryptionKeyB64 =
-      input.encryptionKeyB64 !== undefined
-        ? input.encryptionKeyB64 || null
+    const shouldClearEncryptionKey =
+      input.clearEncryptionKey === true ||
+      input.encryptionKeyB64 === "" ||
+      input.encryptionKeyB64 === null;
+    const encryptionKeyB64 = shouldClearEncryptionKey
+      ? null
+      : input.encryptionKeyB64 !== undefined
+        ? input.encryptionKeyB64
         : (existing?.encryptionKeyB64 ?? null);
     const events = input.events ?? existing?.events ?? [...DEFAULT_MOBILE_PUSH_EVENTS];
     const deepLinkScheme = input.deepLinkScheme ?? existing?.deepLinkScheme ?? "nous";

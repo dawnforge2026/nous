@@ -18,6 +18,9 @@ let package = Package(
         .target(
             name: "NousCore",
             dependencies: [],
+            resources: [
+                .copy("PrivacyInfo.xcprivacy"),
+            ],
             linkerSettings: [
                 .linkedLibrary("sqlite3"),
             ]

@@ -39,7 +39,10 @@ public struct DeepLinkRoute: Sendable, Equatable {
     }
 
     public var prefersNeedsYouTab: Bool {
-        kind == "approval_req" || kind == "decision_requested"
+        kind == "approval_req"
+            || kind == "decision_requested"
+            || kind == "browser_takeover_req"
+            || kind == "terminal_attention_opened"
     }
 }
 
@@ -153,7 +156,13 @@ public enum NousDeepLink: Sendable, Equatable {
         if !items.isEmpty {
             components.queryItems = items
         }
-        return components.url ?? URL(string: "nous://voice")!
+        if let url = components.url {
+            return url
+        }
+        var fallback = URLComponents()
+        fallback.scheme = "nous"
+        fallback.host = "voice"
+        return fallback.url ?? URL(fileURLWithPath: "/")
     }
 
     public static func dispatchURL(prompt: String, bot: String? = nil, hubId: String? = nil) -> URL? {

@@ -47,8 +47,23 @@ public enum JSONValue: Codable, Sendable, Equatable {
     }
 
     public var intValue: Int? {
-        if case .number(let n) = self { return Int(n) }
-        return nil
+        guard case .number(let n) = self,
+              n.isFinite,
+              n >= Double(Int.min),
+              n < Double(Int.max) else {
+            return nil
+        }
+        return Int(n)
+    }
+
+    public var int64Value: Int64? {
+        guard case .number(let n) = self,
+              n.isFinite,
+              n >= Double(Int64.min),
+              n < Double(Int64.max) else {
+            return nil
+        }
+        return Int64(n)
     }
 
     public var boolValue: Bool? {
@@ -329,6 +344,39 @@ public struct HubProfile: Codable, Sendable, Identifiable, Equatable {
         guard networkBoundary != .intranetOnly else { return nil }
         return relay
     }
+
+    /// Detects raw `IP:port`, `[IPv6]:port`, `host:port`, or URL strings that should not be shown as Hub names.
+    public static func isRawHostPortName(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return true
+        }
+        // IPv4 with optional :port
+        if trimmed.range(of: #"^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // [IPv6] with optional :port
+        if trimmed.range(of: #"^\[[0-9a-fA-F:]+\](?::\d{1,5})?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // hostname:port (e.g. localhost:8787, mac-mini.local:8787)
+        if trimmed.range(of: #"^[A-Za-z0-9.-]+:\d{1,5}$"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Friendly display name falling back to `Nous (<profileName>)` when `name` is empty or raw `IP:port`.
+    public var cleanDisplayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && !Self.isRawHostPortName(trimmed) {
+            return trimmed
+        }
+        let cleanProfile = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanProfile.isEmpty ? "Nous Hub" : "Nous (\(cleanProfile))"
+    }
 }
 
 // MARK: - Device Pairing & Push Contracts
@@ -391,6 +439,9 @@ public struct PairDeviceResponse: Codable, Sendable, Equatable {
     public let device: ClientDeviceRecord
     public let deviceToken: String
     public let hubFingerprint: String?
+    public let hubName: String?
+    public let profileName: String?
+    public let hubInstanceId: String?
     public let latestSyncSeq: Int
 }
 
@@ -489,6 +540,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
     public var endpointUrl: String?
     public var deviceKeyOrToken: String?
     public var encryptionKeyB64: String?
+    public var clearEncryptionKey: Bool?
     public var events: [MobilePushEventKind]
     public var deepLinkScheme: String
     public var enabled: Bool
@@ -499,6 +551,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         endpointUrl: String? = nil,
         deviceKeyOrToken: String? = nil,
         encryptionKeyB64: String? = nil,
+        clearEncryptionKey: Bool? = nil,
         events: [MobilePushEventKind] = MobilePushEventKind.allCases,
         deepLinkScheme: String = "nous",
         enabled: Bool = true,
@@ -508,6 +561,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         self.endpointUrl = endpointUrl
         self.deviceKeyOrToken = deviceKeyOrToken
         self.encryptionKeyB64 = encryptionKeyB64
+        self.clearEncryptionKey = clearEncryptionKey
         self.events = events
         self.deepLinkScheme = deepLinkScheme
         self.enabled = enabled
@@ -515,7 +569,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case provider, endpointUrl, deviceKeyOrToken, encryptionKeyB64, events, deepLinkScheme, enabled, quietHours
+        case provider, endpointUrl, deviceKeyOrToken, encryptionKeyB64, clearEncryptionKey, events, deepLinkScheme, enabled, quietHours
     }
 
     public init(from decoder: Decoder) throws {
@@ -524,6 +578,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         endpointUrl = try c.decodeIfPresent(String.self, forKey: .endpointUrl)
         deviceKeyOrToken = try c.decodeIfPresent(String.self, forKey: .deviceKeyOrToken)
         encryptionKeyB64 = try c.decodeIfPresent(String.self, forKey: .encryptionKeyB64)
+        clearEncryptionKey = try c.decodeIfPresent(Bool.self, forKey: .clearEncryptionKey)
         if let rawEvents = try c.decodeIfPresent([String].self, forKey: .events) {
             events = MobilePushEventKind.decodeResilient(from: rawEvents).known
         } else {
@@ -540,6 +595,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         try c.encodeIfPresent(endpointUrl, forKey: .endpointUrl)
         try c.encodeIfPresent(deviceKeyOrToken, forKey: .deviceKeyOrToken)
         try c.encodeIfPresent(encryptionKeyB64, forKey: .encryptionKeyB64)
+        try c.encodeIfPresent(clearEncryptionKey, forKey: .clearEncryptionKey)
         try c.encode(events, forKey: .events)
         try c.encode(deepLinkScheme, forKey: .deepLinkScheme)
         try c.encode(enabled, forKey: .enabled)
@@ -560,6 +616,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
     public let enabled: Bool
     public let updatedAt: Int64
     public let quietHours: MobileQuietHours?
+    public let mutedSessionIds: [String]
 
     public init(
         deviceId: String,
@@ -573,7 +630,8 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         deepLinkScheme: String = "nous",
         enabled: Bool = true,
         updatedAt: Int64 = 0,
-        quietHours: MobileQuietHours? = nil
+        quietHours: MobileQuietHours? = nil,
+        mutedSessionIds: [String] = []
     ) {
         self.deviceId = deviceId
         self.provider = provider
@@ -587,10 +645,11 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         self.enabled = enabled
         self.updatedAt = updatedAt
         self.quietHours = quietHours
+        self.mutedSessionIds = mutedSessionIds
     }
 
     enum CodingKeys: String, CodingKey {
-        case deviceId, provider, endpointUrl, hasDeviceKeyOrToken, deviceKeyHint, hasEncryptionKey, events, deepLinkScheme, enabled, updatedAt, quietHours
+        case deviceId, provider, endpointUrl, hasDeviceKeyOrToken, deviceKeyHint, hasEncryptionKey, events, deepLinkScheme, enabled, updatedAt, quietHours, mutedSessionIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -613,6 +672,7 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
         quietHours = try c.decodeIfPresent(MobileQuietHours.self, forKey: .quietHours)
+        mutedSessionIds = try c.decodeIfPresent([String].self, forKey: .mutedSessionIds) ?? []
     }
 }
 
@@ -1019,12 +1079,14 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
 
     public var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-            return t
+            let clean = SessionTitleSanitizer.sanitize(t, maxChars: 64)
+            if !clean.isEmpty { return clean }
         }
         if let preview = firstUserPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
-            return String(preview.prefix(64))
+            let clean = SessionTitleSanitizer.sanitize(preview, maxChars: 64)
+            if !clean.isEmpty { return clean }
         }
-        return "Session \(id.prefix(8))"
+        return SessionTitleSanitizer.formatFallbackTitle(sessionId: id)
     }
 
     public var isActiveTurn: Bool {
@@ -1128,9 +1190,11 @@ public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
     }
     public var isConversationalVisible: Bool {
         switch kind {
-        case "user_msg", "user_steer", "assistant_final", "thinking", "reasoning", "error",
+        case "user_msg", "user_steer", "assistant_final", "assistant_narration", "assistant_segment",
+             "thinking", "reasoning", "error", "cancelled",
              "child_report", "approval_req", "approval_res",
-             "decision_requested", "decision_answered", "session_rolled_over":
+             "decision_requested", "decision_answered", "browser_takeover_req",
+             "provider_failover", "model_switch", "session_rolled_over":
             return true
         default:
             return false
@@ -1369,6 +1433,7 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
     public let level: String
     public let source: String?
     public let createdAt: Int64
+    public let expiresAt: Int64?
 
     public init(
         approvalId: String,
@@ -1386,7 +1451,8 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         grantScopeHint: String? = nil,
         level: String = "L2",
         source: String? = nil,
-        createdAt: Int64
+        createdAt: Int64,
+        expiresAt: Int64? = nil
     ) {
         self.approvalId = approvalId
         self.sessionId = sessionId
@@ -1404,15 +1470,16 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
         self.level = level
         self.source = source
         self.createdAt = createdAt
+        self.expiresAt = expiresAt
     }
 
     public var isHardL2: Bool {
         riskTier == .hardL2 || denyAllowSession == true
     }
 
-    /// Approval wait timeout on NodeAgent is 300s (5 minutes).
+    /// Server-provided expiration timestamp, falling back to NodeAgent's 300s (5 minute) default timeout.
     public var expiresAtMs: Int64 {
-        createdAt + 300_000
+        expiresAt ?? (createdAt + 300_000)
     }
 }
 
@@ -1514,36 +1581,50 @@ public struct FailedJob: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public typealias BrowserTakeoverRecord = BrowserTakeover
+
 public struct BrowserTakeover: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let sessionId: String
     public let botId: String?
+    public let botName: String?
+    public let sessionTitle: String?
     public let nodeId: String
+    public let nodeName: String?
     public let profileId: String
     public let tabLabel: String?
     public let reason: String
     public let hintUrl: String?
+    public let screenshotUrl: String?
     public let createdAt: Int64?
 
     public init(
         id: String,
         sessionId: String,
         botId: String? = nil,
+        botName: String? = nil,
+        sessionTitle: String? = nil,
         nodeId: String,
+        nodeName: String? = nil,
         profileId: String,
         tabLabel: String? = nil,
         reason: String,
         hintUrl: String? = nil,
+        screenshotUrl: String? = nil,
         createdAt: Int64? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
         self.botId = botId
+        self.botName = botName
+        self.sessionTitle = sessionTitle
         self.nodeId = nodeId
+        self.nodeName = nodeName
         self.profileId = profileId
         self.tabLabel = tabLabel
         self.reason = reason
         self.hintUrl = hintUrl
+        self.screenshotUrl = screenshotUrl
         self.createdAt = createdAt
     }
 }
@@ -2070,6 +2151,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
     public let pendingTerminalAttention: [TerminalAttention]
     public let offlineNodes: [NodeSummary]
     public let failedJobs: [FailedJob]
+    public let serverActionableCount: Int?
     public let totalCount: Int
 
     public static let empty = InboxPayload(
@@ -2085,7 +2167,15 @@ public struct InboxPayload: Codable, Sendable, Equatable {
     )
 
     public var actionableCount: Int {
-        pendingApprovals.count + pendingDecisions.count + failedJobs.count
+        if let serverActionableCount {
+            return serverActionableCount
+        }
+        return pendingApprovals.count
+            + pendingDecisions.count
+            + pendingDrafts.count
+            + pendingTakeovers.count
+            + pendingTerminalAttention.count
+            + failedJobs.count
     }
 
     public var visibleItemCount: Int {
@@ -2107,6 +2197,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         pendingTerminalAttention: [TerminalAttention],
         offlineNodes: [NodeSummary] = [],
         failedJobs: [FailedJob],
+        actionableCount: Int? = nil,
         totalCount: Int? = nil
     ) {
         self.generatedAt = generatedAt
@@ -2117,6 +2208,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         self.pendingTerminalAttention = pendingTerminalAttention
         self.offlineNodes = offlineNodes
         self.failedJobs = failedJobs
+        self.serverActionableCount = actionableCount
         self.totalCount = totalCount ?? (
             pendingApprovals.count
                 + pendingDecisions.count
@@ -2130,6 +2222,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case generatedAt, pendingApprovals, pendingDecisions, pendingDrafts, pendingTakeovers, pendingTerminalAttention, offlineNodes, failedJobs, totalCount
+        case serverActionableCount = "actionableCount"
     }
 
     public init(from decoder: Decoder) throws {
@@ -2142,6 +2235,7 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         pendingTerminalAttention = try c.decodeIfPresent([TerminalAttention].self, forKey: .pendingTerminalAttention) ?? []
         offlineNodes = try c.decodeIfPresent([NodeSummary].self, forKey: .offlineNodes) ?? []
         failedJobs = try c.decodeIfPresent([FailedJob].self, forKey: .failedJobs) ?? []
+        serverActionableCount = try c.decodeIfPresent(Int.self, forKey: .serverActionableCount)
         totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? (
             pendingApprovals.count + pendingDecisions.count + pendingDrafts.count + pendingTakeovers.count + pendingTerminalAttention.count + offlineNodes.count + failedJobs.count
         )
@@ -2150,8 +2244,31 @@ public struct InboxPayload: Codable, Sendable, Equatable {
 
 // MARK: - Bootstrap & Delta Sync Responses
 
+public struct HubBootstrapMetadata: Sendable, Equatable {
+    public let hubName: String?
+    public let profileName: String?
+    public let hubInstanceId: String?
+    public let hubFingerprint: String?
+
+    public init(
+        hubName: String? = nil,
+        profileName: String? = nil,
+        hubInstanceId: String? = nil,
+        hubFingerprint: String? = nil
+    ) {
+        self.hubName = hubName
+        self.profileName = profileName
+        self.hubInstanceId = hubInstanceId
+        self.hubFingerprint = hubFingerprint
+    }
+}
+
 public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
     public let authenticated: Bool
+    public let hubName: String?
+    public let profileName: String?
+    public let hubInstanceId: String?
+    public let hubFingerprint: String?
     public let latestSyncSeq: Int
     public let networkBoundary: NetworkBoundary?
     public let nodes: [NodeSummary]
@@ -2162,12 +2279,16 @@ public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
     public let inbox: InboxPayload
 
     enum CodingKeys: String, CodingKey {
-        case authenticated, latestSyncSeq, networkBoundary, nodes, bots, sessions, projects, workstreams, inbox
+        case authenticated, hubName, profileName, hubInstanceId, hubFingerprint, latestSyncSeq, networkBoundary, nodes, bots, sessions, projects, workstreams, inbox
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         authenticated = try c.decodeIfPresent(Bool.self, forKey: .authenticated) ?? true
+        hubName = try c.decodeIfPresent(String.self, forKey: .hubName)
+        profileName = try c.decodeIfPresent(String.self, forKey: .profileName)
+        hubInstanceId = try c.decodeIfPresent(String.self, forKey: .hubInstanceId)
+        hubFingerprint = try c.decodeIfPresent(String.self, forKey: .hubFingerprint)
         latestSyncSeq = try c.decodeIfPresent(Int.self, forKey: .latestSyncSeq) ?? 0
         networkBoundary = try c.decodeIfPresent(NetworkBoundary.self, forKey: .networkBoundary)
         nodes = try c.decodeIfPresent([NodeSummary].self, forKey: .nodes) ?? []
@@ -2177,6 +2298,87 @@ public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
         workstreams = try c.decodeIfPresent([WorkstreamSummary].self, forKey: .workstreams) ?? []
         inbox = try c.decodeIfPresent(InboxPayload.self, forKey: .inbox) ?? .empty
     }
+}
+
+public struct CronPreviewResponse: Codable, Sendable, Equatable {
+    public let valid: Bool
+    public let expr: String?
+    public let timezone: String?
+    public let nextRuns: [Int64]
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case valid, expr, timezone, nextRuns, error
+    }
+
+    public init(valid: Bool, expr: String? = nil, timezone: String? = nil, nextRuns: [Int64] = [], error: String? = nil) {
+        self.valid = valid
+        self.expr = expr
+        self.timezone = timezone
+        self.nextRuns = nextRuns
+        self.error = error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        valid = try c.decodeIfPresent(Bool.self, forKey: .valid) ?? false
+        expr = try c.decodeIfPresent(String.self, forKey: .expr)
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        nextRuns = try c.decodeIfPresent([Int64].self, forKey: .nextRuns) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct CronRunHistoryItem: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { jobId }
+    public let jobId: String
+    public let runId: String
+    public let sessionId: String
+    public let state: String
+    public let createdAt: Int64
+    public let startedAt: Int64?
+    public let finishedAt: Int64?
+    public let durationMs: Int?
+    public let errorText: String?
+
+    public init(
+        jobId: String,
+        runId: String,
+        sessionId: String,
+        state: String,
+        createdAt: Int64,
+        startedAt: Int64? = nil,
+        finishedAt: Int64? = nil,
+        durationMs: Int? = nil,
+        errorText: String? = nil
+    ) {
+        self.jobId = jobId
+        self.runId = runId
+        self.sessionId = sessionId
+        self.state = state
+        self.createdAt = createdAt
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.durationMs = durationMs
+        self.errorText = errorText
+    }
+}
+
+public struct CronRunsResponse: Codable, Sendable, Equatable {
+    public let cronJobId: String
+    public let runs: [CronRunHistoryItem]
+}
+
+public struct RotateDeviceTokenResponse: Codable, Sendable, Equatable {
+    public let device: ClientDeviceRecord
+    public let deviceToken: String
+}
+
+public struct SessionForkResponse: Codable, Sendable, Equatable {
+    public let session: SessionSummary
+    public let strategy: String?
+    public let copiedTurns: Int?
+    public let copiedCheckpoints: Int?
 }
 
 public struct SyncDeleteEntry: Codable, Sendable, Equatable {
@@ -2255,4 +2457,315 @@ public struct SubmitTurnResponse: Codable, Sendable, Equatable {
 
 public struct CreateSessionResponse: Codable, Sendable, Equatable {
     public let session: SessionSummary
+}
+
+// MARK: - Universal File Preview & Workspace Tree Contracts
+
+public enum FilePreviewKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case markdown
+    case text
+    case image
+    case pdf
+    case binary
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        self = FilePreviewKind(rawValue: raw) ?? .binary
+    }
+}
+
+public struct FilePreviewResponse: Codable, Sendable, Equatable {
+    public let nodeId: String
+    public let path: String
+    public let name: String
+    public let ext: String
+    public let kind: FilePreviewKind
+    public let mimeType: String
+    public let language: String?
+    public let size: Int
+    public let mtimeMs: Int64?
+    public let truncated: Bool
+    public let tooLarge: Bool
+    public let maxBytes: Int
+    public let lineCount: Int?
+    public let content: String?
+    public let rawUrl: String?
+
+    public init(
+        nodeId: String,
+        path: String,
+        name: String,
+        ext: String = "",
+        kind: FilePreviewKind,
+        mimeType: String = "application/octet-stream",
+        language: String? = nil,
+        size: Int = 0,
+        mtimeMs: Int64? = nil,
+        truncated: Bool = false,
+        tooLarge: Bool = false,
+        maxBytes: Int = 0,
+        lineCount: Int? = nil,
+        content: String? = nil,
+        rawUrl: String? = nil
+    ) {
+        self.nodeId = nodeId
+        self.path = path
+        self.name = name
+        self.ext = ext
+        self.kind = kind
+        self.mimeType = mimeType
+        self.language = language
+        self.size = size
+        self.mtimeMs = mtimeMs
+        self.truncated = truncated
+        self.tooLarge = tooLarge
+        self.maxBytes = maxBytes
+        self.lineCount = lineCount
+        self.content = content
+        self.rawUrl = rawUrl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId, path, name, ext, kind, mimeType, language, size, mtimeMs
+        case truncated, tooLarge, maxBytes, lineCount, content, rawUrl
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nodeId = try c.decodeIfPresent(String.self, forKey: .nodeId) ?? ""
+        path = try c.decode(String.self, forKey: .path)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+            ?? (path as NSString).lastPathComponent
+        ext = try c.decodeIfPresent(String.self, forKey: .ext) ?? ""
+        kind = try c.decodeIfPresent(FilePreviewKind.self, forKey: .kind) ?? .binary
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "application/octet-stream"
+        language = try c.decodeIfPresent(String.self, forKey: .language)
+        size = c.decodeResilientIntIfPresent(forKey: .size) ?? 0
+        mtimeMs = c.decodeResilientInt64IfPresent(forKey: .mtimeMs)
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        tooLarge = try c.decodeIfPresent(Bool.self, forKey: .tooLarge) ?? false
+        maxBytes = c.decodeResilientIntIfPresent(forKey: .maxBytes) ?? 0
+        lineCount = c.decodeResilientIntIfPresent(forKey: .lineCount)
+        content = try c.decodeIfPresent(String.self, forKey: .content)
+        rawUrl = try c.decodeIfPresent(String.self, forKey: .rawUrl)
+    }
+}
+
+public struct FilePreviewTarget: Sendable, Equatable, Hashable {
+    public let sessionId: String?
+    public let nodeId: String?
+    public let cwd: String?
+
+    public init(sessionId: String? = nil, nodeId: String? = nil, cwd: String? = nil) {
+        self.sessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.nodeId = nodeId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    public var isResolvable: Bool {
+        sessionId != nil || nodeId != nil
+    }
+}
+
+public struct FilePreviewOpenExternalResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let opened: Bool
+    public let path: String
+    public let app: String
+    public let command: String?
+    public let reason: String?
+    public let message: String?
+
+    public init(
+        ok: Bool,
+        opened: Bool,
+        path: String,
+        app: String,
+        command: String? = nil,
+        reason: String? = nil,
+        message: String? = nil
+    ) {
+        self.ok = ok
+        self.opened = opened
+        self.path = path
+        self.app = app
+        self.command = command
+        self.reason = reason
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok, opened, path, app, command, reason, message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok) ?? false
+        opened = try c.decodeIfPresent(Bool.self, forKey: .opened) ?? false
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        app = try c.decodeIfPresent(String.self, forKey: .app) ?? "default"
+        command = try c.decodeIfPresent(String.self, forKey: .command)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        message = try c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+public enum FilePreviewErrorCode: String, Sendable, Equatable {
+    case nodeOffline = "NODE_OFFLINE"
+    case fileNotFound = "FILE_NOT_FOUND"
+    case sessionNotFound = "SESSION_NOT_FOUND"
+    case nodeNotFound = "NODE_NOT_FOUND"
+    case pathOutsideAllowedRoots = "PATH_OUTSIDE_ALLOWED_ROOTS"
+    case sensitiveFileBlocked = "SENSITIVE_FILE_BLOCKED"
+    case fileTooLarge = "FILE_TOO_LARGE"
+    case notAFile = "NOT_A_FILE"
+    case missingPath = "MISSING_PATH"
+    case invalidPath = "INVALID_PATH"
+    case missingCwd = "MISSING_CWD"
+    case missingTarget = "MISSING_TARGET"
+    case unknown = "UNKNOWN"
+}
+
+public struct FilePreviewError: Error, Sendable, Equatable, LocalizedError {
+    public let code: FilePreviewErrorCode
+    public let status: Int?
+    public let message: String
+
+    public init(code: FilePreviewErrorCode, status: Int? = nil, message: String) {
+        self.code = code
+        self.status = status
+        self.message = message
+    }
+
+    public var errorDescription: String? {
+        message
+    }
+
+    public static func fromHttpResponse(status: Int, body: String) -> FilePreviewError {
+        struct HubErrBody: Decodable {
+            let error: String?
+            let message: String?
+        }
+        var rawCode: String? = nil
+        var rawMessage: String? = nil
+        if let data = body.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(HubErrBody.self, from: data) {
+            rawCode = decoded.error
+            rawMessage = decoded.message
+        }
+        let msg = (rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+            ?? (body.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+            ?? "HTTP \(status)"
+
+        if let rawCode, let matched = FilePreviewErrorCode(rawValue: rawCode.uppercased()) {
+            return FilePreviewError(code: matched, status: status, message: msg)
+        }
+        let fallbackCode: FilePreviewErrorCode = switch status {
+        case 503: .nodeOffline
+        case 413: .fileTooLarge
+        case 404: .fileNotFound
+        case 403: .pathOutsideAllowedRoots
+        case 400: .invalidPath
+        default: .unknown
+        }
+        return FilePreviewError(code: fallbackCode, status: status, message: msg)
+    }
+}
+
+public enum WorkspaceTreeEntryKind: String, Codable, Sendable, Equatable {
+    case dir
+    case file
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        self = WorkspaceTreeEntryKind(rawValue: raw) ?? .file
+    }
+}
+
+public struct WorkspaceTreeEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { path }
+    public let name: String
+    public let path: String
+    public let kind: WorkspaceTreeEntryKind
+    public let size: Int?
+
+    public init(name: String, path: String, kind: WorkspaceTreeEntryKind, size: Int? = nil) {
+        self.name = name
+        self.path = path
+        self.kind = kind
+        self.size = size
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, path, kind, size
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        path = try c.decode(String.self, forKey: .path)
+        kind = try c.decodeIfPresent(WorkspaceTreeEntryKind.self, forKey: .kind) ?? .file
+        size = c.decodeResilientIntIfPresent(forKey: .size)
+    }
+}
+
+public struct WorkspaceTreeResponse: Codable, Sendable, Equatable {
+    public let relPath: String
+    public let entries: [WorkspaceTreeEntry]
+    public let truncated: Bool
+
+    public init(relPath: String = "", entries: [WorkspaceTreeEntry] = [], truncated: Bool = false) {
+        self.relPath = relPath
+        self.entries = entries
+        self.truncated = truncated
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case relPath, entries, truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        relPath = try c.decodeIfPresent(String.self, forKey: .relPath) ?? ""
+        entries = try c.decodeIfPresent([WorkspaceTreeEntry].self, forKey: .entries) ?? []
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// Decodes an optional Int64 while tolerating finite floating-point numbers (such as Node.js `fs.statSync().mtimeMs`).
+    func decodeResilientInt64IfPresent(forKey key: Key) -> Int64? {
+        if let value = try? decodeIfPresent(Int64.self, forKey: key) {
+            return value
+        }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite {
+            let rounded = d.rounded()
+            if rounded >= Double(Int64.min) && rounded < Double(Int64.max) {
+                return Int64(rounded)
+            }
+        }
+        return nil
+    }
+
+    /// Decodes an optional Int while tolerating finite floating-point numbers from JSON backends.
+    func decodeResilientIntIfPresent(forKey key: Key) -> Int? {
+        if let value = try? decodeIfPresent(Int.self, forKey: key) {
+            return value
+        }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite {
+            let rounded = d.rounded()
+            if rounded >= Double(Int.min) && rounded < Double(Int.max) {
+                return Int(rounded)
+            }
+        }
+        return nil
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
 }

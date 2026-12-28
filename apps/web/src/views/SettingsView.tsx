@@ -516,7 +516,6 @@ export function SettingsView({
       );
       const ticketRes = await createDevicePairingTicket(hubUrl, {
         ttlSec: 60,
-        hubName: deriveHubDisplayName(hubUrl),
       });
       setPairingTicket(ticketRes);
     } catch (err) {
