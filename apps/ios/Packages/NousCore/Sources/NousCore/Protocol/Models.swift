@@ -2541,12 +2541,12 @@ public struct FilePreviewResponse: Codable, Sendable, Equatable {
         kind = try c.decodeIfPresent(FilePreviewKind.self, forKey: .kind) ?? .binary
         mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType) ?? "application/octet-stream"
         language = try c.decodeIfPresent(String.self, forKey: .language)
-        size = try c.decodeIfPresent(Int.self, forKey: .size) ?? 0
-        mtimeMs = try c.decodeIfPresent(Int64.self, forKey: .mtimeMs)
+        size = c.decodeResilientIntIfPresent(forKey: .size) ?? 0
+        mtimeMs = c.decodeResilientInt64IfPresent(forKey: .mtimeMs)
         truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
         tooLarge = try c.decodeIfPresent(Bool.self, forKey: .tooLarge) ?? false
-        maxBytes = try c.decodeIfPresent(Int.self, forKey: .maxBytes) ?? 0
-        lineCount = try c.decodeIfPresent(Int.self, forKey: .lineCount)
+        maxBytes = c.decodeResilientIntIfPresent(forKey: .maxBytes) ?? 0
+        lineCount = c.decodeResilientIntIfPresent(forKey: .lineCount)
         content = try c.decodeIfPresent(String.self, forKey: .content)
         rawUrl = try c.decodeIfPresent(String.self, forKey: .rawUrl)
     }
@@ -2697,6 +2697,18 @@ public struct WorkspaceTreeEntry: Codable, Sendable, Equatable, Identifiable {
         self.kind = kind
         self.size = size
     }
+
+    enum CodingKeys: String, CodingKey {
+        case name, path, kind, size
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        path = try c.decode(String.self, forKey: .path)
+        kind = try c.decodeIfPresent(WorkspaceTreeEntryKind.self, forKey: .kind) ?? .file
+        size = c.decodeResilientIntIfPresent(forKey: .size)
+    }
 }
 
 public struct WorkspaceTreeResponse: Codable, Sendable, Equatable {
@@ -2719,6 +2731,36 @@ public struct WorkspaceTreeResponse: Codable, Sendable, Equatable {
         relPath = try c.decodeIfPresent(String.self, forKey: .relPath) ?? ""
         entries = try c.decodeIfPresent([WorkspaceTreeEntry].self, forKey: .entries) ?? []
         truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+private extension KeyedDecodingContainer {
+    /// Decodes an optional Int64 while tolerating finite floating-point numbers (such as Node.js `fs.statSync().mtimeMs`).
+    func decodeResilientInt64IfPresent(forKey key: Key) -> Int64? {
+        if let value = try? decodeIfPresent(Int64.self, forKey: key) {
+            return value
+        }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite {
+            let rounded = d.rounded()
+            if rounded >= Double(Int64.min) && rounded < Double(Int64.max) {
+                return Int64(rounded)
+            }
+        }
+        return nil
+    }
+
+    /// Decodes an optional Int while tolerating finite floating-point numbers from JSON backends.
+    func decodeResilientIntIfPresent(forKey key: Key) -> Int? {
+        if let value = try? decodeIfPresent(Int.self, forKey: key) {
+            return value
+        }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite {
+            let rounded = d.rounded()
+            if rounded >= Double(Int.min) && rounded < Double(Int.max) {
+                return Int(rounded)
+            }
+        }
+        return nil
     }
 }
 

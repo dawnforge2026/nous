@@ -16,6 +16,13 @@ private struct FilePreviewNavItem: Hashable, Sendable {
     let resolvedPath: String
 }
 
+private struct FilePreviewFolderNavItem: Hashable, Sendable {
+    let sessionId: String?
+    let nodeId: String
+    let rootCwd: String
+    let relPath: String
+}
+
 private enum ReaderFontScalePreset: Double, CaseIterable, Identifiable {
     case compact = 0.9
     case standard = 1.0
@@ -56,7 +63,7 @@ struct FilePreviewSheetView: View {
     let initialRef: ClickableFileRef
     let target: FilePreviewTarget
 
-    @State private var navPath: [FilePreviewNavItem] = []
+    @State private var navPath = NavigationPath()
 
     var body: some View {
         NavigationStack(path: $navPath) {
@@ -68,6 +75,9 @@ struct FilePreviewSheetView: View {
                 isRoot: true,
                 onPushNested: { next in
                     navPath.append(next)
+                },
+                onBrowseFolder: { folder in
+                    navPath.append(folder)
                 }
             )
             .navigationDestination(for: FilePreviewNavItem.self) { item in
@@ -79,8 +89,22 @@ struct FilePreviewSheetView: View {
                     isRoot: false,
                     onPushNested: { next in
                         navPath.append(next)
+                    },
+                    onBrowseFolder: { folder in
+                        navPath.append(folder)
                     }
                 )
+            }
+            .navigationDestination(for: FilePreviewFolderNavItem.self) { folder in
+                if let store {
+                    WorkspaceFilesBrowserView(
+                        store: store,
+                        sessionId: folder.sessionId,
+                        nodeId: folder.nodeId,
+                        rootCwd: folder.rootCwd,
+                        relPath: folder.relPath
+                    )
+                }
             }
         }
         .presentationDetents([.large])
@@ -97,6 +121,7 @@ private struct FilePreviewDocumentScreen: View {
     let target: FilePreviewTarget
     let isRoot: Bool
     let onPushNested: (FilePreviewNavItem) -> Void
+    let onBrowseFolder: (FilePreviewFolderNavItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @AppStorage("nous.ios.reader.fontScale") private var storedFontScale: Double = 1.0
@@ -187,13 +212,81 @@ private struct FilePreviewDocumentScreen: View {
         return ext.isEmpty ? "text" : ext
     }
 
+    private var resolvedBrowseNodeId: String? {
+        if let nid = preview?.nodeId, !nid.isEmpty { return nid }
+        if let nid = target.nodeId, !nid.isEmpty { return nid }
+        if let sid = target.sessionId,
+           let session = store?.snapshot.sessions.first(where: { $0.id == sid }),
+           !session.nodeId.isEmpty {
+            return session.nodeId
+        }
+        return nil
+    }
+
+    private var resolvedBrowseFolderItem: FilePreviewFolderNavItem? {
+        guard store != nil, let nodeId = resolvedBrowseNodeId else { return nil }
+        let path = effectivePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+
+        let isAbsolute = path.hasPrefix("/")
+            || (path.count >= 3 && path[path.index(after: path.startIndex)] == ":")
+        if isAbsolute {
+            return FilePreviewFolderNavItem(
+                sessionId: target.sessionId,
+                nodeId: nodeId,
+                rootCwd: path,
+                relPath: ""
+            )
+        }
+        if let cwd = target.cwd, !cwd.isEmpty {
+            return FilePreviewFolderNavItem(
+                sessionId: target.sessionId,
+                nodeId: nodeId,
+                rootCwd: cwd,
+                relPath: path
+            )
+        }
+        if let sid = target.sessionId,
+           let session = store?.snapshot.sessions.first(where: { $0.id == sid }) {
+            if let wt = session.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wt.isEmpty {
+                return FilePreviewFolderNavItem(
+                    sessionId: target.sessionId,
+                    nodeId: nodeId,
+                    rootCwd: wt,
+                    relPath: path
+                )
+            }
+            if let pid = session.projectId,
+               let repo = store?.snapshot.projects.first(where: { $0.id == pid })?.repoPath.trimmingCharacters(in: .whitespacesAndNewlines),
+               !repo.isEmpty {
+                return FilePreviewFolderNavItem(
+                    sessionId: target.sessionId,
+                    nodeId: nodeId,
+                    rootCwd: repo,
+                    relPath: path
+                )
+            }
+        }
+        return FilePreviewFolderNavItem(
+            sessionId: target.sessionId,
+            nodeId: nodeId,
+            rootCwd: path,
+            relPath: ""
+        )
+    }
+
     private var nodeDisplayName: String? {
-        let nid = preview?.nodeId.isEmpty == false ? preview?.nodeId : target.nodeId
-        guard let nid, !nid.isEmpty else { return nil }
+        guard let nid = resolvedBrowseNodeId else { return nil }
         return store?.snapshot.nodes.first(where: { $0.id == nid })?.name ?? nid
     }
 
     private var metadataSubtitle: String {
+        if isLoading && preview == nil {
+            return ref.lineRangeLabel.map { "#\($0)" } ?? L10n.t("Loading…", "加载中…")
+        }
+        if loadError != nil {
+            return L10n.t("Preview unavailable", "预览不可用")
+        }
         guard let p = preview else {
             return ref.lineRangeLabel.map { "#\($0)" } ?? L10n.t("Loading…", "加载中…")
         }
@@ -1292,37 +1385,60 @@ private struct FilePreviewDocumentScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                HStack(spacing: 10) {
-                    Button {
-                        Haptics.light()
-                        reloadToken += 1
-                    } label: {
-                        Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(NousTheme.primaryButtonFg)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
-                            .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(spacing: 10) {
+                    if error.code == .notAFile, let folderItem = resolvedBrowseFolderItem {
+                        Button {
+                            Haptics.light()
+                            onBrowseFolder(folderItem)
+                        } label: {
+                            Label(L10n.t("Browse Folder", "浏览目录"), systemImage: "folder.badge.magnifyingglass")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NousTheme.primaryButtonFg)
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(NousTheme.primaryButtonBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("file-preview-browse-folder-button")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("file-preview-retry-button")
 
-                    Button {
-                        copyText(effectivePath)
-                        copiedPath = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedPath = false }
-                    } label: {
-                        Label(
-                            copiedPath ? L10n.t("Copied", "已复制") : L10n.t("Copy Path", "复制路径"),
-                            systemImage: copiedPath ? "checkmark" : "doc.on.doc"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.light()
+                            reloadToken += 1
+                        } label: {
+                            let isPrimary = !(error.code == .notAFile && resolvedBrowseFolderItem != nil)
+                            Label(L10n.t("Retry", "重试"), systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isPrimary ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(
+                                    isPrimary ? NousTheme.primaryButtonBg : NousTheme.surfaceElevated,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("file-preview-retry-button")
+
+                        Button {
+                            copyText(effectivePath)
+                            copiedPath = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedPath = false }
+                        } label: {
+                            Label(
+                                copiedPath ? L10n.t("Copied", "已复制") : L10n.t("Copy Path", "复制路径"),
+                                systemImage: copiedPath ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(NousTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(22)
