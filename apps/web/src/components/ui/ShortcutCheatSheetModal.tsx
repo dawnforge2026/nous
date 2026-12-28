@@ -28,6 +28,7 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       title: "导航 Navigation",
       items: [
         { label: "全局命令与搜索面板", keys: [fmt("K")] },
+        { label: "全局全文搜索 (会话 · 需求 · 文档)", keys: [fmt("F", { shift: true })] },
         { label: "切换「待你处理」抽屉", keys: [fmt("I", { shift: true })] },
         { label: "折叠 / 展开侧边栏", keys: [fmt("B")] },
         { label: "历史会话后退 / 前进", keys: [fmt("["), fmt("]")] },

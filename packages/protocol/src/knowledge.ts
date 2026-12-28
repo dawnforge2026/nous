@@ -285,4 +285,67 @@ export const KnowledgeFileWriteResultSchema = z.object({
 });
 export type KnowledgeFileWriteResult = z.infer<typeof KnowledgeFileWriteResultSchema>;
 
+export const TEMPLATE_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const TEMPLATE_VARIABLE_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+
+export const PROMPT_TEMPLATE_CATEGORIES = [
+  "engineering",
+  "review",
+  "ops",
+  "planning",
+  "custom",
+] as const;
+
+export const PromptTemplateCategorySchema = z.enum(PROMPT_TEMPLATE_CATEGORIES);
+export type PromptTemplateCategory = z.infer<typeof PromptTemplateCategorySchema>;
+
+export const PromptTemplateSourceSchema = z.enum(["builtin", "global", "bot"]);
+export type PromptTemplateSource = z.infer<typeof PromptTemplateSourceSchema>;
+
+export const PromptTemplateScopeSchema = z.enum(["global", "bot"]);
+export type PromptTemplateScope = z.infer<typeof PromptTemplateScopeSchema>;
+
+export const PromptTemplateVariableSchema = z.object({
+  name: z.string().regex(TEMPLATE_VARIABLE_NAME_REGEX),
+  label: z.string().min(1).max(120).optional(),
+  defaultValue: z.string().max(2000).optional(),
+  required: z.boolean().optional(),
+});
+export type PromptTemplateVariable = z.infer<typeof PromptTemplateVariableSchema>;
+
+export const PromptTemplateSchema = z.object({
+  name: z.string().regex(TEMPLATE_SLUG_REGEX),
+  title: z.string().min(1).max(120),
+  description: z.string().max(400).default(""),
+  category: PromptTemplateCategorySchema.default("custom"),
+  variables: z.array(PromptTemplateVariableSchema).default([]),
+  defaultBotSlug: z.string().regex(TEMPLATE_SLUG_REGEX).optional(),
+  body: z.string(),
+  source: PromptTemplateSourceSchema,
+  path: z.string().min(1).optional(),
+  overridesBuiltin: z.boolean().optional(),
+});
+export type PromptTemplate = z.infer<typeof PromptTemplateSchema>;
+
+export const PromptTemplateUpsertInputSchema = z.object({
+  name: z.string().regex(TEMPLATE_SLUG_REGEX),
+  title: z.string().min(1).max(120),
+  description: z.string().max(400).optional().default(""),
+  category: PromptTemplateCategorySchema.optional().default("custom"),
+  variables: z.array(PromptTemplateVariableSchema).optional(),
+  defaultBotSlug: z.string().regex(TEMPLATE_SLUG_REGEX).optional(),
+  body: z.string().min(1),
+  scope: PromptTemplateScopeSchema.optional().default("global"),
+  botId: z.string().min(1).optional(),
+  commitMessage: z.string().max(200).optional(),
+});
+export type PromptTemplateUpsertInput = z.infer<typeof PromptTemplateUpsertInputSchema>;
+
+export const PromptTemplateRenderResultSchema = z.object({
+  rendered: z.string(),
+  missingRequired: z.array(z.string()),
+});
+export type PromptTemplateRenderResult = z.infer<typeof PromptTemplateRenderResultSchema>;
+
+
 

@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BookmarkPlus,
   Check,
   ChevronDown,
   ChevronRight,
@@ -380,6 +381,7 @@ export interface ConversationTurnBlockProps {
   linkContext?: ActiveLinkContext;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onCopyText: (key: string, text: string) => Promise<void>;
+  onSaveAsTemplate?: (text: string) => void;
   onQuickReply: (optionText: string) => Promise<void>;
   onResolveApproval: (
     approvalId: string,
@@ -441,6 +443,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.onOpenFile !== next.onOpenFile ||
     prev.onOpenBrowserTakeover !== next.onOpenBrowserTakeover ||
     prev.onCopyText !== next.onCopyText ||
+    prev.onSaveAsTemplate !== next.onSaveAsTemplate ||
     prev.onQuickReply !== next.onQuickReply ||
     prev.onResolveApproval !== next.onResolveApproval ||
     prev.onCancelTakeover !== next.onCancelTakeover ||
@@ -535,6 +538,7 @@ function ConversationTurnBlockInner({
   linkContext,
   onOpenBrowserTakeover,
   onCopyText,
+  onSaveAsTemplate,
   onQuickReply,
   onResolveApproval,
   onCancelTakeover,
@@ -851,6 +855,19 @@ function ConversationTurnBlockInner({
                 <Copy size={11} />
               )}
             </button>
+            {onSaveAsTemplate && parsedChannel.body.trim().length > 0 && (
+              <button
+                type="button"
+                data-testid="save-as-template-btn"
+                className="ui-btn ui-btn-ghost ui-btn-xs"
+                style={{ height: 20, padding: "0 5px", fontSize: 11 }}
+                onClick={() => onSaveAsTemplate(parsedChannel.body)}
+                title="将此消息存为可复用提示词模板"
+              >
+                <BookmarkPlus size={11} />
+                <span>存为模板</span>
+              </button>
+            )}
             {!readOnly && !isRunning && !isEditingThisTurn && (
               <button
                 type="button"

@@ -1,5 +1,74 @@
 import { readFileSync } from "node:fs";
+import type { PromptTemplate, PromptTemplateRenderResult, PromptTemplateVariable } from "@nous/protocol";
 import { printOut, type CliContext } from "../cli-helpers.js";
+
+const CLI_TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_-]{0,63})\s*\}\}/g;
+
+function renderPromptTemplateLocal(
+  template: Pick<PromptTemplate, "body" | "variables">,
+  values: Record<string, string | undefined>,
+): PromptTemplateRenderResult {
+  const byName = new Map<string, PromptTemplateVariable>(
+    template.variables.map((v) => [v.name, v]),
+  );
+  const missingRequired: string[] = [];
+  for (const v of template.variables) {
+    if (!v.required) continue;
+    const provided = values[v.name];
+    const hasProvided = typeof provided === "string" && provided.trim().length > 0;
+    const hasDefault = typeof v.defaultValue === "string" && v.defaultValue.trim().length > 0;
+    if (!hasProvided && !hasDefault) missingRequired.push(v.name);
+  }
+  const rendered = template.body.replace(
+    CLI_TEMPLATE_PLACEHOLDER_RE,
+    (fullMatch, rawName: string) => {
+      const name = rawName.trim();
+      const provided = values[name];
+      if (typeof provided === "string" && provided.length > 0) return provided;
+      const meta = byName.get(name);
+      if (meta && meta.defaultValue !== undefined) return meta.defaultValue;
+      return fullMatch;
+    },
+  );
+  return { rendered, missingRequired };
+}
+
+function collectRepeatedOption(val: string, prev: string[]): string[] {
+  return [...prev, val];
+}
+
+function parseVariableSpec(raw: string): PromptTemplateVariable {
+  const parts = raw.split(":");
+  const name = (parts[0] ?? "").trim();
+  if (!name) {
+    throw new Error(`Invalid --var specification "${raw}": variable name is required`);
+  }
+  const hasRequiredFlag = parts.length >= 3 && parts[parts.length - 1]?.trim().toLowerCase() === "required";
+  const defaultValueParts = hasRequiredFlag ? parts.slice(1, -1) : parts.slice(1);
+  const defaultValue = defaultValueParts.length > 0 ? defaultValueParts.join(":") : undefined;
+  return {
+    name,
+    ...(defaultValue !== undefined && defaultValue !== "" ? { defaultValue } : {}),
+    ...(hasRequiredFlag ? { required: true } : {}),
+  };
+}
+
+function parseKeyValueVars(entries: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of entries) {
+    const eqIdx = raw.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new Error(`Invalid --var "${raw}": expected key=value format`);
+    }
+    const key = raw.slice(0, eqIdx).trim();
+    const val = raw.slice(eqIdx + 1);
+    if (!key) {
+      throw new Error(`Invalid --var "${raw}": variable name cannot be empty`);
+    }
+    out[key] = val;
+  }
+  return out;
+}
 
 export function registerKnowledgeCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -136,6 +205,185 @@ export function registerKnowledgeCommands(ctx: CliContext): void {
         }),
         g.json,
       );
+    });
+
+  // Git-Backed Prompt Templates (`nous templates list|show|create|delete|render`)
+  const templatesCmd = program
+    .command("templates")
+    .description("Manage Git-backed slash prompt templates with variables");
+
+  templatesCmd
+    .command("list")
+    .description("List built-in, global, and per-bot prompt templates")
+    .option("--bot <botId>", "Include per-bot template overrides for a specific Bot")
+    .option("--category <category>", "Filter by category (engineering|review|ops|planning|custom)")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const params = new URLSearchParams();
+      if (opts.bot) params.set("botId", String(opts.bot));
+      if (opts.category) params.set("category", String(opts.category));
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const res = (await hubApi(`/api/v1/knowledge/templates${qs}`)) as {
+        templates: PromptTemplate[];
+      };
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      if (!res.templates?.length) {
+        console.log("No prompt templates found.");
+        return;
+      }
+      for (const tpl of res.templates) {
+        const varList = tpl.variables.length
+          ? ` [${tpl.variables.map((v) => `{{${v.name}}}`).join(", ")}]`
+          : "";
+        console.log(
+          `/${tpl.name} (${tpl.source} · ${tpl.category}) — ${tpl.title}${varList}`,
+        );
+        if (tpl.description) {
+          console.log(`  ${tpl.description}`);
+        }
+      }
+    });
+
+  templatesCmd
+    .command("show <slug>")
+    .description("Show a prompt template definition and body")
+    .option("--bot <botId>", "Resolve template in the context of a specific Bot")
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.bot ? `?botId=${encodeURIComponent(String(opts.bot))}` : "";
+      const res = (await hubApi(`/api/v1/knowledge/templates/${encodeURIComponent(slug)}${qs}`)) as {
+        template: PromptTemplate;
+      };
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      const t = res.template;
+      console.log(`/${t.name} — ${t.title} [${t.source} · ${t.category}]`);
+      if (t.description) console.log(t.description);
+      if (t.variables.length > 0) {
+        console.log(
+          `Variables: ${t.variables
+            .map(
+              (v) =>
+                `${v.name}${v.required ? "*" : ""}${v.defaultValue !== undefined ? `=${JSON.stringify(v.defaultValue)}` : ""}`,
+            )
+            .join(", ")}`,
+        );
+      }
+      console.log("---");
+      console.log(t.body);
+    });
+
+  templatesCmd
+    .command("create")
+    .description("Create or update a Git-backed prompt template")
+    .requiredOption("--name <slug>", "Template slug (lowercase ASCII, digits, - or _)")
+    .requiredOption("--title <title>", "Human-readable template title")
+    .option("--description <desc>", "Short description", "")
+    .option("--category <cat>", "Category: engineering|review|ops|planning|custom", "custom")
+    .option("--scope <scope>", "Storage scope: global|bot", "global")
+    .option("--bot <botId>", "Target Bot ID or name (required when --scope bot)")
+    .option("--default-bot <slug>", "Optional default bot slug hint")
+    .option("--body <text>", "Template prompt body (supports {{variable}} placeholders)")
+    .option("--file <absPath>", "Read template prompt body from a local file")
+    .option(
+      "--var <spec>",
+      "Optional variable spec (name[:defaultValue][:required]); repeatable",
+      collectRepeatedOption,
+      [],
+    )
+    .option("--message <commitMsg>", "Optional Git commit message")
+    .action(async (opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const bodyText =
+        typeof opts.file === "string"
+          ? readFileSync(opts.file, "utf-8")
+          : String(opts.body ?? "");
+      if (!bodyText.trim()) {
+        throw new Error("Either --body <text> or --file <absPath> must be provided.");
+      }
+      const variables = Array.isArray(opts.var) && opts.var.length > 0
+        ? (opts.var as string[]).map(parseVariableSpec)
+        : undefined;
+      const res = await hubApi("/api/v1/knowledge/templates", {
+        method: "POST",
+        body: JSON.stringify({
+          name: String(opts.name),
+          title: String(opts.title),
+          description: String(opts.description ?? ""),
+          category: String(opts.category ?? "custom"),
+          scope: String(opts.scope ?? "global"),
+          ...(opts.bot ? { botId: String(opts.bot) } : {}),
+          ...(opts.defaultBot ? { defaultBotSlug: String(opts.defaultBot) } : {}),
+          ...(variables ? { variables } : {}),
+          ...(opts.message ? { commitMessage: String(opts.message) } : {}),
+          body: bodyText,
+        }),
+      });
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      const saved = res as { template: PromptTemplate; path: string; commitOid: string };
+      console.log(`Saved /${saved.template.name} -> ${saved.path} (${saved.commitOid.slice(0, 7)})`);
+    });
+
+  templatesCmd
+    .command("delete <slug>")
+    .description("Delete a custom Git-backed prompt template (built-in templates are read-only)")
+    .option("--scope <scope>", "Storage scope: global|bot", "global")
+    .option("--bot <botId>", "Target Bot ID or name (required when --scope bot)")
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const params = new URLSearchParams({ scope: String(opts.scope ?? "global") });
+      if (opts.bot) params.set("botId", String(opts.bot));
+      const res = await hubApi(
+        `/api/v1/knowledge/templates/${encodeURIComponent(slug)}?${params.toString()}`,
+        { method: "DELETE" },
+      );
+      if (g.json) {
+        printOut(res, true);
+        return;
+      }
+      const deleted = res as { slug: string; path: string; commitOid: string };
+      console.log(`Deleted /${deleted.slug} (${deleted.path}, ${deleted.commitOid.slice(0, 7)})`);
+    });
+
+  templatesCmd
+    .command("render <slug>")
+    .description("Render a prompt template with --var key=value substitutions")
+    .option("--bot <botId>", "Resolve template in the context of a specific Bot")
+    .option("--var <key=value>", "Variable value (repeatable)", collectRepeatedOption, [])
+    .action(async (slug: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const qs = opts.bot ? `?botId=${encodeURIComponent(String(opts.bot))}` : "";
+      const res = (await hubApi(`/api/v1/knowledge/templates/${encodeURIComponent(slug)}${qs}`)) as {
+        template: PromptTemplate;
+      };
+      const values = parseKeyValueVars(Array.isArray(opts.var) ? (opts.var as string[]) : []);
+      const renderedResult = renderPromptTemplateLocal(res.template, values);
+      if (g.json) {
+        printOut(
+          {
+            slug: res.template.name,
+            title: res.template.title,
+            source: res.template.source,
+            ...renderedResult,
+          },
+          true,
+        );
+        return;
+      }
+      if (renderedResult.missingRequired.length > 0) {
+        console.error(
+          `Warning: missing required variables: ${renderedResult.missingRequired.join(", ")}`,
+        );
+      }
+      console.log(renderedResult.rendered);
     });
 }
 

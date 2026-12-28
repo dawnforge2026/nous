@@ -109,6 +109,11 @@ nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
 nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
 nous knowledge revert <commitOid> --json
+nous templates list [--bot <botId>] [--category review] --json
+nous templates show code-review --json
+nous templates create --name release-audit --title "Release Audit" --category ops --body "Audit {{version}} before release." --json
+nous templates render code-review --var target="apps/hub" --json
+nous templates delete release-audit --scope global --json
 nous drafts list --status proposed --json
 # Skill/invariant drafts default to `--scope bot` (writes into the source Bot's private knowledge repo); pass `--scope global` to promote globally.
 nous drafts approve <draftId> [--scope bot|global] --json
