@@ -135,6 +135,7 @@ struct WorkstreamDetailView: View {
         .background(NousTheme.surface.ignoresSafeArea())
         .navigationTitle(workstream?.title ?? L10n.t("Workstream", "工作流"))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .refreshable {
             await loadWorkstreamDetail(forceReloadActiveDoc: true)
         }

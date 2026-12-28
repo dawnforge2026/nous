@@ -3,6 +3,7 @@ import SwiftUI
 
 struct RootCockpitView: View {
     @Bindable var store: MultiHubStore
+    var notificationManager: MobileNotificationManager
     var initialModalRoute: String? = nil
     var startConversationAtTop: Bool = false
 
@@ -34,6 +35,17 @@ struct RootCockpitView: View {
             } else {
                 TabView(selection: $store.selectedTab) {
                     NavigationStack {
+                        SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
+                            .toolbar { topCockpitToolbar }
+                            .offlineReconnectInset(store: store)
+                    }
+                    .tabItem {
+                        Label(L10n.tabSessions(), systemImage: "bubble.left.and.bubble.right.fill")
+                            .accessibilityIdentifier("tab-sessions")
+                    }
+                    .tag(CockpitTab.sessions)
+
+                    NavigationStack {
                         NeedsYouView(store: store)
                             .toolbar { topCockpitToolbar }
                             .offlineReconnectInset(store: store)
@@ -44,17 +56,6 @@ struct RootCockpitView: View {
                     }
                     .badge(store.snapshot.inbox.actionableCount)
                     .tag(CockpitTab.needsYou)
-
-                    NavigationStack {
-                        SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
-                            .toolbar { topCockpitToolbar }
-                            .offlineReconnectInset(store: store)
-                    }
-                    .tabItem {
-                        Label(L10n.tabSessions(), systemImage: "bubble.left.and.bubble.right.fill")
-                            .accessibilityIdentifier("tab-sessions")
-                    }
-                    .tag(CockpitTab.sessions)
 
                     NavigationStack {
                         FleetView(
@@ -77,8 +78,28 @@ struct RootCockpitView: View {
                 .tint(NousTheme.accent)
             }
 
+            // Global Floating Calm Precision In-App Alert Banner
+            if let alert = notificationManager.activeBanner {
+                InAppAlertBannerView(
+                    alert: alert,
+                    onOpen: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            notificationManager.openAlert(alert, store: store)
+                        }
+                    },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            notificationManager.dismissBanner()
+                        }
+                    }
+                )
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(60)
+            }
+
             // Global Floating Calm Precision Error Toast (never silently swallow store.lastErrorMessage)
-            if let errorMessage = store.lastErrorMessage, !errorMessage.isEmpty {
+            if let errorMessage = store.lastErrorMessage, !errorMessage.isEmpty, notificationManager.activeBanner == nil {
                 ErrorToastBanner(message: errorMessage) {
                     withAnimation(.easeOut(duration: 0.2)) {
                         store.clearError()
@@ -90,6 +111,7 @@ struct RootCockpitView: View {
             }
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.lastErrorMessage)
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: notificationManager.activeBanner?.id)
         .sheet(isPresented: $showHubSwitcher) {
             HubSwitcherSheet(
                 store: store,
@@ -98,7 +120,7 @@ struct RootCockpitView: View {
             )
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheetView(store: store)
+            SettingsSheetView(store: store, notificationManager: notificationManager)
         }
         .sheet(isPresented: $showQRScanner) {
             QRScannerSheetView(store: store, initialInput: store.pendingPairingUri)

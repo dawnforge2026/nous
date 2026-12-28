@@ -1278,7 +1278,11 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         ? ctx.orchestrator.countSessionEventsBefore(sessionId, earliestSeq, {
             includeSuperseded,
           }) > 0
-        : false;
+        : afterSeq !== undefined && Number.isFinite(afterSeq) && afterSeq > 0
+          ? ctx.orchestrator.countSessionEventsBefore(sessionId, afterSeq + 1, {
+              includeSuperseded,
+            }) > 0
+          : false;
     const rawSession = ctx.orchestrator.getSession(sessionId);
     const isRunningSession = Boolean(rawSession && isActiveTurnStatus(rawSession.status));
     const activeTurnStartedAt = isRunningSession

@@ -7,6 +7,7 @@ import UIKit
 @main
 struct NousApp: App {
     @State private var store: MultiHubStore
+    @State private var notificationManager = MobileNotificationManager()
     @Environment(\.scenePhase) private var scenePhase
 
     private let forcedThemeOverride: ColorScheme?
@@ -69,12 +70,24 @@ struct NousApp: App {
             ZStack {
                 RootCockpitView(
                     store: store,
+                    notificationManager: notificationManager,
                     initialModalRoute: initialModalRoute,
                     startConversationAtTop: startConversationAtTop
                 )
                     .task {
+                        notificationManager.attach(store: store)
                         if !store.isShowcaseMode {
+                            if !store.hubs.isEmpty {
+                                await notificationManager.requestAuthorizationIfNeeded(isShowcaseMode: false)
+                            }
                             await store.connectActiveHub()
+                        }
+                    }
+                    .onChange(of: store.hubs.count) { _, nextCount in
+                        if nextCount > 0 && !store.isShowcaseMode {
+                            Task {
+                                await notificationManager.requestAuthorizationIfNeeded(isShowcaseMode: false)
+                            }
                         }
                     }
                     .onOpenURL { url in

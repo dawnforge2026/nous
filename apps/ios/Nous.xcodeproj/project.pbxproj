@@ -32,6 +32,7 @@
 		A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001A2C00000100000001 /* SessionInspectorSheetView.swift */; };
 		A100001A2C00000100000001 /* WorkstreamDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001B2C00000100000001 /* WorkstreamDetailView.swift */; };
 		A100001B2C00000100000001 /* CronEditorSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001C2C00000100000001 /* CronEditorSheetView.swift */; };
+		A100001C2C00000100000001 /* MobileNotificationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200001D2C00000100000001 /* MobileNotificationManager.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -73,6 +74,7 @@
 		A200001A2C00000100000001 /* SessionInspectorSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionInspectorSheetView.swift; sourceTree = "<group>"; };
 		A200001B2C00000100000001 /* WorkstreamDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkstreamDetailView.swift; sourceTree = "<group>"; };
 		A200001C2C00000100000001 /* CronEditorSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CronEditorSheetView.swift; sourceTree = "<group>"; };
+		A200001D2C00000100000001 /* MobileNotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileNotificationManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -126,6 +128,7 @@
 				A20000122C00000100000001 /* PrismFacetMark.swift */,
 				A20000132C00000100000001 /* Haptics.swift */,
 				A20000142C00000100000001 /* DemoShowcaseFixtures.swift */,
+				A200001D2C00000100000001 /* MobileNotificationManager.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -305,6 +308,7 @@
 				A10000122C00000100000001 /* PrismFacetMark.swift in Sources */,
 				A10000132C00000100000001 /* Haptics.swift in Sources */,
 				A10000142C00000100000001 /* DemoShowcaseFixtures.swift in Sources */,
+				A100001C2C00000100000001 /* MobileNotificationManager.swift in Sources */,
 				A10000152C00000100000001 /* OnboardingView.swift in Sources */,
 				A10000172C00000100000001 /* NousAppIntents.swift in Sources */,
 			);

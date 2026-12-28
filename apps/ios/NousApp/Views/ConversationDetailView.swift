@@ -54,6 +54,7 @@ struct ConversationDetailView: View {
     @State private var isActionDockExpanded = false
     @State private var actionDockIndex = 0
     @State private var isPinnedToBottom = true
+    @State private var pendingPrependAnchorId: String? = nil
 
     @State private var inspectedToolCall: PairedToolCall? = nil
     @State private var showModelSwitcher = false
@@ -163,9 +164,13 @@ struct ConversationDetailView: View {
         }
     }
 
-    /// Groups consecutive `tool_start` / `tool_end` events and pairs them by `toolCallId`
-    /// into compact collapsible timeline cards.
+    /// Groups consecutive `tool_call`/`tool_result` (and `tool_start`/`tool_end`) events
+    /// and pairs them by `callId`/`toolCallId` into compact collapsible timeline cards.
     private var timelineItems: [ConversationTimelineItem] {
+        buildTimelineItems(from: store.activeSessionEvents)
+    }
+
+    private func buildTimelineItems(from events: [SessionEvent], idPrefix: String = "") -> [ConversationTimelineItem] {
         var result: [ConversationTimelineItem] = []
         var activeToolOrder: [String] = []
         var activeToolMap: [String: PairedToolCall] = [:]
@@ -174,26 +179,36 @@ struct ConversationDetailView: View {
         func flushToolGroup() {
             guard !activeToolOrder.isEmpty else { return }
             let calls = activeToolOrder.compactMap { activeToolMap[$0] }
-            result.append(.toolGroup(id: "tools-\(groupFirstSeq ?? 0)-\(calls.count)", calls: calls))
+            result.append(.toolGroup(id: "\(idPrefix)tools-\(groupFirstSeq ?? 0)-\(calls.count)", calls: calls))
             activeToolOrder.removeAll()
             activeToolMap.removeAll()
             groupFirstSeq = nil
         }
 
-        for ev in store.activeSessionEvents {
-            if ev.kind == "tool_start" || ev.kind == "tool_end" {
+        for ev in events {
+            if ev.kind == "tool_start" || ev.kind == "tool_call" || ev.kind == "tool_end" || ev.kind == "tool_result" {
                 if groupFirstSeq == nil { groupFirstSeq = ev.seq }
                 let callId = ev.payload["toolCallId"]?.stringValue ?? ev.payload["callId"]?.stringValue
                 let name = ev.payload["name"]?.stringValue ?? ev.payload["toolName"]?.stringValue ?? "tool"
                 let key = callId ?? "\(name)-\(ev.seq)"
 
-                if ev.kind == "tool_start" {
-                    let args = formatJsonField(ev.payload["arguments"] ?? ev.payload["input"] ?? ev.payload["args"])
+                if ev.kind == "tool_start" || ev.kind == "tool_call" {
+                    let inputVal = ev.payload["arguments"] ?? ev.payload["input"] ?? ev.payload["args"]
+                    let args = formatJsonField(inputVal)
+                    let summary = ev.payload["summary"]?.stringValue
+                        ?? ev.payload["command"]?.stringValue
+                        ?? inputVal?["toolSummary"]?.stringValue
+                        ?? inputVal?["command"]?.stringValue
+                        ?? inputVal?["CommandLine"]?.stringValue
+                        ?? inputVal?["path"]?.stringValue
+                        ?? inputVal?["file_path"]?.stringValue
+                        ?? inputVal?["query"]?.stringValue
+                        ?? inputVal?["url"]?.stringValue
                     let call = PairedToolCall(
                         id: key,
                         toolCallId: callId,
                         name: name,
-                        summary: ev.payload["summary"]?.stringValue ?? ev.payload["command"]?.stringValue,
+                        summary: summary,
                         argumentsText: args,
                         outputText: nil,
                         durationMs: nil,
@@ -203,7 +218,7 @@ struct ConversationDetailView: View {
                     if activeToolMap[key] == nil { activeToolOrder.append(key) }
                     activeToolMap[key] = call
                 } else {
-                    // Match existing start by toolCallId, or fallback to latest running tool with same name
+                    // Match existing start by callId/toolCallId, or fallback to latest running tool with same name
                     let targetKey: String
                     if let callId, activeToolMap[callId] != nil {
                         targetKey = callId
@@ -231,7 +246,7 @@ struct ConversationDetailView: View {
                     if activeToolMap[targetKey] == nil { activeToolOrder.append(targetKey) }
                     activeToolMap[targetKey] = updated
                 }
-            } else if ev.kind == "user_msg" || ev.kind == "user_steer" || ev.kind == "assistant_final" || ev.kind == "thinking" || ev.kind == "reasoning" || ev.kind == "error" {
+            } else if ev.isConversationalVisible {
                 flushToolGroup()
                 result.append(.event(ev))
             }
@@ -263,7 +278,20 @@ struct ConversationDetailView: View {
                                     Spacer()
                                     Button {
                                         Haptics.light()
-                                        Task { await store.loadEarlierSessionEvents(sessionId: sessionId) }
+                                        let anchorId = timelineItems.first?.id
+                                        pendingPrependAnchorId = anchorId
+                                        Task {
+                                            await store.loadEarlierSessionEvents(sessionId: sessionId)
+                                            if let anchorId {
+                                                // Preserve reading viewport without snapping back to bottom
+                                                await MainActor.run {
+                                                    proxy.scrollTo(anchorId, anchor: .top)
+                                                    pendingPrependAnchorId = nil
+                                                }
+                                            } else {
+                                                pendingPrependAnchorId = nil
+                                            }
+                                        }
                                     } label: {
                                         HStack(spacing: 6) {
                                             if store.isLoadingEarlierEvents {
@@ -285,6 +313,81 @@ struct ConversationDetailView: View {
                                     Spacer()
                                 }
                                 .padding(.top, 2)
+                            } else if let prevGen = store.nextPreviousChapterGeneration {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        Haptics.light()
+                                        let anchorId = store.priorChapters.first.map { "chapter-header-\($0.id)" } ?? timelineItems.first?.id
+                                        pendingPrependAnchorId = anchorId
+                                        Task {
+                                            await store.loadPreviousRolloverChapter(for: sessionId)
+                                            if let anchorId {
+                                                await MainActor.run {
+                                                    proxy.scrollTo(anchorId, anchor: .top)
+                                                    pendingPrependAnchorId = nil
+                                                }
+                                            } else {
+                                                pendingPrependAnchorId = nil
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if store.isLoadingPreviousChapter {
+                                                ProgressView().controlSize(.mini)
+                                            } else {
+                                                Image(systemName: "book.pages")
+                                            }
+                                            Text(L10n.t(
+                                                "Load Previous Chapter (Gen \(prevGen.generationIndex))",
+                                                "加载上一章节 (第 \(prevGen.generationIndex) 代)"
+                                            ))
+                                            .font(.caption.weight(.semibold))
+                                        }
+                                        .foregroundStyle(NousTheme.accent)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7)
+                                        .background(NousTheme.accentSoft, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(store.isLoadingPreviousChapter)
+                                    .accessibilityIdentifier("conversation-load-previous-chapter-button")
+                                    Spacer()
+                                }
+                                .padding(.top, 2)
+                            }
+
+                            // Loaded Prior Rollover Chapters
+                            ForEach(store.priorChapters) { chapter in
+                                let chapterItems = buildTimelineItems(from: chapter.events, idPrefix: "ch-\(chapter.id)-")
+                                VStack(alignment: .leading, spacing: 14) {
+                                    HStack(spacing: 8) {
+                                        Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                                        Text(L10n.t(
+                                            "Chapter Gen \(chapter.generation.generationIndex)",
+                                            "第 \(chapter.generation.generationIndex) 代章节"
+                                        ))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(NousTheme.inkTertiary)
+                                        .fixedSize()
+                                        Rectangle().fill(NousTheme.hairline).frame(height: 1)
+                                    }
+                                    .id("chapter-header-\(chapter.id)")
+
+                                    ForEach(chapterItems) { item in
+                                        switch item {
+                                        case .event(let ev):
+                                            eventRow(ev)
+                                                .id("ch-\(chapter.id)-\(item.id)")
+                                        case .toolGroup(_, let calls):
+                                            GroupedToolTimelineCard(calls: calls, initiallyExpanded: false) { tapped in
+                                                Haptics.light()
+                                                inspectedToolCall = tapped
+                                            }
+                                            .id(item.id)
+                                        }
+                                    }
+                                }
                             }
 
                             if !subagentEvents.isEmpty {
@@ -365,8 +468,11 @@ struct ConversationDetailView: View {
                         proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                     }
                 }
-                .onChange(of: store.activeSessionEvents.count) { _, _ in
-                    if isPinnedToBottom {
+                .onChange(of: store.activeSessionEvents.last?.id) { _, _ in
+                    if isPinnedToBottom
+                        && !store.isLoadingEarlierEvents
+                        && !store.isLoadingPreviousChapter
+                        && pendingPrependAnchorId == nil {
                         withAnimation(.easeOut(duration: 0.16)) {
                             proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
                         }
@@ -447,17 +553,6 @@ struct ConversationDetailView: View {
                 }
                 .accessibilityLabel(L10n.t("Session Inspector", "会话详情"))
                 .accessibilityIdentifier("conversation-inspector-button")
-
-                Button {
-                    Haptics.light()
-                    showModelSwitcher = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkPrimary)
-                }
-                .accessibilityLabel(L10n.t("Switch Model", "切换模型"))
-                .accessibilityIdentifier("conversation-model-switcher-button")
             }
         }
         .task(id: sessionId) {
@@ -1056,6 +1151,187 @@ struct ConversationDetailView: View {
                 fill: NousTheme.danger.opacity(0.08),
                 border: isActiveFindMatch ? NousTheme.accent : NousTheme.danger.opacity(0.28)
             )
+
+        case "child_report":
+            let reportText = event.textContent?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !reportText.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.delegation)
+                        Text(
+                            event.payload["fromBotName"]?.stringValue
+                                ?? event.payload["botName"]?.stringValue
+                                ?? L10n.t("Child Agent Report", "子智能体汇报")
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.delegation)
+                        Spacer()
+                        Text(L10n.relativeTime(fromMs: event.createdAt))
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    MarkdownContentView(text: reportText, artifacts: event.artifacts, store: store)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .calmCard(
+                    cornerRadius: 12,
+                    fill: NousTheme.delegation.opacity(0.06),
+                    border: NousTheme.delegation.opacity(0.24)
+                )
+            }
+
+        case "approval_req":
+            let toolName = event.payload["toolName"]?.stringValue ?? "Tool"
+            let summary = event.payload["summary"]?.stringValue ?? L10n.t("Approval requested", "请求执行审批")
+            let isHard = (event.payload["riskTier"]?.stringValue == "hard_l2")
+                || (event.payload["denyAllowSession"]?.boolValue == true)
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: isHard ? "exclamationmark.shield.fill" : "checkmark.shield")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isHard ? NousTheme.danger : NousTheme.warn)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Approval Requested · \(toolName)", "请求审批 · \(toolName)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isHard ? NousTheme.danger : NousTheme.warn)
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .calmCard(
+                cornerRadius: 11,
+                fill: (isHard ? NousTheme.danger : NousTheme.warn).opacity(0.08),
+                border: (isHard ? NousTheme.danger : NousTheme.warn).opacity(0.24)
+            )
+
+        case "approval_res":
+            let decision = event.payload["decision"]?.stringValue ?? "resolved"
+            let isRejected = decision == "reject"
+            let resolver = event.payload["resolvedBy"]?.stringValue
+            HStack(spacing: 7) {
+                Image(systemName: isRejected ? "xmark.shield.fill" : "checkmark.shield.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isRejected ? NousTheme.danger : NousTheme.ok)
+                Text(
+                    isRejected
+                        ? L10n.t("Approval Rejected", "审批已拒绝")
+                        : L10n.t("Approved (\(decision))", "已批准 (\(decision))")
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isRejected ? NousTheme.danger : NousTheme.ok)
+                if let resolver, !resolver.isEmpty {
+                    Text("· \(resolver)")
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkTertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .calmCard(
+                cornerRadius: 10,
+                fill: (isRejected ? NousTheme.danger : NousTheme.ok).opacity(0.08),
+                border: (isRejected ? NousTheme.danger : NousTheme.ok).opacity(0.22)
+            )
+
+        case "decision_requested":
+            let title = event.payload["title"]?.stringValue ?? L10n.t("Decision Requested", "待你决策")
+            let question = event.payload["question"]?.stringValue ?? ""
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "list.bullet.rectangle.portrait.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.accent)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.accent)
+                    if !question.isEmpty {
+                        Text(question)
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .calmCard(cornerRadius: 11, fill: NousTheme.accentSoft, border: NousTheme.accent.opacity(0.24))
+
+        case "decision_answered":
+            let labels = event.payload["selectedLabels"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            let custom = event.payload["customText"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let summaryParts = labels + ((custom?.isEmpty == false) ? [custom!] : [])
+            let summary = summaryParts.isEmpty ? L10n.t("Decision answered", "已完成决策") : summaryParts.joined(separator: ", ")
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.ok)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Decision Answered", "已回复决策"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.ok)
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .calmCard(cornerRadius: 10, fill: NousTheme.ok.opacity(0.08), border: NousTheme.ok.opacity(0.22))
+
+        case "session_rolled_over":
+            let reason = event.payload["rolloverReason"]?.stringValue
+                ?? event.payload["reason"]?.stringValue
+                ?? L10n.t("Context rolled over to a fresh chapter", "上下文已结转至新章节")
+            let nextSid = event.payload["successorSessionId"]?.stringValue
+                ?? event.payload["newSessionId"]?.stringValue
+                ?? event.payload["rolledOverTo"]?.stringValue
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(NousTheme.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("Chapter Rolled Over", "会话已自动结转"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                    Text(reason)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                if let nextSid, !nextSid.isEmpty, nextSid != sessionId {
+                    Button {
+                        Haptics.light()
+                        Task { await store.openSession(nextSid) }
+                    } label: {
+                        Text(L10n.t("Next Chapter", "打开新章"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(NousTheme.accentSoft, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.accent.opacity(0.28))
 
         default:
             EmptyView()

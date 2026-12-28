@@ -758,7 +758,7 @@ enum DemoShowcaseFixtures {
                 label: "Nous iPhone 17 Pro",
                 platform: "ios",
                 fingerprint: hubHome.deviceFingerprint,
-                scopes: ["mobile:read", "mobile:write"],
+                scopes: ["mobile:read", "mobile:write", "admin"],
                 status: "active",
                 pairedAt: nowMs - 86_400_000 * 3,
                 lastSeenAt: nowMs - 5_000

@@ -84,6 +84,9 @@ enum L10n {
         case .turnFailed: return t("Turn Failed", "任务失败")
         case .approvalReq: return t("L2 Approval Needed", "需要 L2 审批")
         case .decisionRequested: return t("Decision Card", "决策卡片")
+        case .anomalyCritical: return t("Critical Anomaly", "严重异常告警")
+        case .browserTakeoverReq: return t("Browser Takeover", "浏览器接管请求")
+        case .terminalAttentionOpened: return t("Terminal Attention", "终端待关注")
         }
     }
 

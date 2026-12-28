@@ -1,4 +1,8 @@
 import { createCipheriv, createHmac, randomBytes } from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
 import {
   GuardrailError,
   isSilentNoReply,
@@ -79,6 +83,8 @@ export interface ApnsPushProvider {
 export interface MobilePushServiceOptions {
   fetchImpl?: typeof fetch;
   apnsProvider?: ApnsPushProvider;
+  /** Optional outbound HTTP/HTTPS proxy URL (e.g. `hub.relay.proxyUrl`) for Bark & Webhook push delivery. */
+  proxyUrl?: string;
   timeoutMs?: number;
   /** Optional clock for deterministic Quiet Hours testing. */
   now?: () => number;
@@ -208,6 +214,300 @@ function sanitizeAndTruncatePushText(text: string, maxLen: number): string {
   return `${clean.slice(0, Math.max(0, maxLen - 1))}…`;
 }
 
+function normalizeHeadersObject(headersInit?: RequestInit["headers"]): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headersInit) return out;
+  if (headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const pair of headersInit) {
+      const k = pair[0];
+      const v = pair[1];
+      if (k !== undefined && v !== undefined) {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(headersInit)) {
+    if (v !== undefined) out[k] = String(v);
+  }
+  return out;
+}
+
+function buildProxyAuthHeader(parsedProxy: URL): string | null {
+  if (!parsedProxy.username && !parsedProxy.password) return null;
+  const creds = `${decodeURIComponent(parsedProxy.username)}:${decodeURIComponent(parsedProxy.password)}`;
+  return `Basic ${Buffer.from(creds, "utf8").toString("base64")}`;
+}
+
+function openHttpConnectTunnel(
+  parsedProxy: URL,
+  targetHost: string,
+  targetPort: number,
+  signal?: AbortSignal | null,
+): Promise<net.Socket> {
+  return new Promise<net.Socket>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("PROXY_REQUEST_ABORTED"));
+      return;
+    }
+    const proxyHost = parsedProxy.hostname;
+    const proxyPort = parsedProxy.port
+      ? Number.parseInt(parsedProxy.port, 10)
+      : parsedProxy.protocol === "https:"
+        ? 443
+        : 80;
+    const authority = targetHost.includes(":")
+      ? `[${targetHost}]:${targetPort}`
+      : `${targetHost}:${targetPort}`;
+    const proxyAuth = buildProxyAuthHeader(parsedProxy);
+
+    const rawSocket: net.Socket =
+      parsedProxy.protocol === "https:"
+        ? tls.connect({
+            host: proxyHost,
+            port: proxyPort,
+            servername: net.isIP(proxyHost) ? undefined : proxyHost,
+          })
+        : net.connect({ host: proxyHost, port: proxyPort });
+
+    let settled = false;
+    let headerBuf = Buffer.alloc(0);
+
+    const cleanup = () => {
+      rawSocket.removeListener("data", onData);
+      rawSocket.removeListener("error", onError);
+      rawSocket.removeListener("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rawSocket.destroy();
+      reject(err);
+    };
+
+    const onAbort = () => fail(new Error("PROXY_REQUEST_ABORTED"));
+    const onError = (err: Error) => fail(err);
+    const onClose = () => fail(new Error("PROXY_CONNECT_CLOSED_EARLY"));
+
+    const onData = (chunk: Buffer) => {
+      headerBuf = Buffer.concat([headerBuf, chunk]);
+      const sepIdx = headerBuf.indexOf("\r\n\r\n");
+      if (sepIdx === -1) {
+        if (headerBuf.byteLength > 16_384) {
+          fail(new Error("PROXY_CONNECT_HEADER_TOO_LARGE"));
+        }
+        return;
+      }
+      const headerText = headerBuf.subarray(0, sepIdx).toString("latin1");
+      const remainder = headerBuf.subarray(sepIdx + 4);
+      const statusLine = headerText.split("\r\n")[0] ?? "";
+      const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})/i.exec(statusLine);
+      const statusCode = statusMatch ? Number.parseInt(statusMatch[1]!, 10) : 0;
+      if (statusCode < 200 || statusCode >= 300) {
+        fail(new Error(`PROXY_CONNECT_FAILED: ${statusLine || "Invalid proxy response"}`));
+        return;
+      }
+      settled = true;
+      cleanup();
+      if (remainder.byteLength > 0) {
+        rawSocket.unshift(remainder);
+      }
+      resolve(rawSocket);
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+    rawSocket.on("error", onError);
+    rawSocket.on("close", onClose);
+    rawSocket.on("data", onData);
+
+    const connectEvent = parsedProxy.protocol === "https:" ? "secureConnect" : "connect";
+    rawSocket.once(connectEvent, () => {
+      const lines = [
+        `CONNECT ${authority} HTTP/1.1`,
+        `Host: ${authority}`,
+        ...(proxyAuth ? [`Proxy-Authorization: ${proxyAuth}`] : []),
+        "Connection: keep-alive",
+        "",
+        "",
+      ];
+      rawSocket.write(lines.join("\r\n"));
+    });
+  });
+}
+
+/**
+ * Zero-dependency outbound HTTP/HTTPS proxy `fetch` adapter for `MobilePushService`
+ * (honoring `hub.relay.proxyUrl`). Supports plain `http://` targets via forward proxy
+ * and `https://` targets via HTTP `CONNECT` + TLS tunneling.
+ */
+export function createProxyAwarePushFetch(proxyUrl: string): typeof fetch {
+  const parsedProxy = new URL(proxyUrl);
+  if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
+    throw new Error(`Unsupported proxy protocol "${parsedProxy.protocol}" (expected http: or https:)`);
+  }
+  const proxyHost = parsedProxy.hostname;
+  const proxyPort = parsedProxy.port
+    ? Number.parseInt(parsedProxy.port, 10)
+    : parsedProxy.protocol === "https:"
+      ? 443
+      : 80;
+  const proxyAuth = buildProxyAuthHeader(parsedProxy);
+
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const target = new URL(rawUrl);
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const headers = normalizeHeadersObject(init?.headers);
+    const bodyBuf =
+      init?.body === undefined || init?.body === null
+        ? null
+        : typeof init.body === "string"
+          ? Buffer.from(init.body, "utf8")
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body)
+            : Buffer.from(String(init.body), "utf8");
+    if (bodyBuf && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
+      headers["content-length"] = String(bodyBuf.byteLength);
+    }
+    const signal = init?.signal;
+
+    if (target.protocol === "http:") {
+      const reqHeaders: Record<string, string> = {
+        ...headers,
+        host: target.host,
+        ...(proxyAuth ? { "proxy-authorization": proxyAuth } : {}),
+      };
+      return await new Promise<Response>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("PROXY_REQUEST_ABORTED"));
+          return;
+        }
+        const transport = parsedProxy.protocol === "https:" ? https : http;
+        const req = transport.request(
+          {
+            host: proxyHost,
+            port: proxyPort,
+            method,
+            path: target.href,
+            headers: reqHeaders,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer | string) => {
+              chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+            });
+            res.on("end", () => {
+              signal?.removeEventListener("abort", onAbort);
+              const outHeaders = new Headers();
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (Array.isArray(v)) {
+                  for (const item of v) outHeaders.append(k, item);
+                } else if (v !== undefined) {
+                  outHeaders.set(k, v);
+                }
+              }
+              resolve(
+                new Response(Buffer.concat(chunks), {
+                  status: res.statusCode ?? 502,
+                  statusText: res.statusMessage ?? "",
+                  headers: outHeaders,
+                }),
+              );
+            });
+          },
+        );
+        const onAbort = () => {
+          req.destroy(new Error("PROXY_REQUEST_ABORTED"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        req.on("error", (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+        if (bodyBuf) req.write(bodyBuf);
+        req.end();
+      });
+    }
+
+    if (target.protocol === "https:") {
+      const targetPort = target.port ? Number.parseInt(target.port, 10) : 443;
+      const tunnelSocket = await openHttpConnectTunnel(parsedProxy, target.hostname, targetPort, signal);
+      const tlsSocket = tls.connect({
+        socket: tunnelSocket,
+        ...(net.isIP(target.hostname) ? {} : { servername: target.hostname }),
+      });
+      return await new Promise<Response>((resolve, reject) => {
+        if (signal?.aborted) {
+          tlsSocket.destroy();
+          reject(new Error("PROXY_REQUEST_ABORTED"));
+          return;
+        }
+        const req = https.request(
+          {
+            hostname: target.hostname,
+            port: targetPort,
+            method,
+            path: `${target.pathname}${target.search}`,
+            headers: {
+              ...headers,
+              host: target.host,
+            },
+            createConnection: () => tlsSocket,
+            agent: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer | string) => {
+              chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+            });
+            res.on("end", () => {
+              signal?.removeEventListener("abort", onAbort);
+              const outHeaders = new Headers();
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (Array.isArray(v)) {
+                  for (const item of v) outHeaders.append(k, item);
+                } else if (v !== undefined) {
+                  outHeaders.set(k, v);
+                }
+              }
+              resolve(
+                new Response(Buffer.concat(chunks), {
+                  status: res.statusCode ?? 502,
+                  statusText: res.statusMessage ?? "",
+                  headers: outHeaders,
+                }),
+              );
+            });
+          },
+        );
+        const onAbort = () => {
+          req.destroy(new Error("PROXY_REQUEST_ABORTED"));
+          tlsSocket.destroy();
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        req.on("error", (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          tlsSocket.destroy();
+          reject(err);
+        });
+        if (bodyBuf) req.write(bodyBuf);
+        req.end();
+      });
+    }
+
+    throw new Error(`Unsupported target URL protocol "${target.protocol}"`);
+  }) as typeof fetch;
+}
+
 /**
  * Pluggable Mobile Push Notification Dispatcher:
  * - Subscribes to durable Hub events (`assistant_final`, `error`, `approval_req`,
@@ -229,7 +529,9 @@ export class MobilePushService {
     private readonly ctx: HubContext,
     opts: MobilePushServiceOptions = {},
   ) {
-    this.fetchImpl = opts.fetchImpl ?? fetch;
+    const trimmedProxy = opts.proxyUrl?.trim();
+    this.fetchImpl =
+      opts.fetchImpl ?? (trimmedProxy ? createProxyAwarePushFetch(trimmedProxy) : fetch);
     this.apnsProvider = opts.apnsProvider;
     this.timeoutMs = Math.max(500, opts.timeoutMs ?? 8_000);
     this.now = opts.now ?? (() => Date.now());
