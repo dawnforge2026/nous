@@ -20,6 +20,7 @@ import {
   Plus,
   Power,
   QrCode,
+  Radio,
   RefreshCw,
   RotateCcw,
   Save,
@@ -50,6 +51,7 @@ import {
   revokeClientDevice,
   revokeRelayPeer,
   updateProviderQuotaPolicy,
+  type BotSummary,
   type ClientDeviceRecord,
   type HubHookRecord,
   type HubHookRunRecord,
@@ -89,6 +91,7 @@ import { useConfirm } from "../components/ConfirmDialog.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { CustomQuotaProvidersSection } from "../components/CustomQuotaProvidersSection.js";
+import { ImChannelsConsoleCard } from "../components/ImChannelsConsoleCard.js";
 import { LifecycleHooksStudio } from "../components/LifecycleHooksStudio.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
@@ -114,7 +117,7 @@ import {
   type UiDensityPreference,
 } from "../hooks/useThemeAndViewport.js";
 
-export type SettingsSectionId = "appearance" | "hub" | "nodes" | "invariants" | "advanced";
+export type SettingsSectionId = "appearance" | "hub" | "channels" | "nodes" | "invariants" | "advanced";
 export { loadUiDensity, saveUiDensity, UI_DENSITY_STORAGE_KEY, type UiDensityPreference };
 
 export const MOBILE_PAIRING_POLL_INTERVAL_MS = 2_000;
@@ -164,6 +167,7 @@ export interface SettingsViewProps {
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
   nodes?: NodeSummary[];
+  bots?: BotSummary[];
   onRefreshNodes?: () => void;
   onChangeThemePreference: (pref: ThemePreference) => void;
   onUpdateHubUrl?: (url: string) => void | boolean | Promise<void | boolean>;
@@ -193,6 +197,7 @@ export const SETTINGS_NAV_SECTIONS: ReadonlyArray<{
 }> = [
   { id: "appearance", label: "外观与交互", icon: Palette },
   { id: "hub", label: "Hub 与连接", icon: Server },
+  { id: "channels", label: "通道桥接 (IM Channels)", icon: Radio },
   { id: "nodes", label: "节点与桌面权限", icon: SlidersHorizontal },
   { id: "invariants", label: "全局硬约束 (INVARIANTS.md)", icon: Shield },
   { id: "advanced", label: "高级与开发者", icon: Wrench },
@@ -209,6 +214,7 @@ export function SettingsView({
   localProfiles,
   savedHubs,
   nodes = [],
+  bots = [],
   onRefreshNodes,
   onChangeThemePreference,
   onUpdateHubUrl,
@@ -1543,6 +1549,25 @@ export function SettingsView({
                 hubUrl={hubUrl}
                 onOpenSession={onOpenSession}
                 variant="settings"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Section 2B: 通道桥接 (IM Channels) */}
+        {activeSection === "channels" && (
+          <div className="v2-settings-content" data-testid="settings-section-channels">
+            <div className="v2-settings-stack">
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>通道桥接 (IM Channels)</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+                  管理飞书、Telegram、Webhook 等 IM 通道的实时连接状态、非主人安全策略与外部会话绑定。
+                </p>
+              </div>
+              <ImChannelsConsoleCard
+                hubUrl={hubUrl}
+                bots={bots}
+                onOpenSession={onOpenSession}
               />
             </div>
           </div>

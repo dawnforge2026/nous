@@ -1,9 +1,13 @@
 import {
+  ChannelAdapterStatusSummarySchema,
   ChannelCapabilitiesSchema,
   InboundEnvelopeSchema,
   OutboundResponseSchema,
   type ApprovalDecision,
   type ApprovalRequest,
+  type ChannelAdapterStatusSummary,
+  type ChannelConfigPatch,
+  type ChannelConfigState,
   type InboundAttachment,
   type InboundEnvelope,
   type OutboundAction,
@@ -12,7 +16,11 @@ import {
   type SkillDraft,
 } from "@nous/protocol";
 import { adaptOutboundForCapabilities } from "./degradation.js";
-import type { ChannelAdapter } from "./types.js";
+import type {
+  ChannelAdapter,
+  ChannelTestMessageParams,
+  ChannelTestMessageResult,
+} from "./types.js";
 
 export type NonOwnerPolicyMode = "ignore" | "read_only_l0";
 
@@ -456,13 +464,144 @@ export class ChannelGateway {
   public static readonly buildBrowserTakeoverCard = buildBrowserTakeoverCard;
 
   private readonly adapters = new Map<string, ChannelAdapter>();
-  private readonly nonOwnerMode: NonOwnerPolicyMode;
+  private readonly startedAdapters = new Set<string>();
+  private readonly adapterTelemetry = new Map<
+    string,
+    {
+      lastInboundAt: number | null;
+      lastOutboundAt: number | null;
+      lastError: string | null;
+    }
+  >();
+  private nonOwnerMode: NonOwnerPolicyMode;
+  private defaultBotId: string | null;
 
   constructor(
     private readonly handlers: ChannelGatewayHandlers,
-    opts: { nonOwnerMode?: NonOwnerPolicyMode } = {},
+    opts: { nonOwnerMode?: NonOwnerPolicyMode; defaultBotId?: string | null } = {},
   ) {
     this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
+    this.defaultBotId = opts.defaultBotId?.trim() || null;
+  }
+
+  public getNonOwnerMode(): NonOwnerPolicyMode {
+    return this.nonOwnerMode;
+  }
+
+  public setNonOwnerMode(mode: NonOwnerPolicyMode): NonOwnerPolicyMode {
+    this.nonOwnerMode = mode;
+    return this.nonOwnerMode;
+  }
+
+  public getDefaultBotId(): string | null {
+    return this.defaultBotId;
+  }
+
+  public setDefaultBotId(botId: string | null): string | null {
+    this.defaultBotId = botId && botId.trim().length > 0 ? botId.trim() : null;
+    return this.defaultBotId;
+  }
+
+  public getConfig(): ChannelConfigState {
+    return {
+      nonOwnerMode: this.nonOwnerMode,
+      defaultBotId: this.defaultBotId,
+    };
+  }
+
+  public updateConfig(patch: ChannelConfigPatch): ChannelConfigState {
+    if (patch.nonOwnerMode !== undefined) {
+      this.nonOwnerMode = patch.nonOwnerMode;
+    }
+    if (patch.defaultBotId !== undefined) {
+      this.defaultBotId =
+        patch.defaultBotId && patch.defaultBotId.trim().length > 0
+          ? patch.defaultBotId.trim()
+          : null;
+    }
+    return this.getConfig();
+  }
+
+  private getOrInitTelemetry(channelId: string) {
+    let entry = this.adapterTelemetry.get(channelId);
+    if (!entry) {
+      entry = { lastInboundAt: null, lastOutboundAt: null, lastError: null };
+      this.adapterTelemetry.set(channelId, entry);
+    }
+    return entry;
+  }
+
+  private resolveAdapterPlatform(adapter: ChannelAdapter): string {
+    const explicit = adapter.platform?.trim();
+    if (explicit) return explicit;
+    const prefix = adapter.id.split(/[:_-]/)[0]?.trim().toLowerCase();
+    return prefix || "generic";
+  }
+
+  public getAdapterStatuses(
+    bindingCounts?: ReadonlyMap<string, number> | Readonly<Record<string, number>>,
+  ): ChannelAdapterStatusSummary[] {
+    const readCount = (channelId: string): number => {
+      if (!bindingCounts) return 0;
+      if (bindingCounts instanceof Map) return bindingCounts.get(channelId) ?? 0;
+      const raw = (bindingCounts as Readonly<Record<string, number>>)[channelId];
+      return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : 0;
+    };
+
+    const statuses: ChannelAdapterStatusSummary[] = [];
+    for (const adapter of this.adapters.values()) {
+      const snap = adapter.getHealthSnapshot?.();
+      const telemetry = this.adapterTelemetry.get(adapter.id);
+      const platform =
+        (snap?.platform && snap.platform.trim()) || this.resolveAdapterPlatform(adapter);
+      const connected =
+        snap?.connected !== undefined ? Boolean(snap.connected) : this.startedAdapters.has(adapter.id);
+      const lastInboundAt = snap?.lastInboundAt ?? telemetry?.lastInboundAt ?? null;
+      const lastOutboundAt = snap?.lastOutboundAt ?? telemetry?.lastOutboundAt ?? null;
+      const lastError = snap?.lastError ?? telemetry?.lastError ?? null;
+      const configuredAuth =
+        snap?.configuredAuth !== undefined ? Boolean(snap.configuredAuth) : true;
+      statuses.push(
+        ChannelAdapterStatusSummarySchema.parse({
+          id: adapter.id,
+          platform,
+          connected,
+          lastInboundAt,
+          lastOutboundAt,
+          lastError,
+          bindingCount: readCount(adapter.id),
+          configuredAuth,
+        }),
+      );
+    }
+    return statuses;
+  }
+
+  public async sendTestMessage(
+    channelId: string,
+    params: ChannelTestMessageParams = {},
+  ): Promise<{ supported: false } | ({ supported: true } & ChannelTestMessageResult)> {
+    const adapter = this.adapters.get(channelId);
+    if (!adapter) {
+      throw new Error(`Channel adapter "${channelId}" is not registered`);
+    }
+    if (!adapter.sendTestMessage) {
+      return { supported: false };
+    }
+    const telemetry = this.getOrInitTelemetry(channelId);
+    try {
+      const result = await adapter.sendTestMessage(params);
+      if (result.ok) {
+        telemetry.lastOutboundAt = Date.now();
+        telemetry.lastError = null;
+      } else if (result.message) {
+        telemetry.lastError = result.message;
+      }
+      return { supported: true, ...result };
+    } catch (err) {
+      telemetry.lastError = err instanceof Error ? err.message : String(err);
+      throw err;
+    }
   }
 
   public buildBrowserTakeoverCard(
@@ -488,20 +627,31 @@ export class ChannelGateway {
 
   public async startAll(): Promise<void> {
     for (const adapter of this.adapters.values()) {
-      await adapter.start(async (env) => {
-        await this.handleInbound(env);
-      });
+      const telemetry = this.getOrInitTelemetry(adapter.id);
+      try {
+        await adapter.start(async (env) => {
+          await this.handleInbound(env);
+        });
+        this.startedAdapters.add(adapter.id);
+        telemetry.lastError = null;
+      } catch (err) {
+        this.startedAdapters.delete(adapter.id);
+        telemetry.lastError = err instanceof Error ? err.message : String(err);
+        throw err;
+      }
     }
   }
 
   public async stopAll(): Promise<void> {
     for (const adapter of this.adapters.values()) {
       await adapter.stop();
+      this.startedAdapters.delete(adapter.id);
     }
   }
 
   public async handleInbound(rawEnv: InboundEnvelope): Promise<InboundHandlingOutcome> {
     const env = InboundEnvelopeSchema.parse(rawEnv);
+    this.getOrInitTelemetry(env.channelId).lastInboundAt = Date.now();
 
     // 1. Strict idempotency dedupe by platform message_id / callback_id
     if (this.handlers.claimIdempotency(env.channelId, env.idempotencyKey)) {
@@ -601,10 +751,18 @@ export class ChannelGateway {
     const response = OutboundResponseSchema.parse(rawResponse);
     const chunks = adaptOutboundForCapabilities(response, adapter.capabilities);
     const sent: Array<{ externalMessageId: string }> = [];
-    for (const chunk of chunks) {
-      sent.push(await adapter.send(chunk));
+    const telemetry = this.getOrInitTelemetry(channelId);
+    try {
+      for (const chunk of chunks) {
+        sent.push(await adapter.send(chunk));
+      }
+      telemetry.lastOutboundAt = Date.now();
+      telemetry.lastError = null;
+      return sent;
+    } catch (err) {
+      telemetry.lastError = err instanceof Error ? err.message : String(err);
+      throw err;
     }
-    return sent;
   }
 
   public async recall(channelId: string, externalMessageId: string): Promise<boolean> {

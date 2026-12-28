@@ -261,3 +261,11 @@ export function useConfirm(): ConfirmFn {
   }
   return ctx;
 }
+
+/**
+ * Returns the global confirmation function when mounted inside `<ConfirmProvider>`,
+ * or `null` in isolated SSR / unit-test renders.
+ */
+export function useOptionalConfirm(): ConfirmFn | null {
+  return useContext(ConfirmContext);
+}

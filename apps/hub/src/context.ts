@@ -1063,6 +1063,7 @@ export interface HubContext {
   readonly profileLogsDir?: string;
   readonly hubVersion: string;
   readonly defaultBotId?: string;
+  setDefaultBotId(botId: string | null): void;
   readonly defaultCwd?: string;
   readonly defaultUseSandbox: boolean;
   readonly hasContinuityBriefGenerator: boolean;

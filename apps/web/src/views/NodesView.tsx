@@ -53,6 +53,7 @@ export interface NodesViewProps {
   isMacOverlay?: boolean;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
+  onOpenCuaForNode?: (nodeId: string) => void;
   onOpenTerminalForNode?: (nodeId: string) => void;
   onOpenProject?: (projectId: string) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -180,6 +181,7 @@ export function NodesView({
   sessions,
   isMacOverlay = false,
   topBarLeftInset = 0,
+  onOpenCuaForNode,
   onOpenTerminalForNode,
   onOpenProject,
   onOpenSession,
@@ -521,6 +523,20 @@ export function NodesView({
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      {onOpenCuaForNode && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-primary ui-btn-xs"
+                          data-testid={`node-open-cua-btn-${node.id}`}
+                          disabled={!online}
+                          onClick={() => onOpenCuaForNode(node.id)}
+                          title={online ? "打开该节点的远程桌面 CUA 控制台" : "节点离线，无法打开远程桌面 CUA"}
+                          style={{ whiteSpace: "nowrap" }}
+                        >
+                          <Monitor size={12} />
+                          <span>远程桌面 CUA</span>
+                        </button>
+                      )}
                       {online && (
                         <button
                           type="button"
