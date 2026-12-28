@@ -20,8 +20,9 @@ import { applyMigrationV29 } from "./migrations/v29-anomaly-alerted-at.js";
 import { applyMigrationV30 } from "./migrations/v30-subagent-event-index.js";
 import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
 import { applyMigrationV32 } from "./migrations/v32-wakeup-cancel-audit.js";
+import { applyMigrationV33 } from "./migrations/v33-session-races.js";
 
-export const SCHEMA_VERSION = 32;
+export const SCHEMA_VERSION = 33;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -903,6 +904,8 @@ export class CoreDatabase {
     applyMigrationV31(this.db);
     // Idempotent v32 migration: cron_jobs cancellation audit columns (cancelled_at, cancelled_by_session_id, cancel_reason)
     applyMigrationV32(this.db);
+    // Idempotent v33 migration: session_races, session_race_lanes, and sessions.{race_id,race_lane_id}
+    applyMigrationV33(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

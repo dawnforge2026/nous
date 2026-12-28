@@ -359,6 +359,16 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
+  if (kind === "race_updated") {
+    return {
+      scopes: hasExplicitWsField
+        ? ["sessions", "inbox", "workstreams"]
+        : ["sessions", "inbox"],
+      incrementEventTick: true,
+      incrementWorkstreamEventTick: hasExplicitWsField,
+      workstreamId: explicitWsId,
+    };
+  }
   if (kind === "session_rolled_over") {
     return {
       scopes: ["sessions", "workstreams", "observatory"],

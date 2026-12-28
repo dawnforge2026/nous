@@ -1,5 +1,14 @@
 import { z } from "zod";
 import { TokenQuadrantSchema } from "./common.js";
+import {
+  SESSION_RACE_MAX_LANES,
+  SESSION_RACE_MIN_LANES,
+  SessionRaceIsolationModeSchema,
+  SessionRaceLaneStatusSchema,
+  SessionRaceStatusSchema,
+  SessionRaceTargetSchema,
+} from "./session-race.js";
+import { DelegationWakePolicySchema } from "./workstream.js";
 
 export const EXTERNAL_DELEGATION_TITLE_MAX_CHARS = 240;
 export const EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS = 2000;
@@ -78,10 +87,59 @@ export const RemoteSubTraceEdgeSchema = z.object({
 });
 export type RemoteSubTraceEdge = z.infer<typeof RemoteSubTraceEdgeSchema>;
 
+export const RemoteRaceLaneSummarySchema = z.object({
+  laneId: z.string().min(1),
+  label: z.string().min(1),
+  blindAlias: z.string().min(1).optional(),
+  botName: z.string().min(1).optional(),
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  model: z.string().min(1),
+  effort: z.string().min(1).optional(),
+  status: SessionRaceLaneStatusSchema,
+  sessionStatus: z.string().min(1).optional(),
+  elapsedMs: z.number().int().nonnegative().optional(),
+  totalTokens: z.number().int().nonnegative().optional(),
+  filesChanged: z.number().int().nonnegative().nullable().optional(),
+  summaryPreview: z.string().max(400).nullable().optional(),
+});
+export type RemoteRaceLaneSummary = z.infer<typeof RemoteRaceLaneSummarySchema>;
+
+export const RemoteRaceSummarySchema = z.object({
+  raceId: z.string().min(1),
+  title: z.string().min(1),
+  status: SessionRaceStatusSchema,
+  isolationMode: SessionRaceIsolationModeSchema,
+  blindMode: z.boolean().default(false),
+  winnerLaneId: z.string().nullable().optional(),
+  lanes: z.array(RemoteRaceLaneSummarySchema).default([]),
+});
+export type RemoteRaceSummary = z.infer<typeof RemoteRaceSummarySchema>;
+
+export const FederationRaceSpecSchema = z.object({
+  targets: z
+    .array(SessionRaceTargetSchema)
+    .min(
+      SESSION_RACE_MIN_LANES,
+      `At least ${SESSION_RACE_MIN_LANES} lanes are required for a federated race`,
+    )
+    .max(
+      SESSION_RACE_MAX_LANES,
+      `At most ${SESSION_RACE_MAX_LANES} lanes are allowed for a federated race`,
+    ),
+  isolationMode: SessionRaceIsolationModeSchema.optional(),
+  baseRef: z.string().trim().min(1).max(120).optional(),
+  blindMode: z.boolean().optional(),
+  projectId: z.string().trim().min(1).optional(),
+  wakePolicy: DelegationWakePolicySchema.optional(),
+});
+export type FederationRaceSpec = z.infer<typeof FederationRaceSpecSchema>;
+
 export const RemoteSubTraceSchema = z.object({
   bots: z.array(RemoteSubTraceBotSchema),
   edges: z.array(RemoteSubTraceEdgeSchema),
   tokens: TokenQuadrantSchema.optional(),
+  raceSummary: RemoteRaceSummarySchema.optional(),
   syncedAt: z.number().int().positive(),
 });
 export type RemoteSubTrace = z.infer<typeof RemoteSubTraceSchema>;
@@ -189,27 +247,38 @@ export type FederationPeerSummary = z.infer<typeof FederationPeerSummarySchema>;
  * Caller-Hub native cross-Hub delegation input shared by
  * `POST /api/v1/sessions/:id/federation/delegate` and `nous_federation_delegate`.
  */
-export const FederationDelegateInputSchema = z.object({
-  peerId: z
-    .string()
-    .trim()
-    .regex(
-      /^[a-z0-9][a-z0-9_-]{0,63}$/,
-      "peerId must be a lowercase slug (^[a-z0-9][a-z0-9_-]{0,63}$)",
-    ),
-  targetBot: z.string().trim().min(1, "targetBot is required").max(120),
-  prompt: z.string().trim().min(1, "prompt must be a non-empty string"),
-  title: z.string().trim().min(1).max(EXTERNAL_DELEGATION_TITLE_MAX_CHARS).optional(),
-  cwd: z.string().trim().min(1).optional(),
-  remoteSessionId: z.string().trim().min(1).max(200).optional(),
-  branchName: z.string().trim().min(1).max(200).optional(),
-  workstreamId: z.string().trim().min(1).nullable().optional(),
-  batchKey: z.string().trim().min(1).max(128).nullable().optional(),
-  wakePolicy: ExternalDelegationWakePolicySchema.optional().default("immediate"),
-  wakeParentOnComplete: z.boolean().optional().default(true),
-  summary: z.string().nullable().optional(),
-  useSandbox: z.boolean().optional(),
-});
+export const FederationDelegateInputSchema = z
+  .object({
+    peerId: z
+      .string()
+      .trim()
+      .regex(
+        /^[a-z0-9][a-z0-9_-]{0,63}$/,
+        "peerId must be a lowercase slug (^[a-z0-9][a-z0-9_-]{0,63}$)",
+      ),
+    targetBot: z.string().trim().min(1, "targetBot is required").max(120).optional(),
+    prompt: z.string().trim().min(1, "prompt must be a non-empty string"),
+    title: z.string().trim().min(1).max(EXTERNAL_DELEGATION_TITLE_MAX_CHARS).optional(),
+    cwd: z.string().trim().min(1).optional(),
+    remoteSessionId: z.string().trim().min(1).max(200).optional(),
+    branchName: z.string().trim().min(1).max(200).optional(),
+    workstreamId: z.string().trim().min(1).nullable().optional(),
+    batchKey: z.string().trim().min(1).max(128).nullable().optional(),
+    wakePolicy: ExternalDelegationWakePolicySchema.optional().default("immediate"),
+    wakeParentOnComplete: z.boolean().optional().default(true),
+    summary: z.string().nullable().optional(),
+    useSandbox: z.boolean().optional(),
+    race: FederationRaceSpecSchema.optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.race && (!data.targetBot || !data.targetBot.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targetBot"],
+        message: "targetBot is required when race is not specified",
+      });
+    }
+  });
 export type FederationDelegateInput = z.infer<typeof FederationDelegateInputSchema>;
 export type FederationDelegateInputRaw = z.input<typeof FederationDelegateInputSchema>;
 

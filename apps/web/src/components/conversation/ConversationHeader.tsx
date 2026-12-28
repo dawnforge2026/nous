@@ -10,6 +10,7 @@ import {
   Clock,
   Download,
   ExternalLink,
+  EyeOff,
   FileText,
   GitBranch,
   GitCompare,
@@ -24,6 +25,7 @@ import {
   Plus,
   Settings,
   Sparkles,
+  Swords,
   X,
 } from "lucide-react";
 import { triggerPopoutRouteWindow } from "../../hooks/useCockpitNavigation.js";
@@ -43,6 +45,7 @@ import { routeToHash } from "../../lib/app-routing.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import { inspectorShortcutLabel, macDragRegionProps, sidechatShortcutLabel } from "../../lib/platform.js";
 import { canForkSessionAtTurn } from "../../lib/rollback-ux.js";
+import { stripLegacyRaceTitlePrefix, type RaceSessionContext } from "../race/race-events.js";
 import {
   getSessionDerivedStateMeta,
   resolveEffectiveDerivedState,
@@ -132,6 +135,10 @@ export interface ConversationHeaderProps {
   paneFocused?: boolean;
   /** Optional 1-click secret-redacted session export handler (Markdown / JSONL / Trace JSON). */
   onExportSession?: (format: SessionExportFormat) => void | Promise<void>;
+  /** Optional Race Arena lane context for clean icon/badge rendering and strict Blind Mode masking. */
+  raceContext?: RaceSessionContext | null;
+  /** When true, render a compact single-row race lane header instead of full 48px duplicate header. */
+  compactRacePane?: boolean;
 }
 
 export function ConversationHeader({
@@ -200,12 +207,21 @@ export function ConversationHeader({
   onJumpToEdge,
   paneFocused = true,
   onExportSession,
+  raceContext = null,
+  compactRacePane = false,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
   const derivedStateMeta = useMemo(() => getSessionDerivedStateMeta(derivedState), [derivedState]);
   const titleIme = useImeCompositionGuard();
-  const displayTitle = getSessionDisplayTitle(session, bot?.name);
+  const isRaceSession = Boolean(raceContext || session.raceId);
+  const blindHidden = Boolean(raceContext?.blindHidden);
+  const rawDisplayTitle = getSessionDisplayTitle(session, bot?.name);
+  const displayTitle = raceContext
+    ? raceContext.cleanTitle
+    : isRaceSession
+      ? stripLegacyRaceTitlePrefix(rawDisplayTitle) || "多路赛马"
+      : rawDisplayTitle;
   const forkSourceSessionId =
     session.forkedFromSessionId ??
     (session.edgeKind === "fork" ? session.parentSessionId ?? null : null);
@@ -246,27 +262,104 @@ export function ConversationHeader({
 
   return (
     <>
-      {/* Calm Precision 2.0 — 48px Contextual Header (4 focused zones, zero icon clutter) */}
+      {/* Calm Precision 2.0 — Contextual Header (or Slim 36px Race Lane Sub-Header in Arena mode) */}
       <header
         className="nous-topbar nous-chat-topbar-container"
-        data-testid="conversation-header"
+        data-testid={compactRacePane && raceContext ? "race-pane-compact-header" : "conversation-header"}
+        data-race-compact={compactRacePane && raceContext ? "true" : "false"}
         {...dragProps}
         style={{
-          height: "var(--topbar-height, 48px)",
-          minHeight: "var(--topbar-height, 48px)",
+          height: compactRacePane && raceContext ? 36 : "var(--topbar-height, 48px)",
+          minHeight: compactRacePane && raceContext ? 36 : "var(--topbar-height, 48px)",
           paddingTop: 0,
           paddingBottom: 0,
-          paddingRight: 14,
-          paddingLeft: Math.max(14, topBarLeftInset),
+          paddingRight: 12,
+          paddingLeft: compactRacePane && raceContext ? 12 : Math.max(14, topBarLeftInset),
           borderBottom: "1px solid var(--border-hairline)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 10,
+          gap: 8,
           flexShrink: 0,
         }}
       >
-        {/* LEFT ZONE: [Back (child/fork only)] + [Bot Avatar] + [Title & Single Muted Subtitle] */}
+        {/* LEFT ZONE: Compact single-row Race Lane Header when in Race Arena, else full header */}
+        {compactRacePane && raceContext ? (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 7,
+              minWidth: 0,
+              flex: 1,
+              overflow: "hidden",
+            }}
+          >
+            <span
+              className={`status-dot ${derivedStateMeta.dotClass}`}
+              style={{ width: 7, height: 7, flexShrink: 0 }}
+              title={derivedStateMeta.label}
+            />
+            <span
+              data-testid="race-pane-lane-badge"
+              data-blind-hidden={blindHidden ? "true" : "false"}
+              className="ui-badge mono"
+              style={{
+                padding: "1px 7px",
+                fontSize: 11.5,
+                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                maxWidth: "100%",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                background: blindHidden
+                  ? "color-mix(in srgb, var(--status-warn) 14%, var(--bg-subtle))"
+                  : "color-mix(in srgb, var(--accent-primary) 10%, var(--bg-subtle))",
+                color: blindHidden ? "var(--status-warn)" : "var(--accent-primary)",
+                borderColor: "transparent",
+              }}
+            >
+              {blindHidden ? (
+                <EyeOff size={11} style={{ flexShrink: 0 }} />
+              ) : (
+                <Swords size={11} style={{ flexShrink: 0 }} />
+              )}
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {raceContext.laneBadge}
+              </span>
+            </span>
+            {blindHidden && (
+              <span
+                style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}
+              >
+                盲测中
+              </span>
+            )}
+            {!blindHidden && session.branchName && (
+              <span
+                className="mono"
+                title={session.branchName}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                  fontSize: 11,
+                  color: "var(--text-muted)",
+                  minWidth: 0,
+                  overflow: "hidden",
+                }}
+              >
+                <GitBranch size={10} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {session.branchName.split("/").pop()}
+                </span>
+              </span>
+            )}
+          </div>
+        ) : (
         <div
           {...dragProps}
           style={{
@@ -449,8 +542,22 @@ export function ConversationHeader({
                     textAlign: "left",
                   }}
                 >
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-                    {displayTitle}
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5, overflow: "hidden", minWidth: 0 }}>
+                    {isRaceSession && (
+                      <Swords size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />
+                    )}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                      {displayTitle}
+                    </span>
+                    {raceContext && (
+                      <span
+                        data-testid="header-race-lane-badge"
+                        className="ui-badge mono"
+                        style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}
+                      >
+                        {raceContext.laneBadge}
+                      </span>
+                    )}
                   </span>
                   <Pencil
                     size={11}
@@ -592,7 +699,7 @@ export function ConversationHeader({
                 </span>
               </span>
 
-              {session.branchName && (
+              {!blindHidden && session.branchName && (
                 <>
                   <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
                   <span
@@ -683,6 +790,7 @@ export function ConversationHeader({
             </div>
           </div>
         </div>
+        )}
 
         {/* RIGHT ZONE: Optional Outline Navigator + Context Ring Pill + Inspector Toggle + ••• Overflow */}
         <div

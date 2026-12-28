@@ -382,6 +382,7 @@ export class SessionForkService implements SessionForkServiceFacade {
         title: body.title,
         provider: targetProvider,
         model: targetModel,
+        ...(body.effort ? { effort: body.effort } : {}),
         strategy,
         nativeSessionRef: forkedNativeSessionRef,
         worktreeId: targetWorktreeId,

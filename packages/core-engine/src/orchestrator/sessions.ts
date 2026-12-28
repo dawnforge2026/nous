@@ -64,6 +64,8 @@ export class SessionService {
     worktreeId?: string;
     worktreePath?: string;
     branchName?: string;
+    raceId?: string;
+    raceLaneId?: string;
     provider?: string;
     model?: string;
     effort?: EffortLevel;
@@ -156,10 +158,10 @@ export class SessionService {
         `INSERT INTO sessions (
           id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
-          worktree_id, worktree_path, branch_name,
+          worktree_id, worktree_path, branch_name, race_id, race_lane_id,
           provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, effective_tool_groups_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -180,6 +182,8 @@ export class SessionService {
         params.worktreeId ?? null,
         params.worktreePath ?? null,
         params.branchName ?? null,
+        params.raceId ?? null,
+        params.raceLaneId ?? null,
         resolvedProvider,
         resolvedModel,
         params.effort ?? bot.defaultEffort,
@@ -825,6 +829,12 @@ export class SessionService {
     const clearForkedFrom = this.ctx.coreDb.db.prepare(
       "UPDATE sessions SET forked_from_session_id = NULL WHERE forked_from_session_id = ?",
     );
+    const delRaceLanes = this.ctx.coreDb.db.prepare(
+      "DELETE FROM session_race_lanes WHERE session_id = ?",
+    );
+    const clearRaceWinner = this.ctx.coreDb.db.prepare(
+      "UPDATE session_races SET winner_session_id = NULL WHERE winner_session_id = ?",
+    );
     const delSession = this.ctx.coreDb.db.prepare("DELETE FROM sessions WHERE id = ?");
 
     for (const id of sessionIds) {
@@ -844,6 +854,8 @@ export class SessionService {
       clearCron.run(id);
       clearRolledOverTo.run(id);
       clearForkedFrom.run(id);
+      delRaceLanes.run(id);
+      clearRaceWinner.run(id);
     }
     for (const id of sessionIds) {
       delSession.run(id);

@@ -680,22 +680,33 @@ export class FederationService implements FederationServiceFacade {
     }
 
     // Pre-check target bot allowlist BEFORE making any network call
-    if (
-      peer.allowedBots.length > 0 &&
-      !matchesBotAllowlist(peer.allowedBots, [input.targetBot])
-    ) {
-      throw new GuardrailError(
-        "FEDERATION_TARGET_BOT_NOT_ALLOWED",
-        `FEDERATION_TARGET_BOT_NOT_ALLOWED: Target bot "${input.targetBot}" is not in allowedBots for peer "${peer.id}"`,
-      );
+    const requestedTargetBots: string[] = input.race
+      ? input.race.targets.map((t) => t.botId)
+      : [input.targetBot ?? ""];
+    for (const candidateBot of requestedTargetBots) {
+      if (
+        peer.allowedBots.length > 0 &&
+        !matchesBotAllowlist(peer.allowedBots, [candidateBot])
+      ) {
+        throw new GuardrailError(
+          "FEDERATION_TARGET_BOT_NOT_ALLOWED",
+          `FEDERATION_TARGET_BOT_NOT_ALLOWED: Target bot "${candidateBot}" is not in allowedBots for peer "${peer.id}"`,
+        );
+      }
     }
 
     // Prepare title & enforce Outbound DLP Gate BEFORE resolving network / sending any bytes
     const rawTitle = input.title?.trim() || deriveDefaultDelegationTitle(input.prompt);
+    const raceLabelsJoined = input.race
+      ? input.race.targets
+          .map((t) => t.label?.trim() || "")
+          .filter(Boolean)
+          .join("\n")
+      : null;
     scanFederationOutboundDlp(peerEntry, {
       title: rawTitle,
       prompt: input.prompt,
-      summary: input.summary ?? null,
+      summary: [input.summary ?? "", raceLabelsJoined ?? ""].filter(Boolean).join("\n") || null,
       branchName: input.branchName ?? null,
     });
 
@@ -708,7 +719,7 @@ export class FederationService implements FederationServiceFacade {
       );
     }
 
-    // 1. Resolve targetBot on Peer Hub via GET /api/v1/bots (by ID, slug, or name)
+    // 1. Resolve targetBot(s) on Peer Hub via GET /api/v1/bots (by ID, slug, or name)
     interface RemoteBotInfo {
       id: string;
       name: string;
@@ -732,37 +743,147 @@ export class FederationService implements FederationServiceFacade {
       );
     }
 
-    const wanted = normalizeIdentifier(input.targetBot);
-    const remoteBot = remoteBots.find(
-      (b) =>
-        normalizeIdentifier(b.id) === wanted ||
-        normalizeIdentifier(b.slug) === wanted ||
-        normalizeIdentifier(b.name) === wanted,
-    );
-    if (!remoteBot) {
-      throw new GuardrailError(
-        "FEDERATION_REMOTE_BOT_NOT_FOUND",
-        `Target bot "${input.targetBot}" not found on federation peer "${peer.id}"`,
+    const resolveRemoteBotOrThrow = (botRef: string): RemoteBotInfo => {
+      const wanted = normalizeIdentifier(botRef);
+      const found = remoteBots.find(
+        (b) =>
+          normalizeIdentifier(b.id) === wanted ||
+          normalizeIdentifier(b.slug) === wanted ||
+          normalizeIdentifier(b.name) === wanted,
       );
-    }
-
-    // Double-check resolved remoteBot identity against peer.allowedBots
-    if (
-      peer.allowedBots.length > 0 &&
-      !matchesBotAllowlist(peer.allowedBots, [
-        input.targetBot,
-        remoteBot.id,
-        remoteBot.slug,
-        remoteBot.name,
-      ])
-    ) {
-      throw new GuardrailError(
-        "FEDERATION_TARGET_BOT_NOT_ALLOWED",
-        `Target bot "${remoteBot.name}" is not in allowedBots for peer "${peer.id}"`,
-      );
-    }
+      if (!found) {
+        throw new GuardrailError(
+          "FEDERATION_REMOTE_BOT_NOT_FOUND",
+          `Target bot "${botRef}" not found on federation peer "${peer.id}"`,
+        );
+      }
+      if (
+        peer.allowedBots.length > 0 &&
+        !matchesBotAllowlist(peer.allowedBots, [botRef, found.id, found.slug, found.name])
+      ) {
+        throw new GuardrailError(
+          "FEDERATION_TARGET_BOT_NOT_ALLOWED",
+          `Target bot "${found.name}" is not in allowedBots for peer "${peer.id}"`,
+        );
+      }
+      return found;
+    };
 
     const sanitizedTitle = redactSecrets(rawTitle).slice(0, EXTERNAL_DELEGATION_TITLE_MAX_CHARS);
+
+    // 1b. Native Federated Multi-Lane Race path: spawn a native Race on Peer Hub directly
+    if (input.race) {
+      const resolvedRaceTargets = input.race.targets.map((t) => {
+        const rb = resolveRemoteBotOrThrow(t.botId);
+        return {
+          ...t,
+          botId: rb.id,
+          _remoteBot: rb,
+        };
+      });
+      const primaryRemoteBot = resolvedRaceTargets[0]!._remoteBot;
+
+      // Register local external_delegations row first to mint scoped callback URL & token
+      const created = this.ctx.orchestrator.createExternalDelegation({
+        parentSessionId: callerSess.id,
+        ...(input.workstreamId !== undefined ? { workstreamId: input.workstreamId } : {}),
+        ...(input.batchKey !== undefined ? { batchKey: input.batchKey } : {}),
+        wakePolicy: input.wakePolicy,
+        targetHubLabel: peer.label,
+        targetProfile: peer.targetProfile ?? null,
+        targetBotName:
+          resolvedRaceTargets.length > 1
+            ? `${primaryRemoteBot.name} (Race ×${resolvedRaceTargets.length})`
+            : primaryRemoteBot.name,
+        remoteSessionId: `pending_race_${Date.now()}`,
+        remoteHubUrl: peer.hubUrl,
+        title: sanitizedTitle,
+        branchName: input.branchName ?? null,
+        status: "running",
+        stepCount: 0,
+        ...(input.summary !== undefined && input.summary !== null
+          ? { summary: redactSecrets(input.summary) }
+          : {}),
+        wakeParentOnComplete: input.wakeParentOnComplete,
+      });
+
+      const callbackUrl = buildExternalDelegationCallbackUrl(
+        this.ctx,
+        created.record.id,
+        params.requestHeaders,
+      );
+
+      try {
+        const raceResp = await this.peerJsonRequest<{
+          raceId?: string;
+          broadcastId?: string;
+          created?: Array<{ sessionId?: string; runId?: string; jobId?: string }>;
+        }>(peer, peerToken, "/api/v1/races", {
+          method: "POST",
+          extraHeaders: {
+            "x-caller-id": `federation:${this.ctx.profileName}:${callerSess.id}`,
+            "idempotency-key": `fed_race_${created.record.id}`,
+          },
+          body: {
+            targets: resolvedRaceTargets.map(({ _remoteBot: _unused, ...cleanTarget }) => cleanTarget),
+            prompt: input.prompt,
+            title: sanitizedTitle,
+            ...(input.race.isolationMode ? { isolationMode: input.race.isolationMode } : {}),
+            ...(input.race.baseRef ? { baseRef: input.race.baseRef } : {}),
+            ...(typeof input.race.blindMode === "boolean" ? { blindMode: input.race.blindMode } : {}),
+            ...(input.race.projectId ? { projectId: input.race.projectId } : {}),
+            ...(input.race.wakePolicy ? { wakePolicy: input.race.wakePolicy } : {}),
+            ...(typeof input.useSandbox === "boolean" ? { useSandbox: input.useSandbox } : {}),
+            completionCallback: {
+              url: callbackUrl,
+              token: created.callbackToken,
+            },
+          },
+        });
+
+        const firstLane = raceResp.created?.[0];
+        const remoteSessionId =
+          firstLane?.sessionId?.trim() || raceResp.raceId?.trim() || created.record.remoteSessionId;
+        this.ctx.coreDb.db
+          .prepare("UPDATE external_delegations SET remote_session_id = ?, updated_at = ? WHERE id = ?")
+          .run(remoteSessionId, Date.now(), created.record.id);
+        const refreshedRecord =
+          this.ctx.orchestrator.getExternalDelegation(created.record.id) ?? created.record;
+        broadcastExternalDelegationUpdated(this.ctx, refreshedRecord, "created");
+
+        return {
+          toolCategory: "delegate",
+          peerId: peer.id,
+          targetHubLabel: peer.label,
+          targetProfile: peer.targetProfile ?? null,
+          targetBotId: primaryRemoteBot.id,
+          targetBotName: primaryRemoteBot.name,
+          remoteSessionId,
+          ...(raceResp.raceId ? { remoteRaceId: raceResp.raceId } : {}),
+          ...(firstLane?.runId ? { remoteRunId: firstLane.runId } : {}),
+          ...(firstLane?.jobId ? { remoteJobId: firstLane.jobId } : {}),
+          externalDelegationId: refreshedRecord.id,
+          callbackUrl,
+          delegation: refreshedRecord,
+        };
+      } catch (err) {
+        const safeErrMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        const failedUpdate = this.ctx.orchestrator.updateExternalDelegation(created.record.id, {
+          status: "failed",
+          summary: `Remote race dispatch failed: ${safeErrMsg}`,
+          evaluateWakeup: false,
+        });
+        if (failedUpdate) {
+          broadcastExternalDelegationUpdated(this.ctx, failedUpdate.record, "updated");
+        }
+        throw new GuardrailError(
+          "FEDERATION_DISPATCH_FAILED",
+          `Failed to dispatch federated race to peer "${peer.id}": ${safeErrMsg}`,
+        );
+      }
+    }
+
+    const remoteBot = resolveRemoteBotOrThrow(input.targetBot!);
 
     // 2. Create remote session on Peer Hub (or reuse explicit remoteSessionId for follow-ups)
     let remoteSessionId = input.remoteSessionId?.trim() || "";

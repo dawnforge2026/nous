@@ -23,6 +23,7 @@ import { registerInboxDecisionCommands } from "./commands/inbox-decisions.js";
 import { registerDraftsCommand, registerKnowledgeCommands } from "./commands/knowledge.js";
 import { registerExecCommand, registerNodesCommand } from "./commands/nodes.js";
 import { registerProjectWorkstreamCommands } from "./commands/projects-workstreams.js";
+import { registerRaceCommands } from "./commands/races.js";
 import { registerRuntimeCommands } from "./commands/runtime.js";
 import { registerSessionCommands } from "./commands/sessions.js";
 import { registerSidechatCommands } from "./commands/sidechat.js";
@@ -204,6 +205,7 @@ export function buildCli(): Command {
   registerNodesCommand(ctx);
   registerBotsCommands(ctx);
   registerSessionCommands(ctx);
+  registerRaceCommands(ctx);
   registerSidechatCommands(ctx);
   registerExecCommand(ctx);
   registerKnowledgeCommands(ctx);
