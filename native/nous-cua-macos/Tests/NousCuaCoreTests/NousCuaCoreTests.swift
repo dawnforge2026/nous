@@ -1350,7 +1350,7 @@ final class NousCuaCoreTests: XCTestCase {
         ]
         for (idx, actName) in ["type_text", "set_value"].enumerated() {
             let req = JsonRpcRequest(
-                id: .int(10 + idx),
+                id: .int(Int64(10 + idx)),
                 method: "action",
                 params: [
                     "action": .string(actName),
