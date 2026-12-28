@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import { CoreOrchestrator, GuardrailError, previewCronSchedule } from "@nous/core-engine";
+import { redactSecrets } from "@nous/knowledge";
 import {
+  CancelWakeupReasonSchema,
   DecisionAnswerInputSchema,
   DecisionDismissInputSchema,
   LifecycleRestartRequestSchema,
@@ -641,6 +643,97 @@ export function registerCronDecisionsLifecycleRoutes(app: Hono, ctx: HubContext)
       ...(deleted ? { deleted: true } : {}),
       ...runInfo,
     });
+  });
+
+  app.post("/api/v1/cron/:id/cancel", async (c) => {
+    const id = c.req.param("id");
+    let rawBody: Record<string, unknown> = {};
+    try {
+      const parsed = await c.req.json();
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        rawBody = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Optional JSON body — empty body is allowed
+    }
+
+    let safeReason: string | undefined;
+    if (rawBody.reason !== undefined && rawBody.reason !== null) {
+      const parsedReason = CancelWakeupReasonSchema.safeParse(rawBody.reason);
+      if (!parsedReason.success) {
+        return c.json(
+          {
+            error: "INVALID_CANCEL_REASON",
+            message: parsedReason.error.issues.map((i) => i.message).join("; "),
+          },
+          400,
+        );
+      }
+      const redacted = redactSecrets(parsedReason.data).trim();
+      if (redacted) safeReason = redacted;
+    }
+
+    const callerSessionId =
+      typeof rawBody.sessionId === "string" && rawBody.sessionId.trim().length > 0
+        ? rawBody.sessionId.trim()
+        : undefined;
+    const callerBotId = callerSessionId
+      ? ctx.orchestrator.getSession(callerSessionId)?.botId
+      : undefined;
+
+    try {
+      const res = ctx.orchestrator.cancelOneShotWakeup(id, {
+        ...(callerSessionId ? { sessionId: callerSessionId } : {}),
+        ...(callerBotId ? { botId: callerBotId } : {}),
+        ...(safeReason ? { reason: safeReason } : {}),
+      });
+      if (res.cancelled) {
+        ctx.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "cron_updated",
+            ...(res.job.sessionId ? { sessionId: res.job.sessionId } : {}),
+            payload: {
+              action: "cancelled",
+              cronJobId: res.job.id,
+              scheduleMode: "once",
+              ...(res.job.sessionId ? { sessionId: res.job.sessionId } : {}),
+              ...(res.job.cancelledAt ? { cancelledAt: res.job.cancelledAt } : {}),
+              ...(res.job.cancelledBySessionId
+                ? { cancelledBySessionId: res.job.cancelledBySessionId }
+                : {}),
+              ...(res.job.cancelReason ? { cancelReason: res.job.cancelReason } : {}),
+            },
+            createdAt: Date.now(),
+          },
+        });
+      }
+      return c.json({
+        ok: true,
+        wakeupId: res.job.id,
+        cancelled: res.cancelled,
+        ...(res.alreadyFired ? { alreadyFired: true } : {}),
+        ...(res.job.cancelledAt ? { cancelledAt: res.job.cancelledAt } : {}),
+        ...(res.job.cancelledBySessionId
+          ? { cancelledBySessionId: res.job.cancelledBySessionId }
+          : {}),
+        ...(res.job.cancelReason ? { cancelReason: res.job.cancelReason } : {}),
+        ...(res.job.sessionId ? { targetSessionId: res.job.sessionId } : {}),
+        crossSessionNotified: res.crossSessionNotified,
+        job: res.job,
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status =
+          err.code === "WAKEUP_NOT_FOUND"
+            ? 404
+            : err.code === "FORBIDDEN_WAKEUP_SCOPE"
+              ? 403
+              : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/v1/cron/tick", async (c) => {

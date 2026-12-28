@@ -470,6 +470,12 @@ export const CronJobSchema = z.object({
   autoDelete: z.boolean().default(false),
   /** Epoch milliseconds when a `scheduleMode: "once"` wakeup actually fired. */
   firedAt: z.number().int().positive().nullable().optional(),
+  /** Epoch milliseconds when a `scheduleMode: "once"` wakeup was cancelled. */
+  cancelledAt: z.number().int().positive().nullable().optional(),
+  /** Session ID that cancelled this wakeup (null when cancelled externally/via REST/archive). */
+  cancelledBySessionId: z.string().min(1).nullable().optional(),
+  /** Optional concise cancellation reason persisted for auditability. */
+  cancelReason: z.string().max(1000).nullable().optional(),
   kind: z.enum(["turn", "compaction", "webhook_ping"]),
   botId: z.string().min(1).optional(),
   sessionId: z.string().min(1).optional(),
@@ -480,6 +486,14 @@ export const CronJobSchema = z.object({
   createdAt: z.number().int().positive(),
 });
 export type CronJob = z.infer<typeof CronJobSchema>;
+
+export const CancelWakeupReasonSchema = z.string().trim().max(500);
+
+export const CancelWakeupInputSchema = z.object({
+  wakeupId: z.string().trim().min(1),
+  reason: CancelWakeupReasonSchema.optional(),
+});
+export type CancelWakeupInput = z.infer<typeof CancelWakeupInputSchema>;
 
 export const ScheduleWakeupInputSchema = z
   .object({

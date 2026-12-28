@@ -328,3 +328,20 @@ export const PersistedEventEnvelopeSchema = z.object({
   createdAt: z.number().int().positive(),
 });
 export type PersistedEventEnvelope = z.infer<typeof PersistedEventEnvelopeSchema>;
+
+/**
+ * Durable read-only session timeline notice event kind emitted when a pending one-shot wakeup
+ * bound to a target session is cancelled by another session or an external operator/REST call.
+ * Never enqueues a turn, never increments `turn_count`, and never mutates session running status.
+ */
+export const WAKEUP_CANCELLED_EVENT_KIND = "wakeup_cancelled" as const;
+
+export const WakeupCancelledEventPayloadSchema = z.object({
+  wakeupId: z.string().min(1),
+  wakeupName: z.string().min(1),
+  cancelledAt: z.number().int().positive(),
+  cancelledBySessionId: z.string().min(1).nullable().optional(),
+  cancelledBySessionTitle: z.string().min(1).max(200).nullable().optional(),
+  reason: z.string().max(1000).nullable().optional(),
+});
+export type WakeupCancelledEventPayload = z.infer<typeof WakeupCancelledEventPayloadSchema>;

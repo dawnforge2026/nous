@@ -11,6 +11,7 @@ export function registerCronOpsCommands(ctx: CliContext): void {
     .option("--session <sessionId>", "Filter by target session ID")
     .option("--bot <botId>", "Filter by Bot ID")
     .option("--active", "Only show active pending jobs")
+    .option("--include-completed", "Include already fired or cancelled one-shot wakeups (with audit metadata)")
     .action(async (opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = new URLSearchParams();
@@ -18,6 +19,7 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       if (opts.session) qs.set("sessionId", String(opts.session));
       if (opts.bot) qs.set("botId", String(opts.bot));
       if (opts.active) qs.set("activeOnly", "true");
+      if (opts.includeCompleted) qs.set("includeCompleted", "true");
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       printOut(await hubApi(`/api/v1/cron${suffix}`), g.json);
     });
@@ -136,6 +138,24 @@ export function registerCronOpsCommands(ctx: CliContext): void {
     .action(async (id: string) => {
       const g = program.opts<{ json: boolean }>();
       printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}/run`, { method: "POST" }), g.json);
+    });
+  cronCmd
+    .command("cancel <id>")
+    .description("Cancel a pending one-shot wakeup with optional audit reason (and notify target session)")
+    .option("--reason <text>", "Optional concise reason for cancelling this wakeup (max 500 chars)")
+    .option("--session <sessionId>", "Optional caller session ID for cancellation audit attribution")
+    .action(async (id: string, opts) => {
+      const g = program.opts<{ hub: string; json: boolean }>();
+      const body: Record<string, unknown> = {};
+      if (opts.reason !== undefined) body.reason = String(opts.reason);
+      if (opts.session !== undefined) body.sessionId = String(opts.session);
+      printOut(
+        await hubApi(`/api/v1/cron/${encodeURIComponent(id)}/cancel`, {
+          method: "POST",
+          body: JSON.stringify(body),
+        }),
+        g.json,
+      );
     });
   cronCmd.command("tick").action(async () => {
     const g = program.opts<{ hub: string; json: boolean }>();

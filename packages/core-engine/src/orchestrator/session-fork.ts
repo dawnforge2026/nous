@@ -41,6 +41,7 @@ const SKIPPED_FORK_EVENT_KINDS = new Set<string>([
   "session_rolled_over",
   "session_forked",
   "rollover_warn",
+  "wakeup_cancelled",
 ]);
 
 const NON_OWNER_SOURCE_RE = /(?:^|[:/_-])(?:non[_-]?owner|guest|external[_-]?l0)(?:$|[:/_-])/i;

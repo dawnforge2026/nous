@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   CronScheduleModeSchema,
+  WAKEUP_CANCELLED_EVENT_KIND,
   type CronJob,
   type CronScheduleMode,
   type OutboundResponse,
@@ -8,8 +9,10 @@ import {
   type SkillDraftKind,
   type SkillDraftSourceKind,
   type SkillDraftStatus,
+  type WakeupCancelledEventPayload,
 } from "@nous/protocol";
 import { validateCronExpression, validateCronTimezone } from "../cron.js";
+import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
 import { sha256Json } from "./helpers.js";
 import {
@@ -17,6 +20,21 @@ import {
   MAX_PENDING_WAKEUPS_PER_SESSION,
   type ChannelBindingRecord,
 } from "./types.js";
+
+export interface CancelOneShotWakeupScope {
+  sessionId?: string;
+  botId?: string;
+  reason?: string;
+  now?: number;
+}
+
+export interface CancelOneShotWakeupResult {
+  cancelled: boolean;
+  alreadyFired?: boolean;
+  job: CronJob;
+  crossSessionNotified: boolean;
+  noticeEvent?: DurableEventBroadcast;
+}
 
 export class ChannelCronDraftService {
   constructor(
@@ -216,6 +234,17 @@ export class ChannelCronDraftService {
     };
   }
 
+  private sanitizeCancelReason(rawReason?: string): string | null {
+    if (typeof rawReason !== "string") return null;
+    const trimmed = rawReason.trim();
+    if (!trimmed) return null;
+    const redacted = this.ctx.options.redactSecrets
+      ? this.ctx.options.redactSecrets(trimmed).trim()
+      : trimmed;
+    if (!redacted) return null;
+    return redacted.slice(0, 1000);
+  }
+
   private mapCronJobRow(r: Record<string, unknown>): CronJob {
     const scheduleMode: CronScheduleMode = r.schedule_mode === "once" ? "once" : "recurring";
     return {
@@ -227,6 +256,16 @@ export class ChannelCronDraftService {
       runAt: r.run_at !== null && r.run_at !== undefined ? Number(r.run_at) : null,
       autoDelete: Number(r.auto_delete ?? 0) === 1,
       firedAt: r.fired_at !== null && r.fired_at !== undefined ? Number(r.fired_at) : null,
+      cancelledAt:
+        r.cancelled_at !== null && r.cancelled_at !== undefined ? Number(r.cancelled_at) : null,
+      cancelledBySessionId:
+        typeof r.cancelled_by_session_id === "string" && r.cancelled_by_session_id.trim().length > 0
+          ? r.cancelled_by_session_id
+          : null,
+      cancelReason:
+        typeof r.cancel_reason === "string" && r.cancel_reason.length > 0
+          ? r.cancel_reason
+          : null,
       kind: r.kind as CronJob["kind"],
       botId: (r.bot_id as string | null) ?? undefined,
       sessionId: (r.session_id as string | null) ?? undefined,
@@ -444,6 +483,8 @@ export class ChannelCronDraftService {
     const nextBotId = patch.botId !== undefined ? patch.botId : (existing.botId ?? null);
     const nextSessionId = patch.sessionId !== undefined ? patch.sessionId : (existing.sessionId ?? null);
 
+    const clearCancelAudit = patch.enabled === true && existing.scheduleMode === "once";
+
     this.ctx.coreDb.db
       .prepare(
         `UPDATE cron_jobs SET
@@ -456,7 +497,11 @@ export class ChannelCronDraftService {
            session_id = ?,
            cwd = ?,
            prompt = ?,
-           enabled = ?
+           enabled = ?${
+             clearCancelAudit
+               ? ", cancelled_at = NULL, cancelled_by_session_id = NULL, cancel_reason = NULL"
+               : ""
+           }
          WHERE id = ?`,
       )
       .run(
@@ -561,20 +606,35 @@ export class ChannelCronDraftService {
    * Cancels (disables) all pending unfired one-shot wakeups bound to the specified session IDs.
    * Used by archive leak-guard when the user opts to cancel pending wakeups on archive.
    */
-  public cancelPendingWakeupsForSessions(sessionIds: readonly string[]): number {
+  public cancelPendingWakeupsForSessions(
+    sessionIds: readonly string[],
+    opts?: { reason?: string; cancelledBySessionId?: string | null; now?: number },
+  ): number {
     const clean = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
     if (clean.length === 0) return 0;
+    const now =
+      typeof opts?.now === "number" && Number.isFinite(opts.now) && opts.now > 0
+        ? Math.trunc(opts.now)
+        : Date.now();
+    const cancelReason = this.sanitizeCancelReason(opts?.reason) ?? "session_archived";
+    const cancelledBySessionId =
+      typeof opts?.cancelledBySessionId === "string" && opts.cancelledBySessionId.trim().length > 0
+        ? opts.cancelledBySessionId.trim()
+        : null;
     const placeholders = clean.map(() => "?").join(", ");
     const info = this.ctx.coreDb.db
       .prepare(
         `UPDATE cron_jobs
-         SET enabled = 0
+         SET enabled = 0,
+             cancelled_at = ?,
+             cancelled_by_session_id = ?,
+             cancel_reason = ?
          WHERE schedule_mode = 'once'
            AND enabled = 1
            AND fired_at IS NULL
            AND session_id IN (${placeholders})`,
       )
-      .run(...clean);
+      .run(now, cancelledBySessionId, cancelReason, ...clean);
     return Number(info.changes);
   }
 
@@ -742,16 +802,24 @@ export class ChannelCronDraftService {
 
   public cancelOneShotWakeup(
     id: string,
-    scope?: { sessionId?: string; botId?: string },
-  ): { cancelled: boolean; alreadyFired?: boolean; job: CronJob } {
-    return this.ctx.coreDb.transaction(() => {
+    scope?: CancelOneShotWakeupScope,
+  ): CancelOneShotWakeupResult {
+    const outcome = this.ctx.coreDb.transaction((): CancelOneShotWakeupResult => {
       const existing = this.getCronJob(id);
       if (!existing || existing.scheduleMode !== "once") {
         throw new GuardrailError("WAKEUP_NOT_FOUND", `Unknown one-shot wakeup: "${id}"`);
       }
-      if (scope?.sessionId || scope?.botId) {
-        const sameSession = Boolean(scope.sessionId && existing.sessionId === scope.sessionId);
-        const sameBot = Boolean(scope.botId && existing.botId === scope.botId);
+      const callerSessionId =
+        typeof scope?.sessionId === "string" && scope.sessionId.trim().length > 0
+          ? scope.sessionId.trim()
+          : null;
+      const callerBotId =
+        typeof scope?.botId === "string" && scope.botId.trim().length > 0
+          ? scope.botId.trim()
+          : null;
+      if (callerSessionId || callerBotId) {
+        const sameSession = Boolean(callerSessionId && existing.sessionId === callerSessionId);
+        const sameBot = Boolean(callerBotId && existing.botId === callerBotId);
         if (!sameSession && !sameBot) {
           throw new GuardrailError(
             "FORBIDDEN_WAKEUP_SCOPE",
@@ -760,19 +828,108 @@ export class ChannelCronDraftService {
         }
       }
       if (existing.firedAt !== null && existing.firedAt !== undefined) {
-        return { cancelled: false, alreadyFired: true, job: existing };
+        return {
+          cancelled: false,
+          alreadyFired: true,
+          job: existing,
+          crossSessionNotified: false,
+        };
       }
       if (!existing.enabled) {
-        return { cancelled: false, job: existing };
+        return {
+          cancelled: false,
+          job: existing,
+          crossSessionNotified: false,
+        };
       }
+
+      const now =
+        typeof scope?.now === "number" && Number.isFinite(scope.now) && scope.now > 0
+          ? Math.trunc(scope.now)
+          : Date.now();
+      const sanitizedReason = this.sanitizeCancelReason(scope?.reason);
+
       const info = this.ctx.coreDb.db
         .prepare(
-          `UPDATE cron_jobs SET enabled = 0
+          `UPDATE cron_jobs
+           SET enabled = 0,
+               cancelled_at = ?,
+               cancelled_by_session_id = ?,
+               cancel_reason = ?
            WHERE id = ? AND schedule_mode = 'once' AND enabled = 1 AND fired_at IS NULL`,
         )
-        .run(id);
-      return { cancelled: Number(info.changes) > 0, job: this.getCronJob(id)! };
+        .run(now, callerSessionId, sanitizedReason, id);
+
+      const updated = this.getCronJob(id)!;
+      if (Number(info.changes) === 0) {
+        return {
+          cancelled: false,
+          ...(updated.firedAt !== null && updated.firedAt !== undefined
+            ? { alreadyFired: true }
+            : {}),
+          job: updated,
+          crossSessionNotified: false,
+        };
+      }
+
+      // Cross-session / external operator read-only timeline notice (zero LLM turn burn):
+      // Emit ONLY when bound to a targetSessionId and cancelled by a different session or external operator.
+      const targetSessionId = updated.sessionId?.trim() || null;
+      let noticeEvent: DurableEventBroadcast | undefined;
+      if (targetSessionId && callerSessionId !== targetSessionId) {
+        const targetSess = this.ctx.coreDb.db
+          .prepare("SELECT id, turn_count, generation FROM sessions WHERE id = ?")
+          .get(targetSessionId) as
+          | { id: string; turn_count: number; generation: number }
+          | undefined;
+        if (targetSess) {
+          let cancelledBySessionTitle: string | null = null;
+          if (callerSessionId) {
+            const callerRow = this.ctx.coreDb.db
+              .prepare("SELECT title FROM sessions WHERE id = ?")
+              .get(callerSessionId) as { title: string | null } | undefined;
+            const rawTitle = callerRow?.title?.trim() || "";
+            if (rawTitle) {
+              const safeTitle = this.ctx.options.redactSecrets
+                ? this.ctx.options.redactSecrets(rawTitle).trim()
+                : rawTitle;
+              if (safeTitle) {
+                cancelledBySessionTitle = safeTitle.slice(0, 200);
+              }
+            }
+          }
+          const payload: WakeupCancelledEventPayload = {
+            wakeupId: updated.id,
+            wakeupName: updated.name,
+            cancelledAt: now,
+            cancelledBySessionId: callerSessionId,
+            ...(cancelledBySessionTitle ? { cancelledBySessionTitle } : {}),
+            ...(sanitizedReason ? { reason: sanitizedReason } : {}),
+          };
+          noticeEvent = this.ctx.appendEventInTx(
+            targetSess.id,
+            Number(targetSess.turn_count ?? 0),
+            Number(targetSess.generation ?? 1),
+            WAKEUP_CANCELLED_EVENT_KIND,
+            payload,
+            now,
+          );
+        }
+      }
+
+      return {
+        cancelled: true,
+        job: updated,
+        crossSessionNotified: Boolean(noticeEvent),
+        ...(noticeEvent ? { noticeEvent } : {}),
+      };
     });
+
+    if (outcome.noticeEvent) {
+      this.ctx.eventBus.emitDurable(outcome.noticeEvent);
+    }
+
+    return outcome;
   }
 
   public setCronJobEnabled(id: string, enabled: boolean): boolean {

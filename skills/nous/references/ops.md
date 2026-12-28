@@ -159,12 +159,13 @@ nous drafts list --status proposed --json
 # Skill/invariant drafts default to `--scope bot` (writes into the source Bot's private knowledge repo); pass `--scope global` to promote globally.
 nous drafts approve <draftId> [--scope bot|global] --json
 nous drafts reject <draftId> --json
-nous cron list [--mode recurring|once] [--session <sessionId>] [--active] --json
+nous cron list [--mode recurring|once] [--session <sessionId>] [--active] [--include-completed] --json
 nous cron preview --expr "30 9 * * 1-5" --timezone Asia/Shanghai --count 5 --json
 nous cron runs <cronId> [--limit 20] --json
 nous cron add --name morning-brief --expr "30 9 * * 1-5" --timezone Asia/Shanghai --kind turn --bot <botId> --prompt "Summarize overnight status" --json
 nous cron add --name check-ci --once --in 5m --session <sessionId> --prompt "Verify CI build result and continue" --json
 nous cron add --name deploy-followup --once --at "2026-12-27T09:00:00Z" --bot <botId> --prompt "Run post-deploy health check" --json
+nous cron cancel <wakeupId> [--reason "Superseded by sibling check"] [--session <sessionId>] --json
 nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 nous cron run <cronId> --json
 nous hooks list --json

@@ -138,6 +138,15 @@ export function extractTurnSearchableText(turn: ConversationTurn): string {
     if (tool.detail) parts.push(tool.detail);
   }
   if (turn.error?.message) parts.push(turn.error.message);
+  if (turn.wakeupNotices) {
+    for (const notice of turn.wakeupNotices) {
+      if (notice.wakeupName) parts.push(notice.wakeupName);
+      if (notice.wakeupId) parts.push(notice.wakeupId);
+      if (notice.cancelledBySessionTitle) parts.push(notice.cancelledBySessionTitle);
+      if (notice.cancelledBySessionId) parts.push(notice.cancelledBySessionId);
+      if (notice.reason) parts.push(notice.reason);
+    }
+  }
   return parts.join("\n");
 }
 

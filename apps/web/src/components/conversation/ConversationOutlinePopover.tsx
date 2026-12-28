@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   formatRelativeTime,
+  isNoticeOnlyTurn,
   parseChannelMessage,
   parseChildReport,
   type ConversationTurn,
@@ -180,7 +181,9 @@ export function buildOutlineTurnEntries(
   bookmarkedTurns: ReadonlySet<number>,
   runningTurnIndex: number | null = null,
 ): OutlineTurnEntry[] {
-  return turns.map((turn) => {
+  return turns
+    .filter((turn) => !isNoticeOnlyTurn(turn))
+    .map((turn) => {
     const promptPreview = extractOutlinePromptPreview(turn);
     const status = classifyOutlineTurnStatus(turn, runningTurnIndex);
     const createdAt =
