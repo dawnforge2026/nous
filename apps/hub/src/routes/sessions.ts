@@ -1686,15 +1686,34 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ...(includeSuperseded ? { includeSuperseded: true } : {}),
       excludeSubagentDetails,
     });
+    const isBackwardPagination =
+      (beforeSeq !== undefined && Number.isFinite(beforeSeq)) ||
+      (tail !== undefined && Number.isFinite(tail)) ||
+      (turnsLimit !== undefined && Number.isFinite(turnsLimit));
+    const hasAfterSeq = afterSeq !== undefined && Number.isFinite(afterSeq);
     const earliestSeq = events.length > 0 ? events[0]!.seq : undefined;
-    const hasMore =
-      earliestSeq !== undefined
+    const latestSeq = events.length > 0 ? events[events.length - 1]!.seq : undefined;
+    const hasMore = isBackwardPagination
+      ? earliestSeq !== undefined
         ? ctx.orchestrator.countSessionEventsBefore(sessionId, earliestSeq, {
             includeSuperseded,
             excludeSubagentDetails,
           }) > 0
-        : afterSeq !== undefined && Number.isFinite(afterSeq) && afterSeq > 0
-          ? ctx.orchestrator.countSessionEventsBefore(sessionId, afterSeq + 1, {
+        : false
+      : hasAfterSeq
+        ? events.length > 0
+          ? ctx.orchestrator.countSessionEventsAfter(sessionId, latestSeq!, {
+              includeSuperseded,
+              excludeSubagentDetails,
+            }) > 0
+          : Math.trunc(afterSeq!) > 0
+            ? ctx.orchestrator.countSessionEventsBefore(sessionId, Math.trunc(afterSeq!) + 1, {
+                includeSuperseded,
+                excludeSubagentDetails,
+              }) > 0
+            : false
+        : latestSeq !== undefined
+          ? ctx.orchestrator.countSessionEventsAfter(sessionId, latestSeq, {
               includeSuperseded,
               excludeSubagentDetails,
             }) > 0

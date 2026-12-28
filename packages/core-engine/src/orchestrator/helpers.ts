@@ -136,41 +136,76 @@ export function deriveAutoSessionTitle(prompt: string, maxChars = 36): string | 
  */
 export function normalizeObservatoryToolName(rawName: string): string {
   const trimmed = rawName.trim();
-  if (!trimmed) return "Tool";
+  if (!trimmed || /^tool$/i.test(trimmed)) return "Unknown Tool";
 
   const hasNewline = /[\r\n]/.test(trimmed);
   const singleLine = trimmed.replace(/\s+/g, " ").trim();
+  // Strip optional provider-rendered leading "Run " prefix before MCP/Subagent/Plan/File/Search classification
+  const stripped = singleLine.replace(/^run\s+/i, "").trim();
 
   // MCP tool naming patterns: mcp__server__tool, mcp:server:tool, or nous_*
-  const mcpDouble = /^mcp__((?:[^_]|_(?!_))+)__(.+)$/i.exec(singleLine);
+  const mcpDouble = /^mcp__((?:[^_]|_(?!_))+)__(.+)$/i.exec(stripped);
   if (mcpDouble?.[2]) {
     const label = `MCP: ${mcpDouble[2].trim()}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
-  const mcpColon = /^mcp:([^:]+):(.+)$/i.exec(singleLine);
+  const mcpColon = /^mcp:([^:]+):(.+)$/i.exec(stripped);
   if (mcpColon?.[2]) {
     const label = `MCP: ${mcpColon[2].trim()}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
-  if (/^nous_[a-z0-9_]+$/i.test(singleLine)) {
-    const label = `MCP: ${singleLine}`;
+  if (/^nous_[a-z0-9_]+$/i.test(stripped)) {
+    const label = `MCP: ${stripped}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
-  const mcpSlash = /^(?:nous[-_]hub(?:[-_][a-z0-9]{4,24})?|mcp)[/:](.+)$/i.exec(singleLine);
+  const mcpSlash = /^(?:nous[-_]hub(?:[-_][a-z0-9]{4,24})?|mcp)[/:](.+)$/i.exec(stripped);
   if (mcpSlash?.[1]) {
     const label = `MCP: ${mcpSlash[1].trim()}`;
     return label.length <= 48 ? label : `${label.slice(0, 47).trimEnd()}…`;
   }
 
-  // Provider-native subagent orchestration tools (check before `^run\s+` shell prefix)
+  // Provider-native subagent orchestration tools
   if (
-    /^(?:run\s+)?(?:(?:[^\s:/]+[:/])*)?(?:invoke_subagent|spawn_subagent|launch_subagent|manage_subagents|define_subagent|subagent|swarm)(?:\s*\(.*\)|\s*[:：].*)?$/i.test(
-      singleLine,
+    /^(?:(?:[^\s:/]+[:/])*)?(?:invoke_subagent|spawn_subagent|launch_subagent|manage_subagents|define_subagent|subagent|swarm)(?:\s*\(.*\)|\s*[:：].*)?$/i.test(
+      stripped,
     ) ||
-    /^(?:run\s+)?(?:Agent|Task)$/.test(singleLine) ||
-    /(?:^|[:/__])(?:claude_agent|agent_task)$/i.test(singleLine)
+    /^(?:Agent|Task)$/.test(stripped) ||
+    /(?:^|[:/__])(?:claude_agent|agent_task)$/i.test(stripped)
   ) {
     return "Subagent";
+  }
+
+  // Plan / task-list update tools
+  if (
+    /^(?:update_plan|write_todos|todo_write|todowrite|set_plan|plan_update|create_plan|manage_plan|update_steps)$/i.test(
+      stripped,
+    )
+  ) {
+    return "Plan";
+  }
+
+  if (
+    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item)$/i.test(stripped) ||
+    /^(?:read|view|open|inspect)(?:\s*[:：]|\s+)\S+/i.test(stripped)
+  ) {
+    return "Read File";
+  }
+
+  if (
+    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile|write_to_file|create_file|delete_file)$/i.test(
+      stripped,
+    ) ||
+    /^(?:edit|write|update|create|modify|patch|delete|remove)(?:\s*[:：]|\s+)\S+/i.test(stripped)
+  ) {
+    return "Edit File";
+  }
+
+  if (
+    /^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search)$/i.test(stripped) ||
+    /^(?:grep_search|find_by_name|glob|search_files|ripgrep|list_dir|find_files)(?:\s*[:：]|\s+)\S+/i.test(stripped) ||
+    /^(?:grep|find|search|list)(?:\s*[:：])\s*\S+/i.test(stripped)
+  ) {
+    return "Search";
   }
 
   // Raw multi-line scripts or shell invocations
@@ -181,7 +216,9 @@ export function normalizeObservatoryToolName(rawName: string): string {
     /^(?:\/bin\/(?:ba|z)?sh|sh|bash|zsh|cmd(?:\.exe)?|pwsh|powershell(?:\.exe)?|terminal|shell|run|exec|execute)\s+/i.test(
       singleLine,
     ) ||
-    /^(?:cd|git|pnpm|npm|yarn|npx|ls|cat|rg|grep|find|curl|wget|python3?|node|cargo|mkdir|rm|cp|mv|echo|export|set|chmod|chown|tar|ssh|scp|docker|kubectl|sed|awk|head|tail|wc|env)\s+/i.test(
+    /^(?:\.{1,2}\/|\/(?:usr\/(?:local\/)?bin|bin|sbin)\/)\S+\s+/.test(singleLine) ||
+    /^[A-Z_][A-Z0-9_]*=\S*\s+/i.test(singleLine) ||
+    /^(?:env|sudo|nohup|timeout|cd|git|gh|pnpm|npm|yarn|npx|bun|deno|ls|cat|rg|fd|ag|grep|find|tree|curl|wget|python3?|pip3?|uv|pytest|node|tsc|tsx|vitest|jest|vite|esbuild|make|cmake|go|rustc|cargo|swift|xcodebuild|ruby|php|java|javac|mvn|gradle|dotnet|mkdir|rm|cp|mv|touch|ln|echo|printf|export|set|unset|chmod|chown|tar|zip|unzip|ssh|scp|rsync|docker|kubectl|helm|sed|awk|head|tail|wc|sort|uniq|xargs|jq|sqlite3|psql|mysql|redis-cli|ps|lsof|kill|pkill|df|du|uname|which|date|whoami|test)\s+/i.test(
       singleLine,
     ) ||
     /(?:&&|\|\||\$\(|<<|;\s*\w|\|\s*\w)/.test(singleLine)
@@ -189,36 +226,17 @@ export function normalizeObservatoryToolName(rawName: string): string {
     return "Shell";
   }
 
+  // Generic `File <path>` / `File: <path>` or anchored raw filesystem paths (POSIX / relative / Windows)
   if (
-    /^(?:read_file|read|view_file|readfile|file_read|view_file_outline|view_code_item)$/i.test(singleLine) ||
-    /^(?:read|view|open|inspect)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
-  ) {
-    return "Read File";
-  }
-
-  if (
-    /^(?:edit_file|write_file|write|edit|replace_file_content|multi_replace_file_content|apply_patch|patch|writefile|editfile|write_to_file|create_file|delete_file)$/i.test(
-      singleLine,
-    ) ||
-    /^(?:edit|write|update|create|modify|patch|delete|remove)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
-  ) {
-    return "Edit File";
-  }
-
-  // Generic `File <path>` / `File: <path>` or raw filesystem paths (POSIX / relative / Windows)
-  if (
-    /^(?:file|fs|filesystem)$/i.test(singleLine) ||
-    /^file(?:\s*[:：]|\s+)\S+/i.test(singleLine) ||
-    /^(?:\/|\.{1,2}\/|[a-zA-Z]:\\)\S+/.test(singleLine) ||
-    /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}(?::\d+(?:-\d+)?)?$/.test(singleLine)
+    /^(?:file|fs|filesystem)$/i.test(stripped) ||
+    /^file(?:\s*[:：]|\s+)\S+/i.test(stripped) ||
+    /^(?:\/|\.{1,2}\/|[a-zA-Z]:\\)\S+$/.test(stripped) ||
+    /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+\.[a-zA-Z0-9]{1,10}(?::\d+(?:-\d+)?)?$/.test(stripped)
   ) {
     return "File";
   }
 
-  if (
-    /^(?:grep_search|grep|find_by_name|glob|list_dir|search_files|ripgrep|find_files|search)$/i.test(singleLine) ||
-    /^(?:grep|glob|find|search|ripgrep|list_dir|list)(?:\s*[:：]|\s+)\S+/i.test(singleLine)
-  ) {
+  if (/^(?:grep|glob|find|search|list)\s+\S+/i.test(stripped)) {
     return "Search";
   }
 
@@ -229,6 +247,7 @@ export function normalizeObservatoryToolName(rawName: string): string {
 export function classifyObservatoryToolCategory(normalizedName: string): string {
   if (normalizedName === "Shell") return "Shell";
   if (normalizedName === "Subagent") return "Subagent";
+  if (normalizedName === "Plan") return "Plan";
   if (normalizedName === "File" || normalizedName === "Read File" || normalizedName === "Edit File") {
     return "File";
   }
