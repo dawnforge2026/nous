@@ -19,6 +19,7 @@ import {
   formatRaceElapsed,
   getRaceLaneDisplayName,
   isRaceBlindHidden,
+  stripLegacyRaceTitlePrefix,
 } from "./race-events.js";
 
 export interface RaceSwimlaneCardProps {
@@ -83,7 +84,7 @@ export function RaceSwimlaneCard({ race, onOpenSession, onOpenArena }: RaceSwiml
     }
   };
 
-  const cleanTitle = sanitizeInternalIds(race.title) || "多路并发竞赛";
+  const cleanTitle = sanitizeInternalIds(stripLegacyRaceTitlePrefix(race.title)) || "多路赛马";
 
   return (
     <div
@@ -295,7 +296,7 @@ export function RaceSwimlaneCard({ race, onOpenSession, onOpenArena }: RaceSwiml
                   flexShrink: 0,
                 }}
               >
-                {lane.branchName && (
+                {!blindHidden && lane.branchName && (
                   <span
                     title={lane.branchName}
                     style={{ display: "inline-flex", alignItems: "center", gap: 3, maxWidth: 110, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}

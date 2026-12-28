@@ -21,6 +21,7 @@ import { foldRolloverChains } from "../../lib/rollover-chains.js";
 import type { BotHubSubTab } from "../../views/BotHubView.js";
 import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
+import type { RaceSessionContext } from "../race/race-events.js";
 import type { InspectorTab } from "../RightInspector.js";
 import "../../styles/split-view-v2.css";
 
@@ -90,6 +91,10 @@ export interface SplitSessionPaneProps {
   onCreateNewSessionForBot: (botId: string) => void;
   onRefresh: () => void;
   onConsumeLiveRollover: () => void;
+  /** Optional Race Arena lane context (suppresses redundant gray split strip, enables compact race header & Blind Mode lock). */
+  raceContext?: RaceSessionContext | null;
+  /** Hide per-pane ConversationComposer when unified Race Broadcast mode is active. */
+  hideComposer?: boolean;
 }
 
 function SplitSessionPaneInner({
@@ -128,6 +133,8 @@ function SplitSessionPaneInner({
   onCreateNewSessionForBot,
   onRefresh,
   onConsumeLiveRollover,
+  raceContext = null,
+  hideComposer = false,
 }: SplitSessionPaneProps) {
   const splitBot = useMemo(
     () => bots.find((b) => b.id === session.botId) ?? null,
@@ -262,7 +269,8 @@ function SplitSessionPaneInner({
       onMouseDown={onFocusPane}
       onFocusCapture={onFocusPane}
     >
-      {/* Slim 34px Secondary Pane Control Strip */}
+      {/* Slim 34px Secondary Pane Control Strip (suppressed in Race Arena where RaceStageBar + compact lane headers take over) */}
+      {!raceContext && (
       <div className="nous-split-pane-strip" data-testid="split-pane-strip">
         <div
           className="nous-split-pane-meta"
@@ -327,6 +335,7 @@ function SplitSessionPaneInner({
           </button>
         </div>
       </div>
+      )}
 
       {/* Full Live Independent Secondary ConversationStage */}
       <div className="nous-split-pane-body">
@@ -374,6 +383,9 @@ function SplitSessionPaneInner({
           onRefresh={handleRefresh}
           onOpenInspector={handleOpenInspector}
           onCreateNewSessionForBot={handleCreateNewSessionForBot}
+          raceContext={raceContext}
+          compactRacePane={Boolean(raceContext)}
+          hideComposer={hideComposer}
         />
       </div>
     </div>

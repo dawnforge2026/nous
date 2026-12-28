@@ -65,6 +65,7 @@ import { ProviderQuotaPopover } from "../ProviderQuotaPopover.js";
 import { PlanMiniBadge, SidebarAttentionBadge, SidebarSessionRow } from "./SidebarSessionRow.js";
 import { dispatchOpenBroadcastModal } from "../MultiBotBroadcastModal.js";
 import { SidebarRaceGroup } from "../race/SidebarRaceGroup.js";
+import { useRacesById } from "../race/race-events.js";
 
 export type SidebarTabId = "recent" | "workstreams" | "bots" | "projects";
 
@@ -285,6 +286,23 @@ function CockpitSidebarInner({
   );
   const [expandedProjectIds, setExpandedProjectIds] = useState<Record<string, boolean>>({});
   const [httpWarningDismissedFor, setHttpWarningDismissedFor] = useState<string | null>(null);
+
+  const raceIdsSignature = useMemo(() => {
+    const ids = new Set<string>();
+    for (const s of nonArchivedSessions) {
+      if (s.raceId?.trim()) ids.add(s.raceId.trim());
+    }
+    return [...ids].sort().join(",");
+  }, [nonArchivedSessions]);
+  const racesById = useRacesById(hubUrl, raceIdsSignature);
+  const resolveSessionRaceInfo = (sess: SessionSummary) => {
+    const rid = sess.raceId?.trim();
+    if (!rid) return null;
+    const race = racesById.get(rid);
+    if (!race) return null;
+    const lane = race.lanes.find((l) => l.sessionId === sess.id);
+    return lane ? { race, lane } : null;
+  };
 
   const handleSelectTab = (tab: SidebarTabId) => {
     setActiveTab(tab);
@@ -828,7 +846,7 @@ function CockpitSidebarInner({
                     onSelect={() => dispatchOpenBroadcastModal()}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Columns2 size={12} color="var(--accent-primary)" /> 多 Bot 对比派发...
+                      <Columns2 size={12} color="var(--accent-primary)" /> 多路赛马派发...
                     </span>
                   </DropdownMenu.Item>
                   <DropdownMenu.Item className="radix-menu-item" onSelect={onOpenCreateBot}>
@@ -845,8 +863,8 @@ function CockpitSidebarInner({
             data-testid="open-broadcast-modal-btn"
             className="ui-btn ui-btn-ghost"
             onClick={() => dispatchOpenBroadcastModal()}
-            title="多 Bot 并发派发 / A-B 对比"
-            aria-label="多 Bot 对比"
+            title="多路赛马 / A-B 对比"
+            aria-label="多路赛马"
             style={{
               height: 32,
               padding: "0 8px",
@@ -859,7 +877,7 @@ function CockpitSidebarInner({
             }}
           >
             <Columns2 size={13} color="var(--accent-primary)" />
-            <span>多 Bot 对比</span>
+            <span>多路赛马</span>
           </button>
         </div>
 
@@ -1136,6 +1154,7 @@ function CockpitSidebarInner({
                           <SidebarRaceGroup
                             key={`race-group-${rid}`}
                             raceId={rid}
+                            race={racesById.get(rid) ?? null}
                             sessions={raceGroup.map((m) => m.latest)}
                             activeSessionId={route.kind === "session" ? route.sessionId : null}
                             escalatedApprovalsCount={escalatedApprovals}
@@ -1157,6 +1176,7 @@ function CockpitSidebarInner({
                                   activePrimarySessionId={activeSession?.id ?? null}
                                   isSessionRoute={route.kind === "session"}
                                   botName={botById.get(ms.botId)?.name}
+                                  raceInfo={resolveSessionRaceInfo(ms)}
                                   attention={resolveChainAttention(member.allIds, attentionBySessionId)}
                                   isRenaming={renamingSessionId === ms.id}
                                   renameDraft={renameDraft}
@@ -1186,6 +1206,7 @@ function CockpitSidebarInner({
                           activePrimarySessionId={activeSession?.id ?? null}
                           isSessionRoute={route.kind === "session"}
                           botName={botById.get(sess.botId)?.name}
+                          raceInfo={resolveSessionRaceInfo(sess)}
                           attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
                           isRenaming={renamingSessionId === sess.id}
                           renameDraft={renameDraft}
@@ -1554,6 +1575,7 @@ function CockpitSidebarInner({
                               activePrimarySessionId={activeSession?.id ?? null}
                               isSessionRoute={route.kind === "session"}
                               botName={botById.get(sess.botId)?.name}
+                              raceInfo={resolveSessionRaceInfo(sess)}
                               attention={resolveChainAttention(chain.allIds, attentionBySessionId)}
                               isRenaming={renamingSessionId === sess.id}
                               renameDraft={renameDraft}

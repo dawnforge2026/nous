@@ -505,12 +505,11 @@ export class RaceService implements RaceServiceFacade {
               // Mandatory per-lane Git worktree isolation for >=2 lanes with bound project
               effectiveNodeId = boundProject.nodeId;
               const laneMode = target.worktreeMode ?? effectiveIsolationMode;
-              const laneSlug = slugifyBranchSegment(`${target.provider}-${target.model}`).slice(
-                0,
-                28,
-              );
+              const laneSlug = body.blindMode
+                ? `lane-${target.laneIndex + 1}`
+                : `lane-${target.laneIndex + 1}-${slugifyBranchSegment(`${target.provider}-${target.model}`).slice(0, 28)}`;
               const branch = assertSafeGitRef(
-                `race/${shortId.slice(0, 8)}/lane-${target.laneIndex + 1}-${laneSlug}`,
+                `race/${shortId.slice(0, 8)}/${laneSlug}`,
                 "branch",
               );
               const baseRef = target.baseRef ?? boundProject.defaultBranch;
@@ -571,7 +570,11 @@ export class RaceService implements RaceServiceFacade {
             }
           }
 
-          const sessionTitle = `[Race] ${baseTitle} · ${target.label}`.slice(0, 200);
+          const sessionTitle = (
+            isLegacyBotIds && !body.blindMode
+              ? `${baseTitle} · ${target.bot.name}`
+              : baseTitle
+          ).slice(0, 200);
           let session: SessionRecord;
           try {
             session = this.ctx.orchestrator.createSession({
@@ -856,9 +859,11 @@ export class RaceService implements RaceServiceFacade {
     const provisioned: ProvisionedLaneResources[] = [];
     try {
       for (const target of normalizedTargets) {
-        const laneSlug = slugifyBranchSegment(`${target.provider}-${target.model}`).slice(0, 24);
+        const laneSlug = body.blindMode
+          ? `fork-l${target.laneIndex + 1}`
+          : `fork-l${target.laneIndex + 1}-${slugifyBranchSegment(`${target.provider}-${target.model}`).slice(0, 24)}`;
         const branch = assertSafeGitRef(
-          `race/${shortId.slice(0, 8)}/fork-l${target.laneIndex + 1}-${laneSlug}`,
+          `race/${shortId.slice(0, 8)}/${laneSlug}`,
           "branch",
         );
 
@@ -866,7 +871,7 @@ export class RaceService implements RaceServiceFacade {
         try {
           forkRes = await this.ctx.services.sessionFork.forkSession(source.id, {
             atTurn: effectiveTurn,
-            title: `[Race] ${baseTitle} · ${target.label}`.slice(0, 200),
+            title: baseTitle.slice(0, 200),
             cloneWorktree: shouldCloneWorktree,
             ...(shouldCloneWorktree ? { newBranch: branch } : {}),
             includeUncommitted: body.includeUncommitted,
@@ -893,7 +898,7 @@ export class RaceService implements RaceServiceFacade {
             try {
               const fallbackFork = await this.ctx.services.sessionFork.forkSession(source.id, {
                 atTurn: effectiveTurn,
-                title: `[Race] ${baseTitle} · ${target.label}`.slice(0, 200),
+                title: baseTitle.slice(0, 200),
                 cloneWorktree: false,
                 includeUncommitted: false,
                 provider: target.provider,

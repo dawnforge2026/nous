@@ -1036,10 +1036,10 @@ function ConversationTurnBlockInner({
                         },
                       })
                     }
-                    title="从此轮分叉为多路独立 Worktree 并发竞赛 (Fork-to-Race)"
+                    title="从此轮分叉为多路独立 Worktree 并发赛马 (Fork-to-Race)"
                   >
                     <Swords size={11} />
-                    <span>分叉竞赛</span>
+                    <span>分叉赛马</span>
                   </button>
                 </>
               )}
@@ -2023,10 +2023,10 @@ function ConversationTurnBlockInner({
                             },
                           })
                         }
-                        title="从此轮分叉为多路并发竞赛 (Fork-to-Race)"
+                        title="从此轮分叉为多路赛马 (Fork-to-Race)"
                       >
                         <Swords size={11} />
-                        <span>分叉竞赛</span>
+                        <span>分叉赛马</span>
                       </button>
                     </>
                   )}

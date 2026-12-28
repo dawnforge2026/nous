@@ -8,7 +8,14 @@ import { RaceStageBar } from "./components/race/RaceStageBar.js";
 import { RaceOverviewDiffView } from "./components/race/RaceOverviewDiffView.js";
 import { RaceBroadcastComposer } from "./components/race/RaceBroadcastComposer.js";
 import { SidebarRaceGroup } from "./components/race/SidebarRaceGroup.js";
-import { getRaceLaneDisplayName, isRaceBlindHidden } from "./components/race/race-events.js";
+import { SidebarSessionRow } from "./components/layout/SidebarSessionRow.js";
+import {
+  buildRaceSessionContext,
+  formatRaceLaneBadge,
+  getRaceLaneDisplayName,
+  isRaceBlindHidden,
+  stripLegacyRaceTitlePrefix,
+} from "./components/race/race-events.js";
 
 function makeSampleRace(overrides?: Partial<SessionRaceRecord>): SessionRaceRecord {
   return {
@@ -194,15 +201,29 @@ describe("@nous/web Multi-Lane Race Arena Surfaces", () => {
     expect(overviewHtml).toContain('data-testid="race-diff-compare"');
     expect(overviewHtml).toContain("Implemented O(1) LRU cache");
 
-    // 2 active lanes (lane_3 eliminated)
-    const composerHtml = renderToStaticMarkup(
+    // 2 active lanes (lane_3 eliminated) — broadcast mode renders input, per_pane collapses input
+    const composerBroadcastHtml = renderToStaticMarkup(
       createElement(RaceBroadcastComposer, {
         hubUrl: "http://127.0.0.1:8787",
         race,
+        composerMode: "broadcast",
         onAfterBroadcast: vi.fn(async () => undefined),
       }),
     );
-    expect(composerHtml).toContain("广播 (2)");
+    expect(composerBroadcastHtml).toContain("同步广播追问");
+    expect(composerBroadcastHtml).toContain("广播 (2)");
+    expect(composerBroadcastHtml).toContain('data-testid="race-broadcast-input"');
+
+    const composerPerPaneHtml = renderToStaticMarkup(
+      createElement(RaceBroadcastComposer, {
+        hubUrl: "http://127.0.0.1:8787",
+        race,
+        composerMode: "per_pane",
+        onAfterBroadcast: vi.fn(async () => undefined),
+      }),
+    );
+    expect(composerPerPaneHtml).toContain('data-testid="race-composer-mode-per-pane"');
+    expect(composerPerPaneHtml).not.toContain('data-testid="race-broadcast-input"');
 
     const sessions: SessionSummary[] = race.lanes.slice(0, 2).map((l) => ({
       id: l.sessionId,
@@ -241,5 +262,97 @@ describe("@nous/web Multi-Lane Race Arena Surfaces", () => {
     expect(sidebarGroupHtml).toContain("Caching Layer Showdown");
     expect(sidebarGroupHtml).toContain("2路");
     expect(sidebarGroupHtml).toContain(`data-testid="sidebar-race-approval-badge-${race.id}"`);
+  });
+
+  it("strips legacy [Race] prefixes, renders clean Swords icon + distinct lane badges, and strictly masks Blind Mode in SidebarSessionRow", () => {
+    expect(stripLegacyRaceTitlePrefix("[Race] Cache Showdown")).toBe("Cache Showdown");
+    expect(stripLegacyRaceTitlePrefix("[赛马] Cache Showdown")).toBe("Cache Showdown");
+
+    const blindRace = makeSampleRace({ blindMode: true, blindRevealedAt: null });
+    const lane1 = blindRace.lanes[0]!;
+    const sess: SessionSummary = {
+      id: lane1.sessionId,
+      botId: lane1.botId,
+      nodeId: lane1.nodeId,
+      raceId: blindRace.id,
+      raceLaneId: lane1.laneId,
+      title: "[Race] Caching Layer Showdown",
+      provider: lane1.provider,
+      model: lane1.model,
+      effort: lane1.effort,
+      generation: 1,
+      status: "running",
+      turnCount: 1,
+      totalInputTokens: 100,
+      totalCachedTokens: 0,
+      totalOutputTokens: 50,
+      createdAt: blindRace.createdAt,
+      updatedAt: blindRace.updatedAt,
+    };
+    const chain = {
+      logicalLaneId: sess.id,
+      latest: sess,
+      segments: [sess],
+      allIds: [sess.id],
+      rolloverCount: 0,
+      generationIndex: 1,
+      segmentCount: 1,
+      rootId: sess.id,
+    };
+
+    const blindRowHtml = renderToStaticMarkup(
+      createElement(SidebarSessionRow, {
+        chain,
+        section: "bot",
+        active: false,
+        botName: "Engineer",
+        raceInfo: { race: blindRace, lane: lane1 },
+        isRenaming: false,
+        renameDraft: "",
+        onChangeRenameDraft: vi.fn(),
+        onStartRename: vi.fn(),
+        onCancelRename: vi.fn(),
+        onCommitRename: vi.fn(async () => undefined),
+        onNavigate: vi.fn(),
+        onTogglePin: vi.fn(async () => undefined),
+        onArchive: vi.fn(async () => undefined),
+        onDelete: vi.fn(async () => undefined),
+      }),
+    );
+    expect(blindRowHtml).toContain('data-testid="sidebar-race-icon-badge"');
+    expect(blindRowHtml).toContain('data-testid="sidebar-race-lane-badge"');
+    expect(blindRowHtml).toContain("Caching Layer Showdown");
+    expect(blindRowHtml).toContain("Candidate B");
+    expect(blindRowHtml).not.toContain("[Race]");
+    expect(blindRowHtml).not.toContain("claude-opus-4-6");
+    expect(blindRowHtml).not.toContain("high");
+
+    const revealedRace = makeSampleRace({ blindMode: true, blindRevealedAt: 1_700_000_020_000 });
+    const revealedCtx = buildRaceSessionContext(revealedRace, lane1.sessionId)!;
+    expect(revealedCtx.blindHidden).toBe(false);
+    expect(formatRaceLaneBadge(revealedRace, lane1)).toContain("claude-opus-4-6");
+
+    const revealedRowHtml = renderToStaticMarkup(
+      createElement(SidebarSessionRow, {
+        chain,
+        section: "bot",
+        active: false,
+        botName: "Engineer",
+        raceInfo: { race: revealedRace, lane: lane1 },
+        isRenaming: false,
+        renameDraft: "",
+        onChangeRenameDraft: vi.fn(),
+        onStartRename: vi.fn(),
+        onCancelRename: vi.fn(),
+        onCommitRename: vi.fn(async () => undefined),
+        onNavigate: vi.fn(),
+        onTogglePin: vi.fn(async () => undefined),
+        onArchive: vi.fn(async () => undefined),
+        onDelete: vi.fn(async () => undefined),
+      }),
+    );
+    expect(revealedRowHtml).toContain("claude/claude-opus-4-6");
+    expect(revealedRowHtml).toContain("high");
+    expect(revealedRowHtml).not.toContain("[Race]");
   });
 });

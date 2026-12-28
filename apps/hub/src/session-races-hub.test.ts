@@ -279,11 +279,18 @@ describe("Multi-Lane Race / Compare Arena — Hub E2E", () => {
     expect(created.errors).toHaveLength(0);
 
     // Every lane got a distinct isolated worktree path & branch (never sharing repoDir!)
+    // Session titles must be clean (no literal "[Race]" prefix and no model/provider leak in Blind Mode)
     const wtPaths = created.created.map((c) => c.worktreePath);
     expect(new Set(wtPaths).size).toBe(3);
-    for (const p of wtPaths) {
-      expect(p).toBeTruthy();
-      expect(p).not.toBe(repoDir);
+    for (const c of created.created) {
+      expect(c.worktreePath).toBeTruthy();
+      expect(c.worktreePath).not.toBe(repoDir);
+      expect(c.title).toBe("Cache Showdown");
+      expect(c.title).not.toContain("[Race]");
+      expect(c.title).not.toContain("claude-opus-4-6");
+      expect(c.title).not.toContain("gpt-5.4");
+      expect(c.branchName).not.toContain("claude-opus-4-6");
+      expect(c.branchName).not.toContain("gpt-5.4");
     }
 
     // Idempotency replay returns exact same raceId & sessions without creating duplicates

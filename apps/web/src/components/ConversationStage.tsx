@@ -82,6 +82,7 @@ function ConversationStageInner({
   onOpenWorkstream,
   onPromoteToWorkstream, pendingApprovals = EMPTY_LIST, pendingTakeovers = EMPTY_LIST, pendingDecisions = EMPTY_LIST,
   pendingDrafts = EMPTY_LIST, allSessions = EMPTY_LIST, onOpenBrowserTakeover, onRefresh, onOpenInspector, onCreateNewSessionForBot,
+  raceContext = null, compactRacePane = false, hideComposer = false,
 }: ConversationStageProps) {
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
   const onCleanSessionResetRef = useRef<() => void>(() => undefined);
@@ -339,6 +340,7 @@ function ConversationStageInner({
         onOpenBot={onOpenBot} onOpenSession={onOpenSession} onOpenWorkstream={onOpenWorkstream}
         onPromoteToWorkstream={onPromoteToWorkstream} onOpenInspector={onOpenInspector}
         onExportSession={actions.handleExportSession}
+        raceContext={raceContext} compactRacePane={compactRacePane}
       />
 
       <ConversationStreamList
@@ -387,28 +389,31 @@ function ConversationStageInner({
         onOpenSession={onOpenSession} onOpenBrowserTakeover={onOpenBrowserTakeover} onRefresh={onRefresh}
       />
 
-      <ConversationComposer
-        hubUrl={hubUrl} session={session} isRunning={stream.isRunning} sending={actions.sending}
-        isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
-        prompt={actions.prompt} setPromptState={actions.setPromptState}
-        setPromptProgrammatically={actions.setPromptProgrammatically}
-        syncTextareaHeight={actions.syncTextareaHeight} textareaRef={actions.textareaRef}
-        fileInputRef={actions.fileInputRef} attachments={actions.attachments}
-        onRemoveAttachment={actions.removeAttachmentById} onRetryAttachment={actions.handleRetryAttachment}
-        onUploadFiles={actions.handleUploadFiles} onPaste={actions.handlePaste}
-        matchedSlashCommands={actions.matchedSlashCommands} showSlashHints={actions.showSlashHints}
-        slashActiveIdx={actions.slashActiveIdx} setSlashActiveIdx={actions.setSlashActiveIdx}
-        executeSlashCommand={actions.executeSlashCommand} modelGroups={actions.modelGroups}
-        customModelInput={actions.customModelInput} setCustomModelInput={actions.setCustomModelInput}
-        onSwitchModel={actions.handleSwitchModel} permissionLevel={actions.permissionLevel}
-        setPermissionLevel={actions.setPermissionLevel} botPermissionCeiling={actions.botPermissionCeiling}
-        botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
-        pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}
-        onCancelRollbackEdit={actions.cancelRollbackEdit} rollingBackTurn={actions.rollingBackTurn}
-        sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
-        mentionItems={composerMentionItems} onQuickEditLastTurn={actions.handleQuickEditLastTurn}
-        onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
-      />
+      {!hideComposer && (
+        <ConversationComposer
+          hubUrl={hubUrl} session={session} isRunning={stream.isRunning} sending={actions.sending}
+          isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
+          prompt={actions.prompt} setPromptState={actions.setPromptState}
+          setPromptProgrammatically={actions.setPromptProgrammatically}
+          syncTextareaHeight={actions.syncTextareaHeight} textareaRef={actions.textareaRef}
+          fileInputRef={actions.fileInputRef} attachments={actions.attachments}
+          onRemoveAttachment={actions.removeAttachmentById} onRetryAttachment={actions.handleRetryAttachment}
+          onUploadFiles={actions.handleUploadFiles} onPaste={actions.handlePaste}
+          matchedSlashCommands={actions.matchedSlashCommands} showSlashHints={actions.showSlashHints}
+          slashActiveIdx={actions.slashActiveIdx} setSlashActiveIdx={actions.setSlashActiveIdx}
+          executeSlashCommand={actions.executeSlashCommand} modelGroups={actions.modelGroups}
+          customModelInput={actions.customModelInput} setCustomModelInput={actions.setCustomModelInput}
+          onSwitchModel={actions.handleSwitchModel} permissionLevel={actions.permissionLevel}
+          setPermissionLevel={actions.setPermissionLevel} botPermissionCeiling={actions.botPermissionCeiling}
+          botPermissionBadgeShortLabel={actions.botPermissionBadge.shortLabel}
+          pasteShortcutLabel={actions.pasteShortcutLabel} rollbackEdit={actions.rollbackEdit}
+          onCancelRollbackEdit={actions.cancelRollbackEdit} rollingBackTurn={actions.rollingBackTurn}
+          sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
+          mentionItems={composerMentionItems} onQuickEditLastTurn={actions.handleQuickEditLastTurn}
+          blindRaceAlias={raceContext?.blindHidden ? raceContext.lane.blindAlias : null}
+          onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
+        />
+      )}
 
       <RollbackOnlyConfirmDialog
         plan={actions.rollbackOnlyPlan}

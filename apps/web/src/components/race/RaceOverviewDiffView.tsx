@@ -22,6 +22,7 @@ import {
   formatRaceCompactTokens,
   formatRaceElapsed,
   getRaceLaneDisplayName,
+  isRaceBlindHidden,
 } from "./race-events.js";
 
 export interface RaceOverviewDiffViewProps {
@@ -266,7 +267,7 @@ export function RaceOverviewDiffView({
                   </span>
                 </div>
 
-                {lane.branchName && (
+                {!isRaceBlindHidden(race) && lane.branchName && (
                   <div
                     className="mono"
                     style={{

@@ -1,28 +1,44 @@
 import { useState } from "react";
 import { toast } from "sonner";
-import { Loader2, Radio, Send } from "lucide-react";
+import { Columns2, Loader2, Radio, Send } from "lucide-react";
 import { followupRace, type SessionRaceRecord } from "../../lib/api.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
 import { isMacOS } from "../../lib/platform.js";
 
+export type RaceComposerMode = "broadcast" | "per_pane";
+
 export interface RaceBroadcastComposerProps {
   hubUrl: string;
   race: SessionRaceRecord;
+  composerMode?: RaceComposerMode;
+  onChangeComposerMode?: (next: RaceComposerMode) => void;
   onAfterBroadcast: () => Promise<void>;
 }
 
 export function RaceBroadcastComposer({
   hubUrl,
   race,
+  composerMode: controlledMode,
+  onChangeComposerMode,
   onAfterBroadcast,
 }: RaceBroadcastComposerProps) {
-  const [expanded, setExpanded] = useState(true);
+  const [internalMode, setInternalMode] = useState<RaceComposerMode>("broadcast");
+  const mode: RaceComposerMode = controlledMode ?? internalMode;
+  const setMode = (next: RaceComposerMode) => {
+    if (onChangeComposerMode) {
+      onChangeComposerMode(next);
+    } else {
+      setInternalMode(next);
+    }
+  };
+
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
   const ime = useImeCompositionGuard();
   const modKey = isMacOS() ? "⌘" : "Ctrl";
 
   const activeLanes = race.lanes.filter((l) => l.status !== "eliminated");
+  const isBroadcastMode = mode === "broadcast";
 
   async function handleSend() {
     const clean = prompt.trim();
@@ -48,10 +64,11 @@ export function RaceBroadcastComposer({
   return (
     <div
       data-testid="race-broadcast-composer"
+      data-composer-mode={mode}
       style={{
         borderTop: "1px solid var(--border-hairline)",
         background: "color-mix(in srgb, var(--accent-primary) 3%, var(--bg-surface))",
-        padding: expanded ? "8px 12px" : "4px 12px",
+        padding: isBroadcastMode ? "8px 14px 10px" : "5px 14px",
         flexShrink: 0,
       }}
     >
@@ -61,27 +78,55 @@ export function RaceBroadcastComposer({
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
-          marginBottom: expanded ? 6 : 0,
+          marginBottom: isBroadcastMode ? 7 : 0,
+          flexWrap: "wrap",
         }}
       >
         <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
           <Radio size={12} color="var(--accent-primary)" />
-          <span>竞技场广播追问</span>
+          <span>同步广播追问</span>
           <span className="ui-badge" style={{ fontSize: 10 }}>
-            同步发送到全部 {activeLanes.length} 条活跃赛道
+            {isBroadcastMode
+              ? `同时发往 ${activeLanes.length} 条活跃赛道`
+              : "当前为单栏独立输入模式"}
           </span>
         </div>
-        <button
-          type="button"
-          data-testid="race-broadcast-mode-toggle"
-          className="ui-btn ui-btn-ghost ui-btn-xs"
-          onClick={() => setExpanded((v) => !v)}
+
+        {/* Mutually Exclusive Mode Switcher: Broadcast (N lanes) <-> Per-Pane */}
+        <div
+          style={{
+            display: "inline-flex",
+            padding: 2,
+            borderRadius: "var(--radius-sm)",
+            background: "var(--bg-subtle)",
+            border: "1px solid var(--border-hairline)",
+            gap: 2,
+          }}
         >
-          {expanded ? "收起（仅单栏回复）" : "展开广播追问栏"}
-        </button>
+          <button
+            type="button"
+            data-testid="race-composer-mode-broadcast"
+            aria-pressed={isBroadcastMode}
+            className={`ui-btn ui-btn-xs ${isBroadcastMode ? "ui-btn-primary" : "ui-btn-ghost"}`}
+            onClick={() => setMode("broadcast")}
+          >
+            <Radio size={11} />
+            <span>同步广播 ({activeLanes.length} 路)</span>
+          </button>
+          <button
+            type="button"
+            data-testid="race-composer-mode-per-pane"
+            aria-pressed={!isBroadcastMode}
+            className={`ui-btn ui-btn-xs ${!isBroadcastMode ? "ui-btn-primary" : "ui-btn-ghost"}`}
+            onClick={() => setMode("per_pane")}
+          >
+            <Columns2 size={11} />
+            <span>单栏独立回复</span>
+          </button>
+        </div>
       </div>
 
-      {expanded && (
+      {isBroadcastMode && (
         <div style={{ display: "flex", alignItems: "flex-end", gap: 8 }}>
           <textarea
             data-testid="race-broadcast-input"

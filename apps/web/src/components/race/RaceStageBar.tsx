@@ -23,6 +23,7 @@ import {
   formatRaceElapsed,
   getRaceLaneDisplayName,
   isRaceBlindHidden,
+  stripLegacyRaceTitlePrefix,
 } from "./race-events.js";
 
 export type RaceArenaViewMode = "live" | "overview";
@@ -38,6 +39,7 @@ export interface RaceStageBarProps {
   onSelectSplitSession: (sessionId: string) => void;
   onRefreshRace: () => Promise<void>;
   onRefreshSessions: () => Promise<void>;
+  topBarLeftInset?: number;
 }
 
 export function RaceStageBar({
@@ -51,8 +53,10 @@ export function RaceStageBar({
   onSelectSplitSession,
   onRefreshRace,
   onRefreshSessions,
+  topBarLeftInset = 0,
 }: RaceStageBarProps) {
   const blindHidden = isRaceBlindHidden(race);
+  const cleanTitle = stripLegacyRaceTitlePrefix(race.title) || "多路赛马";
   const [busyLaneId, setBusyLaneId] = useState<string | null>(null);
   const [revealing, setRevealing] = useState(false);
   const [winnerPopoverOpen, setWinnerPopoverOpen] = useState(false);
@@ -133,7 +137,11 @@ export function RaceStageBar({
         display: "flex",
         flexDirection: "column",
         gap: 6,
-        padding: "7px 12px",
+        paddingTop: 7,
+        paddingBottom: 7,
+        paddingRight: 14,
+        paddingLeft: Math.max(14, topBarLeftInset),
+        boxSizing: "border-box",
         borderBottom: "1px solid var(--border-hairline)",
         background: "color-mix(in srgb, var(--accent-primary) 4%, var(--bg-surface))",
         flexShrink: 0,
@@ -162,9 +170,9 @@ export function RaceStageBar({
               whiteSpace: "nowrap",
               maxWidth: 260,
             }}
-            title={race.title}
+            title={cleanTitle}
           >
-            {race.title}
+            {cleanTitle}
           </span>
           <span
             className="ui-badge"

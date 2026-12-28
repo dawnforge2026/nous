@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  EyeOff,
   FileCode2,
   Film,
   FolderKanban,
@@ -366,6 +367,8 @@ export interface ConversationComposerProps {
   promptTemplates?: readonly PromptTemplateRecord[];
   /** Optional callback to open the Prompt Template Manager modal. */
   onOpenTemplateManager?: () => void;
+  /** When non-empty (unrevealed Blind Mode race), strictly masks model/effort picker with a locked blind alias badge. */
+  blindRaceAlias?: string | null;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
@@ -413,6 +416,7 @@ export function ConversationComposer({
   initialVideoPreviewAttachmentId = null,
   promptTemplates,
   onOpenTemplateManager,
+  blindRaceAlias = null,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -1474,7 +1478,28 @@ export function ConversationComposer({
                 <Bookmark size={12.5} />
               </button>
 
-              {/* Group 1b: Merged `Model · Effort` Compact Pill */}
+              {/* Group 1b: Merged `Model · Effort` Compact Pill (strictly masked during unrevealed Blind Mode) */}
+              {blindRaceAlias ? (
+                <span
+                  data-testid="composer-blind-locked-badge"
+                  className="ui-badge mono"
+                  title="盲测模式下已锁定并隐藏模型与推理强度，揭晓后可查看"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    fontSize: 11,
+                    padding: "2px 8px",
+                    background: "color-mix(in srgb, var(--status-warn) 12%, var(--bg-subtle))",
+                    color: "var(--status-warn)",
+                    borderColor: "transparent",
+                    flexShrink: 0,
+                  }}
+                >
+                  <EyeOff size={11} />
+                  <span>盲测中 · {blindRaceAlias}</span>
+                </span>
+              ) : (
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger asChild>
                   <button
@@ -1594,6 +1619,7 @@ export function ConversationComposer({
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
+              )}
 
               {/* Group 1c: Clear Shield Permission Pill */}
               <DropdownMenu.Root>

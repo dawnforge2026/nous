@@ -4,6 +4,7 @@ import {
   Archive,
   Columns2,
   ExternalLink,
+  EyeOff,
   Globe,
   HelpCircle,
   MoreHorizontal,
@@ -12,6 +13,7 @@ import {
   PinOff,
   ShieldAlert,
   Sparkles,
+  Swords,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -23,7 +25,12 @@ import type {
   SessionAttentionSummary,
   WorkstreamAttentionSummary,
 } from "../../hooks/useCockpitSessions.js";
-import { getSessionDisplayTitle, type SessionSummary } from "../../lib/api.js";
+import { getSessionDisplayTitle, type SessionRaceLaneRecord, type SessionRaceRecord, type SessionSummary } from "../../lib/api.js";
+import {
+  formatRaceLaneBadge,
+  isRaceBlindHidden,
+  stripLegacyRaceTitlePrefix,
+} from "../race/race-events.js";
 import { routeToHash, type MainRoute, type SidebarSection } from "../../lib/app-routing.js";
 import { useHasSessionDraft } from "../../lib/composer-drafts.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
@@ -164,6 +171,8 @@ export interface SidebarSessionRowProps {
   /** True when the primary cockpit route is currently a session view. */
   isSessionRoute?: boolean;
   botName?: string;
+  /** Optional race metadata for race lane rows (provides clean icon, distinct lane badge, and Blind Mode masking). */
+  raceInfo?: { race: SessionRaceRecord; lane: SessionRaceLaneRecord } | null;
   /** Optional all-type pending attention summary (direct + delegated child rollup). */
   attention?: SessionAttentionSummary | null;
   isRenaming: boolean;
@@ -187,6 +196,7 @@ export function SidebarSessionRow({
   activePrimarySessionId = null,
   isSessionRoute = false,
   botName,
+  raceInfo = null,
   attention = null,
   isRenaming,
   renameDraft,
@@ -205,7 +215,21 @@ export function SidebarSessionRow({
   const laneAliases = [chain.logicalLaneId, ...chain.allIds];
   const unseenStatus = useSessionLaneUnseenStatus(laneAliases);
   const sess = chain.latest;
-  const title = getSessionDisplayTitle(sess, botName);
+  const isRaceSession = Boolean(sess.raceId || raceInfo);
+  const blindHidden = Boolean(raceInfo && isRaceBlindHidden(raceInfo.race));
+  const rawTitle = getSessionDisplayTitle(sess, botName);
+  const title = raceInfo
+    ? stripLegacyRaceTitlePrefix(raceInfo.race.title) || "多路赛马"
+    : isRaceSession
+      ? stripLegacyRaceTitlePrefix(rawTitle) || "多路赛马"
+      : rawTitle;
+  const raceLaneBadge = raceInfo
+    ? formatRaceLaneBadge(raceInfo.race, raceInfo.lane, { includeBotName: false })
+    : isRaceSession
+      ? sess.raceLaneId
+        ? `赛道 ${sess.raceLaneId.replace(/^lane_/, "#")}`
+        : null
+      : null;
   const hasLiveAttention = Boolean(attention && attention.total > 0);
   const baseDerivedState = resolveEffectiveDerivedState(sess);
   const derivedState =
@@ -379,6 +403,25 @@ export function SidebarSessionRow({
                   title={statusTooltip}
                 />
               )}
+              {isRaceSession && (
+                <span
+                  data-testid="sidebar-race-icon-badge"
+                  title={blindHidden ? "多路赛马（盲测中）" : "多路赛马"}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    width: 16,
+                    height: 16,
+                    borderRadius: 4,
+                    background: "color-mix(in srgb, var(--accent-primary) 12%, transparent)",
+                    color: "var(--accent-primary)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Swords size={10} />
+                </span>
+              )}
               <span
                 data-testid="sidebar-session-row-title"
                 style={{
@@ -396,6 +439,47 @@ export function SidebarSessionRow({
                 {title}
               </span>
             </div>
+
+            {/* Dedicated Race Lane Identity Badge (never truncated behind long titles) */}
+            {raceLaneBadge && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingLeft: 13,
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  data-testid="sidebar-race-lane-badge"
+                  data-blind-hidden={blindHidden ? "true" : "false"}
+                  className="ui-badge mono"
+                  style={{
+                    padding: "0 5px",
+                    fontSize: 10,
+                    lineHeight: "16px",
+                    maxWidth: "100%",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 3,
+                    background: blindHidden
+                      ? "color-mix(in srgb, var(--status-warn) 12%, var(--bg-subtle))"
+                      : "color-mix(in srgb, var(--accent-primary) 9%, var(--bg-subtle))",
+                    color: blindHidden ? "var(--status-warn)" : "var(--accent-primary)",
+                    borderColor: "transparent",
+                  }}
+                >
+                  {blindHidden && <EyeOff size={9} style={{ flexShrink: 0 }} />}
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {raceLaneBadge}
+                  </span>
+                </span>
+              </div>
+            )}
 
             {/* Line 2: Muted metadata on left + compact status/plan/rollover micro-chips on right */}
             <div

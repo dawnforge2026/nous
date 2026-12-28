@@ -659,8 +659,8 @@ export function MultiBotBroadcastModal({
                 )}
                 <span>
                   {forkSource
-                    ? `从 Turn #${forkSource.atTurn} 分叉竞赛 (Fork-to-Race)`
-                    : "多路并发竞赛 / A-B 对比 (Race Arena)"}
+                    ? `从 Turn #${forkSource.atTurn} 分叉赛马 (Fork-to-Race)`
+                    : "多路赛马 / A-B 对比 (Race Arena)"}
                 </span>
               </Dialog.Title>
               <Dialog.Description
@@ -1309,10 +1309,10 @@ export function MultiBotBroadcastModal({
                 )}
                 <span>
                   {submitting
-                    ? "正在启动竞赛..."
+                    ? "正在启动赛马..."
                     : forkSource
                       ? `分叉并启动 (${lanes.length} 路)`
-                      : `启动并发竞赛 (${lanes.length} 路)`}
+                      : `启动多路赛马 (${lanes.length} 路)`}
                 </span>
               </button>
             </div>

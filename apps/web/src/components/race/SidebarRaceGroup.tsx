@@ -1,10 +1,15 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Columns2, Swords } from "lucide-react";
-import type { SessionSummary } from "../../lib/api.js";
-import { dispatchOpenRaceArena } from "./race-events.js";
+import { AlertTriangle, ChevronDown, ChevronRight, Columns2, EyeOff, Swords } from "lucide-react";
+import type { SessionRaceRecord, SessionSummary } from "../../lib/api.js";
+import {
+  dispatchOpenRaceArena,
+  isRaceBlindHidden,
+  stripLegacyRaceTitlePrefix,
+} from "./race-events.js";
 
 export interface SidebarRaceGroupProps {
   raceId: string;
+  race?: SessionRaceRecord | null;
   sessions: SessionSummary[];
   activeSessionId: string | null;
   escalatedApprovalsCount: number;
@@ -12,17 +17,21 @@ export interface SidebarRaceGroupProps {
   children?: ReactNode;
 }
 
-function deriveGroupTitle(sessions: SessionSummary[]): string {
+function deriveGroupTitle(
+  race: SessionRaceRecord | null | undefined,
+  sessions: SessionSummary[],
+): string {
+  if (race?.title?.trim()) {
+    return stripLegacyRaceTitlePrefix(race.title) || "多路赛马";
+  }
   const firstTitle = sessions[0]?.title?.trim() ?? "";
-  const stripped = firstTitle
-    .replace(/^\[(?:Race|对比)\]\s*/i, "")
-    .split("·")[0]
-    ?.trim();
-  return stripped || "多路并发竞赛";
+  const stripped = stripLegacyRaceTitlePrefix(firstTitle).split("·")[0]?.trim();
+  return stripped || "多路赛马";
 }
 
 export function SidebarRaceGroup({
   raceId,
+  race = null,
   sessions,
   activeSessionId,
   escalatedApprovalsCount,
@@ -36,7 +45,8 @@ export function SidebarRaceGroup({
   const anyRunning = sessions.some(
     (s) => s.status === "running" || s.status === "checkpointing",
   );
-  const title = deriveGroupTitle(sessions);
+  const blindHidden = Boolean(race && isRaceBlindHidden(race));
+  const title = deriveGroupTitle(race, sessions);
 
   return (
     <div
@@ -89,11 +99,25 @@ export function SidebarRaceGroup({
           >
             {title}
           </span>
+          {blindHidden && (
+            <span
+              data-testid={`sidebar-race-blind-badge-${raceId}`}
+              title="盲测模式（揭晓前隐藏模型）"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                color: "var(--status-warn)",
+                flexShrink: 0,
+              }}
+            >
+              <EyeOff size={10} />
+            </span>
+          )}
           {anyRunning && (
             <span
               className="status-dot online"
               style={{ width: 6, height: 6, flexShrink: 0 }}
-              title="竞赛运行中"
+              title="赛马运行中"
             />
           )}
           <span className="mono" style={{ fontSize: 10.5, color: "var(--text-faint)", flexShrink: 0 }}>
@@ -126,8 +150,8 @@ export function SidebarRaceGroup({
           data-testid={`sidebar-race-open-arena-${raceId}`}
           className="ui-btn ui-btn-ghost ui-btn-xs"
           style={{ height: 20, width: 20, padding: 0, flexShrink: 0 }}
-          title="在双栏竞技场打开此竞赛"
-          aria-label="在双栏竞技场打开此竞赛"
+          title="在双栏竞技场打开此赛马"
+          aria-label="在双栏竞技场打开此赛马"
           onClick={() => {
             const first = sessions[0];
             const second = sessions[1];

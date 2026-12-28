@@ -51,10 +51,11 @@ import { NeedsYouView } from "../../views/NeedsYouView.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { UpdateBanner } from "../UpdateBanner.js";
-import { RaceBroadcastComposer } from "../race/RaceBroadcastComposer.js";
+import { RaceBroadcastComposer, type RaceComposerMode } from "../race/RaceBroadcastComposer.js";
 import { RaceOverviewDiffView } from "../race/RaceOverviewDiffView.js";
 import { RaceStageBar, type RaceArenaViewMode } from "../race/RaceStageBar.js";
 import {
+  buildRaceSessionContext,
   OPEN_RACE_ARENA_EVENT,
   useRaceRecord,
   type OpenRaceArenaDetail,
@@ -330,12 +331,24 @@ export function CenterStage({
   const activeRaceId = route.kind === "session" ? (activeSession?.raceId ?? null) : null;
   const { race: activeRace, refresh: refreshActiveRace } = useRaceRecord(hubUrl, activeRaceId);
   const [raceViewMode, setRaceViewMode] = useState<RaceArenaViewMode>("live");
+  const [raceComposerMode, setRaceComposerMode] = useState<RaceComposerMode>("broadcast");
 
   useEffect(() => {
     if (!activeRaceId) {
       setRaceViewMode("live");
+      setRaceComposerMode("broadcast");
     }
   }, [activeRaceId]);
+
+  const primaryRaceContext = useMemo(
+    () => buildRaceSessionContext(activeRace, activeSession?.id),
+    [activeRace, activeSession?.id],
+  );
+  const splitRaceContext = useMemo(
+    () => buildRaceSessionContext(activeRace, rawSplitSessionId),
+    [activeRace, rawSplitSessionId],
+  );
+  const hidePaneComposers = Boolean(activeRace && raceViewMode === "live" && raceComposerMode === "broadcast");
 
   useEffect(() => {
     if (typeof window === "undefined") return undefined;
@@ -917,6 +930,7 @@ export function CenterStage({
                 }}
                 onRefreshRace={refreshActiveRace}
                 onRefreshSessions={onRefreshSessions}
+                topBarLeftInset={centerTopBarLeftInset}
               />
             )}
 
@@ -1021,6 +1035,9 @@ export function CenterStage({
                           onRefresh={handleStageRefresh}
                           onOpenInspector={handleStageOpenInspector}
                           onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                          raceContext={primaryRaceContext}
+                          compactRacePane={Boolean(primaryRaceContext)}
+                          hideComposer={hidePaneComposers}
                         />
                       </div>
                     </Panel>
@@ -1073,6 +1090,8 @@ export function CenterStage({
                             onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
                             onRefresh={handleStageRefresh}
                             onConsumeLiveRollover={handleStageConsumeLiveRollover}
+                            raceContext={splitRaceContext}
+                            hideComposer={hidePaneComposers}
                           />
                         </Panel>
                       </>
@@ -1084,6 +1103,8 @@ export function CenterStage({
                   <RaceBroadcastComposer
                     hubUrl={hubUrl}
                     race={activeRace}
+                    composerMode={raceComposerMode}
+                    onChangeComposerMode={setRaceComposerMode}
                     onAfterBroadcast={async () => {
                       await refreshActiveRace();
                       await onRefreshSessions();
