@@ -951,6 +951,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public var provider: String
     public var model: String
     public var effort: String?
+    public var currentModeId: String?
+    public var extraConfigOptions: [String: String]?
     public let contextWindowTokens: Int?
     public let lastTurnInputTokens: Int?
     public var lastTurnContextTokens: Int?
@@ -995,6 +997,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         provider: String = "codex-acp",
         model: String = "gpt-5.4",
         effort: String? = nil,
+        currentModeId: String? = nil,
+        extraConfigOptions: [String: String]? = nil,
         contextWindowTokens: Int? = nil,
         lastTurnInputTokens: Int? = nil,
         lastTurnContextTokens: Int? = nil,
@@ -1038,6 +1042,8 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
         self.provider = provider
         self.model = model
         self.effort = effort
+        self.currentModeId = currentModeId
+        self.extraConfigOptions = extraConfigOptions
         self.contextWindowTokens = contextWindowTokens
         self.lastTurnInputTokens = lastTurnInputTokens
         self.lastTurnContextTokens = lastTurnContextTokens

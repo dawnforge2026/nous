@@ -1,0 +1,445 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import {
+  fetchSessionNativeCapabilities,
+  setSessionNativeConfigOption,
+  setSessionNativeMode,
+  triggerSessionCompact,
+  type ProviderExtraConfigOption,
+  type ProviderMode,
+  type ProviderNativeCapabilitiesSnapshot,
+  type SessionNativeGoalState,
+  type SessionSummary,
+} from "../../lib/api.js";
+
+export const SESSION_NATIVE_META_EVENT = "nous:session-native-meta";
+export const COMPACTION_UPDATE_EVENT = "nous:compaction-update";
+
+export interface SessionNativeMetaEventDetail {
+  nodeId?: string;
+  sessionId?: string;
+  provider?: string;
+  snapshot: ProviderNativeCapabilitiesSnapshot;
+}
+
+export interface CompactionUpdateEventDetail {
+  sessionId: string;
+  status: string;
+  tokensBefore?: number;
+  tokensAfter?: number;
+  summary?: string;
+}
+
+export function dispatchSessionNativeMetaEvent(detail: SessionNativeMetaEventDetail): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<SessionNativeMetaEventDetail>(SESSION_NATIVE_META_EVENT, { detail }),
+  );
+}
+
+export function dispatchCompactionUpdateEvent(detail: CompactionUpdateEventDetail): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<CompactionUpdateEventDetail>(COMPACTION_UPDATE_EVENT, { detail }),
+  );
+}
+
+export function formatProviderShortBadge(provider?: string | null): string {
+  const norm = (provider ?? "").trim().toLowerCase();
+  if (!norm) return "ACP";
+  if (norm.includes("antigravity") || norm === "agy" || norm.startsWith("agy-") || norm.includes("gemini")) {
+    return "AGY";
+  }
+  if (norm.includes("claude")) {
+    return "Claude";
+  }
+  if (norm.includes("codex") || norm.includes("openai")) {
+    return "Codex";
+  }
+  if (norm.includes("opencode")) {
+    return "OpenCode";
+  }
+  return provider!.trim().slice(0, 12);
+}
+
+export function matchesNativeMetaEvent(
+  detail: SessionNativeMetaEventDetail,
+  session: Pick<SessionSummary, "id" | "nodeId" | "provider">,
+): boolean {
+  if (detail.sessionId && detail.sessionId === session.id) {
+    return true;
+  }
+  if (
+    !detail.sessionId &&
+    detail.nodeId &&
+    detail.nodeId === session.nodeId &&
+    (detail.provider === session.provider || detail.snapshot.provider === session.provider)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveCurrentProviderMode(
+  modes: readonly ProviderMode[],
+  currentModeId?: string | null,
+): ProviderMode | null {
+  if (modes.length === 0) return null;
+  if (currentModeId) {
+    const exact = modes.find(
+      (m) => m.id === currentModeId || m.id.toLowerCase() === currentModeId.toLowerCase(),
+    );
+    if (exact) return exact;
+  }
+  return modes.find((m) => m.semantic === "default") ?? modes[0] ?? null;
+}
+
+/**
+ * Resolves the target modeId when toggling Plan mode via `/plan`, `Shift+Tab`, or `[退出 Plan]`.
+ * Returns `null` when the provider does not advertise a Plan mode.
+ */
+export function resolveTogglePlanModeId(
+  modes: readonly ProviderMode[],
+  currentModeId?: string | null,
+  preferredTargetModeId?: string | null,
+): string | null {
+  if (modes.length === 0) return null;
+  const planMode =
+    (preferredTargetModeId
+      ? modes.find(
+          (m) =>
+            m.id.toLowerCase() === preferredTargetModeId.toLowerCase() ||
+            m.semantic === "plan",
+        )
+      : undefined) ?? modes.find((m) => m.semantic === "plan" || m.id.toLowerCase() === "plan");
+  if (!planMode) return null;
+
+  const defaultMode =
+    modes.find((m) => m.semantic === "default") ??
+    modes.find((m) => m.id !== planMode.id && !m.requiresWritePermission) ??
+    modes.find((m) => m.id !== planMode.id);
+  const current = resolveCurrentProviderMode(modes, currentModeId);
+  const isCurrentlyPlan =
+    current?.semantic === "plan" || current?.id.toLowerCase() === planMode.id.toLowerCase();
+
+  if (isCurrentlyPlan) {
+    return defaultMode?.id ?? "default";
+  }
+  return planMode.id;
+}
+
+const INACTIVE_EXTRA_CONFIG_VALUES = new Set([
+  "",
+  "off",
+  "false",
+  "0",
+  "default",
+  "normal",
+  "standard",
+  "disabled",
+  "none",
+]);
+
+export function isExtraConfigOptionActive(opt: ProviderExtraConfigOption): boolean {
+  const val = (opt.currentValue ?? "").trim().toLowerCase();
+  if (INACTIVE_EXTRA_CONFIG_VALUES.has(val)) return false;
+  return true;
+}
+
+export function hasActiveExtraConfigOption(options: readonly ProviderExtraConfigOption[]): boolean {
+  return options.some((opt) => isExtraConfigOptionActive(opt));
+}
+
+export function isActiveGoalState(goal?: SessionNativeGoalState | null): boolean {
+  if (!goal) return false;
+  const status = goal.status.trim().toLowerCase();
+  if (!status) return false;
+  return (
+    status !== "completed" &&
+    status !== "done" &&
+    status !== "cancelled" &&
+    status !== "canceled" &&
+    status !== "idle" &&
+    status !== "stopped"
+  );
+}
+
+export const ALL_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+export function resolveEffortChoices(
+  provider?: string | null,
+  currentEffort?: string | null,
+): readonly string[] {
+  const norm = (provider ?? "").trim().toLowerCase();
+  const cur = (currentEffort ?? "").trim().toLowerCase();
+  if (
+    cur === "max" ||
+    norm.includes("claude") ||
+    norm.includes("antigravity") ||
+    norm === "agy" ||
+    norm.startsWith("agy-") ||
+    norm.includes("codex")
+  ) {
+    return ALL_EFFORT_LEVELS;
+  }
+  return ["low", "medium", "high", "xhigh", "max"] as const;
+}
+
+export interface UseSessionNativeCapabilitiesParams {
+  hubUrl: string;
+  session: SessionSummary;
+  activeStreamSessionId: string;
+  effectiveCwd?: string;
+  isRunning: boolean;
+  onRefresh: () => void;
+}
+
+export function useSessionNativeCapabilities({
+  hubUrl,
+  session,
+  activeStreamSessionId,
+  effectiveCwd,
+  isRunning,
+  onRefresh,
+}: UseSessionNativeCapabilitiesParams) {
+  const [snapshot, setSnapshot] = useState<ProviderNativeCapabilitiesSnapshot | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
+  const [switchingConfigId, setSwitchingConfigId] = useState<string | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactionStatus, setCompactionStatus] = useState<string | null>(null);
+
+  const activeSessionRef = useRef(activeStreamSessionId);
+  activeSessionRef.current = activeStreamSessionId;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+
+  // Initial + session/provider switch fetch
+  useEffect(() => {
+    if (!hubUrl || !activeStreamSessionId) {
+      setSnapshot(null);
+      return;
+    }
+    let cancelled = false;
+    const ctrl = new AbortController();
+    setCompacting(false);
+    setCompactionStatus(null);
+    void fetchSessionNativeCapabilities(hubUrl, activeStreamSessionId, ctrl.signal)
+      .then((res) => {
+        if (!cancelled) setSnapshot(res);
+      })
+      .catch(() => {
+        // Gracefully ignore when Hub is older or offline
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [hubUrl, activeStreamSessionId, session.provider, session.nodeId]);
+
+  // Live /ws/ui `session_native_meta` & `compaction_update` subscriptions
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onNativeMeta = (evt: Event) => {
+      const detail = (evt as CustomEvent<SessionNativeMetaEventDetail>).detail;
+      if (!detail?.snapshot) return;
+      const curSession = {
+        id: activeSessionRef.current,
+        nodeId: sessionRef.current.nodeId,
+        provider: sessionRef.current.provider,
+      };
+      if (!matchesNativeMetaEvent(detail, curSession)) return;
+      setSnapshot((prev) => {
+        const incoming = detail.snapshot;
+        if (!prev) return incoming;
+        return {
+          ...prev,
+          ...incoming,
+          availableCommands:
+            incoming.availableCommands.length > 0
+              ? incoming.availableCommands
+              : prev.availableCommands,
+          availableModes:
+            incoming.availableModes.length > 0
+              ? incoming.availableModes
+              : prev.availableModes,
+          extraConfigOptions:
+            incoming.extraConfigOptions.length > 0
+              ? incoming.extraConfigOptions
+              : prev.extraConfigOptions,
+        };
+      });
+    };
+
+    const onCompactionUpdate = (evt: Event) => {
+      const detail = (evt as CustomEvent<CompactionUpdateEventDetail>).detail;
+      if (!detail || detail.sessionId !== activeSessionRef.current) return;
+      const st = (detail.status ?? "").trim().toLowerCase();
+      setCompactionStatus(st || null);
+      if (st === "in_progress" || st === "started" || st === "running") {
+        setCompacting(true);
+      } else if (st === "completed" || st === "done" || st === "failed" || st === "error") {
+        setCompacting(false);
+        if (st === "completed" || st === "done") {
+          const after =
+            typeof detail.tokensAfter === "number"
+              ? `（压缩后 ${Math.round(detail.tokensAfter / 1000)}K tokens）`
+              : "";
+          toast.success(`上下文原地压缩完成${after}`);
+          onRefresh();
+        }
+      }
+    };
+
+    window.addEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+    window.addEventListener(COMPACTION_UPDATE_EVENT, onCompactionUpdate);
+    return () => {
+      window.removeEventListener(SESSION_NATIVE_META_EVENT, onNativeMeta);
+      window.removeEventListener(COMPACTION_UPDATE_EVENT, onCompactionUpdate);
+    };
+  }, [onRefresh]);
+
+  // Reset optimistic compacting flag if turn finishes cleanly without explicit compaction_update(completed)
+  const prevRunningRef = useRef(isRunning);
+  useEffect(() => {
+    if (prevRunningRef.current && !isRunning && compacting && compactionStatus !== "in_progress") {
+      setCompacting(false);
+    }
+    prevRunningRef.current = isRunning;
+  }, [isRunning, compacting, compactionStatus]);
+
+  // Merge persisted session.currentModeId / session.extraConfigOptions overrides into snapshot view
+  const effectiveCapabilities = useMemo<ProviderNativeCapabilitiesSnapshot | null>(() => {
+    if (!snapshot) return null;
+    const persistedMode = session.currentModeId ?? snapshot.currentModeId ?? null;
+    const persistedExtra = session.extraConfigOptions;
+    const extraConfigOptions =
+      persistedExtra && Object.keys(persistedExtra).length > 0
+        ? snapshot.extraConfigOptions.map((opt) =>
+            Object.prototype.hasOwnProperty.call(persistedExtra, opt.id)
+              ? { ...opt, currentValue: persistedExtra[opt.id]! }
+              : opt,
+          )
+        : snapshot.extraConfigOptions;
+    return {
+      ...snapshot,
+      currentModeId: persistedMode,
+      extraConfigOptions,
+    };
+  }, [snapshot, session.currentModeId, session.extraConfigOptions]);
+
+  const availableModes = effectiveCapabilities?.availableModes ?? [];
+  const currentMode = useMemo(
+    () => resolveCurrentProviderMode(availableModes, effectiveCapabilities?.currentModeId),
+    [availableModes, effectiveCapabilities?.currentModeId],
+  );
+  const isPlanMode = currentMode?.semantic === "plan";
+  const hasPlanMode = useMemo(
+    () => availableModes.some((m) => m.semantic === "plan" || m.id.toLowerCase() === "plan"),
+    [availableModes],
+  );
+  const activeExtraConfigBadge = useMemo(
+    () => hasActiveExtraConfigOption(effectiveCapabilities?.extraConfigOptions ?? []),
+    [effectiveCapabilities?.extraConfigOptions],
+  );
+  const goalState = effectiveCapabilities?.goalState ?? null;
+  const supportsCompact = Boolean(effectiveCapabilities?.supportsCompact);
+
+  const handleSetMode = useCallback(
+    async (modeId: string) => {
+      const targetId = modeId.trim();
+      if (!targetId || switchingMode) return;
+      setSwitchingMode(true);
+      try {
+        const res = await setSessionNativeMode(hubUrl, activeSessionRef.current, targetId);
+        if (res.snapshot) {
+          setSnapshot(res.snapshot);
+        }
+        const matched = res.snapshot?.availableModes.find((m) => m.id === targetId);
+        toast.success(`已切换模式为 ${matched?.name ?? targetId}`);
+        onRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "切换模式失败");
+      } finally {
+        setSwitchingMode(false);
+      }
+    },
+    [hubUrl, onRefresh, switchingMode],
+  );
+
+  const handleTogglePlanMode = useCallback(
+    async (preferredTargetModeId?: string | null) => {
+      const nextId = resolveTogglePlanModeId(
+        availableModes,
+        effectiveCapabilities?.currentModeId,
+        preferredTargetModeId,
+      );
+      if (!nextId) return;
+      await handleSetMode(nextId);
+    },
+    [availableModes, effectiveCapabilities?.currentModeId, handleSetMode],
+  );
+
+  const handleSetConfigOption = useCallback(
+    async (configId: string, value: string) => {
+      if (!configId || switchingConfigId) return;
+      setSwitchingConfigId(configId);
+      try {
+        const res = await setSessionNativeConfigOption(
+          hubUrl,
+          activeSessionRef.current,
+          configId,
+          value,
+        );
+        if (res.snapshot) {
+          setSnapshot(res.snapshot);
+        }
+        const opt = res.snapshot?.extraConfigOptions.find((o) => o.id === configId);
+        const choice = opt?.options.find((c) => c.value === value);
+        toast.success(`已更新 ${opt?.name ?? configId}：${choice?.name ?? value}`);
+        onRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "更新配置项失败");
+      } finally {
+        setSwitchingConfigId(null);
+      }
+    },
+    [hubUrl, onRefresh, switchingConfigId],
+  );
+
+  const handleTriggerCompact = useCallback(async () => {
+    if (compacting || isRunning) return;
+    setCompacting(true);
+    setCompactionStatus("in_progress");
+    try {
+      await triggerSessionCompact(hubUrl, activeSessionRef.current, {
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      });
+      toast.info("已触发底层原地压缩 (/compact)");
+      onRefresh();
+    } catch (err) {
+      setCompacting(false);
+      setCompactionStatus(null);
+      toast.error(err instanceof Error ? err.message : "触发原地压缩失败");
+    }
+  }, [compacting, isRunning, hubUrl, effectiveCwd, onRefresh]);
+
+  return {
+    capabilities: effectiveCapabilities,
+    availableModes,
+    currentMode,
+    isPlanMode,
+    hasPlanMode,
+    extraConfigOptions: effectiveCapabilities?.extraConfigOptions ?? [],
+    activeExtraConfigBadge,
+    supportsCompact,
+    compacting,
+    compactionStatus,
+    goalState: isActiveGoalState(goalState) ? goalState : null,
+    switchingMode,
+    switchingConfigId,
+    handleSetMode,
+    handleTogglePlanMode,
+    handleSetConfigOption,
+    handleTriggerCompact,
+  };
+}

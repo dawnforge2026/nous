@@ -1,0 +1,484 @@
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createElement, createRef } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type {
+  ProviderNativeCapabilitiesSnapshot,
+  ProviderSlashCommand,
+  SessionSummary,
+} from "./lib/api.js";
+import { classifyDurableWsEvent } from "./lib/app-routing.js";
+import type { PromptTemplateRecord } from "./lib/prompt-templates.js";
+import {
+  buildSlashPickerEntries,
+  filterNativeSlashCommands,
+  formatNativeCommandActionBadge,
+  PromptTemplatePicker,
+} from "./components/conversation/PromptTemplatePicker.js";
+import {
+  ConversationComposer,
+  serializePromptWithNativePrefix,
+} from "./components/conversation/ConversationComposer.js";
+import { SLASH_COMMANDS } from "./components/conversation/helpers.js";
+import {
+  formatProviderShortBadge,
+  hasActiveExtraConfigOption,
+  isActiveGoalState,
+  matchesNativeMetaEvent,
+  resolveEffortChoices,
+  resolveTogglePlanModeId,
+} from "./components/conversation/useSessionNativeCapabilities.js";
+import { ContextWaterLevelPopover } from "./components/ui/ContextWaterLevelPopover.js";
+
+const CLAUDE_NATIVE_COMMANDS: ProviderSlashCommand[] = [
+  {
+    name: "plan",
+    description: "Enter or exit Plan mode",
+    tier: "workflow",
+    action: "mode_toggle",
+    semanticTags: ["plan"],
+    targetModeId: "plan",
+  },
+  {
+    name: "compact",
+    description: "Compact conversation history in-place",
+    tier: "workflow",
+    action: "immediate",
+    semanticTags: ["compact"],
+  },
+  {
+    name: "goal",
+    description: "Run an autonomous long-horizon goal",
+    inputHint: "<objective>",
+    tier: "workflow",
+    action: "prompt_prefix",
+    semanticTags: ["goal"],
+  },
+  {
+    name: "code-review",
+    description: "Review current branch diff",
+    inputHint: "<branch or PR>",
+    tier: "workflow",
+    action: "prompt_prefix",
+    semanticTags: ["review"],
+  },
+  {
+    name: "status",
+    description: "Show account quota & limits",
+    tier: "info",
+    action: "immediate",
+    semanticTags: ["quota"],
+  },
+  {
+    name: "custom-deploy",
+    description: "Run custom deploy workflow (user)",
+    tier: "skill",
+    action: "prompt_prefix",
+    semanticTags: ["skill"],
+  },
+  {
+    name: "clear",
+    description: "Clear history",
+    tier: "blocked",
+    action: "nous_remap",
+    semanticTags: ["remap", "clear"],
+    remapTarget: "/new",
+  },
+  {
+    name: "logout",
+    description: "Sign out CLI",
+    tier: "blocked",
+    action: "blocked",
+    semanticTags: ["blocked"],
+  },
+];
+
+const SAMPLE_TEMPLATES: PromptTemplateRecord[] = [
+  {
+    name: "code-review",
+    title: "Code Review Template",
+    description: "Structured code review template",
+    category: "review",
+    variables: [],
+    body: "Please review this diff carefully.",
+    source: "builtin",
+  },
+];
+
+function makeCapabilities(
+  overrides: Partial<ProviderNativeCapabilitiesSnapshot> = {},
+): ProviderNativeCapabilitiesSnapshot {
+  return {
+    provider: "claude-acp",
+    availableCommands: CLAUDE_NATIVE_COMMANDS,
+    availableModes: [
+      { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+      {
+        id: "plan",
+        name: "Plan",
+        description: "Output a full plan before editing",
+        semantic: "plan",
+        requiresWritePermission: false,
+      },
+      {
+        id: "acceptEdits",
+        name: "Accept Edits",
+        description: "Auto-accept file edits",
+        semantic: "accept_edits",
+        requiresWritePermission: true,
+      },
+    ],
+    currentModeId: "default",
+    extraConfigOptions: [
+      {
+        id: "fast",
+        name: "Fast mode",
+        description: "Lower latency output",
+        type: "select",
+        currentValue: "off",
+        options: [
+          { value: "off", name: "Off" },
+          { value: "on", name: "On" },
+        ],
+      },
+      {
+        id: "ultracode",
+        name: "Ultracode",
+        type: "select",
+        currentValue: "on",
+        options: [
+          { value: "off", name: "Off" },
+          { value: "on", name: "On" },
+        ],
+      },
+    ],
+    supportsCompact: true,
+    goalState: null,
+    updatedAt: 1_798_350_000_000,
+    ...overrides,
+  };
+}
+
+function makeSession(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: "sess_native_ui",
+    botId: "bot_1",
+    nodeId: "node_1",
+    provider: "claude-acp",
+    model: "claude-sonnet-4-6",
+    effort: "high",
+    currentModeId: "default",
+    generation: 1,
+    status: "idle",
+    turnCount: 3,
+    totalInputTokens: 60_000,
+    totalCachedTokens: 30_000,
+    totalOutputTokens: 12_000,
+    lastTurnContextTokens: 45_000,
+    peakContextTokens: 150_000,
+    contextWindowTokens: 200_000,
+    createdAt: 1_798_350_000_000,
+    updatedAt: 1_798_350_001_000,
+    ...overrides,
+  };
+}
+
+describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & Compact UI", () => {
+  it("builds 3-section `/` picker, folds Tier 3 skills when empty, excludes blocked, and matches semantic tags", () => {
+    // Empty query: Tier 1 workflow + Tier 2 info shown; Tier 3 skill & Tier 4 blocked/remap hidden
+    const empty = filterNativeSlashCommands(CLAUDE_NATIVE_COMMANDS, "");
+    expect(empty.primary.map((c) => c.name)).toEqual([
+      "plan",
+      "compact",
+      "goal",
+      "code-review",
+      "status",
+    ]);
+    expect(empty.skills).toEqual([]);
+
+    // Semantic tag search: /review finds /code-review (Claude) and /review (Codex)
+    const reviewHit = filterNativeSlashCommands(CLAUDE_NATIVE_COMMANDS, "review");
+    expect(reviewHit.primary.map((c) => c.name)).toEqual(["code-review"]);
+
+    // Semantic tag search: /quota finds /status
+    const quotaHit = filterNativeSlashCommands(CLAUDE_NATIVE_COMMANDS, "quota");
+    expect(quotaHit.primary.map((c) => c.name)).toEqual(["status"]);
+
+    // Tier 3 skill surfaces ONLY when searching
+    const skillHit = filterNativeSlashCommands(CLAUDE_NATIVE_COMMANDS, "deploy");
+    expect(skillHit.skills.map((c) => c.name)).toEqual(["custom-deploy"]);
+
+    // Tier 4 blocked is NEVER shown even when explicitly searched
+    const blockedHit = filterNativeSlashCommands(CLAUDE_NATIVE_COMMANDS, "logout");
+    expect(blockedHit.primary).toEqual([]);
+    expect(blockedHit.skills).toEqual([]);
+
+    // Tier 4 nous_remap (/clear -> /new) surfaces on search with remap badge
+    const remapHit = filterNativeSlashCommands(CLAUDE_NATIVE_COMMANDS, "clear");
+    expect(remapHit.primary.map((c) => c.name)).toEqual(["clear"]);
+    expect(formatNativeCommandActionBadge(remapHit.primary[0]!)).toBe("→ /new");
+
+    // Combined 3-section ordering: native -> Nous commands -> templates (no shadowing on identical name)
+    const entries = buildSlashPickerEntries({
+      templates: SAMPLE_TEMPLATES,
+      commands: SLASH_COMMANDS,
+      nativeCommands: CLAUDE_NATIVE_COMMANDS,
+      query: "",
+      includeCommands: true,
+    });
+    const firstNativeIdx = entries.findIndex((e) => e.kind === "native");
+    const firstCmdIdx = entries.findIndex((e) => e.kind === "command");
+    const firstTplIdx = entries.findIndex((e) => e.kind === "template");
+    expect(firstNativeIdx).toBe(0);
+    expect(firstCmdIdx).toBeGreaterThan(firstNativeIdx);
+    expect(firstTplIdx).toBeGreaterThan(firstCmdIdx);
+    // Identically named template ("code-review") and native command ("code-review") coexist without shadowing
+    expect(entries.some((e) => e.id === "native:code-review")).toBe(true);
+    expect(entries.some((e) => e.id === "tpl:code-review")).toBe(true);
+  });
+
+  it("renders 3-section PromptTemplatePicker markup with Provider badge and search-only CLI skills section", () => {
+    const emptyEntries = buildSlashPickerEntries({
+      templates: SAMPLE_TEMPLATES,
+      commands: SLASH_COMMANDS,
+      nativeCommands: CLAUDE_NATIVE_COMMANDS,
+      query: "",
+      includeCommands: true,
+    });
+    const htmlEmpty = renderToStaticMarkup(
+      createElement(PromptTemplatePicker, {
+        open: true,
+        mode: "slash",
+        entries: emptyEntries,
+        activeIdx: 0,
+        providerBadge: formatProviderShortBadge("claude-acp"),
+        onChangeActiveIdx: () => undefined,
+        onSelectEntry: () => undefined,
+        onOpenManager: () => undefined,
+        onClose: () => undefined,
+      }),
+    );
+    expect(htmlEmpty).toContain("slash-section-native");
+    expect(htmlEmpty).toContain("⚡ 原生指令");
+    expect(htmlEmpty).toContain("Claude");
+    expect(htmlEmpty).toContain("🧭 Nous 快捷动作");
+    expect(htmlEmpty).toContain("📄 提示词模板");
+    expect(htmlEmpty).toContain("切模式");
+    expect(htmlEmpty).toContain("立即执行");
+    expect(htmlEmpty).toContain("&lt;参数&gt;");
+    expect(htmlEmpty).not.toContain("slash-section-cli-skills");
+    expect(htmlEmpty).not.toContain("logout");
+
+    const skillEntries = buildSlashPickerEntries({
+      templates: SAMPLE_TEMPLATES,
+      commands: SLASH_COMMANDS,
+      nativeCommands: CLAUDE_NATIVE_COMMANDS,
+      query: "deploy",
+      includeCommands: true,
+    });
+    const htmlSkill = renderToStaticMarkup(
+      createElement(PromptTemplatePicker, {
+        open: true,
+        mode: "slash",
+        entries: skillEntries,
+        activeIdx: 0,
+        providerBadge: formatProviderShortBadge("antigravity"),
+        onChangeActiveIdx: () => undefined,
+        onSelectEntry: () => undefined,
+        onOpenManager: () => undefined,
+        onClose: () => undefined,
+      }),
+    );
+    expect(htmlSkill).toContain("slash-section-cli-skills");
+    expect(htmlSkill).toContain("🧩 CLI 技能");
+    expect(htmlSkill).toContain("/custom-deploy");
+  });
+
+  it("serializes prompt_prefix chip cleanly and toggles Plan mode, extraConfigOptions, and Effort max", () => {
+    const goalCmd = CLAUDE_NATIVE_COMMANDS.find((c) => c.name === "goal")!;
+    expect(serializePromptWithNativePrefix(goalCmd, "Ship PR 2")).toBe("/goal Ship PR 2");
+    expect(serializePromptWithNativePrefix(goalCmd, "   ")).toBe("/goal");
+    expect(serializePromptWithNativePrefix(null, "plain prompt")).toBe("plain prompt");
+
+    const caps = makeCapabilities();
+    expect(resolveTogglePlanModeId(caps.availableModes, "default")).toBe("plan");
+    expect(resolveTogglePlanModeId(caps.availableModes, "plan")).toBe("default");
+    expect(resolveTogglePlanModeId([], "default")).toBeNull();
+
+    expect(hasActiveExtraConfigOption(caps.extraConfigOptions)).toBe(true);
+    expect(
+      hasActiveExtraConfigOption([
+        {
+          id: "fast",
+          name: "Fast mode",
+          type: "select",
+          currentValue: "off",
+          options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }],
+        },
+      ]),
+    ).toBe(false);
+
+    expect(resolveEffortChoices("claude-acp", "high")).toContain("max");
+    expect(formatProviderShortBadge("antigravity")).toBe("AGY");
+    expect(formatProviderShortBadge("codex-acp")).toBe("Codex");
+    expect(formatProviderShortBadge("claude-acp")).toBe("Claude");
+    expect(isActiveGoalState({ objective: "Fix tests", status: "running" })).toBe(true);
+    expect(isActiveGoalState({ objective: "Fix tests", status: "completed" })).toBe(false);
+  });
+
+  it("renders Composer Mode Capsule, Plan Banner, Highlighted Prefix Chip, Extra Config Badge & Compacting Banner", () => {
+    const capsPlan = makeCapabilities({ currentModeId: "plan" });
+    const goalCmd = CLAUDE_NATIVE_COMMANDS.find((c) => c.name === "goal")!;
+    const html = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({ currentModeId: "plan" }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: { primary: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }], others: [] },
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "Cmd+V",
+        nativeCapabilities: capsPlan,
+        activeNativeCommand: goalCmd,
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+
+    expect(html).toContain('data-testid="composer-plan-mode-banner"');
+    expect(html).toContain("Plan 模式已开启：先输出完整方案，不直接修改文件");
+    expect(html).toContain('data-testid="composer-exit-plan-btn"');
+    expect(html).toContain('data-plan-mode="true"');
+    expect(html).toContain('data-testid="composer-native-command-chip"');
+    expect(html).toContain("⚡ /goal");
+    expect(html).toContain('data-testid="composer-mode-trigger"');
+    expect(html).toContain('data-testid="composer-extra-config-active-badge"');
+    // Mode capsule sits cleanly to the left of permission trigger
+    expect(html.indexOf('data-testid="composer-mode-trigger"')).toBeLessThan(
+      html.indexOf('data-testid="composer-permission-trigger"'),
+    );
+
+    // When availableModes is empty, Mode capsule is NOT rendered (zero toolbar clutter)
+    const htmlNoModes = renderToStaticMarkup(
+      createElement(ConversationComposer, {
+        session: makeSession({ currentModeId: null }),
+        isRunning: false,
+        sending: false,
+        isViewingOlderSegment: false,
+        prompt: "",
+        setPromptState: () => undefined,
+        setPromptProgrammatically: () => undefined,
+        syncTextareaHeight: () => undefined,
+        textareaRef: createRef<HTMLTextAreaElement>(),
+        fileInputRef: createRef<HTMLInputElement>(),
+        attachments: [],
+        onRemoveAttachment: () => undefined,
+        onUploadFiles: async () => undefined,
+        onPaste: () => undefined,
+        matchedSlashCommands: [],
+        showSlashHints: false,
+        slashActiveIdx: 0,
+        setSlashActiveIdx: () => undefined,
+        executeSlashCommand: () => false,
+        modelGroups: { primary: [], others: [] },
+        customModelInput: "",
+        setCustomModelInput: () => undefined,
+        onSwitchModel: async () => undefined,
+        permissionLevel: "L1",
+        setPermissionLevel: () => undefined,
+        botPermissionCeiling: 1,
+        botPermissionBadgeShortLabel: "L1",
+        pasteShortcutLabel: "Cmd+V",
+        nativeCapabilities: makeCapabilities({ availableModes: [], extraConfigOptions: [] }),
+        compacting: true,
+        onCancel: async () => undefined,
+        onSendOrSteer: async () => undefined,
+      }),
+    );
+    expect(htmlNoModes).not.toContain('data-testid="composer-mode-trigger"');
+    expect(htmlNoModes).not.toContain('data-testid="composer-extra-config-active-badge"');
+    expect(htmlNoModes).toContain('data-testid="composer-compacting-banner"');
+    expect(htmlNoModes).toContain("底层正在原地压缩上下文");
+  });
+
+  it("matches live session_native_meta events cleanly and routes them without WS refresh storms", () => {
+    const sess = makeSession();
+    const caps = makeCapabilities();
+
+    expect(
+      matchesNativeMetaEvent({ sessionId: sess.id, snapshot: caps }, sess),
+    ).toBe(true);
+    expect(
+      matchesNativeMetaEvent(
+        { nodeId: sess.nodeId, provider: sess.provider, snapshot: caps },
+        sess,
+      ),
+    ).toBe(true);
+    expect(
+      matchesNativeMetaEvent(
+        { nodeId: "other-node", provider: sess.provider, snapshot: caps },
+        sess,
+      ),
+    ).toBe(false);
+
+    expect(classifyDurableWsEvent({ kind: "session_native_meta", sessionId: sess.id })).toEqual({
+      scopes: [],
+      incrementEventTick: false,
+      incrementWorkstreamEventTick: false,
+      workstreamId: null,
+    });
+  });
+
+  it("renders ContextWaterLevelPopover trigger cleanly and preserves Slim-Shell line bounds", () => {
+    const waterHtml = renderToStaticMarkup(
+      createElement(ContextWaterLevelPopover, {
+        contextWaterLevel: { pct: 23, level: "normal", peak: 45_000, window: 200_000, unknown: false },
+        labelText: "23%",
+        unknownTooltip: "N/A",
+        totalInputTokens: 60_000,
+        totalCachedTokens: 30_000,
+        totalOutputTokens: 12_000,
+        segments: [makeSession()],
+        activeStreamSessionId: "sess_native_ui",
+        effectiveRolloverCount: 0,
+        rolloverBadgeLabel: null,
+        supportsCompact: true,
+        compacting: false,
+        isRunning: false,
+        onTriggerCompact: () => undefined,
+      }),
+    );
+    expect(waterHtml).toContain('data-testid="context-water-level"');
+    expect(waterHtml).toContain("23%");
+
+    // Slim-Shell line count guard
+    const here = dirname(fileURLToPath(import.meta.url));
+    const stageLines = readFileSync(resolve(here, "components/ConversationStage.tsx"), "utf8").split("\n").length;
+    const inspectorLines = readFileSync(resolve(here, "components/RightInspector.tsx"), "utf8").split("\n").length;
+    expect(stageLines).toBeLessThan(500);
+    expect(inspectorLines).toBeLessThan(500);
+  });
+});
