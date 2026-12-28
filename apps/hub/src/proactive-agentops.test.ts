@@ -45,6 +45,7 @@ describe("Proactive AgentOps Hub E2E (Anomalies, USD Budgets, Export, Batch Cont
       dbPath: ":memory:",
       port: 0,
       apiToken,
+      networkBoundary: "lan_with_relay",
       anomalyScanIntervalMs: opts.anomalyScanIntervalMs ?? 0,
       pushFetch: opts.pushFetch,
       knowledgeDir: opts.knowledgeDir,

@@ -22,6 +22,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Wand2,
   X,
 } from "lucide-react";

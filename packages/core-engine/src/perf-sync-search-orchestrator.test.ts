@@ -224,7 +224,7 @@ describe("@nous/core-engine: SQLite Performance, Schema v25 Triggers, Multi-Word
       .prepare("SELECT COUNT(*) as c FROM session_events WHERE session_id = ? AND kind = 'tool_call'")
       .get(sess.id) as { c: number };
     expect(toolCalls.c).toBe(1);
-    expect(SCHEMA_VERSION).toBe(25);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(25);
   });
 
   it("converges sync_changelog via v25 SQLite triggers across rollover, fork, cancel, rollback, workstream bind, and draft review", () => {

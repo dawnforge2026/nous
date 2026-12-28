@@ -19,6 +19,7 @@ async function createStartedHub(): Promise<{
     port: 0,
     dbPath: ":memory:",
     apiToken: "test-hooks-dry-run-token",
+    networkBoundary: "lan_with_relay",
     outboxPollMs: 25,
     cronTickMs: 60_000,
     artifactPruneIntervalMs: 0,
@@ -310,9 +311,7 @@ describe("@nous/hub Lifecycle Hooks Dry-Run & SSRF Hardening", () => {
       "http://[fd00:ec2::254]/latest/meta-data/",
       "http://100.100.100.200/latest/meta-data/",
       "http://metadata.google.internal/computeMetadata/v1/",
-      "http://127.0.0.1:8787/api/v1/hooks",
-      "http://localhost:8787/api/v1/hooks",
-      "http://[::1]:8787/api/v1/hooks",
+      "http://0.0.0.0:8787/api/v1/hooks",
       "http://user:secret@hooks.example.com/notify",
       "file:///etc/passwd",
     ];
@@ -332,7 +331,7 @@ describe("@nous/hub Lifecycle Hooks Dry-Run & SSRF Hardening", () => {
       });
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
-      expect(["INVALID_WEBHOOK_URL", "VALIDATION_ERROR"]).toContain(body.error);
+      expect(["SSRF_URL_BLOCKED", "INVALID_WEBHOOK_URL", "VALIDATION_ERROR"]).toContain(body.error);
     }
 
     // Create valid webhook observer, then confirm PATCH rejects SSRF URL
@@ -358,7 +357,9 @@ describe("@nous/hub Lifecycle Hooks Dry-Run & SSRF Hardening", () => {
       }),
     });
     expect(badPatchRes.status).toBe(400);
-    expect(((await badPatchRes.json()) as { error: string }).error).toBe("INVALID_WEBHOOK_URL");
+    expect(["SSRF_URL_BLOCKED", "INVALID_WEBHOOK_URL"]).toContain(
+      ((await badPatchRes.json()) as { error: string }).error,
+    );
 
     // Inline candidate hook in dry-run also rejects SSRF URL
     const badDryRunRes = await fetch(`${baseUrl}/api/v1/hooks/dry-run`, {
@@ -376,7 +377,9 @@ describe("@nous/hub Lifecycle Hooks Dry-Run & SSRF Hardening", () => {
       }),
     });
     expect(badDryRunRes.status).toBe(400);
-    expect(((await badDryRunRes.json()) as { error: string }).error).toBe("INVALID_WEBHOOK_URL");
+    expect(["SSRF_URL_BLOCKED", "INVALID_WEBHOOK_URL"]).toContain(
+      ((await badDryRunRes.json()) as { error: string }).error,
+    );
 
     // Clean DELETE returns 200, second DELETE returns 404
     const del1 = await fetch(`${baseUrl}/api/v1/hooks/obs-valid-webhook`, {

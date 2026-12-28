@@ -102,14 +102,85 @@ describe("@nous/core-engine SQLite v25: client_devices, sync_changelog & device_
           expect(upgradedTables).toContain("client_devices");
           expect(upgradedTables).toContain("sync_changelog");
           expect(upgradedTables).toContain("device_push_channels");
+          expect(upgradedTables).toContain("hub_hooks");
+          expect(upgradedTables).toContain("cost_budgets");
           const pushCols = (
             upgraded.db.prepare("PRAGMA table_info(device_push_channels)").all() as Array<{ name: string }>
           ).map((c) => c.name);
           expect(pushCols).toContain("preferences_json");
+          const childReportCols = (
+            upgraded.db.prepare("PRAGMA table_info(pending_child_reports)").all() as Array<{ name: string }>
+          ).map((c) => c.name);
+          expect(childReportCols).toContain("meta_json");
           expect(upgraded.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
         } finally {
           upgraded.close();
         }
+      }
+
+      // Seeded v24 -> v25 -> v26 -> v27 upgrade test:
+      // verifies sync_changelog triggers (v25), cost_budgets + pending_child_reports.meta_json (v26),
+      // and device_push_channels.preferences_json (v27) coexist with 0 FK/trigger/column collisions.
+      const v24Path = join(dir, "seeded-v24.sqlite");
+      const v24Seed = new CoreDatabase(v24Path);
+      const v24Orch = new CoreOrchestrator(v24Seed, new CoreEventBus());
+      const dev = v24Orch.registerClientDevice({
+        label: "Seeded v24 iPhone",
+        platform: "ios",
+        publicKeyPem: SAMPLE_PEM,
+        fingerprint: "d".repeat(64),
+        tokenHash: hashClientDeviceToken("nous_dev_seeded_v24_token"),
+        scopes: ["full"],
+      });
+      v24Orch.upsertDevicePushChannel(dev.deviceId, {
+        provider: "webhook",
+        endpointUrl: "https://push.example.org/v24",
+        events: ["turn_completed"],
+        deepLinkScheme: "nous",
+        enabled: true,
+      });
+      // Strip v25/v26/v27 additions to simulate an authentic v24 database on disk
+      v24Seed.db.exec(`
+        DROP TABLE IF EXISTS cost_budgets;
+        DROP TABLE IF EXISTS hub_hooks;
+        DROP TABLE IF EXISTS approval_requests;
+      `);
+      v24Seed.db
+        .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '24')")
+        .run();
+      v24Seed.close();
+
+      const upgradedV27 = new CoreDatabase(v24Path);
+      try {
+        const ver = upgradedV27.db
+          .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+          .get() as { value: string };
+        expect(ver.value).toBe("27");
+        const orchV27 = new CoreOrchestrator(upgradedV27, new CoreEventBus());
+        // v25 hub_hooks & sync_changelog triggers work
+        orchV27.upsertHubHook({ id: "hk_v25_check", definitionJson: "{}" });
+        expect(orchV27.listHubHooks().some((h) => h.id === "hk_v25_check")).toBe(true);
+        const triggers = (
+          upgradedV27.db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_sync_%'")
+            .all() as Array<{ name: string }>
+        ).map((t) => t.name);
+        expect(triggers.length).toBeGreaterThan(0);
+        // v26 cost_budgets works
+        const budget = orchV27.createCostBudget({
+          scopeType: "global",
+          window: "daily",
+          softWarnUsd: 5,
+          hardLimitUsd: 10,
+          action: "warn",
+        });
+        expect(budget.id).toBeTruthy();
+        // v27 push preferences preserved & updatable on seeded v24 device
+        const pushSummary = orchV27.getDevicePushChannelSummary(dev.deviceId);
+        expect(pushSummary?.endpointUrl).toBe("https://push.example.org/v24");
+        expect(upgradedV27.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      } finally {
+        upgradedV27.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

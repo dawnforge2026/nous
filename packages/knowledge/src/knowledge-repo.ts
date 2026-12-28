@@ -1003,7 +1003,27 @@ export class KnowledgeRegistry {
    * - `staleInvariants`: invariants whose `verified_at` is older than `staleInvariantDays` (default 90)
    * - `contextBudget`: compiled L1+L2+L3 turn context size, ratio, truncation state, and warnings
    */
+  public diagnose(opts?: { staleInvariantDays?: number; now?: Date }): KnowledgeDiagnosticsResult;
   public diagnose(
+    target: BotKnowledgeTarget | undefined,
+    opts: KnowledgeDiagnoseOptions,
+  ): KnowledgeDiagnosticReport;
+  public diagnose(
+    arg1?: BotKnowledgeTarget | { staleInvariantDays?: number; now?: Date },
+    arg2?: KnowledgeDiagnoseOptions,
+  ): KnowledgeDiagnosticsResult | KnowledgeDiagnosticReport {
+    if (
+      arg2 !== undefined ||
+      (arg1 !== undefined && ("slug" in arg1 || "name" in arg1 || "botId" in arg1))
+    ) {
+      return this.diagnoseLayerContext(arg1 as BotKnowledgeTarget | undefined, arg2 ?? {});
+    }
+    return this.diagnoseRepo(
+      (arg1 as { staleInvariantDays?: number; now?: Date } | undefined) ?? {},
+    );
+  }
+
+  private diagnoseLayerContext(
     target?: BotKnowledgeTarget,
     opts: KnowledgeDiagnoseOptions = {},
   ): KnowledgeDiagnosticReport {
@@ -1457,7 +1477,7 @@ export class KnowledgeRegistry {
    * Scans global + all bots' SOUL.md, INVARIANTS.md, and skills/SKILL.md to diagnose
    * malformed skills, shadowed skills across scopes, and stale invariants (> staleInvariantDays).
    */
-  public diagnose(opts: { staleInvariantDays?: number; now?: Date } = {}): KnowledgeDiagnosticsResult {
+  private diagnoseRepo(opts: { staleInvariantDays?: number; now?: Date } = {}): KnowledgeDiagnosticsResult {
     const staleInvariantDays = Math.max(1, Math.floor(opts.staleInvariantDays ?? 90));
     const nowDate = opts.now ?? new Date();
     const nowUtcDayMs = Date.UTC(
@@ -1693,7 +1713,7 @@ export class KnowledgeRegistry {
     _target?: BotKnowledgeTarget,
     opts?: { staleDays?: number; now?: number },
   ): KnowledgeDiagnosticsResponse {
-    return this.diagnose({
+    return this.diagnoseRepo({
       staleInvariantDays: opts?.staleDays,
       ...(opts?.now !== undefined ? { now: new Date(opts.now) } : {}),
     });

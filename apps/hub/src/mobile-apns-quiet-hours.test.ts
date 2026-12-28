@@ -803,7 +803,7 @@ describe("Native HTTP/2 APNs Provider, Quiet Hours (DND), Rich Push & Token Rota
       dbPath: ":memory:",
       apiToken: "rotate-admin-token",
       profileName: "home",
-      networkBoundary: "local_only",
+      networkBoundary: "lan_with_relay",
       artifactPruneIntervalMs: 0,
       browserLeaseSweepIntervalMs: 0,
       lifecycleResumeDelayMs: 0,

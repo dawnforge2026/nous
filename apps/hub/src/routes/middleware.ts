@@ -348,7 +348,13 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
       !authRes.scopes.includes("full") &&
       !authRes.scopes.includes("admin");
 
-    if (isReadOnlyDevice && !isReadMethod) {
+    const isSelfTokenRotation =
+      method === "POST" &&
+      authRes.kind === "device" &&
+      Boolean(authRes.deviceId) &&
+      reqPath === `/api/v1/devices/${encodeURIComponent(authRes.deviceId!)}/rotate-token`;
+
+    if (isReadOnlyDevice && !isReadMethod && !isSelfTokenRotation) {
       return c.json(
         {
           error: "FORBIDDEN_SCOPE",
@@ -358,8 +364,10 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
       );
     }
 
+    const isReadOnlyHooksDryRun = method === "POST" && reqPath === "/api/v1/hooks/dry-run";
     const requiresAdminScope =
       (!isReadMethod &&
+        !isReadOnlyHooksDryRun &&
         (reqPath === "/api/v1/hooks" ||
           reqPath.startsWith("/api/v1/hooks/") ||
           reqPath === "/api/v1/relay" ||

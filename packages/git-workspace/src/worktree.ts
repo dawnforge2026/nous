@@ -1488,26 +1488,6 @@ export function assertSafeCommitSha(commitSha: string): string {
   return commitSha;
 }
 
-function trimIncompleteUtf8Tail(buf: Buffer): Buffer {
-  if (buf.length === 0) return buf;
-  let i = buf.length - 1;
-  let cont = 0;
-  while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
-    i -= 1;
-    cont += 1;
-  }
-  if (i < 0) return buf;
-  const lead = buf[i]!;
-  let expectedLen = 1;
-  if ((lead & 0x80) === 0) expectedLen = 1;
-  else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
-  else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
-  else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
-  else return buf;
-  const actualLen = buf.length - i;
-  return actualLen < expectedLen ? buf.subarray(0, i) : buf;
-}
-
 export interface GetWorktreeCommitLogOptions {
   worktreePath: string;
   baseRef?: string;

@@ -258,16 +258,6 @@ export const MuteDevicePushSessionInputSchema = z.object({
 });
 export type MuteDevicePushSessionInput = z.infer<typeof MuteDevicePushSessionInputSchema>;
 
-export const UpdateClientDeviceInputSchema = z
-  .object({
-    label: z.string().trim().min(1).max(160).optional(),
-    scopes: z.array(ClientDeviceScopeSchema).min(1).optional(),
-  })
-  .refine((val) => val.label !== undefined || val.scopes !== undefined, {
-    message: "At least one of label or scopes must be provided",
-  });
-export type UpdateClientDeviceInput = z.infer<typeof UpdateClientDeviceInputSchema>;
-
 export const RotateDeviceTokenResponseSchema = z.object({
   device: ClientDeviceRecordSchema,
   deviceToken: z.string().min(1),
@@ -275,7 +265,9 @@ export const RotateDeviceTokenResponseSchema = z.object({
 export type RotateDeviceTokenResponse = z.infer<typeof RotateDeviceTokenResponseSchema>;
 
 export const DeviceMeResponseSchema = z.object({
+  kind: z.enum(["device", "admin"]).optional(),
   device: ClientDeviceRecordSchema,
+  scopes: z.array(ClientDeviceScopeSchema).optional(),
   push: DevicePushChannelSummarySchema.nullable(),
 });
 export type DeviceMeResponse = z.infer<typeof DeviceMeResponseSchema>;

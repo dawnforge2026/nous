@@ -44,7 +44,7 @@ describe("@nous/cli Mobile Client Foundation: `nous devices` commands", () => {
       dbPath: ":memory:",
       apiToken: "cli-devices-token",
       profileName: "home",
-      networkBoundary: "local_only",
+      networkBoundary: "lan_with_relay",
       artifactPruneIntervalMs: 0,
       browserLeaseSweepIntervalMs: 0,
       lifecycleResumeDelayMs: 0,

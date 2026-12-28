@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  applyMigrationV25,
+  applyMigrationV26,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
@@ -31,18 +31,18 @@ function seedCore(orch: CoreOrchestrator) {
   return { bot };
 }
 
-describe("Migration v25, USD Cost Budgets, and Batched Workstream Aggregations", () => {
-  it("applies migration v25 idempotently with SCHEMA_VERSION >= 25 and zero FK violations", () => {
+describe("Migration v26, USD Cost Budgets, and Batched Workstream Aggregations", () => {
+  it("applies migration v26 idempotently with SCHEMA_VERSION >= 26 and zero FK violations", () => {
     const db = new CoreDatabase(":memory:");
     try {
-      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(25);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(26);
       const ver = db.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         .get() as { value: string };
       expect(ver.value).toBe(String(SCHEMA_VERSION));
 
-      // Re-running v25 is 100% idempotent
-      applyMigrationV25(db.db);
+      // Re-running v26 is 100% idempotent
+      applyMigrationV26(db.db);
 
       const cols = db.db
         .prepare("PRAGMA table_info(pending_child_reports)")
