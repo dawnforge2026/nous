@@ -1,15 +1,22 @@
 import Foundation
 import NousCore
 #if canImport(UIKit) && canImport(WebKit)
+import CoreGraphics
 import UIKit
 import WebKit
 
 /// Shared, lazily-initialized offscreen `WKWebView` Mermaid renderer for iOS / iPadOS.
 /// - 100% offline: loads bundled `mermaid.min.js` from `Bundle.main` via `WKUserScript`
 ///   and cancels every non-local navigation via `WKNavigationDelegate`.
-/// - Serialized FIFO async render queue prevents concurrent DOM/config races.
-/// - Bounded in-memory `NSCache` produces crisp Retina `UIImage` snapshots so `LazyVStack`
-///   scrolling stays 60/120fps with zero live-WebView-per-cell overhead or scroll gesture conflicts.
+/// - Attaches a hidden, non-interactive `WKWebView` container (`alpha = 0.01`,
+///   `isUserInteractionEnabled = false`, `accessibilityElementsHidden = true`) to the active
+///   foreground `UIWindowScene` key window during rendering so WebKit's compositor rasterizes
+///   reliably on both real iOS devices and Simulator, detaching automatically when idle.
+/// - Dual-path crisp Retina output:
+///   1. Primary: Zero-network JS SVG-to-Canvas Retina PNG export (`htmlLabels: false`, zero `foreignObject` taint).
+///   2. Fallback: Attached-window `WKWebView.takeSnapshot(configuration:)` after deterministic 2-RAF settle.
+/// - Non-blank bitmap safeguard (`MermaidDiagramHelper.isRenderedBitmapNonBlank`) guarantees a
+///   blank/transparent/solid-background image is NEVER cached as a valid diagram.
 @MainActor
 final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
     static let shared = MermaidDiagramRenderer()
@@ -19,6 +26,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         case hostNotReady
         case syntaxError(String)
         case snapshotFailed
+        case blankRender
 
         var errorDescription: String? {
             switch self {
@@ -30,6 +38,8 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
                 return detail
             case .snapshotFailed:
                 return "Failed to capture diagram snapshot."
+            case .blankRender:
+                return "Rendered Mermaid diagram image was blank."
             }
         }
     }
@@ -42,14 +52,42 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
     }()
 
     private var webView: WKWebView?
+    private var hostContainerView: UIView?
+    private var idleDetachTask: Task<Void, Never>?
     private var isHostLoaded = false
     private var hostLoadContinuations: [CheckedContinuation<Void, Error>] = []
     private var renderSequence = 0
     private var isProcessingQueue = false
     private var queuedTasks: [() async -> Void] = []
+    private var memoryWarningTask: Task<Void, Never>?
 
     private override init() {
         super.init()
+        memoryWarningTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(
+                named: UIApplication.didReceiveMemoryWarningNotification
+            ) {
+                guard let self, !Task.isCancelled else { break }
+                self.handleMemoryWarning()
+            }
+        }
+    }
+
+    deinit {
+        idleDetachTask?.cancel()
+        memoryWarningTask?.cancel()
+        MainActor.assumeIsolated {
+            hostContainerView?.removeFromSuperview()
+            hostContainerView = nil
+            webView = nil
+        }
+    }
+
+    private func handleMemoryWarning() {
+        imageCache.removeAllObjects()
+        if !isProcessingQueue && queuedTasks.isEmpty {
+            detachHostContainerNow()
+        }
     }
 
     /// Synchronous cache lookup to render cached diagrams immediately with zero flicker.
@@ -66,7 +104,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         return imageCache.object(forKey: key)
     }
 
-    /// Renders a Mermaid diagram into a Retina `UIImage` via the shared serialized offscreen `WKWebView`.
+    /// Renders a Mermaid diagram into a verified non-blank Retina `UIImage`.
     func render(
         source: String,
         theme: MermaidRenderTheme,
@@ -122,6 +160,9 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
     private func drainQueueIfNeeded() {
         guard !isProcessingQueue else { return }
         isProcessingQueue = true
+        idleDetachTask?.cancel()
+        idleDetachTask = nil
+
         Task { @MainActor [weak self] in
             guard let self else { return }
             while !self.queuedTasks.isEmpty {
@@ -129,11 +170,92 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
                 await next()
             }
             self.isProcessingQueue = false
+            self.scheduleIdleDetach()
         }
+    }
+
+    // MARK: - Active Window Attachment Lifecycle (Invisible, Non-Interactive, Auto-Detaching)
+
+    private func activeKeyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let orderedScenes = scenes.sorted { lhs, rhs in
+            scenePriority(lhs.activationState) > scenePriority(rhs.activationState)
+        }
+        for scene in orderedScenes {
+            if let key = scene.windows.first(where: { $0.isKeyWindow && !$0.isHidden }) {
+                return key
+            }
+            if let visible = scene.windows.first(where: { !$0.isHidden }) {
+                return visible
+            }
+        }
+        return orderedScenes.first?.windows.first
+    }
+
+    private func scenePriority(_ state: UIScene.ActivationState) -> Int {
+        switch state {
+        case .foregroundActive: return 3
+        case .foregroundInactive: return 2
+        case .background: return 1
+        default: return 0
+        }
+    }
+
+    private func attachWebViewToActiveWindowIfNeeded(_ view: WKWebView) {
+        idleDetachTask?.cancel()
+        idleDetachTask = nil
+
+        guard let window = activeKeyWindow() else { return }
+
+        let container: UIView
+        if let existing = hostContainerView {
+            container = existing
+        } else {
+            let host = UIView(frame: CGRect(x: 0, y: 0, width: 960, height: 720))
+            host.backgroundColor = .clear
+            host.alpha = 0.01
+            host.isUserInteractionEnabled = false
+            host.accessibilityElementsHidden = true
+            host.clipsToBounds = true
+            hostContainerView = host
+            container = host
+        }
+
+        if view.superview !== container {
+            view.removeFromSuperview()
+            view.alpha = 1.0
+            view.isUserInteractionEnabled = false
+            view.accessibilityElementsHidden = true
+            container.addSubview(view)
+        }
+
+        if container.superview !== window {
+            container.removeFromSuperview()
+            // Insert behind root content so it never disturbs layout, focus, or hit-testing
+            // while remaining in the active UIWindow hierarchy for GPU/WebKit rasterization.
+            window.insertSubview(container, at: 0)
+        }
+    }
+
+    private func scheduleIdleDetach() {
+        idleDetachTask?.cancel()
+        idleDetachTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard let self, !Task.isCancelled else { return }
+            guard !self.isProcessingQueue && self.queuedTasks.isEmpty else { return }
+            self.detachHostContainerNow()
+        }
+    }
+
+    private func detachHostContainerNow() {
+        idleDetachTask?.cancel()
+        idleDetachTask = nil
+        hostContainerView?.removeFromSuperview()
     }
 
     private func ensureHostLoaded() async throws -> WKWebView {
         if let webView, isHostLoaded {
+            attachWebViewToActiveWindowIfNeeded(webView)
             return webView
         }
 
@@ -161,12 +283,18 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
             view.navigationDelegate = self
             view.isOpaque = false
             view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+            view.accessibilityElementsHidden = true
             view.scrollView.isScrollEnabled = false
             view.scrollView.contentInsetAdjustmentBehavior = .never
             self.webView = view
 
+            attachWebViewToActiveWindowIfNeeded(view)
+
             let html = Self.buildInlineScriptlessHostHTML()
             view.loadHTMLString(html, baseURL: nil)
+        } else if let webView {
+            attachWebViewToActiveWindowIfNeeded(webView)
         }
 
         if isHostLoaded, let webView {
@@ -180,6 +308,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         guard let webView, isHostLoaded else {
             throw RenderError.hostNotReady
         }
+        attachWebViewToActiveWindowIfNeeded(webView)
         return webView
     }
 
@@ -189,6 +318,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         targetWidth: CGFloat
     ) async throws -> UIImage {
         let webView = try await ensureHostLoaded()
+        let pixelScale = max(2.0, min(3.0, Double(webView.window?.screen.scale ?? UIScreen.main.scale)))
 
         renderSequence += 1
         let renderId = "nous_ios_mmd_\(renderSequence)"
@@ -196,7 +326,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
         let bgHex = MermaidDiagramHelper.surfaceBackgroundHex(for: theme)
 
         let jsBody = """
-        return await window.__nousRenderMermaid(renderId, source, configJson, bgHex, minTargetWidth);
+        return await window.__nousRenderMermaid(renderId, source, configJson, bgHex, minTargetWidth, pixelScale);
         """
         let arguments: [String: Any] = [
             "renderId": renderId,
@@ -204,6 +334,7 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
             "configJson": configJson,
             "bgHex": bgHex,
             "minTargetWidth": Double(targetWidth),
+            "pixelScale": pixelScale,
         ]
 
         let rawResult = try await webView.callAsyncJavaScript(
@@ -223,29 +354,93 @@ final class MermaidDiagramRenderer: NSObject, WKNavigationDelegate {
             throw RenderError.syntaxError(errMsg)
         }
 
+        // Primary path: crisp Retina PNG exported directly from SVG -> offscreen <canvas>
+        if let pngBase64 = dict["pngBase64"] as? String,
+           !pngBase64.isEmpty,
+           let pngData = Data(base64Encoded: pngBase64) {
+            let exportedScale = (dict["scale"] as? NSNumber)?.doubleValue ?? pixelScale
+            if let image = UIImage(data: pngData, scale: CGFloat(max(1.0, exportedScale))),
+               Self.verifyNonBlankImage(image, theme: theme) {
+                return image
+            }
+        }
+
+        // Fallback path: attached hidden UIWindow WKWebView.takeSnapshot with 2-RAF settle + 1 retry
         let widthVal = (dict["width"] as? NSNumber)?.doubleValue ?? 360
         let heightVal = (dict["height"] as? NSNumber)?.doubleValue ?? 220
         let clampedW = max(120, min(1920, ceil(widthVal)))
         let clampedH = max(80, min(1920, ceil(heightVal)))
 
-        webView.frame = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
+        attachWebViewToActiveWindowIfNeeded(webView)
+        let targetFrame = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
+        hostContainerView?.frame = targetFrame
+        webView.frame = targetFrame
+        hostContainerView?.layoutIfNeeded()
         webView.setNeedsLayout()
         webView.layoutIfNeeded()
 
-        // Allow WebKit compositor 1 frame to paint resized SVG cleanly before snapshotting
-        try? await Task.sleep(for: .milliseconds(35))
-
         let snapConfig = WKSnapshotConfiguration()
-        snapConfig.rect = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
+        snapConfig.rect = targetFrame
         snapConfig.snapshotWidth = NSNumber(value: clampedW)
         snapConfig.afterScreenUpdates = true
 
-        do {
-            let image = try await webView.takeSnapshot(configuration: snapConfig)
-            return image
-        } catch {
-            throw RenderError.snapshotFailed
+        for attempt in 0..<2 {
+            _ = try? await webView.callAsyncJavaScript(
+                "return await window.__nousWaitForPaint();",
+                arguments: [:],
+                in: nil,
+                contentWorld: .page
+            )
+            if attempt > 0 {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            if let snapshot = try? await webView.takeSnapshot(configuration: snapConfig),
+               Self.verifyNonBlankImage(snapshot, theme: theme) {
+                return snapshot
+            }
         }
+
+        throw RenderError.blankRender
+    }
+
+    // MARK: - Non-Blank Image Safeguard
+
+    private static func verifyNonBlankImage(_ image: UIImage, theme: MermaidRenderTheme) -> Bool {
+        guard let cgImage = image.cgImage, cgImage.width > 0, cgImage.height > 0 else {
+            return false
+        }
+        let sampleW = 64
+        let sampleH = 64
+        let bytesPerRow = sampleW * 4
+        var rgba = Data(count: sampleH * bytesPerRow)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        let drew: Bool = rgba.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: sampleW,
+                    height: sampleH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+            return true
+        }
+        guard drew else { return false }
+
+        return MermaidDiagramHelper.isRenderedBitmapNonBlank(
+            rgbaBytes: rgba,
+            width: sampleW,
+            height: sampleH,
+            background: MermaidDiagramHelper.surfaceBackgroundRGB(for: theme)
+        )
     }
 
     // MARK: - WKNavigationDelegate (Strict Zero-Network Blocking)

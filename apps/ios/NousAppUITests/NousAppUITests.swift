@@ -527,4 +527,43 @@ final class NousAppUITests: XCTestCase {
         readmeRow.tap()
         XCTAssertTrue(ensureExists(markdownReader, timeout: 5), "Tapping README.md in Workspace Browser should open FilePreviewSheetView")
     }
+
+    // MARK: - 9. Offline Mermaid Diagram Rendering, Source Toggle, Fallback & Lightbox
+
+    func testMermaidDiagramRenderingToggleAndLightbox() {
+        let app = launchShowcase(route: "mermaidShowcase", theme: "light", locale: "zh-Hans")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Conversation scroll view should load")
+
+        // Wait for offline WKWebView Mermaid renderer to produce a verified non-blank UIImage
+        let renderedImage = app.descendants(matching: .any)["mermaid-diagram-image"].firstMatch
+        XCTAssertTrue(
+            ensureExists(renderedImage, timeout: 15),
+            "Mermaid diagram should render into a verified non-blank image on Simulator"
+        )
+
+        // Toggle Diagram -> Source -> Diagram
+        let sourceTab = app.buttons["mermaid-tab-source"].firstMatch
+        XCTAssertTrue(ensureExists(sourceTab, timeout: 4), "Source toggle tab should appear on rendered Mermaid card")
+        sourceTab.tap()
+
+        let sourceView = app.descendants(matching: .any)["mermaid-source-view"].firstMatch
+        XCTAssertTrue(ensureExists(sourceView, timeout: 4), "Tapping Source tab should display Mermaid source code")
+
+        let diagramTab = app.buttons["mermaid-tab-diagram"].firstMatch
+        XCTAssertTrue(ensureExists(diagramTab, timeout: 4), "Diagram toggle tab should remain visible")
+        diagramTab.tap()
+        XCTAssertTrue(ensureExists(renderedImage, timeout: 4), "Tapping Diagram tab should restore rendered diagram image")
+
+        // Open Fullscreen Lightbox and verify Done dismissal
+        let fullscreenBtn = app.buttons["mermaid-btn-fullscreen"].firstMatch
+        XCTAssertTrue(ensureExists(fullscreenBtn, timeout: 4), "Fullscreen Lightbox button should appear")
+        fullscreenBtn.tap()
+
+        let lightboxDone = app.buttons["mermaid-lightbox-done"]
+        XCTAssertTrue(ensureExists(lightboxDone, timeout: 6), "MermaidDiagramLightboxSheet should present with Done button")
+        lightboxDone.tap()
+        XCTAssertTrue(lightboxDone.waitForNonExistence(timeout: 4), "Tapping Done should dismiss Lightbox")
+    }
 }

@@ -96,6 +96,18 @@ public enum MermaidRenderTheme: String, Sendable, Equatable, CaseIterable {
     case dark
 }
 
+public struct MermaidRGB: Sendable, Equatable {
+    public let r: UInt8
+    public let g: UInt8
+    public let b: UInt8
+
+    public init(r: UInt8, g: UInt8, b: UInt8) {
+        self.r = r
+        self.g = g
+        self.b = b
+    }
+}
+
 /// Pure-Foundation Mermaid helpers shared across `NousCore` and `NousApp`:
 /// - Language detection (`mermaid` / `mmd`)
 /// - Diagram type classification (skipping YAML frontmatter, directives, comments)
@@ -505,9 +517,69 @@ public enum MermaidDiagramHelper {
         theme == .dark ? "#131519" : "#FFFFFF"
     }
 
+    public static func surfaceBackgroundRGB(for theme: MermaidRenderTheme) -> MermaidRGB {
+        theme == .dark ? MermaidRGB(r: 0x13, g: 0x15, b: 0x19) : MermaidRGB(r: 0xFF, g: 0xFF, b: 0xFF)
+    }
+
+    /// Verifies that an RGBA8888 bitmap contains real visible diagram pixels distinct from
+    /// transparency and the uniform surface background color. Prevents caching blank or
+    /// failed offscreen snapshots on real iOS devices and Simulator.
+    public static func isRenderedBitmapNonBlank(
+        rgbaBytes: Data,
+        width: Int,
+        height: Int,
+        background: MermaidRGB,
+        minDistinctPixels: Int = 4,
+        colorDeltaThreshold: Int = 18
+    ) -> Bool {
+        guard width > 0, height > 0 else { return false }
+        let expectedBytes = width * height * 4
+        guard rgbaBytes.count >= expectedBytes else { return false }
+
+        let stepX = max(1, width / 24)
+        let stepY = max(1, height / 24)
+        let bgR = Int(background.r)
+        let bgG = Int(background.g)
+        let bgB = Int(background.b)
+
+        return rgbaBytes.withUnsafeBytes { rawBuffer -> Bool in
+            guard let ptr = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            var distinctCount = 0
+            var y = 0
+            while y < height {
+                var x = 0
+                while x < width {
+                    let offset = (y * width + x) * 4
+                    let alpha = Int(ptr[offset + 3])
+                    if alpha > 16 {
+                        let r = Int(ptr[offset])
+                        let g = Int(ptr[offset + 1])
+                        let b = Int(ptr[offset + 2])
+                        let delta = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+                        if delta >= colorDeltaThreshold {
+                            distinctCount += 1
+                            if distinctCount >= minDistinctPixels {
+                                return true
+                            }
+                        }
+                    }
+                    x += stepX
+                }
+                y += stepY
+            }
+            return false
+        }
+    }
+
     /// Builds the zero-network offline HTML host document loaded into the offscreen `WKWebView`.
-    /// Loads local bundled `mermaid.min.js` relative to the app resource directory and exposes
-    /// `window.__nousRenderMermaid(renderId, source, configJson, bgHex, minTargetWidth)`.
+    /// Exposes:
+    /// - `window.__nousRenderMermaid(renderId, source, configJson, bgHex, minTargetWidth, pixelScale)`
+    ///   which renders SVG with `htmlLabels: false`, attempts zero-network SVG-to-Canvas Retina PNG
+    ///   export (verified non-blank) as the primary crisp path, and falls back cleanly to Swift's
+    ///   attached-window `WKWebView.takeSnapshot` whenever `<foreignObject>` or canvas export fails.
+    /// - `window.__nousWaitForPaint()` for deterministic 2-RAF compositor settle before snapshots.
     public static func buildRenderHostHTML(mermaidScriptSrc: String = "mermaid.min.js") -> String {
         """
         <!doctype html>
@@ -541,7 +613,78 @@ public enum MermaidDiagramHelper {
         <body>
           <div id="stage"></div>
           <script>
-            window.__nousRenderMermaid = async function(renderId, source, configJson, bgHex, minTargetWidth) {
+            window.__nousWaitForPaint = function() {
+              return new Promise(function(resolve) {
+                requestAnimationFrame(function() {
+                  requestAnimationFrame(function() { resolve(true); });
+                });
+              });
+            };
+
+            function __nousExportSvgToPng(svg, renderW, renderH, bgHex, pixelScale) {
+              return new Promise(function(resolve) {
+                try {
+                  if (!svg || svg.querySelector("foreignObject")) {
+                    resolve(null);
+                    return;
+                  }
+                  var pad = 16;
+                  var totalW = renderW + pad * 2;
+                  var totalH = renderH + pad * 2;
+                  var dpr = Math.min(3, Math.max(2, Number(pixelScale) || 2));
+                  var maxEdge = 2800;
+                  if (totalW * dpr > maxEdge || totalH * dpr > maxEdge) {
+                    dpr = Math.max(1, Math.min(maxEdge / totalW, maxEdge / totalH));
+                  }
+
+                  var clone = svg.cloneNode(true);
+                  if (!clone.getAttribute("xmlns")) {
+                    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+                  }
+                  clone.setAttribute("width", String(renderW));
+                  clone.setAttribute("height", String(renderH));
+                  var xml = new XMLSerializer().serializeToString(clone);
+                  var utf8Bytes = new TextEncoder().encode(xml);
+                  var bin = "";
+                  for (var i = 0; i < utf8Bytes.length; i++) {
+                    bin += String.fromCharCode(utf8Bytes[i]);
+                  }
+                  var dataUrl = "data:image/svg+xml;base64," + btoa(bin);
+
+                  var img = new Image();
+                  img.onload = function() {
+                    try {
+                      var canvas = document.createElement("canvas");
+                      canvas.width = Math.ceil(totalW * dpr);
+                      canvas.height = Math.ceil(totalH * dpr);
+                      var ctx = canvas.getContext("2d");
+                      if (!ctx) {
+                        resolve(null);
+                        return;
+                      }
+                      ctx.fillStyle = bgHex;
+                      ctx.fillRect(0, 0, canvas.width, canvas.height);
+                      ctx.drawImage(img, pad * dpr, pad * dpr, renderW * dpr, renderH * dpr);
+                      var pngUrl = canvas.toDataURL("image/png");
+                      var prefix = "data:image/png;base64,";
+                      if (pngUrl && pngUrl.indexOf(prefix) === 0 && pngUrl.length > prefix.length + 32) {
+                        resolve({ pngBase64: pngUrl.slice(prefix.length), scale: dpr });
+                      } else {
+                        resolve(null);
+                      }
+                    } catch (_e) {
+                      resolve(null);
+                    }
+                  };
+                  img.onerror = function() { resolve(null); };
+                  img.src = dataUrl;
+                } catch (_e) {
+                  resolve(null);
+                }
+              });
+            }
+
+            window.__nousRenderMermaid = async function(renderId, source, configJson, bgHex, minTargetWidth, pixelScale) {
               try {
                 if (!window.mermaid) {
                   return { ok: false, error: "Mermaid runtime unavailable" };
@@ -578,7 +721,6 @@ public enum MermaidDiagramHelper {
                   naturalH = Math.max(rect.height || 180, 80);
                 }
 
-                // Scale cleanly preserving aspect ratio; keep natural size readable without excessive distortion
                 var maxDim = 1800;
                 var renderW = naturalW;
                 var renderH = naturalH;
@@ -601,7 +743,15 @@ public enum MermaidDiagramHelper {
 
                 var totalW = renderW + 32;
                 var totalH = renderH + 32;
-                return { ok: true, width: totalW, height: totalH };
+
+                var canvasExport = await __nousExportSvgToPng(svg, renderW, renderH, bgHex, pixelScale);
+                return {
+                  ok: true,
+                  width: totalW,
+                  height: totalH,
+                  pngBase64: canvasExport ? canvasExport.pngBase64 : null,
+                  scale: canvasExport ? canvasExport.scale : (Number(pixelScale) || 2)
+                };
               } catch (err) {
                 var stray = document.getElementById(renderId);
                 if (stray && stray.parentNode === document.body) { stray.remove(); }

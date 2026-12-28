@@ -140,11 +140,13 @@ struct MermaidDiagramCard: View {
                     modeToggleButton(
                         title: L10n.t("Diagram", "图表"),
                         active: !showSource,
+                        identifier: "mermaid-tab-diagram",
                         action: { showSource = false }
                     )
                     modeToggleButton(
                         title: L10n.t("Code", "源码"),
                         active: showSource,
+                        identifier: "mermaid-tab-source",
                         action: { showSource = true }
                     )
                 }
@@ -193,7 +195,12 @@ struct MermaidDiagramCard: View {
         .background(NousTheme.codeHeaderBackground)
     }
 
-    private func modeToggleButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func modeToggleButton(
+        title: String,
+        active: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             Haptics.selection()
             action()
@@ -209,6 +216,7 @@ struct MermaidDiagramCard: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 
     private var streamingPlaceholderBody: some View {
@@ -545,8 +553,11 @@ struct MermaidDiagramLightboxSheet: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L10n.t("Done", "完成")) { dismiss() }
+                        .accessibilityIdentifier("mermaid-lightbox-done")
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("mermaid-lightbox-sheet")
             .task(id: renderTheme) {
                 if let crisp = try? await MermaidDiagramRenderer.shared.render(
                     source: code,

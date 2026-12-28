@@ -126,4 +126,93 @@ final class MermaidDiagramHelperTests: XCTestCase {
         let streamingSwiftOpen = "```swift\nstruct Foo {"
         XCTAssertNil(MermaidDiagramHelper.extractUnclosedTrailingMermaidSource(from: streamingSwiftOpen))
     }
+
+    func testNonBlankBitmapSafeguardDetectsBlankAndValidDiagrams() {
+        let width = 32
+        let height = 32
+        let pixelCount = width * height
+        let lightBg = MermaidDiagramHelper.surfaceBackgroundRGB(for: .light)
+        let darkBg = MermaidDiagramHelper.surfaceBackgroundRGB(for: .dark)
+
+        // 1. Fully transparent buffer -> blank
+        let transparent = Data(repeating: 0, count: pixelCount * 4)
+        XCTAssertFalse(
+            MermaidDiagramHelper.isRenderedBitmapNonBlank(
+                rgbaBytes: transparent,
+                width: width,
+                height: height,
+                background: lightBg
+            )
+        )
+
+        // 2. Solid Light background (#FFFFFF) -> blank
+        let solidWhite = Data(repeating: 0xFF, count: pixelCount * 4)
+        XCTAssertFalse(
+            MermaidDiagramHelper.isRenderedBitmapNonBlank(
+                rgbaBytes: solidWhite,
+                width: width,
+                height: height,
+                background: lightBg
+            )
+        )
+
+        // 3. Solid Dark background (#131519) -> blank
+        var solidDark = Data(capacity: pixelCount * 4)
+        for _ in 0..<pixelCount {
+            solidDark.append(contentsOf: [darkBg.r, darkBg.g, darkBg.b, 0xFF])
+        }
+        XCTAssertFalse(
+            MermaidDiagramHelper.isRenderedBitmapNonBlank(
+                rgbaBytes: solidDark,
+                width: width,
+                height: height,
+                background: darkBg
+            )
+        )
+
+        // 4. Light diagram with crisp slate nodes/strokes -> non-blank
+        var lightDiagram = solidWhite
+        for row in 8..<16 {
+            for col in 6..<24 {
+                let offset = (row * width + col) * 4
+                lightDiagram[offset] = 0x11
+                lightDiagram[offset + 1] = 0x18
+                lightDiagram[offset + 2] = 0x27
+                lightDiagram[offset + 3] = 0xFF
+            }
+        }
+        XCTAssertTrue(
+            MermaidDiagramHelper.isRenderedBitmapNonBlank(
+                rgbaBytes: lightDiagram,
+                width: width,
+                height: height,
+                background: lightBg
+            )
+        )
+
+        // 5. Dark diagram with crisp light nodes/strokes -> non-blank
+        var darkDiagram = solidDark
+        for row in 10..<18 {
+            for col in 8..<22 {
+                let offset = (row * width + col) * 4
+                darkDiagram[offset] = 0xF3
+                darkDiagram[offset + 1] = 0xF4
+                darkDiagram[offset + 2] = 0xF6
+                darkDiagram[offset + 3] = 0xFF
+            }
+        }
+        XCTAssertTrue(
+            MermaidDiagramHelper.isRenderedBitmapNonBlank(
+                rgbaBytes: darkDiagram,
+                width: width,
+                height: height,
+                background: darkBg
+            )
+        )
+
+        // 6. Verify host HTML includes SVG-to-Canvas export + 2-RAF paint settle helper
+        let html = MermaidDiagramHelper.buildRenderHostHTML()
+        XCTAssertTrue(html.contains("__nousExportSvgToPng"))
+        XCTAssertTrue(html.contains("__nousWaitForPaint"))
+    }
 }

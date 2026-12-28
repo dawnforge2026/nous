@@ -11,6 +11,7 @@ enum ShowcaseRoute: String {
     case conversation
     case conversationTop
     case conversationError
+    case mermaidShowcase
     case sessionInspector
     case filePreview
     case filePreviewCode
@@ -35,7 +36,7 @@ struct DebugLaunchConfig {
     }
 
     var startConversationAtTop: Bool {
-        route == .conversationTop
+        route == .conversationTop || route == .mermaidShowcase
     }
 
     static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> DebugLaunchConfig {
@@ -940,7 +941,7 @@ enum DemoShowcaseFixtures {
             targetTab = .needsYou
         case .sessions:
             targetTab = .sessions
-        case .conversation, .conversationTop, .conversationError, .sessionInspector, .filePreview, .filePreviewCode:
+        case .conversation, .conversationTop, .conversationError, .mermaidShowcase, .sessionInspector, .filePreview, .filePreviewCode:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
@@ -951,7 +952,55 @@ enum DemoShowcaseFixtures {
         }
 
         var finalEvents = showcaseEvents
-        if route == .conversationError {
+        if route == .mermaidShowcase {
+            let mermaidMd = """
+            ## Mermaid 架构与时序图预览
+
+            ```mermaid
+            flowchart TD
+              U["用户入口: 新建任务 / 一键派生"] --> CFG["流程配置 Config"]
+              CFG -->|L2 审批| APPR{"安全策略校验"}
+              APPR -->|通过| RUN["执行任务 Run"]
+              APPR -->|拒绝| END["安全终止"]
+            ```
+
+            ```mermaid
+            sequenceDiagram
+              participant 用户
+              participant Hub as 控制面 Hub
+              participant Node as 执行节点
+              用户->>Hub: 发起任务请求
+              Hub->>Node: 分发 ACP 会话
+              Node-->>Hub: 流式 Delta 输出
+              Hub-->>用户: 实时渲染图表
+            ```
+
+            ```mermaid
+            flowchart TD
+              A --> --> B
+            ```
+            """
+            finalEvents = [
+                SessionEvent(
+                    seq: 1,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 1,
+                    generation: 1,
+                    kind: "user_msg",
+                    payload: .object(["text": .string("请用 Mermaid 渲染流程图、时序图和异常语法降级示例")]),
+                    createdAt: nowMs - 120_000
+                ),
+                SessionEvent(
+                    seq: 2,
+                    sessionId: showcaseSessionId,
+                    turnIndex: 1,
+                    generation: 1,
+                    kind: "assistant_final",
+                    payload: .object(["text": .string(mermaidMd)]),
+                    createdAt: nowMs - 60_000
+                ),
+            ]
+        } else if route == .conversationError {
             finalEvents.append(
                 SessionEvent(
                     seq: 18,
