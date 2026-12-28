@@ -364,10 +364,298 @@
   background: var(--bg-subtle);
   font-size: 11px;
   color: var(--text-secondary);
+  cursor: pointer;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.sidechat-tool-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.sidechat-tool-pill--warn {
+  border-color: color-mix(in srgb, var(--status-warn) 44%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 10%, var(--bg-subtle));
+  color: var(--status-warn);
+  font-weight: 550;
+}
+
+.sidechat-tool-pill--warn:hover {
+  border-color: color-mix(in srgb, var(--status-warn) 65%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 16%, var(--bg-subtle));
+}
+
+.sidechat-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.sidechat-tool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sidechat-tool-row--error {
+  border-color: color-mix(in srgb, var(--status-warn) 42%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle));
+}
+
+.sidechat-tool-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sidechat-tool-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.sidechat-tool-status-badge[data-status="error"] {
+  color: var(--status-warn);
+  border-color: color-mix(in srgb, var(--status-warn) 40%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 12%, var(--bg-surface));
+}
+
+.sidechat-tool-status-badge[data-status="running"] {
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 36%, var(--border-hairline));
+  background: var(--accent-soft);
+}
+
+.sidechat-tool-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.sidechat-tool-detail {
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.sidechat-tool-error-output {
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 96px;
+  overflow-y: auto;
+}
+
+/* Wave 3.8 Aligned Side Chat Diagnostic & Policy Rejection Cards */
+.sidechat-diagnostic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sidechat-diagnostic-card--warn {
+  border-color: color-mix(in srgb, var(--status-warn) 38%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 8%, var(--bg-subtle));
+}
+
+.sidechat-diagnostic-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--text-muted);
+  font-weight: 550;
+}
+
+.sidechat-diagnostic-title--warn {
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.sidechat-diagnostic-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sidechat-diagnostic-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+}
+
+.sidechat-diagnostic-item-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sidechat-policy-code {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+}
+
+.sidechat-policy-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.sidechat-diagnostic-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.sidechat-diagnostic-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.sidechat-diagnostic-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.sidechat-diagnostic-btn:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  background: var(--bg-hover);
+}
+
+.sidechat-diagnostic-btn--primary {
+  border-color: color-mix(in srgb, var(--accent-primary) 45%, var(--border-hairline));
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.sidechat-diagnostic-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 20%, transparent);
+}
+
+.sidechat-diagnostic-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.sidechat-policy-inline-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--status-warn) 36%, var(--border-hairline));
+  background: color-mix(in srgb, var(--status-warn) 7%, var(--bg-subtle));
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.sidechat-policy-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--status-warn);
+  font-weight: 600;
+}
+
+.sidechat-policy-inline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sidechat-policy-inline-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+/* Per-message subtle footer actions (带回此条) */
+.sidechat-msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.sidechat-msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.sidechat-msg-action-btn:hover {
+  border-color: color-mix(in srgb, var(--accent-primary) 35%, var(--border-hairline));
+  background: var(--accent-soft);
+  color: var(--accent-primary);
 }
 
 .sidechat-thinking-box {
@@ -555,6 +843,82 @@
 .sidechat-bring-back-btn:disabled {
   opacity: 0.48;
   cursor: not-allowed;
+}
+
+.sidechat-bring-back-split {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent-primary) 35%, var(--border-hairline));
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+
+.sidechat-bring-back-btn--split-main {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0 6px 0 8px;
+}
+
+.sidechat-bring-back-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  width: 20px;
+  padding: 0;
+  border: none;
+  border-left: 1px solid color-mix(in srgb, var(--accent-primary) 28%, transparent);
+  background: transparent;
+  color: var(--accent-primary);
+  cursor: pointer;
+  transition: background 120ms ease, opacity 120ms ease;
+}
+
+.sidechat-bring-back-chevron:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-primary) 20%, transparent);
+}
+
+.sidechat-bring-back-chevron:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.sidechat-bring-back-popover {
+  width: 236px;
+  padding: 5px;
+}
+
+.sidechat-bring-back-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background 100ms ease;
+}
+
+.sidechat-bring-back-option:hover {
+  background: var(--bg-hover);
+}
+
+.sidechat-bring-back-option-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sidechat-bring-back-option-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
 }
 
 .sidechat-can-run-wrap {

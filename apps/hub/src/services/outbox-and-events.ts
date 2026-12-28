@@ -1527,7 +1527,9 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         };
       }
       if (sess.edgeKind === "sidechat" && sess.parentSessionId) {
-        const parentSnapshot = buildSidechatParentContext(this.ctx, sess.parentSessionId);
+        const parentSnapshot = buildSidechatParentContext(this.ctx, sess.parentSessionId, {
+          canRun: sess.sidechatCanRun,
+        });
         payload.ephemeralContext = parentSnapshot.xml;
         const sidechatRules = buildSidechatSystemInstructions({
           canRun: sess.sidechatCanRun,

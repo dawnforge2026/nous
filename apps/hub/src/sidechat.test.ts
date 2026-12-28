@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HubServer } from "./hub-server.js";
-import { buildSidechatParentContext } from "./services/sidechat-context.js";
+import {
+  buildSidechatParentContext,
+  buildSidechatRuntimePolicyDirective,
+  buildSidechatSystemInstructions,
+} from "./services/sidechat-context.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -283,9 +287,13 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
       timestamp: Date.now(),
     });
 
-    const snapshot = buildSidechatParentContext(hubCtx, parent.id, { maxTotalChars: 12_000 });
+    const snapshot = buildSidechatParentContext(hubCtx, parent.id, {
+      maxTotalChars: 12_000,
+      canRun: false,
+    });
     expect(snapshot.truncated).toBe(true);
     expect(snapshot.runningToolCount).toBe(1);
+    expect(snapshot.sidechatMode).toBe("read_only_l0");
     expect(snapshot.xml.length).toBeLessThanOrEqual(13_500);
     // Original first ask preserved even when middle was truncated
     expect(snapshot.xml).toContain("INITIAL_GOAL_KEEP_ME");
@@ -298,8 +306,37 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
     expect(snapshot.xml).toContain("run_benchmark");
     expect(snapshot.xml).toContain("(running)");
     expect(snapshot.xml).toContain("LIVE_STREAMING_PARTIAL_REPLY_IN_PROGRESS");
+    // Live L0 runtime policy directive embedded ephemerally with strict no-shell guidance
+    expect(snapshot.xml).toContain('sidechat_mode="read_only_l0"');
+    expect(snapshot.xml).toContain('<sidechat_runtime_policy mode="read_only_l0">');
+    expect(snapshot.xml).toContain("NEVER call any shell");
+    expect(snapshot.xml).toContain("git status");
 
-    // Verify submitting a sidechat turn NEVER persists `<parent_session>` in sidechat's session_events
+    // Flipping canRun=true immediately updates per-turn ephemeralContext for warm Turn 2+ resumes
+    const canRunSnapshot = buildSidechatParentContext(hubCtx, parent.id, {
+      maxTotalChars: 12_000,
+      canRun: true,
+    });
+    expect(canRunSnapshot.sidechatMode).toBe("can_run_l1");
+    expect(canRunSnapshot.xml).toContain('sidechat_mode="can_run_l1"');
+    expect(canRunSnapshot.xml).toContain('<sidechat_runtime_policy mode="can_run_l1">');
+    expect(canRunSnapshot.xml).not.toContain('mode="read_only_l0"');
+
+    // System instructions also enforce strict no-shell under L0 & reference live runtime policy
+    const l0Instructions = buildSidechatSystemInstructions({
+      canRun: false,
+      parentSessionId: parent.id,
+      parentStatus: "running",
+    });
+    expect(l0Instructions).toContain("NEVER call any shell");
+    expect(l0Instructions).toContain("`ls`");
+    expect(l0Instructions).toContain("instead of ending with empty output");
+    expect(l0Instructions).toContain("<sidechat_runtime_policy>");
+
+    const l1Directive = buildSidechatRuntimePolicyDirective(true);
+    expect(l1Directive).toContain('mode="can_run_l1"');
+
+    // Verify submitting a sidechat turn NEVER persists `<parent_session>` or `<sidechat_runtime_policy>` in SQLite
     const side = hub.orchestrator.createSidechatSession({
       parentSessionId: parent.id,
       firstQuestion: "What is the parent doing right now?",
@@ -312,6 +349,9 @@ describe("Hub Side Chat REST API, Live Context Builder & CORS Matrix", () => {
     });
     const sideEvents = hub.orchestrator.listSessionEvents(side.id);
     expect(sideEvents.some((e) => JSON.stringify(e.payload).includes("<parent_session"))).toBe(false);
+    expect(
+      sideEvents.some((e) => JSON.stringify(e.payload).includes("<sidechat_runtime_policy")),
+    ).toBe(false);
     expect(sideEvents.some((e) => JSON.stringify(e.payload).includes("What is the parent doing right now?"))).toBe(true);
   });
 

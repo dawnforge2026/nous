@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ConversationTurn } from "../../lib/chat-stream.js";
+import type { ConversationTurn, ToolExecutionStep } from "../../lib/chat-stream.js";
 import type { SessionSummary, SidechatSummary } from "../../lib/api.js";
 
 export const OPEN_SIDECHAT_EVENT = "nous:open-sidechat";
@@ -199,24 +199,53 @@ export function splitStoredUserCitations(rawText: string): {
 export const SIDECHAT_BRING_BACK_MAX_CHARS = 20_000;
 
 /**
- * Extracts a clean, bounded `User: ... / Assistant: ...` Q&A transcript from a sidechat
- * to inject into the main session's composer without auto-sending.
+ * Returns only turns that produced a non-empty settled assistant reply, skipping failed,
+ * cancelled, or policy-rejected empty turns so noise never pollutes Bring Back.
+ */
+export function getValidSidechatTurns(
+  turns: readonly ConversationTurn[],
+): ConversationTurn[] {
+  return turns.filter((turn) => Boolean(turn.assistantFinal?.finalText?.trim()));
+}
+
+/**
+ * Formats a single sidechat assistant conclusion concisely as
+ * `[旁聊结论 · <title>]\n<assistantText>`, bounded to `maxChars`.
+ */
+export function formatSidechatSingleReplyBringBackText(
+  assistantText: string,
+  title?: string | null,
+  maxChars: number = SIDECHAT_BRING_BACK_MAX_CHARS,
+): string {
+  const clean = assistantText.trim();
+  if (!clean) return "";
+  const heading = title?.trim() ? `[旁聊结论 · ${title.trim()}]` : "[旁聊结论]";
+  const full = `${heading}\n${clean}`;
+  if (full.length <= maxChars) return full;
+  return `${full.slice(0, Math.max(200, maxChars - 24)).trimEnd()}\n…[已截断至 20,000 字]`;
+}
+
+/**
+ * Extracts a clean, bounded `User: ... / Assistant: ...` Q&A transcript from valid turns of
+ * a sidechat (automatically skipping empty/failed/policy-rejected turns) to inject into the
+ * main session's composer without auto-sending.
  */
 export function formatSidechatBringBackText(
   turns: readonly ConversationTurn[],
   title?: string | null,
   maxChars: number = SIDECHAT_BRING_BACK_MAX_CHARS,
 ): string {
+  const validTurns = getValidSidechatTurns(turns);
   const blocks: string[] = [];
-  for (const turn of turns) {
+  for (const turn of validTurns) {
     const rawUser = turn.userEvent?.text?.trim() ?? "";
     const { question } = splitStoredUserCitations(rawUser);
     const userText = question || rawUser;
     const assistantText = turn.assistantFinal?.finalText?.trim() ?? "";
-    if (!userText && !assistantText) continue;
+    if (!assistantText) continue;
     const parts: string[] = [];
     if (userText) parts.push(`User: ${userText}`);
-    if (assistantText) parts.push(`Assistant: ${assistantText}`);
+    parts.push(`Assistant: ${assistantText}`);
     blocks.push(parts.join("\n"));
   }
   if (blocks.length === 0) return "";
@@ -224,6 +253,53 @@ export function formatSidechatBringBackText(
   const full = `${heading}\n${blocks.join("\n\n")}`;
   if (full.length <= maxChars) return full;
   return `${full.slice(0, Math.max(200, maxChars - 24)).trimEnd()}\n…[已截断至 20,000 字]`;
+}
+
+export interface SidechatToolPillSummary {
+  label: string;
+  tone: "neutral" | "warn";
+  totalCount: number;
+  errorCount: number;
+  runningCount: number;
+}
+
+/**
+ * Computes an accurate label and visual tone for the Side Chat tool pill so blocked/failed
+ * calls or L1 command executions are never mislabeled as `只读检查`.
+ */
+export function classifySidechatTools(
+  tools: readonly ToolExecutionStep[],
+  opts: { canRun: boolean; policyRejectionCount: number },
+): SidechatToolPillSummary {
+  const totalCount = tools.length;
+  const runningCount = tools.filter((t) => t.status === "running").length;
+  const errorCount = tools.filter((t) => Boolean(t.isError) || t.status === "error").length;
+  const hasNonReadOnlyTool = tools.some(
+    (t) => t.category !== "read" && t.category !== "knowledge",
+  );
+  const hasWarning = errorCount > 0 || opts.policyRejectionCount > 0;
+  const runningSuffix = runningCount > 0 ? " (进行中)" : "";
+
+  let label: string;
+  if (errorCount > 0 && opts.policyRejectionCount > 0 && errorCount === totalCount) {
+    label = `${totalCount} 次调用被拦截`;
+  } else if (errorCount > 0) {
+    label = `${totalCount} 次工具调用（${errorCount} 次被拦截/失败）`;
+  } else if (opts.policyRejectionCount > 0) {
+    label = `${totalCount} 次工具调用（触发策略拦截）`;
+  } else if (opts.canRun || hasNonReadOnlyTool) {
+    label = `${totalCount} 次工具调用${runningSuffix}`;
+  } else {
+    label = `${totalCount} 次只读检查${runningSuffix}`;
+  }
+
+  return {
+    label,
+    tone: hasWarning ? "warn" : "neutral",
+    totalCount,
+    errorCount,
+    runningCount,
+  };
 }
 
 export function deriveSidechatDisplayTitle(
@@ -256,7 +332,7 @@ export function buildSidechatStarterChips(
     {
       id: "risk",
       label: "审查当前改动风险",
-      prompt: "请审视主会话目前涉及的改动或方案，指出潜在边界条件、回归风险或遗漏。",
+      prompt: "请结合主会话记录，审视目前涉及的改动或方案，指出潜在边界条件、回归风险或遗漏。",
     },
     {
       id: "explain",

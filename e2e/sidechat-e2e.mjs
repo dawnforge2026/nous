@@ -288,8 +288,88 @@ async function run() {
       signChallenge,
       onRunTurn: (params, ws) => {
         dispatchedRuns.push(params);
+        const promptStr = String(params.userPrompt || "");
+
+        // Deterministic L0 policy-rejection reproduction when prompt triggers shell probe under L0
+        if (promptStr.includes("TRIGGER_L0_POLICY_DENY") && params.permissionLevel === "L0") {
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session.event",
+                params: {
+                  sessionId: params.sessionId,
+                  runId: params.runId,
+                  generation: params.generation,
+                  seq: 1,
+                  event: {
+                    type: "tool_start",
+                    callId: "call_l0_ls",
+                    name: "execute",
+                    input: { command: "ls -la" },
+                  },
+                },
+              }),
+            );
+          }, 40);
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session.event",
+                params: {
+                  sessionId: params.sessionId,
+                  runId: params.runId,
+                  generation: params.generation,
+                  seq: 2,
+                  event: {
+                    type: "tool_end",
+                    callId: "call_l0_ls",
+                    output: "Policy rejected under L0: shell execution is not allowed (l0_write_or_exec_denied)",
+                    isError: true,
+                    durationMs: 9,
+                  },
+                },
+              }),
+            );
+          }, 90);
+          setTimeout(() => {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                method: "session.event",
+                params: {
+                  sessionId: params.sessionId,
+                  runId: params.runId,
+                  generation: params.generation,
+                  seq: 3,
+                  event: {
+                    type: "done",
+                    finalText: "",
+                    policyRejections: [
+                      {
+                        reason: "l0_write_or_exec_denied",
+                        toolName: "execute",
+                        summary: "ls -la",
+                      },
+                    ],
+                  },
+                },
+              }),
+            );
+          }, 140);
+          return;
+        }
+
+        const displayPrompt =
+          promptStr
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .pop() ?? promptStr;
+
         const replyText = [
-          `已收到旁聊提问：\`${String(params.userPrompt || "").slice(0, 60)}\``,
+          `已收到旁聊提问：\`${displayPrompt.slice(0, 60)}\``,
           "",
           "```ts",
           "export const sidechatVerified = true;",
@@ -537,11 +617,16 @@ async function run() {
     assertEqual(sidechatsAfterFirst.length, 1, "Expected exactly 1 sidechat created after /side submit");
     const firstSidechat = sidechatsAfterFirst[0];
 
-    // Verify ephemeralContext was sent to node-agent AND never persisted in sidechat SQLite events!
+    // Verify ephemeralContext was sent to node-agent with live L0 policy AND never persisted in SQLite events!
     assert(dispatchedRuns.length >= 1, "Expected mock node to receive sidechat turn");
     assert(
       String(dispatchedRuns[0].ephemeralContext || "").includes("<parent_session"),
       "Sidechat turn MUST receive live <parent_session> ephemeralContext",
+    );
+    assert(
+      String(dispatchedRuns[0].ephemeralContext || "").includes('sidechat_mode="read_only_l0"') &&
+        String(dispatchedRuns[0].ephemeralContext || "").includes('<sidechat_runtime_policy mode="read_only_l0">'),
+      "Default L0 sidechat turn MUST embed read_only_l0 runtime policy directive in ephemeralContext",
     );
     assertEqual(
       dispatchedRuns[0].permissionLevel,
@@ -552,6 +637,10 @@ async function run() {
     assert(
       !sideEvents.some((e) => JSON.stringify(e.payload).includes("<parent_session")),
       "Sidechat SQLite session_events MUST NEVER persist <parent_session> ephemeralContext",
+    );
+    assert(
+      !sideEvents.some((e) => JSON.stringify(e.payload).includes("<sidechat_runtime_policy")),
+      "Sidechat SQLite session_events MUST NEVER persist <sidechat_runtime_policy>",
     );
     log("Zero-interference /side command, lazy creation, ephemeralContext & streaming verified.");
 
@@ -769,17 +858,140 @@ async function run() {
     await page.keyboard.press("Escape");
     log("Multi-tab persistence, cross-model, canRun & History popover lifecycle verified.");
 
-    // 6. Bring Back flow: injects Q&A into main composer without auto-sending and closes sidechat tab!
-    await page.locator('[data-testid="sidechat-bring-back-btn"]').waitFor({ state: "visible", timeout: 5_000 });
-    await page.locator('[data-testid="sidechat-bring-back-btn"]').click();
-    await page.waitForTimeout(300);
+    // 6. L0 Policy-Rejected Empty Turn Diagnostic Card + Error Tool Pill + One-Click Unblock & Retry
+    await page.locator('[data-testid="sidechat-new-tab-btn"]').click();
+    await page.locator('[data-testid="sidechat-empty-state"]').waitFor({ state: "visible", timeout: 5_000 });
+    await page.locator('[data-testid="sidechat-composer-input"]').fill("TRIGGER_L0_POLICY_DENY 核查目录文件列表");
+    await page.locator('[data-testid="sidechat-send-btn"]').click();
 
-    const mainComposerVal = await page.locator("#turn-prompt-input").inputValue();
+    await page.locator('[data-testid="sidechat-empty-diagnostic-card"]').waitFor({ state: "visible", timeout: 8_000 });
+    assertEqual(
+      await page.locator('[data-testid="sidechat-empty-diagnostic-card"]').getAttribute("data-diagnostic-kind"),
+      "policy_rejection",
+      "Policy-rejected empty turn MUST render policy_rejection diagnostic card",
+    );
+    const warnPill = page.locator('[data-testid="sidechat-tool-pill-1"]');
+    assertEqual(
+      await warnPill.getAttribute("data-tone"),
+      "warn",
+      "Blocked tool pill MUST use warning tone",
+    );
+    const warnPillText = (await warnPill.textContent()) ?? "";
     assert(
-      mainComposerVal.includes("[旁聊带回") &&
-        mainComposerVal.includes("User:") &&
-        mainComposerVal.includes("Assistant:"),
-      `Expected formatted Bring Back Q&A in main composer, got: ${mainComposerVal.slice(0, 120)}`,
+      !warnPillText.includes("只读检查") && warnPillText.includes("拦截"),
+      `Blocked tool pill MUST NOT claim 只读检查; got: ${warnPillText}`,
+    );
+    // Expand tool pill to verify error row + error output detail
+    await warnPill.click();
+    await page.locator('[data-testid="sidechat-tool-row-call_l0_ls"]').waitFor({ state: "visible", timeout: 5_000 });
+    assertEqual(
+      await page.locator('[data-testid="sidechat-tool-row-call_l0_ls"]').getAttribute("data-status"),
+      "error",
+      "Blocked tool row MUST have data-status=error",
+    );
+    assert(
+      ((await page.locator('[data-testid="sidechat-tool-row-call_l0_ls"]').textContent()) ?? "").includes(
+        "l0_write_or_exec_denied",
+      ),
+      "Expanded blocked tool row MUST show error detail snippet",
+    );
+    await assertSidechatLayoutGeometry(page, "1440x900-policy-rejected-light");
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, "sidechat-policy-rejected-light.png") });
+    }
+    await page.evaluate(() => {
+      document.documentElement.setAttribute("data-theme", "dark");
+      localStorage.setItem("nous:theme", "dark");
+    });
+    await page.waitForTimeout(150);
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, "sidechat-policy-rejected-dark.png") });
+    }
+    await page.evaluate(() => {
+      document.documentElement.setAttribute("data-theme", "light");
+      localStorage.setItem("nous:theme", "light");
+    });
+    await page.waitForTimeout(150);
+
+    // One-click "开启「允许执行」并重试" toggles canRun=true and syncs live can_run_l1 on Turn 2!
+    const runsBeforeRetry = dispatchedRuns.length;
+    await page.locator('[data-testid="sidechat-enable-can-run-retry-btn"]').click();
+    await page.locator('[data-testid="sidechat-bring-back-turn-2"]').waitFor({ state: "visible", timeout: 10_000 });
+    await page.waitForTimeout(200);
+    assert(dispatchedRuns.length > runsBeforeRetry, "Retry MUST dispatch Turn 2");
+    const retryDispatch = dispatchedRuns[dispatchedRuns.length - 1];
+    assertEqual(retryDispatch.permissionLevel, "L1", "Retry turn after enabling canRun MUST execute at L1");
+    assert(
+      String(retryDispatch.ephemeralContext || "").includes('sidechat_mode="can_run_l1"') &&
+        String(retryDispatch.ephemeralContext || "").includes('<sidechat_runtime_policy mode="can_run_l1">'),
+      "Warm Turn 2 after enabling canRun MUST embed live can_run_l1 directive in ephemeralContext",
+    );
+
+    // Send a 3rd turn (2nd valid reply) to exercise per-message & split Bring Back options cleanly
+    await page.locator('[data-testid="sidechat-composer-input"]').fill("总结最终建议结论");
+    await page.locator('[data-testid="sidechat-send-btn"]').click();
+    await page.locator('[data-testid="sidechat-bring-back-turn-3"]').waitFor({ state: "visible", timeout: 10_000 });
+    await page.waitForTimeout(200);
+    const activeTabCountBeforeBringBack = await page.locator('[data-testid^="sidechat-tab-sess_"]').count();
+    log("L0 policy-rejection diagnostic card, blocked tool pill & warm canRun Turn 2 sync verified.");
+
+    // 7. Bring Back ergonomics: per-message `带回此条`, bottom `带回最新结论`, split `带回本标签全部有效问答` (tab stays OPEN!)
+    await page.locator("#turn-prompt-input").fill("");
+    await page.locator('[data-testid="sidechat-bring-back-turn-2"]').click();
+    await page.waitForTimeout(200);
+    const singleBringBackVal = await page.locator("#turn-prompt-input").inputValue();
+    assert(
+      singleBringBackVal.includes("[旁聊结论") &&
+        singleBringBackVal.includes("TRIGGER_L0_POLICY_DENY") &&
+        !singleBringBackVal.includes("总结最终建议结论"),
+      `Per-message Bring Back MUST insert only Turn 2 reply, got: ${singleBringBackVal.slice(0, 160)}`,
+    );
+    assertEqual(
+      await page.locator('[data-testid^="sidechat-tab-sess_"]').count(),
+      activeTabCountBeforeBringBack,
+      "Per-message Bring Back MUST keep active sidechat tab open",
+    );
+
+    // Bottom split default click (`带回最新结论`) -> inserts only latest valid conclusion (Turn 3) & keeps tab open
+    await page.locator("#turn-prompt-input").fill("");
+    await page.locator('[data-testid="sidechat-bring-back-btn"]').click();
+    await page.waitForTimeout(200);
+    const latestBringBackVal = await page.locator("#turn-prompt-input").inputValue();
+    assert(
+      latestBringBackVal.includes("[旁聊结论") &&
+        latestBringBackVal.includes("总结最终建议结论") &&
+        !latestBringBackVal.includes("User:"),
+      `Default bottom Bring Back MUST insert only latest valid conclusion, got: ${latestBringBackVal.slice(0, 160)}`,
+    );
+    assertEqual(
+      await page.locator('[data-testid^="sidechat-tab-sess_"]').count(),
+      activeTabCountBeforeBringBack,
+      "Default Bring Back MUST keep active sidechat tab open",
+    );
+
+    // Split menu -> `带回本标签全部有效问答` -> inserts Turns 2 & 3, skips empty failed Turn 1, keeps tab open!
+    await page.locator("#turn-prompt-input").fill("");
+    await page.locator('[data-testid="sidechat-bring-back-menu-btn"]').click();
+    await page.locator('[data-testid="sidechat-bring-back-all-option"]').waitFor({ state: "visible", timeout: 5_000 });
+    await page.locator('[data-testid="sidechat-bring-back-all-option"]').click();
+    await page.waitForTimeout(250);
+    const allValidBringBackVal = await page.locator("#turn-prompt-input").inputValue();
+    assert(
+      allValidBringBackVal.includes("[旁聊带回") &&
+        allValidBringBackVal.includes("User:") &&
+        allValidBringBackVal.includes("Assistant:") &&
+        allValidBringBackVal.includes("总结最终建议结论"),
+      `Expected formatted valid Q&A transcript in main composer, got: ${allValidBringBackVal.slice(0, 180)}`,
+    );
+    assertEqual(
+      (allValidBringBackVal.match(/^User:/gm) ?? []).length,
+      2,
+      "All-valid Bring Back MUST skip the failed empty Turn 1 and keep only the 2 valid turns",
+    );
+    assertEqual(
+      await page.locator('[data-testid^="sidechat-tab-sess_"]').count(),
+      activeTabCountBeforeBringBack,
+      "All-valid Bring Back MUST keep active sidechat tab open",
     );
     assertEqual(
       hub.orchestrator.getSession(parentSession.id).turnCount,
@@ -789,7 +1001,7 @@ async function run() {
     if (screenshotDir) {
       await page.screenshot({ path: join(screenshotDir, "sidechat-bring-back.png") });
     }
-    log("Bring Back flow verified (injected cleanly, not auto-sent, tab closed).");
+    log("Bring Back flows verified (per-message, latest-conclusion, all-valid noise-filtered, tab kept open).");
 
     // 7. Mobile narrow viewport (390x844) layout geometry check
     await page.setViewportSize({ width: 390, height: 844 });
