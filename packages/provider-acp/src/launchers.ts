@@ -1,8 +1,13 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, posix, resolve, win32 } from "node:path";
-import { findExecutableOnPath, unwrapWindowsCommandShim } from "@nous/node-runtimes";
-import type { AcpPermissionPolicy, ProfileProviderConfig } from "@nous/protocol";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  findExecutableOnPath,
+  resolveNpmPackageBin,
+  unwrapWindowsCommandShim,
+} from "@nous/node-runtimes";
+import type { AcpPermissionPolicy, PiMcpExposure, ProfileProviderConfig } from "@nous/protocol";
 import {
   mergeCliBypassArgs,
   stripCliBypassFlags,
@@ -46,10 +51,19 @@ export interface StandardAcpLauncherOptions {
   idleTimeoutMs?: number;
 }
 
+export interface PiAcpLauncherOptions extends StandardAcpLauncherOptions {
+  piAgentDir?: string;
+  piMcpExposure?: PiMcpExposure;
+  piDirectMcpTools?: string[];
+}
+
 export interface DiscoverAcpProvidersOptions {
   extraBinDirs?: string[];
   appDataDir?: string;
   geminiDir?: string;
+  piAgentDir?: string;
+  piMcpExposure?: PiMcpExposure;
+  piDirectMcpTools?: string[];
   additionalReadDirs?: string[];
   acpPermissionPolicy?: AcpPermissionPolicy;
   customProviders?: Array<AcpServerLaunchConfig | ProfileProviderConfig>;
@@ -89,6 +103,35 @@ export function normalizeAdditionalReadDirs(
 const DEFAULT_AGY_ENV_ALLOWLIST = ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT"];
 const DEFAULT_CODEX_ENV_ALLOWLIST = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME"];
 const DEFAULT_CLAUDE_ENV_ALLOWLIST = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR"];
+const DEFAULT_PI_ENV_ALLOWLIST = [
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENROUTER_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "XAI_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "OLLAMA_HOST",
+  "PI_CODING_AGENT_DIR",
+  "PI_SKIP_VERSION_CHECK",
+];
+
+const LAUNCHERS_MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Resolves the bundled or workspace `nous-pi-acp` entrypoint when installed alongside Nous.
+ */
+export function resolveBundledPiAcpBinary(): string | null {
+  const workspaceCli = resolve(LAUNCHERS_MODULE_DIR, "..", "..", "provider-pi-acp", "dist", "cli.js");
+  if (existsSync(workspaceCli)) {
+    return workspaceCli;
+  }
+  return resolveNpmPackageBin("@nous/provider-pi-acp", "nous-pi-acp");
+}
 
 function isWindowsAbsolutePath(p: string): boolean {
   return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith("\\\\");
@@ -287,6 +330,62 @@ export function buildClaudeAcpLaunchConfig(
   };
 }
 
+/**
+ * Builds an ACP launch config for Nous's first-party embedded Pi 1.12 SDK server (`nous-pi-acp`).
+ *
+ * Security invariant ([BE-P0-2]): NEVER bakes `--bypass-permissions` into shared `args`.
+ * It is stored strictly in `cliBypassArgs` and ONLY enabled inside an isolated non-`L0` `bypass` pool.
+ */
+export function buildPiAcpLaunchConfig(
+  opts: PiAcpLauncherOptions = {},
+): AcpServerLaunchConfig {
+  const rawBin = opts.executable ?? "nous-pi-acp";
+  const resolved = resolveDirectExecutable(rawBin);
+  const piAgentDir = resolve(
+    opts.piAgentDir ??
+      opts.extraEnv?.PI_CODING_AGENT_DIR ??
+      join(homedir(), ".nous", "providers", "pi"),
+  );
+  const rawArgs: string[] = [
+    ...resolved.argsPrefix,
+    "--agent-dir",
+    piAgentDir,
+    "--mcp-exposure",
+    opts.piMcpExposure ?? "deferred",
+  ];
+  const directTools = (opts.piDirectMcpTools ?? []).map((t) => t.trim()).filter(Boolean);
+  if (directTools.length > 0) {
+    rawArgs.push("--mcp-direct-tools", [...new Set(directTools)].join(","));
+  }
+  if (opts.extraArgs?.length) {
+    rawArgs.push(...opts.extraArgs);
+  }
+  const { cleanArgs: args, extractedBypassArgs } = stripCliBypassFlags(rawArgs);
+  const cliBypassArgs =
+    extractedBypassArgs.length > 0 ? extractedBypassArgs : ["--bypass-permissions"];
+
+  return {
+    id: opts.id ?? "pi-acp",
+    command: resolved.command,
+    args,
+    allowlistEnvKeys: opts.allowlistEnvKeys ?? DEFAULT_PI_ENV_ALLOWLIST,
+    extraEnv: {
+      PI_SKIP_VERSION_CHECK: "1",
+      PI_CODING_AGENT_DIR: piAgentDir,
+      ...(opts.extraEnv ?? {}),
+    },
+    sandboxAllowWriteDirs: [piAgentDir],
+    ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
+    cliBypassArgs,
+    initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
+    ...(opts.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
+    idleTimeoutMs: opts.idleTimeoutMs,
+  };
+}
+
 function normalizeCustomProvider(
   cfg: AcpServerLaunchConfig | ProfileProviderConfig,
   fallbackPolicy?: AcpPermissionPolicy,
@@ -294,19 +393,21 @@ function normalizeCustomProvider(
   const resolved = resolveDirectExecutable(cfg.command);
   const rawArgs = [...resolved.argsPrefix, ...(cfg.args ?? [])];
 
-  const maybeAgy = cfg as ProfileProviderConfig;
-  const effectivePolicy = maybeAgy.acpPermissionPolicy ?? fallbackPolicy;
+  const maybeProfile = cfg as ProfileProviderConfig;
+  const effectivePolicy = maybeProfile.acpPermissionPolicy ?? fallbackPolicy;
   const sandboxAllowWriteDirs: string[] = [
     ...((cfg as AcpServerLaunchConfig).sandboxAllowWriteDirs ?? []),
   ];
-  if (maybeAgy.appDataDir && !rawArgs.includes("--app-data-dir")) {
-    const relAppData = normalizeAgyAppDataDir(maybeAgy.appDataDir, {
-      baseDir: maybeAgy.geminiDir ? resolve(maybeAgy.geminiDir) : homedir(),
+  const extraEnv: Record<string, string> = { ...(cfg.extraEnv ?? {}) };
+
+  if (maybeProfile.appDataDir && !rawArgs.includes("--app-data-dir")) {
+    const relAppData = normalizeAgyAppDataDir(maybeProfile.appDataDir, {
+      baseDir: maybeProfile.geminiDir ? resolve(maybeProfile.geminiDir) : homedir(),
     });
     rawArgs.push("--app-data-dir", relAppData);
   }
-  if (maybeAgy.geminiDir) {
-    const absGemini = resolve(maybeAgy.geminiDir);
+  if (maybeProfile.geminiDir) {
+    const absGemini = resolve(maybeProfile.geminiDir);
     if (!rawArgs.includes("--gemini-dir")) {
       rawArgs.push("--gemini-dir", absGemini);
     }
@@ -315,10 +416,47 @@ function normalizeCustomProvider(
     }
   }
   const cmdBase = (cfg.command.split(/[\\/]/).pop() ?? "").toLowerCase();
+  const isPiProvider =
+    cfg.id === "pi-acp" ||
+    cmdBase === "nous-pi-acp" ||
+    cmdBase === "nous-pi-acp.cmd" ||
+    cmdBase === "nous-pi-acp.exe";
+  if (maybeProfile.piAgentDir) {
+    const absPiDir = resolve(maybeProfile.piAgentDir);
+    if (!rawArgs.includes("--agent-dir") && !rawArgs.some((a) => a.startsWith("--agent-dir="))) {
+      rawArgs.push("--agent-dir", absPiDir);
+    }
+    if (!sandboxAllowWriteDirs.includes(absPiDir)) {
+      sandboxAllowWriteDirs.push(absPiDir);
+    }
+    if (!extraEnv.PI_CODING_AGENT_DIR) {
+      extraEnv.PI_CODING_AGENT_DIR = absPiDir;
+    }
+  }
+  if (isPiProvider) {
+    if (!extraEnv.PI_SKIP_VERSION_CHECK) {
+      extraEnv.PI_SKIP_VERSION_CHECK = "1";
+    }
+    if (
+      maybeProfile.piMcpExposure &&
+      !rawArgs.includes("--mcp-exposure") &&
+      !rawArgs.some((a) => a.startsWith("--mcp-exposure="))
+    ) {
+      rawArgs.push("--mcp-exposure", maybeProfile.piMcpExposure);
+    }
+    const directTools = (maybeProfile.piDirectMcpTools ?? []).map((t) => t.trim()).filter(Boolean);
+    if (
+      directTools.length > 0 &&
+      !rawArgs.includes("--mcp-direct-tools") &&
+      !rawArgs.some((a) => a.startsWith("--mcp-direct-tools="))
+    ) {
+      rawArgs.push("--mcp-direct-tools", [...new Set(directTools)].join(","));
+    }
+  }
   const isAgyProvider =
     cfg.id === "agy-acp" || cmdBase === "agy" || cmdBase === "agy.exe" || cmdBase === "agy.cmd";
   const additionalReadDirs = normalizeAdditionalReadDirs(
-    maybeAgy.additionalReadDirs ?? (cfg as AcpServerLaunchConfig).additionalReadDirs,
+    maybeProfile.additionalReadDirs ?? (cfg as AcpServerLaunchConfig).additionalReadDirs,
   );
   if (isAgyProvider && additionalReadDirs.length > 0) {
     const existingAddDirs = new Set<string>();
@@ -344,7 +482,11 @@ function normalizeCustomProvider(
   const mergedCliBypass = mergeCliBypassArgs(
     existingCliBypass,
     extractedBypassArgs,
-    isAgyProvider ? ["--dangerously-skip-permissions"] : undefined,
+    isAgyProvider
+      ? ["--dangerously-skip-permissions"]
+      : isPiProvider
+        ? ["--bypass-permissions"]
+        : undefined,
   );
 
   return {
@@ -352,7 +494,7 @@ function normalizeCustomProvider(
     command: resolved.command,
     args,
     allowlistEnvKeys: cfg.allowlistEnvKeys,
-    extraEnv: cfg.extraEnv,
+    ...(Object.keys(extraEnv).length > 0 ? { extraEnv } : {}),
     ...(sandboxAllowWriteDirs.length > 0 ? { sandboxAllowWriteDirs } : {}),
     ...(additionalReadDirs.length > 0 ? { additionalReadDirs } : {}),
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
@@ -367,7 +509,7 @@ function normalizeCustomProvider(
 }
 
 /**
- * Discovers locally installed standard ACP providers (`agy-acp`, `codex-acp`, `claude-acp`)
+ * Discovers locally installed standard ACP providers (`agy-acp`, `codex-acp`, `claude-acp`, `pi-acp`)
  * and merges them with explicit profile/custom providers (custom providers override by `id`).
  */
 export function discoverInstalledAcpProviders(
@@ -409,6 +551,22 @@ export function discoverInstalledAcpProviders(
       "claude-acp",
       buildClaudeAcpLaunchConfig({
         executable: claudeBin,
+        acpPermissionPolicy: opts.acpPermissionPolicy,
+      }),
+    );
+  }
+
+  const piBin =
+    lookup("nous-pi-acp", opts.extraBinDirs) ??
+    (!opts.lookupExecutable ? resolveBundledPiAcpBinary() : null);
+  if (piBin) {
+    byId.set(
+      "pi-acp",
+      buildPiAcpLaunchConfig({
+        executable: piBin,
+        piAgentDir: opts.piAgentDir,
+        piMcpExposure: opts.piMcpExposure,
+        piDirectMcpTools: opts.piDirectMcpTools,
         acpPermissionPolicy: opts.acpPermissionPolicy,
       }),
     );

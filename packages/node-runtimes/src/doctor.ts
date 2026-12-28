@@ -157,7 +157,10 @@ async function probeVersion(bin: string, args: string[] = ["--version"]): Promis
       {
         timeout: 6000,
         shell: false,
-        env: sanitizeSubprocessEnv(process.env, { AGENT_BROWSER_NO_VERSION_CHECK: "1" }),
+        env: sanitizeSubprocessEnv(process.env, {
+          AGENT_BROWSER_NO_VERSION_CHECK: "1",
+          PI_SKIP_VERSION_CHECK: "1",
+        }),
       },
     );
     return (stdout.trim() || stderr.trim()).split(/\r?\n/)[0] ?? null;
@@ -377,17 +380,22 @@ export async function runDoctor(opts: {
     opts.desktopCuaHelperPath !== undefined
       ? opts.desktopCuaHelperPath
       : resolveDesktopCuaHelperBinary({ extraBinDirs: searchDirs });
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const workspacePiCli = resolve(moduleDir, "..", "..", "provider-pi-acp", "dist", "cli.js");
   const acpSpecs = [
-    ["agy-acp", "agy", null],
-    ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp"],
-    ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp"],
+    ["agy-acp", "agy", null, false],
+    ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp", false],
+    ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp", false],
+    ["pi-acp", "nous-pi-acp", "@nous/provider-pi-acp", true],
   ] as const;
-  const acpBins = acpSpecs.map(([label, binName, pkgKey]) => ({
+  const acpBins = acpSpecs.map(([label, binName, pkgKey, isOptionalPi]) => ({
     label,
     pkgKey,
+    isOptionalPi,
     found:
       findExecutableOnPath(binName, searchDirs) ??
-      (pkgKey ? resolveNpmPackageBin(pkgKey, binName) : null),
+      (pkgKey ? resolveNpmPackageBin(pkgKey, binName) : null) ??
+      (isOptionalPi && existsSync(workspacePiCli) ? workspacePiCli : null),
   }));
 
   // Probe all independent binary versions and stateless Desktop CUA probe in parallel
@@ -491,7 +499,9 @@ export async function runDoctor(opts: {
       path: item.found,
       note: drifted
         ? `Version drift: detected "${detected}", expected "${expected}".`
-        : undefined,
+        : !item.found && item.isOptionalPi
+          ? "Optional built-in Pi (ACP) provider not installed"
+          : undefined,
     });
   });
 

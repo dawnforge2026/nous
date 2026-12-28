@@ -6,4 +6,5 @@ export * from "./acp-fork.js";
 export * from "./generation-timer.js";
 export * from "./acp-adapter.js";
 export * from "./subagent-transcript.js";
+export * from "./pi-models.js";
 export * from "./launchers.js";

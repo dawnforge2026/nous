@@ -3401,4 +3401,77 @@ describe("@nous/protocol schemas", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("validates pi-acp ProfileProviderConfig fields, NodeCapabilities.providerModels, StepUsageEvent.costUsd, and piAgentDir physical isolation", () => {
+    const parsedProv = ProfileProviderConfigSchema.parse({
+      id: "pi-acp",
+      command: "nous-pi-acp",
+      piAgentDir: "/tmp/nous-work/providers/pi",
+      piMcpExposure: "codemode",
+      piDirectMcpTools: ["nous_ask_decision", "nous_browser_request_takeover"],
+    });
+    expect(parsedProv.piMcpExposure).toBe("codemode");
+    expect(parsedProv.piDirectMcpTools).toEqual(["nous_ask_decision", "nous_browser_request_takeover"]);
+
+    expect(
+      ProfileProviderConfigSchema.safeParse({
+        id: "pi-acp",
+        command: "nous-pi-acp",
+        piMcpExposure: "invalid-mode",
+      }).success,
+    ).toBe(false);
+
+    const caps = NodeCapabilitiesSchema.parse({
+      acpProviders: ["pi-acp"],
+      providerModels: {
+        "pi-acp": [
+          {
+            id: "gw/model-1",
+            label: "Model 1 (gw)",
+            contextWindowTokens: 128_000,
+            apiKey: "should-be-stripped",
+            baseUrl: "https://should-be-stripped.invalid",
+          },
+        ],
+      },
+    });
+    expect(caps.providerModels?.["pi-acp"]).toEqual([
+      { id: "gw/model-1", label: "Model 1 (gw)", contextWindowTokens: 128_000 },
+    ]);
+    expect(JSON.stringify(caps)).not.toContain("should-be-stripped");
+
+    const stepEvt = CanonicalTurnEventSchema.parse({
+      type: "step_usage",
+      inputTokens: 1500,
+      cachedTokens: 600,
+      uncachedInputTokens: 900,
+      outputTokens: 120,
+      currentContextTokens: 1500,
+      costUsd: 0.0042,
+    });
+    expect(stepEvt.type === "step_usage" && stepEvt.costUsd).toBe(0.0042);
+
+    const work = buildDefaultProfileConfig("work", { baseDir: "/tmp/nous-pi-iso-test" });
+    const home = buildDefaultProfileConfig("home", { baseDir: "/tmp/nous-pi-iso-test" });
+    expect(assertProfilesPhysicallyIsolated([work, home]).isolated).toBe(true);
+
+    const sharedPiDir = "/tmp/shared-pi-dir";
+    const workShared = NousProfileConfigSchema.parse({
+      ...work,
+      node: {
+        ...work.node,
+        providers: [{ id: "pi-acp", command: "nous-pi-acp", piAgentDir: sharedPiDir }],
+      },
+    });
+    const homeShared = NousProfileConfigSchema.parse({
+      ...home,
+      node: {
+        ...home.node,
+        providers: [{ id: "pi-acp", command: "nous-pi-acp", piAgentDir: sharedPiDir }],
+      },
+    });
+    const report = assertProfilesPhysicallyIsolated([workShared, homeShared]);
+    expect(report.isolated).toBe(false);
+    expect(report.violations.some((v) => v.includes("overlapping piAgentDir"))).toBe(true);
+  });
 });

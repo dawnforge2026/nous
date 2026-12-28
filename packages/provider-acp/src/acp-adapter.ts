@@ -141,6 +141,8 @@ export interface AcpUsageMetrics {
   generationMs?: number;
   /** Time to first token in ms (prompt dispatch to first thinking_delta or text_delta). */
   ttftMs?: number;
+  /** Optional provider-reported or catalog-estimated USD cost for this step/turn. */
+  costUsd?: number;
 }
 
 export interface AcpTurnResult {
@@ -270,6 +272,8 @@ interface WarmProcessEntry {
   supportsSessionLoadMethod: boolean;
   supportsSessionForkMethod: boolean;
   supportsImagePrompt: boolean;
+  supportsMetaSteeringRequest: boolean;
+  supportsSessionSteerNotification: boolean;
   stderrBuf: string;
   knownSessions: Set<string>;
   sessionHubMcpUrls: Map<string, string>;
@@ -367,6 +371,7 @@ const SINGLE_CLI_BYPASS_FLAGS = [
   "--dangerously-skip-permissions",
   "--allow-dangerously-skip-permissions",
   "--dangerously-bypass-approvals-and-sandbox",
+  "--bypass-permissions",
   "--yolo",
   "--full-auto",
 ] as const;
@@ -679,6 +684,17 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
   const thoughtRaw = readNum(u, ["thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"]) ?? 0;
   const totalRaw = readNum(u, ["totalTokens", "total_tokens"]);
   const explicitPeakRaw = readNum(u, EXPLICIT_PEAK_CONTEXT_KEYS);
+  const directCostUsd = readNum(u, ["costUsd", "cost_usd"]);
+  const costObj =
+    u.cost && typeof u.cost === "object" && !Array.isArray(u.cost)
+      ? (u.cost as Record<string, unknown>)
+      : null;
+  const nestedCostUsd =
+    costObj &&
+    (costObj.currency === undefined || String(costObj.currency).toUpperCase() === "USD")
+      ? readNum(costObj, ["amount", "total", "usd"])
+      : null;
+  const costUsdRaw = directCostUsd ?? nestedCostUsd;
 
   if (inputRaw === null && outputRaw === null) return null;
 
@@ -726,6 +742,7 @@ export function normalizeAcpUsage(raw: unknown, providerId?: string): AcpUsageMe
     cachedTokens: cachedRead,
     outputTokens: output,
     ...(explicitPeakRaw !== null ? { peakContextTokens: Math.max(0, Math.trunc(explicitPeakRaw)) } : {}),
+    ...(costUsdRaw !== null && costUsdRaw >= 0 ? { costUsd: costUsdRaw } : {}),
   };
 }
 
@@ -759,11 +776,13 @@ function parseUsageUpdateNotification(
   if (!baseUsage) {
     return { usage: null, explicitPeakContext };
   }
+  const mergedCostUsd = baseUsage.costUsd ?? directUsage?.costUsd ?? metaUsage?.costUsd;
   return {
-    usage:
-      explicitPeakContext !== null
-        ? { ...baseUsage, peakContextTokens: explicitPeakContext }
-        : baseUsage,
+    usage: {
+      ...baseUsage,
+      ...(explicitPeakContext !== null ? { peakContextTokens: explicitPeakContext } : {}),
+      ...(mergedCostUsd !== undefined ? { costUsd: mergedCostUsd } : {}),
+    },
     explicitPeakContext,
   };
 }
@@ -774,6 +793,8 @@ function sumUsageMetrics(updates: readonly AcpUsageMetrics[]): AcpUsageMetrics {
   let cachedTokens = 0;
   let outputTokens = 0;
   let hasUncached = false;
+  let costUsd = 0;
+  let hasCostUsd = false;
   for (const u of updates) {
     inputTokens += u.inputTokens;
     cachedTokens += u.cachedTokens;
@@ -784,12 +805,17 @@ function sumUsageMetrics(updates: readonly AcpUsageMetrics[]): AcpUsageMetrics {
     } else {
       uncachedInputTokens += Math.max(0, u.inputTokens - u.cachedTokens);
     }
+    if (typeof u.costUsd === "number" && Number.isFinite(u.costUsd) && u.costUsd >= 0) {
+      hasCostUsd = true;
+      costUsd += u.costUsd;
+    }
   }
   return {
     inputTokens,
     ...(hasUncached ? { uncachedInputTokens } : {}),
     cachedTokens,
     outputTokens,
+    ...(hasCostUsd ? { costUsd } : {}),
   };
 }
 
@@ -888,6 +914,8 @@ export function mergeTurnUsageRounds(
   let outputTokens = 0;
   let hasUncached = false;
   let peakContextTokens: number | undefined;
+  let costUsd = 0;
+  let hasCostUsd = false;
 
   for (const r of rounds) {
     inputTokens += r.inputTokens;
@@ -905,6 +933,10 @@ export function mergeTurnUsageRounds(
           ? r.peakContextTokens
           : Math.max(peakContextTokens, r.peakContextTokens);
     }
+    if (typeof r.costUsd === "number" && Number.isFinite(r.costUsd) && r.costUsd >= 0) {
+      hasCostUsd = true;
+      costUsd += r.costUsd;
+    }
   }
 
   return {
@@ -915,6 +947,7 @@ export function mergeTurnUsageRounds(
     ...(peakContextTokens !== undefined
       ? { peakContextTokens: Math.max(0, Math.trunc(peakContextTokens)) }
       : {}),
+    ...(hasCostUsd ? { costUsd } : {}),
   };
 }
 
@@ -1024,6 +1057,20 @@ export function resolveTurnUsageMetrics(opts: {
     peakContextTokens = Math.max(uncachedEstimate, perStepFloor);
   }
 
+  const summedUpdateCost = usageUpdates.reduce(
+    (acc, u) => (typeof u.costUsd === "number" && Number.isFinite(u.costUsd) ? acc + u.costUsd : acc),
+    0,
+  );
+  const hasUpdateCost = usageUpdates.some(
+    (u) => typeof u.costUsd === "number" && Number.isFinite(u.costUsd),
+  );
+  const resolvedCostUsd =
+    totals.costUsd !== undefined
+      ? totals.costUsd
+      : hasUpdateCost
+        ? summedUpdateCost
+        : undefined;
+
   return {
     inputTokens: totals.inputTokens,
     ...(totals.uncachedInputTokens !== undefined
@@ -1032,6 +1079,7 @@ export function resolveTurnUsageMetrics(opts: {
     cachedTokens: totals.cachedTokens,
     outputTokens: totals.outputTokens,
     peakContextTokens: Math.max(0, Math.trunc(peakContextTokens)),
+    ...(resolvedCostUsd !== undefined ? { costUsd: resolvedCostUsd } : {}),
   };
 }
 
@@ -2531,6 +2579,7 @@ export function buildLiveStepUsageEvent(opts: {
     ? (priorRoundUsage.uncachedInputTokens ?? Math.max(0, priorRoundUsage.inputTokens - priorRoundUsage.cachedTokens))
     : 0;
   const priorOut = priorRoundUsage ? priorRoundUsage.outputTokens : 0;
+  const priorCost = priorRoundUsage?.costUsd ?? 0;
 
   const roundInput = Math.max(0, Math.trunc(totals.inputTokens));
   const roundCached = Math.max(0, Math.trunc(totals.cachedTokens));
@@ -2539,6 +2588,10 @@ export function buildLiveStepUsageEvent(opts: {
     Math.trunc(totals.uncachedInputTokens ?? Math.max(0, roundInput - roundCached)),
   );
   const roundOutput = Math.max(0, Math.trunc(totals.outputTokens));
+  const totalCostUsd =
+    totals.costUsd !== undefined || priorRoundUsage?.costUsd !== undefined
+      ? Math.max(0, priorCost + (totals.costUsd ?? 0))
+      : undefined;
 
   return {
     type: "step_usage",
@@ -2547,6 +2600,7 @@ export function buildLiveStepUsageEvent(opts: {
     uncachedInputTokens: priorUncached + roundUncached,
     outputTokens: priorOut + roundOutput,
     currentContextTokens: Math.max(0, Math.trunc(currentContextTokens)),
+    ...(totalCostUsd !== undefined ? { costUsd: totalCostUsd } : {}),
     stepIndex: Math.max(0, Math.trunc(stepIndex)),
   };
 }
@@ -2556,10 +2610,20 @@ function extractPromptResponseUsage(
   providerId?: string,
 ): AcpUsageMetrics | null {
   const asAny = promptRes as Record<string, unknown>;
-  const direct = normalizeAcpUsage(asAny.usage, providerId);
-  if (direct) return direct;
   const meta = asAny._meta as Record<string, unknown> | undefined;
-  return normalizeAcpUsage(meta?.usage ?? meta, providerId);
+  const metaCostUsd = meta ? readNum(meta, ["costUsd", "cost_usd"]) : null;
+  const direct = normalizeAcpUsage(asAny.usage, providerId);
+  if (direct) {
+    if (direct.costUsd === undefined && metaCostUsd !== null && metaCostUsd >= 0) {
+      return { ...direct, costUsd: metaCostUsd };
+    }
+    return direct;
+  }
+  const fromMeta = normalizeAcpUsage(meta?.usage ?? meta, providerId);
+  if (fromMeta && fromMeta.costUsd === undefined && metaCostUsd !== null && metaCostUsd >= 0) {
+    return { ...fromMeta, costUsd: metaCostUsd };
+  }
+  return fromMeta;
 }
 
 function extractTurnUsage(
@@ -2978,8 +3042,11 @@ export class AcpProviderAdapter {
 
   /**
    * Steers an in-flight ACP turn identified by `runId`.
-   * Uses native ACP `session/steer` notification when advertised, otherwise queues
-   * an immediate same-turn follow-up prompt so no steering instruction is lost.
+   * - Agents advertising `_meta.steering.supported` (ACP PR #1261) receive a `_session/steering`
+   *   JSON-RPC Request and must confirm acceptance; rejections or errors surface `delivered: false`
+   *   without falsely emitting `steer_consumed`.
+   * - Agents advertising `sessionCapabilities.steer` receive a `session/steer` Notification.
+   * - Agents without native steering queue an immediate same-turn follow-up prompt (`prompt_followup`).
    */
   public async steer(
     runId: string,
@@ -2990,12 +3057,48 @@ export class AcpProviderAdapter {
     if (!active || !active.entry.alive) {
       return { delivered: false, mode: "not_running" };
     }
-    if (active.entry.capabilities.supportsSteer) {
-      await active.entry.conn.agent.notify("session/steer", {
-        sessionId: active.sessionId,
-        prompt: [{ type: "text", text }],
-        text,
-      });
+    const steerParams = {
+      sessionId: active.sessionId,
+      prompt: [{ type: "text", text }],
+      text,
+    };
+    if (active.entry.supportsMetaSteeringRequest) {
+      try {
+        const resp = (await active.entry.conn.agent.request(
+          "_session/steering",
+          steerParams,
+        )) as Record<string, unknown> | null | undefined;
+        if (
+          resp &&
+          typeof resp === "object" &&
+          (resp.accepted === false || resp.delivered === false || resp.ok === false)
+        ) {
+          return { delivered: false, mode: "native_steer" };
+        }
+        active.turn.onEvent({
+          type: "steer_consumed",
+          ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+          mode: "native_steer",
+          consumedAt: Date.now(),
+        });
+        return { delivered: true, mode: "native_steer" };
+      } catch (err) {
+        const errCode = (err as { code?: unknown } | undefined)?.code;
+        if (errCode === -32601 && active.entry.supportsSessionSteerNotification) {
+          await active.entry.conn.agent.notify("session/steer", steerParams);
+          active.turn.onEvent({
+            type: "steer_consumed",
+            ...(opts?.steerId ? { steerId: opts.steerId } : {}),
+            mode: "native_steer",
+            consumedAt: Date.now(),
+          });
+          return { delivered: true, mode: "native_steer" };
+        }
+        return { delivered: false, mode: "native_steer" };
+      }
+    }
+    if (active.entry.supportsSessionSteerNotification) {
+      await active.entry.conn.agent.notify("session/steer", steerParams);
       active.turn.onEvent({
         type: "steer_consumed",
         ...(opts?.steerId ? { steerId: opts.steerId } : {}),
@@ -4134,6 +4237,8 @@ export class AcpProviderAdapter {
       supportsSessionLoadMethod: false,
       supportsSessionForkMethod: false,
       supportsImagePrompt: false,
+      supportsMetaSteeringRequest: false,
+      supportsSessionSteerNotification: false,
       stderrBuf: "",
       knownSessions: new Set(),
       sessionHubMcpUrls: new Map(),
@@ -5316,6 +5421,8 @@ export class AcpProviderAdapter {
       });
 
       const caps = init.agentCapabilities as Record<string, unknown> | undefined;
+      const meta = (init as Record<string, unknown>)._meta as Record<string, unknown> | undefined;
+      const steeringMeta = meta?.steering as { supported?: boolean } | undefined;
       const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
       const promptCaps = caps?.promptCapabilities as Record<string, unknown> | undefined;
       entry.capabilities = extractHonestCapabilities(init);
@@ -5324,6 +5431,8 @@ export class AcpProviderAdapter {
       entry.supportsSessionLoadMethod = Boolean(caps?.loadSession);
       entry.supportsSessionForkMethod = Boolean(sessCaps?.fork);
       entry.supportsImagePrompt = Boolean(promptCaps?.image);
+      entry.supportsMetaSteeringRequest = Boolean(steeringMeta?.supported);
+      entry.supportsSessionSteerNotification = Boolean(sessCaps?.steer);
 
       initialized = true;
       this.pool.set(poolKey, entry);

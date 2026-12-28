@@ -18,6 +18,11 @@
       "license": "Apache-2.0",
       "role": "Anthropic Claude Agent SDK ACP server"
     },
+    "@earendil-works/pi-coding-agent": {
+      "version": "1.12.0",
+      "license": "MIT",
+      "role": "Embedded Pi 1.12 SDK backing the first-party optional nous-pi-acp server"
+    },
     "agent-browser": {
       "version": "0.45.1",
       "license": "Apache-2.0",

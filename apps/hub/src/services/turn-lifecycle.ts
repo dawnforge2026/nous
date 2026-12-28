@@ -712,6 +712,13 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         availableOnNodes: [],
       },
       {
+        id: "pi-acp",
+        label: "Pi (ACP)",
+        defaultModel: "default",
+        models: [],
+        availableOnNodes: [],
+      },
+      {
         id: "opencode",
         label: "OpenCode (ACP)",
         defaultModel: "claude-sonnet-4-6",
@@ -746,6 +753,36 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         const entry = ensureEntry(providerId);
         if (!entry.availableOnNodes.includes(node.id)) {
           entry.availableOnNodes.push(node.id);
+        }
+      }
+      if (node.status === "online" && node.capabilities.providerModels) {
+        for (const [providerId, discoveredModels] of Object.entries(
+          node.capabilities.providerModels,
+        )) {
+          const entry = ensureEntry(providerId);
+          for (const modelOpt of discoveredModels) {
+            const existingIdx = entry.models.findIndex((m) => m.id === modelOpt.id);
+            if (existingIdx === -1) {
+              entry.models.push({
+                id: modelOpt.id,
+                label: modelOpt.label,
+                ...(modelOpt.contextWindowTokens !== undefined
+                  ? { contextWindowTokens: modelOpt.contextWindowTokens }
+                  : {}),
+              });
+            } else if (
+              entry.models[existingIdx]!.contextWindowTokens === undefined &&
+              modelOpt.contextWindowTokens !== undefined
+            ) {
+              entry.models[existingIdx] = {
+                ...entry.models[existingIdx]!,
+                contextWindowTokens: modelOpt.contextWindowTokens,
+              };
+            }
+          }
+          if (entry.defaultModel === "default" && entry.models.length > 0) {
+            entry.defaultModel = entry.models[0]!.id;
+          }
         }
       }
     }

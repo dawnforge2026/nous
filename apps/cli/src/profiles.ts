@@ -247,7 +247,7 @@ export function buildConfiguredChannelAdapters(
 
 /**
  * Resolves ACP providers for `nous node start` and `nous all-in-one` by combining
- * locally discovered standard ACP binaries (`agy-acp`, `codex-acp`, `claude-acp`)
+ * locally discovered standard ACP binaries (`agy-acp`, `codex-acp`, `claude-acp`, `pi-acp`)
  * with profile-declared custom providers.
  */
 export function resolveNodeProviders(
@@ -266,6 +266,7 @@ export function resolveNodeProviders(
     extraBinDirs: opts.extraBinDirs,
     appDataDir: profile ? `nous-${profile.profile}-agy` : undefined,
     geminiDir: profile ? join(profile.paths.rootDir, "providers", "gemini") : undefined,
+    piAgentDir: profile ? join(profile.paths.rootDir, "providers", "pi") : undefined,
     acpPermissionPolicy: profile?.node.acpPermissionPolicy,
     customProviders: custom,
     lookupExecutable: opts.lookupExecutable,
@@ -313,6 +314,7 @@ export function initProfile(opts: {
     cfg.paths.browserProfilesDir,
     dirname(cfg.paths.credentialsFile),
     cfg.paths.logsDir,
+    join(cfg.paths.rootDir, "providers", "pi"),
     ...cfg.node.allowedRoots,
   ]) {
     mkdirSync(dir, { recursive: true });

@@ -24,6 +24,8 @@ export const StepUsageEventSchema = z.object({
   outputTokens: z.number().int().nonnegative(),
   /** Single-call context window occupancy for the latest model step. */
   currentContextTokens: z.number().int().nonnegative(),
+  /** Optional provider-reported or catalog-estimated USD cost for the step/turn. */
+  costUsd: z.number().nonnegative().optional(),
   turnIndex: z.number().int().nonnegative().optional(),
   stepIndex: z.number().int().nonnegative().optional(),
 });

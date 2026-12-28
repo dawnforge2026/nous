@@ -54,8 +54,17 @@ export type OsSandboxKind = z.infer<typeof OsSandboxKindSchema>;
 export const CowStrategySchema = z.enum(["apfs", "reflink", "none"]);
 export type CowStrategy = z.infer<typeof CowStrategySchema>;
 
+export const ProviderModelOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  contextWindowTokens: z.number().int().positive().optional(),
+});
+export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
+
 export const NodeCapabilitiesSchema = z.object({
   acpProviders: z.array(z.string()).default([]),
+  /** Optional sanitized model metadata discovered per provider (id/label/contextWindowTokens only — zero secrets/URLs). */
+  providerModels: z.record(z.string(), z.array(ProviderModelOptionSchema)).optional(),
   herdrCore: z.boolean().default(false),
   agentBrowser: z.boolean().default(false),
   chromiumAvailable: z.boolean().optional(),
@@ -849,13 +858,6 @@ export const GitRepoCandidateSchema = z.object({
   defaultBranch: z.string().min(1),
 });
 export type GitRepoCandidate = z.infer<typeof GitRepoCandidateSchema>;
-
-export const ProviderModelOptionSchema = z.object({
-  id: z.string().min(1),
-  label: z.string().min(1),
-  contextWindowTokens: z.number().int().positive().optional(),
-});
-export type ProviderModelOption = z.infer<typeof ProviderModelOptionSchema>;
 
 export const ProviderCatalogEntrySchema = z.object({
   id: z.string().min(1),

@@ -77,7 +77,7 @@ export function CreateBotDialog({
     const listed = selectedNode?.capabilities.acpProviders ?? [];
     if (listed.length > 0) return listed;
     if (catalog.length > 0) return catalog.map((c) => c.id);
-    return ["claude-acp", "codex-acp", "agy-acp"];
+    return ["claude-acp", "codex-acp", "agy-acp", "pi-acp"];
   }, [selectedNode, catalog]);
 
   const activeCatalogEntry = useMemo(
@@ -120,9 +120,28 @@ export function CreateBotDialog({
       const nextProv = nodeProviders[0] ?? "claude-acp";
       setProvider(nextProv);
       const entry = catalog.find((c) => c.id === nextProv);
-      setModel(entry?.defaultModel || FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv] || "claude-sonnet-4-5");
+      const catalogDefault =
+        entry?.defaultModel && entry.defaultModel !== "default"
+          ? entry.defaultModel
+          : entry?.models[0]?.id;
+      setModel(
+        catalogDefault ||
+          FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv] ||
+          (nextProv === "pi-acp" ? "" : "claude-sonnet-4-5"),
+      );
+      return;
     }
-  }, [open, nodeProviders, provider, catalog]);
+    if (!model || model === "default") {
+      const entry = catalog.find((c) => c.id === provider);
+      const catalogDefault =
+        entry?.defaultModel && entry.defaultModel !== "default"
+          ? entry.defaultModel
+          : entry?.models[0]?.id;
+      if (catalogDefault) {
+        setModel(catalogDefault);
+      }
+    }
+  }, [open, nodeProviders, provider, model, catalog]);
 
   const suggestedHomeDir = useMemo(() => {
     const root = selectedNode?.allowedRoots?.[0];
@@ -136,10 +155,16 @@ export function CreateBotDialog({
   function handleProviderChange(nextProv: string) {
     setProvider(nextProv);
     const entry = catalog.find((c) => c.id === nextProv);
-    if (entry?.defaultModel) {
-      setModel(entry.defaultModel);
+    const catalogDefault =
+      entry?.defaultModel && entry.defaultModel !== "default"
+        ? entry.defaultModel
+        : entry?.models[0]?.id;
+    if (catalogDefault) {
+      setModel(catalogDefault);
     } else if (FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv]) {
       setModel(FALLBACK_DEFAULT_MODEL_BY_PROVIDER[nextProv]!);
+    } else {
+      setModel("");
     }
   }
 
@@ -152,9 +177,11 @@ export function CreateBotDialog({
     const resolvedProvider = provider.trim() || nodeProviders[0] || "claude-acp";
     const resolvedModel =
       model.trim() ||
-      activeCatalogEntry?.defaultModel ||
+      (activeCatalogEntry?.defaultModel && activeCatalogEntry.defaultModel !== "default"
+        ? activeCatalogEntry.defaultModel
+        : activeCatalogEntry?.models[0]?.id) ||
       FALLBACK_DEFAULT_MODEL_BY_PROVIDER[resolvedProvider] ||
-      "claude-sonnet-4-5";
+      "default";
     const resolvedHomeDir = homeDir.trim() || selectedNode?.allowedRoots?.[0] || suggestedHomeDir;
 
     setSubmitting(true);
@@ -238,6 +265,7 @@ export function CreateBotDialog({
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Provider</label>
                 <select
                   className="ui-select mono"
+                  data-testid="create-bot-provider-select"
                   value={provider}
                   onChange={(e) => handleProviderChange(e.target.value)}
                 >
@@ -256,10 +284,16 @@ export function CreateBotDialog({
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认 Model</label>
                 <input
                   className="ui-input mono"
+                  data-testid="create-bot-model-input"
                   list="create-bot-model-suggestions"
                   value={model}
                   onChange={(e) => setModel(e.target.value)}
-                  placeholder={activeCatalogEntry?.defaultModel || "选择或输入模型 ID"}
+                  placeholder={
+                    (activeCatalogEntry?.defaultModel && activeCatalogEntry.defaultModel !== "default"
+                      ? activeCatalogEntry.defaultModel
+                      : activeCatalogEntry?.models[0]?.id) ||
+                    (provider === "pi-acp" ? "provider/model-id (from models.json)" : "选择或输入模型 ID")
+                  }
                 />
                 {activeCatalogEntry && activeCatalogEntry.models.length > 0 && (
                   <datalist id="create-bot-model-suggestions">

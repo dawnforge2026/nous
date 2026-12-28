@@ -86,6 +86,7 @@ await acp
         },
         sessionCapabilities: {
           resume: {},
+          ...(process.env.MOCK_STEER_MODE === "notification" ? { steer: {} } : {}),
           ...(nativeSystemPrompt ? { systemPrompt: {} } : {}),
         } as acp.SessionCapabilities,
       },
@@ -94,7 +95,9 @@ await acp
         version: "0.4.2",
       },
       _meta: {
-        steering: { supported: true },
+        ...(process.env.MOCK_STEER_MODE === "notification"
+          ? {}
+          : { steering: { supported: true } }),
         ...(omitInitConfigCap || modelOnlyConfig ? {} : { supportsConfigOptions: true }),
       },
     };
@@ -184,6 +187,35 @@ await acp
       configOptions: buildConfigOptions(s.model, s.effort),
     };
   })
+  .onRequest(
+    "_session/steering",
+    (raw) => raw as { sessionId?: string; text?: string; prompt?: Array<{ type?: string; text?: string }> },
+    async (ctx) => {
+      if (process.env.MOCK_STEER_MODE === "reject_error") {
+        throw acp.RequestError.internalError({}, "steering rejected by mock agent");
+      }
+      if (process.env.MOCK_STEER_MODE === "reject") {
+        return { accepted: false, delivered: false, reason: "mock_rejected" };
+      }
+      const sid = ctx.params.sessionId;
+      if (!sid) return { accepted: false, delivered: false };
+      const s = sessions.get(sid);
+      if (!s) return { accepted: false, delivered: false };
+      const steerText =
+        ctx.params.text ??
+        ctx.params.prompt
+          ?.filter((b) => b.type === "text" && typeof b.text === "string")
+          .map((b) => b.text!)
+          .join("\n") ??
+        "";
+      if (steerText) {
+        s.steers.push(steerText);
+        s.onSteer?.(steerText);
+        return { accepted: true, delivered: true, transport: "request" };
+      }
+      return { accepted: false, delivered: false };
+    },
+  )
   .onNotification(
     "session/steer",
     (raw) => raw as { sessionId?: string; text?: string; prompt?: Array<{ type?: string; text?: string }> },
