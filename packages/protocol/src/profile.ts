@@ -52,6 +52,8 @@ export const ProfileProviderConfigSchema = z.object({
   allowlistEnvKeys: z.array(z.string()).default([]),
   extraEnv: z.record(z.string(), z.string()).default({}),
   initializeTimeoutMs: z.number().int().positive().optional(),
+  setupRpcTimeoutMs: z.number().int().positive().optional(),
+  setupRpcColdStartRetries: z.number().int().min(0).max(2).optional(),
   idleTimeoutMs: z.number().int().positive().optional(),
   /** Optional isolated data directories (used by agy-acp launcher). */
   appDataDir: z.string().min(1).optional(),

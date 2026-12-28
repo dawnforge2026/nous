@@ -176,6 +176,66 @@ describe("@nous/provider-acp", () => {
       customProviders: [{ id: "custom-acp", command: process.execPath, args: ["-v"] }],
     });
     expect(discovered.map((p) => p.id)).toEqual(["agy-acp", "codex-acp", "custom-acp"]);
+
+    // Setup RPC timeout & cold-start retry propagation across all builders + normalizeCustomProvider
+    expect(agy.setupRpcTimeoutMs).toBeUndefined();
+    expect(agy.setupRpcColdStartRetries).toBeUndefined();
+    expect(codex.setupRpcTimeoutMs).toBeUndefined();
+    expect(codex.setupRpcColdStartRetries).toBeUndefined();
+    expect(claude.setupRpcTimeoutMs).toBeUndefined();
+    expect(claude.setupRpcColdStartRetries).toBeUndefined();
+
+    const agyTuned = buildAgyAcpLaunchConfig({
+      executable: "/usr/local/bin/agy",
+      setupRpcTimeoutMs: 90_000,
+      setupRpcColdStartRetries: 2,
+    });
+    expect(agyTuned.setupRpcTimeoutMs).toBe(90_000);
+    expect(agyTuned.setupRpcColdStartRetries).toBe(2);
+
+    const codexTuned = buildCodexAcpLaunchConfig({
+      executable: "/usr/local/bin/codex-acp",
+      setupRpcTimeoutMs: 60_000,
+      setupRpcColdStartRetries: 0,
+    });
+    expect(codexTuned.setupRpcTimeoutMs).toBe(60_000);
+    expect(codexTuned.setupRpcColdStartRetries).toBe(0);
+
+    const claudeTuned = buildClaudeAcpLaunchConfig({
+      executable: "/usr/local/bin/claude-agent-acp",
+      setupRpcTimeoutMs: 45_000,
+      setupRpcColdStartRetries: 1,
+    });
+    expect(claudeTuned.setupRpcTimeoutMs).toBe(45_000);
+    expect(claudeTuned.setupRpcColdStartRetries).toBe(1);
+
+    const customDiscovered = discoverInstalledAcpProviders({
+      lookupExecutable: () => null,
+      customProviders: [
+        {
+          id: "profile-tuned-acp",
+          command: process.execPath,
+          args: ["-v"],
+          allowlistEnvKeys: [],
+          extraEnv: {},
+          setupRpcTimeoutMs: 75_000,
+          setupRpcColdStartRetries: 0,
+        },
+        {
+          id: "profile-default-acp",
+          command: process.execPath,
+          args: ["-v"],
+          allowlistEnvKeys: [],
+          extraEnv: {},
+        },
+      ],
+    });
+    const tunedCustom = customDiscovered.find((p) => p.id === "profile-tuned-acp");
+    expect(tunedCustom?.setupRpcTimeoutMs).toBe(75_000);
+    expect(tunedCustom?.setupRpcColdStartRetries).toBe(0);
+    const defaultCustom = customDiscovered.find((p) => p.id === "profile-default-acp");
+    expect(defaultCustom?.setupRpcTimeoutMs).toBeUndefined();
+    expect(defaultCustom?.setupRpcColdStartRetries).toBeUndefined();
   });
 
   it("drives a real stdio ACP turn with streaming events, L2 synchronous approve/reject, and abort cancel", async () => {

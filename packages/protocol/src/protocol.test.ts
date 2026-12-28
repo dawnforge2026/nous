@@ -139,6 +139,7 @@ import {
   PlanEntrySchema,
   PlanEntryStatusSchema,
   PolicyConfigSchema,
+  ProfileProviderConfigSchema,
   ProjectSessionCreateInputSchema,
   ProviderCapabilitiesSchema,
   RepoListFilesResultSchema,
@@ -3309,5 +3310,59 @@ describe("@nous/protocol schemas", () => {
       ],
     });
     expect(diag.malformedInvariantGuards).toHaveLength(1);
+  });
+
+  it("validates ProfileProviderConfigSchema setupRpcTimeoutMs and setupRpcColdStartRetries bounds", () => {
+    const base = {
+      id: "agy-acp",
+      command: "/usr/local/bin/agy",
+    };
+
+    // Omitted optional fields stay undefined
+    const defaults = ProfileProviderConfigSchema.parse(base);
+    expect(defaults.setupRpcTimeoutMs).toBeUndefined();
+    expect(defaults.setupRpcColdStartRetries).toBeUndefined();
+
+    // Valid values across boundary range
+    expect(
+      ProfileProviderConfigSchema.parse({
+        ...base,
+        setupRpcTimeoutMs: 1,
+        setupRpcColdStartRetries: 0,
+      }),
+    ).toMatchObject({
+      setupRpcTimeoutMs: 1,
+      setupRpcColdStartRetries: 0,
+    });
+    expect(
+      ProfileProviderConfigSchema.parse({
+        ...base,
+        setupRpcTimeoutMs: 90_000,
+        setupRpcColdStartRetries: 2,
+      }),
+    ).toMatchObject({
+      setupRpcTimeoutMs: 90_000,
+      setupRpcColdStartRetries: 2,
+    });
+
+    // Invalid setupRpcTimeoutMs rejected (0, negative, float, non-number)
+    for (const badTimeout of [0, -1, -5000, 1.5, "30000"]) {
+      expect(
+        ProfileProviderConfigSchema.safeParse({
+          ...base,
+          setupRpcTimeoutMs: badTimeout,
+        }).success,
+      ).toBe(false);
+    }
+
+    // Invalid setupRpcColdStartRetries rejected (<0, >2, float, non-number)
+    for (const badRetries of [-1, 3, 10, 0.5, "1"]) {
+      expect(
+        ProfileProviderConfigSchema.safeParse({
+          ...base,
+          setupRpcColdStartRetries: badRetries,
+        }).success,
+      ).toBe(false);
+    }
   });
 });

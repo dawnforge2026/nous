@@ -79,6 +79,8 @@ export interface AcpServerLaunchConfig {
   initializeTimeoutMs?: number;
   /** Per-RPC timeout for setup calls (`session/new`, `session/resume`, `session/load`, `session/setConfigOption`), default 30s. */
   setupRpcTimeoutMs?: number;
+  /** Bounded retry count for transient cold-start setup RPC timeouts before any prompt is sent (default 1, clamped 0..2). */
+  setupRpcColdStartRetries?: number;
   /** Resettable inactivity watchdog timeout during `session/prompt` (default 300_000 ms; paused while L2 approvals are pending; <=0 disables). */
   turnInactivityTimeoutMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
@@ -2780,6 +2782,8 @@ async function buildPromptContentBlocks(
  * - Live mid-turn `steer(runId, text)` (native `session/steer` or queued prompt follow-up).
  */
 const DEFAULT_SETUP_RPC_TIMEOUT_MS = 30_000;
+const DEFAULT_SETUP_RPC_COLD_START_RETRIES = 1;
+const MAX_SETUP_RPC_COLD_START_RETRIES = 2;
 const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 300_000;
 
 class AcpSetupTimeoutError extends Error {
@@ -2793,6 +2797,7 @@ class AcpSetupTimeoutError extends Error {
 export class AcpProviderAdapter {
   private readonly initTimeoutMs: number;
   private readonly setupRpcTimeoutMs: number;
+  private readonly setupRpcColdStartRetries: number;
   private readonly turnInactivityTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
@@ -2814,6 +2819,11 @@ export class AcpProviderAdapter {
   constructor(private readonly config: AcpServerLaunchConfig) {
     this.initTimeoutMs = config.initializeTimeoutMs ?? 35_000;
     this.setupRpcTimeoutMs = config.setupRpcTimeoutMs ?? DEFAULT_SETUP_RPC_TIMEOUT_MS;
+    const rawColdStartRetries = config.setupRpcColdStartRetries;
+    this.setupRpcColdStartRetries =
+      typeof rawColdStartRetries === "number" && Number.isFinite(rawColdStartRetries)
+        ? Math.max(0, Math.min(MAX_SETUP_RPC_COLD_START_RETRIES, Math.trunc(rawColdStartRetries)))
+        : DEFAULT_SETUP_RPC_COLD_START_RETRIES;
     this.turnInactivityTimeoutMs =
       config.turnInactivityTimeoutMs ?? DEFAULT_TURN_INACTIVITY_TIMEOUT_MS;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 300_000;
@@ -3083,92 +3093,177 @@ export class AcpProviderAdapter {
       opts.additionalReadDirs,
       { ignoreMissingReadDirs: true },
     );
-    let entry: WarmProcessEntry;
-    try {
-      entry = await this.acquireWarmProcess(poolKey, opts, spawnArgs);
-    } catch (err) {
-      if (err instanceof AcpTurnError) throw err;
-      const classified = classifyProviderError(err, {
-        aborted: opts.signal?.aborted,
-        provider: this.config.id,
-      });
-      throw new AcpTurnError(err, classified, 0);
-    }
-    if (opts.signal?.aborted) {
-      return {
-        stopReason: "cancelled",
-        finalText: "",
-        sessionId: opts.nativeSessionRef ?? "",
-        capabilities: entry.capabilities,
-        pid: entry.pid,
-        resumed: false,
-      };
-    }
-    entry.inFlightCount++;
-    entry.lastUsedAt = Date.now();
-    if (entry.idleTimer) {
-      clearTimeout(entry.idleTimer);
-      entry.idleTimer = null;
-    }
-
     const runId = opts.runId ?? `run_${randomUUID().slice(0, 12)}`;
+    const mcpServers = toAcpMcpServers(opts.mcpServers);
+    const maxSetupRetries = this.setupRpcColdStartRetries;
+
+    let entry: WarmProcessEntry | null = null;
     let sessionId = "";
+    let resumed = false;
     let turnFailedTransport = false;
 
+    const armIdleTimerIfUnused = (target: WarmProcessEntry) => {
+      if (target.inFlightCount === 0 && !target.idleTimer && target.alive && !target.draining) {
+        target.idleTimer = setTimeout(() => {
+          if (target.inFlightCount === 0) {
+            void this.evictProcess(poolKey, target);
+          }
+        }, this.idleTimeoutMs);
+        target.idleTimer.unref?.();
+      }
+    };
+
     try {
-      const mcpServers = toAcpMcpServers(opts.mcpServers);
-      const mcpAttachStartedAt = Date.now();
-      const {
-        sessionId: resolvedSessionId,
-        resumed,
-        attachedMcpInThisProcess,
-      } = await this.resolveOrCreateSession(entry, opts, mcpServers);
-      sessionId = resolvedSessionId;
+      // Phase 1: Acquire worker and complete setup RPCs (`resolveOrCreateSession`, MCP readiness,
+      // `applySessionConfigOptions`) with bounded cold-start retries on `AcpSetupTimeoutError`
+      // strictly before any prompt or tool call is sent (`mutatingToolCalls === 0`).
+      for (let attempt = 0; ; attempt++) {
+        if (opts.signal?.aborted) {
+          return {
+            stopReason: "cancelled",
+            finalText: "",
+            sessionId: opts.nativeSessionRef ?? "",
+            capabilities: { ...DEFAULT_CAPABILITIES },
+            resumed: false,
+          };
+        }
 
-      if (opts.signal?.aborted) {
-        return {
-          stopReason: "cancelled",
-          finalText: "",
-          sessionId,
-          capabilities: entry.capabilities,
-          pid: entry.pid,
-          resumed,
-        };
+        let acquired: WarmProcessEntry;
+        try {
+          acquired = await this.acquireWarmProcess(poolKey, opts, spawnArgs);
+        } catch (err) {
+          if (err instanceof AcpTurnError) throw err;
+          const classified = classifyProviderError(err, {
+            aborted: opts.signal?.aborted,
+            provider: this.config.id,
+          });
+          throw new AcpTurnError(err, classified, 0);
+        }
+
+        if (opts.signal?.aborted) {
+          armIdleTimerIfUnused(acquired);
+          return {
+            stopReason: "cancelled",
+            finalText: "",
+            sessionId: opts.nativeSessionRef ?? "",
+            capabilities: acquired.capabilities,
+            pid: acquired.pid,
+            resumed: false,
+          };
+        }
+
+        acquired.inFlightCount++;
+        acquired.lastUsedAt = Date.now();
+        if (acquired.idleTimer) {
+          clearTimeout(acquired.idleTimer);
+          acquired.idleTimer = null;
+        }
+        entry = acquired;
+        sessionId = "";
+        resumed = false;
+
+        try {
+          const mcpAttachStartedAt = Date.now();
+          const resolved = await this.resolveOrCreateSession(entry, opts, mcpServers);
+          sessionId = resolved.sessionId;
+          resumed = resolved.resumed;
+
+          if (opts.signal?.aborted) {
+            return {
+              stopReason: "cancelled",
+              finalText: "",
+              sessionId,
+              capabilities: entry.capabilities,
+              pid: entry.pid,
+              resumed,
+            };
+          }
+
+          // Wait briefly for async HTTP MCP tools/list readiness whenever MCP servers were newly attached
+          // in this ACP process (`session/new`, `session/resume`, or `session/load`, skipping warm hits).
+          if (
+            resolved.attachedMcpInThisProcess &&
+            entry.capabilities.supportsMcpOverAcp &&
+            opts.mcpServers?.length
+          ) {
+            await waitForHubMcpToolsReady(opts.mcpServers, {
+              signal: opts.signal,
+              sinceMs: mcpAttachStartedAt,
+            });
+          }
+
+          if (opts.signal?.aborted) {
+            return {
+              stopReason: "cancelled",
+              finalText: "",
+              sessionId,
+              capabilities: entry.capabilities,
+              pid: entry.pid,
+              resumed,
+            };
+          }
+
+          // Apply model & effort config options if requested and changed
+          await this.applySessionConfigOptions(
+            entry,
+            sessionId,
+            opts.model,
+            opts.effort,
+            opts.signal,
+          );
+
+          if (opts.signal?.aborted) {
+            return {
+              stopReason: "cancelled",
+              finalText: "",
+              sessionId,
+              capabilities: entry.capabilities,
+              pid: entry.pid,
+              resumed,
+            };
+          }
+
+          break;
+        } catch (err) {
+          if (err instanceof AcpSetupTimeoutError && opts.signal?.aborted) {
+            turnFailedTransport = true;
+            return {
+              stopReason: "cancelled",
+              finalText: "",
+              sessionId,
+              capabilities: entry.capabilities,
+              pid: entry.pid,
+              resumed: false,
+            };
+          }
+          const canRetryColdStartSetup =
+            err instanceof AcpSetupTimeoutError &&
+            !opts.signal?.aborted &&
+            attempt < maxSetupRetries;
+          if (!canRetryColdStartSetup) {
+            throw err;
+          }
+
+          // Safely release the timed-out worker before acquiring a fresh one (never evicting while
+          // concurrent sibling turns are still in flight on it). Clearing `entry` guarantees the
+          // outer `finally` never double-releases this worker.
+          const timedOutEntry = entry;
+          entry = null;
+          await this.releaseTimedOutSetupEntry(poolKey, timedOutEntry);
+
+          if (opts.signal?.aborted) {
+            return {
+              stopReason: "cancelled",
+              finalText: "",
+              sessionId: opts.nativeSessionRef ?? "",
+              capabilities: timedOutEntry.capabilities,
+              resumed: false,
+            };
+          }
+        }
       }
 
-      // Wait briefly for async HTTP MCP tools/list readiness whenever MCP servers were newly attached
-      // in this ACP process (`session/new`, `session/resume`, or `session/load`, skipping warm hits).
-      if (attachedMcpInThisProcess && entry.capabilities.supportsMcpOverAcp && opts.mcpServers?.length) {
-        await waitForHubMcpToolsReady(opts.mcpServers, {
-          signal: opts.signal,
-          sinceMs: mcpAttachStartedAt,
-        });
-      }
-
-      if (opts.signal?.aborted) {
-        return {
-          stopReason: "cancelled",
-          finalText: "",
-          sessionId,
-          capabilities: entry.capabilities,
-          pid: entry.pid,
-          resumed,
-        };
-      }
-
-      // Apply model & effort config options if requested and changed
-      await this.applySessionConfigOptions(entry, sessionId, opts.model, opts.effort, opts.signal);
-
-      if (opts.signal?.aborted) {
-        return {
-          stopReason: "cancelled",
-          finalText: "",
-          sessionId,
-          capabilities: entry.capabilities,
-          pid: entry.pid,
-          resumed,
-        };
-      }
+      const activeEntry = entry!;
 
       // Prepare prompt text:
       // - On a fresh session lacking native systemPrompt support, prepend `<system_instructions>` once.
@@ -3183,10 +3278,10 @@ export class AcpProviderAdapter {
       if (
         opts.systemPrompt?.trim() &&
         !resumed &&
-        !entry.systemPromptAppliedSessions.has(sessionId)
+        !activeEntry.systemPromptAppliedSessions.has(sessionId)
       ) {
         effectivePrompt = `<system_instructions>\n${opts.systemPrompt.trim()}\n</system_instructions>\n\n${promptWithEphemeral}`;
-        entry.systemPromptAppliedSessions.add(sessionId);
+        activeEntry.systemPromptAppliedSessions.add(sessionId);
       } else if (resumed && opts.nativeSessionRef && opts.systemContextUpdate?.trim()) {
         effectivePrompt = `[SYSTEM_CONTEXT_UPDATE]\n${opts.systemContextUpdate.trim()}\n[/SYSTEM_CONTEXT_UPDATE]\n\n${promptWithEphemeral}`;
       }
@@ -3224,8 +3319,8 @@ export class AcpProviderAdapter {
         pendingApprovalCount: 0,
       };
 
-      entry.activeTurnsBySession.set(sessionId, turnCtx);
-      this.activeRuns.set(runId, { entry, sessionId, turn: turnCtx });
+      activeEntry.activeTurnsBySession.set(sessionId, turnCtx);
+      this.activeRuns.set(runId, { entry: activeEntry, sessionId, turn: turnCtx });
 
       let cancelGraceTimer: NodeJS.Timeout | null = null;
       let cancelForceReject: ((err: Error) => void) | null = null;
@@ -3266,7 +3361,7 @@ export class AcpProviderAdapter {
           }
           inactivityTimedOut = true;
           turnFailedTransport = true;
-          void entry.conn.agent
+          void activeEntry.conn.agent
             .notify(acp.methods.agent.session.cancel, { sessionId })
             .catch(() => undefined);
           const openTimers = [...turnCtx.openClientScheduleTimers.values()];
@@ -3293,7 +3388,7 @@ export class AcpProviderAdapter {
           }
           const timeoutErr = new Error(timeoutMsg);
           const classified = classifyProviderError(timeoutErr, {
-            stderr: entry.stderrBuf,
+            stderr: activeEntry.stderrBuf,
             provider: this.config.id,
           });
           inactivityReject?.(
@@ -3325,7 +3420,7 @@ export class AcpProviderAdapter {
       const onAbort = () => {
         clearInactivityTimer();
         stopSubagentTranscriptPoller(turnCtx);
-        void entry.conn.agent
+        void activeEntry.conn.agent
           .notify(acp.methods.agent.session.cancel, { sessionId })
           .catch(() => undefined);
         if (!cancelGraceTimer) {
@@ -3348,11 +3443,11 @@ export class AcpProviderAdapter {
         const promptBlocks = await buildPromptContentBlocks(
           effectivePrompt,
           opts.artifacts,
-          entry.supportsImagePrompt,
+          activeEntry.supportsImagePrompt,
         );
         const roundUsages: AcpUsageMetrics[] = [];
         armInactivityTimer();
-        const firstPromptReq = entry.conn.agent.request(acp.methods.agent.session.prompt, {
+        const firstPromptReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
           sessionId,
           prompt: promptBlocks,
         });
@@ -3390,7 +3485,7 @@ export class AcpProviderAdapter {
             consumedAt: Date.now(),
           });
           armInactivityTimer();
-          const steerPromptReq = entry.conn.agent.request(acp.methods.agent.session.prompt, {
+          const steerPromptReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
             sessionId,
             prompt: [{ type: "text", text: nextSteer.text }],
           });
@@ -3484,8 +3579,8 @@ export class AcpProviderAdapter {
           stopReason: promptRes.stopReason,
           finalText,
           sessionId,
-          capabilities: entry.capabilities,
-          pid: entry.pid,
+          capabilities: activeEntry.capabilities,
+          pid: activeEntry.pid,
           resumed,
           usage,
           mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
@@ -3498,8 +3593,8 @@ export class AcpProviderAdapter {
             stopReason: "cancelled",
             finalText,
             sessionId,
-            capabilities: entry.capabilities,
-            pid: entry.pid,
+            capabilities: activeEntry.capabilities,
+            pid: activeEntry.pid,
             resumed,
             mutatingToolCalls: turnCtx.mutatingToolCallIds.size,
           };
@@ -3510,19 +3605,19 @@ export class AcpProviderAdapter {
             : new AcpTurnError(
                 err,
                 classifyProviderError(err, {
-                  stderr: entry.stderrBuf,
+                  stderr: activeEntry.stderrBuf,
                   aborted: opts.signal?.aborted,
-                  exitCode: entry.child.exitCode,
-                  signalCode: entry.child.signalCode,
+                  exitCode: activeEntry.child.exitCode,
+                  signalCode: activeEntry.child.signalCode,
                   provider: this.config.id,
                 }),
                 turnCtx.mutatingToolCallIds.size,
               );
         if (
-          !entry.alive ||
-          entry.conn.signal.aborted ||
-          entry.child.exitCode !== null ||
-          entry.child.signalCode !== null ||
+          !activeEntry.alive ||
+          activeEntry.conn.signal.aborted ||
+          activeEntry.child.exitCode !== null ||
+          activeEntry.child.signalCode !== null ||
           turnErr.classified.errorClass === "process_crash" ||
           turnErr.classified.errorClass === "provider_timeout"
         ) {
@@ -3534,7 +3629,7 @@ export class AcpProviderAdapter {
         stopSubagentTranscriptPoller(turnCtx);
         if (cancelGraceTimer) clearTimeout(cancelGraceTimer);
         opts.signal?.removeEventListener("abort", onAbort);
-        entry.activeTurnsBySession.delete(sessionId);
+        activeEntry.activeTurnsBySession.delete(sessionId);
         this.activeRuns.delete(runId);
       }
     } catch (err) {
@@ -3543,16 +3638,17 @@ export class AcpProviderAdapter {
           stopReason: "cancelled",
           finalText: "",
           sessionId,
-          capabilities: entry.capabilities,
-          pid: entry.pid,
+          capabilities: entry?.capabilities ?? { ...DEFAULT_CAPABILITIES },
+          ...(entry?.pid !== undefined ? { pid: entry.pid } : {}),
           resumed: false,
         };
       }
-      const transportDead =
-        !entry.alive ||
-        entry.conn.signal.aborted ||
-        entry.child.exitCode !== null ||
-        entry.child.signalCode !== null;
+      const transportDead = entry
+        ? !entry.alive ||
+          entry.conn.signal.aborted ||
+          entry.child.exitCode !== null ||
+          entry.child.signalCode !== null
+        : false;
       if (err instanceof AcpTurnError) {
         if (
           transportDead ||
@@ -3564,51 +3660,78 @@ export class AcpProviderAdapter {
         throw err;
       }
       const classified = classifyProviderError(err, {
-        stderr: entry.stderrBuf,
+        stderr: entry?.stderrBuf,
         aborted: opts.signal?.aborted,
-        exitCode: entry.child.exitCode,
-        signalCode: entry.child.signalCode,
+        exitCode: entry?.child.exitCode,
+        signalCode: entry?.child.signalCode,
         provider: this.config.id,
       });
+      const effectiveClassified =
+        err instanceof AcpSetupTimeoutError && !opts.signal?.aborted
+          ? {
+              ...classified,
+              errorClass: "provider_timeout" as const,
+              retryableForFailover: true,
+            }
+          : classified;
       if (
         transportDead ||
         err instanceof AcpSetupTimeoutError ||
-        classified.errorClass === "process_crash" ||
-        classified.errorClass === "provider_timeout"
+        effectiveClassified.errorClass === "process_crash" ||
+        effectiveClassified.errorClass === "provider_timeout"
       ) {
         turnFailedTransport = true;
       }
-      throw new AcpTurnError(err, classified, 0);
+      throw new AcpTurnError(err, effectiveClassified, 0);
     } finally {
-      entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
-      entry.lastUsedAt = Date.now();
-      const processDead =
-        !entry.alive ||
-        entry.conn.signal.aborted ||
-        entry.child.exitCode !== null ||
-        entry.child.signalCode !== null;
+      if (entry) {
+        const heldEntry = entry;
+        heldEntry.inFlightCount = Math.max(0, heldEntry.inFlightCount - 1);
+        heldEntry.lastUsedAt = Date.now();
+        const processDead =
+          !heldEntry.alive ||
+          heldEntry.conn.signal.aborted ||
+          heldEntry.child.exitCode !== null ||
+          heldEntry.child.signalCode !== null;
 
-      if (processDead) {
-        await this.evictProcess(poolKey, entry);
-      } else if (turnFailedTransport || entry.draining) {
-        // Detach from pool so new turns spawn a clean process, but NEVER kill the child
-        // while sibling concurrent sessions are still running on this warm process.
-        entry.draining = true;
-        if (this.pool.get(poolKey) === entry) {
-          this.pool.delete(poolKey);
-        }
-        this.drainingEntries.add(entry);
-        if (entry.inFlightCount === 0) {
-          await this.evictProcess(poolKey, entry);
-        }
-      } else if (entry.inFlightCount === 0) {
-        entry.idleTimer = setTimeout(() => {
-          if (entry.inFlightCount === 0) {
-            void this.evictProcess(poolKey, entry);
+        if (processDead) {
+          await this.evictProcess(poolKey, heldEntry);
+        } else if (turnFailedTransport || heldEntry.draining) {
+          // Detach from pool so new turns spawn a clean process, but NEVER kill the child
+          // while sibling concurrent sessions are still running on this warm process.
+          heldEntry.draining = true;
+          if (this.pool.get(poolKey) === heldEntry) {
+            this.pool.delete(poolKey);
           }
-        }, this.idleTimeoutMs);
-        entry.idleTimer.unref?.();
+          this.drainingEntries.add(heldEntry);
+          if (heldEntry.inFlightCount === 0) {
+            await this.evictProcess(poolKey, heldEntry);
+          }
+        } else if (heldEntry.inFlightCount === 0) {
+          heldEntry.idleTimer = setTimeout(() => {
+            if (heldEntry.inFlightCount === 0) {
+              void this.evictProcess(poolKey, heldEntry);
+            }
+          }, this.idleTimeoutMs);
+          heldEntry.idleTimer.unref?.();
+        }
       }
+    }
+  }
+
+  private async releaseTimedOutSetupEntry(
+    poolKey: string,
+    entry: WarmProcessEntry,
+  ): Promise<void> {
+    entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
+    entry.lastUsedAt = Date.now();
+    entry.draining = true;
+    if (this.pool.get(poolKey) === entry) {
+      this.pool.delete(poolKey);
+    }
+    this.drainingEntries.add(entry);
+    if (entry.inFlightCount === 0) {
+      await this.evictProcess(poolKey, entry);
     }
   }
 
