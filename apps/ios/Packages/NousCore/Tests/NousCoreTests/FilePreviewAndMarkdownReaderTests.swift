@@ -276,6 +276,62 @@ final class FilePreviewAndMarkdownReaderTests: XCTestCase {
         }
     }
 
+    func testDecodesFractionalMtimeMsAndNumericFieldsFromNodeHub() throws {
+        // Real Node.js Hub responses emit fractional fs.statSync().mtimeMs values on Linux/macOS.
+        let realisticHubJson = """
+        {
+          "nodeId": "node-linux-01",
+          "path": "/workspace/nous/README.md",
+          "name": "README.md",
+          "ext": ".md",
+          "kind": "markdown",
+          "mimeType": "text/markdown",
+          "language": "markdown",
+          "size": 4096.0,
+          "mtimeMs": 1798458284414.8572,
+          "truncated": false,
+          "tooLarge": false,
+          "maxBytes": 262144.0,
+          "lineCount": 128.0,
+          "content": "# Nous\\n\\nHello world.",
+          "rawUrl": "/api/v1/sessions/s1/files/raw?path=%2Fworkspace%2Fnous%2FREADME.md"
+        }
+        """
+        let decoded = try JSONDecoder().decode(FilePreviewResponse.self, from: Data(realisticHubJson.utf8))
+        XCTAssertEqual(decoded.nodeId, "node-linux-01")
+        XCTAssertEqual(decoded.path, "/workspace/nous/README.md")
+        XCTAssertEqual(decoded.kind, .markdown)
+        XCTAssertEqual(decoded.mtimeMs, 1798458284415)
+        XCTAssertEqual(decoded.size, 4096)
+        XCTAssertEqual(decoded.maxBytes, 262144)
+        XCTAssertEqual(decoded.lineCount, 128)
+
+        let nullMtimeJson = """
+        {
+          "nodeId": "node-linux-01",
+          "path": "/workspace/nous/empty.txt",
+          "kind": "text",
+          "mtimeMs": null
+        }
+        """
+        let nullMtime = try JSONDecoder().decode(FilePreviewResponse.self, from: Data(nullMtimeJson.utf8))
+        XCTAssertNil(nullMtime.mtimeMs)
+        XCTAssertEqual(nullMtime.size, 0)
+        XCTAssertEqual(nullMtime.name, "empty.txt")
+
+        let floatTreeJson = """
+        {
+          "relPath": "docs",
+          "entries": [
+            { "name": "plan.md", "path": "docs/plan.md", "kind": "file", "size": 9520.4 }
+          ],
+          "truncated": false
+        }
+        """
+        let tree = try JSONDecoder().decode(WorkspaceTreeResponse.self, from: Data(floatTreeJson.utf8))
+        XCTAssertEqual(tree.entries.first?.size, 9520)
+    }
+
     func testDecodesWorkspaceTreeResponseAndErrorMapping() throws {
         let treeJson = """
         {
