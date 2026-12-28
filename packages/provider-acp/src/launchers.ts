@@ -28,6 +28,8 @@ export interface AgyAcpLauncherOptions {
   allowlistEnvKeys?: string[];
   extraEnv?: Record<string, string>;
   initializeTimeoutMs?: number;
+  setupRpcTimeoutMs?: number;
+  setupRpcColdStartRetries?: number;
   idleTimeoutMs?: number;
 }
 
@@ -39,6 +41,8 @@ export interface StandardAcpLauncherOptions {
   allowlistEnvKeys?: string[];
   extraEnv?: Record<string, string>;
   initializeTimeoutMs?: number;
+  setupRpcTimeoutMs?: number;
+  setupRpcColdStartRetries?: number;
   idleTimeoutMs?: number;
 }
 
@@ -210,6 +214,10 @@ export function buildAgyAcpLaunchConfig(opts: AgyAcpLauncherOptions = {}): AcpSe
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     cliBypassArgs,
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
+    ...(opts.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
 }
@@ -240,6 +248,10 @@ export function buildCodexAcpLaunchConfig(
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
+    ...(opts.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
 }
@@ -267,6 +279,10 @@ export function buildClaudeAcpLaunchConfig(
     ...(opts.acpPermissionPolicy ? { acpPermissionPolicy: opts.acpPermissionPolicy } : {}),
     ...(extractedBypassArgs.length > 0 ? { cliBypassArgs: extractedBypassArgs } : {}),
     initializeTimeoutMs: opts.initializeTimeoutMs ?? 35_000,
+    ...(opts.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: opts.setupRpcTimeoutMs } : {}),
+    ...(opts.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: opts.setupRpcColdStartRetries }
+      : {}),
     idleTimeoutMs: opts.idleTimeoutMs,
   };
 }
@@ -342,6 +358,10 @@ function normalizeCustomProvider(
     ...(effectivePolicy ? { acpPermissionPolicy: effectivePolicy } : {}),
     ...(mergedCliBypass.length > 0 ? { cliBypassArgs: mergedCliBypass } : {}),
     initializeTimeoutMs: cfg.initializeTimeoutMs,
+    ...(cfg.setupRpcTimeoutMs !== undefined ? { setupRpcTimeoutMs: cfg.setupRpcTimeoutMs } : {}),
+    ...(cfg.setupRpcColdStartRetries !== undefined
+      ? { setupRpcColdStartRetries: cfg.setupRpcColdStartRetries }
+      : {}),
     idleTimeoutMs: cfg.idleTimeoutMs,
   };
 }

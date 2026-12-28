@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,6 +10,211 @@ import {
   detectClientNativeScheduleToolCall,
   sanitizeAgentEnv,
 } from "./index.js";
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function createColdStartRetryMockScript(dir: string): {
+  scriptPath: string;
+  spawnLogPath: string;
+  releaseFlagPath: string;
+  readSpawnedPids: () => number[];
+} {
+  const scriptPath = join(dir, "mock-cold-start-retry-acp.mjs");
+  const spawnLogPath = join(dir, "spawns.log");
+  const releaseFlagPath = join(dir, "release-sibling.flag");
+  const script = `import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import readline from "node:readline";
+
+const spawnLogPath = process.env.MOCK_SPAWN_LOG;
+let spawnIndex = 1;
+if (spawnLogPath) {
+  appendFileSync(spawnLogPath, String(process.pid) + "\\n", "utf-8");
+  const lines = readFileSync(spawnLogPath, "utf-8").trim().split(/\\r?\\n/).filter(Boolean);
+  spawnIndex = lines.length;
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessCounter = 0;
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + "\\n");
+}
+
+function parseIntEnv(name, fallback = 0) {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+const hangNewUntilSpawn = parseIntEnv("MOCK_HANG_NEW_UNTIL_SPAWN", 0);
+const hangResumeUntilSpawn = parseIntEnv("MOCK_HANG_RESUME_UNTIL_SPAWN", 0);
+const hangConfigUntilSpawn = parseIntEnv("MOCK_HANG_CONFIG_UNTIL_SPAWN", 0);
+const hangSecondNewOnFirstSpawn = process.env.MOCK_HANG_SECOND_NEW_ON_FIRST_SPAWN === "1";
+const releaseFlag = process.env.MOCK_RELEASE_FLAG || "";
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: msg.params?.protocolVersion ?? 1,
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, configOptions: {} },
+          mcpCapabilities: { http: true },
+        },
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    sessCounter += 1;
+    if (hangNewUntilSpawn > 0 && spawnIndex <= hangNewUntilSpawn) {
+      return; // intentionally hang setup RPC
+    }
+    if (hangSecondNewOnFirstSpawn && spawnIndex === 1 && sessCounter >= 2) {
+      return; // hang concurrent sibling's session/new while turn 1 stays alive on spawn #1
+    }
+    const newSid = "sess_" + process.pid + "_" + sessCounter;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: newSid,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "default-model",
+            options: [
+              { value: "default-model", name: "Default" },
+              { value: "fast-model", name: "Fast" },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/resume") {
+    if (hangResumeUntilSpawn > 0 && spawnIndex <= hangResumeUntilSpawn) {
+      return; // intentionally hang session/resume
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: msg.params.sessionId },
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    if (hangConfigUntilSpawn > 0 && spawnIndex <= hangConfigUntilSpawn) {
+      return; // intentionally hang setConfigOption
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { configOptions: [] },
+    });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = (msg.params.prompt || []).map((b) => b.text || "").join(" ");
+
+    if (text.includes("WAIT_FOR_RELEASE_FLAG") && releaseFlag) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "sibling-started:" + process.pid + "|" },
+          },
+        },
+      });
+      const timer = setInterval(() => {
+        if (existsSync(releaseFlag)) {
+          clearInterval(timer);
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "sibling-done:" + process.pid },
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { stopReason: "end_turn" },
+          });
+        }
+      }, 20);
+      return;
+    }
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "ok:" + process.pid + ":spawn" + spawnIndex },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" },
+    });
+  }
+});
+`;
+  writeFileSync(scriptPath, script, "utf-8");
+  return {
+    scriptPath,
+    spawnLogPath,
+    releaseFlagPath,
+    readSpawnedPids: () => {
+      if (!existsSync(spawnLogPath)) return [];
+      return readFileSync(spawnLogPath, "utf-8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((s) => Number.parseInt(s, 10))
+        .filter((n) => Number.isFinite(n));
+    },
+  };
+}
 
 function createCustomMockAcpScript(dir: string): string {
   const scriptPath = join(dir, "mock-resilience-acp.mjs");
@@ -639,5 +844,335 @@ describe("provider-acp P0 env sanitization & resilience", () => {
     expect(resumedA.resumed).toBe(true);
     expect(resumedA.pid).not.toBe(turnA.pid);
     expect(JSON.parse(resumedA.finalText)).toEqual([mcpNameA]);
+  });
+
+  it("retries cold-start session/new timeout once on a fresh worker and completes with zero user error", async () => {
+    const dir = join(tmpdir(), `nous-acp-cold-retry-new-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-cold-retry-new",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_NEW_UNTIL_SPAWN: "1",
+      },
+      setupRpcTimeoutMs: 150,
+    });
+    adapters.push(adapter);
+
+    const events: CanonicalTurnEvent[] = [];
+    const res = await adapter.runTurn({
+      cwd: dir,
+      prompt: "hello cold start",
+      onEvent: (e) => events.push(e),
+    });
+
+    const pids = mock.readSpawnedPids();
+    expect(pids).toHaveLength(2);
+    expect(pids[0]).not.toBe(pids[1]);
+    expect(res.stopReason).toBe("end_turn");
+    expect(res.pid).toBe(pids[1]);
+    expect(res.finalText).toBe(`ok:${pids[1]}:spawn2`);
+    expect(events.some((e) => e.type === "done")).toBe(true);
+    // Timed-out attempt #1 worker is evicted (no zombie), fresh attempt #2 worker stays warm with clean accounting
+    expect(isPidAlive(pids[0]!)).toBe(false);
+    expect(adapter.warmProcessCount).toBe(1);
+    const internal = adapter as unknown as {
+      pool: Map<string, { inFlightCount: number; idleTimer: unknown; pid?: number }>;
+      drainingEntries: Set<unknown>;
+    };
+    expect(internal.drainingEntries.size).toBe(0);
+    const [warmEntry] = [...internal.pool.values()];
+    expect(warmEntry?.pid).toBe(pids[1]);
+    expect(warmEntry?.inFlightCount).toBe(0);
+    expect(warmEntry?.idleTimer).not.toBeNull();
+  });
+
+  it("retries cold-start session/resume timeout once on a fresh worker and preserves resumed session continuity", async () => {
+    const dir = join(tmpdir(), `nous-acp-cold-retry-resume-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-cold-retry-resume",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_RESUME_UNTIL_SPAWN: "1",
+      },
+      setupRpcTimeoutMs: 150,
+    });
+    adapters.push(adapter);
+
+    const res = await adapter.runTurn({
+      cwd: dir,
+      nativeSessionRef: "sess_cold_resume_42",
+      prompt: "continue after cold restart",
+      onEvent: () => undefined,
+    });
+
+    const pids = mock.readSpawnedPids();
+    expect(pids).toHaveLength(2);
+    expect(res.stopReason).toBe("end_turn");
+    expect(res.resumed).toBe(true);
+    expect(res.sessionId).toBe("sess_cold_resume_42");
+    expect(res.pid).toBe(pids[1]);
+    expect(res.finalText).toBe(`ok:${pids[1]}:spawn2`);
+    expect(isPidAlive(pids[0]!)).toBe(false);
+    expect(adapter.warmProcessCount).toBe(1);
+  });
+
+  it("retries cold-start session/setConfigOption timeout once on a fresh worker before sending prompt", async () => {
+    const dir = join(tmpdir(), `nous-acp-cold-retry-config-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-cold-retry-config",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_CONFIG_UNTIL_SPAWN: "1",
+      },
+      setupRpcTimeoutMs: 150,
+    });
+    adapters.push(adapter);
+
+    const res = await adapter.runTurn({
+      cwd: dir,
+      model: "fast-model",
+      prompt: "run with fast model",
+      onEvent: () => undefined,
+    });
+
+    const pids = mock.readSpawnedPids();
+    expect(pids).toHaveLength(2);
+    expect(res.stopReason).toBe("end_turn");
+    expect(res.pid).toBe(pids[1]);
+    expect(isPidAlive(pids[0]!)).toBe(false);
+    expect(adapter.warmProcessCount).toBe(1);
+  });
+
+  it("fails with provider_timeout and evicts all wedged workers with zero zombies when setup timeout persists across all retries", async () => {
+    const dir = join(tmpdir(), `nous-acp-persistent-setup-timeout-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-persistent-setup-timeout",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_NEW_UNTIL_SPAWN: "99",
+      },
+      setupRpcTimeoutMs: 120,
+      setupRpcColdStartRetries: 2,
+    });
+    adapters.push(adapter);
+
+    let caught: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "always hangs",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(AcpTurnError);
+    const turnErr = caught as AcpTurnError;
+    expect(turnErr.classified.errorClass).toBe("provider_timeout");
+    expect(turnErr.classified.retryableForFailover).toBe(true);
+    expect(turnErr.mutatingToolCalls).toBe(0);
+
+    const pids = mock.readSpawnedPids();
+    expect(pids).toHaveLength(3); // initial attempt + 2 bounded retries
+    for (const pid of pids) {
+      expect(isPidAlive(pid)).toBe(false);
+    }
+    expect(adapter.warmProcessCount).toBe(0);
+    const internal = adapter as unknown as { drainingEntries: Set<unknown> };
+    expect(internal.drainingEntries.size).toBe(0);
+  });
+
+  it("aborts immediately on AbortSignal during setup without spawning any retry worker", async () => {
+    const dir = join(tmpdir(), `nous-acp-setup-abort-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-setup-abort",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_NEW_UNTIL_SPAWN: "99",
+      },
+      setupRpcTimeoutMs: 5_000,
+      setupRpcColdStartRetries: 2,
+    });
+    adapters.push(adapter);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 120);
+
+    const startedAt = Date.now();
+    const res = await adapter.runTurn({
+      cwd: dir,
+      prompt: "abort while setting up",
+      signal: ac.signal,
+      onEvent: () => undefined,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(res.stopReason).toBe("cancelled");
+    expect(elapsedMs).toBeLessThan(2_500);
+    expect(mock.readSpawnedPids()).toHaveLength(1);
+    const internal = adapter as unknown as {
+      pool: Map<string, { inFlightCount: number }>;
+    };
+    for (const entry of internal.pool.values()) {
+      expect(entry.inFlightCount).toBe(0);
+    }
+  });
+
+  it("does not retry when setupRpcColdStartRetries is explicitly 0", async () => {
+    const dir = join(tmpdir(), `nous-acp-zero-retries-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-zero-retries",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_NEW_UNTIL_SPAWN: "1",
+      },
+      setupRpcTimeoutMs: 120,
+      setupRpcColdStartRetries: 0,
+    });
+    adapters.push(adapter);
+
+    let caught: unknown;
+    try {
+      await adapter.runTurn({
+        cwd: dir,
+        prompt: "no retry allowed",
+        onEvent: () => undefined,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(AcpTurnError);
+    const turnErr = caught as AcpTurnError;
+    expect(turnErr.classified.errorClass).toBe("provider_timeout");
+    expect(turnErr.classified.retryableForFailover).toBe(true);
+
+    const pids = mock.readSpawnedPids();
+    expect(pids).toHaveLength(1);
+    expect(isPidAlive(pids[0]!)).toBe(false);
+    expect(adapter.warmProcessCount).toBe(0);
+  });
+
+  it("preserves draining isolation so retry eviction never kills an active concurrent sibling turn", async () => {
+    const dir = join(tmpdir(), `nous-acp-sibling-drain-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    tempDirs.push(dir);
+    const mock = createColdStartRetryMockScript(dir);
+
+    const adapter = new AcpProviderAdapter({
+      id: "mock-sibling-drain",
+      command: process.execPath,
+      args: [mock.scriptPath],
+      extraEnv: {
+        MOCK_SPAWN_LOG: mock.spawnLogPath,
+        MOCK_HANG_SECOND_NEW_ON_FIRST_SPAWN: "1",
+        MOCK_RELEASE_FLAG: mock.releaseFlagPath,
+      },
+      setupRpcTimeoutMs: 150,
+      setupRpcColdStartRetries: 1,
+    });
+    adapters.push(adapter);
+
+    let resolveSiblingStarted!: () => void;
+    const siblingStarted = new Promise<void>((r) => {
+      resolveSiblingStarted = r;
+    });
+
+    // Turn 1 starts on worker #1 and stays actively in-flight in session/prompt
+    const turn1Promise = adapter.runTurn({
+      cwd: dir,
+      prompt: "WAIT_FOR_RELEASE_FLAG",
+      onEvent: (e) => {
+        if (e.type === "text_delta" && e.text.includes("sibling-started:")) {
+          resolveSiblingStarted();
+        }
+      },
+    });
+
+    await siblingStarted;
+    const pidsAfterTurn1Start = mock.readSpawnedPids();
+    expect(pidsAfterTurn1Start).toHaveLength(1);
+    const worker1Pid = pidsAfterTurn1Start[0]!;
+    expect(isPidAlive(worker1Pid)).toBe(true);
+
+    // Turn 2 shares worker #1 -> its session/new hangs -> detaches worker #1 as draining (WITHOUT killing it!)
+    // and retries cleanly on fresh worker #2
+    const turn2 = await adapter.runTurn({
+      cwd: dir,
+      prompt: "concurrent sibling turn 2",
+      onEvent: () => undefined,
+    });
+
+    const pidsAfterTurn2 = mock.readSpawnedPids();
+    expect(pidsAfterTurn2).toHaveLength(2);
+    const worker2Pid = pidsAfterTurn2[1]!;
+    expect(worker2Pid).not.toBe(worker1Pid);
+    expect(turn2.stopReason).toBe("end_turn");
+    expect(turn2.pid).toBe(worker2Pid);
+    expect(turn2.finalText).toBe(`ok:${worker2Pid}:spawn2`);
+
+    // Critical invariant: worker #1 MUST still be alive while Turn 1 is running!
+    expect(isPidAlive(worker1Pid)).toBe(true);
+    const internal = adapter as unknown as {
+      pool: Map<string, { inFlightCount: number; pid?: number; draining: boolean }>;
+      drainingEntries: Set<{ inFlightCount: number; pid?: number; draining: boolean }>;
+    };
+    expect(internal.drainingEntries.size).toBe(1);
+    const [drainingEntry] = [...internal.drainingEntries];
+    expect(drainingEntry?.pid).toBe(worker1Pid);
+    expect(drainingEntry?.draining).toBe(true);
+    expect(drainingEntry?.inFlightCount).toBe(1);
+    expect(adapter.warmProcessCount).toBe(1);
+
+    // Release Turn 1 -> completes cleanly on worker #1, then worker #1 is evicted once inFlightCount reaches 0
+    writeFileSync(mock.releaseFlagPath, "go", "utf-8");
+    const turn1 = await turn1Promise;
+    expect(turn1.stopReason).toBe("end_turn");
+    expect(turn1.pid).toBe(worker1Pid);
+    expect(turn1.finalText).toContain(`sibling-done:${worker1Pid}`);
+
+    expect(isPidAlive(worker1Pid)).toBe(false);
+    expect(internal.drainingEntries.size).toBe(0);
+    expect(adapter.warmProcessCount).toBe(1);
+    const [remainingWarm] = [...internal.pool.values()];
+    expect(remainingWarm?.pid).toBe(worker2Pid);
+    expect(remainingWarm?.inFlightCount).toBe(0);
   });
 });
