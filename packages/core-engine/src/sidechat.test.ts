@@ -1,0 +1,263 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { CoreDatabase, SCHEMA_VERSION } from "./database.js";
+import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
+import { CoreEventBus } from "./event-bus.js";
+import { CoreOrchestrator } from "./orchestrator.js";
+import { GuardrailError } from "./orchestrator/types.js";
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("CoreEngine Side Chat (v31 migration, unlisted semantics, permissions & isolation)", () => {
+  it("migrates a pre-v31 (v30) database transactionally, preserves data + sync triggers, and supports sidechat rows", () => {
+    const dir = createTempDir("nous-v31-mig-");
+    const dbPath = join(dir, "pre-v31.db");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta VALUES ('schema_version', '30');
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, platform TEXT NOT NULL, arch TEXT NOT NULL,
+        public_key TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'online',
+        capabilities TEXT NOT NULL DEFAULT '{}', allowed_roots TEXT NOT NULL DEFAULT '[]',
+        last_heartbeat INTEGER NOT NULL, cpu_load_pct REAL, memory_used_mb REAL,
+        agent_version TEXT, offline_dismissed_at INTEGER, meta_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE bots (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, default_node_id TEXT NOT NULL REFERENCES nodes(id),
+        default_provider TEXT NOT NULL, default_model TEXT NOT NULL, default_effort TEXT NOT NULL DEFAULT 'medium',
+        permission_policy TEXT NOT NULL DEFAULT 'L1', max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+        token_budget_per_root INTEGER NOT NULL DEFAULT 10000000, home_dir TEXT NOT NULL,
+        enabled_skills TEXT NOT NULL DEFAULT '[]', config_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, bot_id TEXT NOT NULL REFERENCES bots(id), node_id TEXT NOT NULL REFERENCES nodes(id),
+        parent_session_id TEXT, root_session_id TEXT NOT NULL,
+        edge_kind TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover', 'fork')),
+        logical_lane_id TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0,
+        entity_key TEXT, title TEXT, source TEXT, project_id TEXT, workstream_id TEXT, stage_tag TEXT,
+        context_mode TEXT NOT NULL DEFAULT 'standard', worktree_id TEXT, worktree_path TEXT, branch_name TEXT,
+        provider TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+        context_window_tokens INTEGER NOT NULL DEFAULT 200000, last_turn_input_tokens INTEGER NOT NULL DEFAULT 0,
+        last_turn_context_tokens INTEGER, peak_context_tokens INTEGER NOT NULL DEFAULT 0,
+        native_session_ref TEXT, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'idle',
+        turn_count INTEGER NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0,
+        total_input_tokens INTEGER NOT NULL DEFAULT 0, total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+        total_output_tokens INTEGER NOT NULL DEFAULT 0, continuity_brief TEXT, rolled_over_to TEXT,
+        latest_plan_json TEXT, effective_tool_groups_json TEXT, forked_from_session_id TEXT, forked_at_turn INTEGER,
+        archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
+        first_user_preview TEXT, last_message_preview TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE sync_changelog (
+        sync_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        entity_type TEXT NOT NULL CHECK(entity_type IN ('bot', 'node', 'session', 'workstream', 'approval', 'decision', 'takeover', 'terminal_attention', 'job', 'draft')),
+        entity_id TEXT NOT NULL, op TEXT NOT NULL CHECK(op IN ('upsert', 'delete')), updated_at INTEGER NOT NULL
+      );
+      INSERT INTO nodes (id, name, platform, arch, public_key, last_heartbeat)
+      VALUES ('node_1', 'Node 1', 'linux', 'x64', 'pk', 1700000000000);
+      INSERT INTO bots (id, name, default_node_id, default_provider, default_model, home_dir, updated_at)
+      VALUES ('bot_1', 'Bot 1', 'node_1', 'codex-acp', 'gpt-5.4', '/tmp', 1700000000000);
+      INSERT INTO sessions (id, bot_id, node_id, root_session_id, edge_kind, logical_lane_id, title, provider, model, effort, first_user_preview, last_message_preview, created_at, updated_at)
+      VALUES ('sess_legacy', 'bot_1', 'node_1', 'sess_legacy', 'root', 'sess_legacy', 'Legacy', 'codex-acp', 'gpt-5.4', 'medium', 'hi', 'bye', 1700000000000, 1700000000000);
+    `);
+
+    // Pre-v31 rejects edge_kind='sidechat'
+    expect(() =>
+      raw.exec(
+        `INSERT INTO sessions (id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, provider, model, effort, created_at, updated_at)
+         VALUES ('side_fail', 'bot_1', 'node_1', 'sess_legacy', 'sess_legacy', 'sidechat', 'codex-acp', 'gpt-5.4', 'medium', 1700000000000, 1700000000000)`,
+      ),
+    ).toThrow();
+
+    const res1 = applyMigrationV31(raw);
+    expect(res1.rebuiltSessions).toBe(true);
+    const res2 = applyMigrationV31(raw);
+    expect(res2.rebuiltSessions).toBe(false);
+
+    const legacy = raw
+      .prepare("SELECT title, first_user_preview, sidechat_can_run, sidechat_closed FROM sessions WHERE id = 'sess_legacy'")
+      .get() as Record<string, unknown>;
+    expect(legacy).toEqual({
+      title: "Legacy",
+      first_user_preview: "hi",
+      sidechat_can_run: 0,
+      sidechat_closed: 0,
+    });
+
+    raw.close();
+
+    // Open through full CoreDatabase to verify SCHEMA_VERSION >= 31
+    const coreDb = new CoreDatabase(dbPath);
+    const ver = coreDb.db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get() as {
+      value: string;
+    };
+    expect(Number(ver.value)).toBe(SCHEMA_VERSION);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(31);
+    coreDb.close();
+  });
+
+  it("enforces unlisted default, no-nesting, L0 parent non-escalation, independent logical lane, and permission bounds", () => {
+    const dir = createTempDir("nous-sidechat-orch-");
+    const db = new CoreDatabase(join(dir, "core.db"));
+    const bus = new CoreEventBus();
+    const orch = new CoreOrchestrator(db, bus);
+
+    orch.upsertNode({
+      id: "node_a",
+      name: "Node A",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk_a",
+      capabilities: { acpProviders: ["codex-acp", "claude-code-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+      allowedRoots: [dir],
+    });
+    orch.createBot({
+      id: "bot_l1",
+      name: "Builder",
+      defaultNodeId: "node_a",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      defaultEffort: "medium",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    orch.createBot({
+      id: "bot_l0",
+      name: "Reader",
+      defaultNodeId: "node_a",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      defaultEffort: "medium",
+      permissionPolicy: "L0",
+      homeDir: dir,
+    });
+
+    const parent = orch.createSession({
+      botId: "bot_l1",
+      title: "Main Coding Session",
+      worktreePath: dir,
+    });
+    const l0Parent = orch.createSession({
+      botId: "bot_l0",
+      title: "ReadOnly Parent",
+      worktreePath: dir,
+    });
+
+    // Create sidechat with cross-model override
+    const side = orch.createSidechatSession({
+      parentSessionId: parent.id,
+      firstQuestion: "## Explain the architecture\nSecond line",
+      provider: "claude-code-acp",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+    });
+    expect(side.edgeKind).toBe("sidechat");
+    expect(side.parentSessionId).toBe(parent.id);
+    expect(side.logicalLaneId).toBe(side.id);
+    expect(side.title).toBe("Explain the architecture");
+    expect(side.nodeId).toBe(parent.nodeId);
+    expect(side.worktreePath).toBe(dir);
+    expect(side.provider).toBe("claude-code-acp");
+    expect(side.model).toBe("claude-sonnet-4-6");
+    expect(side.sidechatCanRun).toBe(false);
+    expect(side.sidechatClosed).toBe(false);
+    expect(orch.getSessionEffectivePermission(side.id)).toBe("L0");
+
+    // Unlisted from default listSessions, listChildSessions, and listSessionsByRoot
+    expect(orch.listSessions().map((s) => s.id)).not.toContain(side.id);
+    expect(orch.listSessions({ includeSidechats: true }).map((s) => s.id)).toContain(side.id);
+    expect(orch.listChildSessions(parent.id).map((s) => s.id)).not.toContain(side.id);
+    expect(orch.listSessionsByRoot(parent.rootSessionId).map((s) => s.id)).not.toContain(side.id);
+    expect(orch.listSidechats(parent.id).map((s) => s.id)).toEqual([side.id]);
+
+    // Reject nesting a sidechat inside a sidechat
+    expect(() =>
+      orch.createSidechatSession({ parentSessionId: side.id, firstQuestion: "Nested?" }),
+    ).toThrowError(GuardrailError);
+    try {
+      orch.createSidechatSession({ parentSessionId: side.id });
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("VALIDATION_ERROR");
+    }
+
+    // Reject L0 parent escalation on create and on update
+    try {
+      orch.createSidechatSession({ parentSessionId: l0Parent.id, canRun: true });
+      expect.unreachable("Should reject L0 escalation");
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("FORBIDDEN_PERMISSION_ESCALATION");
+    }
+    const l0Side = orch.createSidechatSession({ parentSessionId: l0Parent.id, canRun: false });
+    try {
+      orch.updateSidechat(l0Side.id, { canRun: true });
+      expect.unreachable("Should reject L0 escalation on update");
+    } catch (err) {
+      expect((err as GuardrailError).code).toBe("FORBIDDEN_PERMISSION_ESCALATION");
+    }
+
+    // Sidechat turn stays L0 when canRun=false, and caps at L1 when canRun=true
+    const r1 = orch.submitTurn({
+      callerId: "test",
+      requestId: "req_side_1",
+      sessionId: side.id,
+      userPrompt: "Inspect the diff",
+      permissionLevel: "L2", // Even if caller asks for L2, sidechat with canRun=false MUST clamp to L0!
+    });
+    const job1 = db.db
+      .prepare("SELECT permission_level FROM jobs WHERE run_id = ?")
+      .get(r1.runId) as { permission_level: string };
+    expect(job1.permission_level).toBe("L0");
+
+    // Parent derivedState MUST NOT become waiting_delegation while sidechat is running!
+    const parentWithDerived = orch.getSessionWithDerivedState(parent.id);
+    expect(parentWithDerived?.derivedState).toBe("idle");
+    expect(parentWithDerived?.activeDelegationsCount ?? 0).toBe(0);
+
+    // Toggle canRun=true and closed=true on L1 parent's sidechat
+    const updated = orch.updateSidechat(side.id, { canRun: true, closed: true });
+    expect(updated?.sidechatCanRun).toBe(true);
+    expect(updated?.sidechatClosed).toBe(true);
+
+    // Cancel running job so next turn uses L1 cap
+    orch.cancelSessionTree(side.id, "test_reset");
+    expect(orch.getSessionEffectivePermission(side.id)).toBe("L1");
+
+    const r2 = orch.submitTurn({
+      callerId: "test",
+      requestId: "req_side_2",
+      sessionId: side.id,
+      userPrompt: "Run tests",
+      permissionLevel: "L2", // Even if caller asks for L2, sidechat caps at min(L1, parent)
+    });
+    const job2 = db.db
+      .prepare("SELECT permission_level FROM jobs WHERE run_id = ?")
+      .get(r2.runId) as { permission_level: string };
+    expect(job2.permission_level).toBe("L1");
+
+    // Deleting sidechat never deletes parent
+    const del = orch.deleteSession(side.id);
+    expect(del.deleted).toBe(true);
+    expect(orch.getSession(parent.id)).not.toBeNull();
+    expect(orch.listSidechats(parent.id)).toHaveLength(0);
+
+    db.close();
+  });
+});

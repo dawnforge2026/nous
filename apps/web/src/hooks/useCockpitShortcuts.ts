@@ -7,7 +7,7 @@ import {
   shouldBypassGlobalShortcutForBrowserTakeover,
   shouldBypassNativeMenuActionForBrowserTakeover,
 } from "../lib/browser-takeover-ux.js";
-import { isInspectorShortcutEvent } from "../lib/platform.js";
+import { isInspectorShortcutEvent, isSidechatShortcutEvent } from "../lib/platform.js";
 import {
   confirmAppQuit,
   confirmQuitAck,
@@ -22,6 +22,7 @@ export type CockpitShortcutIntent =
   | "close_inspector"
   | "toggle_needs_you_drawer"
   | "toggle_global_search"
+  | "toggle_sidechat"
   | "toggle_inspector"
   | "toggle_cmdk"
   | "toggle_sidebar"
@@ -91,6 +92,11 @@ export function classifyCockpitShortcut(
   // Cmd/Ctrl + Shift + F -> toggle Global Search Modal
   if (hasMod && e.shiftKey && !e.altKey && keyLower === "f") {
     return "toggle_global_search";
+  }
+
+  // Cmd+Opt+S (macOS) / Ctrl+Alt+S (Windows/Linux) -> toggle Side Chat (旁聊)
+  if (isSidechatShortcutEvent(e as KeyboardEvent, ctx.isMac)) {
+    return "toggle_sidechat";
   }
 
   // Platform inspector toggle (macOS: Cmd+. / Cmd+\, Win/Linux: Ctrl+\)
@@ -332,6 +338,13 @@ export function useCockpitShortcuts({
       } else if (intent === "toggle_global_search") {
         setCmdkOpen(false);
         setGlobalSearchOpen?.((v) => !v);
+      } else if (intent === "toggle_sidechat") {
+        window.dispatchEvent(
+          new CustomEvent("nous:open-inspector-tab", {
+            cancelable: true,
+            detail: { tab: "sidechat", toggle: true },
+          }),
+        );
       } else if (intent === "toggle_inspector") {
         toggleInspectorSmart();
       } else if (intent === "history_back") {

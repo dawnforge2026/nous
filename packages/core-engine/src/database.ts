@@ -18,8 +18,9 @@ import { applyMigrationV27 } from "./migrations/v27-push-preferences.js";
 import { applyMigrationV28 } from "./migrations/v28-bounded-memory.js";
 import { applyMigrationV29 } from "./migrations/v29-anomaly-alerted-at.js";
 import { applyMigrationV30 } from "./migrations/v30-subagent-event-index.js";
+import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
 
-export const SCHEMA_VERSION = 30;
+export const SCHEMA_VERSION = 31;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -69,7 +70,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   node_id                  TEXT NOT NULL REFERENCES nodes(id),
   parent_session_id        TEXT,
   root_session_id          TEXT NOT NULL,
-  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover', 'fork')),
+  edge_kind                TEXT NOT NULL DEFAULT 'root' CHECK(edge_kind IN ('root', 'delegation', 'rollover', 'fork', 'sidechat')),
   logical_lane_id          TEXT,
   delegation_depth         INTEGER NOT NULL DEFAULT 0,
   entity_key               TEXT,
@@ -106,6 +107,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   forked_at_turn           INTEGER,
   archived                 INTEGER NOT NULL DEFAULT 0,
   pinned                   INTEGER NOT NULL DEFAULT 0,
+  sidechat_can_run         INTEGER NOT NULL DEFAULT 0,
+  sidechat_closed          INTEGER NOT NULL DEFAULT 0,
   created_at               INTEGER NOT NULL,
   updated_at               INTEGER NOT NULL
 );
@@ -787,16 +790,18 @@ export class CoreDatabase {
             "UPDATE sessions SET edge_kind = ?, logical_lane_id = ?, rolled_over_to = ? WHERE id = ?",
           );
           for (const s of allSessions) {
-            const expectedEdgeKind: "root" | "delegation" | "rollover" | "fork" =
-              s.edge_kind === "fork"
-                ? "fork"
-                : rolloverTargets.has(s.id)
-                  ? "rollover"
-                  : s.parent_session_id && s.parent_session_id.trim().length > 0
-                    ? "delegation"
-                    : "root";
+            const expectedEdgeKind: "root" | "delegation" | "rollover" | "fork" | "sidechat" =
+              s.edge_kind === "sidechat"
+                ? "sidechat"
+                : s.edge_kind === "fork"
+                  ? "fork"
+                  : rolloverTargets.has(s.id)
+                    ? "rollover"
+                    : s.parent_session_id && s.parent_session_id.trim().length > 0
+                      ? "delegation"
+                      : "root";
             const expectedLaneId =
-              s.edge_kind === "fork"
+              s.edge_kind === "fork" || s.edge_kind === "sidechat"
                 ? (s.logical_lane_id?.trim() || s.id)
                 : resolveLogicalLaneId(s.id);
             const expectedRolledOverTo = s.rolled_over_to ?? rolloverTargetBySource.get(s.id) ?? null;
@@ -890,6 +895,8 @@ export class CoreDatabase {
     applyMigrationV29(this.db);
     // Idempotent v30 migration: session_events.subagent_id column, composite index & legacy backfill
     applyMigrationV30(this.db);
+    // Idempotent v31 migration: edge_kind='sidechat' + sidechat_can_run & sidechat_closed columns
+    applyMigrationV31(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

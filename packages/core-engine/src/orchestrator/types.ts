@@ -399,6 +399,8 @@ export interface SessionRecord {
   effectiveToolGroups: McpToolGroup[] | null;
   archived: boolean;
   pinned: boolean;
+  sidechatCanRun: boolean;
+  sidechatClosed: boolean;
   firstUserPreview: string | null;
   lastMessagePreview: string | null;
   createdAt: number;

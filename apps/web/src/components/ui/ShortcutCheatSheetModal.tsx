@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Keyboard, X } from "lucide-react";
-import { formatShortcut, inspectorShortcutLabel, isMacOS } from "../../lib/platform.js";
+import { formatShortcut, inspectorShortcutLabel, isMacOS, sidechatShortcutLabel } from "../../lib/platform.js";
 
 export const TOGGLE_SHORTCUT_CHEATSHEET_EVENT = "nous:toggle-shortcut-cheatsheet";
 
@@ -52,6 +52,7 @@ export function buildShortcutGroups(isMacOverride?: boolean): ShortcutGroup[] {
       id: "workspace",
       title: "工作区 Workspace",
       items: [
+        { label: "打开 / 收起旁聊 (Side Chat)", keys: [sidechatShortcutLabel(isMac)] },
         { label: "切换右侧工作区 / 检查器", keys: [inspectorKey] },
         { label: "关闭分屏对比视图", keys: ["Shift+Esc"] },
         { label: "关闭右侧检查器或弹窗", keys: ["Esc"] },

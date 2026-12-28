@@ -14,6 +14,7 @@ export * from "./federation.js";
 export * from "./failover.js";
 export * from "./session-fork.js";
 export * from "./session-broadcast.js";
+export * from "./sidechat.js";
 export * from "./anomaly.js";
 export * from "./terminal-attention.js";
 export * from "./hooks.js";

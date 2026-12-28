@@ -102,6 +102,8 @@ export interface AcpRunTurnOptions {
   systemPrompt?: string;
   /** Compact incremental context refresh (e.g. updated Workstream briefMd) prepended on Turn 2+ warm resume. */
   systemContextUpdate?: string;
+  /** Ephemeral per-turn context (e.g. live parent session snapshot for sidechats; injected per turn, never persisted). */
+  ephemeralContext?: string;
   model?: string;
   effort?: EffortLevel;
   nativeSessionRef?: string;
@@ -3135,16 +3137,21 @@ export class AcpProviderAdapter {
       // - On a fresh session lacking native systemPrompt support, prepend `<system_instructions>` once.
       // - On a resumed warm session (`nativeSessionRef` present & resumed) with `systemContextUpdate`,
       //   prepend a compact `[SYSTEM_CONTEXT_UPDATE]` block so updated Workstream briefMd reaches Turn 2+.
-      let effectivePrompt = opts.prompt;
+      // - If `ephemeralContext` is provided (e.g. Side Chat live parent snapshot), prepend it on every turn
+      //   right before the user's question (never persisted into SQLite `session_events`).
+      const promptWithEphemeral = opts.ephemeralContext?.trim()
+        ? `${opts.ephemeralContext.trim()}\n\n${opts.prompt}`
+        : opts.prompt;
+      let effectivePrompt = promptWithEphemeral;
       if (
         opts.systemPrompt?.trim() &&
         !resumed &&
         !entry.systemPromptAppliedSessions.has(sessionId)
       ) {
-        effectivePrompt = `<system_instructions>\n${opts.systemPrompt.trim()}\n</system_instructions>\n\n${opts.prompt}`;
+        effectivePrompt = `<system_instructions>\n${opts.systemPrompt.trim()}\n</system_instructions>\n\n${promptWithEphemeral}`;
         entry.systemPromptAppliedSessions.add(sessionId);
       } else if (resumed && opts.nativeSessionRef && opts.systemContextUpdate?.trim()) {
-        effectivePrompt = `[SYSTEM_CONTEXT_UPDATE]\n${opts.systemContextUpdate.trim()}\n[/SYSTEM_CONTEXT_UPDATE]\n\n${opts.prompt}`;
+        effectivePrompt = `[SYSTEM_CONTEXT_UPDATE]\n${opts.systemContextUpdate.trim()}\n[/SYSTEM_CONTEXT_UPDATE]\n\n${promptWithEphemeral}`;
       }
 
       const turnCtx: ActiveTurnContext = {

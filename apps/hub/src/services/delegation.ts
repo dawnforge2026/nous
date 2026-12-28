@@ -966,6 +966,10 @@ export class DelegationService implements DelegationServiceFacade {
     status: "succeeded" | "failed",
     summaryText: string,
   ): void {
+    const childCheck = this.ctx.orchestrator.getSession(childSessionId);
+    if (childCheck?.edgeKind === "sidechat") {
+      return;
+    }
     // [BE-P1-1] Match both 'open' and already-'flushed' batches so post-error wait_all_or_error
     // siblings still record into completed_sessions and coalesce into one final completion wakeup.
     const batch = this.ctx.orchestrator.findBatchForChild(childSessionId);

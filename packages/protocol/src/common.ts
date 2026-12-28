@@ -190,6 +190,8 @@ export const SessionUpdateInputSchema = z.object({
   branchName: z.string().trim().min(1).max(200).nullable().optional(),
   repoPath: z.string().trim().min(1).nullable().optional(),
   baseRef: z.string().trim().min(1).max(200).nullable().optional(),
+  canRun: z.boolean().optional(),
+  closed: z.boolean().optional(),
 });
 export type SessionUpdateInput = z.infer<typeof SessionUpdateInputSchema>;
 
@@ -435,7 +437,7 @@ export const NodeRecordSchema = z.object({
 });
 export type NodeRecordDto = z.infer<typeof NodeRecordSchema>;
 
-export const SessionEdgeKindSchema = z.enum(["root", "delegation", "rollover", "fork"]);
+export const SessionEdgeKindSchema = z.enum(["root", "delegation", "rollover", "fork", "sidechat"]);
 export type SessionEdgeKind = z.infer<typeof SessionEdgeKindSchema>;
 
 export const ToolCategorySchema = z.enum([
@@ -796,6 +798,8 @@ export const SessionRecordSchema = z.object({
   effectiveToolGroups: z.array(McpToolGroupSchema).nullable().optional(),
   archived: z.boolean(),
   pinned: z.boolean(),
+  sidechatCanRun: z.boolean().optional(),
+  sidechatClosed: z.boolean().optional(),
   firstUserPreview: z.string().nullable(),
   lastMessagePreview: z.string().nullable(),
   activeTurnStartedAt: z.number().int().positive().nullable().optional(),

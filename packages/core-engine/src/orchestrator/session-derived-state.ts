@@ -140,7 +140,10 @@ export class SessionDerivedStateService {
     for (const r of rawSessions) {
       const id = String(r.id);
       const edgeKind =
-        r.edge_kind === "delegation" || r.edge_kind === "rollover" || r.edge_kind === "fork"
+        r.edge_kind === "delegation" ||
+        r.edge_kind === "rollover" ||
+        r.edge_kind === "fork" ||
+        r.edge_kind === "sidechat"
           ? r.edge_kind
           : "root";
       const rawLane =
@@ -153,7 +156,10 @@ export class SessionDerivedStateService {
         parentSessionId: (r.parent_session_id as string | null) ?? null,
         rootSessionId: String(r.root_session_id),
         edgeKind,
-        logicalLaneId: edgeKind === "fork" && rawLane === r.parent_session_id ? id : rawLane,
+        logicalLaneId:
+          (edgeKind === "fork" || edgeKind === "sidechat") && rawLane === r.parent_session_id
+            ? id
+            : rawLane,
         rolledOverTo:
           typeof r.rolled_over_to === "string" && r.rolled_over_to.trim().length > 0
             ? r.rolled_over_to.trim()
@@ -184,10 +190,10 @@ export class SessionDerivedStateService {
       if (!seed) return visited;
 
       const queue: string[] = [sessionId];
-      if (seed.edgeKind !== "fork") {
+      if (seed.edgeKind !== "fork" && seed.edgeKind !== "sidechat") {
         for (const memberId of laneMembers.get(seed.logicalLaneId) ?? []) {
           const member = byId.get(memberId);
-          if (member && member.edgeKind !== "fork" && !visited.has(memberId)) {
+          if (member && member.edgeKind !== "fork" && member.edgeKind !== "sidechat" && !visited.has(memberId)) {
             visited.add(memberId);
             queue.push(memberId);
           }
@@ -200,7 +206,7 @@ export class SessionDerivedStateService {
         if (!cur) continue;
         if (cur.rolledOverTo && !visited.has(cur.rolledOverTo)) {
           const next = byId.get(cur.rolledOverTo);
-          if (next && next.edgeKind !== "fork") {
+          if (next && next.edgeKind !== "fork" && next.edgeKind !== "sidechat") {
             visited.add(next.id);
             queue.push(next.id);
           }
@@ -208,7 +214,7 @@ export class SessionDerivedStateService {
         for (const prevId of rolledOverFromByTarget.get(curId) ?? []) {
           if (!visited.has(prevId)) {
             const prev = byId.get(prevId);
-            if (prev && prev.edgeKind !== "fork") {
+            if (prev && prev.edgeKind !== "fork" && prev.edgeKind !== "sidechat") {
               visited.add(prevId);
               queue.push(prevId);
             }
@@ -226,7 +232,7 @@ export class SessionDerivedStateService {
       while (queue.length > 0) {
         const curId = queue.shift()!;
         for (const child of childrenByParent.get(curId) ?? []) {
-          if (child.edgeKind === "fork") continue;
+          if (child.edgeKind === "fork" || child.edgeKind === "sidechat") continue;
           if (seedChainIds.has(child.id)) continue;
           if (traversed.has(child.id)) continue;
           traversed.add(child.id);
@@ -235,7 +241,7 @@ export class SessionDerivedStateService {
           // Also follow rollover successors of delegated children
           if (child.rolledOverTo && !traversed.has(child.rolledOverTo)) {
             const succ = byId.get(child.rolledOverTo);
-            if (succ && succ.edgeKind !== "fork" && !seedChainIds.has(succ.id)) {
+            if (succ && succ.edgeKind !== "fork" && succ.edgeKind !== "sidechat" && !seedChainIds.has(succ.id)) {
               traversed.add(succ.id);
               result.add(succ.id);
               queue.push(succ.id);

@@ -182,6 +182,33 @@ export function inspectorShortcutLabel(macOverride?: boolean): string {
 }
 
 /**
+ * Side Chat (旁聊) toggle shortcut label:
+ * - macOS: `⌘⌥S`
+ * - Windows/Linux: `Ctrl+Alt+S`
+ */
+export function sidechatShortcutLabel(macOverride?: boolean): string {
+  const mac = macOverride ?? isMacOS();
+  return mac ? "⌘⌥S" : "Ctrl+Alt+S";
+}
+
+/**
+ * Matches `⌘⌥S` (macOS) or `Ctrl+Alt+S` (Windows/Linux).
+ * Checks `e.code === "KeyS"` in addition to `e.key` because macOS Option+S produces `ß`.
+ */
+export function isSidechatShortcutEvent(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "key" | "code">,
+  macOverride?: boolean,
+): boolean {
+  const mac = macOverride ?? isMacOS();
+  const isS = e.code === "KeyS" || e.key.toLowerCase() === "s";
+  if (!isS || !e.altKey || e.shiftKey) return false;
+  if (mac) {
+    return Boolean(e.metaKey && !e.ctrlKey);
+  }
+  return Boolean(e.ctrlKey && !e.metaKey);
+}
+
+/**
  * Matches the platform-appropriate Inspector toggle keystroke without colliding
  * with Windows Microsoft Pinyin `Ctrl+.`.
  */

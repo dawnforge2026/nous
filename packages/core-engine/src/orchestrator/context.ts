@@ -340,7 +340,8 @@ export class OrchestratorContext {
       edgeKind:
         row.edge_kind === "delegation" ||
         row.edge_kind === "rollover" ||
-        row.edge_kind === "fork"
+        row.edge_kind === "fork" ||
+        row.edge_kind === "sidechat"
           ? row.edge_kind
           : "root",
       logicalLaneId:
@@ -387,6 +388,8 @@ export class OrchestratorContext {
       effectiveToolGroups,
       archived: Boolean(row.archived),
       pinned: Boolean(row.pinned),
+      sidechatCanRun: Boolean(row.sidechat_can_run),
+      sidechatClosed: Boolean(row.sidechat_closed),
       firstUserPreview: (row.first_user_preview as string | null) ?? null,
       lastMessagePreview:
         (row.last_message_preview as string | null) ??

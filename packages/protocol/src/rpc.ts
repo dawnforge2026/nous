@@ -141,6 +141,8 @@ export const RunTurnParamsSchema = z.object({
   systemPrompt: z.string().optional(),
   /** Optional compact system context delta injected when resuming a warm native session (Turn 2+). */
   systemContextUpdate: z.string().optional(),
+  /** Optional ephemeral per-turn context (e.g. live parent session snapshot for sidechats; never persisted). */
+  ephemeralContext: z.string().optional(),
   userPrompt: z.string(),
   artifacts: z.array(ArtifactRefSchema).default([]),
   permissionLevel: PermissionLevelSchema.default("L1"),

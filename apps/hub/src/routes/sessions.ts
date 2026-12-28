@@ -14,6 +14,8 @@ import {
   SessionBroadcastRequestSchema,
   SessionCompletionCallbackInputSchema,
   SessionUpdateInputSchema,
+  SidechatCreateInputSchema,
+  SidechatUpdateInputSchema,
   WorktreeLiveDiffModeSchema,
   type RollbackRestoreSummary,
   type SessionBroadcastCreatedItem,
@@ -558,18 +560,26 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         : archivedParam === "false" || archivedParam === "0"
           ? false
           : undefined;
+    const includeSidechatsParam = c.req.query("includeSidechats");
+    const includeSidechats =
+      includeSidechatsParam === "true" || includeSidechatsParam === "1";
     const workstreamId = c.req.query("workstreamId")?.trim() || undefined;
     const rawBotId = c.req.query("botId")?.trim() || undefined;
     const botId = rawBotId
       ? (ctx.orchestrator.getBotByNameOrId(rawBotId)?.id ?? rawBotId)
       : undefined;
-    const hasOpts = archived !== undefined || Boolean(workstreamId) || Boolean(botId);
+    const hasOpts =
+      archived !== undefined ||
+      Boolean(workstreamId) ||
+      Boolean(botId) ||
+      includeSidechats;
     const rawSessions = ctx.orchestrator.listSessions(
       hasOpts
         ? {
             ...(archived !== undefined ? { archived } : {}),
             ...(workstreamId ? { workstreamId } : {}),
             ...(botId ? { botId } : {}),
+            ...(includeSidechats ? { includeSidechats: true } : {}),
           }
         : undefined,
     );
@@ -613,6 +623,127 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       ...(liveSnapshot?.thinkingText ? { liveThinking: liveSnapshot.thinkingText } : {}),
       ...(activeTurnStartedAt !== null ? { activeTurnStartedAt } : {}),
     });
+  });
+
+  app.get("/api/v1/sessions/:id/sidechats", (c) => {
+    const parentSessionId = c.req.param("id");
+    const parent = ctx.orchestrator.getSession(parentSessionId);
+    if (!parent) {
+      return c.json(
+        { error: "SESSION_NOT_FOUND", message: `Unknown session: ${parentSessionId}` },
+        404,
+      );
+    }
+    const sidechats = ctx.orchestrator
+      .listSidechats(parentSessionId)
+      .map((s) => ctx.orchestrator.toSidechatSummary(ctx.services.turnLifecycle.mergeLiveSessionUsage(s)));
+    return c.json({ sidechats });
+  });
+
+  app.post("/api/v1/sessions/:id/sidechats", async (c) => {
+    try {
+      const parentSessionId = c.req.param("id");
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsed = SidechatCreateInputSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const session = ctx.orchestrator.createSidechatSession({
+        parentSessionId,
+        ...parsed.data,
+      });
+      const sidechat = ctx.orchestrator.toSidechatSummary(session);
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "sidechat_updated",
+          sessionId: session.id,
+          payload: {
+            action: "created",
+            parentSessionId,
+            sidechatId: session.id,
+            sidechat,
+          },
+          createdAt: Date.now(),
+        },
+      });
+      return c.json({ sidechat, session }, 201);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "FORBIDDEN_PERMISSION_ESCALATION"
+            ? 403
+            : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/v1/sessions/:id/sidechat", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsed = SidechatUpdateInputSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const updated = ctx.orchestrator.updateSidechat(sessionId, parsed.data);
+      if (!updated) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      const sidechat = ctx.orchestrator.toSidechatSummary(
+        ctx.services.turnLifecycle.mergeLiveSessionUsage(updated),
+      );
+      ctx.broadcastUi({
+        scope: "durable",
+        event: {
+          kind: "sidechat_updated",
+          sessionId: updated.id,
+          payload: {
+            action: "updated",
+            parentSessionId: updated.parentSessionId,
+            sidechatId: updated.id,
+            sidechat,
+          },
+          createdAt: Date.now(),
+        },
+      });
+      return c.json({ sidechat, session: updated });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "FORBIDDEN_PERMISSION_ESCALATION"
+            ? 403
+            : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
   });
 
   app.get("/api/v1/sessions/:id/archive-preview", (c) => {
@@ -914,25 +1045,67 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         }
       }
 
+      const { canRun: sidechatCanRunPatch, closed: sidechatClosedPatch, ...sessionPatch } =
+        enrichedPatch;
+      const hasSidechatFieldPatch =
+        sidechatCanRunPatch !== undefined || sidechatClosedPatch !== undefined;
+      if (hasSidechatFieldPatch && existing.edgeKind !== "sidechat") {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: `Session "${sessionId}" is not a sidechat session`,
+          },
+          400,
+        );
+      }
+
       let updatedSessionIds: string[] | undefined;
       let session: SessionRecord | null;
-      if (enrichedPatch.workstreamId !== undefined && includeSubtree) {
+      if (sessionPatch.workstreamId !== undefined && includeSubtree) {
         const bindRes = ctx.orchestrator.bindSessionToWorkstream(
           sessionId,
-          enrichedPatch.workstreamId ?? null,
+          sessionPatch.workstreamId ?? null,
           { includeSubtree: true },
         );
         updatedSessionIds = bindRes.updatedSessionIds;
-        const { workstreamId: _ignoredWsId, ...restPatch } = enrichedPatch;
+        const { workstreamId: _ignoredWsId, ...restPatch } = sessionPatch;
         session =
           Object.keys(restPatch).length > 0
             ? ctx.orchestrator.updateSession(sessionId, restPatch)
             : ctx.orchestrator.getSession(sessionId);
       } else {
-        session = ctx.orchestrator.updateSession(sessionId, enrichedPatch);
+        session =
+          Object.keys(sessionPatch).length > 0
+            ? ctx.orchestrator.updateSession(sessionId, sessionPatch)
+            : existing;
+      }
+      if (hasSidechatFieldPatch && session) {
+        session = ctx.orchestrator.updateSidechat(sessionId, {
+          ...(sidechatCanRunPatch !== undefined ? { canRun: sidechatCanRunPatch } : {}),
+          ...(sidechatClosedPatch !== undefined ? { closed: sidechatClosedPatch } : {}),
+        });
       }
       if (!session) {
         return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      if (existing.edgeKind === "sidechat") {
+        const sidechat = ctx.orchestrator.toSidechatSummary(
+          ctx.services.turnLifecycle.mergeLiveSessionUsage(session),
+        );
+        ctx.broadcastUi({
+          scope: "durable",
+          event: {
+            kind: "sidechat_updated",
+            sessionId: session.id,
+            payload: {
+              action: "updated",
+              parentSessionId: session.parentSessionId,
+              sidechatId: session.id,
+              sidechat,
+            },
+            createdAt: Date.now(),
+          },
+        });
       }
       let cancelledWakeupsCount = 0;
       if (parsed.archived === true && session.archived) {
@@ -989,7 +1162,11 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       });
     } catch (err) {
       if (err instanceof GuardrailError) {
-        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "FORBIDDEN_PERMISSION_ESCALATION"
+            ? 403
+            : 400;
         return c.json({ error: err.code, message: err.message }, status);
       }
       if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
@@ -1042,6 +1219,9 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
         sessionId,
         payload: {
           sessionId,
+          ...(existing?.edgeKind === "sidechat" && existing.parentSessionId
+            ? { parentSessionId: existing.parentSessionId, edgeKind: "sidechat" }
+            : {}),
           deletedSessionIds: res.deletedSessionIds,
           cancelledApprovals,
         },

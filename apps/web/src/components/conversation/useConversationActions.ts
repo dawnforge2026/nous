@@ -78,6 +78,10 @@ import {
 import { useConfirm } from "../ConfirmDialog.js";
 import type { InspectorTab } from "../RightInspector.js";
 import {
+  dispatchOpenSidechat,
+  parseSidechatSlashCommand,
+} from "../inspector/sidechat-helpers.js";
+import {
   base64ToBlob,
   IMAGE_EXT_RE,
   PERMISSION_RANK,
@@ -1169,6 +1173,23 @@ export function useConversationActions({
 
   const executeSlashCommand = useCallback(
     (cmd: string): boolean => {
+      const sideCmd = parseSidechatSlashCommand(cmd);
+      if (sideCmd) {
+        if (session.edgeKind === "sidechat") {
+          toast.error("旁聊里不能再开旁聊");
+          return true;
+        }
+        setPromptProgrammatically("");
+        onOpenInspector("sidechat");
+        dispatchOpenSidechat({
+          parentSessionId: activeStreamSessionIdRef.current,
+          prompt: sideCmd.question,
+          autoSubmit: sideCmd.question.length > 0,
+          newTab: true,
+          focusComposer: true,
+        });
+        return true;
+      }
       const clean = cmd.trim().toLowerCase();
       if (clean === "/new" && bot) {
         setPromptProgrammatically("");
@@ -1192,7 +1213,7 @@ export function useConversationActions({
       }
       return false;
     },
-    [bot, onCreateNewSessionForBot, onOpenInspector, setPromptProgrammatically],
+    [bot, onCreateNewSessionForBot, onOpenInspector, session.edgeKind, setPromptProgrammatically],
   );
 
   async function sendTurnPrompt(textToSend: string, artifactRefs: UploadedArtifactRef[] = []) {

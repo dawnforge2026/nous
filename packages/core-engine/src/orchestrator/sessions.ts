@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  deriveSidechatTitle,
   SessionContextModeSchema,
   type EffortLevel,
   type McpToolGroup,
@@ -7,6 +8,7 @@ import {
   type ProjectRecord,
   type SessionContextMode,
   type SessionEdgeKind,
+  type SidechatSummary,
   type WorkstreamRecord,
   type WorktreeRecord,
 } from "@nous/protocol";
@@ -209,6 +211,175 @@ export class SessionService {
     }
 
     return this.getSession(id)!;
+  }
+
+  public toSidechatSummary(sess: SessionRecord): SidechatSummary {
+    return {
+      id: sess.id,
+      parentSessionId: sess.parentSessionId ?? "",
+      botId: sess.botId,
+      nodeId: sess.nodeId,
+      title: sess.title,
+      provider: sess.provider,
+      model: sess.model,
+      effort: sess.effort,
+      canRun: Boolean(sess.sidechatCanRun),
+      closed: Boolean(sess.sidechatClosed),
+      status: sess.status,
+      turnCount: sess.turnCount,
+      firstUserPreview: sess.firstUserPreview,
+      lastMessagePreview: sess.lastMessagePreview,
+      createdAt: sess.createdAt,
+      updatedAt: sess.updatedAt,
+    };
+  }
+
+  public createSidechatSession(params: {
+    parentSessionId: string;
+    title?: string;
+    firstQuestion?: string;
+    provider?: string;
+    model?: string;
+    effort?: EffortLevel;
+    canRun?: boolean;
+  }): SessionRecord {
+    const parent = this.getSession(params.parentSessionId);
+    if (!parent) {
+      throw new GuardrailError(
+        "SESSION_NOT_FOUND",
+        `Parent session not found: ${params.parentSessionId}`,
+      );
+    }
+    if (parent.edgeKind === "sidechat") {
+      throw new GuardrailError(
+        "VALIDATION_ERROR",
+        "Cannot create a sidechat nested inside another sidechat",
+      );
+    }
+    const bot = this.deps.getBot(parent.botId);
+    if (!bot) {
+      throw new GuardrailError("BOT_NOT_FOUND", `Unknown bot: ${parent.botId}`);
+    }
+
+    const wantsCanRun = Boolean(params.canRun);
+    if (wantsCanRun && this.isReadOnlyOrNonOwnerSession(parent.id)) {
+      throw new GuardrailError(
+        "FORBIDDEN_PERMISSION_ESCALATION",
+        "Parent session is read-only (L0); sidechat cannot enable command execution",
+      );
+    }
+
+    const id = `side_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const now = Date.now();
+    const resolvedProvider = params.provider?.trim() || parent.provider || bot.defaultProvider;
+    const resolvedModel = params.model?.trim() || parent.model || bot.defaultModel;
+    const resolvedEffort = params.effort ?? parent.effort ?? bot.defaultEffort;
+    const resolvedContextWindowTokens = resolveDefaultContextWindowTokens(
+      resolvedProvider,
+      resolvedModel,
+    );
+    const cleanTitle =
+      params.title?.trim() ||
+      (params.firstQuestion?.trim() ? deriveSidechatTitle(params.firstQuestion) : null);
+    const effectiveToolGroups = this.deps.computeEffectiveToolGroups(bot);
+
+    this.ctx.coreDb.db
+      .prepare(
+        `INSERT INTO sessions (
+          id, bot_id, node_id, parent_session_id, root_session_id, edge_kind, logical_lane_id, delegation_depth,
+          entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
+          worktree_id, worktree_path, branch_name,
+          provider, model, effort, context_window_tokens, peak_context_tokens,
+          continuity_brief, effective_tool_groups_json, sidechat_can_run, sidechat_closed, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'sidechat', ?, ?, NULL, ?, 'sidechat', ?, NULL, NULL, 'standard', ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 0, ?, ?)`,
+      )
+      .run(
+        id,
+        parent.botId,
+        parent.nodeId,
+        parent.id,
+        parent.rootSessionId,
+        id,
+        parent.delegationDepth,
+        cleanTitle,
+        parent.projectId,
+        parent.worktreeId,
+        parent.worktreePath,
+        parent.branchName,
+        resolvedProvider,
+        resolvedModel,
+        resolvedEffort,
+        resolvedContextWindowTokens,
+        JSON.stringify(effectiveToolGroups),
+        wantsCanRun ? 1 : 0,
+        now,
+        now,
+      );
+
+    return this.getSession(id)!;
+  }
+
+  public listSidechats(parentSessionId: string): SessionRecord[] {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE parent_session_id = ? AND edge_kind = 'sidechat'
+         ORDER BY updated_at DESC, created_at DESC`,
+      )
+      .all(parentSessionId) as Array<Record<string, unknown>>;
+    const mapped = rows.map((r) => this.ctx.mapSessionRow(r));
+    return this.deps.attachDerivedStates ? this.deps.attachDerivedStates(mapped) : mapped;
+  }
+
+  public updateSidechat(
+    sessionId: string,
+    patch: {
+      title?: string | null;
+      canRun?: boolean;
+      closed?: boolean;
+    },
+  ): SessionRecord | null {
+    const existing = this.getSession(sessionId);
+    if (!existing) return null;
+    if (existing.edgeKind !== "sidechat") {
+      throw new GuardrailError(
+        "VALIDATION_ERROR",
+        `Session "${sessionId}" is not a sidechat session`,
+      );
+    }
+
+    const nextCanRun =
+      patch.canRun === undefined ? existing.sidechatCanRun : Boolean(patch.canRun);
+    if (nextCanRun && existing.parentSessionId && this.isReadOnlyOrNonOwnerSession(existing.parentSessionId)) {
+      throw new GuardrailError(
+        "FORBIDDEN_PERMISSION_ESCALATION",
+        "Parent session is read-only (L0); sidechat cannot enable command execution",
+      );
+    }
+
+    const nextClosed =
+      patch.closed === undefined ? existing.sidechatClosed : Boolean(patch.closed);
+    const nextTitle =
+      patch.title === undefined
+        ? existing.title
+        : patch.title === null
+          ? null
+          : patch.title.trim() || null;
+
+    const now = Date.now();
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE sessions
+         SET title = ?, sidechat_can_run = ?, sidechat_closed = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(nextTitle, nextCanRun ? 1 : 0, nextClosed ? 1 : 0, now, sessionId);
+
+    const updated = this.getSession(sessionId);
+    if (!updated) return null;
+    return this.deps.attachDerivedStates
+      ? this.deps.attachDerivedStates([updated])[0]!
+      : updated;
   }
 
   public updateSession(
@@ -778,9 +949,13 @@ export class SessionService {
     archived?: boolean;
     workstreamId?: string;
     botId?: string;
+    includeSidechats?: boolean;
   }): SessionRecord[] {
     const conditions: string[] = [];
     const args: Array<string | number> = [];
+    if (opts?.includeSidechats !== true) {
+      conditions.push("edge_kind != 'sidechat'");
+    }
     if (opts?.archived !== undefined) {
       conditions.push("archived = ?");
       args.push(opts.archived ? 1 : 0);
@@ -805,7 +980,7 @@ export class SessionService {
 
   public listSessionsByWorkstream(workstreamId: string): SessionRecord[] {
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT * FROM sessions WHERE workstream_id = ? ORDER BY pinned DESC, updated_at DESC")
+      .prepare("SELECT * FROM sessions WHERE workstream_id = ? AND edge_kind != 'sidechat' ORDER BY pinned DESC, updated_at DESC")
       .all(workstreamId) as Array<Record<string, unknown>>;
     const mapped = rows.map((r) => this.ctx.mapSessionRow(r));
     return this.deps.attachDerivedStates
@@ -815,14 +990,21 @@ export class SessionService {
 
   public listChildSessions(parentSessionId: string): SessionRecord[] {
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT * FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC")
+      .prepare("SELECT * FROM sessions WHERE parent_session_id = ? AND edge_kind != 'sidechat' ORDER BY created_at ASC")
       .all(parentSessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.ctx.mapSessionRow(r));
   }
 
-  public listSessionsByRoot(rootSessionId: string): SessionRecord[] {
+  public listSessionsByRoot(
+    rootSessionId: string,
+    opts?: { includeSidechats?: boolean },
+  ): SessionRecord[] {
+    const sql =
+      opts?.includeSidechats === true
+        ? "SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC"
+        : "SELECT * FROM sessions WHERE root_session_id = ? AND edge_kind != 'sidechat' ORDER BY created_at ASC";
     const rows = this.ctx.coreDb.db
-      .prepare("SELECT * FROM sessions WHERE root_session_id = ? ORDER BY created_at ASC")
+      .prepare(sql)
       .all(rootSessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.ctx.mapSessionRow(r));
   }
@@ -831,7 +1013,7 @@ export class SessionService {
     const row = this.ctx.coreDb.db
       .prepare(
         `SELECT COALESCE(SUM(MAX(0, total_input_tokens - total_cached_tokens) + CAST(total_cached_tokens * 0.1 AS INTEGER) + total_output_tokens), 0) AS total
-         FROM sessions WHERE root_session_id = ?`,
+         FROM sessions WHERE root_session_id = ? AND edge_kind != 'sidechat'`,
       )
       .get(rootSessionId) as { total: number };
     return row.total;
