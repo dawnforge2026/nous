@@ -35,6 +35,12 @@ import {
 import { copyTextToClipboard } from "../lib/platform.js";
 import { isTauriDesktop, openExternalUrl } from "../lib/tauri-bridge.js";
 import { InlineVisualCard } from "./InlineVisualCard.js";
+import { MermaidDiagramCard } from "./MermaidDiagramCard.js";
+import {
+  extractUnclosedTrailingMermaidSource,
+  isMermaidLanguage,
+  normalizeMermaidSource,
+} from "../lib/mermaid-renderer.js";
 import "../styles/conversation-v2.css";
 
 export interface ClickableFileRef {
@@ -532,19 +538,16 @@ function extractPlainText(node: ReactNode): string {
   return "";
 }
 
-function CodeBlockPre({ children }: { children?: ReactNode }) {
+function StandardCodeBlock({
+  language,
+  codeText,
+  children,
+}: {
+  language: string;
+  codeText: string;
+  children?: ReactNode;
+}) {
   const [copied, setCopied] = useState(false);
-
-  let language = "text";
-  let codeText = "";
-  if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
-    const cls = children.props.className ?? "";
-    const match = /language-([a-zA-Z0-9_-]+)/.exec(cls);
-    if (match?.[1]) language = match[1];
-    codeText = stripLeadingCodeBlankLines(extractPlainText(children.props.children)).replace(/\n$/, "");
-  } else {
-    codeText = stripLeadingCodeBlankLines(extractPlainText(children)).replace(/\n$/, "");
-  }
 
   async function handleCopy() {
     const ok = await copyTextToClipboard(codeText);
@@ -573,6 +576,44 @@ function CodeBlockPre({ children }: { children?: ReactNode }) {
       </div>
       <pre>{children}</pre>
     </div>
+  );
+}
+
+function CodeBlockPre({ children }: { children?: ReactNode }) {
+  const { streaming, theme, streamingIncompleteMermaidSource } = useContext(MarkdownRenderContext);
+
+  let language = "text";
+  let codeText = "";
+  if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+    const cls = children.props.className ?? "";
+    const match = /language-([a-zA-Z0-9_-]+)/.exec(cls);
+    if (match?.[1]) language = match[1];
+    codeText = stripLeadingCodeBlankLines(extractPlainText(children.props.children)).replace(/\n$/, "");
+  } else {
+    codeText = stripLeadingCodeBlankLines(extractPlainText(children)).replace(/\n$/, "");
+  }
+
+  if (isMermaidLanguage(language)) {
+    const normalized = normalizeMermaidSource(codeText);
+    const streamingIncomplete = Boolean(
+      streaming &&
+        streamingIncompleteMermaidSource !== null &&
+        normalized === streamingIncompleteMermaidSource,
+    );
+    return (
+      <MermaidDiagramCard
+        source={codeText}
+        streaming={streaming}
+        streamingIncomplete={streamingIncomplete}
+        theme={theme}
+      />
+    );
+  }
+
+  return (
+    <StandardCodeBlock language={language} codeText={codeText}>
+      {children}
+    </StandardCodeBlock>
   );
 }
 
@@ -817,6 +858,9 @@ interface MarkdownRenderContextValue {
   canOpenWebPreview: boolean;
   linkContext: ActiveLinkContext;
   linkPolicy: LinkOpenPolicy;
+  streaming: boolean;
+  theme?: "light" | "dark";
+  streamingIncompleteMermaidSource: string | null;
   triggerWebPreview: (rawUrl: string) => void;
   triggerSystemBrowser: (rawUrl: string) => void;
   openContextMenu: (menu: LinkContextMenuState) => void;
@@ -833,6 +877,9 @@ const MarkdownRenderContext = createContext<MarkdownRenderContextValue>({
   canOpenWebPreview: false,
   linkContext: DEFAULT_MARKDOWN_LINK_CONTEXT,
   linkPolicy: "system_browser",
+  streaming: false,
+  theme: undefined,
+  streamingIncompleteMermaidSource: null,
   triggerWebPreview: () => {},
   triggerSystemBrowser: () => {},
   openContextMenu: () => {},
@@ -1117,6 +1164,11 @@ function MarkdownRendererInner({
     return extractMessageSegments(cleanMarkdown, eventId);
   }, [cleanMarkdown, eventId, streaming]);
 
+  const streamingIncompleteMermaidSource = useMemo(
+    () => (streaming ? extractUnclosedTrailingMermaidSource(cleanMarkdown) : null),
+    [cleanMarkdown, streaming],
+  );
+
   const canOpenWebPreview = Boolean(onWebPreviewClick || onFileClick);
 
   const triggerWebPreview = useCallback((rawUrl: string) => {
@@ -1155,6 +1207,9 @@ function MarkdownRendererInner({
       canOpenWebPreview,
       linkContext: effectiveLinkContext,
       linkPolicy: effectiveLinkPolicy,
+      streaming,
+      theme,
+      streamingIncompleteMermaidSource,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,
@@ -1164,6 +1219,9 @@ function MarkdownRendererInner({
       canOpenWebPreview,
       effectiveLinkContext,
       effectiveLinkPolicy,
+      streaming,
+      theme,
+      streamingIncompleteMermaidSource,
       triggerWebPreview,
       triggerSystemBrowser,
       openContextMenu,

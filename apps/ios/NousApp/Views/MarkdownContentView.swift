@@ -158,6 +158,11 @@ struct MarkdownContentView: View, Equatable {
         MarkdownBlockCache.blocks(for: text, bypassCache: isStreaming)
     }
 
+    private var streamingIncompleteMermaidSource: String? {
+        guard isStreaming else { return nil }
+        return MermaidDiagramHelper.extractUnclosedTrailingMermaidSource(from: text)
+    }
+
     private var imageArtifacts: [ArtifactRef] {
         artifacts.filter { $0.mime.lowercased().hasPrefix("image/") }
     }
@@ -321,7 +326,19 @@ struct MarkdownContentView: View, Equatable {
             )
 
         case .codeBlock(let language, let code):
-            SyntaxCodeBlockCard(language: language, code: code)
+            if MermaidDiagramHelper.isMermaidLanguage(language) {
+                let normalized = MermaidDiagramHelper.normalizeSource(code)
+                let isIncomplete = isStreaming
+                    && streamingIncompleteMermaidSource != nil
+                    && normalized == streamingIncompleteMermaidSource
+                MermaidDiagramCard(
+                    code: code,
+                    isStreaming: isStreaming,
+                    streamingIncomplete: isIncomplete
+                )
+            } else {
+                SyntaxCodeBlockCard(language: language, code: code)
+            }
 
         case .details(let summary, let innerBlocks):
             MarkdownDetailsDisclosure(summary: summary) {
@@ -1198,7 +1215,7 @@ private struct MarkdownTableCard: View {
 
 // MARK: - Syntax-Highlighted Fenced Code Block Card (Cached, Diff Tints, Auto-Collapse > 24 Lines)
 
-private struct SyntaxCodeBlockCard: View {
+struct SyntaxCodeBlockCard: View {
     private static let collapseLineThreshold = 24
     private static let collapsedPreviewLines = 18
 

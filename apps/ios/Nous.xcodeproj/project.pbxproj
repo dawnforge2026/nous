@@ -40,6 +40,9 @@
 		A10000212C00000100000001 /* WorkspaceFilesBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */; };
 		A10000222C00000100000001 /* SubagentOverviewCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000232C00000100000001 /* SubagentOverviewCardView.swift */; };
 		A10000232C00000100000001 /* SubagentDetailSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000242C00000100000001 /* SubagentDetailSheetView.swift */; };
+		A10000242C00000100000001 /* MermaidDiagramRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000252C00000100000001 /* MermaidDiagramRenderer.swift */; };
+		A10000252C00000100000001 /* MermaidDiagramView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000262C00000100000001 /* MermaidDiagramView.swift */; };
+		A10000262C00000100000001 /* mermaid.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000272C00000100000001 /* mermaid.min.js */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -89,6 +92,9 @@
 		A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceFilesBrowserView.swift; sourceTree = "<group>"; };
 		A20000232C00000100000001 /* SubagentOverviewCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubagentOverviewCardView.swift; sourceTree = "<group>"; };
 		A20000242C00000100000001 /* SubagentDetailSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubagentDetailSheetView.swift; sourceTree = "<group>"; };
+		A20000252C00000100000001 /* MermaidDiagramRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidDiagramRenderer.swift; sourceTree = "<group>"; };
+		A20000262C00000100000001 /* MermaidDiagramView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MermaidDiagramView.swift; sourceTree = "<group>"; };
+		A20000272C00000100000001 /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = mermaid.min.js; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -127,6 +133,7 @@
 				A200000D2C00000100000001 /* Info.plist */,
 				A200001E2C00000100000001 /* PrivacyInfo.xcprivacy */,
 				A200000C2C00000100000001 /* Assets.xcassets */,
+				A40000092C00000100000001 /* Resources */,
 				A40000032C00000100000001 /* Components */,
 				A40000072C00000100000001 /* Intents */,
 				A40000042C00000100000001 /* Views */,
@@ -144,6 +151,7 @@
 				A20000132C00000100000001 /* Haptics.swift */,
 				A20000142C00000100000001 /* DemoShowcaseFixtures.swift */,
 				A200001D2C00000100000001 /* MobileNotificationManager.swift */,
+				A20000252C00000100000001 /* MermaidDiagramRenderer.swift */,
 			);
 			path = Components;
 			sourceTree = "<group>";
@@ -161,6 +169,7 @@
 				A20000242C00000100000001 /* SubagentDetailSheetView.swift */,
 				A200001A2C00000100000001 /* SessionInspectorSheetView.swift */,
 				A20000072C00000100000001 /* MarkdownContentView.swift */,
+				A20000262C00000100000001 /* MermaidDiagramView.swift */,
 				A20000212C00000100000001 /* FilePreviewSheetView.swift */,
 				A20000222C00000100000001 /* WorkspaceFilesBrowserView.swift */,
 				A200001F2C00000100000001 /* SystemEventCardView.swift */,
@@ -206,6 +215,14 @@
 				A20000182C00000100000001 /* NousAppUITests.swift */,
 			);
 			path = NousAppUITests;
+			sourceTree = "<group>";
+		};
+		A40000092C00000100000001 /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				A20000272C00000100000001 /* mermaid.min.js */,
+			);
+			path = Resources;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -293,6 +310,7 @@
 			files = (
 				A100000C2C00000100000001 /* Assets.xcassets in Resources */,
 				A100001D2C00000100000001 /* PrivacyInfo.xcprivacy in Resources */,
+				A10000262C00000100000001 /* mermaid.min.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -321,6 +339,7 @@
 				A10000232C00000100000001 /* SubagentDetailSheetView.swift in Sources */,
 				A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */,
 				A10000072C00000100000001 /* MarkdownContentView.swift in Sources */,
+				A10000252C00000100000001 /* MermaidDiagramView.swift in Sources */,
 				A10000202C00000100000001 /* FilePreviewSheetView.swift in Sources */,
 				A10000212C00000100000001 /* WorkspaceFilesBrowserView.swift in Sources */,
 				A100001E2C00000100000001 /* SystemEventCardView.swift in Sources */,
@@ -337,6 +356,7 @@
 				A10000132C00000100000001 /* Haptics.swift in Sources */,
 				A10000142C00000100000001 /* DemoShowcaseFixtures.swift in Sources */,
 				A100001C2C00000100000001 /* MobileNotificationManager.swift in Sources */,
+				A10000242C00000100000001 /* MermaidDiagramRenderer.swift in Sources */,
 				A10000152C00000100000001 /* OnboardingView.swift in Sources */,
 				A10000172C00000100000001 /* NousAppIntents.swift in Sources */,
 			);
