@@ -505,6 +505,7 @@ describe("@nous/hub Mobile Client Foundation: Dual Opt-In, QR Pairing, Delta Syn
       dbPath: ":memory:",
       apiToken: "push-admin-token",
       profileName: "home",
+      networkBoundary: "lan_with_relay",
       pushFetch: mockPushFetch,
       artifactPruneIntervalMs: 0,
       browserLeaseSweepIntervalMs: 0,

@@ -1,7 +1,13 @@
 import { createCipheriv, createHmac, randomBytes } from "node:crypto";
-import type { DevicePushChannelInternalRecord } from "@nous/core-engine";
+import {
+  GuardrailError,
+  isSilentNoReply,
+  type DevicePushChannelInternalRecord,
+} from "@nous/core-engine";
+import { redactSecrets } from "@nous/knowledge";
 import type { ApprovalRequest, MobilePushEventKind } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { assertSafeOutboundUrl } from "../utils/outbound-url.js";
 
 export interface MobilePushPayload {
   kind: MobilePushEventKind;
@@ -175,13 +181,16 @@ export class MobilePushService {
     const hubId = this.resolveHubId();
     const sess = this.ctx.orchestrator.getSession(evt.sessionId);
     const bot = sess ? this.ctx.orchestrator.getBot(sess.botId) : null;
-    const prefix = bot?.name ? `${bot.name}` : "Nous";
-    const sessionLabel = sess?.title ? `${prefix} · ${sess.title}` : prefix;
+    const prefix = bot?.name ? redactSecrets(bot.name) : "Nous";
+    const sessionLabel = sess?.title ? `${prefix} · ${redactSecrets(sess.title)}` : prefix;
 
     if (evt.kind === "assistant_final") {
       const p = (evt.payload ?? {}) as { finalText?: unknown };
+      if (typeof p.finalText === "string" && isSilentNoReply(p.finalText)) {
+        return null;
+      }
       const snippet = typeof p.finalText === "string" && p.finalText.trim()
-        ? truncateText(p.finalText, 140)
+        ? truncateText(redactSecrets(p.finalText), 140)
         : "Turn completed.";
       return {
         kind: "turn_completed",
@@ -197,7 +206,7 @@ export class MobilePushService {
     if (evt.kind === "error") {
       const p = (evt.payload ?? {}) as { message?: unknown };
       const msg = typeof p.message === "string" && p.message.trim()
-        ? truncateText(p.message, 140)
+        ? truncateText(redactSecrets(p.message), 140)
         : "Turn failed.";
       return {
         kind: "turn_failed",
@@ -212,8 +221,10 @@ export class MobilePushService {
 
     if (evt.kind === "approval_req") {
       const req = (evt.payload ?? {}) as Partial<ApprovalRequest>;
-      const tool = req.toolName ? String(req.toolName) : "Tool";
-      const summary = req.summary ? truncateText(String(req.summary), 120) : `Approval required for ${tool}`;
+      const tool = req.toolName ? redactSecrets(String(req.toolName)) : "Tool";
+      const summary = req.summary
+        ? truncateText(redactSecrets(String(req.summary)), 120)
+        : `Approval required for ${tool}`;
       return {
         kind: "approval_req",
         hubId,
@@ -227,9 +238,11 @@ export class MobilePushService {
 
     if (evt.kind === "decision_requested") {
       const p = (evt.payload ?? {}) as { title?: unknown; question?: unknown };
-      const title = typeof p.title === "string" && p.title.trim() ? p.title.trim() : "Decision Needed";
+      const title = typeof p.title === "string" && p.title.trim()
+        ? redactSecrets(p.title.trim())
+        : "Decision Needed";
       const body = typeof p.question === "string" && p.question.trim()
-        ? truncateText(p.question, 140)
+        ? truncateText(redactSecrets(p.question), 140)
         : "An agent is waiting for your decision.";
       return {
         kind: "decision_requested",
@@ -316,7 +329,21 @@ export class MobilePushService {
           error: "BARK_ENDPOINT_OR_KEY_MISSING",
         };
       }
-      const base = channel.endpointUrl.replace(/\/+$/, "");
+      let safeEndpoint: string;
+      try {
+        safeEndpoint = assertSafeOutboundUrl(channel.endpointUrl, {
+          networkBoundary: this.ctx.networkBoundary,
+          label: "Push endpointUrl",
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          provider: "bark",
+          deepLinkUrl,
+          error: err instanceof GuardrailError ? err.code : "SSRF_URL_BLOCKED",
+        };
+      }
+      const base = safeEndpoint.replace(/\/+$/, "");
       const pushUrl = base.endsWith("/push") ? base : `${base}/push`;
       const level = payload.urgent ? "timeSensitive" : "active";
       const barkMessage: Record<string, unknown> = {
@@ -384,6 +411,20 @@ export class MobilePushService {
         error: "WEBHOOK_ENDPOINT_MISSING",
       };
     }
+    let safeWebhookEndpoint: string;
+    try {
+      safeWebhookEndpoint = assertSafeOutboundUrl(channel.endpointUrl, {
+        networkBoundary: this.ctx.networkBoundary,
+        label: "Push endpointUrl",
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        provider: "webhook",
+        deepLinkUrl,
+        error: err instanceof GuardrailError ? err.code : "SSRF_URL_BLOCKED",
+      };
+    }
 
     const webhookBody = JSON.stringify({
       event: payload.kind,
@@ -409,7 +450,7 @@ export class MobilePushService {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     timer.unref?.();
     try {
-      const res = await this.fetchImpl(channel.endpointUrl, {
+      const res = await this.fetchImpl(safeWebhookEndpoint, {
         method: "POST",
         headers,
         body: webhookBody,

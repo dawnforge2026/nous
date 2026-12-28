@@ -1224,6 +1224,9 @@ export class FailoverService {
 
     this.ctx.mutatingToolCallsByRun.delete(params.failedRunId);
     this.ctx.eventBus.emitDurable(publishedEvent);
+    if (decision.action === "same_turn_retry") {
+      this.ctx.notifyOutboxEnqueued("turn");
+    }
 
     const updatedSession = this.deps.getSession(params.sessionId)!;
     return {

@@ -15,6 +15,7 @@ import type {
   BrowserTakeoverRecord,
   CanonicalTurnEvent,
   ClientDeviceRecord,
+  ClientDeviceScope,
   CowStrategy,
   CronJob,
   CronScheduleMode,
@@ -123,7 +124,12 @@ import {
   type RecordAcpExtensionParams,
   type RecordAcpExtensionResult,
 } from "./orchestrator/failover.js";
-import { HistorySearchService } from "./orchestrator/history-search.js";
+import {
+  HistorySearchService,
+  type GlobalSearchEntityType,
+  type GlobalSearchHit,
+  type GlobalSearchOptions,
+} from "./orchestrator/history-search.js";
 import { HooksAndRelayService } from "./orchestrator/hooks.js";
 import { LifecycleReportService } from "./orchestrator/lifecycle.js";
 import {
@@ -285,6 +291,11 @@ export {
   type UpdateExternalDelegationParams,
   type UpdateExternalDelegationResult,
 } from "./orchestrator/external-delegations.js";
+export {
+  type GlobalSearchEntityType,
+  type GlobalSearchHit,
+  type GlobalSearchOptions,
+} from "./orchestrator/history-search.js";
 export {
   DEFAULT_SYNC_CHANGELOG_MAX_AGE_MS,
   DEFAULT_SYNC_CHANGELOG_MAX_ROWS,
@@ -510,6 +521,10 @@ export class CoreOrchestrator {
     listener: (info: SessionMetricsUpdatedNotification) => void,
   ): () => void {
     return this.ctx.onSessionMetricsUpdated(listener);
+  }
+
+  public onOutboxEnqueued(listener: (lane: OutboxLane) => void): () => void {
+    return this.ctx.onOutboxEnqueued(listener);
   }
 
   public onSessionLifecycle(listener: (evt: SessionLifecycleEvent) => void): () => void {
@@ -1105,6 +1120,7 @@ export class CoreOrchestrator {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }): { accepted: boolean; reason?: string } {
     return this.turns.ingestTurnEvent(params);
   }
@@ -1374,6 +1390,10 @@ export class CoreOrchestrator {
     return this.historySearch.searchSessionEvents(query, limit, opts);
   }
 
+  public searchGlobal(query: string, opts?: GlobalSearchOptions): GlobalSearchHit[] {
+    return this.historySearch.searchGlobal(query, opts);
+  }
+
   public compactColdToolResults(olderThanMs = 30 * 24 * 60 * 60 * 1000, now = Date.now()): number {
     return this.historySearch.compactColdToolResults(olderThanMs, now);
   }
@@ -1502,6 +1522,10 @@ export class CoreOrchestrator {
     opts?: { sessionId?: string },
   ): CronJob | null {
     return this.channelsCronDrafts.reschedulePendingOneShotWakeup(id, nextRunAt, opts);
+  }
+
+  public restoreClaimedOneShotWakeup(job: CronJob, nextRunAt: number): CronJob | null {
+    return this.channelsCronDrafts.restoreClaimedOneShotWakeup(job, nextRunAt);
   }
 
   public deferOneShotCronJob(
@@ -2171,6 +2195,13 @@ export class CoreOrchestrator {
     return this.mobileDevicesSync.touchClientDeviceLastSeen(deviceId, now);
   }
 
+  public updateClientDevice(
+    deviceId: string,
+    patch: { label?: string; scopes?: ClientDeviceScope[] },
+  ): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.updateClientDevice(deviceId, patch);
+  }
+
   public revokeClientDevice(deviceId: string, now = Date.now()): ClientDeviceRecord | null {
     return this.mobileDevicesSync.revokeClientDevice(deviceId, now);
   }
@@ -2220,5 +2251,89 @@ export class CoreOrchestrator {
     eventKind: MobilePushEventKind,
   ): DevicePushChannelInternalRecord[] {
     return this.mobileDevicesSync.listEnabledDevicePushChannelsForEvent(eventKind);
+  }
+
+  // ---------- Durable Hub Hooks & Periodic SQLite Maintenance (SQLite v25) ----------
+
+  public upsertHubHook(params: {
+    id: string;
+    definitionJson: string;
+    webhookSecret?: string | null;
+    now?: number;
+  }): void {
+    this.hooksAndRelay.upsertHubHook(params);
+  }
+
+  public deleteHubHook(id: string): boolean {
+    return this.hooksAndRelay.deleteHubHook(id);
+  }
+
+  public listHubHooks(): Array<{
+    id: string;
+    definitionJson: string;
+    webhookSecret: string | null;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    return this.hooksAndRelay.listHubHooks();
+  }
+
+  public runMaintenance(opts?: {
+    now?: number;
+    outboxMaxAgeMs?: number;
+    receiptsMaxAgeMs?: number;
+    hookRunsMaxAgeMs?: number;
+  }): {
+    prunedOutbox: number;
+    prunedReceipts: number;
+    prunedHookRuns: number;
+    prunedSyncChangelog: number;
+  } {
+    const now = opts?.now ?? Date.now();
+    const outboxCutoff = now - (opts?.outboxMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
+    const receiptsCutoff = now - (opts?.receiptsMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
+    const hookRunsCutoff = now - (opts?.hookRunsMaxAgeMs ?? 30 * 24 * 60 * 60 * 1000);
+
+    let prunedOutbox = 0;
+    let prunedReceipts = 0;
+    let prunedHookRuns = 0;
+    let prunedSyncChangelog = 0;
+
+    this.ctx.coreDb.transaction(() => {
+      prunedOutbox = Number(
+        this.ctx.coreDb.db
+          .prepare(
+            `DELETE FROM outbox_effects
+             WHERE status IN ('done', 'dead', 'retired') AND updated_at < ?`,
+          )
+          .run(outboxCutoff).changes ?? 0,
+      );
+      prunedReceipts = Number(
+        this.ctx.coreDb.db
+          .prepare("DELETE FROM mutation_receipts WHERE created_at < ?")
+          .run(receiptsCutoff).changes ?? 0,
+      );
+      prunedHookRuns = Number(
+        this.ctx.coreDb.db
+          .prepare("DELETE FROM hub_hook_runs WHERE created_at < ?")
+          .run(hookRunsCutoff).changes ?? 0,
+      );
+      prunedSyncChangelog = this.ctx.pruneSyncChangelogInTx({ now });
+    });
+
+    if (this.ctx.coreDb.dbPath !== ":memory:") {
+      try {
+        this.ctx.coreDb.db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+      } catch {
+        // Best-effort WAL checkpoint
+      }
+    }
+
+    return {
+      prunedOutbox,
+      prunedReceipts,
+      prunedHookRuns,
+      prunedSyncChangelog,
+    };
   }
 }

@@ -4,6 +4,8 @@ import { UiWsSubscribeMessageSchema, type UiWsEphemeralMode } from "@nous/protoc
 
 export const UI_WS_PING_INTERVAL_MS = 30_000;
 export const UI_WS_MAX_BUFFERED_BYTES = 1_048_576;
+export const VIRTUAL_UI_WS_MAX_BUFFERED_BYTES = 512 * 1024; // 512 KiB
+export const VIRTUAL_UI_WS_IDLE_TIMEOUT_MS = 5 * 60_000;
 
 export interface UiClientTransport {
   readonly id: string;
@@ -24,6 +26,7 @@ interface UiClientSubscriptionState {
 
 export interface UiSocketHubOptions {
   uiPingIntervalMs?: number;
+  virtualClientIdleTimeoutMs?: number;
   getLatestSyncSeq?: () => number;
 }
 
@@ -44,19 +47,27 @@ export class UiSocketHub {
   private readonly wsState = new WeakMap<WebSocket, UiClientSubscriptionState>();
   private readonly virtualClients = new Map<
     string,
-    { transport: UiClientTransport; state: UiClientSubscriptionState }
+    { transport: UiClientTransport; state: UiClientSubscriptionState; lastSeenAt: number }
   >();
   private readonly uiPingIntervalMs: number;
+  private readonly virtualClientIdleTimeoutMs: number;
   private readonly getLatestSyncSeq?: () => number;
   private heartbeatTimer: NodeJS.Timeout | null = null;
 
   constructor(optsOrPingMs: number | UiSocketHubOptions = UI_WS_PING_INTERVAL_MS) {
     if (typeof optsOrPingMs === "number") {
       this.uiPingIntervalMs = optsOrPingMs;
+      this.virtualClientIdleTimeoutMs = VIRTUAL_UI_WS_IDLE_TIMEOUT_MS;
     } else {
       this.uiPingIntervalMs = optsOrPingMs.uiPingIntervalMs ?? UI_WS_PING_INTERVAL_MS;
+      this.virtualClientIdleTimeoutMs =
+        optsOrPingMs.virtualClientIdleTimeoutMs ?? VIRTUAL_UI_WS_IDLE_TIMEOUT_MS;
       this.getLatestSyncSeq = optsOrPingMs.getLatestSyncSeq;
     }
+  }
+
+  public get virtualClientCount(): number {
+    return this.virtualClients.size;
   }
 
   public handleUiSocket(
@@ -130,7 +141,8 @@ export class UiSocketHub {
       ephemeralMode: "all",
       activeSessionId: null,
     };
-    this.virtualClients.set(id, { transport, state });
+    const entry = { transport, state, lastSeenAt: Date.now() };
+    this.virtualClients.set(id, entry);
 
     const latestSyncSeq = this.getLatestSyncSeq?.();
     if (transport.isOpen()) {
@@ -152,6 +164,7 @@ export class UiSocketHub {
     return {
       id,
       handleInboundText: (raw: string) => {
+        entry.lastSeenAt = Date.now();
         this.handleControlFrame(raw, state, (reply) => {
           if (transport.isOpen()) {
             transport.send(reply);
@@ -247,7 +260,7 @@ export class UiSocketHub {
         this.virtualClients.delete(id);
         continue;
       }
-      if (isEphemeral && entry.transport.bufferedAmount() > UI_WS_MAX_BUFFERED_BYTES) {
+      if (isEphemeral && entry.transport.bufferedAmount() > VIRTUAL_UI_WS_MAX_BUFFERED_BYTES) {
         continue;
       }
       if (!this.shouldDeliverToClient(isEphemeral, eventSessionId, entry.state)) {
@@ -337,6 +350,24 @@ export class UiSocketHub {
             ws.terminate();
           } catch {
             // ignore
+          }
+        }
+      }
+
+      if (this.virtualClientIdleTimeoutMs > 0) {
+        const now = Date.now();
+        for (const [id, entry] of [...this.virtualClients.entries()]) {
+          if (!entry.transport.isOpen()) {
+            this.virtualClients.delete(id);
+            continue;
+          }
+          if (now - entry.lastSeenAt > this.virtualClientIdleTimeoutMs) {
+            this.virtualClients.delete(id);
+            try {
+              entry.transport.close(1001, "IDLE_TIMEOUT");
+            } catch {
+              // ignore
+            }
           }
         }
       }

@@ -9,6 +9,7 @@ import {
 import { resolveDefaultContextWindowTokens } from "../continuity.js";
 import type { DurableEventBroadcast } from "../event-bus.js";
 import type { OrchestratorContext } from "./context.js";
+import { formatSessionPreviewText } from "./helpers.js";
 import {
   GuardrailError,
   type AffectedBatchParent,
@@ -181,6 +182,7 @@ export class SessionControlService {
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
     let resolvedSessionId = params.sessionId;
+    let enqueuedControlCancel = false;
 
     this.ctx.coreDb.transaction(() => {
       const sess = this.assertCanRollback(params.sessionId, params.targetTurn);
@@ -226,6 +228,15 @@ export class SessionControlService {
              AND (turn_index IS NULL OR turn_index > ?)`,
         )
         .run(now, sess.id, params.targetTurn);
+
+      // Supersede any pending approval_requests on this session
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE approval_requests
+           SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+           WHERE session_id = ? AND status = 'pending'`,
+        )
+        .run(now, sess.id);
 
       // Cancel any pending steer recoveries belonging to rolled-back turns
       this.ctx.coreDb.db
@@ -281,6 +292,7 @@ export class SessionControlService {
             now,
             now,
           );
+        enqueuedControlCancel = true;
       }
 
       // Restore latest_plan_json from the last non-superseded plan_update at or before targetTurn
@@ -398,6 +410,52 @@ export class SessionControlService {
         restoredStepCount += 1;
       }
 
+      // Recompute inline session previews from non-superseded events at or before targetTurn
+      const firstPreviewRow = this.ctx.coreDb.db
+        .prepare(
+          `SELECT payload_json FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0 AND kind = 'user_msg'
+           ORDER BY seq ASC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as { payload_json: string } | undefined;
+      let restoredFirstPreview: string | null = null;
+      if (firstPreviewRow) {
+        try {
+          const p = JSON.parse(firstPreviewRow.payload_json) as { text?: unknown };
+          if (typeof p.text === "string") {
+            restoredFirstPreview = formatSessionPreviewText(p.text, 120);
+          }
+        } catch {
+          restoredFirstPreview = null;
+        }
+      }
+      const lastPreviewRow = this.ctx.coreDb.db
+        .prepare(
+          `SELECT kind, payload_json FROM session_events
+           WHERE session_id = ? AND turn_index <= ? AND superseded = 0
+             AND kind IN ('user_msg', 'assistant_final', 'child_report')
+           ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(sess.id, params.targetTurn) as { kind: string; payload_json: string } | undefined;
+      let restoredLastPreview: string | null = restoredFirstPreview;
+      if (lastPreviewRow) {
+        try {
+          const p = JSON.parse(lastPreviewRow.payload_json) as { text?: unknown; finalText?: unknown };
+          const rawText =
+            lastPreviewRow.kind === "assistant_final"
+              ? typeof p.finalText === "string"
+                ? p.finalText
+                : ""
+              : typeof p.text === "string"
+                ? p.text
+                : "";
+          const formatted = formatSessionPreviewText(rawText, 120);
+          if (formatted) restoredLastPreview = formatted;
+        } catch {
+          // keep fallback
+        }
+      }
+
       this.ctx.coreDb.db
         .prepare(
           `UPDATE sessions SET
@@ -410,6 +468,8 @@ export class SessionControlService {
              last_turn_input_tokens = ?,
              last_turn_context_tokens = ?,
              peak_context_tokens = ?,
+             first_user_preview = ?,
+             last_message_preview = ?,
              updated_at = ?
            WHERE id = ?`,
         )
@@ -422,6 +482,8 @@ export class SessionControlService {
           restoredInputTokens,
           restoredContextTokens,
           restoredContextTokens,
+          restoredFirstPreview,
+          restoredLastPreview,
           now,
           sess.id,
         );
@@ -448,6 +510,9 @@ export class SessionControlService {
 
     if (published) {
       this.ctx.eventBus.emitDurable(published);
+    }
+    if (enqueuedControlCancel) {
+      this.ctx.notifyOutboxEnqueued("control");
     }
 
     return this.deps.getSession(resolvedSessionId)!;
@@ -526,6 +591,14 @@ export class SessionControlService {
           .prepare(
             `UPDATE delegation_batches SET status = 'cancelled', updated_at = ?
              WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
+          )
+          .run(now, s.id);
+
+        this.ctx.coreDb.db
+          .prepare(
+            `UPDATE approval_requests
+             SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+             WHERE session_id = ? AND status = 'pending'`,
           )
           .run(now, s.id);
 
@@ -657,6 +730,9 @@ export class SessionControlService {
     for (const evt of published) {
       this.ctx.eventBus.emitDurable(evt);
     }
+    if (cancelledSessionIds.length > 0) {
+      this.ctx.notifyOutboxEnqueued("control");
+    }
 
     return {
       cancelledSessionIds,
@@ -713,9 +789,6 @@ export class SessionControlService {
     const info = this.ctx.coreDb.db
       .prepare("UPDATE jobs SET dismissed_at = COALESCE(dismissed_at, ?) WHERE id = ?")
       .run(now, jobId);
-    if (Number(info.changes) > 0) {
-      this.ctx.recordSyncChangeInTx("job", jobId, "upsert", now);
-    }
     return Number(info.changes) > 0;
   }
 
@@ -733,9 +806,6 @@ export class SessionControlService {
         let dismissed = 0;
         for (const id of uniqueIds) {
           const info = stmt.run(now, id);
-          if (Number(info.changes) > 0) {
-            this.ctx.recordSyncChangeInTx("job", id, "upsert", now);
-          }
           dismissed += Number(info.changes);
         }
         return dismissed;
@@ -748,9 +818,6 @@ export class SessionControlService {
            AND dismissed_at IS NULL`,
       )
       .run(now);
-    if (Number(info.changes) > 0) {
-      this.ctx.recordSyncChangeInTx("job", "bulk_dismiss", "upsert", now);
-    }
     return Number(info.changes);
   }
 

@@ -161,6 +161,10 @@ export interface CronSchedulerDeps {
   shouldDeferOneShotJob?: (job: CronJob, now: number) => boolean;
   /** Atomic claim callback for `scheduleMode === "once"` jobs; returns true iff this caller won exact-once fire. */
   claimOneShotJob?: (jobId: string, now: number) => boolean;
+  /** Optional preservation/retry callback invoked if a claimed one-shot job fails transiently during dispatch. */
+  deferOneShotJob?: (job: CronJob, nextRunAt: number) => void;
+  /** Optional error hook invoked when an individual job fails inside `tick()`. */
+  onJobError?: (job: CronJob, err: unknown) => void;
   onTrigger: (job: CronJob, now: Date) => Promise<{ deferred?: boolean } | void>;
 }
 
@@ -206,37 +210,54 @@ export class HubCronScheduler {
       for (const job of this.deps.listJobs()) {
         if (!job.enabled) continue;
 
-        if (job.scheduleMode === "once") {
-          if (job.firedAt !== null && job.firedAt !== undefined) continue;
-          if (typeof job.runAt !== "number" || !Number.isFinite(job.runAt) || job.runAt > nowMs) {
-            continue;
-          }
-          if (this.deps.shouldDeferOneShotJob?.(job, nowMs)) {
-            continue;
-          }
-          if (this.deps.claimOneShotJob) {
-            if (!this.deps.claimOneShotJob(job.id, nowMs)) {
+        try {
+          if (job.scheduleMode === "once") {
+            if (job.firedAt !== null && job.firedAt !== undefined) continue;
+            if (typeof job.runAt !== "number" || !Number.isFinite(job.runAt) || job.runAt > nowMs) {
               continue;
             }
-          } else {
-            if (this.fallbackClaimedOnce.has(job.id)) continue;
-            this.fallbackClaimedOnce.add(job.id);
-            this.deps.markJobRan(job.id, nowMs);
+            if (this.deps.shouldDeferOneShotJob?.(job, nowMs)) {
+              continue;
+            }
+            let claimedViaCallback = false;
+            if (this.deps.claimOneShotJob) {
+              if (!this.deps.claimOneShotJob(job.id, nowMs)) {
+                continue;
+              }
+              claimedViaCallback = true;
+            } else {
+              if (this.fallbackClaimedOnce.has(job.id)) continue;
+              this.fallbackClaimedOnce.add(job.id);
+              this.deps.markJobRan(job.id, nowMs);
+            }
+            try {
+              const outcome = await this.deps.onTrigger(job, now);
+              if (!outcome || !outcome.deferred) {
+                triggered.push(job.id);
+              }
+            } catch (triggerErr) {
+              // Preserve & retry one-shot wakeup on transient dispatch failure instead of losing it
+              if (claimedViaCallback) {
+                this.deps.deferOneShotJob?.(job, nowMs + 15_000);
+              } else {
+                this.fallbackClaimedOnce.delete(job.id);
+              }
+              this.deps.onJobError?.(job, triggerErr);
+            }
+            continue;
           }
-          const outcome = await this.deps.onTrigger(job, now);
-          if (!outcome || !outcome.deferred) {
+
+          if (job.lastRunAt && Math.floor(job.lastRunAt / 60_000) === minuteBucket) {
+            continue;
+          }
+          if (matchesCronExpression(job.cronExpr, now, job.timezone)) {
+            this.deps.markJobRan(job.id, nowMs);
+            await this.deps.onTrigger(job, now);
             triggered.push(job.id);
           }
-          continue;
-        }
-
-        if (job.lastRunAt && Math.floor(job.lastRunAt / 60_000) === minuteBucket) {
-          continue;
-        }
-        if (matchesCronExpression(job.cronExpr, now, job.timezone)) {
-          this.deps.markJobRan(job.id, nowMs);
-          await this.deps.onTrigger(job, now);
-          triggered.push(job.id);
+        } catch (err) {
+          // Per-job fault isolation: one failing job must NEVER block subsequent jobs in the tick
+          this.deps.onJobError?.(job, err);
         }
       }
     } finally {

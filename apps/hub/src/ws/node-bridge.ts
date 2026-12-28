@@ -61,6 +61,9 @@ export class NodeNotConnectedError extends Error implements OutboxRetryableError
   }
 }
 
+export const NODE_WS_STREAM_BACKPRESSURE_BYTES = 256 * 1024; // 256 KiB
+export const NODE_WS_DRAIN_POLL_MS = 16;
+
 export interface ConnectedNode {
   nodeId: string;
   ws: WebSocket;
@@ -70,6 +73,7 @@ export interface ConnectedNode {
   normalQueue: string[];
   streamQueue: string[];
   flushing: boolean;
+  drainTimer: NodeJS.Timeout | null;
   missedPongs: number;
   lastSeenAt: number;
   lastPingSentAt: number;
@@ -167,6 +171,7 @@ export interface NodeWsBridgeCallbacks {
     generation: number;
     event: CanonicalTurnEvent;
     worktreePath?: string;
+    nodeSeq?: number;
   }) => { accepted: boolean; reason?: string };
   sanitizeApprovalRequestForPersistence: (req: ApprovalRequest) => ApprovalRequest;
   reconcileNodeBrowserLeases: (nodeId: string, activeBrowserLeases: BrowserTabLease[]) => void;
@@ -419,6 +424,10 @@ export class NodeWsBridge implements NodeTransportBridge {
     this.pendingRpcs.clear();
 
     for (const conn of this.nodes.values()) {
+      if (conn.drainTimer) {
+        clearTimeout(conn.drainTimer);
+        conn.drainTimer = null;
+      }
       conn.ws.close();
     }
     this.nodes.clear();
@@ -458,6 +467,7 @@ export class NodeWsBridge implements NodeTransportBridge {
     }
 
     const effectiveWorktreePath = worktreePath ?? push.worktreePath;
+    const durableNodeSeq = !isEphemeral && push.seq > 0 ? push.seq : undefined;
     if (this.opts.callbacks.handleIncomingTurnEvent) {
       this.opts.callbacks.handleIncomingTurnEvent({
         sessionId: push.sessionId,
@@ -465,6 +475,7 @@ export class NodeWsBridge implements NodeTransportBridge {
         generation: push.generation,
         event: push.event,
         worktreePath: effectiveWorktreePath,
+        ...(durableNodeSeq !== undefined ? { nodeSeq: durableNodeSeq } : {}),
       });
     } else {
       const enrichedEvent = this.opts.callbacks.enrichIncomingTurnEvent(
@@ -477,6 +488,7 @@ export class NodeWsBridge implements NodeTransportBridge {
         generation: push.generation,
         event: enrichedEvent,
         worktreePath: effectiveWorktreePath,
+        ...(durableNodeSeq !== undefined ? { nodeSeq: durableNodeSeq } : {}),
       });
     }
   }
@@ -614,6 +626,10 @@ export class NodeWsBridge implements NodeTransportBridge {
 
         const prevConn = this.nodes.get(authedNodeId);
         if (prevConn && prevConn.ws !== ws) {
+          if (prevConn.drainTimer) {
+            clearTimeout(prevConn.drainTimer);
+            prevConn.drainTimer = null;
+          }
           prevConn.ws.close(4000, "Superseded by newer node connection");
         }
         const now = Date.now();
@@ -631,6 +647,7 @@ export class NodeWsBridge implements NodeTransportBridge {
           normalQueue: [],
           streamQueue: [],
           flushing: false,
+          drainTimer: null,
           missedPongs: 0,
           lastSeenAt: now,
           lastPingSentAt: now,
@@ -841,7 +858,12 @@ export class NodeWsBridge implements NodeTransportBridge {
     });
 
     ws.on("close", () => {
-      if (authedNodeId && this.nodes.get(authedNodeId)?.ws === ws) {
+      const current = authedNodeId ? this.nodes.get(authedNodeId) : undefined;
+      if (authedNodeId && current?.ws === ws) {
+        if (current.drainTimer) {
+          clearTimeout(current.drainTimer);
+          current.drainTimer = null;
+        }
         this.nodes.delete(authedNodeId);
         this.opts.orchestrator.markNodeOffline(authedNodeId);
         this.opts.callbacks.broadcastNodeStatus(authedNodeId, "offline");
@@ -861,6 +883,10 @@ export class NodeWsBridge implements NodeTransportBridge {
   }
 
   private evictDeadNode(nodeId: string, conn: ConnectedNode, reason: string): void {
+    if (conn.drainTimer) {
+      clearTimeout(conn.drainTimer);
+      conn.drainTimer = null;
+    }
     if (this.nodes.get(nodeId) === conn) {
       this.nodes.delete(nodeId);
     }
@@ -879,7 +905,7 @@ export class NodeWsBridge implements NodeTransportBridge {
     if (priority === "control") {
       conn.controlQueue.push(payload);
     } else if (priority === "stream") {
-      if (conn.streamQueue.length > 64) {
+      while (conn.streamQueue.length >= 64) {
         conn.streamQueue.shift(); // bounded backpressure: drop oldest stream frame, never starve control!
       }
       conn.streamQueue.push(payload);
@@ -889,14 +915,35 @@ export class NodeWsBridge implements NodeTransportBridge {
     this.flushNodeQueue(conn);
   }
 
+  private scheduleNodeDrain(conn: ConnectedNode): void {
+    if (conn.drainTimer || conn.ws.readyState !== conn.ws.OPEN) return;
+    conn.drainTimer = setTimeout(() => {
+      conn.drainTimer = null;
+      this.flushNodeQueue(conn);
+    }, NODE_WS_DRAIN_POLL_MS);
+    conn.drainTimer.unref?.();
+  }
+
   private flushNodeQueue(conn: ConnectedNode): void {
     if (conn.flushing || conn.ws.readyState !== conn.ws.OPEN) return;
     conn.flushing = true;
     try {
       while (conn.ws.readyState === conn.ws.OPEN) {
-        const next =
-          conn.controlQueue.shift() ?? conn.normalQueue.shift() ?? conn.streamQueue.shift();
-        if (!next) break;
+        // Control frames ALWAYS bypass backpressure and flush immediately
+        const controlNext = conn.controlQueue.shift();
+        if (controlNext !== undefined) {
+          conn.ws.send(controlNext);
+          continue;
+        }
+        if (conn.normalQueue.length === 0 && conn.streamQueue.length === 0) {
+          break;
+        }
+        if (conn.ws.bufferedAmount > NODE_WS_STREAM_BACKPRESSURE_BYTES) {
+          this.scheduleNodeDrain(conn);
+          break;
+        }
+        const next = conn.normalQueue.shift() ?? conn.streamQueue.shift();
+        if (next === undefined) break;
         conn.ws.send(next);
       }
     } finally {

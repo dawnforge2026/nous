@@ -450,4 +450,59 @@ export class HooksAndRelayService {
     }
     return this.pairRelayPeer(params);
   }
+
+  // ---------- Durable Hub Hooks Persistence (SQLite v25 `hub_hooks`) ----------
+
+  public upsertHubHook(params: {
+    id: string;
+    definitionJson: string;
+    webhookSecret?: string | null;
+    now?: number;
+  }): void {
+    const now = params.now ?? Date.now();
+    this.ctx.coreDb.db
+      .prepare(
+        `INSERT INTO hub_hooks (id, definition_json, webhook_secret, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           definition_json = excluded.definition_json,
+           webhook_secret = excluded.webhook_secret,
+           updated_at = excluded.updated_at`,
+      )
+      .run(params.id, params.definitionJson, params.webhookSecret ?? null, now, now);
+  }
+
+  public deleteHubHook(id: string): boolean {
+    const info = this.ctx.coreDb.db.prepare("DELETE FROM hub_hooks WHERE id = ?").run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  public listHubHooks(): Array<{
+    id: string;
+    definitionJson: string;
+    webhookSecret: string | null;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT id, definition_json, webhook_secret, created_at, updated_at
+         FROM hub_hooks
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .all() as Array<{
+      id: string;
+      definition_json: string;
+      webhook_secret: string | null;
+      created_at: number;
+      updated_at: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      definitionJson: r.definition_json,
+      webhookSecret: r.webhook_secret ?? null,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+  }
 }

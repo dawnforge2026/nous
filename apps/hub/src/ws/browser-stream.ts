@@ -35,11 +35,15 @@ export interface BrowserStreamLockCallbacks {
   countFrozenSiblingBots: (nodeId: string, profileId: string) => number;
 }
 
+export const BROWSER_WS_PING_INTERVAL_MS = 30_000;
+export const BROWSER_WS_MAX_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MiB
+
 export interface BrowserStreamProxyOptions {
   orchestrator: CoreOrchestrator;
   nodeBridge: NodeTransportBridge;
   pausedLeases: Map<string, PausedBrowserLeaseEntry>;
   locks: BrowserStreamLockCallbacks;
+  pingIntervalMs?: number;
 }
 
 /**
@@ -49,14 +53,76 @@ export interface BrowserStreamProxyOptions {
  * - STRICTLY NEVER fabricates synthetic `ack`! Only forwards `{ type: "ack", seq }` received
  *   from the Web `<canvas>` after `drawImage()` completes.
  * - Enforces `spectate` read-only input guard (`READ_ONLY_SPECTATE`), runtime `set_mode`
- *   upgrades, exclusive `interactiveProfileLocks`, ordered `browser.stream_input` delivery
- *   (zero logging of `insert_text` payloads), and disconnect-during-`stream_start` cleanup.
+ *   upgrades (blocked when `forceSpectate` is set), exclusive `interactiveProfileLocks`,
+ *   per-device revocation disconnect (`4001`), 30s ping/pong eviction, and 2 MiB bufferedAmount guard.
  */
 export class BrowserStreamProxy {
   private readonly browserViewers = new Map<string, BrowserViewerEntry>();
   private readonly browserViewersByProfile = new Map<string, Set<string>>();
+  private readonly viewerAlive = new WeakMap<WebSocket, boolean>();
+  private readonly pingIntervalMs: number;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly opts: BrowserStreamProxyOptions) {}
+  constructor(private readonly opts: BrowserStreamProxyOptions) {
+    this.pingIntervalMs = opts.pingIntervalMs ?? BROWSER_WS_PING_INTERVAL_MS;
+  }
+
+  public startHeartbeat(): void {
+    if (this.heartbeatTimer || this.pingIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      for (const viewer of [...this.browserViewers.values()]) {
+        const ws = viewer.ws;
+        if (ws.readyState !== ws.OPEN) {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        if (this.viewerAlive.get(ws) === false) {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        this.viewerAlive.set(ws, false);
+        try {
+          ws.ping();
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, this.pingIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
+  public stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  public disconnectDevice(deviceId: string, code = 4001, reason = "DEVICE_REVOKED"): number {
+    let closed = 0;
+    for (const viewer of [...this.browserViewers.values()]) {
+      if (viewer.deviceId !== deviceId) continue;
+      closed += 1;
+      try {
+        viewer.ws.close(code, reason);
+      } catch {
+        // ignore
+      }
+    }
+    return closed;
+  }
 
   public hasActiveBrowserStream(nodeId: string, profileId: string): boolean {
     const viewers = this.browserViewersByProfile.get(`${nodeId}::${profileId}`);
@@ -122,17 +188,20 @@ export class BrowserStreamProxy {
     profileId: string,
     viewerId: string | undefined,
     payload: unknown,
+    opts?: { isFrame?: boolean },
   ): void {
     const rawStr = JSON.stringify(payload);
+    const sendIfReady = (viewer: BrowserViewerEntry) => {
+      if (viewer.ws.readyState !== viewer.ws.OPEN) return;
+      if (opts?.isFrame && viewer.ws.bufferedAmount > BROWSER_WS_MAX_BUFFERED_BYTES) {
+        return;
+      }
+      viewer.ws.send(rawStr);
+    };
     if (viewerId) {
       const viewer = this.browserViewers.get(viewerId);
-      if (
-        viewer &&
-        viewer.nodeId === nodeId &&
-        viewer.profileId === profileId &&
-        viewer.ws.readyState === viewer.ws.OPEN
-      ) {
-        viewer.ws.send(rawStr);
+      if (viewer && viewer.nodeId === nodeId && viewer.profileId === profileId) {
+        sendIfReady(viewer);
       }
       return;
     }
@@ -140,14 +209,14 @@ export class BrowserStreamProxy {
     if (!viewerIds || viewerIds.size === 0) return;
     for (const id of viewerIds) {
       const viewer = this.browserViewers.get(id);
-      if (viewer && viewer.ws.readyState === viewer.ws.OPEN) {
-        viewer.ws.send(rawStr);
+      if (viewer) {
+        sendIfReady(viewer);
       }
     }
   }
 
   public handleStreamFrame(nodeId: string, frame: BrowserStreamFrame): void {
-    this.deliverToBrowserViewers(nodeId, frame.profileId, frame.viewerId, frame);
+    this.deliverToBrowserViewers(nodeId, frame.profileId, frame.viewerId, frame, { isFrame: true });
   }
 
   public handleStreamEvent(nodeId: string, rpcEvent: BrowserStreamEventRpc): void {
@@ -273,6 +342,8 @@ export class BrowserStreamProxy {
     opts: {
       maxFps: number;
       mode: BrowserStreamMode;
+      forceSpectate?: boolean;
+      deviceId?: string;
       leaseId?: string;
       takeoverId?: string;
     },
@@ -306,17 +377,24 @@ export class BrowserStreamProxy {
     }
 
     const viewerId = `vw_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    const effectiveMode: BrowserStreamMode = opts.forceSpectate ? "spectate" : opts.mode;
     const viewer: BrowserViewerEntry = {
       viewerId,
       ws,
       nodeId,
       profileId,
-      mode: opts.mode,
+      mode: effectiveMode,
+      ...(opts.forceSpectate ? { forceSpectate: true } : {}),
+      ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
       ...(opts.leaseId ? { leaseId: opts.leaseId } : {}),
       ...(opts.takeoverId ? { takeoverId: opts.takeoverId } : {}),
       maxFps: opts.maxFps,
       connectedAt: Date.now(),
     };
+    this.viewerAlive.set(ws, true);
+    ws.on("pong", () => {
+      this.viewerAlive.set(ws, true);
+    });
 
     if (!profileViewers) {
       profileViewers = new Set<string>();
@@ -372,6 +450,7 @@ export class BrowserStreamProxy {
     };
 
     ws.on("message", (raw) => {
+      this.viewerAlive.set(ws, true);
       let rawJson: unknown;
       try {
         rawJson = JSON.parse(raw.toString("utf-8"));
@@ -397,6 +476,20 @@ export class BrowserStreamProxy {
       }
 
       if (msg.type === "set_mode") {
+        if (viewer.forceSpectate && msg.mode === "interactive") {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: "error",
+                profileId,
+                viewerId,
+                code: "FORBIDDEN_SCOPE",
+                message: 'Device scope "read_only" restricts browser streams to spectate mode',
+              }),
+            );
+          }
+          return;
+        }
         viewer.mode = msg.mode;
         if (msg.leaseId !== undefined) viewer.leaseId = msg.leaseId;
         if (msg.takeoverId !== undefined) viewer.takeoverId = msg.takeoverId;
@@ -521,6 +614,7 @@ export class BrowserStreamProxy {
   }
 
   public closeAll(): void {
+    this.stopHeartbeat();
     for (const viewer of [...this.browserViewers.values()]) {
       try {
         viewer.ws.close();

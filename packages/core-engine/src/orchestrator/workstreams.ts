@@ -152,7 +152,6 @@ export class WorkstreamService {
         briefMd,
         closureSummary: null,
       });
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return this.getWorkstream(id)!;
@@ -257,7 +256,6 @@ export class WorkstreamService {
         briefMd: nextBriefMd,
         closureSummary: existing.closureSummary ?? null,
       });
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return this.getWorkstream(id);
@@ -340,11 +338,9 @@ export class WorkstreamService {
           for (const sid of archivedSessionIds) {
             supersedeTakeover.run(now, sid);
             supersedeDecision.run(now, sid);
-            this.ctx.recordSyncChangeInTx("session", sid, "upsert", now);
           }
         }
       }
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return { workstream: this.getWorkstream(id)!, archivedSessionIds };
@@ -401,12 +397,8 @@ export class WorkstreamService {
                WHERE workstream_id = ? AND archived = 1`,
             )
             .run(now, id);
-          for (const sid of restoredSessionIds) {
-            this.ctx.recordSyncChangeInTx("session", sid, "upsert", now);
-          }
         }
       }
-      this.ctx.recordSyncChangeInTx("workstream", id, "upsert", now);
     });
 
     return { workstream: this.getWorkstream(id)!, restoredSessionIds };
@@ -427,9 +419,6 @@ export class WorkstreamService {
       this.ctx.coreDb.db.prepare("DELETE FROM workstream_docs_fts WHERE workstream_id = ?").run(id);
       this.ctx.coreDb.db.prepare("DELETE FROM workstream_fts WHERE workstream_id = ?").run(id);
       const info = this.ctx.coreDb.db.prepare("DELETE FROM workstreams WHERE id = ?").run(id);
-      if (Number(info.changes) > 0) {
-        this.ctx.recordSyncChangeInTx("workstream", id, "delete", now);
-      }
       return Number(info.changes) > 0;
     });
   }

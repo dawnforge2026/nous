@@ -684,7 +684,13 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
       userPrompt: "Start planning",
       useSandbox: false,
     });
-    await new Promise((r) => setTimeout(r, 120));
+    const waitDeadline = Date.now() + 2_000;
+    while (
+      Date.now() < waitDeadline &&
+      !capturedSystemPrompts.some((p) => p.sessionId === coordSess.id)
+    ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const dispatched = capturedSystemPrompts.find((p) => p.sessionId === coordSess.id);
     expect(dispatched?.systemPrompt).toContain("## Active Workstream Context");
     expect(dispatched?.systemPrompt).toContain("Pagination Alignment");

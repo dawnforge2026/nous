@@ -51,6 +51,8 @@ export interface BrowserViewerEntry {
   nodeId: string;
   profileId: string;
   mode: BrowserStreamMode;
+  forceSpectate?: boolean;
+  deviceId?: string;
   leaseId?: string;
   takeoverId?: string;
   maxFps: number;

@@ -1,4 +1,6 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { GuardrailError, type CoreOrchestrator } from "@nous/core-engine";
+import { redactUnknownPayload } from "@nous/knowledge";
 import {
   GuardHookDecisionSchema,
   HubHookDefinitionSchema,
@@ -12,8 +14,10 @@ import {
   type HubHookRunRecord,
   type HubHookSummaryStats,
   type HubHookUpdateInput,
+  type NetworkBoundary,
   type PermissionLevel,
 } from "@nous/protocol";
+import { assertSafeOutboundUrl } from "./utils/outbound-url.js";
 
 export interface GuardHookHandlerContext {
   eventName: GuardHookEventName;
@@ -63,8 +67,33 @@ export interface RegisteredHookSummary extends HubHookDefinition {
 
 interface StoredHookEntry {
   def: HubHookDefinition;
+  webhookSecret?: string | null;
   localGuard?: LocalGuardHookHandler;
   localObserver?: LocalObserverHookHandler;
+}
+
+function sanitizeHookDefForOutput(def: HubHookDefinition): HubHookDefinition {
+  if (def.webhookSecret === undefined) return { ...def };
+  const { webhookSecret: _secret, ...rest } = def;
+  return rest;
+}
+
+function buildSignedWebhookHeaders(
+  body: string,
+  secret: string | null | undefined,
+  timestampMs: number,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-nous-timestamp": String(timestampMs),
+  };
+  if (secret) {
+    const sig = createHmac("sha256", secret)
+      .update(`${timestampMs}.${body}`, "utf8")
+      .digest("hex");
+    headers["x-nous-signature"] = `sha256=${sig}`;
+  }
+  return headers;
 }
 
 class HookTimeoutError extends Error {
@@ -185,6 +214,7 @@ async function runWithTimeout<T>(
 
 export interface HubHookRegistryOptions {
   webhookFetch?: typeof fetch;
+  networkBoundary?: NetworkBoundary;
 }
 
 /**
@@ -195,11 +225,14 @@ export interface HubHookRegistryOptions {
  * - **Observer hooks** (`after_tool_call`, `after_turn`, `session_created`, `session_closed`,
  *   `approval_requested`, `approval_decided`): strictly fire-and-forget, timeout-guarded,
  *   NEVER block or crash the main loop, and persist audit rows to SQLite `hub_hook_runs`.
+ * - Durable persistence via SQLite `hub_hooks` table across Hub restarts; outbound webhook URLs
+ *   are SSRF/networkBoundary-checked, payloads are secret-redacted, and requests are HMAC-signed.
  */
 export class HubHookRegistry {
   private readonly entries = new Map<string, StoredHookEntry>();
   private readonly inFlightObservers = new Set<Promise<void>>();
   private readonly webhookFetch: typeof fetch;
+  private readonly networkBoundary: NetworkBoundary;
   private disposed = false;
 
   constructor(
@@ -207,6 +240,36 @@ export class HubHookRegistry {
     opts?: HubHookRegistryOptions,
   ) {
     this.webhookFetch = opts?.webhookFetch ?? globalThis.fetch.bind(globalThis);
+    this.networkBoundary = opts?.networkBoundary ?? "local_only";
+    this.hydratePersistedHooks();
+  }
+
+  private hydratePersistedHooks(): void {
+    try {
+      const persisted = this.orchestrator.listHubHooks();
+      for (const row of persisted) {
+        let rawDef: unknown;
+        try {
+          rawDef = JSON.parse(row.definitionJson);
+        } catch {
+          continue;
+        }
+        const parsed = HubHookDefinitionSchema.safeParse(rawDef);
+        if (!parsed.success || parsed.data.handlerType === "local") continue;
+        const cleanDef = sanitizeHookDefForOutput(parsed.data);
+        const secret =
+          row.webhookSecret ??
+          (cleanDef.handlerType === "webhook"
+            ? `nous_hk_${randomBytes(24).toString("hex")}`
+            : null);
+        this.entries.set(cleanDef.id, {
+          def: cleanDef,
+          webhookSecret: secret,
+        });
+      }
+    } catch {
+      // Ignore hydration errors on empty/partially initialized stores
+    }
   }
 
   public registerHook(
@@ -219,35 +282,68 @@ export class HubHookRegistry {
   ): HubHookDefinition {
     const inferredHandlerType =
       opts?.localGuard || opts?.localObserver ? "local" : rawDef.handlerType;
-    const def = HubHookDefinitionSchema.parse({
+    const parsed = HubHookDefinitionSchema.parse({
       ...rawDef,
       ...(inferredHandlerType ? { handlerType: inferredHandlerType } : {}),
     });
 
-    if (!opts?.replace && this.entries.has(def.id)) {
-      throw new GuardrailError("HOOK_ALREADY_EXISTS", `Hook "${def.id}" is already registered`);
+    if (!opts?.replace && this.entries.has(parsed.id)) {
+      throw new GuardrailError("HOOK_ALREADY_EXISTS", `Hook "${parsed.id}" is already registered`);
     }
-    if (def.handlerType === "local") {
-      if (def.kind === "guard" && !opts?.localGuard) {
+    if (parsed.handlerType === "local") {
+      if (parsed.kind === "guard" && !opts?.localGuard) {
         throw new GuardrailError(
           "INVALID_LOCAL_HOOK",
-          `Local guard hook "${def.id}" requires a localGuard handler`,
+          `Local guard hook "${parsed.id}" requires a localGuard handler`,
         );
       }
-      if (def.kind === "observer" && !opts?.localObserver) {
+      if (parsed.kind === "observer" && !opts?.localObserver) {
         throw new GuardrailError(
           "INVALID_LOCAL_HOOK",
-          `Local observer hook "${def.id}" requires a localObserver handler`,
+          `Local observer hook "${parsed.id}" requires a localObserver handler`,
         );
       }
     }
 
-    this.entries.set(def.id, {
-      def,
+    let safeWebhookUrl = parsed.webhookUrl;
+    if (parsed.handlerType === "webhook" || parsed.webhookUrl) {
+      if (!parsed.webhookUrl) {
+        throw new GuardrailError("INVALID_WEBHOOK_URL", `Webhook hook "${parsed.id}" requires webhookUrl`);
+      }
+      safeWebhookUrl = assertSafeOutboundUrl(parsed.webhookUrl, {
+        networkBoundary: this.networkBoundary,
+        label: "Hook webhookUrl",
+      });
+    }
+
+    const existing = this.entries.get(parsed.id);
+    const webhookSecret =
+      parsed.handlerType === "webhook"
+        ? (parsed.webhookSecret ??
+          existing?.webhookSecret ??
+          `nous_hk_${randomBytes(24).toString("hex")}`)
+        : null;
+
+    const cleanDef = sanitizeHookDefForOutput({
+      ...parsed,
+      ...(safeWebhookUrl ? { webhookUrl: safeWebhookUrl } : {}),
+    });
+
+    this.entries.set(cleanDef.id, {
+      def: cleanDef,
+      webhookSecret,
       localGuard: opts?.localGuard,
       localObserver: opts?.localObserver,
     });
-    return def;
+
+    if (cleanDef.handlerType !== "local") {
+      this.orchestrator.upsertHubHook({
+        id: cleanDef.id,
+        definitionJson: JSON.stringify(cleanDef),
+        webhookSecret,
+      });
+    }
+    return cleanDef;
   }
 
   public updateHook(id: string, rawPatch: HubHookUpdateInput): HubHookDefinition | null {
@@ -284,23 +380,68 @@ export class HubHookRegistry {
     if (patch.priority !== undefined) nextCandidate.priority = patch.priority;
 
     const validated = HubHookDefinitionSchema.parse(nextCandidate);
-    existing.def = validated;
-    return validated;
+    let safeWebhookUrl = validated.webhookUrl;
+    if (validated.handlerType === "webhook" || validated.webhookUrl) {
+      if (!validated.webhookUrl) {
+        throw new GuardrailError("INVALID_WEBHOOK_URL", `Webhook hook "${validated.id}" requires webhookUrl`);
+      }
+      safeWebhookUrl = assertSafeOutboundUrl(validated.webhookUrl, {
+        networkBoundary: this.networkBoundary,
+        label: "Hook webhookUrl",
+      });
+    }
+
+    let nextSecret = existing.webhookSecret ?? null;
+    if (patch.webhookSecret !== undefined) {
+      nextSecret =
+        patch.webhookSecret === null
+          ? validated.handlerType === "webhook"
+            ? `nous_hk_${randomBytes(24).toString("hex")}`
+            : null
+          : patch.webhookSecret;
+    } else if (validated.handlerType === "webhook" && !nextSecret) {
+      nextSecret = `nous_hk_${randomBytes(24).toString("hex")}`;
+    }
+
+    const cleanDef = sanitizeHookDefForOutput({
+      ...validated,
+      ...(safeWebhookUrl ? { webhookUrl: safeWebhookUrl } : {}),
+    });
+    existing.def = cleanDef;
+    existing.webhookSecret = nextSecret;
+
+    if (cleanDef.handlerType !== "local") {
+      this.orchestrator.upsertHubHook({
+        id: cleanDef.id,
+        definitionJson: JSON.stringify(cleanDef),
+        webhookSecret: nextSecret,
+      });
+    }
+    return cleanDef;
   }
 
   public removeHook(id: string): boolean {
-    return this.entries.delete(id);
+    const deleted = this.entries.delete(id);
+    if (deleted) {
+      try {
+        this.orchestrator.deleteHubHook(id);
+      } catch {
+        // ignore if already removed
+      }
+    }
+    return deleted;
   }
 
   public getHook(id: string): HubHookDefinition | null {
-    return this.entries.get(id)?.def ?? null;
+    const entry = this.entries.get(id);
+    return entry ? sanitizeHookDefForOutput(entry.def) : null;
   }
 
   public listHooks(): RegisteredHookSummary[] {
     const statsByHook = this.orchestrator.getHookRunStatsByHook();
     return [...this.entries.values()]
       .map((entry) => ({
-        ...entry.def,
+        ...sanitizeHookDefForOutput(entry.def),
         stats: statsByHook[entry.def.id] ?? emptyStats(),
       }))
       .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
@@ -452,14 +593,22 @@ export class HubHookRegistry {
             };
           }
           if (def.handlerType === "webhook" && def.webhookUrl) {
-            const res = await this.webhookFetch(def.webhookUrl, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
+            const safeUrl = assertSafeOutboundUrl(def.webhookUrl, {
+              networkBoundary: this.networkBoundary,
+              label: "Hook webhookUrl",
+            });
+            const bodyStr = JSON.stringify(
+              redactUnknownPayload({
                 hookId: def.id,
                 kind: "guard",
                 ...ctx,
               }),
+            );
+            const headers = buildSignedWebhookHeaders(bodyStr, entry.webhookSecret, Date.now());
+            const res = await this.webhookFetch(safeUrl, {
+              method: "POST",
+              headers,
+              body: bodyStr,
               signal,
             });
             if (!res.ok) {
@@ -595,14 +744,22 @@ export class HubHookRegistry {
           return;
         }
         if (def.handlerType === "webhook" && def.webhookUrl) {
-          const res = await this.webhookFetch(def.webhookUrl, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
+          const safeUrl = assertSafeOutboundUrl(def.webhookUrl, {
+            networkBoundary: this.networkBoundary,
+            label: "Hook webhookUrl",
+          });
+          const bodyStr = JSON.stringify(
+            redactUnknownPayload({
               hookId: def.id,
               kind: "observer",
               ...ctx,
             }),
+          );
+          const headers = buildSignedWebhookHeaders(bodyStr, entry.webhookSecret, Date.now());
+          const res = await this.webhookFetch(safeUrl, {
+            method: "POST",
+            headers,
+            body: bodyStr,
             signal,
           });
           if (!res.ok) {

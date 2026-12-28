@@ -27,6 +27,10 @@ export interface BlindRelayServerOptions {
   maxConnectionsPerIp?: number;
   /** Maximum upgrade attempts per minute per IP (default 600; 0 disables). */
   rateLimitPerMinute?: number;
+  /** Trust `X-Forwarded-For` header for client IP extraction (default `false` to prevent spoofing). */
+  trustProxy?: boolean;
+  /** Maximum buffered bytes on target WebSocket before dropping forwarded frames (default 4 MiB; 0 disables). */
+  maxTargetBufferedBytes?: number;
   /** Optional TLS credentials to serve `wss://` / `https://` directly. */
   tls?: { key: string | Buffer; cert: string | Buffer };
   /** Optional observer called with opaque forwarded wire frames (for auditing/testing). */
@@ -68,12 +72,15 @@ const DEFAULT_IDLE_TIMEOUT_MS = 300_000; // 5 minutes
 const DEFAULT_MAX_PEERS_PER_ROOM = 64;
 const DEFAULT_MAX_CONNECTIONS_PER_IP = 64;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 600;
+const DEFAULT_MAX_TARGET_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
 
-function extractClientIp(req: IncomingMessage): string {
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) {
-    return xff.split(",")[0]!.trim();
+function extractClientIp(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string" && xff.trim()) {
+      return xff.split(",")[0]!.trim();
+    }
   }
   return req.socket.remoteAddress ?? "unknown";
 }
@@ -97,6 +104,11 @@ export function createBlindRelayServer(
   const maxPeersPerRoom = Math.max(2, opts.maxPeersPerRoom ?? DEFAULT_MAX_PEERS_PER_ROOM);
   const maxConnectionsPerIp = Math.max(0, opts.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP);
   const rateLimitPerMinute = Math.max(0, opts.rateLimitPerMinute ?? DEFAULT_RATE_LIMIT_PER_MINUTE);
+  const trustProxy = opts.trustProxy === true;
+  const maxTargetBufferedBytes = Math.max(
+    0,
+    opts.maxTargetBufferedBytes ?? DEFAULT_MAX_TARGET_BUFFERED_BYTES,
+  );
 
   let httpServer: Server | null = null;
   let wss: WebSocketServer | null = null;
@@ -242,7 +254,7 @@ export function createBlindRelayServer(
         : createServer(requestHandler);
 
       httpServer.on("upgrade", (req, socket, head) => {
-        const ip = extractClientIp(req);
+        const ip = extractClientIp(req, trustProxy);
         const now = Date.now();
         if (!checkAndRecordRateLimit(ip, now)) {
           droppedFrames += 1;
@@ -430,6 +442,11 @@ export function createBlindRelayServer(
               safeSend(ws, { type: "undeliverable", to, reason: "TARGET_OFFLINE" });
               return;
             }
+            if (maxTargetBufferedBytes > 0 && target.ws.bufferedAmount > maxTargetBufferedBytes) {
+              droppedFrames += 1;
+              safeSend(ws, { type: "undeliverable", to, reason: "TARGET_BACKPRESSURE" });
+              return;
+            }
             const wireForward = JSON.stringify({
               type: "forward",
               from: sender.clientId,
@@ -457,28 +474,43 @@ export function createBlindRelayServer(
         ws.on("error", () => unregister(ws));
       });
 
-      if (idleTimeoutMs > 0) {
-        const sweepMs = Math.max(250, Math.min(30_000, Math.floor(idleTimeoutMs / 2)));
+      if (idleTimeoutMs > 0 || rateLimitPerMinute > 0) {
+        const sweepMs =
+          idleTimeoutMs > 0
+            ? Math.max(250, Math.min(30_000, Math.floor(idleTimeoutMs / 2)))
+            : 60_000;
         idleTimer = setInterval(() => {
           const now = Date.now();
-          for (const [sock, client] of [...clientBySocket.entries()]) {
-            if (now - client.lastActiveAt > idleTimeoutMs) {
-              unregister(sock);
-              try {
-                sock.close(1000, "IDLE_TIMEOUT");
-              } catch {
-                // Best effort
+          if (idleTimeoutMs > 0) {
+            for (const [sock, client] of [...clientBySocket.entries()]) {
+              if (now - client.lastActiveAt > idleTimeoutMs) {
+                unregister(sock);
+                try {
+                  sock.close(1000, "IDLE_TIMEOUT");
+                } catch {
+                  // Best effort
+                }
+              }
+            }
+            for (const [sock, pending] of [...challengeBySocket.entries()]) {
+              if (now - pending.issuedAt > Math.min(idleTimeoutMs, 30_000)) {
+                unregister(sock);
+                try {
+                  sock.close(1008, "REGISTRATION_TIMEOUT");
+                } catch {
+                  // Best effort
+                }
               }
             }
           }
-          for (const [sock, pending] of [...challengeBySocket.entries()]) {
-            if (now - pending.issuedAt > Math.min(idleTimeoutMs, 30_000)) {
-              unregister(sock);
-              try {
-                sock.close(1008, "REGISTRATION_TIMEOUT");
-              } catch {
-                // Best effort
-              }
+          // Prune stale sliding-window rate-limit entries to prevent unbounded memory growth
+          const rateCutoff = now - 60_000;
+          for (const [ipKey, hits] of [...upgradeHitsByIp.entries()]) {
+            const active = hits.filter((ts) => ts > rateCutoff);
+            if (active.length === 0) {
+              upgradeHitsByIp.delete(ipKey);
+            } else if (active.length !== hits.length) {
+              upgradeHitsByIp.set(ipKey, active);
             }
           }
         }, sweepMs);

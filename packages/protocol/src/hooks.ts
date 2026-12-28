@@ -72,6 +72,8 @@ export const HubHookDefinitionSchema = z
     reason: z.string().max(500).optional(),
     /** HTTP/HTTPS webhook URL when `handlerType === "webhook"`. */
     webhookUrl: z.string().url().optional(),
+    /** Optional HMAC-SHA256 signing secret for outbound webhook hooks (never returned in API reads). */
+    webhookSecret: z.string().min(1).max(256).optional(),
     /** Optional glob (`*` wildcard) or `/regex/` pattern matching `toolName`. */
     toolPattern: z.string().min(1).max(256).optional(),
     /** Optional bot ID (or slug/name) scope filter. */
@@ -144,6 +146,7 @@ export const HubHookUpdateInputSchema = z.object({
   decision: GuardHookDecisionSchema.optional(),
   reason: z.string().max(500).nullable().optional(),
   webhookUrl: z.string().url().nullable().optional(),
+  webhookSecret: z.string().min(1).max(256).nullable().optional(),
   toolPattern: z.string().min(1).max(256).nullable().optional(),
   botId: z.string().min(1).max(128).nullable().optional(),
   inputPattern: z.string().min(1).max(256).nullable().optional(),
