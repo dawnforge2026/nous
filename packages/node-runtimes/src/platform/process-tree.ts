@@ -206,12 +206,14 @@ export interface UnwrappedCommand {
 
 /**
  * Unwraps Windows npm/pnpm `.cmd` / `.bat` shims AND direct `.js`/`.mjs`/`.cjs` script entrypoints
- * into `{ command: nodeExecPath, argsPrefix: [scriptPath] }` so callers can ALWAYS run
- * `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe` `&` URL truncation, injection,
- * and Windows `ENOEXEC` errors when executing `.js` bins directly).
+ * into `{ command: nodeExecPath, argsPrefix: [scriptPath] }` — or `{ command: exePath, argsPrefix: [] }`
+ * when a Windows `.cmd`/`.bat` shim directly invokes an existing `%dp0%`/`%~dp0` native `.exe` binary —
+ * so callers can ALWAYS run `execFile`/`spawn` with `shell: false` (eliminating `cmd.exe` `&` URL
+ * truncation, injection, and Windows `ENOEXEC` errors when executing `.js` bins directly).
  *
  * When `rejectUnwrappedBatch` is true, refuses to execute any `.cmd`/`.bat` file that
- * cannot be unwrapped to a concrete JS entrypoint rather than falling back to `shell: true`.
+ * cannot be unwrapped to a concrete JS entrypoint or native `.exe` binary rather than
+ * falling back to `shell: true`.
  */
 export function unwrapWindowsCommandShim(
   binPath: string,
@@ -234,7 +236,23 @@ export function unwrapWindowsCommandShim(
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binPath)) {
     if (existsSync(binPath)) {
       const content = readFileSync(binPath, "utf-8");
-      // Standard npm/pnpm/yarn Windows shim patterns:
+
+      // Official Node.js Windows `npm.cmd` pattern sets `NPM_CLI_JS=%~dp0\node_modules\npm\bin\npm-cli.js`
+      // after `NPM_PREFIX_JS`; match `NPM_CLI_JS` explicitly first so we never unwrap to `npm-prefix.js`.
+      const npmCliMatch =
+        /^\s*SET\s+"?NPM_CLI_JS=%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.(?:mjs|cjs|js))"?/im.exec(content);
+      if (npmCliMatch?.[1]) {
+        const relScript = npmCliMatch[1].replaceAll("\\", "/");
+        const scriptPath = resolve(dirname(binPath), relScript);
+        if (isExistingFile(scriptPath)) {
+          return {
+            command: nodeExecPath,
+            argsPrefix: [scriptPath],
+          };
+        }
+      }
+
+      // Standard npm/pnpm/yarn Windows JS shim patterns:
       // - npm:  "%_prog%" "%dp0%\node_modules\...\bin.js" %*
       // - pnpm: "%_prog%" "%~dp0\..\pkg\bin\cli.js" %*
       const match =
@@ -243,11 +261,34 @@ export function unwrapWindowsCommandShim(
       if (match?.[1]) {
         const relScript = match[1].replaceAll("\\", "/");
         const scriptPath = resolve(dirname(binPath), relScript);
-        if (existsSync(scriptPath)) {
+        if (isExistingFile(scriptPath)) {
           return {
             command: nodeExecPath,
             argsPrefix: [scriptPath],
           };
+        }
+      }
+
+      // Windows npm/pnpm native binary `.cmd` shim pattern:
+      // e.g. `"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe"   %*`
+      // Only inspect direct execution lines (skip `SET`, `IF`, `FOR`, `REM`, `::`, `ECHO`, labels).
+      for (const rawLine of content.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /^(?:@?echo\b|rem\b|::|set\b|setlocal\b|endlocal\b|if\b|for\b|goto\b|call\b|exit\b|:)/i.test(line)) {
+          continue;
+        }
+        const exeMatch =
+          /^"%(?:~?dp0%|~dp0)[\\/]*([^"\r\n]+\.exe)"(?:\s|$)/i.exec(line) ??
+          /^%(?:~?dp0%|~dp0)[\\/]*([^\s"\r\n]+\.exe)(?:\s|$)/i.exec(line);
+        if (exeMatch?.[1]) {
+          const relExe = exeMatch[1].replaceAll("\\", "/");
+          const exePath = resolve(dirname(binPath), relExe);
+          if (isExistingFile(exePath)) {
+            return {
+              command: exePath,
+              argsPrefix: [],
+            };
+          }
         }
       }
     }

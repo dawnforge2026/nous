@@ -669,7 +669,7 @@ export class HubCliQuotaService {
         nodeId,
         "node.cli_update",
         { cli: cliKey, forceIfBusy: Boolean(opts.forceIfBusy) },
-        { priority: "control", timeoutMs: 130_000 },
+        { priority: "control", timeoutMs: 190_000 },
       );
       const parsed = CliUpdateResultSchema.parse(raw);
       return {
