@@ -6761,7 +6761,9 @@ describe("@nous/core-engine", () => {
       },
     });
     db.db
-      .prepare("UPDATE sessions SET step_count = 350, peak_context_tokens = 120000 WHERE id = ?")
+      .prepare(
+        "UPDATE sessions SET step_count = 350, last_turn_context_tokens = 120000, peak_context_tokens = 120000 WHERE id = ?",
+      )
       .run(gemSess.id);
     const customAssess = customOrch.assessRollover(gemSess.id);
     expect(customAssess.level).toBe("hard_rollover");

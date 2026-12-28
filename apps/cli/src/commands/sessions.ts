@@ -426,6 +426,62 @@ export function registerSessionCommands(ctx: CliContext): void {
       );
     });
   sessCmd
+    .command("commands <sessionId>")
+    .description("Inspect provider-native ACP slash commands, modes, extra config options, and goal state for a session")
+    .action(async (sessionId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/native-capabilities`),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("mode <sessionId> <modeId>")
+    .description("Switch the native ACP mode for a session (persisted and applied live when warm; L0 write modes blocked)")
+    .action(async (sessionId: string, modeId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/mode`, {
+          method: "POST",
+          body: JSON.stringify({ modeId: modeId.trim() }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("config-option <sessionId> <configId> <value>")
+    .description("Set a provider-specific native ACP config option for a session (persisted and applied live when warm)")
+    .action(async (sessionId: string, configId: string, value: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/config-option`, {
+          method: "POST",
+          body: JSON.stringify({ configId: configId.trim(), value }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
+    .command("compact <sessionId>")
+    .description("Trigger a clean native ACP /compact turn on an idle session to compress context occupancy")
+    .option("--cwd <dir>", "Optional working directory override")
+    .option("--request-id <id>", "Optional Idempotency-Key header")
+    .action(async (sessionId: string, opts: { cwd?: string; requestId?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/compact`, {
+          method: "POST",
+          headers: opts.requestId
+            ? { "idempotency-key": opts.requestId, "x-caller-id": "cli:compact" }
+            : { "x-caller-id": "cli:compact" },
+          body: JSON.stringify({
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  sessCmd
     .command("switch-model")
     .requiredOption("--session <sessionId>")
     .requiredOption("--model <model>")

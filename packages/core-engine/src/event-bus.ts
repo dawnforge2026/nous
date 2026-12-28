@@ -70,6 +70,7 @@ export class CoreEventBus {
       event.type === "text_delta" ||
       event.type === "thinking_delta" ||
       event.type === "step_usage" ||
+      event.type === "native_meta" ||
       (event.type === "acp_extension" && event.ephemeral === true)
     );
   }

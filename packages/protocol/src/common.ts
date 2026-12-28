@@ -77,7 +77,7 @@ export const ProviderCapabilitiesSchema = z.object({
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilitiesSchema>;
 
-export const EffortLevelSchema = z.enum(["low", "medium", "high", "xhigh"]);
+export const EffortLevelSchema = z.enum(["low", "medium", "high", "xhigh", "max"]);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
 export const SessionStatusSchema = z.enum([
@@ -798,6 +798,8 @@ export const SessionRecordSchema = z.object({
   raceLaneId: z.string().nullable().optional(),
   latestPlan: SessionPlanSnapshotSchema.nullable().optional(),
   effectiveToolGroups: z.array(McpToolGroupSchema).nullable().optional(),
+  currentModeId: z.string().nullable().optional(),
+  extraConfigOptions: z.record(z.string(), z.string()).optional(),
   archived: z.boolean(),
   pinned: z.boolean(),
   sidechatCanRun: z.boolean().optional(),

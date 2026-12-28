@@ -392,7 +392,9 @@ describe("Wave A/B Integration: SQLite v18 -> v19 -> v20 -> v21 chain & A1-A4/B4
 
       // Rollover check: A1 lane grant + A3 derivedState + A4 primary workspace all survive rollover
       coreDb.db
-        .prepare("UPDATE sessions SET peak_context_tokens = context_window_tokens WHERE id = ?")
+        .prepare(
+          "UPDATE sessions SET last_turn_context_tokens = context_window_tokens, peak_context_tokens = context_window_tokens WHERE id = ?",
+        )
         .run(sess.id);
       const rolledTurn = orch.submitTurn({
         callerId: "web:owner",

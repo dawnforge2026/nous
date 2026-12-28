@@ -1,0 +1,371 @@
+import type * as acp from "@agentclientprotocol/sdk";
+import {
+  classifyNativeSlashCommand,
+  classifyProviderModeSemantic,
+  detectBlockedNativeSlashPrompt,
+  isWriteCapableModeId,
+  type ProviderExtraConfigOption,
+  type ProviderExtraConfigOptionItem,
+  type ProviderMode,
+  type ProviderNativeCapabilitiesSnapshot,
+  type ProviderSlashCommand,
+  type SessionNativeGoalState,
+} from "@nous/protocol";
+
+export {
+  classifyNativeSlashCommand,
+  classifyProviderModeSemantic,
+  detectBlockedNativeSlashPrompt,
+  isWriteCapableModeId,
+};
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  return v as Record<string, unknown>;
+}
+
+function readString(obj: Record<string, unknown> | null, keys: readonly string[]): string | undefined {
+  if (!obj) return undefined;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return undefined;
+}
+
+function readNonNegNumber(obj: Record<string, unknown> | null, keys: readonly string[]): number | undefined {
+  if (!obj) return undefined;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts and classifies ACP `availableCommands` payloads (from `available_commands_update`
+ * notifications or `session/new|resume|load` responses) into the 4-tier Nous command list.
+ */
+export function extractAvailableCommandsFromAcp(rawCommands: unknown): ProviderSlashCommand[] {
+  if (!Array.isArray(rawCommands)) return [];
+  const out: ProviderSlashCommand[] = [];
+  const seen = new Set<string>();
+
+  for (const item of rawCommands) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const rawName = readString(rec, ["name"]);
+    if (!rawName) continue;
+    const description = typeof rec.description === "string" ? rec.description.trim() : "";
+    const inputObj = asRecord(rec.input);
+    const inputHint =
+      readString(inputObj, ["hint", "placeholder", "description"]) ??
+      readString(rec, ["inputHint", "input_hint"]) ??
+      null;
+
+    const classified = classifyNativeSlashCommand({
+      name: rawName,
+      description,
+      inputHint,
+    });
+    const dedupKey = classified.name.toLowerCase();
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push(classified);
+  }
+
+  return out;
+}
+
+function flattenSelectOptionItems(rawOptions: unknown): ProviderExtraConfigOptionItem[] {
+  if (!Array.isArray(rawOptions)) return [];
+  const flat: ProviderExtraConfigOptionItem[] = [];
+  const seen = new Set<string>();
+  const pushItem = (rec: Record<string, unknown>) => {
+    if (typeof rec.value !== "string") return;
+    if (seen.has(rec.value)) return;
+    seen.add(rec.value);
+    flat.push({
+      value: rec.value,
+      name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : rec.value,
+      description:
+        typeof rec.description === "string" && rec.description.trim()
+          ? rec.description.trim()
+          : null,
+    });
+  };
+  for (const entry of rawOptions) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    if (typeof rec.value === "string") {
+      pushItem(rec);
+    } else if (Array.isArray(rec.options)) {
+      for (const nested of rec.options) {
+        const nestedRec = asRecord(nested);
+        if (nestedRec) pushItem(nestedRec);
+      }
+    }
+  }
+  return flat;
+}
+
+export function isModelConfigOption(opt: acp.SessionConfigOption): boolean {
+  const id = String(opt.id ?? "");
+  return opt.category === "model" || id === "model" || /(^|[_-])model$/i.test(id);
+}
+
+export function isEffortConfigOption(opt: acp.SessionConfigOption): boolean {
+  const id = String(opt.id ?? "");
+  const name = String(opt.name ?? "");
+  return (
+    opt.category === "thought_level" ||
+    /(effort|reasoning|thought)/i.test(id) ||
+    /(effort|reasoning|thought)/i.test(name)
+  );
+}
+
+export function isModeConfigOption(opt: acp.SessionConfigOption): boolean {
+  const id = String(opt.id ?? "").toLowerCase();
+  return (
+    opt.category === "mode" ||
+    id === "mode" ||
+    id === "collaboration_mode" ||
+    id === "permission_mode"
+  );
+}
+
+/**
+ * Extracts normalized `ProviderMode[]` and `currentModeId` from either:
+ * 1) Explicit ACP `modes` object (`{ availableModes, currentModeId }`), OR
+ * 2) A mode-category `SessionConfigOption` (e.g. Codex `collaboration_mode`, Claude `mode`).
+ */
+export function extractModesFromAcp(input: {
+  modes?: unknown;
+  configOptions?: readonly acp.SessionConfigOption[] | null;
+}): {
+  availableModes: ProviderMode[];
+  currentModeId: string | null;
+  modeConfigOptionId: string | null;
+} {
+  const modesRec = asRecord(input.modes);
+  if (modesRec && Array.isArray(modesRec.availableModes) && modesRec.availableModes.length > 0) {
+    const availableModes: ProviderMode[] = [];
+    const seen = new Set<string>();
+    for (const rawMode of modesRec.availableModes) {
+      const m = asRecord(rawMode);
+      if (!m) continue;
+      const id = readString(m, ["id"]);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = readString(m, ["name"]) ?? id;
+      const description =
+        typeof m.description === "string" && m.description.trim() ? m.description.trim() : null;
+      const { semantic, requiresWritePermission } = classifyProviderModeSemantic(id, name);
+      availableModes.push({
+        id,
+        name,
+        description,
+        semantic,
+        requiresWritePermission,
+      });
+    }
+    const currentModeId = readString(modesRec, ["currentModeId", "current_mode_id"]) ?? null;
+    // Also detect if there is a parallel mode configOption for fallback
+    const modeOpt = input.configOptions?.find((o) => o.type === "select" && isModeConfigOption(o));
+    return {
+      availableModes,
+      currentModeId,
+      modeConfigOptionId: modeOpt ? String(modeOpt.id) : null,
+    };
+  }
+
+  if (Array.isArray(input.configOptions)) {
+    const modeOpt = input.configOptions.find((o) => o.type === "select" && isModeConfigOption(o));
+    if (modeOpt && modeOpt.type === "select") {
+      const items = flattenSelectOptionItems(modeOpt.options);
+      const availableModes: ProviderMode[] = items.map((item) => {
+        const { semantic, requiresWritePermission } = classifyProviderModeSemantic(
+          item.value,
+          item.name,
+        );
+        return {
+          id: item.value,
+          name: item.name,
+          description: item.description ?? null,
+          semantic,
+          requiresWritePermission,
+        };
+      });
+      const currentModeId =
+        typeof modeOpt.currentValue === "string" && modeOpt.currentValue.trim()
+          ? modeOpt.currentValue.trim()
+          : null;
+      return {
+        availableModes,
+        currentModeId,
+        modeConfigOptionId: String(modeOpt.id),
+      };
+    }
+  }
+
+  return {
+    availableModes: [],
+    currentModeId: null,
+    modeConfigOptionId: null,
+  };
+}
+
+/**
+ * Extracts non-`model`, non-`thought_level`/effort, non-`mode` select `SessionConfigOption`s
+ * (such as `fast`, `ultracode`, etc.) into canonical `ProviderExtraConfigOption[]`.
+ */
+export function extractExtraConfigOptionsFromAcp(
+  configOptions: readonly acp.SessionConfigOption[] | null | undefined,
+): ProviderExtraConfigOption[] {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return [];
+  const out: ProviderExtraConfigOption[] = [];
+  const seen = new Set<string>();
+
+  for (const opt of configOptions) {
+    if (!opt || opt.type !== "select") continue;
+    if (isModelConfigOption(opt) || isEffortConfigOption(opt) || isModeConfigOption(opt)) {
+      continue;
+    }
+    const id = String(opt.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof opt.name === "string" && opt.name.trim() ? opt.name.trim() : id;
+    const description =
+      typeof opt.description === "string" && opt.description.trim() ? opt.description.trim() : null;
+    const category =
+      typeof opt.category === "string" && opt.category.trim() ? opt.category.trim() : null;
+    const currentValue = typeof opt.currentValue === "string" ? opt.currentValue : "";
+    const options = flattenSelectOptionItems(opt.options);
+    out.push({
+      id,
+      name,
+      description,
+      category,
+      type: "select",
+      currentValue,
+      options,
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Extracts optional native goal status state if a provider emits goal status updates
+ * (e.g. `goal_status_update` or `_ext/goal_status_update`).
+ */
+export function extractGoalStateFromUpdate(
+  raw: unknown,
+  now = Date.now(),
+): SessionNativeGoalState | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const tag = readString(rec, ["sessionUpdate", "type", "method"]) ?? "";
+  if (
+    tag !== "goal_status_update" &&
+    tag !== "_ext/goal_status_update" &&
+    tag !== "goal_update"
+  ) {
+    return null;
+  }
+  const goalObj = asRecord(rec.goal) ?? rec;
+  const objective = readString(goalObj, ["objective", "goal", "title", "description"]) ?? "";
+  const status = readString(goalObj, ["status", "state"]) ?? "running";
+  const tokenBudget = readNonNegNumber(goalObj, ["tokenBudget", "token_budget"]);
+  const tokensUsed = readNonNegNumber(goalObj, ["tokensUsed", "tokens_used"]);
+  const timeUsedSeconds = readNonNegNumber(goalObj, ["timeUsedSeconds", "time_used_seconds"]);
+
+  return {
+    objective,
+    status,
+    ...(tokenBudget !== undefined ? { tokenBudget: Math.trunc(tokenBudget) } : {}),
+    ...(tokensUsed !== undefined ? { tokensUsed: Math.trunc(tokensUsed) } : {}),
+    ...(timeUsedSeconds !== undefined ? { timeUsedSeconds } : {}),
+    updatedAt: now,
+  };
+}
+
+/**
+ * Builds a complete `ProviderNativeCapabilitiesSnapshot` from session-recorded state.
+ */
+export function buildNativeCapabilitiesSnapshot(params: {
+  provider: string;
+  availableCommands?: readonly ProviderSlashCommand[];
+  availableModes?: readonly ProviderMode[];
+  currentModeId?: string | null;
+  extraConfigOptions?: readonly ProviderExtraConfigOption[];
+  goalState?: SessionNativeGoalState | null;
+  updatedAt?: number;
+}): ProviderNativeCapabilitiesSnapshot {
+  const availableCommands = [...(params.availableCommands ?? [])];
+  const supportsCompact = availableCommands.some(
+    (cmd) =>
+      cmd.name.toLowerCase() === "compact" || cmd.semanticTags.includes("compact"),
+  );
+  return {
+    provider: params.provider,
+    availableCommands,
+    availableModes: [...(params.availableModes ?? [])],
+    currentModeId: params.currentModeId ?? null,
+    extraConfigOptions: [...(params.extraConfigOptions ?? [])],
+    supportsCompact,
+    ...(params.goalState !== undefined ? { goalState: params.goalState } : {}),
+    updatedAt: params.updatedAt ?? Date.now(),
+  };
+}
+
+/**
+ * Two-Block Slash Protection Invariant:
+ * Whenever `prompt.trimStart().startsWith("/")`, block 0 MUST remain strictly `prompt.trimStart()`
+ * so every ACP server's slash-command detector (`prompt[0].text.trimStart().startsWith("/")`)
+ * triggers natively, while any required `<system_instructions>`, `[SYSTEM_CONTEXT_UPDATE]`, or
+ * `ephemeralContext` is placed in block 1.
+ *
+ * For non-slash prompts, preserves existing single-block prepending behavior verbatim.
+ */
+export function assemblePromptTextBlocks(params: {
+  prompt: string;
+  systemPrompt?: string;
+  systemContextUpdate?: string;
+  ephemeralContext?: string;
+  injectSystemPrompt: boolean;
+  injectSystemContextUpdate: boolean;
+}): string[] {
+  const systemPrefix =
+    params.injectSystemPrompt && params.systemPrompt?.trim()
+      ? `<system_instructions>\n${params.systemPrompt.trim()}\n</system_instructions>`
+      : params.injectSystemContextUpdate && params.systemContextUpdate?.trim()
+        ? `[SYSTEM_CONTEXT_UPDATE]\n${params.systemContextUpdate.trim()}\n[/SYSTEM_CONTEXT_UPDATE]`
+        : null;
+
+  const ephemeralPrefix = params.ephemeralContext?.trim() || null;
+
+  const trimmedStart = params.prompt.trimStart();
+  if (trimmedStart.startsWith("/")) {
+    const blocks: string[] = [trimmedStart];
+    const trailingContext = [systemPrefix, ephemeralPrefix].filter(
+      (part): part is string => Boolean(part),
+    );
+    if (trailingContext.length > 0) {
+      blocks.push(trailingContext.join("\n\n"));
+    }
+    return blocks;
+  }
+
+  const promptWithEphemeral = ephemeralPrefix
+    ? `${ephemeralPrefix}\n\n${params.prompt}`
+    : params.prompt;
+  const effectivePrompt = systemPrefix
+    ? `${systemPrefix}\n\n${promptWithEphemeral}`
+    : promptWithEphemeral;
+  return [effectivePrompt];
+}

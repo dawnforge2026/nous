@@ -401,6 +401,8 @@ export class SessionService {
       branchName?: string | null;
       repoPath?: string | null;
       baseRef?: string | null;
+      currentModeId?: string | null;
+      extraConfigOptions?: Record<string, string> | null;
     },
   ): SessionRecord | null {
     const existing = this.getSession(sessionId);
@@ -442,6 +444,26 @@ export class SessionService {
       patch.contextMode === undefined
         ? existing.contextMode
         : SessionContextModeSchema.parse(patch.contextMode);
+    const nextCurrentModeId: string | null =
+      patch.currentModeId === undefined
+        ? existing.currentModeId
+        : patch.currentModeId === null
+          ? null
+          : patch.currentModeId.trim() || null;
+    const nextExtraConfigOptions: Record<string, string> =
+      patch.extraConfigOptions === undefined
+        ? existing.extraConfigOptions
+        : patch.extraConfigOptions === null
+          ? {}
+          : Object.fromEntries(
+              Object.entries(patch.extraConfigOptions)
+                .filter(([k, v]) => typeof k === "string" && k.trim().length > 0 && typeof v === "string")
+                .map(([k, v]) => [k.trim(), v]),
+            );
+    const nextExtraConfigOptionsJson =
+      Object.keys(nextExtraConfigOptions).length > 0
+        ? JSON.stringify(nextExtraConfigOptions)
+        : null;
 
     const hasWorkspacePatch =
       patch.projectId !== undefined ||
@@ -561,7 +583,8 @@ export class SessionService {
         .prepare(
           `UPDATE sessions
            SET title = ?, archived = ?, pinned = ?, workstream_id = ?, stage_tag = ?, context_mode = ?,
-               project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?, updated_at = ?
+               project_id = ?, worktree_id = ?, worktree_path = ?, branch_name = ?,
+               current_mode_id = ?, extra_config_options_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -575,6 +598,8 @@ export class SessionService {
           nextWorktreeId,
           nextWorktreePath,
           nextBranchName,
+          nextCurrentModeId,
+          nextExtraConfigOptionsJson,
           now,
           sessionId,
         );
@@ -636,6 +661,29 @@ export class SessionService {
 
   public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
     return this.updateSession(sessionId, { title });
+  }
+
+  public setSessionMode(sessionId: string, modeId: string | null): SessionRecord | null {
+    return this.updateSession(sessionId, { currentModeId: modeId });
+  }
+
+  public setSessionConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): SessionRecord | null {
+    const existing = this.getSession(sessionId);
+    if (!existing) return null;
+    const cleanKey = configId.trim();
+    if (!cleanKey) {
+      throw new GuardrailError("INVALID_CONFIG_OPTION", "configId must be non-empty");
+    }
+    return this.updateSession(sessionId, {
+      extraConfigOptions: {
+        ...existing.extraConfigOptions,
+        [cleanKey]: value,
+      },
+    });
   }
 
   /**

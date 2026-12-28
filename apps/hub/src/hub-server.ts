@@ -161,6 +161,7 @@ import {
 } from "./services/mobile-push.js";
 import { RelayTunnelService } from "./services/relay-tunnel.js";
 import { HubCliQuotaService } from "./services/cli-quota-service.js";
+import { HubNativeCapabilitiesService } from "./services/native-capabilities-service.js";
 import {
   broadcastNodeStatus,
   broadcastWorkstreamUpdate,
@@ -707,6 +708,13 @@ export class HubServer {
           services.turnLifecycle.enrichIncomingTurnEvent(sessionId, event),
         handleIncomingTurnEvent: (params) =>
           services.failover.handleIncomingTurnEvent(params),
+        onSessionNativeMeta: (nodeId, push) =>
+          services.nativeCapabilities.recordSnapshot({
+            nodeId,
+            sessionId: push.sessionId,
+            nativeSessionRef: push.nativeSessionRef,
+            snapshot: push.snapshot,
+          }),
         sanitizeApprovalRequestForPersistence,
         reconcileNodeBrowserLeases: (nodeId, leases) =>
           services.browser.reconcileNodeBrowserLeases(nodeId, leases),
@@ -994,6 +1002,7 @@ export class HubServer {
       initialPolicy: opts.providerQuotaPolicy,
       backgroundRefreshIntervalMs: opts.quotaBackgroundRefreshIntervalMs,
     });
+    services.nativeCapabilities = new HubNativeCapabilitiesService(this.ctx);
 
     // Register all 49 built-in MCP tools, outbox handlers, and event bridges
     registerAllBuiltinMcpTools(this.ctx);

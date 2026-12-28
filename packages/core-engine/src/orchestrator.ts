@@ -1038,6 +1038,8 @@ export class CoreOrchestrator {
       branchName?: string | null;
       repoPath?: string | null;
       baseRef?: string | null;
+      currentModeId?: string | null;
+      extraConfigOptions?: Record<string, string> | null;
     },
   ): SessionRecord | null {
     const prev = patch.archived === true ? this.sessions.getSession(sessionId) : null;
@@ -1056,6 +1058,18 @@ export class CoreOrchestrator {
 
   public updateSessionTitle(sessionId: string, title: string | null): SessionRecord | null {
     return this.sessions.updateSessionTitle(sessionId, title);
+  }
+
+  public setSessionMode(sessionId: string, modeId: string | null): SessionRecord | null {
+    return this.sessions.setSessionMode(sessionId, modeId);
+  }
+
+  public setSessionConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): SessionRecord | null {
+    return this.sessions.setSessionConfigOption(sessionId, configId, value);
   }
 
   public bindSessionToWorkstream(

@@ -399,6 +399,8 @@ export interface SessionRecord {
   raceLaneId: string | null;
   latestPlan: SessionPlanSnapshot | null;
   effectiveToolGroups: McpToolGroup[] | null;
+  currentModeId: string | null;
+  extraConfigOptions: Record<string, string>;
   archived: boolean;
   pinned: boolean;
   sidechatCanRun: boolean;

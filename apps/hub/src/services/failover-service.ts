@@ -91,6 +91,14 @@ export class HubFailoverService implements FailoverServiceFacade {
       params.event,
     );
 
+    if (enrichedEvent.type === "native_meta") {
+      const sess = this.ctx.orchestrator.getSession(params.sessionId);
+      if (sess) {
+        this.ctx.services.nativeCapabilities.recordFromTurnEvent(sess, enrichedEvent);
+      }
+      return { accepted: true };
+    }
+
     if (enrichedEvent.type === "acp_extension" && enrichedEvent.kind === "quota_status") {
       const sess = this.ctx.orchestrator.getSession(params.sessionId);
       if (sess) {

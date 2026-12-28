@@ -18,6 +18,7 @@ export * from "./migrations/v30-subagent-event-index.js";
 export * from "./migrations/v31-sidechat.js";
 export * from "./migrations/v32-wakeup-cancel-audit.js";
 export * from "./migrations/v33-session-races.js";
+export * from "./migrations/v34-session-native-mode-config.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

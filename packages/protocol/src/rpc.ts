@@ -58,6 +58,7 @@ import {
   NodeCliVersionsParamsSchema,
   NodeProviderQuotaParamsSchema,
 } from "./cli-quota.js";
+import { ProviderNativeCapabilitiesSnapshotSchema } from "./native-capabilities.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
 export type WirePriority = z.infer<typeof WirePrioritySchema>;
@@ -158,9 +159,58 @@ export const RunTurnParamsSchema = z.object({
   allowedDomains: z.array(z.string()).default([]),
   /** Optional extra read-only workspace directories mounted for ACP sandboxes (e.g. `agy acp --add-dir`). */
   additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
+  /** Optional persisted native ACP mode ID (e.g. `plan`, `default`, `accept-edits`). */
+  modeId: z.string().min(1).optional(),
+  /** Optional persisted provider-specific ACP config option overrides (e.g. `{ fast: "on" }`). */
+  extraConfigOptions: z.record(z.string(), z.string()).optional(),
   mcpServers: z.array(McpServerConfigSchema).default([]),
 });
 export type RunTurnParams = z.infer<typeof RunTurnParamsSchema>;
+
+export const SessionNativeMetaPushSchema = z.object({
+  nodeId: z.string().min(1).optional(),
+  sessionId: z.string().min(1).optional(),
+  nativeSessionRef: z.string().min(1).optional(),
+  snapshot: ProviderNativeCapabilitiesSnapshotSchema,
+});
+export type SessionNativeMetaPush = z.infer<typeof SessionNativeMetaPushSchema>;
+
+export const SessionSetModeParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  nativeSessionRef: z.string().min(1),
+  modeId: z.string().min(1),
+  permissionLevel: PermissionLevelSchema.default("L1"),
+});
+export type SessionSetModeParams = z.infer<typeof SessionSetModeParamsSchema>;
+
+export const SessionSetModeResultSchema = z.object({
+  applied: z.boolean(),
+  warm: z.boolean(),
+  currentModeId: z.string().nullable().optional(),
+  snapshot: ProviderNativeCapabilitiesSnapshotSchema.optional(),
+  reason: z.string().optional(),
+});
+export type SessionSetModeResult = z.infer<typeof SessionSetModeResultSchema>;
+
+export const SessionSetConfigOptionParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  nativeSessionRef: z.string().min(1),
+  configId: z.string().min(1),
+  value: z.string(),
+});
+export type SessionSetConfigOptionParams = z.infer<typeof SessionSetConfigOptionParamsSchema>;
+
+export const SessionSetConfigOptionResultSchema = z.object({
+  applied: z.boolean(),
+  warm: z.boolean(),
+  configId: z.string(),
+  value: z.string(),
+  snapshot: ProviderNativeCapabilitiesSnapshotSchema.optional(),
+  reason: z.string().optional(),
+});
+export type SessionSetConfigOptionResult = z.infer<typeof SessionSetConfigOptionResultSchema>;
 
 export const SessionSteerParamsSchema = z.object({
   sessionId: z.string().min(1),
@@ -411,6 +461,9 @@ export const RpcMethodSchemas = {
   "session.cancel": SessionCancelParamsSchema,
   "session.fork": SessionForkRpcParamsSchema,
   "session.event": SessionEventPushSchema,
+  "session.native_meta": SessionNativeMetaPushSchema,
+  "session.set_mode": SessionSetModeParamsSchema,
+  "session.set_config_option": SessionSetConfigOptionParamsSchema,
   "policy.approval_request": ApprovalRequestSchema,
   "policy.approval_resolve": ApprovalResolutionSchema,
   "host.exec": HostExecParamsSchema,
