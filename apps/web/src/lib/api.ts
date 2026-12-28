@@ -1455,6 +1455,103 @@ export interface MemoryCardPromoteResponse {
   draft: SkillDraftRecord;
 }
 
+export type MemoryConsolidationRunStatus = "succeeded" | "failed" | "skipped" | "noop";
+export type MemoryConsolidationDetailStatus =
+  | "noop"
+  | "applied"
+  | "partial"
+  | "skipped_offline"
+  | "timeout"
+  | "error";
+
+export interface MemoryConsolidationOpRecord {
+  op: "upsert" | "delete" | "promote";
+  scope: MemoryCardScope;
+  category: MemoryCardCategory;
+  key: string;
+  summary?: string;
+  content?: string;
+  ttlDays?: number | null;
+  targetKind?: "skill" | "invariant";
+  title?: string;
+  reason?: string;
+}
+
+export interface MemoryConsolidationRunRecord {
+  id: string;
+  sessionId: string | null;
+  botId: string | null;
+  projectId: string | null;
+  triggerReason: string;
+  status: MemoryConsolidationRunStatus;
+  detailStatus?: MemoryConsolidationDetailStatus;
+  ops: MemoryConsolidationOpRecord[];
+  opCount: number;
+  commitOid: string | null;
+  errorMessage: string | null;
+  durationMs: number;
+  createdAt: number;
+}
+
+export interface MemoryConsolidationSummary {
+  totalRuns: number;
+  noopRuns: number;
+  appliedRuns: number;
+  errorRuns: number;
+  noopRate: number;
+  totalOps: number;
+  opsByType: {
+    upsert: number;
+    update: number;
+    delete: number;
+    propose_promote: number;
+  };
+}
+
+export interface MemoryConsolidationsResponse {
+  runs: MemoryConsolidationRunRecord[];
+  summary: MemoryConsolidationSummary;
+  /** True when connected to an older Hub that returns HTTP 404. */
+  unsupported?: boolean;
+}
+
+export interface MemoryGcExpiredItem {
+  scope: MemoryCardScope;
+  scopeId: string | null;
+  category: MemoryCardCategory;
+  key: string;
+  relativePath: string;
+  expiresAt: string | null;
+}
+
+export interface MemoryGcStaleItem {
+  scope: MemoryCardScope;
+  scopeId: string | null;
+  category: MemoryCardCategory;
+  key: string;
+  verifiedAt: string;
+  ageDays: number;
+  alreadyFlagged: boolean;
+}
+
+export interface MemoryGcPromotionCandidate {
+  scope: MemoryCardScope;
+  scopeId: string | null;
+  scopeLabel: string;
+  category: MemoryCardCategory;
+  key: string;
+  summary: string;
+  hitCount: number;
+}
+
+export interface MemoryGcResponse {
+  dryRun: boolean;
+  expiredRemoved: MemoryGcExpiredItem[];
+  staleFlagged: MemoryGcStaleItem[];
+  promotionCandidates: MemoryGcPromotionCandidate[];
+  commitOids: string[];
+}
+
 export interface KnowledgeVerifyInvariantResult {
   ok: true;
   scope: string;
@@ -5180,6 +5277,74 @@ export async function promoteMemoryCard(
     ...init,
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export const EMPTY_MEMORY_CONSOLIDATION_SUMMARY: MemoryConsolidationSummary = {
+  totalRuns: 0,
+  noopRuns: 0,
+  appliedRuns: 0,
+  errorRuns: 0,
+  noopRate: 0,
+  totalOps: 0,
+  opsByType: {
+    upsert: 0,
+    update: 0,
+    delete: 0,
+    propose_promote: 0,
+  },
+};
+
+export async function fetchMemoryConsolidations(
+  hubUrl: string,
+  opts?: { limit?: number; sessionId?: string; signal?: AbortSignal },
+): Promise<MemoryConsolidationsResponse> {
+  const qs = new URLSearchParams();
+  if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+  if (opts?.sessionId?.trim()) qs.set("sessionId", opts.sessionId.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  try {
+    return await hubFetch<MemoryConsolidationsResponse>(
+      hubUrl,
+      `/api/v1/knowledge/memory/consolidations${suffix}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    );
+  } catch (err) {
+    if (err instanceof HubApiError && err.status === 404) {
+      return {
+        runs: [],
+        summary: {
+          ...EMPTY_MEMORY_CONSOLIDATION_SUMMARY,
+          opsByType: { ...EMPTY_MEMORY_CONSOLIDATION_SUMMARY.opsByType },
+        },
+        unsupported: true,
+      };
+    }
+    throw err;
+  }
+}
+
+export async function triggerMemoryConsolidation(
+  hubUrl: string,
+  body: { sessionId: string; reason?: string },
+): Promise<{ run: MemoryConsolidationRunRecord }> {
+  return await hubFetch<{ run: MemoryConsolidationRunRecord }>(
+    hubUrl,
+    "/api/v1/knowledge/memory/consolidate",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function runMemoryGc(
+  hubUrl: string,
+  opts?: { dryRun?: boolean },
+): Promise<MemoryGcResponse> {
+  return await hubFetch<MemoryGcResponse>(hubUrl, "/api/v1/knowledge/memory/gc", {
+    method: "POST",
+    body: JSON.stringify({ dryRun: Boolean(opts?.dryRun) }),
   });
 }
 

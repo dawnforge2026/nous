@@ -17,6 +17,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   ShieldAlert,
@@ -31,11 +32,13 @@ import {
   deleteCostBudget,
   distillSessionTrajectory,
   fetchCostBudgetsStatus,
+  fetchMemoryConsolidations,
   fetchObservatory,
   fetchObservatoryAnomalies,
   formatDraftReviewFeedback,
   formatPlatformShort,
   hubFetch,
+  runMemoryGc,
   scanObservatoryAnomalies,
   updateCostBudget,
   updateObservatoryAnomalyStatus,
@@ -51,6 +54,11 @@ import {
   type CostBudgetWindow,
   type CronJobRecord,
   type DraftReviewResponse,
+  type KnowledgeRevertResult,
+  type MemoryConsolidationDetailStatus,
+  type MemoryConsolidationRunRecord,
+  type MemoryConsolidationSummary,
+  type MemoryGcResponse,
   type ObservatoryBotUsage,
   type ObservatoryCategoryLatency,
   type ObservatoryDailyUsage,
@@ -554,6 +562,84 @@ function getRunStatusDisplay(run: ObservatoryRecentRun): {
   };
 }
 
+export function getMemoryNoopRateBadgeMeta(
+  noopRate: number,
+  totalRuns: number,
+): { label: string; badgeClass: string; warningText: string | null } {
+  const safeRate = Number.isFinite(noopRate) ? Math.max(0, Math.min(1, noopRate)) : 0;
+  const pct = Math.round(safeRate * 100);
+  if (totalRuns <= 0) {
+    return { label: "—", badgeClass: "", warningText: null };
+  }
+  if (safeRate >= 0.7) {
+    return { label: `${pct}%`, badgeClass: "ui-badge-ok", warningText: null };
+  }
+  if (safeRate < 0.5) {
+    return {
+      label: `${pct}%`,
+      badgeClass: "ui-badge-warn",
+      warningText: "NOOP 率偏低（<50%），注意防范日记化漂移",
+    };
+  }
+  return { label: `${pct}%`, badgeClass: "", warningText: null };
+}
+
+function getConsolidationStatusMeta(run: MemoryConsolidationRunRecord): {
+  label: string;
+  badgeClass: string;
+} {
+  const detail: MemoryConsolidationDetailStatus =
+    run.detailStatus ??
+    (run.status === "noop"
+      ? "noop"
+      : run.status === "skipped"
+        ? "skipped_offline"
+        : run.status === "succeeded"
+          ? run.errorMessage?.startsWith("partial:")
+            ? "partial"
+            : "applied"
+          : run.errorMessage?.startsWith("timeout:")
+            ? "timeout"
+            : "error");
+  switch (detail) {
+    case "noop":
+      return { label: "NOOP", badgeClass: "" };
+    case "applied":
+      return { label: "已应用", badgeClass: "ui-badge-ok" };
+    case "partial":
+      return { label: "部分应用", badgeClass: "ui-badge-warn" };
+    case "skipped_offline":
+      return { label: "节点离线跳过", badgeClass: "" };
+    case "timeout":
+      return { label: "超时熔断", badgeClass: "ui-badge-warn" };
+    default:
+      return { label: "失败", badgeClass: "ui-badge-danger" };
+  }
+}
+
+function formatConsolidationOpsSummary(run: MemoryConsolidationRunRecord): string {
+  if (!run.ops || run.ops.length === 0) {
+    return run.errorMessage ? run.errorMessage.slice(0, 80) : "0 ops";
+  }
+  const counts = { upsert: 0, update: 0, delete: 0, promote: 0 };
+  for (const op of run.ops) {
+    if (op.op === "upsert") {
+      if (op.reason?.startsWith("[update]")) counts.update += 1;
+      else counts.upsert += 1;
+    } else if (op.op === "delete") {
+      counts.delete += 1;
+    } else if (op.op === "promote") {
+      counts.promote += 1;
+    }
+  }
+  const parts: string[] = [];
+  if (counts.upsert > 0) parts.push(`${counts.upsert} upsert`);
+  if (counts.update > 0) parts.push(`${counts.update} update`);
+  if (counts.delete > 0) parts.push(`${counts.delete} delete`);
+  if (counts.promote > 0) parts.push(`${counts.promote} promote`);
+  return parts.join(" · ") || `${run.opCount} ops`;
+}
+
 export interface ObservatoryViewProps {
   hubUrl: string;
   overview: ObservatoryOverview | null;
@@ -619,6 +705,80 @@ export function ObservatoryView({
 
   const [compacting, setCompacting] = useState(false);
   const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
+
+  // Memory Consolidation Telemetry & GC state
+  const [consolidationRuns, setConsolidationRuns] = useState<MemoryConsolidationRunRecord[]>([]);
+  const [consolidationSummary, setConsolidationSummary] =
+    useState<MemoryConsolidationSummary | null>(null);
+  const [consolidationUnsupported, setConsolidationUnsupported] = useState(false);
+  const [loadingConsolidations, setLoadingConsolidations] = useState(false);
+  const [runningMemoryGc, setRunningMemoryGc] = useState(false);
+  const [lastMemoryGcResult, setLastMemoryGcResult] = useState<MemoryGcResponse | null>(null);
+  const [revertingCommitSha, setRevertingCommitSha] = useState<string | null>(null);
+  const [confirmRevertSha, setConfirmRevertSha] = useState<string | null>(null);
+
+  const loadConsolidations = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingConsolidations(true);
+      try {
+        const res = await fetchMemoryConsolidations(hubUrl, { limit: 20, signal });
+        if (!signal?.aborted) {
+          setConsolidationRuns(res.runs);
+          setConsolidationSummary(res.summary);
+          setConsolidationUnsupported(Boolean(res.unsupported));
+        }
+      } catch {
+        // Non-fatal on older Hubs or aborted requests
+      } finally {
+        if (!signal?.aborted) setLoadingConsolidations(false);
+      }
+    },
+    [hubUrl],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadConsolidations(ctrl.signal);
+    return () => ctrl.abort();
+  }, [loadConsolidations]);
+
+  const handleRunMemoryGc = async (dryRun = false) => {
+    setRunningMemoryGc(true);
+    try {
+      const res = await runMemoryGc(hubUrl, { dryRun });
+      setLastMemoryGcResult(res);
+      const prefix = dryRun ? "记忆 GC 预检完成" : "记忆 GC 执行完成";
+      toast.success(
+        `${prefix}：过期清理 ${res.expiredRemoved.length} 条 · 陈旧标记 ${res.staleFlagged.length} 条 · 可晋升候选 ${res.promotionCandidates.length} 条`,
+      );
+      if (!dryRun) {
+        onRefresh();
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "执行记忆 GC 失败");
+    } finally {
+      setRunningMemoryGc(false);
+    }
+  };
+
+  const handleRevertConsolidationCommit = async (commitOid: string) => {
+    const shortSha = commitOid.slice(0, 7);
+    setConfirmRevertSha(null);
+    setRevertingCommitSha(commitOid);
+    try {
+      const res = await hubFetch<KnowledgeRevertResult>(hubUrl, "/api/v1/knowledge/revert", {
+        method: "POST",
+        body: JSON.stringify({ sha: commitOid }),
+      });
+      toast.success(`已回滚提交 ${shortSha} → 新提交 ${res.newCommitSha.slice(0, 7)}`);
+      await loadConsolidations();
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `回滚提交 ${shortSha} 失败`);
+    } finally {
+      setRevertingCommitSha((cur) => (cur === commitOid ? null : cur));
+    }
+  };
 
   const recurringCrons = useMemo(() => filterCronJobsByScope(cronJobs, "recurring"), [cronJobs]);
   const activeOnceWakeups = useMemo(() => filterCronJobsByScope(cronJobs, "once"), [cronJobs]);
@@ -812,6 +972,7 @@ export function ObservatoryView({
     onRefresh();
     await Promise.all([
       loadWindowedOverview(),
+      loadConsolidations(),
       ...(subTab === "anomalies" ? [loadAnomalies()] : []),
     ]);
   }
@@ -2469,6 +2630,257 @@ export function ObservatoryView({
                   </div>
                 </section>
               </div>
+
+              {/* Module 4 — Row 4 (Full Width): 现态记忆整合 (Memory Consolidation) Telemetry & GC */}
+              {!consolidationUnsupported && (() => {
+                const summary = consolidationSummary;
+                const noopMeta = getMemoryNoopRateBadgeMeta(
+                  summary?.noopRate ?? 0,
+                  summary?.totalRuns ?? 0,
+                );
+                const ops = summary?.opsByType ?? {
+                  upsert: 0,
+                  update: 0,
+                  delete: 0,
+                  propose_promote: 0,
+                };
+                return (
+                  <section
+                    className="v2-obs-card"
+                    data-testid="observatory-memory-consolidation-card"
+                  >
+                    <div className="v2-obs-card-head">
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <h2 className="v2-obs-card-title">现态记忆整合 (Memory Consolidation)</h2>
+                        <span className="ui-badge mono">7d</span>
+                        {noopMeta.warningText && (
+                          <span
+                            className="ui-badge ui-badge-warn"
+                            data-testid="observatory-memory-drift-warning"
+                            title={noopMeta.warningText}
+                          >
+                            {noopMeta.warningText}
+                          </span>
+                        )}
+                      </div>
+
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          data-testid="observatory-memory-gc-dry-run-btn"
+                          onClick={() => void handleRunMemoryGc(true)}
+                          disabled={runningMemoryGc}
+                          title="只读预检过期卡片、陈旧未命中卡片与可晋升 Pitfall 候选"
+                        >
+                          <span>预检 GC</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-sm"
+                          data-testid="observatory-memory-gc-btn"
+                          onClick={() => void handleRunMemoryGc(false)}
+                          disabled={runningMemoryGc}
+                        >
+                          <Trash2 size={12} />
+                          <span>{runningMemoryGc ? "执行中..." : "执行记忆 GC (Run Memory GC)"}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 7d KPI Strip */}
+                    <div className="v2-obs-kpi-strip" data-testid="observatory-memory-kpi-strip">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="v2-obs-kpi-label">Total Runs</div>
+                        <div className="v2-obs-kpi-value mono">{summary?.totalRuns ?? 0}</div>
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="v2-obs-kpi-label">NOOP 率</div>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 2 }}>
+                          <span
+                            className={`ui-badge mono ${noopMeta.badgeClass}`}
+                            data-testid="observatory-memory-noop-badge"
+                            style={{ fontSize: 13, fontWeight: 650, padding: "2px 8px" }}
+                          >
+                            {noopMeta.label}
+                          </span>
+                          <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {summary?.noopRuns ?? 0}/{summary?.totalRuns ?? 0}
+                          </span>
+                        </div>
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="v2-obs-kpi-label">Updates / Upserts</div>
+                        <div className="v2-obs-kpi-value mono" style={{ color: "var(--accent-primary)" }}>
+                          {ops.update} / {ops.upsert}
+                        </div>
+                      </div>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="v2-obs-kpi-label">Deletes / Promotes</div>
+                        <div className="v2-obs-kpi-value mono" style={{ color: "var(--accent-teal)" }}>
+                          {ops.delete} / {ops.propose_promote}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Optional Last GC Result Banner */}
+                    {lastMemoryGcResult && (
+                      <div
+                        data-testid="observatory-memory-gc-summary"
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-hairline)",
+                          background: "var(--bg-subtle)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          flexWrap: "wrap",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div className="mono" style={{ color: "var(--text-secondary)" }}>
+                          {lastMemoryGcResult.dryRun ? "[Dry-Run] " : "[Applied] "}
+                          过期清理 {lastMemoryGcResult.expiredRemoved.length} · 陈旧标记{" "}
+                          {lastMemoryGcResult.staleFlagged.length} · 可晋升 Pitfall 候选{" "}
+                          {lastMemoryGcResult.promotionCandidates.length}
+                          {lastMemoryGcResult.commitOids.length > 0
+                            ? ` · ${lastMemoryGcResult.commitOids.length} 次 Git 提交`
+                            : ""}
+                        </div>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => setLastMemoryGcResult(null)}
+                          aria-label="关闭 GC 摘要"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Recent Consolidation Runs Table */}
+                    {loadingConsolidations && consolidationRuns.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 2px" }}>
+                        正在加载记忆整合记录...
+                      </div>
+                    ) : consolidationRuns.length === 0 ? (
+                      <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "8px 2px" }}>
+                        暂无后台记忆整合记录（启用 `knowledge.memory.consolidator.enabled` 或触发高信号轮次后自动展示）。
+                      </div>
+                    ) : (
+                      <div style={{ overflowX: "auto" }}>
+                        <table className="v2-obs-table" data-testid="observatory-memory-runs-table">
+                          <thead>
+                            <tr>
+                              <th>时间</th>
+                              <th>触发信号</th>
+                              <th>状态</th>
+                              <th>操作摘要</th>
+                              <th style={{ textAlign: "right" }}>提交 / 回滚</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {consolidationRuns.map((run) => {
+                              const stMeta = getConsolidationStatusMeta(run);
+                              const opsText = formatConsolidationOpsSummary(run);
+                              const shortSha = run.commitOid ? run.commitOid.slice(0, 7) : null;
+                              const isReverting = revertingCommitSha === run.commitOid;
+                              return (
+                                <tr
+                                  key={run.id}
+                                  data-testid="observatory-memory-run-row"
+                                  style={{ borderBottom: "1px solid var(--border-hairline)" }}
+                                >
+                                  <td
+                                    className="mono"
+                                    style={{ padding: "7px 6px 7px 4px", whiteSpace: "nowrap", color: "var(--text-muted)" }}
+                                    title={new Date(run.createdAt).toLocaleString()}
+                                  >
+                                    {formatRelativeTime(run.createdAt)}
+                                  </td>
+                                  <td style={{ padding: "7px 6px" }}>
+                                    <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                                      {run.triggerReason}
+                                    </span>
+                                  </td>
+                                  <td style={{ padding: "7px 6px" }}>
+                                    <span className={`ui-badge ${stMeta.badgeClass}`} style={{ fontSize: 10.5 }}>
+                                      {stMeta.label}
+                                    </span>
+                                  </td>
+                                  <td
+                                    className="mono"
+                                    style={{
+                                      padding: "7px 6px",
+                                      fontSize: 11.5,
+                                      color: "var(--text-secondary)",
+                                      maxWidth: 320,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                    title={run.errorMessage ?? opsText}
+                                  >
+                                    {opsText}
+                                  </td>
+                                  <td style={{ padding: "7px 4px 7px 6px", textAlign: "right", whiteSpace: "nowrap" }}>
+                                    {shortSha && run.commitOid ? (
+                                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                        <span className="ui-badge mono" style={{ fontSize: 10.5 }}>
+                                          {shortSha}
+                                        </span>
+                                        {confirmRevertSha === run.commitOid ? (
+                                          <>
+                                            <button
+                                              type="button"
+                                              className="ui-btn ui-btn-danger ui-btn-xs"
+                                              data-testid="observatory-memory-revert-confirm-btn"
+                                              disabled={isReverting}
+                                              onClick={() => void handleRevertConsolidationCommit(run.commitOid!)}
+                                            >
+                                              <span>{isReverting ? "回滚中..." : "确认回滚"}</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="ui-btn ui-btn-ghost ui-btn-xs"
+                                              disabled={isReverting}
+                                              onClick={() => setConfirmRevertSha(null)}
+                                            >
+                                              <span>取消</span>
+                                            </button>
+                                          </>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            className="ui-btn ui-btn-ghost ui-btn-xs"
+                                            data-testid="observatory-memory-revert-btn"
+                                            disabled={isReverting}
+                                            onClick={() => setConfirmRevertSha(run.commitOid!)}
+                                            title={`回滚提交 ${shortSha}`}
+                                          >
+                                            <RotateCcw size={11} />
+                                            <span>{isReverting ? "回滚中..." : "回滚 (Revert)"}</span>
+                                          </button>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <span className="mono" style={{ color: "var(--text-faint)" }}>
+                                        —
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
+                );
+              })()}
             </div>
           )}
 

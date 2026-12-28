@@ -119,6 +119,21 @@ import {
 } from "./services/federation.js";
 import { KnowledgeService } from "./services/knowledge-service.js";
 import { LifecycleService } from "./services/lifecycle-service.js";
+import {
+  ConsolidatorPlanSchema,
+  deriveConsolidationDetailStatus,
+  matchesUserMemoryOrCorrectionCue,
+  MemoryConsolidatorService,
+  parseConsolidationPlanText,
+  type EnrichedMemoryConsolidationRun,
+  type MemoryConsolidationDetailStatus,
+  type MemoryConsolidationOpExecutionResult,
+  type MemoryConsolidationsListResponse,
+  type MemoryConsolidationSummary,
+  type MemoryConsolidationTriggerReason,
+  type MemoryGcResult,
+  type TurnTriggerEvaluation,
+} from "./services/memory-consolidator.js";
 import { MemoryService } from "./services/memory-service.js";
 import {
   APNS_JWT_CACHE_TTL_MS,
@@ -224,7 +239,12 @@ export {
   isWildcardBindHost,
   MAX_BROWSER_VIEWERS_PER_PROFILE,
   MAX_LEASES_PER_SESSION,
+  ConsolidatorPlanSchema,
+  deriveConsolidationDetailStatus,
+  matchesUserMemoryOrCorrectionCue,
+  MemoryConsolidatorService,
   MemoryService,
+  parseConsolidationPlanText,
   MobilePushService,
   NodeHttp2ApnsProvider,
   NodeNotConnectedError,
@@ -244,7 +264,15 @@ export {
   type DispatchPushOptions,
   type EnrichedAgentAnomaly,
   type EnrichedBrowserTakeover,
+  type EnrichedMemoryConsolidationRun,
   type EnrichedSkillDraft,
+  type MemoryConsolidationDetailStatus,
+  type MemoryConsolidationOpExecutionResult,
+  type MemoryConsolidationsListResponse,
+  type MemoryConsolidationSummary,
+  type MemoryConsolidationTriggerReason,
+  type MemoryGcResult,
+  type TurnTriggerEvaluation,
   type FederationDelegateResult,
   type FederationLivenessReconcileSummary,
   type GuardEvaluationResult,
@@ -881,6 +909,10 @@ export class HubServer {
     services.decisions = new DecisionService(this.ctx);
     services.knowledge = new KnowledgeService(this.ctx);
     services.memory = new MemoryService(this.ctx);
+    services.memoryConsolidator = new MemoryConsolidatorService(this.ctx, {
+      config: opts.memoryConsolidator,
+      gcTickMs: opts.memoryGcTickMs,
+    });
     services.lifecycle = new LifecycleService(this.ctx);
     services.outboxAndEvents = new OutboxAndEventsService(this.ctx);
     services.sessionFork = new SessionForkService(this.ctx);
@@ -1358,6 +1390,7 @@ export class HubServer {
     this.startedAt = Date.now();
     this.ctx.services.lifecycle.startStartupReconcileTimer();
     this.ctx.services.federation.startLivenessReconciler();
+    this.ctx.services.memoryConsolidator.startGcScheduler();
 
     return {
       host: this.host,
@@ -1392,6 +1425,7 @@ export class HubServer {
     getAnomalyService(this.ctx).stop();
     this.ctx.services.lifecycle.stopTimers();
     this.ctx.services.federation.stopLivenessReconciler();
+    this.ctx.services.memoryConsolidator.stopGcScheduler();
     this.cron.stop();
     void this.outbox.stop();
     this.unsubscribeHookBus();
