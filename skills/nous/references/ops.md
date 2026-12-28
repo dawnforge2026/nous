@@ -132,6 +132,15 @@ nous session config-option <sessionId> <configId> <value> --json  # POST /api/v1
 nous session compact <sessionId> --json                           # POST /api/v1/sessions/:id/compact (202; syncs occupancy with rollover)
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
 nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
+# Non-interrupting Session Follow-Up Prompt Queue (up to 20 FIFO staged turns; auto-dispatches on clean completion, safely pauses on error/cancel/budget)
+nous session send --session <sessionId> --prompt "Run full test suite next" --queue --json
+nous session queue list <sessionId> --json
+nous session queue add <sessionId> --prompt "Open PR summary" [--cwd <absPath>] [--artifact <artId...>] --json
+nous session queue edit <sessionId> <itemId> [--prompt "<text>"] [--position 0] --json
+nous session queue remove <sessionId> <itemId> --json
+nous session queue clear <sessionId> --json
+nous session queue resume <sessionId> [--cwd <absPath>] --json
+nous session queue promote <sessionId> <itemId> --json
 nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json
 # Unified Multi-Lane Race / Compare Arena (same-Bot heterogeneous CLI/Model/Effort or mixed multi-Bot; default isolated CoW/Git worktree per lane when --project is bound; shared_readonly enforces L0)
 nous races create --target <bot>:claude:claude-opus-4-6:high --target <bot>:codex:gpt-5.4:medium --prompt "Implement caching layer" --project <projectId> --blind --json

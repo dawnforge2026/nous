@@ -11,7 +11,9 @@ import {
   ApprovalGrantScopeKindSchema,
   ApprovalResolutionSchema,
   detectBlockedNativeSlashPrompt,
+  EnqueueTurnRequestSchema,
   isWriteCapableModeId,
+  ResumeSessionQueueRequestSchema,
   RollbackSessionRequestSchema,
   SessionBroadcastRequestSchema,
   SessionCompletionCallbackInputSchema,
@@ -20,6 +22,7 @@ import {
   SessionUpdateInputSchema,
   SidechatCreateInputSchema,
   SidechatUpdateInputSchema,
+  UpdateQueuedTurnRequestSchema,
   WorktreeLiveDiffModeSchema,
   type EffortLevel,
   type RollbackRestoreSummary,
@@ -1222,6 +1225,356 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  // ---------- Session Follow-Up Prompt Queue (Non-Interrupting Multi-Turn Staging) ----------
+
+  app.get("/api/v1/sessions/:id/queue", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const queue = ctx.orchestrator.listSessionQueue(sessionId);
+      return c.json({ queue });
+    } catch (err) {
+      if (err instanceof GuardrailError && err.code === "SESSION_NOT_FOUND") {
+        return c.json({ error: err.code, message: err.message }, 404);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/sessions/:id/queue", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      const parsed = EnqueueTurnRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const targetSession = ctx.orchestrator.getSession(sessionId);
+      if (!targetSession) {
+        return c.json({ error: "SESSION_NOT_FOUND", message: `Unknown session: ${sessionId}` }, 404);
+      }
+      const cachedNativeCommands =
+        ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands;
+      const blockedSlash = detectBlockedNativeSlashPrompt(
+        parsed.data.userPrompt,
+        cachedNativeCommands,
+      );
+      if (blockedSlash.blocked) {
+        return c.json(
+          {
+            error: "NATIVE_SLASH_BLOCKED",
+            command: blockedSlash.command,
+            message:
+              blockedSlash.message ??
+              `Native slash command "${blockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+          },
+          400,
+        );
+      }
+
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        parsed.data.artifacts,
+        reqBaseUrl,
+      );
+
+      const enqueued = ctx.orchestrator.enqueueTurn(sessionId, {
+        userPrompt: parsed.data.userPrompt,
+        artifacts: resolvedArtifacts,
+        cwd: parsed.data.cwd,
+      });
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, enqueued.queue);
+
+      let dispatched = false;
+      let receipt: ReturnType<CoreOrchestrator["submitTurn"]> | undefined;
+      let finalQueue = enqueued.queue;
+      if (parsed.data.dispatchIfIdle === true && !enqueued.queue.paused) {
+        const drain = await ctx.services.outboxAndEvents.drainSessionQueueIfIdle(sessionId, {
+          cwd: parsed.data.cwd,
+          callerId: c.req.header("x-caller-id") ?? "http:queue",
+        });
+        dispatched = drain.dispatched;
+        receipt = drain.receipt;
+        if (drain.queue) {
+          finalQueue = drain.queue;
+        }
+      }
+
+      return c.json(
+        {
+          item: enqueued.item,
+          queue: finalQueue,
+          dispatched,
+          ...(receipt ? { receipt } : {}),
+        },
+        201,
+      );
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/sessions/:id/queue/resume", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const rawBody = await c.req.json().catch(() => ({}));
+      const parsed = ResumeSessionQueueRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      const resumedQueue = ctx.orchestrator.resumeSessionQueue(sessionId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, resumedQueue);
+
+      const drain = await ctx.services.outboxAndEvents.drainSessionQueueIfIdle(sessionId, {
+        cwd: parsed.data.cwd,
+        callerId: c.req.header("x-caller-id") ?? "http:queue_resume",
+      });
+      const safeReceipt = drain.receipt?.continuityBrief
+        ? { ...drain.receipt, continuityBrief: redactSecrets(drain.receipt.continuityBrief) }
+        : drain.receipt;
+      return c.json({
+        ok: true,
+        dispatched: drain.dispatched,
+        ...(safeReceipt ? { receipt: safeReceipt } : {}),
+        queue: drain.queue ?? resumedQueue,
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/v1/sessions/:id/queue/:itemId", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const itemId = c.req.param("itemId");
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch (parseErr) {
+        return c.json(
+          {
+            error: "INVALID_REQUEST",
+            message: parseErr instanceof Error ? parseErr.message : "Invalid JSON request body",
+          },
+          400,
+        );
+      }
+      const parsed = UpdateQueuedTurnRequestSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: "VALIDATION_ERROR",
+            message: parsed.error.issues
+              .map((issue) => `${issue.path.join(".") || "body"}: ${issue.message}`)
+              .join("; "),
+          },
+          400,
+        );
+      }
+      if (parsed.data.userPrompt !== undefined) {
+        const targetSession = ctx.orchestrator.getSession(sessionId);
+        if (targetSession) {
+          const cachedNativeCommands =
+            ctx.services.nativeCapabilities.getSessionSnapshot(targetSession).availableCommands;
+          const blockedSlash = detectBlockedNativeSlashPrompt(
+            parsed.data.userPrompt,
+            cachedNativeCommands,
+          );
+          if (blockedSlash.blocked) {
+            return c.json(
+              {
+                error: "NATIVE_SLASH_BLOCKED",
+                command: blockedSlash.command,
+                message:
+                  blockedSlash.message ??
+                  `Native slash command "${blockedSlash.command ?? ""}" is blocked by Nous control-plane policy.`,
+              },
+              400,
+            );
+          }
+        }
+      }
+      const updated = ctx.orchestrator.updateQueuedTurn(sessionId, itemId, parsed.data);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, updated.queue);
+      return c.json({ item: updated.item, queue: updated.queue });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/sessions/:id/queue/:itemId", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const itemId = c.req.param("itemId");
+      const res = ctx.orchestrator.removeQueuedTurn(sessionId, itemId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, res.queue);
+      return c.json({ ok: true, removed: res.removed, queue: res.queue });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/v1/sessions/:id/queue", (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const res = ctx.orchestrator.clearSessionQueue(sessionId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, res.queue);
+      return c.json({ ok: true, clearedCount: res.clearedCount, queue: res.queue });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/sessions/:id/queue/:itemId/promote-steer", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const itemId = c.req.param("itemId");
+      const active = ctx.orchestrator.getActiveRun(sessionId);
+      if (!active) {
+        return c.json(
+          {
+            error: "SESSION_NOT_RUNNING",
+            delivered: false,
+            mode: "not_running",
+            message: "Session has no active run to steer",
+          },
+          409,
+        );
+      }
+      const promoted = ctx.orchestrator.promoteQueuedTurnToSteer(sessionId, itemId);
+      ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, promoted.queue);
+
+      const reqBaseUrl = ctx.resolveRequestBaseUrl({
+        host: c.req.header("host"),
+        xForwardedProto: c.req.header("x-forwarded-proto"),
+      });
+      const resolvedArtifacts = ctx.services.turnLifecycle.resolveTurnArtifacts(
+        promoted.item.artifacts,
+        reqBaseUrl,
+        { skipUnknown: true },
+      );
+      const steerId = `str_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      try {
+        const result = await ctx.nodeBridge.callNodeRpc<{ delivered: boolean; mode: string }>(
+          active.nodeId,
+          "session.steer",
+          {
+            sessionId,
+            runId: active.runId,
+            generation: active.generation,
+            steerId,
+            text: promoted.item.userPrompt,
+            ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+          },
+          { priority: "control", timeoutMs: 10_000 },
+        );
+        if (!result.delivered) {
+          const restored = ctx.orchestrator.requeueTurnAtFront(sessionId, promoted.item.id);
+          if (restored) {
+            ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, restored);
+          }
+          return c.json(
+            {
+              ok: false,
+              delivered: false,
+              runId: active.runId,
+              steerId,
+              mode: result.mode,
+              queue: restored ?? promoted.queue,
+            },
+            409,
+          );
+        }
+        ctx.orchestrator.recordSteerEvent({
+          sessionId,
+          runId: active.runId,
+          generation: active.generation,
+          steerId,
+          text: promoted.item.userPrompt,
+          mode: result.mode,
+          ...(resolvedArtifacts.length > 0 ? { artifacts: resolvedArtifacts } : {}),
+        });
+        return c.json({
+          ok: true,
+          delivered: true,
+          runId: active.runId,
+          steerId,
+          mode: result.mode,
+          promotedItem: promoted.item,
+          queue: promoted.queue,
+        });
+      } catch (rpcErr) {
+        const restored = ctx.orchestrator.requeueTurnAtFront(sessionId, promoted.item.id);
+        if (restored) {
+          ctx.services.outboxAndEvents.broadcastSessionQueueUpdated(sessionId, restored);
+        }
+        throw rpcErr;
+      }
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "SESSION_BUSY"
+            ? 409
+            : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions/:id/retry", async (c) => {
     try {
       const sessionId = c.req.param("id");
@@ -1320,6 +1673,10 @@ export function registerSessionRoutes(app: Hono, ctx: HubContext): void {
       .map((t) => t.id);
     let runtimeChanged = cancelledTakeovers.length > 0;
     for (const cancelledId of res.cancelledSessionIds) {
+      ctx.services.outboxAndEvents.pauseSessionQueueOnAbnormalExit(
+        cancelledId,
+        body.reason || "turn_cancelled",
+      );
       ctx.services.browser.reclaimSessionBrowserLeases(cancelledId);
       if (
         ctx.services.browser.cleanupSessionTakeoverRuntimeState(cancelledId, {

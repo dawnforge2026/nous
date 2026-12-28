@@ -44,7 +44,8 @@ import {
   dispatchCompactionUpdateEvent,
   dispatchSessionNativeMetaEvent,
 } from "../components/conversation/useSessionNativeCapabilities.js";
-import type { ProviderNativeCapabilitiesSnapshot } from "../lib/api.js";
+import { dispatchSessionQueueUpdatedEvent } from "../components/conversation/useSessionQueue.js";
+import type { ProviderNativeCapabilitiesSnapshot, SessionQueueState } from "../lib/api.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -772,6 +773,28 @@ export function useHubWebSocket({
             }
             if (classification.incrementCronEventTick) {
               hasCronEventTickInBatch = true;
+            }
+
+            if (kind === "session_queue_updated") {
+              const rawEvent = parsed.event as unknown as {
+                sessionId?: string;
+                queue?: SessionQueueState;
+                payload?: { sessionId?: string; queue?: SessionQueueState };
+              };
+              const targetSid =
+                sid ||
+                (typeof rawEvent?.sessionId === "string" ? rawEvent.sessionId : undefined) ||
+                (typeof rawEvent?.payload?.sessionId === "string"
+                  ? rawEvent.payload.sessionId
+                  : undefined);
+              const queueState = rawEvent?.queue ?? rawEvent?.payload?.queue;
+              if (targetSid && queueState) {
+                dispatchSessionQueueUpdatedEvent({
+                  sessionId: targetSid,
+                  queue: queueState,
+                });
+              }
+              return;
             }
 
             if (kind === "session_native_meta") {

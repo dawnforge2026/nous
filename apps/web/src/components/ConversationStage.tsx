@@ -17,6 +17,7 @@ import {
 import "../styles/conversation-v2.css";
 import { ConversationHeader } from "./conversation/ConversationHeader.js";
 import { ConversationStreamList } from "./conversation/ConversationStreamList.js";
+import { QueuedTurnsTray } from "./conversation/QueuedTurnsTray.js";
 import { enrichRolloverDividerMeta } from "./conversation/RolloverChapterDivider.js";
 import { collectInlineRenderedDockKeys, scrollToInlineDockCard, SessionActionDock, type SessionDockItem } from "./conversation/SessionActionDock.js";
 import {
@@ -27,6 +28,7 @@ import {
 import { useConversationActions } from "./conversation/useConversationActions.js";
 import { useConversationStream } from "./conversation/useConversationStream.js";
 import { useSessionNativeCapabilities } from "./conversation/useSessionNativeCapabilities.js";
+import { useSessionQueue } from "./conversation/useSessionQueue.js";
 
 export * from "../lib/rollback-ux.js";
 export {
@@ -100,6 +102,14 @@ function ConversationStageInner({
     onSeamlessSessionRollover, onClearHighlightTurn, onOpenSession, onRefresh, onCleanSessionResetRef,
   });
 
+  const sessionQueue = useSessionQueue({
+    hubUrl,
+    sessionId: stream.activeStreamSessionId,
+    effectiveCwd,
+    reconnectTick,
+    onRefresh,
+  });
+
   const actions = useConversationActions({
     hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane, isMobileViewport,
     isViewingOlderSegment: stream.rolloverChainInfo.isViewingOlderSegment,
@@ -112,6 +122,8 @@ function ConversationStageInner({
     setOptimisticMsg: stream.setOptimisticMsg, onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
     onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
+    busySendMode: sessionQueue.busySendMode,
+    onEnqueueTurn: sessionQueue.handleEnqueueTurn,
   });
 
   const nativeCaps = useSessionNativeCapabilities({
@@ -406,6 +418,22 @@ function ConversationStageInner({
       />
 
       {!hideComposer && (
+        <QueuedTurnsTray
+          queue={sessionQueue.queue}
+          isRunning={stream.isRunning}
+          busyItemId={sessionQueue.busyItemId}
+          resuming={sessionQueue.resuming}
+          clearing={sessionQueue.clearing}
+          onEditItem={sessionQueue.handleEditQueuedTurn}
+          onMoveItem={sessionQueue.handleMoveQueuedTurn}
+          onDeleteItem={sessionQueue.handleDeleteQueuedTurn}
+          onClearQueue={sessionQueue.handleClearQueue}
+          onResumeQueue={sessionQueue.handleResumeQueue}
+          onPromoteToSteer={sessionQueue.handlePromoteToSteer}
+        />
+      )}
+
+      {!hideComposer && (
         <ConversationComposer
           hubUrl={hubUrl} session={session} isRunning={stream.isRunning} sending={actions.sending}
           isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
@@ -440,6 +468,8 @@ function ConversationStageInner({
           onTriggerCompact={nativeCaps.handleTriggerCompact}
           onSendImmediateCommand={actions.handleSendImmediateCommand}
           onOpenRenameTitle={() => actions.setEditingTitle(true)}
+          busySendMode={sessionQueue.busySendMode}
+          onChangeBusySendMode={sessionQueue.setBusySendMode}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}

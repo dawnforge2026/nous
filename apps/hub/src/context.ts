@@ -66,6 +66,7 @@ import type {
   SessionBroadcastResponse,
   SessionContextMode,
   SessionForkResponse,
+  SessionQueueState,
   SessionRaceDiffsResponse,
   SessionRaceFollowupResponse,
   SessionRaceRecord,
@@ -805,6 +806,16 @@ export interface OutboxAndEventsServiceFacade {
   shouldDeferOneShotWakeup(job: CronJob, nowMs: number): boolean;
   drainDeferredWakeupsIfIdle(sessionId: string): Promise<void>;
   drainPendingSteerRecoveriesIfIdle(sessionId: string): Promise<boolean>;
+  broadcastSessionQueueUpdated(sessionId: string, queue?: SessionQueueState): void;
+  pauseSessionQueueOnAbnormalExit(sessionId: string, reason: string): SessionQueueState | null;
+  drainSessionQueueIfIdle(
+    sessionId: string,
+    opts?: { cwd?: string; callerId?: string },
+  ): Promise<{
+    dispatched: boolean;
+    receipt?: ReturnType<CoreOrchestrator["submitTurn"]>;
+    queue?: SessionQueueState;
+  }>;
   executeCronJob(
     job: CronJob,
     now: Date,
