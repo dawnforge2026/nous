@@ -443,7 +443,11 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
     const root = makeTempDir("nous-pi-core-");
     const { piDir, canaryHome, workDir } = createSeededDirs(root, mockLlm.baseUrl);
     const targetFile = join(workDir, "sample.txt");
+    const readonlyFile = join(workDir, "readonly.txt");
+    const emptyFile = join(workDir, "empty.txt");
     writeFileSync(targetFile, "hello old world\n", "utf-8");
+    writeFileSync(readonlyFile, "hello read world\n", "utf-8");
+    writeFileSync(emptyFile, "", "utf-8");
 
     mockLlm.reset((req) => {
       const hasToolResults = req.messages.some((m) => m.role === "tool");
@@ -451,7 +455,9 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         return {
           thinking: "Planning read, edit, write, and bash steps.",
           toolCalls: [
-            { id: "call_read_1", name: "read", arguments: { path: "sample.txt" } },
+            // Read disjoint files from `sample.txt` because Pi executes tool calls in parallel by default
+            { id: "call_read_1", name: "read", arguments: { path: "readonly.txt" } },
+            { id: "call_read_empty", name: "read", arguments: { path: "empty.txt" } },
             {
               id: "call_edit_1",
               name: "edit",
@@ -537,8 +543,10 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
         path: "created.txt",
         content: "fresh content\n",
       });
-      const readPerm = approvalPrompts.find((p) => p.kind === "read");
-      expect(readPerm?.rawInput).toMatchObject({ path: "sample.txt" });
+      const readPerm = approvalPrompts.find(
+        (p) => p.kind === "read" && (p.rawInput as Record<string, unknown>)?.path === "readonly.txt",
+      );
+      expect(readPerm?.rawInput).toMatchObject({ path: "readonly.txt" });
 
       // Exact usage + cached + output + costUsd in StepUsageEvent, TurnUsageEvent (type: "usage"), and AcpTurnResult
       const stepUsages = events.filter((e): e is StepUsageEvent => e.type === "step_usage");
@@ -562,6 +570,7 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       const writeEnd = toolEnds.find((e) => e.callId === "call_write_1");
       const bashEnd = toolEnds.find((e) => e.callId === "call_bash_1");
       const readEnd = toolEnds.find((e) => e.callId === "call_read_1");
+      const emptyReadEnd = toolEnds.find((e) => e.callId === "call_read_empty");
       expect(editEnd?.output).toContain("Diff:");
       expect(editEnd?.output).toContain("hello new world");
       expect(editEnd?.output).not.toContain('{"content":[{');
@@ -570,8 +579,12 @@ describe("provider-pi-acp (nous-pi-acp) deterministic integration suite", () => 
       expect(writeEnd?.output).not.toContain('{"content":[{');
       expect(bashEnd?.output).toContain("PI_BASH_OK");
       expect(bashEnd?.output).not.toContain('{"content":[{');
-      expect(readEnd?.output).toContain("hello old world");
+      expect(readEnd?.output).toContain("hello read world");
       expect(readEnd?.output).not.toContain('{"content":[{');
+      // Empty file read must NEVER leak Pi's raw `{"content":[{"type":"text","text":""}],"structuredContent":""}` envelope
+      expect(emptyReadEnd).toBeDefined();
+      expect(emptyReadEnd?.output ?? "").not.toContain('{"content":[{');
+      expect(emptyReadEnd?.output ?? "").not.toContain("structuredContent");
 
       expect(t1.usage?.inputTokens).toBe(1500 + 2200);
       expect(t1.usage?.cachedTokens).toBe(600 + 1000);

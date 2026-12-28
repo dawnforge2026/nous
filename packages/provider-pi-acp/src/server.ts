@@ -386,7 +386,9 @@ function formatToolResultText(result: unknown): string {
       )
       .map((b) => (typeof b.text === "string" ? b.text : ""))
       .filter(Boolean);
-    if (texts.length > 0) return texts.join("\n");
+    // Always return unwrapped text for Pi's `{ content: [...], structuredContent?, details? }`
+    // envelope (including `""` on empty output) — never fall through to `JSON.stringify(result)`.
+    return texts.join("\n");
   }
   if (typeof rec.message === "string") return rec.message;
   try {
