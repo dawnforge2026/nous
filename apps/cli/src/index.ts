@@ -12,6 +12,7 @@ import {
 import { CLI_VERSION } from "./skills-doc.js";
 import { registerBotsCommands } from "./commands/bots.js";
 import { registerBrowserCommands } from "./commands/browser.js";
+import { registerCompletionCommand } from "./commands/completion.js";
 import { registerComputerCommands } from "./commands/computer.js";
 import { registerCronOpsCommands } from "./commands/cron-ops.js";
 import { registerDevicesCommands } from "./commands/devices.js";
@@ -23,6 +24,7 @@ import { registerExecCommand, registerNodesCommand } from "./commands/nodes.js";
 import { registerProjectWorkstreamCommands } from "./commands/projects-workstreams.js";
 import { registerRuntimeCommands } from "./commands/runtime.js";
 import { registerSessionCommands } from "./commands/sessions.js";
+import { registerStatusCommand } from "./commands/status.js";
 import { registerSystemCommands } from "./commands/system.js";
 
 export {
@@ -211,6 +213,8 @@ export function buildCli(): Command {
   registerComputerCommands(ctx);
   registerDevicesCommands(ctx);
   registerFederationCommands(ctx);
+  registerStatusCommand(ctx);
+  registerCompletionCommand(ctx);
 
   return program;
 }

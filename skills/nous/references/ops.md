@@ -2,6 +2,15 @@
 
 ## Telemetry & Diagnostics
 ```bash
+# Live multi-machine cluster dashboard (Hub health, nodes, active sessions, Needs You attention; supports --watch [seconds], --no-color, --json)
+nous status --json
+nous status --watch 3
+
+# Auto-introspected shell tab-completion scripts (bash | zsh | fish)
+nous completion bash
+nous completion zsh
+nous completion fish
+
 # Native Observatory (direct Hub SQLite reads: dailyUsage, byBot, recentRuns, toolLatencyByCategory, node matrix)
 nous observatory --range 7d --bot <botId> --json
 nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json

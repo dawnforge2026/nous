@@ -10,6 +10,8 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous skills get [name] --json\` — Print this full CLI manual (no args), a skill (\`nous\`), or an on-demand reference (\`nous/browser\`, \`nous/computer\`, \`nous/pty\`, \`nous/timemachine\`, \`nous/ops\`).
 - \`nous skills install --target claude|codex|antigravity|cursor|agents|all [--include-meta] --json\` — Install the single \`nous\` skill (~55 tokens always-loaded + zero-cost \`references/*.md\`) into external AI auto-discovery directories.
 - \`nous schema\` — Print JSON metadata for all CLI commands, bundled skills, and RPC methods.
+- \`nous status [--watch [seconds]] [--no-color] [--json]\` — Live cluster dashboard showing Hub health, execution nodes (CPU/RAM/CUA badges), active & needs-you sessions, and Needs You attention counts/summaries.
+- \`nous completion <bash|zsh|fish>\` — Generate auto-introspected shell completion scripts dynamically from live CLI commands, subcommands, aliases, and flags.
 
 ## Node Diagnostics, Dual-Instance Profiles & 3-OS Deployment
 
