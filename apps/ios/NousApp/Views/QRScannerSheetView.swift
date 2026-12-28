@@ -12,114 +12,339 @@ private enum CameraPermissionState: Equatable {
     case unavailable
 }
 
+private enum PairingInputMode: String, CaseIterable, Identifiable {
+    case qrOrLink
+    case manualUrl
+
+    var id: String { rawValue }
+}
+
 struct QRScannerSheetView: View {
     @Bindable var store: MultiHubStore
     var initialInput: String? = nil
+    var startInManualMode: Bool = false
     @Environment(\.dismiss) private var dismiss
 
+    @State private var inputMode: PairingInputMode = .qrOrLink
     @State private var manualInput: String = ""
+    @State private var manualHubUrl: String = ""
+    @State private var manualHubName: String = "Nous Hub"
+    @State private var manualTicket: String = ""
     @State private var deviceLabel: String = "Nous iPhone"
     @State private var isPairing = false
     @State private var errorMessage: String? = nil
-    @State private var scanStatusText: String = "Point camera at Desktop Pairing QR"
+    @State private var scanStatusText: String = ""
     @State private var scanEpoch: Int = 0
     @State private var cameraPermission: CameraPermissionState = .checking
 
+    private var decodedPreview: PairingQrPayload? {
+        let trimmed = manualInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return try? PairingQrPayload.parse(from: trimmed)
+    }
+
+    private var canSubmit: Bool {
+        if isPairing { return false }
+        switch inputMode {
+        case .qrOrLink:
+            return !manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .manualUrl:
+            return !manualHubUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !manualTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                // Prominent top error banner (always visible without scrolling)
-                if let errorMessage {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Pairing Failed")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.red)
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        Button("Scan Again") {
-                            resetScannerForRetry()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+            ScrollView {
+                VStack(spacing: 14) {
+                    if let errorMessage {
+                        errorBanner(errorMessage)
                     }
-                    .padding(10)
-                    .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-                    .padding(.horizontal)
-                }
 
-                #if !targetEnvironment(simulator)
-                cameraPreviewSection
+                    Picker("", selection: $inputMode) {
+                        Text(L10n.t("QR & Pairing Link", "扫码与配对链接")).tag(PairingInputMode.qrOrLink)
+                        Text(L10n.t("Manual URL + Ticket", "手动输入地址与票据")).tag(PairingInputMode.manualUrl)
+                    }
+                    .pickerStyle(.segmented)
                     .padding(.horizontal)
-                #else
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.secondary.opacity(0.12))
-                    .frame(height: 120)
-                    .overlay {
-                        VStack(spacing: 6) {
-                            Image(systemName: "qrcode.viewfinder")
-                                .font(.largeTitle)
-                                .foregroundStyle(.secondary)
-                            Text("Simulator Mode · Paste Pairing URI or JSON below")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+
+                    if inputMode == .qrOrLink {
+                        qrAndLinkSection
+                    } else {
+                        manualUrlSection
+                    }
+
+                    // Device Label Field
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.t("DEVICE LABEL", "设备名称"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                        TextField(L10n.t("e.g. My iPhone", "例如：我的 iPhone"), text: $deviceLabel)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
                     }
                     .padding(.horizontal)
-                #endif
 
-                Form {
-                    Section("Device Label") {
-                        TextField("Device Name", text: $deviceLabel)
-                    }
-
-                    Section("Pairing URI or JSON Payload") {
-                        TextEditor(text: $manualInput)
-                            .font(.caption.monospaced())
-                            .frame(minHeight: 100)
-                    }
-
-                    Section {
-                        Button {
-                            Task { await completePairing(rawInput: manualInput) }
-                        } label: {
-                            HStack {
-                                Spacer()
-                                if isPairing {
-                                    ProgressView()
-                                } else {
-                                    Text("Pair Device")
-                                        .fontWeight(.semibold)
-                                }
-                                Spacer()
+                    // Primary Pair CTA
+                    Button {
+                        Haptics.medium()
+                        Task { await submitPairing() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isPairing {
+                                ProgressView()
+                                    .tint(NousTheme.primaryButtonFg)
+                            } else {
+                                Image(systemName: "link.badge.plus")
+                                Text(L10n.t("Pair Device", "确认配对设备"))
+                                    .fontWeight(.semibold)
                             }
                         }
-                        .disabled(isPairing || manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .foregroundStyle(NousTheme.primaryButtonFg)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            canSubmit ? NousTheme.primaryButtonBg : NousTheme.primaryButtonBg.opacity(0.45),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
                     }
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                    .padding(.horizontal)
+                    .padding(.bottom, 16)
+                    .accessibilityIdentifier("pairing-submit-button")
                 }
+                .padding(.top, 10)
             }
-            .navigationTitle("Pair Nous Hub")
+            .background(NousTheme.canvas)
+            .navigationTitle(L10n.t("Pair Nous Hub", "配对 Nous Hub"))
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button(L10n.t("Cancel", "取消")) { dismiss() }
                 }
             }
             .task {
+                if startInManualMode && (initialInput?.isEmpty ?? true) {
+                    inputMode = .qrOrLink
+                }
+                if scanStatusText.isEmpty {
+                    scanStatusText = L10n.t("Point camera at Hub Pairing QR", "将镜头对准桌面端配对二维码")
+                }
                 if let initial = initialInput?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !initial.isEmpty,
                    manualInput.isEmpty {
                     manualInput = initial
-                    scanStatusText = "Pairing link loaded — tap Pair Device to confirm"
+                    scanStatusText = L10n.t("Pairing link loaded — verify preview below", "已加载配对链接，请核对下方信息")
                 }
                 await checkCameraPermission()
             }
         }
+    }
+
+    // MARK: - QR & Link Mode
+
+    private var qrAndLinkSection: some View {
+        VStack(spacing: 12) {
+            #if !targetEnvironment(simulator)
+            cameraPreviewSection
+                .padding(.horizontal)
+            #else
+            VStack(spacing: 8) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(NousTheme.accent)
+                Text(L10n.t("Camera unavailable in Simulator", "模拟器无法调用摄像头"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkPrimary)
+                Text(L10n.t("Paste a nous://pair link or JSON payload below.", "请在下方粘贴 nous://pair 配对链接或 JSON。"))
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 20)
+            .calmCard(cornerRadius: 16, fill: NousTheme.surface, border: NousTheme.hairline)
+            .padding(.horizontal)
+            #endif
+
+            // Decoded Pairing Preview Card
+            if let payload = decodedPreview {
+                pairingPreviewCard(payload)
+                    .padding(.horizontal)
+            }
+
+            // Paste + Input Box
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(L10n.t("PAIRING URI OR JSON", "配对链接或 JSON"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Spacer()
+                    Button {
+                        Haptics.light()
+                        #if canImport(UIKit)
+                        if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+                            manualInput = clip
+                            errorMessage = nil
+                        }
+                        #endif
+                    } label: {
+                        Label(L10n.t("Paste from Clipboard", "从剪贴板粘贴"), systemImage: "doc.on.clipboard")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("pairing-paste-clipboard-button")
+                }
+
+                TextEditor(text: $manualInput)
+                    .font(.caption.monospaced())
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .frame(minHeight: 92, maxHeight: 130)
+                    .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+                    .accessibilityIdentifier("pairing-payload-editor")
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private func pairingPreviewCard(_ payload: PairingQrPayload) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
+            let expired = payload.isExpired(nowMs: nowMs)
+            let remaining = payload.remainingSeconds(nowMs: nowMs)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    PrismFacetMark(size: 36, showTileBackground: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(payload.hubName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                        Text(L10n.t("Profile: \(payload.profile)", "实例：\(payload.profile)"))
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                    }
+                    Spacer()
+                    if payload.exp > 0 {
+                        Label(
+                            expired
+                                ? L10n.t("Expired", "已过期")
+                                : L10n.t("\(remaining)s left", "剩余 \(remaining)s"),
+                            systemImage: expired ? "exclamationmark.triangle.fill" : "timer"
+                        )
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(expired ? NousTheme.danger : (remaining < 15 ? NousTheme.warn : NousTheme.ok))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background((expired ? NousTheme.danger : NousTheme.ok).opacity(0.12), in: Capsule())
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    NetworkBoundaryBadge(boundary: payload.networkBoundary)
+                    if payload.relay != nil && payload.networkBoundary.allowsRelay {
+                        Label(L10n.t("Relay Ready", "支持中继"), systemImage: "lock.icloud")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(NousTheme.delegation)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(NousTheme.delegation.opacity(0.12), in: Capsule())
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.t("DIRECT ENDPOINTS", "直连地址"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    ForEach(payload.orderedDirectUrls.prefix(3), id: \.self) { url in
+                        Text(url)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(14)
+            .calmCard(
+                cornerRadius: 16,
+                fill: NousTheme.cardBackground,
+                border: expired ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
+            )
+            .accessibilityIdentifier("pairing-preview-card")
+        }
+    }
+
+    // MARK: - Manual URL + Ticket Mode
+
+    private var manualUrlSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.t("HUB NAME", "HUB 名称"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                TextField("Nous Hub", text: $manualHubName)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.t("HUB DIRECT URL", "HUB 直连地址"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                TextField("http://192.168.1.42:8788", text: $manualHubUrl)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.subheadline.monospaced())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.t("ONE-TIME PAIRING TICKET", "一次性配对票据"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                SecureField(L10n.t("Paste 64-char ticket…", "粘贴 64 位配对票据…"), text: $manualTicket)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline.monospaced())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .calmCard(cornerRadius: 12, fill: NousTheme.surface, border: NousTheme.hairline)
+            }
+        }
+        .padding(.horizontal)
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(NousTheme.danger)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L10n.t("Pairing Failed", "配对失败"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.danger)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button(L10n.t("Retry", "重试")) {
+                resetScannerForRetry()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(12)
+        .calmCard(cornerRadius: 12, fill: NousTheme.danger.opacity(0.08), border: NousTheme.danger.opacity(0.3))
+        .padding(.horizontal)
     }
 
     #if !targetEnvironment(simulator)
@@ -131,24 +356,22 @@ struct QRScannerSheetView: View {
                 CameraQRScannerView(
                     scanEpoch: scanEpoch,
                     onCodeScanned: { scanned in
-                        triggerHaptic(.success)
+                        Haptics.success()
                         manualInput = scanned
-                        scanStatusText = "QR detected — pairing with Hub…"
+                        scanStatusText = L10n.t("QR detected — pairing with Hub…", "已识别二维码，正在配对…")
                         Task { await completePairing(rawInput: scanned) }
                     }
                 )
-                .frame(height: 240)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                // Subtle viewfinder reticle overlay
-                RoundedRectangle(cornerRadius: 14)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(
-                        isPairing ? Color.green : Color.white.opacity(0.85),
+                        isPairing ? NousTheme.ok : Color.white.opacity(0.85),
                         style: StrokeStyle(lineWidth: 2.5, dash: [18, 12])
                     )
-                    .frame(width: 170, height: 170)
+                    .frame(width: 164, height: 164)
 
-                // Live status indicator pill
                 VStack {
                     Spacer()
                     HStack(spacing: 6) {
@@ -171,56 +394,52 @@ struct QRScannerSheetView: View {
                     .padding(.bottom, 10)
                 }
             }
-            .frame(height: 240)
+            .frame(height: 220)
 
         case .checking:
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color.secondary.opacity(0.12))
-                .frame(height: 160)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(NousTheme.surface)
+                .frame(height: 140)
                 .overlay {
-                    ProgressView("Requesting camera access…")
+                    ProgressView(L10n.t("Requesting camera access…", "正在请求摄像头权限…"))
                         .font(.caption)
                 }
 
         case .denied:
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color.orange.opacity(0.1))
-                .frame(height: 160)
-                .overlay {
-                    VStack(spacing: 10) {
-                        Image(systemName: "camera.fill")
-                            .font(.title2)
-                            .foregroundStyle(.orange)
-                        Text("Camera permission is required to scan Hub QR codes.")
-                            .font(.caption)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal)
-                        Button("Open Settings") {
-                            #if canImport(UIKit)
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
-                            #endif
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+            VStack(spacing: 10) {
+                Image(systemName: "camera.fill")
+                    .font(.title2)
+                    .foregroundStyle(NousTheme.warn)
+                Text(L10n.t("Camera permission is required to scan Hub QR codes.", "需要摄像头权限才能扫描 Hub 配对二维码。"))
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                Button(L10n.t("Open Settings", "打开系统设置")) {
+                    #if canImport(UIKit)
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
                     }
+                    #endif
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .calmCard(cornerRadius: 16, fill: NousTheme.warn.opacity(0.08), border: NousTheme.warn.opacity(0.25))
 
         case .unavailable:
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color.secondary.opacity(0.12))
-                .frame(height: 120)
-                .overlay {
-                    VStack(spacing: 6) {
-                        Image(systemName: "camera.metering.unknown")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                        Text("Camera unavailable · Paste Pairing URI or JSON below")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+            VStack(spacing: 6) {
+                Image(systemName: "camera.metering.unknown")
+                    .font(.title2)
+                    .foregroundStyle(NousTheme.inkSecondary)
+                Text(L10n.t("Camera unavailable · Paste Pairing URI or JSON below", "摄像头不可用，请在下方粘贴配对链接或 JSON"))
+                    .font(.caption)
+                    .foregroundStyle(NousTheme.inkSecondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .calmCard(cornerRadius: 16, fill: NousTheme.surface, border: NousTheme.hairline)
         }
     }
     #endif
@@ -249,26 +468,47 @@ struct QRScannerSheetView: View {
 
     private func resetScannerForRetry() {
         errorMessage = nil
-        scanStatusText = "Point camera at Desktop Pairing QR"
+        scanStatusText = L10n.t("Point camera at Hub Pairing QR", "将镜头对准桌面端配对二维码")
         scanEpoch += 1
+    }
+
+    private func submitPairing() async {
+        switch inputMode {
+        case .qrOrLink:
+            await completePairing(rawInput: manualInput)
+        case .manualUrl:
+            let url = manualHubUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ticket = manualTicket.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = manualHubName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let payload = PairingQrPayload(
+                v: 1,
+                hubName: name.isEmpty ? "Nous Hub" : name,
+                profile: "default",
+                networkBoundary: .lan,
+                directUrls: [url],
+                relay: nil,
+                ticket: ticket,
+                exp: Int64(Date().timeIntervalSince1970 * 1000) + 60_000
+            )
+            await completePairing(payload: payload)
+        }
     }
 
     private func completePairing(rawInput: String) async {
         guard !isPairing else { return }
         isPairing = true
         errorMessage = nil
-        scanStatusText = "Pairing with Hub…"
+        scanStatusText = L10n.t("Pairing with Hub…", "正在与 Hub 配对…")
         defer { isPairing = false }
         do {
             _ = try await store.pairHub(from: rawInput, deviceLabel: deviceLabel)
             store.pendingPairingUri = nil
-            triggerHaptic(.success)
+            Haptics.success()
             dismiss()
         } catch {
-            triggerHaptic(.error)
+            Haptics.error()
             errorMessage = error.localizedDescription
-            scanStatusText = "Scan failed — tap Scan Again or retry"
-            // Allow immediate re-scanning after brief cooldown without leaving preview frozen
+            scanStatusText = L10n.t("Pairing failed — retry below", "配对失败，请重试")
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if !isPairing && errorMessage != nil {
@@ -278,11 +518,20 @@ struct QRScannerSheetView: View {
         }
     }
 
-    private func triggerHaptic(_ type: UINotificationFeedbackGenerator.FeedbackType) {
-        #if canImport(UIKit)
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(type)
-        #endif
+    private func completePairing(payload: PairingQrPayload) async {
+        guard !isPairing else { return }
+        isPairing = true
+        errorMessage = nil
+        defer { isPairing = false }
+        do {
+            _ = try await store.pairHub(payload: payload, deviceLabel: deviceLabel)
+            store.pendingPairingUri = nil
+            Haptics.success()
+            dismiss()
+        } catch {
+            Haptics.error()
+            errorMessage = error.localizedDescription
+        }
     }
 }
 
@@ -303,7 +552,6 @@ private struct CameraQRScannerView: UIViewControllerRepresentable {
     }
 }
 
-/// Non-isolated `AVCaptureMetadataOutputObjectsDelegate` bridge safe under Swift 6 strict concurrency.
 private final class QRScannerMetadataCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var didEmit = false
@@ -338,7 +586,6 @@ private final class QRScannerMetadataCoordinator: NSObject, AVCaptureMetadataOut
     }
 }
 
-/// Thread-safe wrapper running `AVCaptureSession` start/stop off the main thread without capturing `@MainActor` state.
 private final class QRScannerCaptureRunner: @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "org.nous.ios.qr.capture", qos: .userInitiated)

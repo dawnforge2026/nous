@@ -17,19 +17,30 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidSelfDestruct(hubId: String, reason: String)
 }
 
-/// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta`,
-/// `/api/v1/bootstrap?view=mobile` reset fallback, `/api/v1/sessions/:id/events?afterSeq=M`,
-/// selective `/ws/ui` `active_only` subscriptions, idempotent writes, and `401`/`4001` self-destruct.
+/// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
+/// `/api/v1/bootstrap?view=mobile` reset fallback, `/api/v1/sessions/:id/events` (`afterSeq` & `beforeSeq`),
+/// selective `/ws/ui` `active_only` subscriptions with capped exponential backoff reconnect and
+/// seamless Relay→Direct hot-switch migration, idempotent writes, and `401`/`4001` self-destruct.
 public actor SyncEngine {
+    public static let defaultReconnectBackoffSeconds: [TimeInterval] = [1, 2, 4, 8, 15, 30]
+    public static let maxDeltaPagesPerSync = 10
+
     public let hub: HubProfile
     private let router: SmartRouter
     private let cacheStore: EncryptedCacheStore
     private let biometricGuard: BiometricGuard
+    private let reconnectBackoffSeconds: [TimeInterval]
+    private let deltaDebounceMs: UInt64
     private weak var delegate: (any SyncEngineDelegate)?
 
     private var snapshot: CachedHubSnapshot = CachedHubSnapshot()
     private var activeSessionId: String?
     private var wsHandle: UiEventStreamHandle?
+    private var wsEpoch: Int = 0
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttempt: Int = 0
+    private var debouncedDeltaTask: Task<Void, Never>?
+    private var isStopped = false
     private var revokedTriggered = false
 
     public init(
@@ -37,13 +48,26 @@ public actor SyncEngine {
         router: SmartRouter,
         cacheStore: EncryptedCacheStore,
         biometricGuard: BiometricGuard = BiometricGuard(),
+        reconnectBackoffSeconds: [TimeInterval] = SyncEngine.defaultReconnectBackoffSeconds,
+        deltaDebounceMs: UInt64 = 120,
         delegate: (any SyncEngineDelegate)? = nil
     ) {
         self.hub = hub
         self.router = router
         self.cacheStore = cacheStore
         self.biometricGuard = biometricGuard
+        self.reconnectBackoffSeconds = reconnectBackoffSeconds.isEmpty ? Self.defaultReconnectBackoffSeconds : reconnectBackoffSeconds
+        self.deltaDebounceMs = deltaDebounceMs
         self.delegate = delegate
+    }
+
+    public nonisolated static func reconnectDelaySeconds(
+        attempt: Int,
+        schedule: [TimeInterval] = SyncEngine.defaultReconnectBackoffSeconds
+    ) -> TimeInterval {
+        guard !schedule.isEmpty else { return 1 }
+        let clampedIndex = min(max(0, attempt), schedule.count - 1)
+        return schedule[clampedIndex]
     }
 
     public func setDelegate(_ delegate: (any SyncEngineDelegate)?) {
@@ -54,8 +78,18 @@ public actor SyncEngine {
         snapshot
     }
 
-    /// 0ms cache hydrate -> delta sync (or bootstrap fallback) -> open selective `/ws/ui`.
+    /// 0ms cache hydrate -> wire hot-switch callback -> delta sync (or bootstrap fallback) -> open selective `/ws/ui`.
     public func start() async throws {
+        isStopped = false
+        reconnectAttempt = 0
+        reconnectTask?.cancel()
+        reconnectTask = nil
+
+        // Wire Relay -> Direct hot-switch callback so WS migrates seamlessly instead of dropping offline
+        await router.setOnTransportChanged { [weak self] newTransport, status in
+            Task { await self?.handleTransportHotSwitch(to: newTransport, status: status) }
+        }
+
         // 1. 0ms instant hydration from per-Hub encrypted cache (or memory)
         if let cached = try? await cacheStore.loadSnapshot(
             hubId: hub.id,
@@ -67,7 +101,7 @@ public actor SyncEngine {
         }
 
         // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
-        let transport = try await router.resolveTransport()
+        let transport = try await resolveWithRevocationGuard()
         let connStatus = await router.status
         await notifyConnection(connStatus)
 
@@ -79,10 +113,17 @@ public actor SyncEngine {
     }
 
     public func stop() async {
+        isStopped = true
+        wsEpoch &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        debouncedDeltaTask?.cancel()
+        debouncedDeltaTask = nil
         if let ws = wsHandle {
             wsHandle = nil
             await ws.close()
         }
+        await router.setOnTransportChanged(nil)
         await router.stop()
     }
 
@@ -101,11 +142,15 @@ public actor SyncEngine {
     public func fetchSessionEvents(
         sessionId: String,
         afterSeq: Int? = nil,
-        tail: Int = 100
+        beforeSeq: Int? = nil,
+        tail: Int = 100,
+        limit: Int = 60
     ) async throws -> SessionEventsResponse {
         let transport = try await resolveWithRevocationGuard()
         var path = "/api/v1/sessions/\(urlEscape(sessionId))/events"
-        if let afterSeq, afterSeq > 0 {
+        if let beforeSeq, beforeSeq > 0 {
+            path += "?beforeSeq=\(beforeSeq)&limit=\(limit)"
+        } else if let afterSeq, afterSeq > 0 {
             path += "?afterSeq=\(afterSeq)"
         } else {
             path += "?tail=\(tail)"
@@ -151,10 +196,19 @@ public actor SyncEngine {
 
     // MARK: - Idempotent Control-Plane Actions
 
-    public func createSession(botId: String, title: String? = nil) async throws -> SessionSummary {
+    public func createSession(
+        botId: String,
+        title: String? = nil,
+        projectId: String? = nil,
+        model: String? = nil,
+        effort: String? = nil
+    ) async throws -> SessionSummary {
         struct Body: Encodable {
             let botId: String
             let title: String?
+            let projectId: String?
+            let model: String?
+            let effort: String?
             let source: String
         }
         let transport = try await resolveWithRevocationGuard()
@@ -162,13 +216,91 @@ public actor SyncEngine {
             let res = try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions",
-                body: Body(botId: botId, title: title, source: "ios"),
+                body: Body(
+                    botId: botId,
+                    title: title,
+                    projectId: projectId,
+                    model: model,
+                    effort: effort,
+                    source: "ios"
+                ),
                 idempotencyKey: UUID().uuidString,
                 as: CreateSessionResponse.self
             )
             upsertSessionInSnapshot(res.session)
             await persistAndNotifySnapshot()
             return res.session
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func updateSession(
+        sessionId: String,
+        title: String? = nil,
+        pinned: Bool? = nil,
+        archived: Bool? = nil,
+        includeSubtree: Bool? = nil
+    ) async throws -> SessionSummary {
+        struct Body: Encodable {
+            let title: String?
+            let pinned: Bool?
+            let archived: Bool?
+            let includeSubtree: Bool?
+        }
+        struct PatchRes: Decodable {
+            let session: SessionSummary
+        }
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "PATCH",
+                path: "/api/v1/sessions/\(urlEscape(sessionId))",
+                body: Body(title: title, pinned: pinned, archived: archived, includeSubtree: includeSubtree),
+                as: PatchRes.self
+            )
+            upsertSessionInSnapshot(res.session)
+            await persistAndNotifySnapshot()
+            return res.session
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func deleteSession(sessionId: String) async throws {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.request(
+                method: "DELETE",
+                path: "/api/v1/sessions/\(urlEscape(sessionId))",
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 15
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            try? await cacheStore.removeSessionEvents(sessionId: sessionId, hubId: hub.id, policy: hub.storagePolicy)
+            snapshot.sessions.removeAll(where: { $0.id == sessionId })
+            await persistAndNotifySnapshot()
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchArchivePreview(sessionId: String) async throws -> ArchiveLeakGuardSummary {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            return try await transport.getJSON(
+                path: "/api/v1/sessions/\(urlEscape(sessionId))/archive-preview",
+                as: ArchiveLeakGuardSummary.self
+            )
         } catch let err as HubTransportError where err.triggersSelfDestruct {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err
@@ -261,6 +393,8 @@ public actor SyncEngine {
                 idempotencyKey: UUID().uuidString,
                 as: OkRes.self
             )
+            // Invalidate cached session events so superseded turns never linger as ghosts
+            try? await cacheStore.removeSessionEvents(sessionId: sessionId, hubId: hub.id, policy: hub.storagePolicy)
         } catch let err as HubTransportError where err.triggersSelfDestruct {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err
@@ -348,6 +482,28 @@ public actor SyncEngine {
         }
     }
 
+    public func dismissDecision(decisionId: String, reason: String? = nil) async throws {
+        struct Body: Encodable {
+            let dismissedBy: String
+            let reason: String?
+        }
+        struct OkRes: Decodable { let ok: Bool }
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            _ = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/decisions/\(urlEscape(decisionId))/dismiss",
+                body: Body(dismissedBy: "ios:\(hub.deviceId)", reason: reason),
+                idempotencyKey: UUID().uuidString,
+                as: OkRes.self
+            )
+            try? await syncDeltaOrBootstrap(via: transport)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
     public func retryFailedJob(jobId: String) async throws {
         struct EmptyBody: Encodable {}
         struct OkRes: Decodable { let ok: Bool }
@@ -361,6 +517,234 @@ public actor SyncEngine {
                 as: OkRes.self
             )
             try? await syncDeltaOrBootstrap(via: transport)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func dismissFailedJob(jobId: String) async throws {
+        struct EmptyBody: Encodable {}
+        struct OkRes: Decodable { let ok: Bool }
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            _ = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/jobs/\(urlEscape(jobId))/dismiss",
+                body: EmptyBody(),
+                idempotencyKey: UUID().uuidString,
+                as: OkRes.self
+            )
+            try? await syncDeltaOrBootstrap(via: transport)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchProviderModels() async throws -> [ProviderCatalogEntry] {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.getJSON(path: "/api/v1/providers/models", as: ProviderModelsResponse.self)
+            return res.providers
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func switchSessionModel(
+        sessionId: String,
+        provider: String? = nil,
+        model: String,
+        effort: String? = nil
+    ) async throws -> SessionSummary {
+        struct Body: Encodable {
+            let provider: String?
+            let model: String
+            let effort: String?
+        }
+        struct Res: Decodable { let session: SessionSummary }
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/sessions/\(urlEscape(sessionId))/switch-model",
+                body: Body(provider: provider, model: model, effort: effort),
+                as: Res.self
+            )
+            upsertSessionInSnapshot(res.session)
+            await persistAndNotifySnapshot()
+            return res.session
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchWorkstreamDetail(workstreamId: String) async throws -> WorkstreamDetail {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            return try await transport.getJSON(
+                path: "/api/v1/workstreams/\(urlEscape(workstreamId))",
+                as: WorkstreamDetail.self
+            )
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchWorkstreamDoc(workstreamId: String, slug: String) async throws -> WorkstreamDoc {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.getJSON(
+                path: "/api/v1/workstreams/\(urlEscape(workstreamId))/docs/\(urlEscape(slug))",
+                as: WorkstreamDocResponse.self
+            )
+            return res.doc
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchCronJobs() async throws -> [CronJobRecord] {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.getJSON(path: "/api/v1/cron", as: CronJobsResponse.self)
+            return res.jobs
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func createCronJob(_ input: CreateCronJobInput) async throws -> CronJobRecord {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/cron",
+                body: input,
+                idempotencyKey: UUID().uuidString,
+                as: CronJobMutationResponse.self
+            )
+            return res.job
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func updateCronJob(id: String, patch: UpdateCronJobInput) async throws -> CronJobRecord {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "PATCH",
+                path: "/api/v1/cron/\(urlEscape(id))",
+                body: patch,
+                as: CronJobMutationResponse.self
+            )
+            return res.job
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func runCronJob(id: String) async throws {
+        struct EmptyBody: Encodable {}
+        struct OkRes: Decodable { let ok: Bool? }
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            _ = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/cron/\(urlEscape(id))/run",
+                body: EmptyBody(),
+                idempotencyKey: UUID().uuidString,
+                as: OkRes.self
+            )
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func deleteCronJob(id: String) async throws {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.request(
+                method: "DELETE",
+                path: "/api/v1/cron/\(urlEscape(id))",
+                headers: [:],
+                body: nil,
+                timeoutSeconds: 15
+            )
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func fetchDevices() async throws -> [ClientDeviceRecord] {
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.getJSON(path: "/api/v1/devices", as: DevicesListResponse.self)
+            return res.devices
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    public func revokeDevice(deviceId: String) async throws -> ClientDeviceRecord {
+        struct EmptyBody: Encodable {}
+        let transport = try await resolveWithRevocationGuard()
+        do {
+            let res = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/devices/\(urlEscape(deviceId))/revoke",
+                body: EmptyBody(),
+                idempotencyKey: UUID().uuidString,
+                as: RevokeDeviceResponse.self
+            )
+            return res.device
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+            throw err
+        }
+    }
+
+    /// Fetches raw artifact bytes via the active `HubTransport` so images render reliably
+    /// across BOTH Direct LAN/VPN and E2EE Relay tunnels.
+    public func fetchArtifactData(artifactId: String, downloadUrl: String? = nil) async throws -> Data {
+        let transport = try await resolveWithRevocationGuard()
+        let path: String
+        if let rawUrl = downloadUrl, let comps = URLComponents(string: rawUrl), !comps.path.isEmpty {
+            if let q = comps.percentEncodedQuery, !q.isEmpty {
+                path = "\(comps.path)?\(q)"
+            } else {
+                path = comps.path
+            }
+        } else {
+            path = "/api/v1/artifacts/\(urlEscape(artifactId))"
+        }
+        do {
+            let res = try await transport.request(method: "GET", path: path, headers: [:], body: nil, timeoutSeconds: 25)
+            if res.status == 401 {
+                throw HubTransportError.unauthorized
+            }
+            guard (200..<300).contains(res.status) else {
+                throw HubTransportError.httpError(status: res.status, body: res.text)
+            }
+            return res.body
         } catch let err as HubTransportError where err.triggersSelfDestruct {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err
@@ -435,9 +819,9 @@ public actor SyncEngine {
 
     // MARK: - Internal Sync & Realtime Mechanics
 
-    private func resolveWithRevocationGuard() async throws -> any HubTransport {
+    private func resolveWithRevocationGuard(forceReconnect: Bool = false) async throws -> any HubTransport {
         do {
-            return try await router.resolveTransport()
+            return try await router.resolveTransport(forceReconnect: forceReconnect)
         } catch let err as HubTransportError where err.triggersSelfDestruct {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err
@@ -446,13 +830,26 @@ public actor SyncEngine {
 
     private func syncDeltaOrBootstrap(via transport: any HubTransport) async throws {
         do {
-            if snapshot.latestSyncSeq > 0 {
-                let delta = try await transport.getJSON(
-                    path: "/api/v1/sync/delta?afterSyncSeq=\(snapshot.latestSyncSeq)&view=mobile&limit=200",
-                    as: SyncDeltaResponse.self
-                )
-                if !delta.reset {
+            var needsBootstrap = snapshot.latestSyncSeq <= 0
+            if !needsBootstrap {
+                var pages = 0
+                while pages < Self.maxDeltaPagesPerSync {
+                    let prevSeq = snapshot.latestSyncSeq
+                    let delta = try await transport.getJSON(
+                        path: "/api/v1/sync/delta?afterSyncSeq=\(prevSeq)&view=mobile&limit=200",
+                        as: SyncDeltaResponse.self
+                    )
+                    if delta.reset {
+                        needsBootstrap = true
+                        break
+                    }
                     applyDelta(delta)
+                    pages += 1
+                    if delta.hasMore != true || snapshot.latestSyncSeq <= prevSeq {
+                        break
+                    }
+                }
+                if !needsBootstrap {
                     await persistAndNotifySnapshot()
                     return
                 }
@@ -462,12 +859,18 @@ public actor SyncEngine {
                 path: "/api/v1/bootstrap?view=mobile",
                 as: MobileBootstrapResponse.self
             )
+            // Preserve existing non-nil `latestPlan` across mobile-trimmed bootstrap payloads
+            let existingById = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
+            let mergedSessions = boot.sessions.map { incoming in
+                Self.mergeSessionPreservingPlan(incoming: incoming, existing: existingById[incoming.id])
+            }
             snapshot = CachedHubSnapshot(
                 latestSyncSeq: boot.latestSyncSeq,
                 bots: boot.bots,
                 nodes: boot.nodes,
                 projects: boot.projects,
-                sessions: boot.sessions,
+                workstreams: boot.workstreams,
+                sessions: mergedSessions,
                 inbox: boot.inbox
             )
             await persistAndNotifySnapshot()
@@ -475,6 +878,18 @@ public actor SyncEngine {
             await triggerSelfDestruct(reason: err.localizedDescription)
             throw err
         }
+    }
+
+    public nonisolated static func mergeSessionPreservingPlan(
+        incoming: SessionSummary,
+        existing: SessionSummary?
+    ) -> SessionSummary {
+        guard incoming.latestPlan == nil, let prevPlan = existing?.latestPlan else {
+            return incoming
+        }
+        var merged = incoming
+        merged.latestPlan = prevPlan
+        return merged
     }
 
     private func applyDelta(_ delta: SyncDeltaResponse) {
@@ -490,8 +905,16 @@ public actor SyncEngine {
             snapshot.nodes = nodesById.values.sorted(by: { $0.name < $1.name })
 
             var sessionsById = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
-            for s in upserts.sessions { sessionsById[s.id] = s }
+            for s in upserts.sessions {
+                sessionsById[s.id] = Self.mergeSessionPreservingPlan(incoming: s, existing: sessionsById[s.id])
+            }
             snapshot.sessions = sessionsById.values.sorted(by: { $0.updatedAt > $1.updatedAt })
+
+            if !upserts.workstreams.isEmpty {
+                var wsById = Dictionary(uniqueKeysWithValues: snapshot.workstreams.map { ($0.id, $0) })
+                for w in upserts.workstreams { wsById[w.id] = w }
+                snapshot.workstreams = wsById.values.sorted(by: { $0.updatedAt > $1.updatedAt })
+            }
         }
 
         if let deletes = delta.deletes {
@@ -500,6 +923,7 @@ public actor SyncEngine {
                 case "bot": snapshot.bots.removeAll(where: { $0.id == item.entityId })
                 case "node": snapshot.nodes.removeAll(where: { $0.id == item.entityId })
                 case "session": snapshot.sessions.removeAll(where: { $0.id == item.entityId })
+                case "workstream": snapshot.workstreams.removeAll(where: { $0.id == item.entityId })
                 default: break
                 }
             }
@@ -511,6 +935,8 @@ public actor SyncEngine {
     }
 
     private func openRealtimeStream(via transport: any HubTransport) async throws {
+        wsEpoch &+= 1
+        let myEpoch = wsEpoch
         if let existing = wsHandle {
             wsHandle = nil
             await existing.close()
@@ -522,10 +948,39 @@ public actor SyncEngine {
                 Task { await self?.handleWsFrame(frame) }
             },
             onClose: { [weak self] code, reason in
-                Task { await self?.handleWsClose(code: code, reason: reason) }
+                Task { await self?.handleWsClose(epoch: myEpoch, code: code, reason: reason) }
             }
         )
         wsHandle = handle
+    }
+
+    private func handleTransportHotSwitch(to newTransport: any HubTransport, status: ConnectionStatus) async {
+        guard !isStopped, !revokedTriggered else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
+        await notifyConnection(status)
+        do {
+            try await openRealtimeStream(via: newTransport)
+            try await syncDeltaOrBootstrap(via: newTransport)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await triggerSelfDestruct(reason: err.localizedDescription)
+        } catch {
+            scheduleReconnect()
+        }
+    }
+
+    private func scheduleDebouncedDeltaRefresh() {
+        guard !isStopped, !revokedTriggered else { return }
+        let delayNs = deltaDebounceMs * 1_000_000
+        debouncedDeltaTask?.cancel()
+        debouncedDeltaTask = Task { [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            try? await self.refreshDelta()
+        }
     }
 
     private func handleWsFrame(_ frame: UiWsFrame) async {
@@ -534,7 +989,7 @@ public actor SyncEngine {
         }
         if frame.isSystemHello {
             if let remoteSeq = frame.event?["latestSyncSeq"]?.intValue, remoteSeq > snapshot.latestSyncSeq {
-                try? await refreshDelta()
+                scheduleDebouncedDeltaRefresh()
             }
             return
         }
@@ -584,6 +1039,20 @@ public actor SyncEngine {
                     payload: evt["payload"] ?? .null,
                     createdAt: Int64(evt["createdAt"]?.intValue ?? Int(Date().timeIntervalSince1970 * 1000))
                 )
+
+                // Live-update `latestPlan` directly from durable `plan_update` events
+                if kind == "plan_update", let parsedPlan = Self.extractPlanSnapshot(from: sessionEvt) {
+                    if let idx = snapshot.sessions.firstIndex(where: { $0.id == sid }) {
+                        snapshot.sessions[idx].latestPlan = parsedPlan
+                        await persistAndNotifySnapshot()
+                    }
+                }
+
+                // Clear cached session events on durable `rollback` so ghost messages never linger
+                if kind == "rollback" {
+                    try? await cacheStore.removeSessionEvents(sessionId: sid, hubId: hub.id, policy: hub.storagePolicy)
+                }
+
                 let del = delegate
                 await MainActor.run { del?.syncEngineDidReceiveDurableEvent(sessionEvt) }
 
@@ -598,26 +1067,98 @@ public actor SyncEngine {
                 }
             }
             if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
-                try? await refreshDelta()
+                scheduleDebouncedDeltaRefresh()
             }
         }
     }
 
-    private func handleWsClose(code: Int, reason: String) async {
+    private static func extractPlanSnapshot(from event: SessionEvent) -> SessionPlanSnapshot? {
+        let candidate = event.payload["plan"] ?? event.payload
+        guard let encoded = try? JSONEncoder().encode(candidate) else { return nil }
+        if let full = try? JSONDecoder().decode(SessionPlanSnapshot.self, from: encoded) {
+            return full
+        }
+        // Fallback when payload contains `entries` array without full metadata
+        if let entriesVal = candidate["entries"],
+           let entriesData = try? JSONEncoder().encode(entriesVal),
+           let entries = try? JSONDecoder().decode([PlanEntry].self, from: entriesData) {
+            return SessionPlanSnapshot(
+                planId: candidate["planId"]?.stringValue,
+                entries: entries,
+                markdown: candidate["markdown"]?.stringValue,
+                source: candidate["source"]?.stringValue,
+                turnIndex: event.turnIndex,
+                updatedAt: event.createdAt,
+                priorCompletedCount: candidate["priorCompletedCount"]?.intValue
+            )
+        }
+        return nil
+    }
+
+    private func handleWsClose(epoch: Int, code: Int, reason: String) async {
+        // Ignore close callbacks from superseded WS instances (e.g. during Relay -> Direct hot-switch)
+        guard epoch == wsEpoch, !isStopped else { return }
+        wsHandle = nil
+
         if code == 4001 || reason == "DEVICE_REVOKED" || reason == "PEER_REVOKED" {
             await triggerSelfDestruct(reason: reason.isEmpty ? "DEVICE_REVOKED" : reason)
             return
         }
+
         await notifyConnection(ConnectionStatus(badge: .offline))
+        scheduleReconnect()
+    }
+
+    private func scheduleReconnect() {
+        guard !isStopped, !revokedTriggered, reconnectTask == nil else { return }
+        let schedule = reconnectBackoffSeconds
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runReconnectLoop(schedule: schedule)
+        }
+    }
+
+    private func runReconnectLoop(schedule: [TimeInterval]) async {
+        defer { reconnectTask = nil }
+        while !Task.isCancelled && !isStopped && !revokedTriggered {
+            let delay = Self.reconnectDelaySeconds(attempt: reconnectAttempt, schedule: schedule)
+            reconnectAttempt += 1
+            let delayNs = UInt64(max(0.01, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled && !isStopped && !revokedTriggered else { return }
+
+            await notifyConnection(ConnectionStatus(badge: .connecting))
+            do {
+                let transport = try await resolveWithRevocationGuard(forceReconnect: true)
+                let connStatus = await router.status
+                await notifyConnection(connStatus)
+                try await syncDeltaOrBootstrap(via: transport)
+                try await openRealtimeStream(via: transport)
+                reconnectAttempt = 0
+                return
+            } catch let err as HubTransportError where err.triggersSelfDestruct {
+                await triggerSelfDestruct(reason: err.localizedDescription)
+                return
+            } catch {
+                await notifyConnection(ConnectionStatus(badge: .offline))
+            }
+        }
     }
 
     public func triggerSelfDestruct(reason: String) async {
         guard !revokedTriggered else { return }
         revokedTriggered = true
+        isStopped = true
+        wsEpoch &+= 1
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        debouncedDeltaTask?.cancel()
+        debouncedDeltaTask = nil
         if let ws = wsHandle {
             wsHandle = nil
             await ws.close()
         }
+        await router.setOnTransportChanged(nil)
         await router.stop()
         try? await cacheStore.selfDestruct(hubId: hub.id)
         let del = delegate
@@ -629,7 +1170,7 @@ public actor SyncEngine {
 
     private func upsertSessionInSnapshot(_ session: SessionSummary) {
         var map = Dictionary(uniqueKeysWithValues: snapshot.sessions.map { ($0.id, $0) })
-        map[session.id] = session
+        map[session.id] = Self.mergeSessionPreservingPlan(incoming: session, existing: map[session.id])
         snapshot.sessions = map.values.sorted(by: { $0.updatedAt > $1.updatedAt })
     }
 

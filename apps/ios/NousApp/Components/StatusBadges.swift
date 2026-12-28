@@ -1,17 +1,98 @@
 import NousCore
 import SwiftUI
 
+/// Compact, non-crowded top navigation Hub Switcher pill with chevron opening `HubSwitcherSheet`.
 struct ConnectionBadgeCapsule: View {
     let hubName: String
     let status: ConnectionStatus
+    var pendingCount: Int = 0
 
     private var tintColor: Color {
         switch status.badge {
-        case .directLan: return .green
-        case .directVpn: return .blue
-        case .e2eeRelay: return .purple
-        case .connecting: return .orange
-        case .offline: return .secondary
+        case .directLan: return NousTheme.ok
+        case .directVpn: return NousTheme.accent
+        case .e2eeRelay: return NousTheme.delegation
+        case .connecting: return NousTheme.warn
+        case .offline: return NousTheme.inkTertiary
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            PulsingStatusDot(color: tintColor, isPulsing: status.badge == .connecting)
+            Text(hubName)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+                .lineLimit(1)
+            if let rtt = status.rttMs, status.badge != .offline && status.badge != .connecting {
+                Text("\(rtt)ms")
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(NousTheme.inkSecondary)
+            }
+            if pendingCount > 0 {
+                Text("\(pendingCount)")
+                    .font(.caption2.monospacedDigit().weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(NousTheme.warn, in: Capsule())
+            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(NousTheme.inkTertiary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(NousTheme.hairline, lineWidth: 1)
+        )
+    }
+}
+
+struct PulsingStatusDot: View {
+    let color: Color
+    var isPulsing: Bool = false
+    var size: CGFloat = 7
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if isPulsing {
+                Circle()
+                    .fill(color.opacity(0.32))
+                    .frame(width: size * 2.1, height: size * 2.1)
+                    .scaleEffect(pulse ? 1.15 : 0.72)
+                    .opacity(pulse ? 0.15 : 0.75)
+                    .animation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true), value: pulse)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size * 1.4, height: size * 1.4)
+        .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("-nous-disable-animations") {
+                return
+            }
+            #endif
+            if isPulsing { pulse = true }
+        }
+    }
+}
+
+struct TransportBadgePill: View {
+    let status: ConnectionStatus
+
+    private var color: Color {
+        switch status.badge {
+        case .directLan: return NousTheme.ok
+        case .directVpn: return NousTheme.accent
+        case .e2eeRelay: return NousTheme.delegation
+        case .connecting: return NousTheme.warn
+        case .offline: return NousTheme.inkTertiary
         }
     }
 
@@ -26,63 +107,283 @@ struct ConnectionBadgeCapsule: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(tintColor)
-                .frame(width: 8, height: 8)
-            Text(hubName)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
+        HStack(spacing: 4) {
             Image(systemName: iconName)
                 .font(.caption2)
-                .foregroundStyle(tintColor)
-            Text(status.badge.label)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(tintColor)
+            Text(L10n.connectionBadge(status.badge))
+                .font(.caption2.weight(.semibold))
             if let rtt = status.rttMs {
-                Text("\(rtt)ms")
+                Text("· \(rtt)ms")
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .opacity(0.85)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.thinMaterial, in: Capsule())
+        .foregroundStyle(color)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.13), in: Capsule())
+    }
+}
+
+struct NetworkBoundaryBadge: View {
+    let boundary: NetworkBoundary
+
+    private var color: Color {
+        switch boundary {
+        case .intranetOnly: return NousTheme.warn
+        case .localOnly: return NousTheme.inkSecondary
+        case .lan: return NousTheme.ok
+        case .lanWithRelay: return NousTheme.delegation
+        }
+    }
+
+    private var icon: String {
+        switch boundary {
+        case .intranetOnly: return "lock.shield"
+        case .localOnly: return "laptopcomputer"
+        case .lan: return "wifi"
+        case .lanWithRelay: return "lock.icloud"
+        }
+    }
+
+    var body: some View {
+        Label(L10n.networkBoundary(boundary), systemImage: icon)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.12), in: Capsule())
     }
 }
 
 struct SessionStateBadge: View {
     let state: SessionDerivedState
 
-    private var title: String {
-        switch state {
-        case .running: return "Running"
-        case .needsYou: return "Needs You"
-        case .waitingWakeup: return "Waiting"
-        case .waitingDelegation: return "Delegating"
-        case .idle: return "Idle"
-        case .error: return "Error"
-        case .closed: return "Closed"
-        }
-    }
-
     private var color: Color {
         switch state {
-        case .running: return .blue
-        case .needsYou: return .red
-        case .waitingWakeup, .waitingDelegation: return .orange
-        case .idle: return .secondary
-        case .error: return .red
-        case .closed: return .gray
+        case .running: return NousTheme.accent
+        case .needsYou: return NousTheme.warn
+        case .waitingWakeup: return NousTheme.wakeup
+        case .waitingDelegation: return NousTheme.delegation
+        case .idle: return NousTheme.inkTertiary
+        case .error: return NousTheme.danger
+        case .closed: return NousTheme.inkTertiary
         }
     }
 
     var body: some View {
-        Text(title)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
-            .foregroundStyle(color)
+        HStack(spacing: 5) {
+            if state == .running {
+                PulsingStatusDot(color: color, isPulsing: true, size: 6)
+            } else if state == .needsYou || state == .error {
+                Circle()
+                    .fill(color)
+                    .frame(width: 6, height: 6)
+            }
+            Text(L10n.sessionState(state))
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.13), in: Capsule())
+        .foregroundStyle(color)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// Clean Calm Precision Hub Switcher sheet showing boundary badge, transport status, RTT, and pending count per Hub.
+struct HubSwitcherSheet: View {
+    @Bindable var store: MultiHubStore
+    let onOpenPair: () -> Void
+    let onOpenSettings: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(L10n.t("Connected Hubs", "已配对的 Hub")) {
+                    ForEach(store.hubs) { hub in
+                        let isActive = hub.id == store.activeHub?.id
+                        Button {
+                            Haptics.selection()
+                            dismiss()
+                            if !isActive {
+                                Task { await store.switchHub(to: hub.id) }
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 10) {
+                                    PrismFacetMark(size: 32, showTileBackground: true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(hub.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(NousTheme.inkPrimary)
+                                            Text(hub.profileName)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(NousTheme.inkSecondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(NousTheme.surfaceSubtle, in: Capsule())
+                                        }
+                                        if let endpoint = hub.directUrls.first {
+                                            Text(endpoint)
+                                                .font(.caption2.monospaced())
+                                                .foregroundStyle(NousTheme.inkTertiary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if isActive {
+                                        if store.snapshot.inbox.actionableCount > 0 {
+                                            Text("\(store.snapshot.inbox.actionableCount)")
+                                                .font(.caption2.monospacedDigit().weight(.bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(NousTheme.warn, in: Capsule())
+                                        }
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(NousTheme.accent)
+                                    }
+                                }
+
+                                HStack(spacing: 6) {
+                                    NetworkBoundaryBadge(boundary: hub.networkBoundary)
+                                    if isActive {
+                                        TransportBadgePill(status: store.connectionStatus)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Section {
+                    Button {
+                        Haptics.light()
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            onOpenPair()
+                        }
+                    } label: {
+                        Label(L10n.t("Pair New Hub", "配对新 Hub"), systemImage: "qrcode.viewfinder")
+                            .foregroundStyle(NousTheme.accent)
+                    }
+                    .accessibilityIdentifier("hub-switcher-pair-new")
+
+                    Button {
+                        Haptics.light()
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            onOpenSettings()
+                        }
+                    } label: {
+                        Label(L10n.t("Hub & Security Settings", "Hub 与安全设置"), systemImage: "gearshape")
+                            .foregroundStyle(NousTheme.inkPrimary)
+                    }
+                    .accessibilityIdentifier("hub-switcher-settings")
+                }
+            }
+            .navigationTitle(L10n.t("Switch Hub", "切换 Hub"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.t("Done", "完成")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+/// Compact, non-intrusive Calm Precision offline reconnect strip rendered below the top bar
+/// whenever a paired Hub's `connectionStatus.badge == .offline`.
+struct OfflineReconnectBanner: View {
+    @Bindable var store: MultiHubStore
+    @State private var isReconnecting = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isReconnecting || store.isSyncing {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(NousTheme.warn)
+            } else {
+                Image(systemName: "wifi.slash")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+            }
+
+            Text(
+                (isReconnecting || store.isSyncing)
+                    ? L10n.t("Reconnecting to \(store.activeHub?.name ?? "Hub")…", "正在重连 \(store.activeHub?.name ?? "Hub")…")
+                    : L10n.t("\(store.activeHub?.name ?? "Hub") is offline", "\(store.activeHub?.name ?? "Hub") 已离线")
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(NousTheme.inkPrimary)
+            .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                guard !isReconnecting else { return }
+                Haptics.medium()
+                isReconnecting = true
+                Task {
+                    await store.reconnectActiveHub()
+                    isReconnecting = false
+                }
+            } label: {
+                Text(L10n.t("Reconnect", "立即重连"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.warn)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.warn.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isReconnecting || store.isSyncing)
+            .accessibilityIdentifier("offline-reconnect-button")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(NousTheme.warn.opacity(0.32), lineWidth: 1)
+        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("offline-reconnect-banner")
+    }
+}
+
+private struct OfflineReconnectInsetModifier: ViewModifier {
+    @Bindable var store: MultiHubStore
+
+    private var shouldShow: Bool {
+        !store.hubs.isEmpty && store.connectionStatus.badge == .offline
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if shouldShow {
+                    OfflineReconnectBanner(store: store)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: shouldShow)
+    }
+}
+
+extension View {
+    func offlineReconnectInset(store: MultiHubStore) -> some View {
+        modifier(OfflineReconnectInsetModifier(store: store))
     }
 }

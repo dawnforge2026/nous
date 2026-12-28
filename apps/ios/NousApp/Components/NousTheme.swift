@@ -1,0 +1,151 @@
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Centralized Calm Precision v2 adaptive design tokens matching Nous Web & Desktop UI v2.
+/// Light Warm Neutral (`#FFFFFF`, `#F7F7F8`, `#F3F3F5`, `#F4F4F6`) & Dark Obsidian Neutral
+/// (`#0E0F12`, `#131519`, `#181A20`, `#1E2128`), harmonized with iOS 17–26+ native materials.
+enum NousTheme {
+    // MARK: - Adaptive Color Helper
+
+    static func adaptive(light: UInt32, dark: UInt32, lightAlpha: CGFloat = 1.0, darkAlpha: CGFloat = 1.0) -> Color {
+        #if canImport(UIKit)
+        return Color(UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor(hex: dark, alpha: darkAlpha)
+            }
+            return UIColor(hex: light, alpha: lightAlpha)
+        })
+        #else
+        return Color(hex: light, alpha: lightAlpha)
+        #endif
+    }
+
+    // MARK: - Brand & Accent
+
+    static let accent = adaptive(light: 0x2563EB, dark: 0x60A5FA)
+    static let accentSoft = adaptive(light: 0x2563EB, dark: 0x60A5FA, lightAlpha: 0.11, darkAlpha: 0.18)
+    /// Dedicated solid primary CTA fill maintaining WCAG AA+ (>5.2:1) contrast with white text in BOTH Light & Dark modes.
+    static let primaryButtonBg = adaptive(light: 0x2563EB, dark: 0x2563EB)
+    static let primaryButtonFg = Color.white
+    /// High-contrast solid Teal fill for prominent confirm/dispatch buttons in BOTH Light & Dark modes.
+    static let okButtonBg = adaptive(light: 0x0F766E, dark: 0x0D9488)
+
+    // MARK: - Surfaces & Hairlines
+
+    static let canvas = adaptive(light: 0xFFFFFF, dark: 0x0E0F12)
+    static let surface = adaptive(light: 0xF7F7F8, dark: 0x131519)
+    static let surfaceElevated = adaptive(light: 0xF3F3F5, dark: 0x181A20)
+    static let surfaceSubtle = adaptive(light: 0xF4F4F6, dark: 0x1E2128)
+    static let cardBackground = adaptive(light: 0xFFFFFF, dark: 0x181A20)
+    static let codeBackground = adaptive(light: 0xF7F7F8, dark: 0x131519)
+    static let codeHeaderBackground = adaptive(light: 0xEFEFF2, dark: 0x1E2128)
+    static let hairline = adaptive(light: 0x111827, dark: 0xFFFFFF, lightAlpha: 0.08, darkAlpha: 0.09)
+    static let strongHairline = adaptive(light: 0x111827, dark: 0xFFFFFF, lightAlpha: 0.14, darkAlpha: 0.15)
+
+    // MARK: - Typography Ink
+
+    static let inkPrimary = adaptive(light: 0x111827, dark: 0xF3F4F6)
+    static let inkSecondary = adaptive(light: 0x4B5563, dark: 0x9CA3AF)
+    static let inkTertiary = adaptive(light: 0x6B7280, dark: 0x6B7280)
+    static let inkMuted = adaptive(light: 0x6B7280, dark: 0x71717A, lightAlpha: 0.78, darkAlpha: 0.85)
+
+    // MARK: - Semantic Status Tokens
+
+    /// OK / Online / Completed — Calm Teal
+    static let ok = adaptive(light: 0x0F766E, dark: 0x2DD4BF)
+    /// Warn / Needs You Soft L2 / Pending — Amber
+    static let warn = adaptive(light: 0xB45309, dark: 0xF59E0B)
+    /// Danger / Hard L2 / Error — Crimson
+    static let danger = adaptive(light: 0xB91C1C, dark: 0xF87171)
+    /// High-contrast solid Crimson fill for prominent destructive CTAs with white labels in both Light & Dark modes.
+    static let dangerButtonFill = adaptive(light: 0xB91C1C, dark: 0xDC2626)
+    /// Wakeup / Scheduled — Sky
+    static let wakeup = adaptive(light: 0x0284C7, dark: 0x38BDF8)
+    /// Delegation / Relay E2EE — Violet
+    static let delegation = adaptive(light: 0x7C3AED, dark: 0xC4B5FD)
+
+    // MARK: - Syntax Highlighting Tokens
+
+    static let syntaxKeyword = adaptive(light: 0x7C3AED, dark: 0xC4B5FD)
+    static let syntaxString = adaptive(light: 0x0F766E, dark: 0x5EEAD4)
+    static let syntaxComment = adaptive(light: 0x6B7280, dark: 0x6B7280)
+    static let syntaxNumber = adaptive(light: 0xB45309, dark: 0xFBBF24)
+    static let syntaxType = adaptive(light: 0x2563EB, dark: 0x60A5FA)
+    static let syntaxProperty = adaptive(light: 0x0369A1, dark: 0x38BDF8)
+
+    // MARK: - Radii & Spacing
+
+    static let radiusSmall: CGFloat = 8
+    static let radiusMedium: CGFloat = 12
+    static let radiusLarge: CGFloat = 16
+    static let radiusBubble: CGFloat = 18
+
+    // MARK: - Deterministic Avatar Tint
+
+    static let avatarPalette: [(light: UInt32, dark: UInt32)] = [
+        (0x2563EB, 0x60A5FA), // Calm Sapphire
+        (0x0F766E, 0x2DD4BF), // Calm Teal
+        (0x7C3AED, 0xC4B5FD), // Delegation Violet
+        (0x0284C7, 0x38BDF8), // Wakeup Sky
+        (0xB45309, 0xF59E0B), // Warm Amber
+        (0x4F46E5, 0x818CF8), // Prism Indigo
+    ]
+
+    static func avatarTint(for seed: String) -> Color {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in seed.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        let pair = avatarPalette[Int(hash % UInt64(avatarPalette.count))]
+        return adaptive(light: pair.light, dark: pair.dark)
+    }
+}
+
+#if canImport(UIKit)
+private extension UIColor {
+    convenience init(hex: UInt32, alpha: CGFloat = 1.0) {
+        let r = CGFloat((hex >> 16) & 0xFF) / 255.0
+        let g = CGFloat((hex >> 8) & 0xFF) / 255.0
+        let b = CGFloat(hex & 0xFF) / 255.0
+        self.init(red: r, green: g, blue: b, alpha: alpha)
+    }
+}
+#endif
+
+private extension Color {
+    init(hex: UInt32, alpha: Double = 1.0) {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        self.init(.sRGB, red: r, green: g, blue: b, opacity: alpha)
+    }
+}
+
+/// Subtle Calm Precision card container modifier.
+struct CalmCardModifier: ViewModifier {
+    var cornerRadius: CGFloat = NousTheme.radiusLarge
+    var fill: Color = NousTheme.cardBackground
+    var border: Color = NousTheme.hairline
+
+    func body(content: Content) -> some View {
+        content
+            .background(fill, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(border, lineWidth: 1)
+            )
+    }
+}
+
+extension View {
+    func calmCard(
+        cornerRadius: CGFloat = NousTheme.radiusLarge,
+        fill: Color = NousTheme.cardBackground,
+        border: Color = NousTheme.hairline
+    ) -> some View {
+        modifier(CalmCardModifier(cornerRadius: cornerRadius, fill: fill, border: border))
+    }
+}

@@ -21,6 +21,7 @@ public actor SmartRouter {
     private let directFactory: DirectTransportFactory
     private let relayFactory: RelayTransportFactory
     private let onStatusChanged: (@Sendable (ConnectionStatus) -> Void)?
+    private var onTransportChanged: (@Sendable (any HubTransport, ConnectionStatus) -> Void)?
     private let onRevoked: (@Sendable (String) -> Void)?
 
     private var activeTransport: (any HubTransport)?
@@ -53,6 +54,7 @@ public actor SmartRouter {
             )
         },
         onStatusChanged: (@Sendable (ConnectionStatus) -> Void)? = nil,
+        onTransportChanged: (@Sendable (any HubTransport, ConnectionStatus) -> Void)? = nil,
         onRevoked: (@Sendable (String) -> Void)? = nil
     ) {
         self.hub = hub
@@ -62,6 +64,7 @@ public actor SmartRouter {
         self.directFactory = directFactory
         self.relayFactory = relayFactory
         self.onStatusChanged = onStatusChanged
+        self.onTransportChanged = onTransportChanged
         self.onRevoked = onRevoked
 
         if enablePathMonitor {
@@ -69,6 +72,10 @@ public actor SmartRouter {
                 await self?.startPathMonitor()
             }
         }
+    }
+
+    public func setOnTransportChanged(_ callback: (@Sendable (any HubTransport, ConnectionStatus) -> Void)?) {
+        self.onTransportChanged = callback
     }
 
     public var status: ConnectionStatus {
@@ -102,7 +109,11 @@ public actor SmartRouter {
         self.pathMonitor = monitor
     }
 
-    private func markOfflineIfNeeded() {
+    public func markOfflineIfNeeded() async {
+        if let stale = activeTransport {
+            activeTransport = nil
+            await stale.close()
+        }
         updateStatus(ConnectionStatus(badge: .offline))
     }
 
@@ -159,7 +170,12 @@ public actor SmartRouter {
         ) { group in
             group.addTask { [self] in
                 do {
-                    return try await self.probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler)
+                    let result = try await self.probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler)
+                    if Task.isCancelled {
+                        await result.0.close()
+                        return nil
+                    }
+                    return result
                 } catch let err as HubTransportError where err.triggersSelfDestruct {
                     throw err
                 } catch {
@@ -172,7 +188,15 @@ public actor SmartRouter {
                 if Task.isCancelled { return nil }
                 do {
                     let relay = try rFactory(relayInfo, identity, allowInsecure, revokedHandler)
+                    if Task.isCancelled {
+                        await relay.close()
+                        return nil
+                    }
                     let rtt = try await relay.ping(timeoutSeconds: 8)
+                    if Task.isCancelled {
+                        await relay.close()
+                        return nil
+                    }
                     return (relay, rtt)
                 } catch let err as HubTransportError where err.triggersSelfDestruct {
                     throw err
@@ -181,11 +205,19 @@ public actor SmartRouter {
                 }
             }
 
+            var selected: (transport: any HubTransport, rttMs: Int)?
             for try await candidate in group {
                 if let candidate {
-                    group.cancelAll()
-                    return candidate
+                    if selected == nil {
+                        selected = candidate
+                        group.cancelAll()
+                    } else {
+                        await candidate.transport.close()
+                    }
                 }
+            }
+            if let selected {
+                return selected
             }
             throw HubTransportError.disconnected("Both Direct and E2EE Relay transports are unreachable")
         }
@@ -205,7 +237,7 @@ public actor SmartRouter {
             Task { await self?.handleRevocation(reason: reason) }
         }
         if let (direct, rtt) = try? await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler) {
-            await setActiveTransport(direct, rttMs: rtt)
+            await setActiveTransport(direct, rttMs: rtt, notifyHotSwitch: true)
         }
     }
 
@@ -244,14 +276,22 @@ public actor SmartRouter {
         throw lastError
     }
 
-    private func setActiveTransport(_ transport: any HubTransport, rttMs: Int) async {
+    private func setActiveTransport(
+        _ transport: any HubTransport,
+        rttMs: Int,
+        notifyHotSwitch: Bool = false
+    ) async {
         let old = activeTransport
         activeTransport = transport
-        updateStatus(ConnectionStatus(
+        let nextStatus = ConnectionStatus(
             badge: transport.transportKind,
             rttMs: rttMs,
             endpointDescription: transport.endpointDescription
-        ))
+        )
+        updateStatus(nextStatus)
+        if notifyHotSwitch {
+            onTransportChanged?(transport, nextStatus)
+        }
         if let old {
             await old.close()
         }

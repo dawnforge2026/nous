@@ -1,0 +1,359 @@
+import XCTest
+
+/// Automated UI verification suite for Nous iOS driven by the `#if DEBUG -nous-showcase` harness.
+/// Runs 100% headlessly on iOS Simulator with zero signing requirements and zero external network calls.
+@MainActor
+final class NousAppUITests: XCTestCase {
+    override func setUp() async throws {
+        continueAfterFailure = false
+    }
+
+    private func launchShowcase(route: String, theme: String = "light", locale: String = "en") -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-nous-showcase",
+            "-nous-disable-animations",
+            "-nous-route", route,
+            "-nous-theme", theme,
+            "-nous-locale", locale,
+        ]
+        app.launch()
+        return app
+    }
+
+    /// Fast-paths elements already present in the accessibility hierarchy to avoid Xcode's ~1s `waitForExistence` polling delay.
+    private func ensureExists(_ element: XCUIElement, timeout: TimeInterval = 5) -> Bool {
+        element.exists || element.waitForExistence(timeout: timeout)
+    }
+
+    /// Performs a crisp vertical drag covering ~60% of the viewport without overshooting SwiftUI Forms.
+    private func scrollDown(_ app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22))
+        start.press(forDuration: 0.01, thenDragTo: end)
+    }
+
+    // MARK: - 1. First-Run Onboarding & Pairing Sheet
+
+    func testOnboardingScreenDisplaysPrimaryPairingCTAs() {
+        let app = launchShowcase(route: "onboarding")
+
+        let scanQrButton = app.buttons["onboarding-scan-qr-button"]
+        XCTAssertTrue(ensureExists(scanQrButton, timeout: 8), "Primary Scan Hub QR CTA should appear on onboarding")
+
+        let manualButton = app.buttons["onboarding-manual-connect-button"]
+        XCTAssertTrue(manualButton.exists, "Secondary Paste Link / Manual Connect CTA should appear on onboarding")
+
+        let brandMark = app.descendants(matching: .any)["onboarding-brand-mark"]
+        XCTAssertTrue(brandMark.exists || app.staticTexts["Nous"].exists, "PrismFacetMark / Nous branding should appear")
+
+        manualButton.tap()
+        let pairingEditor = app.descendants(matching: .any)["pairing-payload-editor"]
+        let pasteButton = app.buttons["pairing-paste-clipboard-button"]
+        XCTAssertTrue(
+            ensureExists(pairingEditor, timeout: 5) || ensureExists(pasteButton, timeout: 2),
+            "Tapping Paste Link / Manual Connect should present the Pairing sheet"
+        )
+    }
+
+    // MARK: - 2. Hard L2 Strict Biometric Guard & Decision Card
+
+    func testNeedsYouHardL2GuardAndDecisionCard() {
+        let app = launchShowcase(route: "needsYou")
+
+        let needsYouList = app.descendants(matching: .any)["needs-you-list"]
+        XCTAssertTrue(ensureExists(needsYouList, timeout: 8), "Needs You list should load")
+
+        // Verify Hard L2 card displays command preview, Jump-to-Session, Reject, and Face ID Allow Once
+        let rejectButton = app.buttons["approval-reject-appr_hard_01"]
+        XCTAssertTrue(ensureExists(rejectButton, timeout: 5), "Hard L2 card must render Reject button")
+
+        let allowOnceButton = app.buttons["approval-allow-once-appr_hard_01"]
+        XCTAssertTrue(allowOnceButton.exists, "Hard L2 card must render Face ID · Allow Once button")
+
+        let viewSessionButton = app.buttons["approval-view-session-appr_hard_01"]
+        XCTAssertTrue(viewSessionButton.exists, "Hard L2 card must render Jump-to-Session button")
+
+        let commandPreview = app.descendants(matching: .any)["approval-command-preview-appr_hard_01"]
+        XCTAssertTrue(
+            commandPreview.exists || app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "rm -rf")).firstMatch.exists,
+            "Hard L2 card must render the command preview box"
+        )
+
+        // STRICT SECURITY INVARIANT: Hard L2 MUST NEVER expose allow_session or allow_tree buttons
+        XCTAssertFalse(
+            app.buttons["approval-allow-session-appr_hard_01"].exists,
+            "Hard L2 approval MUST NEVER display an Allow Session button"
+        )
+        XCTAssertFalse(
+            app.buttons["approval-allow-tree-appr_hard_01"].exists,
+            "Hard L2 approval MUST NEVER display an Allow Task Tree button"
+        )
+
+        // Scroll down to Decision Card on the same Needs You list
+        let optionButton = app.buttons["decision-option-opt_after_first_unlock"]
+        for _ in 0..<5 where !optionButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(optionButton, timeout: 4), "Decision option card should render")
+
+        let dismissButton = app.buttons["decision-dismiss-dec_cache_policy"]
+        for _ in 0..<2 where !dismissButton.exists {
+            scrollDown(app)
+        }
+        XCTAssertTrue(dismissButton.exists, "Decision Dismiss button should exist")
+
+        let submitButton = app.buttons["decision-submit-dec_cache_policy"]
+        XCTAssertTrue(submitButton.exists, "Decision Submit button should exist")
+        XCTAssertFalse(submitButton.isEnabled, "Submit button should stay disabled until an option or custom note is chosen")
+
+        optionButton.tap()
+        XCTAssertTrue(submitButton.isEnabled, "Selecting a decision option should enable Submit Decision")
+    }
+
+    // MARK: - 3. Conversation Top: Thinking Disclosure & Grouped Tool Timeline
+
+    func testConversationThinkingAndGroupedToolTimeline() {
+        let app = launchShowcase(route: "conversationTop")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Conversation scroll view should load")
+
+        let thinkingCard = app.descendants(matching: .any)["conversation-thinking-card"]
+        XCTAssertTrue(ensureExists(thinkingCard, timeout: 4), "Thinking Disclosure card should render")
+
+        let toolGroup = app.descendants(matching: .any)["conversation-tool-group"]
+        XCTAssertTrue(ensureExists(toolGroup, timeout: 4), "Grouped Tool Timeline card should render")
+    }
+
+    // MARK: - 4. Sessions Filters, Conversation Detail, Session Inspector & In-Chat Search
+
+    func testSessionsConversationInspectorAndSearch() {
+        let app = launchShowcase(route: "sessions")
+
+        let sessionsList = app.descendants(matching: .any)["sessions-list"]
+        XCTAssertTrue(ensureExists(sessionsList, timeout: 8), "Sessions list should load")
+
+        let pinnedRunningRow = app.buttons["session-row-sess_showcase_main"]
+        XCTAssertTrue(ensureExists(pinnedRunningRow, timeout: 5), "Pinned running showcase session should be visible")
+
+        let activeChip = app.buttons["sessions-filter-active"]
+        XCTAssertTrue(activeChip.exists, "Active filter chip should exist")
+        activeChip.tap()
+        XCTAssertTrue(ensureExists(pinnedRunningRow, timeout: 4), "Running session should remain under Active filter")
+
+        pinnedRunningRow.tap()
+
+        let composerInput = app.descendants(matching: .any)["conversation-composer-input"]
+        XCTAssertTrue(ensureExists(composerInput, timeout: 5), "Conversation composer should appear")
+
+        let planBar = app.descendants(matching: .any)["conversation-plan-bar"]
+        XCTAssertTrue(ensureExists(planBar, timeout: 3), "SessionPlanBar should appear above composer")
+
+        let actionDock = app.descendants(matching: .any)["conversation-action-dock"]
+        XCTAssertTrue(ensureExists(actionDock, timeout: 3), "In-session Action Dock should appear for pending items")
+
+        // Open Session Inspector sheet from top-bar info button
+        let inspectorButton = app.buttons["conversation-inspector-button"]
+        XCTAssertTrue(ensureExists(inspectorButton, timeout: 4), "Session Inspector button should appear in top bar")
+        inspectorButton.tap()
+
+        let contextMeter = app.descendants(matching: .any)["inspector-context-meter"]
+        XCTAssertTrue(ensureExists(contextMeter, timeout: 4), "Context Window & Token Meter card should render in Session Inspector")
+
+        let usageText = app.staticTexts["inspector-context-usage-text"]
+        XCTAssertTrue(ensureExists(usageText, timeout: 3), "Context usage text should be visible")
+        XCTAssertTrue(usageText.label.contains("32%"), "Expected 32% context usage in showcase fixture, got: \(usageText.label)")
+
+        let cachePill = app.descendants(matching: .any)["inspector-cache-hit-pill"]
+        XCTAssertTrue(cachePill.exists, "Prompt Cache Hit % pill should appear")
+
+        let shareButton = app.buttons["inspector-share-markdown-button"]
+        for _ in 0..<3 where !shareButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(shareButton, timeout: 3), "Share Transcript as Markdown ShareLink button should exist")
+
+        let doneButton = app.buttons["inspector-done-button"]
+        XCTAssertTrue(doneButton.exists, "Done button should dismiss Session Inspector")
+        doneButton.tap()
+
+        // Open In-Conversation Search Bar and step through matches
+        let findButton = app.buttons["conversation-find-button"]
+        XCTAssertTrue(ensureExists(findButton, timeout: 4), "In-Conversation Find button should appear in top bar")
+        findButton.tap()
+
+        let findBar = app.descendants(matching: .any)["conversation-find-bar"]
+        XCTAssertTrue(ensureExists(findBar, timeout: 4), "Inline Find Bar should appear")
+
+        let findInput = app.textFields["conversation-find-input"]
+        XCTAssertTrue(ensureExists(findInput, timeout: 3), "Find input field should appear")
+        findInput.tap()
+        findInput.typeText("Nous")
+
+        let findCount = app.staticTexts["conversation-find-count"]
+        XCTAssertTrue(ensureExists(findCount, timeout: 3), "Match count should appear for matching query")
+        XCTAssertEqual(findCount.label, "1 / 2", "Query 'Nous' should match both user prompt and assistant reply")
+
+        let nextButton = app.buttons["conversation-find-next"]
+        XCTAssertTrue(nextButton.isEnabled, "Next match button should be enabled")
+        nextButton.tap()
+        XCTAssertEqual(findCount.label, "2 / 2", "Tapping Next should advance to match 2 / 2")
+
+        let prevButton = app.buttons["conversation-find-prev"]
+        XCTAssertTrue(prevButton.isEnabled, "Previous match button should be enabled")
+        prevButton.tap()
+        XCTAssertEqual(findCount.label, "1 / 2", "Tapping Previous should step back to match 1 / 2")
+
+        let closeButton = app.buttons["conversation-find-close"]
+        XCTAssertTrue(closeButton.exists, "Find bar Done button should exist")
+        closeButton.tap()
+        XCTAssertFalse(findBar.exists, "Tapping Done should dismiss Find Bar")
+    }
+
+    // MARK: - 5. Failed-Turn One-Tap Retry & Offline Reconnect Banner
+
+    func testFailedTurnRetryAndOfflineReconnectBanner() {
+        let errorApp = launchShowcase(route: "conversationError")
+
+        let retryButton = errorApp.buttons["retry-failed-turn-button"]
+        XCTAssertTrue(ensureExists(retryButton, timeout: 8), "Error event row must display Retry Last Turn button")
+        XCTAssertTrue(retryButton.isEnabled, "Retry Last Turn button should be enabled when turn is not active")
+        retryButton.tap()
+        errorApp.terminate()
+
+        let offlineApp = launchShowcase(route: "offline")
+
+        let banner = offlineApp.descendants(matching: .any)["offline-reconnect-banner"]
+        XCTAssertTrue(ensureExists(banner, timeout: 8), "Offline reconnect banner should appear when paired Hub is offline")
+
+        let reconnectButton = offlineApp.buttons["offline-reconnect-button"]
+        XCTAssertTrue(reconnectButton.exists, "Reconnect CTA button should appear in offline banner")
+        reconnectButton.tap()
+        XCTAssertFalse(banner.exists, "Tapping Reconnect should dismiss offline banner once connected")
+    }
+
+    // MARK: - 6. Workstream Detail Docs Reader, Cron Creator & Settings (Bark, Quiet Hours, Device Revoke)
+
+    func testWorkstreamDocsCronCreatorAndSettingsQuietHoursRevoke() {
+        // Part A: Workstream Detail — Brief/Docs switching, ShareLink & Linked Sessions
+        let app = launchShowcase(route: "workstreamDetail")
+
+        let detailView = app.descendants(matching: .any)["workstream-detail-view"]
+        XCTAssertTrue(ensureExists(detailView, timeout: 8), "WorkstreamDetailView should appear for workstreamDetail route")
+
+        let briefPill = app.buttons["workstream-doc-pill-brief"]
+        XCTAssertTrue(ensureExists(briefPill, timeout: 4), "Brief pill should appear")
+
+        let shareButton = app.buttons["workstream-share-doc-button"]
+        XCTAssertTrue(shareButton.exists, "Native ShareLink button should appear in doc reader")
+
+        let prdPill = app.buttons["workstream-doc-pill-prd"]
+        XCTAssertTrue(ensureExists(prdPill, timeout: 3), "prd.md doc pill should appear")
+        prdPill.tap()
+
+        let activeDocTitle = app.staticTexts["workstream-active-doc-title"]
+        XCTAssertTrue(ensureExists(activeDocTitle, timeout: 3), "Active doc title should exist")
+        XCTAssertEqual(activeDocTitle.label, "Product Requirements", "Tapping prd.md should display Product Requirements doc")
+
+        let designPill = app.buttons["workstream-doc-pill-design"]
+        XCTAssertTrue(designPill.exists, "design.md doc pill should appear")
+        designPill.tap()
+        XCTAssertEqual(activeDocTitle.label, "Transport & UI Architecture", "Tapping design.md should display Architecture doc")
+
+        let segmentPicker = app.segmentedControls["workstream-segment-picker"]
+        XCTAssertTrue(segmentPicker.exists, "Workstream Brief/Sessions segmented control should exist")
+        segmentPicker.buttons.element(boundBy: 1).tap()
+
+        let linkedSessionRow = app.buttons["workstream-session-row-sess_showcase_main"]
+        XCTAssertTrue(ensureExists(linkedSessionRow, timeout: 3), "Linked showcase session should appear in Workstream Sessions tab")
+
+        // Part B: Navigate back to Fleet, verify Bots & open CronEditorSheetView via '+' button
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        XCTAssertTrue(ensureExists(app.staticTexts["Architect"], timeout: 4), "Bot card (Architect) should be visible in Fleet")
+
+        let addCronButton = app.buttons["fleet-add-cron-button"]
+        for _ in 0..<4 where !addCronButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(addCronButton, timeout: 3), "Add Cron/Wakeup + button should appear in Fleet")
+        addCronButton.tap()
+
+        let cronSheet = app.descendants(matching: .any)["cron-editor-sheet"]
+        XCTAssertTrue(ensureExists(cronSheet, timeout: 4), "CronEditorSheetView should present when tapping +")
+
+        let preset1h = app.buttons["cron-preset-1h"]
+        XCTAssertTrue(ensureExists(preset1h, timeout: 3), "+1h wakeup preset should appear in One-Shot mode")
+        preset1h.tap()
+
+        let modePicker = app.segmentedControls["cron-editor-mode-picker"]
+        XCTAssertTrue(modePicker.exists, "Mode segmented picker should appear")
+        modePicker.buttons.element(boundBy: 1).tap()
+
+        let dailyPreset = app.buttons["cron-preset-daily"]
+        XCTAssertTrue(ensureExists(dailyPreset, timeout: 3), "Daily 09:00 preset should appear in Recurring mode")
+        dailyPreset.tap()
+
+        let exprField = app.textFields["cron-editor-expr-field"]
+        XCTAssertTrue(exprField.exists, "Cron expression field should exist")
+        XCTAssertEqual(exprField.value as? String, "0 9 * * *", "Selecting Daily 09:00 preset should fill '0 9 * * *'")
+
+        XCTAssertTrue(app.textFields["cron-editor-title-field"].exists, "Schedule title field should appear")
+        XCTAssertTrue(
+            app.textFields["cron-editor-prompt-field"].exists || app.textViews["cron-editor-prompt-field"].exists,
+            "Prompt field should appear"
+        )
+        XCTAssertFalse(app.buttons["cron-editor-submit-button"].isEnabled, "Create button should stay disabled until title & prompt are filled")
+
+        app.buttons["cron-editor-cancel-button"].tap()
+
+        // Part C: Open Settings from Fleet & verify Appearance, Bark E2EE, Quiet Hours & Paired Device Revoke
+        let settingsButton = app.buttons["fleet-open-settings-button"]
+        for _ in 0..<4 where !settingsButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(settingsButton, timeout: 3), "Settings entry button should exist in Fleet")
+        settingsButton.tap()
+
+        let appearancePicker = app.descendants(matching: .any)["settings-appearance-picker"]
+        XCTAssertTrue(ensureExists(appearancePicker, timeout: 4), "Appearance segmented picker should appear in Settings")
+
+        let generateKeyButton = app.buttons["settings-generate-bark-key-button"]
+        for _ in 0..<5 where !generateKeyButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(generateKeyButton, timeout: 3), "Generate Bark E2EE Key button should exist")
+        generateKeyButton.tap()
+
+        XCTAssertTrue(app.buttons["settings-reveal-bark-key-button"].exists, "Bark E2EE Reveal/Hide key button should exist")
+        XCTAssertTrue(ensureExists(app.buttons["settings-copy-bark-key-button"], timeout: 3), "Bark E2EE Copy Key button should appear")
+
+        let quietHoursToggle = app.switches["settings-quiet-hours-toggle"]
+        for _ in 0..<4 where !quietHoursToggle.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(quietHoursToggle, timeout: 3), "Quiet Hours DND toggle should appear in Settings Push section")
+        if quietHoursToggle.switches.firstMatch.exists {
+            quietHoursToggle.switches.firstMatch.tap()
+        } else {
+            quietHoursToggle.tap()
+        }
+
+        let bypassToggle = app.switches["settings-quiet-hours-bypass-l2"]
+        for _ in 0..<3 where !bypassToggle.exists {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(bypassToggle, timeout: 3), "Hard L2 bypass DND toggle should appear when Quiet Hours is enabled")
+
+        let revokeOtherButton = app.buttons["settings-revoke-device-dev_ipad_studio"]
+        for _ in 0..<4 where !revokeOtherButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(revokeOtherButton, timeout: 3), "Other paired device should display Revoke button")
+        XCTAssertFalse(
+            app.buttons["settings-revoke-device-dev_ios_studio_01"].exists,
+            "Current device ('This Device') must NOT display a Revoke button"
+        )
+    }
+}

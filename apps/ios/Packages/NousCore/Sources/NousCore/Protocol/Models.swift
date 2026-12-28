@@ -119,6 +119,7 @@ public enum PairingPayloadError: Error, Sendable, Equatable, LocalizedError {
     case invalidBase64Url
     case unsupportedVersion(Int)
     case invalidJson(String)
+    case expired(expiredAtMs: Int64)
 
     public var errorDescription: String? {
         switch self {
@@ -134,6 +135,8 @@ public enum PairingPayloadError: Error, Sendable, Equatable, LocalizedError {
             return "Unsupported pairing payload version (v=\(v))."
         case .invalidJson(let detail):
             return "Invalid pairing payload JSON: \(detail)"
+        case .expired:
+            return "Pairing QR code has expired. Generate a fresh QR code on your Hub."
         }
     }
 }
@@ -260,6 +263,21 @@ public struct PairingQrPayload: Codable, Sendable, Equatable {
         let normalized = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
     }
+
+    public func isExpired(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
+        exp > 0 && nowMs > exp
+    }
+
+    public func remainingSeconds(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Int {
+        guard exp > 0 else { return 0 }
+        return max(0, Int((exp - nowMs) / 1000))
+    }
+
+    public func validateNotExpired(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) throws {
+        if isExpired(nowMs: nowMs) {
+            throw PairingPayloadError.expired(expiredAtMs: exp)
+        }
+    }
 }
 
 public struct HubProfile: Codable, Sendable, Identifiable, Equatable {
@@ -339,10 +357,34 @@ public struct ClientDeviceRecord: Codable, Sendable, Equatable, Identifiable {
     public let publicKeyPem: String
     public let fingerprint: String
     public let scopes: [String]
-    public let status: String
+    public var status: String
     public let pairedAt: Int64
     public let lastSeenAt: Int64?
-    public let revokedAt: Int64?
+    public var revokedAt: Int64?
+
+    public init(
+        deviceId: String,
+        label: String,
+        platform: String,
+        publicKeyPem: String = "",
+        fingerprint: String = "",
+        scopes: [String] = [],
+        status: String = "active",
+        pairedAt: Int64 = 0,
+        lastSeenAt: Int64? = nil,
+        revokedAt: Int64? = nil
+    ) {
+        self.deviceId = deviceId
+        self.label = label
+        self.platform = platform
+        self.publicKeyPem = publicKeyPem
+        self.fingerprint = fingerprint
+        self.scopes = scopes
+        self.status = status
+        self.pairedAt = pairedAt
+        self.lastSeenAt = lastSeenAt
+        self.revokedAt = revokedAt
+    }
 }
 
 public struct PairDeviceResponse: Codable, Sendable, Equatable {
@@ -376,6 +418,53 @@ public enum MobilePushEventKind: String, Codable, Sendable, CaseIterable, Identi
     }
 }
 
+public struct MobileQuietHours: Codable, Sendable, Equatable {
+    public var enabled: Bool
+    public var startHour: Int
+    public var startMinute: Int
+    public var endHour: Int
+    public var endMinute: Int
+    public var timezone: String
+    public var bypassHardL2: Bool
+
+    public init(
+        enabled: Bool = false,
+        startHour: Int = 23,
+        startMinute: Int = 0,
+        endHour: Int = 8,
+        endMinute: Int = 0,
+        timezone: String = TimeZone.current.identifier,
+        bypassHardL2: Bool = true
+    ) {
+        self.enabled = enabled
+        self.startHour = min(23, max(0, startHour))
+        self.startMinute = min(59, max(0, startMinute))
+        self.endHour = min(23, max(0, endHour))
+        self.endMinute = min(59, max(0, endMinute))
+        self.timezone = timezone
+        self.bypassHardL2 = bypassHardL2
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, startHour, startMinute, endHour, endMinute, timezone, bypassHardL2
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        startHour = min(23, max(0, try c.decodeIfPresent(Int.self, forKey: .startHour) ?? 23))
+        startMinute = min(59, max(0, try c.decodeIfPresent(Int.self, forKey: .startMinute) ?? 0))
+        endHour = min(23, max(0, try c.decodeIfPresent(Int.self, forKey: .endHour) ?? 8))
+        endMinute = min(59, max(0, try c.decodeIfPresent(Int.self, forKey: .endMinute) ?? 0))
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? TimeZone.current.identifier
+        bypassHardL2 = try c.decodeIfPresent(Bool.self, forKey: .bypassHardL2) ?? true
+    }
+
+    public var formattedWindow: String {
+        String(format: "%02d:%02d – %02d:%02d", startHour, startMinute, endHour, endMinute)
+    }
+}
+
 public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
     public var provider: DevicePushProvider
     public var endpointUrl: String?
@@ -384,6 +473,7 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
     public var events: [MobilePushEventKind]
     public var deepLinkScheme: String
     public var enabled: Bool
+    public var quietHours: MobileQuietHours?
 
     public init(
         provider: DevicePushProvider = .bark,
@@ -392,7 +482,8 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         encryptionKeyB64: String? = nil,
         events: [MobilePushEventKind] = MobilePushEventKind.allCases,
         deepLinkScheme: String = "nous",
-        enabled: Bool = true
+        enabled: Bool = true,
+        quietHours: MobileQuietHours? = nil
     ) {
         self.provider = provider
         self.endpointUrl = endpointUrl
@@ -401,6 +492,35 @@ public struct DevicePushChannelConfig: Codable, Sendable, Equatable {
         self.events = events
         self.deepLinkScheme = deepLinkScheme
         self.enabled = enabled
+        self.quietHours = quietHours
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, endpointUrl, deviceKeyOrToken, encryptionKeyB64, events, deepLinkScheme, enabled, quietHours
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(DevicePushProvider.self, forKey: .provider) ?? .bark
+        endpointUrl = try c.decodeIfPresent(String.self, forKey: .endpointUrl)
+        deviceKeyOrToken = try c.decodeIfPresent(String.self, forKey: .deviceKeyOrToken)
+        encryptionKeyB64 = try c.decodeIfPresent(String.self, forKey: .encryptionKeyB64)
+        events = try c.decodeIfPresent([MobilePushEventKind].self, forKey: .events) ?? MobilePushEventKind.allCases
+        deepLinkScheme = try c.decodeIfPresent(String.self, forKey: .deepLinkScheme) ?? "nous"
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        quietHours = try c.decodeIfPresent(MobileQuietHours.self, forKey: .quietHours)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(provider, forKey: .provider)
+        try c.encodeIfPresent(endpointUrl, forKey: .endpointUrl)
+        try c.encodeIfPresent(deviceKeyOrToken, forKey: .deviceKeyOrToken)
+        try c.encodeIfPresent(encryptionKeyB64, forKey: .encryptionKeyB64)
+        try c.encode(events, forKey: .events)
+        try c.encode(deepLinkScheme, forKey: .deepLinkScheme)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encodeIfPresent(quietHours, forKey: .quietHours)
     }
 }
 
@@ -415,6 +535,59 @@ public struct DevicePushChannelSummary: Codable, Sendable, Equatable {
     public let deepLinkScheme: String
     public let enabled: Bool
     public let updatedAt: Int64
+    public let quietHours: MobileQuietHours?
+
+    public init(
+        deviceId: String,
+        provider: DevicePushProvider,
+        endpointUrl: String? = nil,
+        hasDeviceKeyOrToken: Bool = false,
+        deviceKeyHint: String? = nil,
+        hasEncryptionKey: Bool = false,
+        events: [MobilePushEventKind] = MobilePushEventKind.allCases,
+        deepLinkScheme: String = "nous",
+        enabled: Bool = true,
+        updatedAt: Int64 = 0,
+        quietHours: MobileQuietHours? = nil
+    ) {
+        self.deviceId = deviceId
+        self.provider = provider
+        self.endpointUrl = endpointUrl
+        self.hasDeviceKeyOrToken = hasDeviceKeyOrToken
+        self.deviceKeyHint = deviceKeyHint
+        self.hasEncryptionKey = hasEncryptionKey
+        self.events = events
+        self.deepLinkScheme = deepLinkScheme
+        self.enabled = enabled
+        self.updatedAt = updatedAt
+        self.quietHours = quietHours
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId, provider, endpointUrl, hasDeviceKeyOrToken, deviceKeyHint, hasEncryptionKey, events, deepLinkScheme, enabled, updatedAt, quietHours
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        provider = try c.decode(DevicePushProvider.self, forKey: .provider)
+        endpointUrl = try c.decodeIfPresent(String.self, forKey: .endpointUrl)
+        hasDeviceKeyOrToken = try c.decodeIfPresent(Bool.self, forKey: .hasDeviceKeyOrToken) ?? false
+        deviceKeyHint = try c.decodeIfPresent(String.self, forKey: .deviceKeyHint)
+        hasEncryptionKey = try c.decodeIfPresent(Bool.self, forKey: .hasEncryptionKey) ?? false
+        events = try c.decodeIfPresent([MobilePushEventKind].self, forKey: .events) ?? MobilePushEventKind.allCases
+        deepLinkScheme = try c.decodeIfPresent(String.self, forKey: .deepLinkScheme) ?? "nous"
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+        quietHours = try c.decodeIfPresent(MobileQuietHours.self, forKey: .quietHours)
+    }
+}
+
+public struct RevokeDeviceResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let device: ClientDeviceRecord
+    public let closedUiSockets: Int?
+    public let relayPeerRevoked: Bool?
 }
 
 public struct DevicePushGetResponse: Codable, Sendable, Equatable {
@@ -434,16 +607,98 @@ public struct DevicePushTestResponse: Codable, Sendable, Equatable {
 
 // MARK: - Core Control Plane Models (Bots, Nodes, Projects, Sessions, Events)
 
+public struct DesktopCuaCapabilities: Codable, Sendable, Equatable {
+    public let available: Bool
+    public let backend: String?
+
+    public init(available: Bool = false, backend: String? = nil) {
+        self.available = available
+        self.backend = backend
+    }
+}
+
+public struct NodeCapabilities: Codable, Sendable, Equatable {
+    public let acpProviders: [String]
+    public let herdrCore: Bool
+    public let agentBrowser: Bool
+    public let chromiumAvailable: Bool?
+    public let agentBrowserVersion: String?
+    public let desktopCua: DesktopCuaCapabilities?
+    public let osSandbox: String?
+    public let cow: String?
+
+    public init(
+        acpProviders: [String] = [],
+        herdrCore: Bool = false,
+        agentBrowser: Bool = false,
+        chromiumAvailable: Bool? = nil,
+        agentBrowserVersion: String? = nil,
+        desktopCua: DesktopCuaCapabilities? = nil,
+        osSandbox: String? = nil,
+        cow: String? = nil
+    ) {
+        self.acpProviders = acpProviders
+        self.herdrCore = herdrCore
+        self.agentBrowser = agentBrowser
+        self.chromiumAvailable = chromiumAvailable
+        self.agentBrowserVersion = agentBrowserVersion
+        self.desktopCua = desktopCua
+        self.osSandbox = osSandbox
+        self.cow = cow
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case acpProviders, herdrCore, agentBrowser, chromiumAvailable, agentBrowserVersion, desktopCua, osSandbox, cow
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        acpProviders = try c.decodeIfPresent([String].self, forKey: .acpProviders) ?? []
+        herdrCore = try c.decodeIfPresent(Bool.self, forKey: .herdrCore) ?? false
+        agentBrowser = try c.decodeIfPresent(Bool.self, forKey: .agentBrowser) ?? false
+        chromiumAvailable = try c.decodeIfPresent(Bool.self, forKey: .chromiumAvailable)
+        agentBrowserVersion = try c.decodeIfPresent(String.self, forKey: .agentBrowserVersion)
+        desktopCua = try c.decodeIfPresent(DesktopCuaCapabilities.self, forKey: .desktopCua)
+        osSandbox = try c.decodeIfPresent(String.self, forKey: .osSandbox)
+        cow = try c.decodeIfPresent(String.self, forKey: .cow)
+    }
+}
+
 public struct NodeSummary: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let name: String
     public let platform: String
     public let arch: String
     public let status: String
+    public let capabilities: NodeCapabilities?
     public let lastHeartbeat: Int64
     public let cpuLoadPct: Double?
     public let memoryUsedMb: Double?
     public let agentVersion: String?
+
+    public init(
+        id: String,
+        name: String,
+        platform: String,
+        arch: String,
+        status: String,
+        capabilities: NodeCapabilities? = nil,
+        lastHeartbeat: Int64,
+        cpuLoadPct: Double? = nil,
+        memoryUsedMb: Double? = nil,
+        agentVersion: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.arch = arch
+        self.status = status
+        self.capabilities = capabilities
+        self.lastHeartbeat = lastHeartbeat
+        self.cpuLoadPct = cpuLoadPct
+        self.memoryUsedMb = memoryUsedMb
+        self.agentVersion = agentVersion
+    }
 }
 
 public struct BotSummary: Codable, Sendable, Equatable, Identifiable {
@@ -529,6 +784,13 @@ public struct PlanEntry: Codable, Sendable, Equatable, Identifiable {
     public let status: String // pending | in_progress | completed
     public let priority: String?
     public let activeForm: String?
+
+    public init(content: String, status: String, priority: String? = nil, activeForm: String? = nil) {
+        self.content = content
+        self.status = status
+        self.priority = priority
+        self.activeForm = activeForm
+    }
 }
 
 public struct SessionPlanSnapshot: Codable, Sendable, Equatable {
@@ -539,6 +801,24 @@ public struct SessionPlanSnapshot: Codable, Sendable, Equatable {
     public let turnIndex: Int
     public let updatedAt: Int64
     public let priorCompletedCount: Int?
+
+    public init(
+        planId: String? = nil,
+        entries: [PlanEntry],
+        markdown: String? = nil,
+        source: String? = nil,
+        turnIndex: Int = 1,
+        updatedAt: Int64 = 0,
+        priorCompletedCount: Int? = nil
+    ) {
+        self.planId = planId
+        self.entries = entries
+        self.markdown = markdown
+        self.source = source
+        self.turnIndex = turnIndex
+        self.updatedAt = updatedAt
+        self.priorCompletedCount = priorCompletedCount
+    }
 }
 
 public enum SessionDerivedState: String, Codable, Sendable, Equatable {
@@ -565,9 +845,9 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public let workstreamId: String?
     public let worktreePath: String?
     public let branchName: String?
-    public let provider: String
-    public let model: String
-    public let effort: String?
+    public var provider: String
+    public var model: String
+    public var effort: String?
     public let contextWindowTokens: Int?
     public let lastTurnInputTokens: Int?
     public let lastTurnContextTokens: Int?
@@ -593,6 +873,92 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
     public var activeTurnStartedAt: Int64?
     public let createdAt: Int64
     public var updatedAt: Int64
+
+    public init(
+        id: String,
+        botId: String,
+        nodeId: String,
+        parentSessionId: String? = nil,
+        rootSessionId: String? = nil,
+        edgeKind: String? = "root",
+        logicalLaneId: String? = nil,
+        delegationDepth: Int? = 0,
+        title: String? = nil,
+        projectId: String? = nil,
+        workstreamId: String? = nil,
+        worktreePath: String? = nil,
+        branchName: String? = nil,
+        provider: String = "codex-acp",
+        model: String = "gpt-5.4",
+        effort: String? = nil,
+        contextWindowTokens: Int? = nil,
+        lastTurnInputTokens: Int? = nil,
+        lastTurnContextTokens: Int? = nil,
+        peakContextTokens: Int? = nil,
+        generation: Int = 1,
+        status: String = "idle",
+        derivedState: SessionDerivedState? = nil,
+        pendingWakeupsCount: Int? = nil,
+        nextWakeupAt: Int64? = nil,
+        activeDelegationsCount: Int? = nil,
+        pendingAttentionCount: Int? = nil,
+        turnCount: Int = 0,
+        stepCount: Int = 0,
+        totalInputTokens: Int = 0,
+        totalCachedTokens: Int = 0,
+        totalOutputTokens: Int = 0,
+        rolledOverTo: String? = nil,
+        latestPlan: SessionPlanSnapshot? = nil,
+        archived: Bool = false,
+        pinned: Bool = false,
+        firstUserPreview: String? = nil,
+        lastMessagePreview: String? = nil,
+        activeTurnStartedAt: Int64? = nil,
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.id = id
+        self.botId = botId
+        self.nodeId = nodeId
+        self.parentSessionId = parentSessionId
+        self.rootSessionId = rootSessionId ?? id
+        self.edgeKind = edgeKind
+        self.logicalLaneId = logicalLaneId ?? id
+        self.delegationDepth = delegationDepth
+        self.title = title
+        self.projectId = projectId
+        self.workstreamId = workstreamId
+        self.worktreePath = worktreePath
+        self.branchName = branchName
+        self.provider = provider
+        self.model = model
+        self.effort = effort
+        self.contextWindowTokens = contextWindowTokens
+        self.lastTurnInputTokens = lastTurnInputTokens
+        self.lastTurnContextTokens = lastTurnContextTokens
+        self.peakContextTokens = peakContextTokens
+        self.generation = generation
+        self.status = status
+        self.derivedState = derivedState
+        self.pendingWakeupsCount = pendingWakeupsCount
+        self.nextWakeupAt = nextWakeupAt
+        self.activeDelegationsCount = activeDelegationsCount
+        self.pendingAttentionCount = pendingAttentionCount
+        self.turnCount = turnCount
+        self.stepCount = stepCount
+        self.totalInputTokens = totalInputTokens
+        self.totalCachedTokens = totalCachedTokens
+        self.totalOutputTokens = totalOutputTokens
+        self.rolledOverTo = rolledOverTo
+        self.latestPlan = latestPlan
+        self.archived = archived
+        self.pinned = pinned
+        self.firstUserPreview = firstUserPreview
+        self.lastMessagePreview = lastMessagePreview
+        self.activeTurnStartedAt = activeTurnStartedAt
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
 
     public var effectiveDerivedState: SessionDerivedState {
         if let d = derivedState { return d }
@@ -628,6 +994,22 @@ public struct ArtifactRef: Codable, Sendable, Equatable, Identifiable {
     public let sha256: String
     public let filename: String?
     public let downloadUrl: String?
+
+    public init(
+        artifactId: String,
+        mime: String,
+        byteSize: Int,
+        sha256: String,
+        filename: String? = nil,
+        downloadUrl: String? = nil
+    ) {
+        self.artifactId = artifactId
+        self.mime = mime
+        self.byteSize = byteSize
+        self.sha256 = sha256
+        self.filename = filename
+        self.downloadUrl = downloadUrl
+    }
 }
 
 public struct SessionEvent: Codable, Sendable, Equatable, Identifiable {
@@ -744,6 +1126,42 @@ public struct ApprovalRequest: Codable, Sendable, Equatable, Identifiable {
     public let source: String?
     public let createdAt: Int64
 
+    public init(
+        approvalId: String,
+        sessionId: String,
+        botId: String? = nil,
+        nodeId: String? = nil,
+        sessionTitle: String? = nil,
+        toolName: String,
+        summary: String,
+        commandPreview: String? = nil,
+        matchedRule: String? = nil,
+        matchedSnippet: String? = nil,
+        denyAllowSession: Bool? = nil,
+        riskTier: ApprovalRiskTier? = nil,
+        grantScopeHint: String? = nil,
+        level: String = "L2",
+        source: String? = nil,
+        createdAt: Int64
+    ) {
+        self.approvalId = approvalId
+        self.sessionId = sessionId
+        self.botId = botId
+        self.nodeId = nodeId
+        self.sessionTitle = sessionTitle
+        self.toolName = toolName
+        self.summary = summary
+        self.commandPreview = commandPreview
+        self.matchedRule = matchedRule
+        self.matchedSnippet = matchedSnippet
+        self.denyAllowSession = denyAllowSession
+        self.riskTier = riskTier
+        self.grantScopeHint = grantScopeHint
+        self.level = level
+        self.source = source
+        self.createdAt = createdAt
+    }
+
     public var isHardL2: Bool {
         riskTier == .hardL2 || denyAllowSession == true
     }
@@ -759,6 +1177,13 @@ public struct DecisionOption: Codable, Sendable, Equatable, Identifiable {
     public let label: String
     public let description: String?
     public let recommended: Bool?
+
+    public init(id: String, label: String, description: String? = nil, recommended: Bool? = nil) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.recommended = recommended
+    }
 }
 
 public struct DecisionRequest: Codable, Sendable, Equatable, Identifiable {
@@ -775,6 +1200,36 @@ public struct DecisionRequest: Codable, Sendable, Equatable, Identifiable {
     public let allowCustomText: Bool
     public let status: String
     public let createdAt: Int64
+
+    public init(
+        id: String,
+        sessionId: String,
+        botId: String,
+        botName: String? = nil,
+        sessionTitle: String? = nil,
+        title: String,
+        contextMd: String? = nil,
+        question: String,
+        options: [DecisionOption],
+        multiSelect: Bool = false,
+        allowCustomText: Bool = true,
+        status: String = "pending",
+        createdAt: Int64
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.botId = botId
+        self.botName = botName
+        self.sessionTitle = sessionTitle
+        self.title = title
+        self.contextMd = contextMd
+        self.question = question
+        self.options = options
+        self.multiSelect = multiSelect
+        self.allowCustomText = allowCustomText
+        self.status = status
+        self.createdAt = createdAt
+    }
 }
 
 public struct FailedJob: Codable, Sendable, Equatable, Identifiable {
@@ -789,6 +1244,30 @@ public struct FailedJob: Codable, Sendable, Equatable, Identifiable {
     public let errorText: String?
     public let finishedAt: Int64?
     public let createdAt: Int64
+
+    public init(
+        jobId: String,
+        runId: String,
+        sessionId: String,
+        botId: String,
+        nodeId: String,
+        cronJobId: String? = nil,
+        sessionTitle: String? = nil,
+        errorText: String? = nil,
+        finishedAt: Int64? = nil,
+        createdAt: Int64
+    ) {
+        self.jobId = jobId
+        self.runId = runId
+        self.sessionId = sessionId
+        self.botId = botId
+        self.nodeId = nodeId
+        self.cronJobId = cronJobId
+        self.sessionTitle = sessionTitle
+        self.errorText = errorText
+        self.finishedAt = finishedAt
+        self.createdAt = createdAt
+    }
 }
 
 public struct BrowserTakeover: Codable, Sendable, Equatable, Identifiable {
@@ -801,6 +1280,28 @@ public struct BrowserTakeover: Codable, Sendable, Equatable, Identifiable {
     public let reason: String
     public let hintUrl: String?
     public let createdAt: Int64?
+
+    public init(
+        id: String,
+        sessionId: String,
+        botId: String? = nil,
+        nodeId: String,
+        profileId: String,
+        tabLabel: String? = nil,
+        reason: String,
+        hintUrl: String? = nil,
+        createdAt: Int64? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.botId = botId
+        self.nodeId = nodeId
+        self.profileId = profileId
+        self.tabLabel = tabLabel
+        self.reason = reason
+        self.hintUrl = hintUrl
+        self.createdAt = createdAt
+    }
 }
 
 public struct TerminalAttention: Codable, Sendable, Equatable, Identifiable {
@@ -813,14 +1314,517 @@ public struct TerminalAttention: Codable, Sendable, Equatable, Identifiable {
     public let state: String
     public let snippet: String?
     public let lastSeenAt: Int64
+
+    public init(
+        id: String,
+        nodeId: String,
+        nodeName: String? = nil,
+        terminalAddress: String,
+        terminalName: String? = nil,
+        agentKind: String? = nil,
+        state: String,
+        snippet: String? = nil,
+        lastSeenAt: Int64
+    ) {
+        self.id = id
+        self.nodeId = nodeId
+        self.nodeName = nodeName
+        self.terminalAddress = terminalAddress
+        self.terminalName = terminalName
+        self.agentKind = agentKind
+        self.state = state
+        self.snippet = snippet
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
+public struct SkillDraftSummary: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let kind: String
+    public let sourceSession: String
+    public let title: String
+    public let contentMd: String
+    public let status: String
+    public let sourceKind: String?
+    public let sourceBotName: String?
+    public let anomalyId: String?
+    public let createdAt: Int64
+
+    public init(
+        id: String,
+        kind: String = "skill",
+        sourceSession: String,
+        title: String,
+        contentMd: String,
+        status: String = "proposed",
+        sourceKind: String? = nil,
+        sourceBotName: String? = nil,
+        anomalyId: String? = nil,
+        createdAt: Int64
+    ) {
+        self.id = id
+        self.kind = kind
+        self.sourceSession = sourceSession
+        self.title = title
+        self.contentMd = contentMd
+        self.status = status
+        self.sourceKind = sourceKind
+        self.sourceBotName = sourceBotName
+        self.anomalyId = anomalyId
+        self.createdAt = createdAt
+    }
+}
+
+public struct WorkstreamSummary: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let title: String
+    public let status: String
+    public let phase: String
+    public let coordinatorBotId: String?
+    public let briefMd: String
+    public let closureSummary: String?
+    public let tags: [String]
+    public let activeSessionCount: Int
+    public let totalSessionCount: Int
+    public let activeWorktreeCount: Int
+    public let docCount: Int
+    public let createdAt: Int64
+    public let updatedAt: Int64
+
+    public init(
+        id: String,
+        title: String,
+        status: String = "active",
+        phase: String = "in_progress",
+        coordinatorBotId: String? = nil,
+        briefMd: String = "",
+        closureSummary: String? = nil,
+        tags: [String] = [],
+        activeSessionCount: Int = 0,
+        totalSessionCount: Int = 0,
+        activeWorktreeCount: Int = 0,
+        docCount: Int = 0,
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.status = status
+        self.phase = phase
+        self.coordinatorBotId = coordinatorBotId
+        self.briefMd = briefMd
+        self.closureSummary = closureSummary
+        self.tags = tags
+        self.activeSessionCount = activeSessionCount
+        self.totalSessionCount = totalSessionCount
+        self.activeWorktreeCount = activeWorktreeCount
+        self.docCount = docCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, status, phase, coordinatorBotId, briefMd, closureSummary, tags
+        case activeSessionCount, totalSessionCount, activeWorktreeCount, docCount, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "active"
+        phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? "in_progress"
+        coordinatorBotId = try c.decodeIfPresent(String.self, forKey: .coordinatorBotId)
+        briefMd = try c.decodeIfPresent(String.self, forKey: .briefMd) ?? ""
+        closureSummary = try c.decodeIfPresent(String.self, forKey: .closureSummary)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        activeSessionCount = try c.decodeIfPresent(Int.self, forKey: .activeSessionCount) ?? 0
+        totalSessionCount = try c.decodeIfPresent(Int.self, forKey: .totalSessionCount) ?? 0
+        activeWorktreeCount = try c.decodeIfPresent(Int.self, forKey: .activeWorktreeCount) ?? 0
+        docCount = try c.decodeIfPresent(Int.self, forKey: .docCount) ?? 0
+        createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct WorkstreamDocSummary: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let workstreamId: String
+    public let slug: String
+    public let title: String
+    public let authorBotId: String?
+    public let byteSize: Int
+    public let updatedAt: Int64
+
+    public var filename: String {
+        slug.hasSuffix(".md") ? slug : "\(slug).md"
+    }
+
+    public init(
+        id: String,
+        workstreamId: String,
+        slug: String,
+        title: String,
+        authorBotId: String? = nil,
+        byteSize: Int = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.id = id
+        self.workstreamId = workstreamId
+        self.slug = slug
+        self.title = title
+        self.authorBotId = authorBotId
+        self.byteSize = byteSize
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, workstreamId, slug, title, authorBotId, byteSize, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slug = try c.decode(String.self, forKey: .slug)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? slug
+        workstreamId = try c.decodeIfPresent(String.self, forKey: .workstreamId) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? slug
+        authorBotId = try c.decodeIfPresent(String.self, forKey: .authorBotId)
+        byteSize = try c.decodeIfPresent(Int.self, forKey: .byteSize) ?? 0
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct WorkstreamDoc: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let workstreamId: String
+    public let slug: String
+    public let title: String
+    public let authorBotId: String?
+    public let byteSize: Int
+    public let updatedAt: Int64
+    public let contentMd: String
+
+    public var filename: String {
+        slug.hasSuffix(".md") ? slug : "\(slug).md"
+    }
+
+    public init(
+        id: String,
+        workstreamId: String,
+        slug: String,
+        title: String,
+        authorBotId: String? = nil,
+        byteSize: Int? = nil,
+        updatedAt: Int64 = 0,
+        contentMd: String
+    ) {
+        self.id = id
+        self.workstreamId = workstreamId
+        self.slug = slug
+        self.title = title
+        self.authorBotId = authorBotId
+        self.byteSize = byteSize ?? contentMd.utf8.count
+        self.updatedAt = updatedAt
+        self.contentMd = contentMd
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, workstreamId, slug, title, authorBotId, byteSize, updatedAt, contentMd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slug = try c.decode(String.self, forKey: .slug)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? slug
+        workstreamId = try c.decodeIfPresent(String.self, forKey: .workstreamId) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? slug
+        authorBotId = try c.decodeIfPresent(String.self, forKey: .authorBotId)
+        contentMd = try c.decodeIfPresent(String.self, forKey: .contentMd) ?? ""
+        byteSize = try c.decodeIfPresent(Int.self, forKey: .byteSize) ?? contentMd.utf8.count
+        updatedAt = try c.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
+    }
+}
+
+public struct WorkstreamDocResponse: Codable, Sendable, Equatable {
+    public let doc: WorkstreamDoc
+}
+
+public struct WorkstreamDetail: Codable, Sendable, Equatable {
+    public let workstream: WorkstreamSummary
+    public let docs: [WorkstreamDocSummary]
+    public let sessions: [SessionSummary]
+
+    public init(
+        workstream: WorkstreamSummary,
+        docs: [WorkstreamDocSummary] = [],
+        sessions: [SessionSummary] = []
+    ) {
+        self.workstream = workstream
+        self.docs = docs
+        self.sessions = sessions
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case workstream, docs, sessions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workstream = try c.decode(WorkstreamSummary.self, forKey: .workstream)
+        docs = try c.decodeIfPresent([WorkstreamDocSummary].self, forKey: .docs) ?? []
+        sessions = try c.decodeIfPresent([SessionSummary].self, forKey: .sessions) ?? []
+    }
+}
+
+public struct ArchiveLeakGuardSummary: Codable, Sendable, Equatable {
+    public let hasRisks: Bool
+    public let pendingWakeupsCount: Int
+    public let pendingDecisionsCount: Int
+    public let activeDelegationsCount: Int
+    public let pendingApprovalsCount: Int
+
+    public init(
+        hasRisks: Bool = false,
+        pendingWakeupsCount: Int = 0,
+        pendingDecisionsCount: Int = 0,
+        activeDelegationsCount: Int = 0,
+        pendingApprovalsCount: Int = 0
+    ) {
+        self.hasRisks = hasRisks
+        self.pendingWakeupsCount = pendingWakeupsCount
+        self.pendingDecisionsCount = pendingDecisionsCount
+        self.activeDelegationsCount = activeDelegationsCount
+        self.pendingApprovalsCount = pendingApprovalsCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hasRisks, pendingWakeupsCount, pendingDecisionsCount, activeDelegationsCount, pendingApprovalsCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hasRisks = try c.decodeIfPresent(Bool.self, forKey: .hasRisks) ?? false
+        pendingWakeupsCount = try c.decodeIfPresent(Int.self, forKey: .pendingWakeupsCount) ?? 0
+        pendingDecisionsCount = try c.decodeIfPresent(Int.self, forKey: .pendingDecisionsCount) ?? 0
+        activeDelegationsCount = try c.decodeIfPresent(Int.self, forKey: .activeDelegationsCount) ?? 0
+        pendingApprovalsCount = try c.decodeIfPresent(Int.self, forKey: .pendingApprovalsCount) ?? 0
+    }
+}
+
+public struct ProviderModelOption: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let label: String
+    public let contextWindowTokens: Int?
+
+    public init(id: String, label: String, contextWindowTokens: Int? = nil) {
+        self.id = id
+        self.label = label
+        self.contextWindowTokens = contextWindowTokens
+    }
+}
+
+public struct ProviderCatalogEntry: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let label: String
+    public let defaultModel: String
+    public let models: [ProviderModelOption]
+    public let availableOnNodes: [String]
+
+    public init(
+        id: String,
+        label: String,
+        defaultModel: String,
+        models: [ProviderModelOption],
+        availableOnNodes: [String] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.defaultModel = defaultModel
+        self.models = models
+        self.availableOnNodes = availableOnNodes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, defaultModel, models, availableOnNodes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? id
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        models = try c.decodeIfPresent([ProviderModelOption].self, forKey: .models) ?? []
+        availableOnNodes = try c.decodeIfPresent([String].self, forKey: .availableOnNodes) ?? []
+    }
+}
+
+public struct ProviderModelsResponse: Codable, Sendable, Equatable {
+    public let providers: [ProviderCatalogEntry]
+}
+
+public struct CronJobRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let scheduleMode: String // recurring | once
+    public let cronExpr: String
+    public let timezone: String?
+    public let runAt: Int64?
+    public let autoDelete: Bool
+    public let firedAt: Int64?
+    public let kind: String // turn | compaction | webhook_ping
+    public let botId: String?
+    public let sessionId: String?
+    public let prompt: String?
+    public var enabled: Bool
+    public var lastRunAt: Int64?
+    public let createdAt: Int64
+
+    public init(
+        id: String,
+        name: String,
+        scheduleMode: String = "recurring",
+        cronExpr: String = "",
+        timezone: String? = nil,
+        runAt: Int64? = nil,
+        autoDelete: Bool = false,
+        firedAt: Int64? = nil,
+        kind: String = "turn",
+        botId: String? = nil,
+        sessionId: String? = nil,
+        prompt: String? = nil,
+        enabled: Bool = true,
+        lastRunAt: Int64? = nil,
+        createdAt: Int64 = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.scheduleMode = scheduleMode
+        self.cronExpr = cronExpr
+        self.timezone = timezone
+        self.runAt = runAt
+        self.autoDelete = autoDelete
+        self.firedAt = firedAt
+        self.kind = kind
+        self.botId = botId
+        self.sessionId = sessionId
+        self.prompt = prompt
+        self.enabled = enabled
+        self.lastRunAt = lastRunAt
+        self.createdAt = createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, scheduleMode, cronExpr, timezone, runAt, autoDelete, firedAt, kind, botId, sessionId, prompt, enabled, lastRunAt, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        scheduleMode = try c.decodeIfPresent(String.self, forKey: .scheduleMode) ?? "recurring"
+        cronExpr = try c.decodeIfPresent(String.self, forKey: .cronExpr) ?? ""
+        timezone = try c.decodeIfPresent(String.self, forKey: .timezone)
+        runAt = try c.decodeIfPresent(Int64.self, forKey: .runAt)
+        autoDelete = try c.decodeIfPresent(Bool.self, forKey: .autoDelete) ?? false
+        firedAt = try c.decodeIfPresent(Int64.self, forKey: .firedAt)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "turn"
+        botId = try c.decodeIfPresent(String.self, forKey: .botId)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        lastRunAt = try c.decodeIfPresent(Int64.self, forKey: .lastRunAt)
+        createdAt = try c.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
+    }
+}
+
+public struct CronJobsResponse: Codable, Sendable, Equatable {
+    public let jobs: [CronJobRecord]
+}
+
+public struct CreateCronJobInput: Codable, Sendable, Equatable {
+    public let name: String
+    public let scheduleMode: String // "once" | "recurring"
+    public let cronExpr: String
+    public let timezone: String?
+    public let runAt: Int64?
+    public let delaySeconds: Int?
+    public let autoDelete: Bool?
+    public let kind: String
+    public let botId: String?
+    public let sessionId: String?
+    public let prompt: String?
+    public let enabled: Bool
+
+    public init(
+        name: String,
+        scheduleMode: String,
+        cronExpr: String = "",
+        timezone: String? = nil,
+        runAt: Int64? = nil,
+        delaySeconds: Int? = nil,
+        autoDelete: Bool? = nil,
+        kind: String = "turn",
+        botId: String? = nil,
+        sessionId: String? = nil,
+        prompt: String? = nil,
+        enabled: Bool = true
+    ) {
+        self.name = name
+        self.scheduleMode = scheduleMode
+        self.cronExpr = cronExpr
+        self.timezone = timezone
+        self.runAt = runAt
+        self.delaySeconds = delaySeconds
+        self.autoDelete = autoDelete
+        self.kind = kind
+        self.botId = botId
+        self.sessionId = sessionId
+        self.prompt = prompt
+        self.enabled = enabled
+    }
+}
+
+public struct UpdateCronJobInput: Codable, Sendable, Equatable {
+    public let name: String?
+    public let enabled: Bool?
+    public let cronExpr: String?
+    public let timezone: String?
+    public let runAt: Int64?
+    public let prompt: String?
+
+    public init(
+        name: String? = nil,
+        enabled: Bool? = nil,
+        cronExpr: String? = nil,
+        timezone: String? = nil,
+        runAt: Int64? = nil,
+        prompt: String? = nil
+    ) {
+        self.name = name
+        self.enabled = enabled
+        self.cronExpr = cronExpr
+        self.timezone = timezone
+        self.runAt = runAt
+        self.prompt = prompt
+    }
+}
+
+public struct CronJobMutationResponse: Codable, Sendable, Equatable {
+    public let job: CronJobRecord
+}
+
+public struct DevicesListResponse: Codable, Sendable, Equatable {
+    public let devices: [ClientDeviceRecord]
 }
 
 public struct InboxPayload: Codable, Sendable, Equatable {
     public let generatedAt: Int64
     public let pendingApprovals: [ApprovalRequest]
     public let pendingDecisions: [DecisionRequest]
+    public let pendingDrafts: [SkillDraftSummary]
     public let pendingTakeovers: [BrowserTakeover]
     public let pendingTerminalAttention: [TerminalAttention]
+    public let offlineNodes: [NodeSummary]
     public let failedJobs: [FailedJob]
     public let totalCount: Int
 
@@ -828,8 +1832,10 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         generatedAt: 0,
         pendingApprovals: [],
         pendingDecisions: [],
+        pendingDrafts: [],
         pendingTakeovers: [],
         pendingTerminalAttention: [],
+        offlineNodes: [],
         failedJobs: [],
         totalCount: 0
     )
@@ -838,26 +1844,48 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         pendingApprovals.count + pendingDecisions.count + failedJobs.count
     }
 
+    public var visibleItemCount: Int {
+        pendingApprovals.count
+            + pendingDecisions.count
+            + failedJobs.count
+            + pendingDrafts.count
+            + offlineNodes.count
+            + pendingTakeovers.count
+            + pendingTerminalAttention.count
+    }
+
     public init(
         generatedAt: Int64,
         pendingApprovals: [ApprovalRequest],
         pendingDecisions: [DecisionRequest],
+        pendingDrafts: [SkillDraftSummary] = [],
         pendingTakeovers: [BrowserTakeover],
         pendingTerminalAttention: [TerminalAttention],
+        offlineNodes: [NodeSummary] = [],
         failedJobs: [FailedJob],
-        totalCount: Int
+        totalCount: Int? = nil
     ) {
         self.generatedAt = generatedAt
         self.pendingApprovals = pendingApprovals
         self.pendingDecisions = pendingDecisions
+        self.pendingDrafts = pendingDrafts
         self.pendingTakeovers = pendingTakeovers
         self.pendingTerminalAttention = pendingTerminalAttention
+        self.offlineNodes = offlineNodes
         self.failedJobs = failedJobs
-        self.totalCount = totalCount
+        self.totalCount = totalCount ?? (
+            pendingApprovals.count
+                + pendingDecisions.count
+                + pendingDrafts.count
+                + pendingTakeovers.count
+                + pendingTerminalAttention.count
+                + offlineNodes.count
+                + failedJobs.count
+        )
     }
 
     enum CodingKeys: String, CodingKey {
-        case generatedAt, pendingApprovals, pendingDecisions, pendingTakeovers, pendingTerminalAttention, failedJobs, totalCount
+        case generatedAt, pendingApprovals, pendingDecisions, pendingDrafts, pendingTakeovers, pendingTerminalAttention, offlineNodes, failedJobs, totalCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -865,11 +1893,13 @@ public struct InboxPayload: Codable, Sendable, Equatable {
         generatedAt = try c.decodeIfPresent(Int64.self, forKey: .generatedAt) ?? 0
         pendingApprovals = try c.decodeIfPresent([ApprovalRequest].self, forKey: .pendingApprovals) ?? []
         pendingDecisions = try c.decodeIfPresent([DecisionRequest].self, forKey: .pendingDecisions) ?? []
+        pendingDrafts = try c.decodeIfPresent([SkillDraftSummary].self, forKey: .pendingDrafts) ?? []
         pendingTakeovers = try c.decodeIfPresent([BrowserTakeover].self, forKey: .pendingTakeovers) ?? []
         pendingTerminalAttention = try c.decodeIfPresent([TerminalAttention].self, forKey: .pendingTerminalAttention) ?? []
+        offlineNodes = try c.decodeIfPresent([NodeSummary].self, forKey: .offlineNodes) ?? []
         failedJobs = try c.decodeIfPresent([FailedJob].self, forKey: .failedJobs) ?? []
         totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount) ?? (
-            pendingApprovals.count + pendingDecisions.count + pendingTakeovers.count + pendingTerminalAttention.count + failedJobs.count
+            pendingApprovals.count + pendingDecisions.count + pendingDrafts.count + pendingTakeovers.count + pendingTerminalAttention.count + offlineNodes.count + failedJobs.count
         )
     }
 }
@@ -884,10 +1914,11 @@ public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
     public let bots: [BotSummary]
     public let sessions: [SessionSummary]
     public let projects: [ProjectSummary]
+    public let workstreams: [WorkstreamSummary]
     public let inbox: InboxPayload
 
     enum CodingKeys: String, CodingKey {
-        case authenticated, latestSyncSeq, networkBoundary, nodes, bots, sessions, projects, inbox
+        case authenticated, latestSyncSeq, networkBoundary, nodes, bots, sessions, projects, workstreams, inbox
     }
 
     public init(from decoder: Decoder) throws {
@@ -899,6 +1930,7 @@ public struct MobileBootstrapResponse: Codable, Sendable, Equatable {
         bots = try c.decodeIfPresent([BotSummary].self, forKey: .bots) ?? []
         sessions = try c.decodeIfPresent([SessionSummary].self, forKey: .sessions) ?? []
         projects = try c.decodeIfPresent([ProjectSummary].self, forKey: .projects) ?? []
+        workstreams = try c.decodeIfPresent([WorkstreamSummary].self, forKey: .workstreams) ?? []
         inbox = try c.decodeIfPresent(InboxPayload.self, forKey: .inbox) ?? .empty
     }
 }
@@ -912,17 +1944,24 @@ public struct SyncUpserts: Codable, Sendable, Equatable {
     public let bots: [BotSummary]
     public let nodes: [NodeSummary]
     public let sessions: [SessionSummary]
+    public let workstreams: [WorkstreamSummary]
 
-    public static let empty = SyncUpserts(bots: [], nodes: [], sessions: [])
+    public static let empty = SyncUpserts(bots: [], nodes: [], sessions: [], workstreams: [])
 
-    public init(bots: [BotSummary], nodes: [NodeSummary], sessions: [SessionSummary]) {
+    public init(
+        bots: [BotSummary],
+        nodes: [NodeSummary],
+        sessions: [SessionSummary],
+        workstreams: [WorkstreamSummary] = []
+    ) {
         self.bots = bots
         self.nodes = nodes
         self.sessions = sessions
+        self.workstreams = workstreams
     }
 
     enum CodingKeys: String, CodingKey {
-        case bots, nodes, sessions
+        case bots, nodes, sessions, workstreams
     }
 
     public init(from decoder: Decoder) throws {
@@ -930,6 +1969,7 @@ public struct SyncUpserts: Codable, Sendable, Equatable {
         bots = try c.decodeIfPresent([BotSummary].self, forKey: .bots) ?? []
         nodes = try c.decodeIfPresent([NodeSummary].self, forKey: .nodes) ?? []
         sessions = try c.decodeIfPresent([SessionSummary].self, forKey: .sessions) ?? []
+        workstreams = try c.decodeIfPresent([WorkstreamSummary].self, forKey: .workstreams) ?? []
     }
 }
 
