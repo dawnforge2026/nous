@@ -5,6 +5,19 @@ import { resolve } from "node:path";
 import type { Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
+  isAttentionTerminalState,
+  type TerminalAgentState,
+  type TerminalStatusEntry,
+} from "@nous/protocol";
+import {
+  computeTerminalAttentionFingerprint,
+  DEFAULT_HERDR_MAX_SNIPPET_CHARS,
+  DEFAULT_HERDR_SNIPPET_LINES,
+  normalizeHerdrTerminalState,
+  redactTerminalSnippet,
+  stripAnsiAndControlChars,
+} from "./herdr-status.js";
+import {
   findExecutableOnPath,
   killProcessTree,
   sanitizeSubprocessEnv,
@@ -13,6 +26,8 @@ import {
 export const MAX_PTY_BUFFER_BYTES = 256 * 1024;
 const DEFAULT_MAX_EXITED_SESSIONS = 16;
 const DEFAULT_EXITED_SESSION_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_BUILTIN_PTY_PROMPT_IDLE_MS = 1500;
+const MAX_OSC_7501_BUFFER_CHARS = 4096;
 
 const PYTHON_PTY_BRIDGE_SCRIPT = `
 import errno, fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
@@ -393,6 +408,210 @@ export class Utf8ByteRingBuffer {
   }
 }
 
+export interface Osc7501Event {
+  state: TerminalAgentState;
+  rawState: string;
+  agent?: string;
+  turn?: number;
+  message?: string;
+}
+
+function parseOsc7501Payload(rawPayload: string): Osc7501Event | null {
+  const trimmed = rawPayload.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const rawState =
+        typeof obj.state === "string"
+          ? obj.state.trim()
+          : typeof obj.status === "string"
+            ? obj.status.trim()
+            : "";
+      const state = normalizeHerdrTerminalState(
+        typeof obj.state === "string" ? obj.state : undefined,
+        typeof obj.status === "string" ? obj.status : undefined,
+      );
+      if (state === "unknown" && !rawState) return null;
+      const agent = typeof obj.agent === "string" && obj.agent.trim() ? obj.agent.trim() : undefined;
+      const turn =
+        typeof obj.turn === "number" && Number.isFinite(obj.turn) && obj.turn >= 0
+          ? Math.trunc(obj.turn)
+          : undefined;
+      const message =
+        typeof obj.message === "string" && obj.message.trim()
+          ? obj.message.trim()
+          : typeof obj.prompt === "string" && obj.prompt.trim()
+            ? obj.prompt.trim()
+            : undefined;
+      return {
+        state,
+        rawState: rawState || state,
+        ...(agent ? { agent } : {}),
+        ...(turn !== undefined ? { turn } : {}),
+        ...(message ? { message } : {}),
+      };
+    } catch {
+      // Fall through to token/kv parser
+    }
+  }
+
+  let rawState: string | undefined;
+  let rawStatus: string | undefined;
+  let agent: string | undefined;
+  let turn: number | undefined;
+  let message: string | undefined;
+
+  const parts = trimmed.split(";").map((p) => p.trim()).filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    const eqIdx = part.indexOf("=");
+    if (eqIdx > 0) {
+      const key = part.slice(0, eqIdx).trim().toLowerCase();
+      const val = part.slice(eqIdx + 1).trim();
+      if (!val) continue;
+      if (key === "state") rawState = val;
+      else if (key === "status") rawStatus = val;
+      else if (key === "agent" || key === "kind") agent = val;
+      else if (key === "turn") {
+        const parsedTurn = Number.parseInt(val, 10);
+        if (Number.isFinite(parsedTurn) && parsedTurn >= 0) turn = parsedTurn;
+      } else if (key === "message" || key === "prompt" || key === "reason") {
+        message = val;
+      }
+    } else if (i === 0 && !rawState) {
+      rawState = part;
+    }
+  }
+
+  const state = normalizeHerdrTerminalState(rawState, rawStatus);
+  if (state === "unknown" && !rawState && !rawStatus) return null;
+  return {
+    state,
+    rawState: rawState ?? rawStatus ?? state,
+    ...(agent ? { agent } : {}),
+    ...(turn !== undefined ? { turn } : {}),
+    ...(message ? { message } : {}),
+  };
+}
+
+/**
+ * Lightweight streaming parser for OSC 7501 terminal agent status markers:
+ * `\x1b]7501;<payload>\x07` (BEL) or `\x1b]7501;<payload>\x1b\\` (ST),
+ * safely handling sequences split across arbitrary PTY output chunk boundaries.
+ */
+export class Osc7501StreamParser {
+  private pending = "";
+
+  public feed(chunk: string): Osc7501Event[] {
+    if (!chunk) return [];
+    const data = this.pending + chunk;
+    this.pending = "";
+    const events: Osc7501Event[] = [];
+
+    let cursor = 0;
+    while (cursor < data.length) {
+      const escIdx = data.indexOf("\x1b", cursor);
+      if (escIdx < 0) break;
+
+      const remaining = data.slice(escIdx);
+      const prefix = "\x1b]7501;";
+      if (remaining.length < prefix.length) {
+        if (prefix.startsWith(remaining)) {
+          this.pending = remaining;
+        }
+        break;
+      }
+
+      if (!remaining.startsWith(prefix)) {
+        cursor = escIdx + 1;
+        continue;
+      }
+
+      const bodyStart = escIdx + prefix.length;
+      let termIdx = -1;
+      let termLen = 0;
+      for (let i = bodyStart; i < data.length; i++) {
+        const ch = data.charCodeAt(i);
+        if (ch === 0x07) {
+          termIdx = i;
+          termLen = 1;
+          break;
+        }
+        if (ch === 0x1b) {
+          if (i + 1 >= data.length) {
+            // Possible split ST (`\x1b\\`) across next chunk
+            const slice = data.slice(escIdx);
+            this.pending = slice.length <= MAX_OSC_7501_BUFFER_CHARS ? slice : "";
+            return events;
+          }
+          if (data.charCodeAt(i + 1) === 0x5c) {
+            termIdx = i;
+            termLen = 2;
+            break;
+          }
+          // Interrupted by another escape sequence; abandon malformed OSC 7501
+          cursor = i;
+          termIdx = -2;
+          break;
+        }
+      }
+
+      if (termIdx === -2) {
+        continue;
+      }
+      if (termIdx < 0) {
+        const slice = data.slice(escIdx);
+        this.pending = slice.length <= MAX_OSC_7501_BUFFER_CHARS ? slice : "";
+        break;
+      }
+
+      const payload = data.slice(bodyStart, termIdx);
+      const parsed = parseOsc7501Payload(payload);
+      if (parsed) {
+        events.push(parsed);
+      }
+      cursor = termIdx + termLen;
+    }
+
+    return events;
+  }
+
+  public reset(): void {
+    this.pending = "";
+  }
+}
+
+const PROMPT_IDLE_PATTERNS: readonly RegExp[] = [
+  /(?:\[(?:y\/n|n\/y|yes\/no)\]|\((?:y\/n|n\/y|yes\/no)\))\s*:?\s*$/i,
+  /(?:press (?:enter|return|any key)(?:\s+to\s+continue)?|continue\?|proceed\?|are you sure\??|approve\??|confirm\??)\s*$/i,
+  /(?:enter [^\n]{1,48}|select [^\n]{1,48}|choose [^\n]{1,48}|password|passphrase|otp|verification code)\s*:\s*$/i,
+];
+
+/**
+ * Conservative prompt-idle detector for interactive built-in PTY sessions that do not emit
+ * OSC 7501 markers. Returns `true` only when the trailing non-empty output line clearly
+ * asks for human confirmation, selection, or credential input (never ordinary idle shell prompts).
+ */
+export function detectPromptIdleAttention(rawTail: string): boolean {
+  if (!rawTail) return false;
+  const cleaned = stripAnsiAndControlChars(rawTail);
+  const lines = cleaned
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return false;
+  const lastLine = lines[lines.length - 1]!;
+  if (lastLine.length > 240) return false;
+  return PROMPT_IDLE_PATTERNS.some((re) => re.test(lastLine));
+}
+
+export interface InteractivePtyStatusChangeEvent {
+  kind: "upsert" | "remove";
+  entry: TerminalStatusEntry;
+}
+
 export interface InteractivePtyInfo {
   name: string;
   address: string;
@@ -405,6 +624,9 @@ export interface InteractivePtyInfo {
   isRealPty: boolean;
   cols: number;
   rows: number;
+  state?: TerminalAgentState;
+  agent?: string;
+  turn?: number;
 }
 
 export interface InteractivePtyStartOptions {
@@ -428,6 +650,14 @@ export interface InteractivePtyManagerOptions {
   exitedSessionTtlMs?: number;
   /** Maximum scrollback ring buffer size in UTF-8 bytes per session (default 256 KiB). */
   maxBufferBytes?: number;
+  /** Idle ms after interactive prompt output before surfacing `waiting_input` (default 1500ms; 0 disables). */
+  promptIdleTimeoutMs?: number;
+  /** Number of tail lines captured into redacted attention snippets (default 20). */
+  snippetLines?: number;
+  /** Max redacted snippet length in chars (default 1024). */
+  maxSnippetChars?: number;
+  /** Optional listener invoked whenever a built-in PTY session changes attention/lifecycle state. */
+  onStatusChange?: (event: InteractivePtyStatusChangeEvent) => void;
 }
 
 interface ManagedPtySession {
@@ -439,6 +669,17 @@ interface ManagedPtySession {
   closePromise: Promise<void>;
   exitedAt: number | null;
   evictTimer: NodeJS.Timeout | null;
+  oscParser: Osc7501StreamParser;
+  attentionState: TerminalAgentState;
+  attentionSource: "lifecycle" | "osc7501" | "prompt_idle";
+  rawState?: string;
+  agent?: string;
+  turn: number;
+  snippet?: string;
+  fingerprint?: string;
+  promptIdleTimer: NodeJS.Timeout | null;
+  lastEmittedKey: string;
+  removedEmitted: boolean;
 }
 
 export function getDefaultPtyShell(platform: NodeJS.Platform = process.platform): string[] {
@@ -487,17 +728,186 @@ function buildSanitizedPtyEnv(extraEnv?: Record<string, string | undefined>): No
  */
 export class InteractivePtyManager {
   private readonly sessions = new Map<string, ManagedPtySession>();
+  private readonly statusListeners = new Set<(event: InteractivePtyStatusChangeEvent) => void>();
   private readonly maxExitedSessions: number;
   private readonly exitedSessionTtlMs: number;
   private readonly maxBufferBytes: number;
+  private readonly promptIdleTimeoutMs: number;
+  private readonly snippetLines: number;
+  private readonly maxSnippetChars: number;
 
   constructor(opts: InteractivePtyManagerOptions = {}) {
     this.maxExitedSessions = Math.max(0, Math.trunc(opts.maxExitedSessions ?? DEFAULT_MAX_EXITED_SESSIONS));
     this.exitedSessionTtlMs = Math.max(0, Math.trunc(opts.exitedSessionTtlMs ?? DEFAULT_EXITED_SESSION_TTL_MS));
     this.maxBufferBytes = Math.max(1024, Math.trunc(opts.maxBufferBytes ?? MAX_PTY_BUFFER_BYTES));
+    this.promptIdleTimeoutMs = Math.max(
+      0,
+      Math.trunc(opts.promptIdleTimeoutMs ?? DEFAULT_BUILTIN_PTY_PROMPT_IDLE_MS),
+    );
+    this.snippetLines = Math.max(
+      1,
+      Math.min(200, Math.trunc(opts.snippetLines ?? DEFAULT_HERDR_SNIPPET_LINES)),
+    );
+    this.maxSnippetChars = Math.max(
+      64,
+      Math.min(1024, Math.trunc(opts.maxSnippetChars ?? DEFAULT_HERDR_MAX_SNIPPET_CHARS)),
+    );
+    if (opts.onStatusChange) {
+      this.statusListeners.add(opts.onStatusChange);
+    }
+  }
+
+  public onStatusChange(listener: (event: InteractivePtyStatusChangeEvent) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private resolveSessionName(nameOrAddress: string): string {
+    if (this.sessions.has(nameOrAddress)) return nameOrAddress;
+    if (nameOrAddress.startsWith("builtin://")) {
+      const stripped = nameOrAddress.slice("builtin://".length);
+      if (this.sessions.has(stripped)) return stripped;
+    }
+    return nameOrAddress;
+  }
+
+  private clearPromptIdleTimer(sess: ManagedPtySession): void {
+    if (sess.promptIdleTimer) {
+      clearTimeout(sess.promptIdleTimer);
+      sess.promptIdleTimer = null;
+    }
+  }
+
+  private readSessionTail(sess: ManagedPtySession, lines = this.snippetLines): string {
+    const history = sess.ringBuffer.toString();
+    const allLines = history.replace(/\r\n/g, "\n").split("\n");
+    const cap = Math.max(1, Math.min(2000, Math.trunc(lines)));
+    return allLines.slice(-cap).join("\n");
+  }
+
+  private buildStatusEntry(sess: ManagedPtySession): TerminalStatusEntry {
+    return {
+      address: sess.info.address,
+      name: sess.info.name,
+      ...(sess.agent ? { agent: sess.agent } : {}),
+      state: sess.attentionState,
+      ...(sess.rawState ? { rawState: sess.rawState } : {}),
+      status: sess.info.status,
+      turn: sess.turn,
+      cwd: sess.info.cwd,
+      ...(sess.snippet !== undefined ? { snippet: sess.snippet } : {}),
+      ...(sess.fingerprint !== undefined ? { fingerprint: sess.fingerprint } : {}),
+    };
+  }
+
+  private syncSessionAttentionMetadata(
+    sess: ManagedPtySession,
+    opts?: { messageHint?: string; fallbackSnippet?: string },
+  ): void {
+    sess.info.state = sess.attentionState;
+    sess.info.agent = sess.agent;
+    sess.info.turn = sess.turn;
+
+    if (isAttentionTerminalState(sess.attentionState)) {
+      const tailRaw = this.readSessionTail(sess, this.snippetLines);
+      const rawCandidate =
+        opts?.messageHint && !tailRaw.includes(opts.messageHint)
+          ? tailRaw.trim()
+            ? `${tailRaw}\n${opts.messageHint}`
+            : opts.messageHint
+          : tailRaw.trim()
+            ? tailRaw
+            : (opts?.fallbackSnippet ?? "");
+      const redacted = redactTerminalSnippet(rawCandidate, this.maxSnippetChars);
+      sess.snippet = redacted.length > 0 ? redacted : undefined;
+      sess.fingerprint = computeTerminalAttentionFingerprint({
+        state: sess.attentionState,
+        turn: sess.turn,
+        snippet: sess.snippet ?? null,
+      });
+    } else {
+      sess.snippet = undefined;
+      sess.fingerprint = undefined;
+    }
+  }
+
+  private notifyStatusListeners(event: InteractivePtyStatusChangeEvent): void {
+    for (const listener of this.statusListeners) {
+      try {
+        listener(event);
+      } catch {
+        // never break PTY runtime due to status listener failure
+      }
+    }
+  }
+
+  private emitStatusIfChanged(sess: ManagedPtySession): void {
+    const entry = this.buildStatusEntry(sess);
+    const key = JSON.stringify([
+      entry.address,
+      entry.name ?? "",
+      entry.agent ?? "",
+      entry.state,
+      entry.turn ?? 0,
+      entry.snippet ?? "",
+      entry.fingerprint ?? "",
+    ]);
+    if (key === sess.lastEmittedKey) return;
+    sess.lastEmittedKey = key;
+    this.notifyStatusListeners({ kind: "upsert", entry });
+  }
+
+  private emitRemovedOnce(sess: ManagedPtySession): void {
+    if (sess.removedEmitted) return;
+    sess.removedEmitted = true;
+    const entry: TerminalStatusEntry = {
+      address: sess.info.address,
+      name: sess.info.name,
+      ...(sess.agent ? { agent: sess.agent } : {}),
+      state: "exited",
+      rawState: "closed",
+      status: "exited",
+      turn: sess.turn,
+      cwd: sess.info.cwd,
+    };
+    this.notifyStatusListeners({ kind: "remove", entry });
+  }
+
+  private schedulePromptIdleCheck(sess: ManagedPtySession): void {
+    this.clearPromptIdleTimer(sess);
+    if (
+      this.promptIdleTimeoutMs <= 0 ||
+      sess.info.status !== "running" ||
+      sess.attentionSource === "osc7501"
+    ) {
+      return;
+    }
+    sess.promptIdleTimer = setTimeout(() => {
+      sess.promptIdleTimer = null;
+      if (sess.info.status !== "running" || sess.attentionSource === "osc7501") return;
+      const tail = this.readSessionTail(sess, this.snippetLines);
+      if (!detectPromptIdleAttention(tail)) return;
+      if (sess.attentionState !== "waiting_input" || sess.attentionSource !== "prompt_idle") {
+        sess.turn += 1;
+      }
+      sess.attentionState = "waiting_input";
+      sess.attentionSource = "prompt_idle";
+      sess.rawState = "prompt_idle";
+      this.syncSessionAttentionMetadata(sess);
+      this.emitStatusIfChanged(sess);
+    }, this.promptIdleTimeoutMs);
+    sess.promptIdleTimer.unref?.();
+  }
+
+  public getTerminalStatusEntries(): TerminalStatusEntry[] {
+    this.pruneExitedSessions();
+    return [...this.sessions.values()].map((s) => this.buildStatusEntry(s));
   }
 
   private evictManagedSession(name: string, sess: ManagedPtySession): void {
+    this.clearPromptIdleTimer(sess);
     if (sess.evictTimer) {
       clearTimeout(sess.evictTimer);
       sess.evictTimer = null;
@@ -505,6 +915,7 @@ export class InteractivePtyManager {
     if (this.sessions.get(name) === sess) {
       this.sessions.delete(name);
     }
+    this.emitRemovedOnce(sess);
     sess.ringBuffer.clear();
     sess.subscribers.clear();
   }
@@ -540,12 +951,12 @@ export class InteractivePtyManager {
 
   public has(name: string): boolean {
     this.pruneExitedSessions();
-    return this.sessions.has(name);
+    return this.sessions.has(this.resolveSessionName(name));
   }
 
   public get(name: string): InteractivePtyInfo | null {
     this.pruneExitedSessions();
-    const sess = this.sessions.get(name);
+    const sess = this.sessions.get(this.resolveSessionName(name));
     return sess ? { ...sess.info } : null;
   }
 
@@ -617,6 +1028,8 @@ export class InteractivePtyManager {
       isRealPty,
       cols,
       rows,
+      state: "running",
+      turn: 0,
     };
 
     let resolveClosed!: () => void;
@@ -633,6 +1046,14 @@ export class InteractivePtyManager {
       closePromise,
       exitedAt: null,
       evictTimer: null,
+      oscParser: new Osc7501StreamParser(),
+      attentionState: "running",
+      attentionSource: "lifecycle",
+      rawState: "running",
+      turn: 0,
+      promptIdleTimer: null,
+      lastEmittedKey: "",
+      removedEmitted: false,
     };
 
     const stdoutDecoder = new StringDecoder("utf8");
@@ -646,6 +1067,48 @@ export class InteractivePtyManager {
           sub.onData(text);
         } catch {
           // ignore subscriber errors
+        }
+      }
+
+      const oscEvents = managed.oscParser.feed(text);
+      if (oscEvents.length > 0) {
+        this.clearPromptIdleTimer(managed);
+        let lastMessageHint: string | undefined;
+        for (const ev of oscEvents) {
+          if (ev.agent) {
+            managed.agent = ev.agent;
+          }
+          if (ev.turn !== undefined) {
+            managed.turn = ev.turn;
+          } else if (
+            isAttentionTerminalState(ev.state) &&
+            (managed.attentionState !== ev.state || managed.attentionSource !== "osc7501")
+          ) {
+            managed.turn += 1;
+          }
+          managed.attentionState = ev.state;
+          managed.attentionSource = "osc7501";
+          managed.rawState = ev.rawState;
+          if (ev.message) {
+            lastMessageHint = ev.message;
+          }
+        }
+        this.syncSessionAttentionMetadata(managed, { messageHint: lastMessageHint });
+        this.emitStatusIfChanged(managed);
+      } else if (managed.info.status === "running") {
+        if (
+          managed.attentionSource === "prompt_idle" &&
+          isAttentionTerminalState(managed.attentionState) &&
+          stripAnsiAndControlChars(text).trim().length > 0
+        ) {
+          managed.attentionState = "running";
+          managed.attentionSource = "lifecycle";
+          managed.rawState = "running";
+          this.syncSessionAttentionMetadata(managed);
+          this.emitStatusIfChanged(managed);
+        }
+        if (managed.attentionSource !== "osc7501") {
+          this.schedulePromptIdleCheck(managed);
         }
       }
     };
@@ -663,6 +1126,7 @@ export class InteractivePtyManager {
     });
 
     child.once("close", (code) => {
+      this.clearPromptIdleTimer(managed);
       const trailingStdout = stdoutDecoder.end();
       if (trailingStdout) appendDecodedText(trailingStdout);
       const trailingStderr = stderrDecoder.end();
@@ -671,6 +1135,24 @@ export class InteractivePtyManager {
       managed.info.status = "exited";
       managed.info.exitCode = code;
       managed.exitedAt = Date.now();
+
+      if (typeof code === "number" && code !== 0) {
+        managed.turn += 1;
+        managed.attentionState = "errored";
+        managed.attentionSource = "lifecycle";
+        managed.rawState = `exit_${code}`;
+        this.syncSessionAttentionMetadata(managed, {
+          fallbackSnippet: `Process exited with code ${code}`,
+        });
+        this.emitStatusIfChanged(managed);
+      } else {
+        managed.attentionState = "exited";
+        managed.attentionSource = "lifecycle";
+        managed.rawState = "exited";
+        this.syncSessionAttentionMetadata(managed);
+        this.emitStatusIfChanged(managed);
+      }
+
       for (const sub of managed.subscribers) {
         try {
           sub.onExit?.(code);
@@ -696,11 +1178,12 @@ export class InteractivePtyManager {
     });
 
     this.sessions.set(name, managed);
+    this.emitStatusIfChanged(managed);
     return { ...info };
   }
 
   public getHistory(name: string): string {
-    const sess = this.sessions.get(name);
+    const sess = this.sessions.get(this.resolveSessionName(name));
     if (!sess) throw new Error(`Unknown PTY terminal: ${name}`);
     return sess.ringBuffer.toString();
   }
@@ -713,10 +1196,18 @@ export class InteractivePtyManager {
   }
 
   public writeRaw(name: string, data: string): void {
-    const sess = this.sessions.get(name);
+    const sess = this.sessions.get(this.resolveSessionName(name));
     if (!sess) throw new Error(`Unknown PTY terminal: ${name}`);
     if (sess.info.status !== "running" || !sess.child.stdin || sess.child.stdin.destroyed) {
       throw new Error(`PTY terminal "${name}" is no longer running`);
+    }
+    this.clearPromptIdleTimer(sess);
+    if (isAttentionTerminalState(sess.attentionState)) {
+      sess.attentionState = "running";
+      sess.attentionSource = "lifecycle";
+      sess.rawState = "resumed";
+      this.syncSessionAttentionMetadata(sess);
+      this.emitStatusIfChanged(sess);
     }
     const payload =
       !sess.info.isRealPty && process.platform === "win32"
@@ -728,14 +1219,14 @@ export class InteractivePtyManager {
   }
 
   public write(name: string, text: string, enter = true): void {
-    const sess = this.sessions.get(name);
+    const sess = this.sessions.get(this.resolveSessionName(name));
     if (!sess) throw new Error(`Unknown PTY terminal: ${name}`);
     const eol = enter ? (sess.info.isRealPty ? "\r" : process.platform === "win32" ? "\r\n" : "\n") : "";
-    this.writeRaw(name, `${text}${eol}`);
+    this.writeRaw(sess.info.name, `${text}${eol}`);
   }
 
   public resize(name: string, cols: number, rows: number): void {
-    const sess = this.sessions.get(name);
+    const sess = this.sessions.get(this.resolveSessionName(name));
     if (!sess) return;
     const safeCols = Math.max(10, Math.min(500, Math.trunc(cols)));
     const safeRows = Math.max(5, Math.min(200, Math.trunc(rows)));
@@ -751,7 +1242,7 @@ export class InteractivePtyManager {
   }
 
   public subscribe(name: string, sub: InteractivePtySubscriber): () => void {
-    const sess = this.sessions.get(name);
+    const sess = this.sessions.get(this.resolveSessionName(name));
     if (!sess) throw new Error(`Unknown PTY terminal: ${name}`);
     sess.subscribers.add(sub);
     return () => {
@@ -760,13 +1251,16 @@ export class InteractivePtyManager {
   }
 
   public async kill(name: string): Promise<void> {
-    const sess = this.sessions.get(name);
+    const resolved = this.resolveSessionName(name);
+    const sess = this.sessions.get(resolved);
     if (!sess) return;
+    this.clearPromptIdleTimer(sess);
     if (sess.evictTimer) {
       clearTimeout(sess.evictTimer);
       sess.evictTimer = null;
     }
-    this.sessions.delete(name);
+    this.sessions.delete(resolved);
+    this.emitRemovedOnce(sess);
     try {
       sess.child.stdin?.end();
     } catch {

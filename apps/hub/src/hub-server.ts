@@ -64,6 +64,7 @@ import type {
   ControlAuthResult,
   EnrichedSkillDraft,
   FederationDelegateResult,
+  FederationLivenessReconcileSummary,
   HubContext,
   HubFederationPeerRuntimeConfig,
   HubLifecycleLauncher,
@@ -108,6 +109,8 @@ import { DecisionService } from "./services/decision-service.js";
 import { DelegationService } from "./services/delegation.js";
 import { HubFailoverService } from "./services/failover-service.js";
 import {
+  DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
+  DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
   extractFirstSafePullRequestUrl,
   FederationCallbackDeliveryError,
   FederationService,
@@ -177,6 +180,8 @@ export {
   buildMobilePushDeepLink,
   classifyDesktopCuaError,
   compareSemver,
+  DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS,
+  DEFAULT_FEDERATION_STALE_THRESHOLD_MS,
   DEFAULT_INTERACTIVE_PROFILE_LOCK_TTL_MS,
   DESKTOP_CUA_ERROR_HTTP_STATUS,
   DESKTOP_CUA_SCREENSHOT_ARTIFACT_TTL_MS,
@@ -213,6 +218,7 @@ export {
   type EnrichedBrowserTakeover,
   type EnrichedSkillDraft,
   type FederationDelegateResult,
+  type FederationLivenessReconcileSummary,
   type GuardEvaluationResult,
   type GuardHookHandlerContext,
   type HubAnomalyScanResponse,
@@ -829,6 +835,8 @@ export class HubServer {
       peerCredentials: opts.federationPeerCredentials,
       fetchImpl: opts.federationFetch,
       progressCallbackIntervalMs: opts.federationProgressCallbackIntervalMs,
+      livenessIntervalMs: opts.federationLivenessIntervalMs,
+      staleThresholdMs: opts.federationStaleThresholdMs,
     });
     services.workstream = new WorkstreamService(this.ctx);
     services.browser = new BrowserService(this.ctx);
@@ -1279,6 +1287,7 @@ export class HubServer {
 
     this.startedAt = Date.now();
     this.ctx.services.lifecycle.startStartupReconcileTimer();
+    this.ctx.services.federation.startLivenessReconciler();
 
     return {
       host: this.host,
@@ -1307,8 +1316,9 @@ export class HubServer {
       this.dbMaintenanceTimer = null;
     }
     this.ctx.services.lifecycle.stopTimers();
+    this.ctx.services.federation.stopLivenessReconciler();
     this.cron.stop();
-    this.outbox.stop();
+    void this.outbox.stop();
     this.unsubscribeHookBus();
     this.unsubscribeSessionHooks();
     this.unsubscribeBus();
@@ -1355,6 +1365,7 @@ export class HubServer {
       await new Promise<void>((r) => this.server!.close(() => r()));
       this.server = null;
     }
+    await this.outbox.waitForIdle(1_000);
     this.coreDb.close();
     for (const dir of this.ephemeralTempDirs.splice(0)) {
       try {
@@ -1440,6 +1451,13 @@ export class HubServer {
 
   public reconcileAndConsumePendingLifecycleReports() {
     return this.ctx.services.lifecycle.reconcileAndConsumePendingLifecycleReports();
+  }
+
+  public reconcileStaleExternalDelegations(opts?: {
+    staleThresholdMs?: number;
+    now?: number;
+  }): Promise<FederationLivenessReconcileSummary> {
+    return this.ctx.services.federation.reconcileStaleExternalDelegations(opts);
   }
 
   public getUpdateCacheSize(): number {

@@ -265,6 +265,10 @@ export interface HubServerOptions {
   federationFetch?: typeof fetch;
   /** Optional throttle interval (ms) for target-Hub running progress callbacks. Default 15_000ms. */
   federationProgressCallbackIntervalMs?: number;
+  /** Optional interval (ms) for periodic stale external delegation liveness sweeps. Default 60_000ms (0 disables). */
+  federationLivenessIntervalMs?: number;
+  /** Optional inactivity threshold (ms) before probing a `running` external delegation on its Peer Hub. Default 10 minutes. */
+  federationStaleThresholdMs?: number;
   /** Optional profile logs directory for reading detached runner status JSON files (`lifecycle-<id>.status.json`). */
   profileLogsDir?: string;
   /** Override reported Hub version (defaults to HUB_VERSION; useful for deterministic lifecycle tests). */
@@ -707,6 +711,14 @@ export interface FederationDelegateResult {
   delegation: ExternalDelegationRecord;
 }
 
+export interface FederationLivenessReconcileSummary {
+  checked: number;
+  reconciledIds: string[];
+  wokeParentSessionIds: string[];
+  skippedActiveIds: string[];
+  failedProbeIds: string[];
+}
+
 export interface FederationServiceFacade {
   readonly progressCallbackIntervalMs: number;
   listSanitizedPeers(): FederationPeerSummary[];
@@ -718,6 +730,15 @@ export interface FederationServiceFacade {
   deliverCompletionCallback(
     payload: import("@nous/core-engine").FederationNotifyCallbackOutboxPayload,
   ): Promise<void>;
+  cancelRemoteDelegation(
+    payload: import("@nous/core-engine").FederationCancelRemoteOutboxPayload,
+  ): Promise<void>;
+  reconcileStaleExternalDelegations(opts?: {
+    staleThresholdMs?: number;
+    now?: number;
+  }): Promise<FederationLivenessReconcileSummary>;
+  startLivenessReconciler(): void;
+  stopLivenessReconciler(): void;
 }
 
 export interface ControlAuthHeaders {

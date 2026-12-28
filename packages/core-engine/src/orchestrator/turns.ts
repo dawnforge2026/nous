@@ -1487,6 +1487,34 @@ export class TurnService {
     return { accepted: true };
   }
 
+  private hasApprovalEventInTx(
+    sessionId: string,
+    approvalId: string,
+  ): { hasReq: boolean; hasRes: boolean } {
+    const rows = this.ctx.coreDb.db
+      .prepare(
+        `SELECT kind, payload_json FROM session_events
+         WHERE session_id = ? AND kind IN ('approval_req', 'approval_res')
+         ORDER BY seq DESC`,
+      )
+      .all(sessionId) as Array<{ kind: string; payload_json: string }>;
+    let hasReq = false;
+    let hasRes = false;
+    for (const row of rows) {
+      try {
+        const p = JSON.parse(row.payload_json) as { approvalId?: unknown };
+        if (p.approvalId === approvalId) {
+          if (row.kind === "approval_req") hasReq = true;
+          else if (row.kind === "approval_res") hasRes = true;
+          if (hasReq && hasRes) break;
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return { hasReq, hasRes };
+  }
+
   public recordApprovalRequest(req: ApprovalRequest): boolean {
     const sess = this.deps.getSession(req.sessionId);
     if (!sess || req.generation < sess.generation || sess.status === "closed" || sess.rolledOverTo !== null) {
@@ -1494,12 +1522,28 @@ export class TurnService {
     }
     const now = Date.now();
     let published: DurableEventBroadcast | null = null;
+    let recorded = false;
     this.ctx.coreDb.transaction(() => {
+      const locked = this.deps.getSession(req.sessionId);
+      if (
+        !locked ||
+        req.generation < locked.generation ||
+        locked.status === "closed" ||
+        locked.rolledOverTo !== null
+      ) {
+        return;
+      }
+      // Strict idempotency by approvalId: never duplicate approval_req events, UI alerts,
+      // or IM/push cards on reconnect replay, and never reopen already-resolved approvals.
+      const existing = this.hasApprovalEventInTx(locked.id, req.approvalId);
+      if (existing.hasReq || existing.hasRes) {
+        return;
+      }
       this.ctx.coreDb.db
         .prepare(
           "UPDATE sessions SET status = 'awaiting_approval', updated_at = ? WHERE id = ? AND status != 'closed' AND rolled_over_to IS NULL",
         )
-        .run(now, sess.id);
+        .run(now, locked.id);
       this.ctx.coreDb.db
         .prepare("UPDATE jobs SET state = 'waiting_approval', last_activity_at = ? WHERE run_id = ?")
         .run(now, req.runId);
@@ -1517,16 +1561,17 @@ export class TurnService {
         )
         .run(req.approvalId, sess.id, req.runId, req.generation, JSON.stringify(req), now);
       published = this.ctx.appendEventInTx(
-        sess.id,
-        sess.turnCount,
+        locked.id,
+        locked.turnCount,
         req.generation,
         "approval_req",
         req,
         now,
       );
+      recorded = true;
     });
     if (published) this.ctx.eventBus.emitDurable(published);
-    return true;
+    return recorded;
   }
 
   private findApprovalRequestPayloadInTx(
