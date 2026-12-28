@@ -890,6 +890,9 @@ export interface FederationServiceFacade {
   cancelRemoteDelegation(
     payload: import("@nous/core-engine").FederationCancelRemoteOutboxPayload,
   ): Promise<void>;
+  enqueueTerminalCallbackForReconciledRun(
+    retired: import("@nous/core-engine").RetiredRunSummary,
+  ): string[];
   reconcileStaleExternalDelegations(opts?: {
     staleThresholdMs?: number;
     now?: number;

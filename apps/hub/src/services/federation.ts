@@ -9,6 +9,7 @@ import {
   type FederationCancelRemoteOutboxPayload,
   type FederationNotifyCallbackOutboxPayload,
   type OutboxRetryableError,
+  type RetiredRunSummary,
 } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
@@ -1064,6 +1065,55 @@ export class FederationService implements FederationServiceFacade {
         maxAttempts: failFast ? 1 : 3,
       },
     );
+  }
+
+  /**
+   * Immediately enqueues & drains a terminal `"failed"` federation completion callback
+   * when node reconnect reconciliation retires a missing run to `interrupted_unknown`
+   * (`node_reconcile_missing`), unless the session has a pending async continuation
+   * or is no longer in `interrupted_unknown`.
+   */
+  public enqueueTerminalCallbackForReconciledRun(retired: RetiredRunSummary): string[] {
+    try {
+      const active = this.ctx.orchestrator.listSessionCompletionCallbacks(retired.sessionId, {
+        activeOnly: true,
+      });
+      if (active.length === 0) return [];
+
+      const sess = this.ctx.orchestrator.getSession(retired.sessionId);
+      if (!sess || sess.status !== "interrupted_unknown") return [];
+      if (this.ctx.orchestrator.isSessionBusy(retired.sessionId)) return [];
+      if (this.ctx.orchestrator.hasUnconsumedLifecycleReportForSession(retired.sessionId)) {
+        return [];
+      }
+      const continuation = this.ctx.orchestrator.hasPendingAsyncContinuation(retired.sessionId);
+      if (continuation.waiting) return [];
+
+      let branchName = sess.branchName?.trim() || undefined;
+      if (!branchName) {
+        const worktrees = this.ctx.orchestrator.listSessionWorktrees(retired.sessionId);
+        const primary =
+          worktrees.find((w) => w.isPrimary && w.branchName?.trim()) ??
+          worktrees.find((w) => w.branchName?.trim());
+        branchName = primary?.branchName?.trim() || undefined;
+      }
+
+      const enqueued = this.ctx.orchestrator.enqueueFederationTerminalCallbacksForSession({
+        sessionId: retired.sessionId,
+        generation: retired.generation,
+        status: "failed",
+        stepCount: sess.stepCount,
+        summary:
+          "Remote run interrupted during node reconnect reconciliation (interrupted_unknown: node_reconcile_missing)",
+        ...(branchName ? { branchName } : {}),
+      });
+      if (enqueued.length > 0) {
+        void this.ctx.outbox.drainLane("channel");
+      }
+      return enqueued;
+    } catch {
+      return [];
+    }
   }
 
   public startLivenessReconciler(): void {

@@ -43,6 +43,7 @@ export interface AgentAnomalyScanResult {
   detectedCount: number;
   created: AgentAnomaly[];
   updated: AgentAnomaly[];
+  escalatedToCritical: AgentAnomaly[];
   autoResolved: AgentAnomaly[];
   anomalies: AgentAnomaly[];
   summary: AgentAnomalySummary;
@@ -225,7 +226,24 @@ export class AgentAnomalyEngine {
       lastSeenAt: Number(row.last_seen_at),
       resolvedAt:
         row.resolved_at !== null && row.resolved_at !== undefined ? Number(row.resolved_at) : null,
+      alertedAt:
+        row.alerted_at !== null && row.alerted_at !== undefined ? Number(row.alerted_at) : null,
     };
+  }
+
+  /**
+   * Atomically claims durable alert dispatch for an open critical anomaly so each
+   * anomaly triggers at most one critical alert across scans and Hub restarts.
+   */
+  public claimAgentAnomalyAlert(id: string, now = Date.now()): boolean {
+    const info = this.ctx.coreDb.db
+      .prepare(
+        `UPDATE agent_anomalies
+         SET alerted_at = ?
+         WHERE id = ? AND status = 'open' AND severity = 'critical' AND alerted_at IS NULL`,
+      )
+      .run(now, id);
+    return Number(info.changes) > 0;
   }
 
   public getAgentAnomaly(id: string): AgentAnomaly | null {
@@ -601,6 +619,7 @@ export class AgentAnomalyEngine {
     // 2. Deduplicated Upsert + Auto-Resolve transient wait/stall anomalies in one WAL transaction
     const created: AgentAnomaly[] = [];
     const updated: AgentAnomaly[] = [];
+    const escalatedToCritical: AgentAnomaly[] = [];
     const autoResolved: AgentAnomaly[] = [];
 
     this.ctx.coreDb.transaction(() => {
@@ -639,7 +658,12 @@ export class AgentAnomalyEngine {
               prev.id,
             );
           const refreshed = this.getAgentAnomaly(prev.id);
-          if (refreshed) updated.push(refreshed);
+          if (refreshed) {
+            updated.push(refreshed);
+            if (prev.severity !== "critical" && mergedSeverity === "critical") {
+              escalatedToCritical.push(refreshed);
+            }
+          }
           continue;
         }
 
@@ -746,6 +770,7 @@ export class AgentAnomalyEngine {
       detectedCount: candidates.length,
       created,
       updated,
+      escalatedToCritical,
       autoResolved,
       anomalies,
       summary,
