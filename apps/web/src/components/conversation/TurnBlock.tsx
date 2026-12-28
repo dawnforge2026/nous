@@ -1,6 +1,8 @@
 import { memo, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
+  BellOff,
   BookmarkPlus,
   Brain,
   Check,
@@ -52,6 +54,7 @@ import {
   formatPolicyRejectionLabel,
   getSessionStatusMeta,
   groupSubagentToolSteps,
+  isNoticeOnlyTurn,
   parseChannelMessage,
   parseChildReport,
   type CheckpointSummary,
@@ -388,6 +391,7 @@ export interface ConversationTurnBlockProps {
   liveDecisionById: Map<string, DecisionRequestRecord>;
   resolveBotIdForChildReport: (rep: GroupedChildReport) => string | undefined;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
+  onOpenSession?: (sessionId: string) => void;
   onOpenFile: (filePath: string) => void;
   linkContext?: ActiveLinkContext;
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
@@ -452,6 +456,7 @@ export function areConversationTurnBlockPropsEqual(
     prev.onRollbackOnlyTurn !== next.onRollbackOnlyTurn ||
     prev.resolveBotIdForChildReport !== next.resolveBotIdForChildReport ||
     prev.onOpenInspector !== next.onOpenInspector ||
+    prev.onOpenSession !== next.onOpenSession ||
     prev.onOpenFile !== next.onOpenFile ||
     prev.onOpenBrowserTakeover !== next.onOpenBrowserTakeover ||
     prev.onCopyText !== next.onCopyText ||
@@ -558,6 +563,7 @@ function ConversationTurnBlockInner({
   liveDecisionById,
   resolveBotIdForChildReport,
   onOpenInspector,
+  onOpenSession,
   onOpenFile,
   linkContext,
   onOpenBrowserTakeover,
@@ -707,10 +713,11 @@ function ConversationTurnBlockInner({
   );
 
   const copyPrefix = `${segmentSessionId}_`;
+  const noticeOnly = isNoticeOnlyTurn(turn);
 
   return (
     <div
-      data-turn-index={isCurrentSegment ? turn.turnIndex : undefined}
+      data-turn-index={isCurrentSegment && !noticeOnly ? turn.turnIndex : undefined}
       data-rollback-preview={rollbackPreviewState}
       data-outline-flash={isOutlineFlashed ? "true" : undefined}
       className={isOutlineFlashed ? "nous-turn-outline-flash" : undefined}
@@ -2072,6 +2079,149 @@ function ConversationTurnBlockInner({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Read-Only Cross-Session / External Wakeup Cancelled Notices (Zero Turn Overhead) */}
+      {(turn.wakeupNotices?.length ?? 0) > 0 && (
+        <div
+          data-testid="wakeup-cancelled-notice-list"
+          style={{ display: "flex", flexDirection: "column", gap: 6 }}
+        >
+          {turn.wakeupNotices!.map((notice) => {
+            const sourceLabel =
+              notice.cancelledBySessionTitle?.trim() ||
+              (notice.cancelledBySessionId
+                ? `${notice.cancelledBySessionId.slice(0, 14)}${notice.cancelledBySessionId.length > 14 ? "…" : ""}`
+                : null);
+            const showWakeupIdBadge =
+              Boolean(notice.wakeupId) && notice.wakeupId !== notice.wakeupName;
+            return (
+              <div
+                key={notice.eventId}
+                data-testid="wakeup-cancelled-notice"
+                data-wakeup-id={notice.wakeupId}
+                role="note"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  padding: "8px 12px",
+                  borderRadius: 10,
+                  border: "1px dashed var(--border-subtle)",
+                  background: "var(--bg-subtle)",
+                  color: "var(--text-muted)",
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <BellOff
+                    size={13}
+                    style={{ flexShrink: 0, color: "var(--text-muted)" }}
+                  />
+                  <span style={{ fontWeight: 600, color: "var(--text-secondary)" }}>
+                    定时唤醒已取消
+                  </span>
+                  <span
+                    style={{
+                      color: "var(--text-primary)",
+                      fontWeight: 500,
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {notice.wakeupName}
+                  </span>
+                  {showWakeupIdBadge && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--border-hairline)",
+                        color: "var(--text-faint)",
+                      }}
+                    >
+                      {notice.wakeupId}
+                    </span>
+                  )}
+                  <span style={{ color: "var(--text-faint)" }}>·</span>
+                  {notice.cancelledBySessionId ? (
+                    onOpenSession ? (
+                      <button
+                        type="button"
+                        data-testid="wakeup-cancelled-source-session"
+                        className="ui-btn ui-btn-ghost ui-btn-xs"
+                        style={{
+                          height: 20,
+                          padding: "0 6px",
+                          fontSize: 11.5,
+                          color: "var(--text-secondary)",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 3,
+                        }}
+                        onClick={() => onOpenSession(notice.cancelledBySessionId!)}
+                        title={`跳转到取消来源会话 (${notice.cancelledBySessionId})`}
+                      >
+                        <span>由 {sourceLabel} 取消</span>
+                        <ArrowUpRight size={11} />
+                      </button>
+                    ) : (
+                      <span
+                        data-testid="wakeup-cancelled-source-session"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        由 {sourceLabel} 取消
+                      </span>
+                    )
+                  ) : (
+                    <span
+                      data-testid="wakeup-cancelled-source-session"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      由外部操作取消
+                    </span>
+                  )}
+                  {notice.cancelledAt > 0 && (
+                    <span
+                      className="mono"
+                      style={{
+                        marginLeft: "auto",
+                        fontSize: 11,
+                        color: "var(--text-faint)",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                    >
+                      {formatClockTime(notice.cancelledAt)}
+                    </span>
+                  )}
+                </div>
+                {notice.reason && (
+                  <div
+                    data-testid="wakeup-cancelled-reason"
+                    style={{
+                      paddingLeft: 19,
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    原因：{notice.reason}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>

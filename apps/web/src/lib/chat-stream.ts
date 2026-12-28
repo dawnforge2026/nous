@@ -840,6 +840,17 @@ export interface ConversationTurn {
   cancelled?: boolean;
   checkpoint?: CheckpointSummary;
   usage?: TurnUsageSummary;
+  wakeupNotices?: TurnWakeupCancelledNotice[];
+}
+
+export interface TurnWakeupCancelledNotice {
+  eventId: string;
+  wakeupId: string;
+  wakeupName: string;
+  cancelledAt: number;
+  cancelledBySessionId?: string | null;
+  cancelledBySessionTitle?: string | null;
+  reason?: string | null;
 }
 
 /**
@@ -2195,6 +2206,30 @@ function settleTurnAsFailed(turn: ConversationTurn): void {
   }
 }
 
+export function isNoticeOnlyTurn(turn: ConversationTurn): boolean {
+  const hasNotices = (turn.wakeupNotices?.length ?? 0) > 0;
+  if (!hasNotices) return false;
+  return !Boolean(
+    turn.userEvent ||
+      turn.childReports.length > 0 ||
+      turn.steers.length > 0 ||
+      turn.tools.length > 0 ||
+      (turn.narrationSegments?.length ?? 0) > 0 ||
+      (turn.subagents?.length ?? 0) > 0 ||
+      (turn.failovers?.length ?? 0) > 0 ||
+      (turn.acpExtensions?.length ?? 0) > 0 ||
+      turn.approvals.length > 0 ||
+      turn.takeovers.length > 0 ||
+      turn.decisions.length > 0 ||
+      turn.delegations.length > 0 ||
+      turn.thinkingText ||
+      turn.assistantFinal ||
+      turn.error ||
+      turn.cancelled ||
+      turn.checkpoint,
+  );
+}
+
 function isTurnNonEmpty(turn: ConversationTurn): boolean {
   return Boolean(
     turn.userEvent ||
@@ -2212,7 +2247,8 @@ function isTurnNonEmpty(turn: ConversationTurn): boolean {
       turn.thinkingText ||
       turn.assistantFinal ||
       turn.error ||
-      turn.checkpoint,
+      turn.checkpoint ||
+      (turn.wakeupNotices?.length ?? 0) > 0,
   );
 }
 
@@ -3242,6 +3278,41 @@ export function buildConversationTimeline(
           ...(p.data !== undefined ? { data: p.data } : {}),
           ...(p.truncated === true ? { truncated: true } : {}),
           createdAt: typeof p.timestamp === "number" ? p.timestamp : evt.createdAt,
+        });
+        break;
+      }
+      case "wakeup_cancelled": {
+        const wakeupId = typeof p.wakeupId === "string" ? p.wakeupId.trim() : "";
+        if (!wakeupId) break;
+        const wakeupName =
+          typeof p.wakeupName === "string" && p.wakeupName.trim()
+            ? p.wakeupName.trim()
+            : wakeupId;
+        const cancelledAt =
+          typeof p.cancelledAt === "number" && Number.isFinite(p.cancelledAt) && p.cancelledAt > 0
+            ? Math.trunc(p.cancelledAt)
+            : evt.createdAt;
+        const cancelledBySessionId =
+          typeof p.cancelledBySessionId === "string" && p.cancelledBySessionId.trim()
+            ? p.cancelledBySessionId.trim()
+            : null;
+        const cancelledBySessionTitle =
+          typeof p.cancelledBySessionTitle === "string" && p.cancelledBySessionTitle.trim()
+            ? p.cancelledBySessionTitle.trim()
+            : null;
+        const reason =
+          typeof p.reason === "string" && p.reason.trim()
+            ? p.reason.trim()
+            : null;
+        turn.wakeupNotices = turn.wakeupNotices ?? [];
+        turn.wakeupNotices.push({
+          eventId: evt.eventId,
+          wakeupId,
+          wakeupName,
+          cancelledAt,
+          cancelledBySessionId,
+          cancelledBySessionTitle,
+          reason,
         });
         break;
       }

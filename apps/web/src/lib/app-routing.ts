@@ -454,7 +454,8 @@ export function classifyDurableWsEvent(event: {
     kind === "child_report" ||
     kind === "turn_done" ||
     kind === "provider_failover" ||
-    kind === "acp_extension"
+    kind === "acp_extension" ||
+    kind === "wakeup_cancelled"
   ) {
     return {
       scopes: ["sessions"],

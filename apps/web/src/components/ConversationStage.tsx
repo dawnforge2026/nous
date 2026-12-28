@@ -220,7 +220,7 @@ function ConversationStageInner({
     liveStreamRate: stream.effectiveLiveStreamRate,
     copiedKey: actions.copiedKey, cancellingTakeoverId: actions.cancellingTakeoverId,
     busyDecisionId: actions.busyDecisionId, liveTakeoverStatusById, liveDecisionById,
-    resolveBotIdForChildReport, onOpenInspector, onOpenFile: handleOpenFile,
+    resolveBotIdForChildReport, onOpenInspector, onOpenSession, onOpenFile: handleOpenFile,
     linkContext: sessionLinkContext, onOpenBrowserTakeover, onCopyText: actions.handleCopyText,
     onSaveAsTemplate: handleSaveMessageAsTemplate,
     onQuickCapture: handleQuickCapture,
@@ -239,7 +239,7 @@ function ConversationStageInner({
     actions.handleCopyText, actions.handleQuickReply, actions.handleResolveApproval,
     actions.handleCancelTakeover, actions.handleAnswerDecision, actions.handleDismissDecision,
     actions.handleInlineRollback, actions.openForkModal, actions.handleRollbackAndResend,
-    liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector,
+    liveTakeoverStatusById, liveDecisionById, resolveBotIdForChildReport, onOpenInspector, onOpenSession,
     handleOpenFile, sessionLinkContext, onOpenBrowserTakeover, handleSaveMessageAsTemplate,
     handleQuickCapture,
   ]);

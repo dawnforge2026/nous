@@ -16,6 +16,7 @@ export * from "./migrations/v28-bounded-memory.js";
 export * from "./migrations/v29-anomaly-alerted-at.js";
 export * from "./migrations/v30-subagent-event-index.js";
 export * from "./migrations/v31-sidechat.js";
+export * from "./migrations/v32-wakeup-cancel-audit.js";
 export * from "./event-bus.js";
 export * from "./artifact-store.js";
 export * from "./continuity.js";

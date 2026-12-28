@@ -19,8 +19,9 @@ import { applyMigrationV28 } from "./migrations/v28-bounded-memory.js";
 import { applyMigrationV29 } from "./migrations/v29-anomaly-alerted-at.js";
 import { applyMigrationV30 } from "./migrations/v30-subagent-event-index.js";
 import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
+import { applyMigrationV32 } from "./migrations/v32-wakeup-cancel-audit.js";
 
-export const SCHEMA_VERSION = 31;
+export const SCHEMA_VERSION = 32;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -256,6 +257,9 @@ CREATE TABLE IF NOT EXISTS cron_jobs (
   run_at           INTEGER,
   auto_delete      INTEGER NOT NULL DEFAULT 0,
   fired_at         INTEGER,
+  cancelled_at     INTEGER,
+  cancelled_by_session_id TEXT,
+  cancel_reason    TEXT,
   kind             TEXT NOT NULL CHECK(kind IN ('turn', 'compaction', 'webhook_ping')),
   bot_id           TEXT,
   session_id       TEXT,
@@ -897,6 +901,8 @@ export class CoreDatabase {
     applyMigrationV30(this.db);
     // Idempotent v31 migration: edge_kind='sidechat' + sidechat_can_run & sidechat_closed columns
     applyMigrationV31(this.db);
+    // Idempotent v32 migration: cron_jobs cancellation audit columns (cancelled_at, cancelled_by_session_id, cancel_reason)
+    applyMigrationV32(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

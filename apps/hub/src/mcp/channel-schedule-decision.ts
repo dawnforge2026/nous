@@ -2,6 +2,7 @@ import { GuardrailError } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
   AskDecisionInputSchema,
+  CancelWakeupInputSchema,
   OutboundResponseSchema,
   ScheduleWakeupInputSchema,
   type DecisionRequestRecord,
@@ -348,6 +349,10 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
           enabled: j.enabled,
           firedAt: j.firedAt ? new Date(j.firedAt).toISOString() : null,
           firedAtMs: j.firedAt ?? null,
+          cancelledAt: j.cancelledAt ? new Date(j.cancelledAt).toISOString() : null,
+          cancelledAtMs: j.cancelledAt ?? null,
+          cancelledBySessionId: j.cancelledBySessionId ?? null,
+          cancelReason: j.cancelReason ?? null,
           mode: j.scheduleMode,
           createdAt: j.createdAt,
         })),
@@ -359,7 +364,7 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
     {
       name: "nous_schedule_cancel",
       description:
-        "Cancel a pending one-shot delayed wakeup by wakeupId (scoped to the caller's session or bot).",
+        "Cancel a pending one-shot delayed wakeup by wakeupId (scoped to the caller's session or bot). Pass a concise `reason` explaining why—especially when cancelling another session's wakeup so the target session's timeline clearly shows why its scheduled wakeup was cancelled.",
       level: "L1",
       group: "scheduling",
       inputSchema: {
@@ -369,19 +374,30 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
             type: "string",
             description: "The wakeupId returned by nous_schedule_wakeup.",
           },
+          reason: {
+            type: "string",
+            maxLength: 500,
+            description:
+              "Optional concise cancellation reason (max 500 chars). Strongly recommended when cancelling another session's wakeup.",
+          },
         },
         required: ["wakeupId"],
       },
     },
     async (args, toolCtx) => {
-      const wakeupId = typeof args.wakeupId === "string" ? args.wakeupId.trim() : "";
-      if (!wakeupId) {
-        throw new Error("INVALID_ARGUMENT: wakeupId is required");
+      const parsed = CancelWakeupInputSchema.safeParse(args);
+      if (!parsed.success) {
+        throw new Error(
+          `INVALID_ARGUMENT: ${parsed.error.issues.map((i) => `${i.path.join(".") || "args"}: ${i.message}`).join("; ")}`,
+        );
       }
+      const { wakeupId, reason } = parsed.data;
+      const safeReason = reason ? redactSecrets(reason).trim() : undefined;
       try {
         const res = ctx.orchestrator.cancelOneShotWakeup(wakeupId, {
           sessionId: toolCtx.sessionId,
           botId: toolCtx.botId,
+          ...(safeReason ? { reason: safeReason } : {}),
         });
         if (res.cancelled) {
           ctx.broadcastUi({
@@ -394,6 +410,11 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
                 cronJobId: res.job.id,
                 scheduleMode: "once",
                 ...(res.job.sessionId ? { sessionId: res.job.sessionId } : {}),
+                ...(res.job.cancelledAt ? { cancelledAt: res.job.cancelledAt } : {}),
+                ...(res.job.cancelledBySessionId
+                  ? { cancelledBySessionId: res.job.cancelledBySessionId }
+                  : {}),
+                ...(res.job.cancelReason ? { cancelReason: res.job.cancelReason } : {}),
               },
               createdAt: Date.now(),
             },
@@ -404,6 +425,13 @@ export function registerChannelScheduleDecisionMcpTools(ctx: HubContext): void {
           wakeupId: res.job.id,
           cancelled: res.cancelled,
           ...(res.alreadyFired ? { alreadyFired: true } : {}),
+          ...(res.job.cancelledAt ? { cancelledAt: res.job.cancelledAt } : {}),
+          ...(res.job.cancelledBySessionId
+            ? { cancelledBySessionId: res.job.cancelledBySessionId }
+            : {}),
+          ...(res.job.cancelReason ? { cancelReason: res.job.cancelReason } : {}),
+          ...(res.job.sessionId ? { targetSessionId: res.job.sessionId } : {}),
+          crossSessionNotified: res.crossSessionNotified,
         };
       } catch (err) {
         if (err instanceof GuardrailError) {

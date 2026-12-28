@@ -1257,6 +1257,9 @@ export interface CronJobRecord {
   runAt?: number | null;
   autoDelete?: boolean;
   firedAt?: number | null;
+  cancelledAt?: number | null;
+  cancelledBySessionId?: string | null;
+  cancelReason?: string | null;
   kind: "turn" | "compaction" | "webhook_ping";
   botId?: string;
   sessionId?: string;

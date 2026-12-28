@@ -13,6 +13,7 @@ import {
 } from "../../lib/api.js";
 import {
   buildConversationTimeline,
+  isNoticeOnlyTurn,
   type ConversationTurn,
 } from "../../lib/chat-stream.js";
 import {
@@ -1427,6 +1428,7 @@ export function useConversationStream({
     hasLiveStream &&
       !optimisticMsg &&
       lastTurn &&
+      !isNoticeOnlyTurn(lastTurn) &&
       !lastTurn.assistantFinal &&
       !lastTurn.error &&
       !lastTurn.cancelled,

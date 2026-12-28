@@ -100,7 +100,11 @@ import {
 } from "./orchestrator/approval-grants.js";
 import { BotProjectService } from "./orchestrator/bots-projects.js";
 import { BrowserTakeoverService } from "./orchestrator/browser-takeovers.js";
-import { ChannelCronDraftService } from "./orchestrator/channels-cron-drafts.js";
+import {
+  ChannelCronDraftService,
+  type CancelOneShotWakeupResult,
+  type CancelOneShotWakeupScope,
+} from "./orchestrator/channels-cron-drafts.js";
 import {
   DEFAULT_FEDERATION_PROGRESS_INTERVAL_MS,
   SessionCompletionCallbackService,
@@ -1696,8 +1700,11 @@ export class CoreOrchestrator {
     return this.channelsCronDrafts.claimManualOneShotCronJob(id, now);
   }
 
-  public cancelPendingWakeupsForSessions(sessionIds: readonly string[]): number {
-    return this.channelsCronDrafts.cancelPendingWakeupsForSessions(sessionIds);
+  public cancelPendingWakeupsForSessions(
+    sessionIds: readonly string[],
+    opts?: { reason?: string; cancelledBySessionId?: string | null; now?: number },
+  ): number {
+    return this.channelsCronDrafts.cancelPendingWakeupsForSessions(sessionIds, opts);
   }
 
   public computeSessionDerivedState(sessionId: string): SessionDerivedStateResult | null {
@@ -1750,8 +1757,8 @@ export class CoreOrchestrator {
 
   public cancelOneShotWakeup(
     id: string,
-    scope?: { sessionId?: string; botId?: string },
-  ): { cancelled: boolean; alreadyFired?: boolean; job: CronJob } {
+    scope?: CancelOneShotWakeupScope,
+  ): CancelOneShotWakeupResult {
     return this.channelsCronDrafts.cancelOneShotWakeup(id, scope);
   }
 
