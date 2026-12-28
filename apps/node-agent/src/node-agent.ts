@@ -1565,6 +1565,7 @@ export class NodeAgent {
                   readOnlyRoots: this.readOnlyRoots,
                   customL2Patterns: this.l2CommandPatterns,
                   approvalRules: mergedApprovalRules,
+                  invariantGuards: parsed.invariantGuards,
                   currentBranch: parsed.currentBranch,
                   isSoftGrantActive: (matchedRule, targetScope) =>
                     this.approvalGrants.hasMatchingGrant({
@@ -1581,7 +1582,10 @@ export class NodeAgent {
                 }
                 if (verdict.action === "reject") {
                   if (policyRejections.length < 10) {
-                    const rawSummary = verdict.commandPreview || req.title || "";
+                    const rawSummary =
+                      verdict.reason === "invariant_guard_denied" && verdict.detail
+                        ? verdict.detail
+                        : verdict.commandPreview || req.title || "";
                     const redactedSummary = redactPolicySnippet(rawSummary).trim().slice(0, 200);
                     const redactedMatchedPath = verdict.matchedPath
                       ? redactPolicySnippet(verdict.matchedPath).trim().slice(0, 512)
@@ -1623,8 +1627,11 @@ export class NodeAgent {
                   }, this.approvalTimeoutMs);
                   timer.unref?.();
 
-                  const sanitizedSummary =
+                  const baseSanitizedSummary =
                     redactPolicySnippet(req.title).trim() || (req.kind?.trim() || "execute");
+                  const sanitizedSummary = verdict.matchedInvariantGuard
+                    ? `[Invariant Guard: ${verdict.matchedInvariantGuard.invariantId}] ${redactPolicySnippet(verdict.matchedInvariantGuard.rule)} — ${baseSanitizedSummary}`
+                    : baseSanitizedSummary;
                   const approvalRequest: ApprovalRequest = {
                     approvalId,
                     sessionId: parsed.sessionId,
@@ -1642,6 +1649,9 @@ export class NodeAgent {
                       : {}),
                     ...(verdict.riskTier ? { riskTier: verdict.riskTier } : {}),
                     ...(verdict.grantScopeHint ? { grantScopeHint: verdict.grantScopeHint } : {}),
+                    ...(verdict.matchedInvariantGuard
+                      ? { matchedInvariantGuard: verdict.matchedInvariantGuard }
+                      : {}),
                     rawInput: req.rawInput,
                     createdAt: Date.now(),
                   };

@@ -58,6 +58,11 @@ import {
   HARD_L2_RULE_IDS,
   HubHealthResponseSchema,
   inspectApprovalRuleOverrides,
+  InvariantGuardActionSchema,
+  InvariantGuardMatchKindSchema,
+  InvariantGuardRuleSchema,
+  KnowledgeDiagnosticsResultSchema,
+  MatchedInvariantGuardSchema,
   isHardL2Rule,
   isOptInMcpToolGroup,
   LifecycleManageToolInputSchema,
@@ -3179,5 +3184,87 @@ describe("@nous/protocol schemas", () => {
     expect(inspected.sanitized["nous_channel_send"]).toBe("hard_l2");
     expect(inspected.sanitized["git_push_dangerous"]).toBe("hard_l2");
     expect(inspected.blockedHardL2Downgrades).toEqual(["nous_channel_send", "git_push_dangerous"]);
+  });
+
+  it("validates declarative L2 invariant guard schemas, immutable Hard L2 classification, RunTurnParams.invariantGuards, and ApprovalRequest.matchedInvariantGuard", () => {
+    expect(InvariantGuardActionSchema.options).toEqual(["deny", "escalate_l2"]);
+    expect(InvariantGuardMatchKindSchema.options).toEqual(["cmd", "cmd_regex", "path"]);
+
+    const guard = InvariantGuardRuleSchema.parse({
+      invariantId: "global-git-hygiene",
+      rule: "Never bypass git hooks.",
+      action: "deny",
+      matchKind: "cmd",
+      pattern: "--no-verify",
+    });
+    expect(guard.action).toBe("deny");
+
+    expect(() =>
+      InvariantGuardRuleSchema.parse({
+        invariantId: "too-long",
+        rule: "x",
+        action: "deny",
+        matchKind: "cmd_regex",
+        pattern: "a".repeat(257),
+      }),
+    ).toThrow();
+
+    expect(isHardL2Rule("invariant_guard:global-protected-cfg")).toBe(true);
+
+    const runTurn = RunTurnParamsSchema.parse({
+      runId: "run-guard-1",
+      sessionId: "sess-guard-1",
+      generation: 1,
+      provider: "codex-acp",
+      model: "gpt-5-codex",
+      cwd: "/workspace/repo",
+      userPrompt: "Test",
+      invariantGuards: [guard],
+    });
+    expect(runTurn.invariantGuards).toHaveLength(1);
+    expect(runTurn.invariantGuards?.[0]?.invariantId).toBe("global-git-hygiene");
+
+    const now = Date.now();
+    const matchedGuard = MatchedInvariantGuardSchema.parse({
+      invariantId: "global-protected-cfg",
+      rule: "Always confirm before editing /etc/ configs.",
+      action: "escalate_l2",
+      matchKind: "path",
+      pattern: "/etc/",
+    });
+    const apprReq = ApprovalRequestSchema.parse({
+      approvalId: "appr-guard-1",
+      sessionId: "sess-guard-1",
+      runId: "run-guard-1",
+      generation: 1,
+      source: "acp_permission_request",
+      level: "L2",
+      toolName: "edit",
+      summary: "[Invariant Guard: global-protected-cfg] Edit /etc/hosts",
+      matchedRule: "invariant_guard:global-protected-cfg",
+      denyAllowSession: true,
+      riskTier: "hard_l2",
+      matchedInvariantGuard: matchedGuard,
+      createdAt: now,
+    });
+    expect(apprReq.matchedInvariantGuard?.invariantId).toBe("global-protected-cfg");
+
+    const diag = KnowledgeDiagnosticsResultSchema.parse({
+      invalidSkills: [],
+      shadowedSkills: [],
+      staleInvariants: [],
+      totalSkills: 0,
+      totalInvariants: 1,
+      healthy: true,
+      malformedInvariantGuards: [
+        {
+          scope: "global",
+          invariantId: "bad-guard",
+          rawTag: "[guard:block:cmd=rm]",
+          reason: "Invalid guard action",
+        },
+      ],
+    });
+    expect(diag.malformedInvariantGuards).toHaveLength(1);
   });
 });
