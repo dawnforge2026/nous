@@ -1646,4 +1646,280 @@ rl.on("line", async (line) => {
       detail: "BLOCKED_BY_INVARIANT_GUARD [global-git-hygiene]: Never bypass git hooks.",
     });
   });
+
+  it("allows strictly read-only shell commands under guard:*:path while still blocking mutating, compound, subshell, and opaque commands", () => {
+    const guards = [
+      {
+        invariantId: "deny-protected-repo",
+        rule: "Never mutate /repo/protected directly.",
+        action: "deny" as const,
+        matchKind: "path" as const,
+        pattern: "/repo/protected",
+      },
+      {
+        invariantId: "escalate-etc",
+        rule: "Always confirm before modifying /etc/.",
+        action: "escalate_l2" as const,
+        matchKind: "path" as const,
+        pattern: "/etc/",
+      },
+      {
+        invariantId: "escalate-infra-prod",
+        rule: "Confirm edits under infra/prod/.",
+        action: "escalate_l2" as const,
+        matchKind: "path" as const,
+        pattern: "infra/prod/",
+      },
+      {
+        invariantId: "deny-win-sys32",
+        rule: "Never write to Windows System32.",
+        action: "deny" as const,
+        matchKind: "path" as const,
+        pattern: "C:\\Windows\\System32\\",
+      },
+      {
+        invariantId: "deny-no-verify",
+        rule: "Never bypass git hooks.",
+        action: "deny" as const,
+        matchKind: "cmd" as const,
+        pattern: "--no-verify",
+      },
+      {
+        invariantId: "deny-regex-tag-push",
+        rule: "Never push tags directly.",
+        action: "deny" as const,
+        matchKind: "cmd_regex" as const,
+        pattern: String.raw`git\s+push\s+.*--tags\b`,
+      },
+    ];
+
+    // 1. Strictly read-only shell commands referencing guarded paths MUST be allowed
+    const allowedReadOnlyCmds: Array<{ command: string; cwd?: string; rawInputExtra?: Record<string, unknown> }> = [
+      { command: "git -C /repo/protected log -n 5 --oneline" },
+      { command: "git -C /repo/protected status" },
+      { command: "git -C /repo/protected diff HEAD~1" },
+      { command: "git -C /repo/protected show HEAD" },
+      { command: "git -C /repo/protected rev-parse --short HEAD" },
+      { command: "git -C /repo/protected branch -l" },
+      { command: "git -C /repo/protected tag --sort=-v:refname" },
+      { command: "git -C /repo/protected tag --merged HEAD" },
+      { command: "git -C /repo/protected tag --points-at HEAD" },
+      { command: "git log -n 5", cwd: "/repo/protected" },
+      { command: "git status", rawInputExtra: { dir: "/repo/protected" } },
+      { command: "cat /repo/protected/package.json" },
+      { command: "cat /repo/protected/package.json | head -n 20" },
+      { command: "cat /etc/hosts" },
+      { command: "ls -la /etc/" },
+      { command: "ls -la /etc/hosts" },
+      { command: "stat /etc/hosts && wc -l /etc/hosts" },
+      { command: "rg TODO /repo/protected/src" },
+      { command: "grep -n localhost /etc/hosts" },
+      { command: "find /repo/protected -maxdepth 2 -name '*.ts'" },
+      { command: "sed -n '1,20p' /repo/protected/package.json" },
+      { command: "awk '{print $1}' /etc/hosts" },
+      { command: "cp /repo/protected/README.md /tmp/README.md" },
+      // Compound: read guarded path + write unrelated path
+      { command: "git -C /repo/protected log -n 3 && echo done > /tmp/check.log" },
+      { command: "cat /etc/hosts && echo ok > /tmp/hosts-check.txt" },
+      // Read-only command substitution & subshell
+      { command: 'echo "$(git -C /repo/protected rev-parse HEAD)"' },
+      { command: "(cd /repo/protected && git status) && touch /tmp/out.txt", cwd: "/tmp" },
+      { command: "cd /repo/protected && git log -n 5" },
+      { command: "cat workspace/infra/prod/deploy.yaml" },
+    ];
+
+    for (const tc of allowedReadOnlyCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: tc.cwd,
+        invariantGuards: guards,
+        req: {
+          title: `Run shell: ${tc.command}`,
+          kind: "execute",
+          rawInput: { command: tc.command, ...(tc.rawInputExtra ?? {}) },
+        },
+      });
+      expect(verdict.action, `expected read-only shell allowed: ${tc.command}`).toBe("allow");
+    }
+
+    // 2. Mutating, compound-mutating, subshell/cmdsub-mutating, and opaque shell commands MUST STILL reject/escalate!
+    const blockedCases: Array<{
+      command: string;
+      cwd?: string;
+      expectedAction: "reject" | "ask_l2";
+      expectedGuardId: string;
+    }> = [
+      {
+        command: "echo 127.0.0.1 demo >> /etc/hosts",
+        expectedAction: "ask_l2",
+        expectedGuardId: "escalate-etc",
+      },
+      {
+        command: "copy app.dll c:/windows/system32/app.dll",
+        expectedAction: "reject",
+        expectedGuardId: "deny-win-sys32",
+      },
+      {
+        command: "git -C /repo/protected commit -m test",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "git -C /repo/protected add .",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "git -C /repo/protected tag v1.0.0",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "git -C /repo/protected branch -D old-branch",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "git -C /repo/protected config user.name test",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "git -C /repo/protected diff --output=/repo/protected/out.patch",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "rm /repo/protected/a.txt",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "sed -i 's/a/b/' /repo/protected/a.txt",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "cd /repo/protected && touch x",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "echo x > workspace/infra/prod/deploy.yaml",
+        expectedAction: "ask_l2",
+        expectedGuardId: "escalate-infra-prod",
+      },
+      // Compound: read elsewhere + write guarded, or read guarded + write guarded
+      {
+        command: "cat /tmp/a && echo x >> /etc/hosts",
+        expectedAction: "ask_l2",
+        expectedGuardId: "escalate-etc",
+      },
+      {
+        command: "git -C /repo/protected status && touch /repo/protected/x",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      // Quoted command substitution & subshell bypass attempts
+      {
+        command: 'echo "$(git -C /repo/protected commit -m x)"',
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: 'rm "$(echo /repo/protected/a.txt)"',
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: 'git -C "$(echo /repo/protected)" commit -m x',
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "(cd /repo/protected && touch x)",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      // Opaque script / interpreter invocations referencing guarded path
+      {
+        command: "python3 scripts/modify.py /repo/protected/a.txt",
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: `python3 -c "open('/repo/protected/a.txt', 'w').write('x')"`,
+        cwd: "/tmp",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+      {
+        command: "./deploy.sh workspace/infra/prod/deploy.yaml",
+        cwd: "/tmp",
+        expectedAction: "ask_l2",
+        expectedGuardId: "escalate-infra-prod",
+      },
+      {
+        command: "find /repo/protected -name '*.tmp' -exec rm {} +",
+        expectedAction: "reject",
+        expectedGuardId: "deny-protected-repo",
+      },
+    ];
+
+    for (const tc of blockedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: tc.cwd,
+        invariantGuards: guards,
+        req: {
+          title: `Run shell: ${tc.command}`,
+          kind: "execute",
+          rawInput: { command: tc.command },
+        },
+      });
+      expect(verdict.action, `expected ${tc.expectedAction} for: ${tc.command}`).toBe(tc.expectedAction);
+      if (verdict.action !== "allow") {
+        expect(verdict.matchedInvariantGuard?.invariantId).toBe(tc.expectedGuardId);
+      }
+    }
+
+    // 3. cmd & cmd_regex guards remain unconditionally enforced even on otherwise read-only commands
+    const cmdGuardHit = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "bypass",
+      invariantGuards: guards,
+      req: {
+        title: "Echo flag",
+        kind: "execute",
+        rawInput: { command: "echo --no-verify" },
+      },
+    });
+    expect(cmdGuardHit).toMatchObject({
+      action: "reject",
+      reason: "invariant_guard_denied",
+      matchedInvariantGuard: { invariantId: "deny-no-verify" },
+    });
+
+    const cmdRegexHit = evaluateAcpPermissionRequest({
+      permissionLevel: "L1",
+      policy: "auto_l1",
+      invariantGuards: guards,
+      req: {
+        title: "Push tags",
+        kind: "execute",
+        rawInput: { command: "git push origin --tags" },
+      },
+    });
+    expect(cmdRegexHit).toMatchObject({
+      action: "reject",
+      reason: "invariant_guard_denied",
+      matchedInvariantGuard: { invariantId: "deny-regex-tag-push" },
+    });
+  });
 });

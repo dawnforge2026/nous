@@ -227,6 +227,76 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
     }
   });
 
+  it("allows read-only git tag listing/verification queries inside readOnlyRoots while blocking tag mutations", () => {
+    const base = makeDir("nous-ro-git-tag");
+    const roRepo = join(base, "ro-repo");
+    const scratch = join(base, "scratch");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+
+    const readOnlyRoots = [roRepo];
+
+    const allowedTagCmds = [
+      { cwd: roRepo, command: "git tag" },
+      { cwd: roRepo, command: "git tag -l" },
+      { cwd: roRepo, command: "git tag --list 'v*'" },
+      { cwd: roRepo, command: "git tag -v v1.0.0" },
+      { cwd: roRepo, command: "git tag --verify v1.0.0" },
+      { cwd: roRepo, command: "git tag --sort=-v:refname" },
+      { cwd: roRepo, command: "git tag --sort=-creatordate" },
+      { cwd: roRepo, command: "git tag --sort -v:refname" },
+      { cwd: roRepo, command: "git tag --merged HEAD" },
+      { cwd: roRepo, command: "git tag --no-merged HEAD" },
+      { cwd: roRepo, command: "git tag --contains HEAD" },
+      { cwd: roRepo, command: "git tag --no-contains HEAD" },
+      { cwd: roRepo, command: "git tag --points-at HEAD" },
+      { cwd: roRepo, command: "git tag --format='%(refname:short)'" },
+      { cwd: roRepo, command: "git tag -n" },
+      { cwd: roRepo, command: "git tag -n5" },
+      { cwd: roRepo, command: "git tag -n 5" },
+      { cwd: scratch, command: `git -C ${roRepo} tag --sort=-v:refname` },
+    ];
+    for (const tc of allowedTagCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: `Run shell: ${tc.command}`, kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict.action, `expected read-only git tag allowed: ${tc.command}`).toBe("allow");
+    }
+
+    const blockedTagCmds = [
+      { cwd: roRepo, command: "git tag v1.0" },
+      { cwd: roRepo, command: "git tag v1.0.0 HEAD" },
+      { cwd: roRepo, command: "git tag -a v1.0 -m x" },
+      { cwd: roRepo, command: 'git tag -am "release" v1.0' },
+      { cwd: roRepo, command: "git tag -d v1.0" },
+      { cwd: roRepo, command: "git tag --delete v1.0" },
+      { cwd: roRepo, command: "git tag -f v1.0" },
+      { cwd: roRepo, command: "git tag -s v1.0" },
+      { cwd: roRepo, command: "git tag -u keyid v1.0" },
+      { cwd: roRepo, command: "git tag -l -d v1.0" },
+      { cwd: scratch, command: `git -C ${roRepo} tag v1.0.0` },
+      { cwd: scratch, command: `echo "$(git -C ${roRepo} tag v1.0.0)"` },
+    ];
+    for (const tc of blockedTagCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: `Run shell: ${tc.command}`, kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict, `expected git tag mutation blocked: ${tc.command}`).toMatchObject({
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+      });
+    }
+  });
+
   it("preserves non-special Windows backslashes inside double quotes for bash -c, redirections, and dd targeting readOnlyRoots", () => {
     const winRoRoot = "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\nous-ro-shell\\ro-repo";
     const winScratch = "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\nous-ro-shell\\scratch";
