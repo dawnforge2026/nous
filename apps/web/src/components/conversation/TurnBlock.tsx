@@ -2139,9 +2139,84 @@ function ConversationTurnBlockInner({
             </div>
           )}
 
+          {/* Preserved Partial Output Streamed Before Error */}
+          {!isStreamingThisTurn &&
+            !turn.assistantFinal &&
+            turn.error?.partialText &&
+            turn.error.partialText.trim().length > 0 && (
+              <div
+                data-testid="turn-error-partial-text"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                  padding: "10px 13px",
+                  borderRadius: 10,
+                  border:
+                    "1px solid color-mix(in srgb, var(--status-warn) 30%, var(--border-hairline))",
+                  background: "color-mix(in srgb, var(--status-warn) 5%, var(--bg-subtle))",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    data-testid="turn-error-partial-badge"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: "var(--status-warn)",
+                    }}
+                  >
+                    <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+                    <span>异常中断前已输出内容（部分回复）</span>
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="copy-partial-text-btn"
+                    className="ui-btn ui-btn-ghost ui-btn-xs"
+                    onClick={() =>
+                      void onCopyText(
+                        `${copyPrefix}a_${turn.turnIndex}`,
+                        turn.error!.partialText!,
+                      )
+                    }
+                  >
+                    {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? (
+                      <Check size={12} />
+                    ) : (
+                      <Copy size={12} />
+                    )}
+                    <span>
+                      {copiedKey === `${copyPrefix}a_${turn.turnIndex}` ? "已复制" : "复制"}
+                    </span>
+                  </button>
+                </div>
+                <div className="nous-assistant-body">
+                  <MarkdownRenderer
+                    content={turn.error.partialText}
+                    eventId={`turn_partial_${segmentSessionId}_${turn.turnIndex}`}
+                    theme={theme}
+                    onFileClick={onOpenFile}
+                    linkContext={linkContext}
+                  />
+                </div>
+              </div>
+            )}
+
           {/* Turn Error */}
           {turn.error && (
             <div
+              data-testid="turn-error-banner"
               style={{
                 padding: "10px 13px",
                 borderRadius: 10,

@@ -126,4 +126,111 @@ describe("CLI: nodes cli-status & providers quota", () => {
     });
     expect(out.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("supports `nous providers custom-quota list|upsert|test|delete --json` against Hub custom-providers REST API", async () => {
+    const requests: Array<{ method?: string; url?: string; body?: string }> = [];
+    const { baseUrl } = await startMockHub((req, body, res) => {
+      requests.push({ method: req.method, url: req.url, body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.method === "GET" && req.url === "/api/v1/cli-quota/custom-providers") {
+        res.end(JSON.stringify({ providers: [{ id: "gateway-pool", displayName: "Gateway Pool" }] }));
+        return;
+      }
+      if (req.method === "PUT" && req.url === "/api/v1/cli-quota/custom-providers") {
+        res.end(JSON.stringify({ ok: true, provider: { id: "gateway-pool", displayName: "Gateway Pool" } }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/v1/cli-quota/custom-providers/gateway-pool/test") {
+        res.end(JSON.stringify({ ok: true, reading: { provider: "gateway-pool", status: "ok", windows: [] } }));
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/api/v1/cli-quota/custom-providers/gateway-pool") {
+        res.end(JSON.stringify({ ok: true, id: "gateway-pool", deleted: true }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    const out: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      out.push(String(msg ?? ""));
+    });
+
+    await buildCli().parseAsync(
+      [
+        "--hub",
+        baseUrl,
+        "--token",
+        "tok",
+        "--json",
+        "providers",
+        "custom-quota",
+        "upsert",
+        "--id",
+        "gateway-pool",
+        "--name",
+        "Gateway Pool",
+        "--kind",
+        "http_json",
+        "--scope",
+        "hub",
+        "--url",
+        "https://credits.example.com/v1/credits",
+        "--auth-type",
+        "bearer_file",
+        "--token-file",
+        "/etc/nous/token.txt",
+        "--format",
+        "mapped",
+        "--field-map",
+        '{"limitAmount":"data.total_credits","usedAmount":"data.total_usage","defaultCurrency":"USD"}',
+        "--header",
+        "X-Team=core",
+      ],
+      { from: "user" },
+    );
+
+    await buildCli().parseAsync(
+      ["--hub", baseUrl, "--token", "tok", "--json", "providers", "custom-quota", "list"],
+      { from: "user" },
+    );
+    await buildCli().parseAsync(
+      ["--hub", baseUrl, "--token", "tok", "--json", "providers", "custom-quota", "test", "gateway-pool"],
+      { from: "user" },
+    );
+    await buildCli().parseAsync(
+      ["--hub", baseUrl, "--token", "tok", "--json", "providers", "custom-quota", "delete", "gateway-pool"],
+      { from: "user" },
+    );
+
+    expect(requests[0]?.method).toBe("PUT");
+    expect(requests[0]?.url).toBe("/api/v1/cli-quota/custom-providers");
+    expect(JSON.parse(requests[0]?.body ?? "{}")).toMatchObject({
+      id: "gateway-pool",
+      displayName: "Gateway Pool",
+      kind: "http_json",
+      scope: "hub",
+      enabled: true,
+      url: "https://credits.example.com/v1/credits",
+      headers: { "X-Team": "core" },
+      auth: { type: "bearer_file", tokenFilePath: "/etc/nous/token.txt" },
+      responseFormat: "mapped",
+      fieldMap: {
+        limitAmount: "data.total_credits",
+        usedAmount: "data.total_usage",
+        defaultCurrency: "USD",
+      },
+    });
+    expect(requests[1]).toEqual({ method: "GET", url: "/api/v1/cli-quota/custom-providers", body: "" });
+    expect(requests[2]).toEqual({
+      method: "POST",
+      url: "/api/v1/cli-quota/custom-providers/gateway-pool/test",
+      body: "",
+    });
+    expect(requests[3]).toEqual({
+      method: "DELETE",
+      url: "/api/v1/cli-quota/custom-providers/gateway-pool",
+      body: "",
+    });
+  });
 });

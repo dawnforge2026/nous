@@ -35,7 +35,12 @@ nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 
 # Multi-node Agent CLI version audit & account-safe provider plan quota monitor
 nous nodes cli-status [--node <nodeId>] [--refresh] --json
-nous providers quota [--node <nodeId>] [--provider antigravity|codex|claude] [--refresh] --json
+nous providers quota [--node <nodeId>] [--provider antigravity|codex|claude|<customId>] [--refresh] --json
+nous providers custom-quota list --json
+nous providers custom-quota upsert --id <slug> --name "<title>" --kind http_json --scope hub --url https://router.example.com/credits --auth-type bearer_file --token-file ~/.secrets/key.txt --format mapped --field-map '{"limitAmount":"data.total_credits","usedAmount":"data.total_usage","defaultCurrency":"USD"}' --json
+nous providers custom-quota upsert --id <slug> --name "<title>" --kind command --scope node --node <nodeId> --command /usr/local/bin/quota-cli --arg --json --json
+nous providers custom-quota test <id> --json
+nous providers custom-quota delete <id> --json
 ```
 
 ## Physically Isolated Dual Instances (`work` / `home`)

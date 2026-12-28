@@ -8,14 +8,18 @@ import {
   resolveCliEntryStatusMeta,
   resolveNodeCliReportFallbackMessage,
 } from "./NodeCliVersionsSection.js";
+import { CustomQuotaProvidersSection } from "./CustomQuotaProvidersSection.js";
 import {
   applyCliUpdateSuccessToFleet,
   collectOutdatedCliItems,
   extractQuotaNodes,
   formatQuotaBucketLabel,
+  formatQuotaExtraUsage,
+  formatQuotaMonetaryRange,
   formatQuotaSourcePill,
   formatResetCountdown,
   groupQuotaBuckets,
+  isHubScopedQuotaReading,
   normalizeQuotaWindowLabel,
   ProviderQuotaPopover,
   ProviderQuotaPopoverPanel,
@@ -482,5 +486,179 @@ describe("ProviderQuotaPopover helpers", () => {
     expect(updatedFleet?.nodes[0]?.outdatedCount).toBe(1);
     expect(updatedFleet?.nodes[0]?.entries.find((e) => e.id === "claude")?.status).toBe("up_to_date");
     expect(updatedFleet?.nodes[0]?.entries.find((e) => e.id === "claude")?.installedVersion).toBe("2.2.0");
+  });
+
+  it("formats custom source pills, monetary ranges, extraUsage, Hub shared section, and Settings CustomQuotaProvidersSection", () => {
+    expect(formatQuotaSourcePill("custom_api")).toEqual({
+      label: "Custom API",
+      badgeClass: "ui-badge-ok",
+    });
+    expect(formatQuotaSourcePill("custom_command")).toEqual({
+      label: "Custom CLI",
+      badgeClass: "ui-badge-ok",
+    });
+
+    expect(formatQuotaMonetaryRange(483.78, 483.87, "USD")).toBe("$483.78 / $483.87 USD");
+    expect(formatQuotaMonetaryRange(12.5, null, "USD")).toBe("$12.50 USD");
+    expect(formatQuotaMonetaryRange(80, 100, "credits")).toBe("80 / 100 credits");
+    expect(formatQuotaMonetaryRange(null, null, "USD")).toBeNull();
+
+    expect(
+      formatQuotaExtraUsage({
+        available: true,
+        balance: 50,
+        limit: 100,
+        currency: "USD",
+      }),
+    ).toBe("$50.00 / $100.00 USD");
+    expect(formatQuotaExtraUsage({ available: true, unlimited: true })).toBe("无上限");
+
+    expect(isHubScopedQuotaReading({ nodeId: "hub", scope: "hub" })).toBe(true);
+    expect(isHubScopedQuotaReading({ nodeId: "node-1", scope: "node" })).toBe(false);
+
+    const mixedQuota: ProviderQuotaResponse = {
+      generatedAt: 1_700_000_000_000,
+      policy: {
+        claudeOAuthManualCheckEnabled: false,
+        backgroundRefreshMinIntervalMs: 15 * 60_000,
+        freshnessTtlMs: 5 * 60_000,
+      },
+      nodeStatuses: [{ nodeId: "node-mac", nodeName: "Mac Studio", status: "ok" }],
+      readings: [
+        {
+          nodeId: "hub",
+          nodeName: "Hub",
+          scope: "hub",
+          provider: "gateway-pool",
+          displayName: "Gateway Credit Pool",
+          status: "ok",
+          source: "custom_api",
+          planType: "Prepaid Pool",
+          windows: [
+            {
+              id: "pool",
+              label: "Monthly Pool",
+              remainingAmount: 483.78,
+              limitAmount: 483.87,
+              remainingPercent: 99.9,
+              usedPercent: 0.1,
+              unit: "USD",
+              resetsAtMs: Date.now() + 3 * 3600 * 1000,
+              exhausted: false,
+            },
+          ],
+          buckets: [],
+          extraUsage: {
+            available: true,
+            balance: 25,
+            limit: 100,
+            currency: "USD",
+          },
+          fetchedAt: 1_700_000_000_000,
+          stale: false,
+        },
+        {
+          nodeId: "node-mac",
+          nodeName: "Mac Studio",
+          scope: "node",
+          provider: "local-cli-pool",
+          displayName: "Local Quota CLI",
+          status: "ok",
+          source: "custom_command",
+          windows: [
+            {
+              id: "w0",
+              label: "Daily Credits",
+              remainingAmount: 42,
+              limitAmount: 50,
+              remainingPercent: 84,
+              usedPercent: 16,
+              unit: "USD",
+              exhausted: false,
+            },
+          ],
+          buckets: [],
+          fetchedAt: 1_700_000_000_000,
+          stale: false,
+        },
+      ],
+    };
+
+    // Hub-scoped reading does NOT pollute execution-node switcher tabs
+    expect(extractQuotaNodes(mixedQuota).map((n) => n.nodeId)).toEqual(["node-mac"]);
+
+    const panelHtml = renderToStaticMarkup(
+      createElement(ProviderQuotaPopoverPanel, {
+        activeTab: "quota",
+        onChangeTab: () => undefined,
+        quota: mixedQuota,
+        fleetCli: null,
+        selectedNodeId: "node-mac",
+        onSelectNode: () => undefined,
+        loading: false,
+        refreshing: false,
+        loadError: null,
+        checkingClaudeNodeId: null,
+        updatingKeys: new Set<string>(),
+        updatingAll: false,
+        busyPrompts: {},
+        updateErrors: {},
+        copiedKey: null,
+        upToDateExpanded: false,
+        onToggleUpToDate: () => undefined,
+        onRefresh: () => undefined,
+        onManualClaudeCheck: () => undefined,
+        onUpdateCli: () => undefined,
+        onDismissBusyPrompt: () => undefined,
+        onUpdateAllClis: () => undefined,
+        onCopyCommand: () => undefined,
+      }),
+    );
+
+    expect(panelHtml).toContain("quota-hub-shared-section");
+    expect(panelHtml).toContain("Hub 共享配额");
+    expect(panelHtml).toContain("Custom API");
+    expect(panelHtml).toContain("Custom CLI");
+    expect(panelHtml).toContain("$483.78 / $483.87 USD");
+    expect(panelHtml).toContain("quota-extra-usage-hub-gateway-pool");
+    expect(panelHtml).toContain("$25.00 / $100.00 USD");
+    expect(panelHtml).toContain("$42.00 / $50.00 USD");
+
+    // Settings CustomQuotaProvidersSection renders masked secret path & redacted headers only
+    const settingsHtml = renderToStaticMarkup(
+      createElement(CustomQuotaProvidersSection, {
+        hubUrl: "http://127.0.0.1:8787",
+        nodes: [],
+        initialProviders: [
+          {
+            id: "gateway-pool",
+            displayName: "Gateway Credit Pool",
+            enabled: true,
+            scope: "hub",
+            kind: "http_json",
+            url: "https://router.example.com/api/v1/credits",
+            method: "GET",
+            headers: { Authorization: "[REDACTED]" },
+            redactedHeaderNames: ["Authorization"],
+            auth: {
+              type: "bearer_file",
+              hasTokenFile: true,
+              tokenFilePathMasked: ".../router-key.txt",
+            },
+            timeoutMs: 15_000,
+            responseFormat: "mapped",
+            fieldMap: {
+              limitAmount: "data.total_credits",
+              usedAmount: "data.total_usage",
+              defaultCurrency: "USD",
+            },
+          },
+        ],
+      }),
+    );
+    expect(settingsHtml).toContain("settings-custom-quota-providers-card");
+    expect(settingsHtml).toContain("custom-quota-item-gateway-pool");
+    expect(settingsHtml).toContain(".../router-key.txt");
+    expect(settingsHtml).toContain("[REDACTED]");
   });
 });

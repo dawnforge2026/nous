@@ -4,13 +4,20 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type {
-  NodeProviderQuotaReport,
-  ProviderQuotaReading,
-  QuotaBucket,
-  QuotaDataSource,
-  QuotaExtraUsage,
-  QuotaWindow,
+import {
+  HUB_QUOTA_NODE_ID,
+  NousV1QuotaPayloadSchema,
+  type CustomQuotaCommandProviderConfig,
+  type CustomQuotaFieldMap,
+  type CustomQuotaHttpProviderConfig,
+  type CustomQuotaProviderConfig,
+  type CustomQuotaScope,
+  type NodeProviderQuotaReport,
+  type ProviderQuotaReading,
+  type QuotaBucket,
+  type QuotaDataSource,
+  type QuotaExtraUsage,
+  type QuotaWindow,
 } from "@nous/protocol";
 import {
   compareSemver,
@@ -1068,11 +1075,953 @@ export function createDefaultSafeQuotaAdapters(): QuotaProviderAdapter[] {
   return [new AntigravityCliQuotaAdapter(), new CodexAppServerQuotaAdapter()];
 }
 
+// ============================================================================
+// Generic Custom Quota Provider Adapters (HTTP JSON & Local Command)
+// ============================================================================
+
+const MAX_TOKEN_FILE_BYTES = 64 * 1024;
+const MAX_CUSTOM_HTTP_RESPONSE_BYTES = 1024 * 1024;
+const MAX_CUSTOM_CMD_STDOUT_BYTES = 512 * 1024;
+const MAX_CUSTOM_CMD_STDERR_BYTES = 16 * 1024;
+
+const SENSITIVE_HEADER_NAME_RE =
+  /^(?:proxy-)?authorization$|^cookie$|^set-cookie$|token|api[-_]?key|secret|password|credential/i;
+
+function roundAmount(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 10_000) / 10_000;
+}
+
+function toFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function scrubCustomSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret || secret.length < 4) continue;
+    if (out.includes(secret)) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && out.includes(encoded)) {
+      out = out.split(encoded).join("[REDACTED]");
+    }
+  }
+  return redactCliOutput(out);
+}
+
+/**
+ * Prototype-safe declarative JSON path resolver supporting dot notation and bracket array indices
+ * (e.g. `"data.total_credits"`, `"windows[0].remaining"`, `"balance_infos.0.total_balance"`).
+ */
+export function resolveJsonPath(root: unknown, pathExpr: string | undefined): unknown {
+  if (!pathExpr || root === null || root === undefined) return undefined;
+  const trimmed = pathExpr.trim();
+  if (!trimmed) return undefined;
+
+  const segments: Array<string | number> = [];
+  const tokenRe = /([^.[\]]+)|\[(\d+)\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(trimmed)) !== null) {
+    if (match[1] !== undefined) {
+      const seg = match[1];
+      if (seg === "__proto__" || seg === "constructor" || seg === "prototype") {
+        return undefined;
+      }
+      segments.push(seg);
+    } else if (match[2] !== undefined) {
+      segments.push(Number.parseInt(match[2], 10));
+    }
+  }
+  if (segments.length === 0) return undefined;
+
+  let curr: unknown = root;
+  for (const seg of segments) {
+    if (curr === null || curr === undefined) return undefined;
+    if (Array.isArray(curr)) {
+      const idx =
+        typeof seg === "number"
+          ? seg
+          : /^\d+$/.test(seg)
+            ? Number.parseInt(seg, 10)
+            : -1;
+      if (idx < 0 || idx >= curr.length) return undefined;
+      curr = curr[idx];
+    } else if (typeof curr === "object") {
+      const key = String(seg);
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        return undefined;
+      }
+      if (!Object.prototype.hasOwnProperty.call(curr, key)) {
+        return undefined;
+      }
+      curr = (curr as Record<string, unknown>)[key];
+    } else {
+      return undefined;
+    }
+  }
+  return curr;
+}
+
+export interface CustomQuotaParseMeta {
+  nodeId: string;
+  scope?: CustomQuotaScope;
+  provider: string;
+  displayName: string;
+  source: Extract<QuotaDataSource, "custom_api" | "custom_command">;
+  fetchedAt: number;
+}
+
+/**
+ * Parses a normalized `nous_v1` JSON payload into a `ProviderQuotaReading`.
+ */
+export function parseNousV1QuotaPayload(
+  raw: unknown,
+  meta: CustomQuotaParseMeta,
+): ProviderQuotaReading {
+  const parsed = NousV1QuotaPayloadSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issueSummary = parsed.error.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
+      .join("; ");
+    return {
+      nodeId: meta.nodeId,
+      ...(meta.scope ? { scope: meta.scope } : {}),
+      provider: meta.provider,
+      displayName: meta.displayName,
+      status: "error",
+      source: meta.source,
+      planType: null,
+      reason: "invalid_response_format",
+      windows: [],
+      buckets: [],
+      extraUsage: null,
+      fetchedAt: meta.fetchedAt,
+      stale: false,
+      lastError: redactCliOutput(`Invalid nous_v1 quota payload: ${issueSummary}`).slice(0, 512),
+    };
+  }
+
+  const data = parsed.data;
+  const defaultCurrency = data.currency?.trim() || undefined;
+  const windows: QuotaWindow[] = data.windows.map((win, idx) => {
+    const limitAmount =
+      typeof win.limitAmount === "number" && Number.isFinite(win.limitAmount)
+        ? roundAmount(win.limitAmount)
+        : null;
+    const usedAmount =
+      typeof win.usedAmount === "number" && Number.isFinite(win.usedAmount)
+        ? roundAmount(win.usedAmount)
+        : null;
+    let remainingAmount =
+      typeof win.remainingAmount === "number" && Number.isFinite(win.remainingAmount)
+        ? roundAmount(win.remainingAmount)
+        : null;
+    if (remainingAmount === null && limitAmount !== null && usedAmount !== null) {
+      remainingAmount = Math.max(0, roundAmount(limitAmount - usedAmount));
+    }
+
+    let remainingPercent =
+      typeof win.remainingPercent === "number" && Number.isFinite(win.remainingPercent)
+        ? clampPct(win.remainingPercent)
+        : null;
+    let usedPercent =
+      typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)
+        ? clampPct(win.usedPercent)
+        : null;
+
+    if (remainingPercent === null && usedPercent !== null) {
+      remainingPercent = clampPct(100 - usedPercent);
+    } else if (usedPercent === null && remainingPercent !== null) {
+      usedPercent = clampPct(100 - remainingPercent);
+    } else if (
+      remainingPercent === null &&
+      usedPercent === null &&
+      remainingAmount !== null &&
+      limitAmount !== null &&
+      limitAmount > 0
+    ) {
+      remainingPercent = clampPct((remainingAmount / limitAmount) * 100);
+      usedPercent = clampPct(100 - remainingPercent);
+    }
+
+    const resetFromIso = parseTimestamp(win.resetsAt);
+    const resetMs =
+      typeof win.resetsAtMs === "number" && Number.isFinite(win.resetsAtMs)
+        ? Math.trunc(win.resetsAtMs)
+        : resetFromIso.ms;
+    const resetIso =
+      resetFromIso.iso ?? (resetMs !== null ? new Date(resetMs).toISOString() : null);
+
+    const hasMonetary = remainingAmount !== null || limitAmount !== null;
+    const unit = win.unit?.trim() || (hasMonetary ? defaultCurrency : undefined);
+    const exhausted =
+      typeof win.exhausted === "boolean"
+        ? win.exhausted
+        : remainingPercent !== null
+          ? remainingPercent <= 0
+          : remainingAmount !== null && limitAmount !== null && limitAmount > 0
+            ? remainingAmount <= 0
+            : false;
+
+    return {
+      id: win.id?.trim() || `window_${idx}`,
+      label: win.label.trim(),
+      ...(win.windowMinutes ? { windowMinutes: win.windowMinutes } : {}),
+      usedPercent,
+      remainingPercent,
+      remainingAmount,
+      limitAmount,
+      ...(unit ? { unit } : {}),
+      resetsAt: resetIso,
+      resetsAtMs: resetMs,
+      exhausted,
+    };
+  });
+
+  const buckets = data.buckets ?? [];
+  let extraUsage: QuotaExtraUsage | null = null;
+  if (data.extraUsage) {
+    const eu = data.extraUsage;
+    const balance =
+      eu.balance !== undefined && eu.balance !== null
+        ? roundAmount(eu.balance)
+        : eu.limit !== undefined &&
+            eu.limit !== null &&
+            eu.used !== undefined &&
+            eu.used !== null
+          ? Math.max(0, roundAmount(eu.limit - eu.used))
+          : null;
+    extraUsage = {
+      available: eu.available,
+      balance,
+      limit: eu.limit ?? null,
+      used: eu.used ?? null,
+      currency: eu.currency?.trim() || defaultCurrency,
+      ...(eu.unlimited !== undefined ? { unlimited: eu.unlimited } : {}),
+    };
+  }
+
+  const hasAnyData = windows.length > 0 || buckets.length > 0 || extraUsage !== null;
+  return {
+    nodeId: meta.nodeId,
+    ...(meta.scope ? { scope: meta.scope } : {}),
+    provider: meta.provider,
+    displayName: meta.displayName,
+    status: hasAnyData ? "ok" : "unavailable",
+    source: meta.source,
+    planType: data.planType?.trim() || null,
+    reason: hasAnyData ? null : "empty_usage_response",
+    windows,
+    buckets,
+    extraUsage,
+    fetchedAt: meta.fetchedAt,
+    stale: false,
+    lastError: null,
+  };
+}
+
+/**
+ * Extracts normalized quota readings from arbitrary JSON API responses using declarative dot-path mappings.
+ */
+export function parseMappedQuotaPayload(
+  raw: unknown,
+  fieldMap: CustomQuotaFieldMap,
+  meta: CustomQuotaParseMeta,
+): ProviderQuotaReading {
+  const currencyRaw = fieldMap.currency ? resolveJsonPath(raw, fieldMap.currency) : undefined;
+  const currency =
+    typeof currencyRaw === "string" && currencyRaw.trim()
+      ? currencyRaw.trim()
+      : fieldMap.defaultCurrency?.trim() || undefined;
+  const unitRaw = fieldMap.unit ? resolveJsonPath(raw, fieldMap.unit) : undefined;
+  const unit =
+    typeof unitRaw === "string" && unitRaw.trim() ? unitRaw.trim() : currency;
+  const planRaw = fieldMap.planType ? resolveJsonPath(raw, fieldMap.planType) : undefined;
+  const planType =
+    typeof planRaw === "string" && planRaw.trim() ? planRaw.trim() : null;
+
+  const extraBal = toFiniteNumber(resolveJsonPath(raw, fieldMap.extraUsageBalance));
+  const extraLim = toFiniteNumber(resolveJsonPath(raw, fieldMap.extraUsageLimit));
+  const extraUsed = toFiniteNumber(resolveJsonPath(raw, fieldMap.extraUsageUsed));
+  const extraCurRaw = fieldMap.extraUsageCurrency
+    ? resolveJsonPath(raw, fieldMap.extraUsageCurrency)
+    : undefined;
+  const extraCurrency =
+    typeof extraCurRaw === "string" && extraCurRaw.trim() ? extraCurRaw.trim() : currency;
+
+  let extraUsage: QuotaExtraUsage | null = null;
+  if (extraBal !== null || extraLim !== null || extraUsed !== null) {
+    const computedBal =
+      extraBal !== null
+        ? roundAmount(extraBal)
+        : extraLim !== null && extraUsed !== null
+          ? Math.max(0, roundAmount(extraLim - extraUsed))
+          : null;
+    extraUsage = {
+      available: true,
+      balance: computedBal,
+      limit: extraLim !== null ? roundAmount(extraLim) : null,
+      used: extraUsed !== null ? roundAmount(extraUsed) : null,
+      ...(extraCurrency ? { currency: extraCurrency } : {}),
+    };
+  }
+
+  // Optional array-of-windows delegation when windowsPath is configured
+  if (fieldMap.windowsPath) {
+    const resolvedWindows = resolveJsonPath(raw, fieldMap.windowsPath);
+    if (Array.isArray(resolvedWindows)) {
+      return parseNousV1QuotaPayload(
+        {
+          planType,
+          currency,
+          windows: resolvedWindows,
+          extraUsage,
+        },
+        meta,
+      );
+    }
+  }
+
+  const usedAmountRaw = toFiniteNumber(resolveJsonPath(raw, fieldMap.usedAmount));
+  const remainingAmountRaw = toFiniteNumber(resolveJsonPath(raw, fieldMap.remainingAmount));
+  const limitAmountRaw = toFiniteNumber(resolveJsonPath(raw, fieldMap.limitAmount));
+  const usedPctRaw = toFiniteNumber(resolveJsonPath(raw, fieldMap.usedPercent));
+  const remPctRaw = toFiniteNumber(resolveJsonPath(raw, fieldMap.remainingPercent));
+  const resetRaw = fieldMap.resetsAt ? resolveJsonPath(raw, fieldMap.resetsAt) : undefined;
+  const reset = parseTimestamp(resetRaw);
+
+  const limitAmount = limitAmountRaw !== null ? Math.max(0, roundAmount(limitAmountRaw)) : null;
+  const usedAmount = usedAmountRaw !== null ? Math.max(0, roundAmount(usedAmountRaw)) : null;
+  let remainingAmount =
+    remainingAmountRaw !== null ? Math.max(0, roundAmount(remainingAmountRaw)) : null;
+  if (remainingAmount === null && limitAmount !== null && usedAmount !== null) {
+    remainingAmount = Math.max(0, roundAmount(limitAmount - usedAmount));
+  }
+
+  let remainingPercent = remPctRaw !== null ? clampPct(remPctRaw) : null;
+  let usedPercent = usedPctRaw !== null ? clampPct(usedPctRaw) : null;
+  if (remainingPercent === null && usedPercent !== null) {
+    remainingPercent = clampPct(100 - usedPercent);
+  } else if (usedPercent === null && remainingPercent !== null) {
+    usedPercent = clampPct(100 - remainingPercent);
+  } else if (
+    remainingPercent === null &&
+    usedPercent === null &&
+    remainingAmount !== null &&
+    limitAmount !== null &&
+    limitAmount > 0
+  ) {
+    remainingPercent = clampPct((remainingAmount / limitAmount) * 100);
+    usedPercent = clampPct(100 - remainingPercent);
+  }
+
+  const windows: QuotaWindow[] = [];
+  if (
+    remainingAmount !== null ||
+    limitAmount !== null ||
+    remainingPercent !== null ||
+    usedPercent !== null
+  ) {
+    const hasMonetary = remainingAmount !== null || limitAmount !== null;
+    const exhausted =
+      remainingPercent !== null
+        ? remainingPercent <= 0
+        : remainingAmount !== null && limitAmount !== null && limitAmount > 0
+          ? remainingAmount <= 0
+          : false;
+    windows.push({
+      id: "mapped_primary",
+      label: fieldMap.windowLabel?.trim() || (hasMonetary ? "Credit Balance" : "Quota"),
+      usedPercent,
+      remainingPercent,
+      remainingAmount,
+      limitAmount,
+      ...(hasMonetary && unit ? { unit } : {}),
+      resetsAt: reset.iso,
+      resetsAtMs: reset.ms,
+      exhausted,
+    });
+  }
+
+  const hasAnyData = windows.length > 0 || extraUsage !== null;
+  return {
+    nodeId: meta.nodeId,
+    ...(meta.scope ? { scope: meta.scope } : {}),
+    provider: meta.provider,
+    displayName: meta.displayName,
+    status: hasAnyData ? "ok" : "unavailable",
+    source: meta.source,
+    planType,
+    reason: hasAnyData ? null : "mapped_fields_empty",
+    windows,
+    buckets: [],
+    extraUsage,
+    fetchedAt: meta.fetchedAt,
+    stale: false,
+    lastError: null,
+  };
+}
+
+function readSecretTokenFileInMemory(filePath: string): { token: string } | { errorCode: string } {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) {
+      return { errorCode: "NOT_A_FILE" };
+    }
+    if (st.size > MAX_TOKEN_FILE_BYTES) {
+      return { errorCode: "FILE_TOO_LARGE" };
+    }
+    const raw = readFileSync(filePath, "utf-8").trim();
+    if (!raw) {
+      return { errorCode: "EMPTY_TOKEN_FILE" };
+    }
+    return { token: raw };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return { errorCode: typeof code === "string" && code ? code : "READ_FAILED" };
+  }
+}
+
+export class GenericHttpQuotaAdapter implements QuotaProviderAdapter {
+  public readonly id: string;
+  public readonly displayName: string;
+  public readonly source: QuotaDataSource = "custom_api";
+  public readonly supportsBackgroundRefresh = true;
+
+  constructor(private readonly config: CustomQuotaHttpProviderConfig) {
+    this.id = config.id;
+    this.displayName = config.displayName;
+  }
+
+  public async probe(ctx: QuotaProbeContext): Promise<ProviderQuotaReading> {
+    const fetchedAt = ctx.now();
+    const meta: CustomQuotaParseMeta = {
+      nodeId: ctx.nodeId,
+      scope: this.config.scope,
+      provider: this.config.id,
+      displayName: this.config.displayName,
+      source: "custom_api",
+      fetchedAt,
+    };
+
+    // Defense-in-depth protocol validation
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(this.config.url);
+    } catch {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "invalid_url",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: "Custom quota provider URL is invalid.",
+      };
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "invalid_url_protocol",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: "Only http:// and https:// URLs are allowed for custom quota providers.",
+      };
+    }
+
+    const secretsToScrub: string[] = [];
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+
+    if (this.config.headers) {
+      for (const [k, v] of Object.entries(this.config.headers)) {
+        headers[k] = v;
+        if (SENSITIVE_HEADER_NAME_RE.test(k) && v.trim()) {
+          secretsToScrub.push(v.trim());
+          // Also scrub bare token after "Bearer " / "Basic "
+          const stripped = v.trim().replace(/^(?:Bearer|Basic|Token)\s+/i, "");
+          if (stripped && stripped !== v.trim()) {
+            secretsToScrub.push(stripped);
+          }
+        }
+      }
+    }
+
+    const auth = this.config.auth;
+    if (auth && (auth.type === "bearer_file" || auth.type === "header_file")) {
+      const tokenPath = auth.tokenFilePath ?? "";
+      const readRes = readSecretTokenFileInMemory(tokenPath);
+      if ("errorCode" in readRes) {
+        return {
+          nodeId: ctx.nodeId,
+          scope: this.config.scope,
+          provider: this.id,
+          displayName: this.displayName,
+          status: "auth_error",
+          source: this.source,
+          planType: null,
+          reason: "token_file_error",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt,
+          stale: false,
+          lastError: `Unable to read auth token file (${readRes.errorCode}).`,
+        };
+      }
+      secretsToScrub.push(readRes.token);
+      if (auth.type === "bearer_file") {
+        headers.Authorization = `Bearer ${readRes.token}`;
+      } else if (auth.headerName) {
+        headers[auth.headerName] = readRes.token;
+      }
+    }
+
+    if (
+      this.config.method === "POST" &&
+      this.config.body !== undefined &&
+      !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")
+    ) {
+      headers["Content-Type"] = "application/json";
+    }
+
+    const fetchFn = ctx.fetchImpl ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
+
+    try {
+      const resp = await fetchFn(parsedUrl.toString(), {
+        method: this.config.method,
+        headers,
+        ...(this.config.method === "POST" && this.config.body !== undefined
+          ? { body: this.config.body }
+          : {}),
+        signal: controller.signal,
+      });
+
+      if (resp.status === 429) {
+        const retryHeader = resp.headers.get("retry-after");
+        let retryAfterSeconds: number | null = null;
+        if (retryHeader) {
+          const asInt = Number.parseInt(retryHeader.trim(), 10);
+          if (Number.isFinite(asInt) && asInt >= 0) {
+            retryAfterSeconds = asInt;
+          } else {
+            const dt = Date.parse(retryHeader);
+            if (Number.isFinite(dt)) {
+              retryAfterSeconds = Math.max(0, Math.ceil((dt - fetchedAt) / 1000));
+            }
+          }
+        }
+        return {
+          nodeId: ctx.nodeId,
+          scope: this.config.scope,
+          provider: this.id,
+          displayName: this.displayName,
+          status: "rate_limited",
+          source: this.source,
+          planType: null,
+          reason: "rate_limited",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt,
+          stale: false,
+          lastError: "Custom quota endpoint returned HTTP 429; backoff applied.",
+          httpStatus: 429,
+          retryAfterSeconds,
+        };
+      }
+
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          nodeId: ctx.nodeId,
+          scope: this.config.scope,
+          provider: this.id,
+          displayName: this.displayName,
+          status: "auth_error",
+          source: this.source,
+          planType: null,
+          reason: "http_auth_error",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt,
+          stale: false,
+          lastError: `Custom quota endpoint returned HTTP ${resp.status}.`,
+          httpStatus: resp.status,
+        };
+      }
+
+      const rawText = await resp.text();
+      if (rawText.length > MAX_CUSTOM_HTTP_RESPONSE_BYTES) {
+        return {
+          nodeId: ctx.nodeId,
+          scope: this.config.scope,
+          provider: this.id,
+          displayName: this.displayName,
+          status: "error",
+          source: this.source,
+          planType: null,
+          reason: "response_too_large",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt,
+          stale: false,
+          lastError: "Custom quota endpoint response exceeded 1 MiB limit.",
+          httpStatus: resp.status,
+        };
+      }
+
+      if (!resp.ok) {
+        const snippet = scrubCustomSecrets(rawText.trim(), secretsToScrub).slice(0, 240);
+        return {
+          nodeId: ctx.nodeId,
+          scope: this.config.scope,
+          provider: this.id,
+          displayName: this.displayName,
+          status: "error",
+          source: this.source,
+          planType: null,
+          reason: "http_error",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt,
+          stale: false,
+          lastError: snippet
+            ? `Custom quota endpoint returned HTTP ${resp.status}: ${snippet}`
+            : `Custom quota endpoint returned HTTP ${resp.status}.`,
+          httpStatus: resp.status,
+        };
+      }
+
+      let body: unknown;
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        return {
+          nodeId: ctx.nodeId,
+          scope: this.config.scope,
+          provider: this.id,
+          displayName: this.displayName,
+          status: "error",
+          source: this.source,
+          planType: null,
+          reason: "invalid_json",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt,
+          stale: false,
+          lastError: "Custom quota endpoint did not return valid JSON.",
+          httpStatus: resp.status,
+        };
+      }
+
+      const reading =
+        this.config.responseFormat === "mapped" && this.config.fieldMap
+          ? parseMappedQuotaPayload(body, this.config.fieldMap, meta)
+          : parseNousV1QuotaPayload(body, meta);
+
+      return {
+        ...reading,
+        httpStatus: resp.status,
+        ...(reading.lastError
+          ? { lastError: scrubCustomSecrets(reading.lastError, secretsToScrub).slice(0, 512) }
+          : {}),
+      };
+    } catch (err) {
+      const isAbort =
+        (err instanceof Error && err.name === "AbortError") ||
+        controller.signal.aborted;
+      const safeErr = scrubCustomSecrets(
+        err instanceof Error ? err.message : String(err),
+        secretsToScrub,
+      ).slice(0, 512);
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: isAbort ? "timeout" : "network_error",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: isAbort
+          ? `Custom quota HTTP request timed out after ${this.config.timeoutMs}ms.`
+          : safeErr,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export class GenericCommandQuotaAdapter implements QuotaProviderAdapter {
+  public readonly id: string;
+  public readonly displayName: string;
+  public readonly source: QuotaDataSource = "custom_command";
+  public readonly supportsBackgroundRefresh = true;
+
+  constructor(private readonly config: CustomQuotaCommandProviderConfig) {
+    this.id = config.id;
+    this.displayName = config.displayName;
+  }
+
+  public async probe(ctx: QuotaProbeContext): Promise<ProviderQuotaReading> {
+    const fetchedAt = ctx.now();
+    const meta: CustomQuotaParseMeta = {
+      nodeId: ctx.nodeId,
+      scope: this.config.scope,
+      provider: this.id,
+      displayName: this.displayName,
+      source: "custom_command",
+      fetchedAt,
+    };
+
+    const rawCmd = this.config.command.trim();
+    const isExplicitPath = rawCmd.includes("/") || rawCmd.includes("\\");
+    let resolvedBin: string | null = null;
+    if (isExplicitPath) {
+      resolvedBin = existsSync(rawCmd) ? rawCmd : null;
+    } else {
+      const searchDirs = resolveBundledToolBinDirs({ extraDirs: ctx.extraBinDirs });
+      resolvedBin = ctx.lookupExecutable(rawCmd, searchDirs);
+    }
+
+    if (!resolvedBin) {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "unavailable",
+        source: this.source,
+        planType: null,
+        reason: "command_not_found",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: `Custom quota command not found: ${redactCliOutput(rawCmd)}`,
+      };
+    }
+
+    const spawnFn = ctx.spawnProcess ?? spawn;
+    const unwrapped = unwrapWindowsCommandShim(resolvedBin, { rejectUnwrappedBatch: true });
+    const env = sanitizeSubprocessEnv(process.env, {
+      AGENT_BROWSER_NO_VERSION_CHECK: "1",
+    });
+
+    const child = spawnFn(unwrapped.command, [...unwrapped.argsPrefix, ...this.config.args], {
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      env,
+    });
+
+    let stdoutBuf = "";
+    let stderrBuf = "";
+    let timedOut = false;
+    const state: { closed: boolean; spawnErr: Error | null; exitCode: number | null } = {
+      closed: false,
+      spawnErr: null,
+      exitCode: null,
+    };
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stdoutBuf.length < MAX_CUSTOM_CMD_STDOUT_BYTES) {
+        stdoutBuf += chunk.toString().slice(0, MAX_CUSTOM_CMD_STDOUT_BYTES - stdoutBuf.length);
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderrBuf.length < MAX_CUSTOM_CMD_STDERR_BYTES) {
+        stderrBuf += chunk.toString().slice(0, MAX_CUSTOM_CMD_STDERR_BYTES - stderrBuf.length);
+      }
+    });
+
+    const closePromise = new Promise<void>((resolve) => {
+      child.once("error", (err) => {
+        state.spawnErr = err;
+        state.closed = true;
+        resolve();
+      });
+      child.once("close", (code) => {
+        state.exitCode = code;
+        state.closed = true;
+        resolve();
+      });
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (!state.closed && child.pid) {
+        void killProcessTree(child.pid, 1500);
+      }
+    }, this.config.timeoutMs);
+
+    try {
+      await closePromise;
+    } finally {
+      clearTimeout(timer);
+      if (!state.closed && child.pid) {
+        await killProcessTree(child.pid, 1500);
+        await Promise.race([closePromise, new Promise<void>((r) => setTimeout(r, 2000))]);
+      }
+    }
+
+    if (timedOut) {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "timeout",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: `Custom quota command timed out after ${this.config.timeoutMs}ms.`,
+      };
+    }
+
+    if (state.spawnErr !== null) {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "spawn_error",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: redactCliOutput(state.spawnErr.message).slice(0, 512),
+      };
+    }
+
+    const parsed = extractJsonObject(stdoutBuf);
+    if (state.exitCode !== 0 && !parsed) {
+      const safeErr = redactCliOutput(
+        stderrBuf.trim() || stdoutBuf.trim() || `Command exited with code ${state.exitCode ?? "null"}`,
+      );
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "command_error",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: safeErr.slice(0, 512),
+      };
+    }
+
+    if (!parsed) {
+      return {
+        nodeId: ctx.nodeId,
+        scope: this.config.scope,
+        provider: this.id,
+        displayName: this.displayName,
+        status: "error",
+        source: this.source,
+        planType: null,
+        reason: "invalid_json",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt,
+        stale: false,
+        lastError: "Custom quota command did not output valid JSON on stdout.",
+      };
+    }
+
+    return parseNousV1QuotaPayload(parsed, meta);
+  }
+}
+
+export function createCustomQuotaAdapter(
+  config: CustomQuotaProviderConfig,
+): QuotaProviderAdapter {
+  if (config.kind === "http_json") {
+    return new GenericHttpQuotaAdapter(config);
+  }
+  return new GenericCommandQuotaAdapter(config);
+}
+
+export async function probeCustomQuotaProvider(
+  config: CustomQuotaProviderConfig,
+  opts: Partial<QuotaProbeContext> = {},
+): Promise<ProviderQuotaReading> {
+  const ctx: QuotaProbeContext = {
+    nodeId: opts.nodeId ?? (config.scope === "node" && config.nodeId ? config.nodeId : HUB_QUOTA_NODE_ID),
+    extraBinDirs: opts.extraBinDirs,
+    now: opts.now ?? Date.now,
+    lookupExecutable: opts.lookupExecutable ?? findExecutableOnPath,
+    execCli: opts.execCli ?? defaultExecQuotaCli,
+    spawnProcess: opts.spawnProcess,
+    fetchImpl: opts.fetchImpl,
+    homeDir: opts.homeDir,
+  };
+  const adapter = createCustomQuotaAdapter(config);
+  return adapter.probe(ctx);
+}
+
 export interface ProbeNodeProviderQuotaOptions {
   nodeId: string;
   provider?: string;
   allowManualClaudeOAuth?: boolean;
   skipIfCredentialFingerprintMatches?: string;
+  customProviders?: CustomQuotaProviderConfig[];
   extraBinDirs?: string[];
   adapters?: QuotaProviderAdapter[];
   now?: () => number;
@@ -1160,7 +2109,11 @@ export async function probeNodeProviderQuota(
     return { nodeId: opts.nodeId, checkedAt, readings: [reading] };
   }
 
-  const adapters = opts.adapters ?? createDefaultSafeQuotaAdapters();
+  const baseAdapters = opts.adapters ?? createDefaultSafeQuotaAdapters();
+  const customAdapters = (opts.customProviders ?? [])
+    .filter((cfg) => cfg.enabled || (targetProvider && cfg.id.toLowerCase() === targetProvider))
+    .map((cfg) => createCustomQuotaAdapter(cfg));
+  const adapters = [...baseAdapters, ...customAdapters];
   const selected = targetProvider
     ? adapters.filter((a) => a.id.toLowerCase() === targetProvider)
     : adapters;

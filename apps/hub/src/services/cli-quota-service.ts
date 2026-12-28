@@ -1,12 +1,19 @@
 import { redactSecrets } from "@nous/knowledge";
+import { probeCustomQuotaProvider } from "@nous/node-runtimes";
 import {
   CliUpdateResultSchema,
+  CustomQuotaProviderConfigSchema,
+  CustomQuotaProviderUpsertSchema,
+  HUB_QUOTA_NODE_ID,
   NodeCliVersionsReportSchema,
   NodeProviderQuotaReportSchema,
   ProviderQuotaPolicySchema,
   type AcpExtensionEventPayload,
   type CliUpdateResult,
   type CliVersionEntry,
+  type CustomQuotaProviderConfig,
+  type CustomQuotaProviderUpsert,
+  type CustomQuotaProviderView,
   type FleetCliVersionsResponse,
   type NodeCliVersionsReport,
   type Platform,
@@ -37,6 +44,94 @@ export const CLAUDE_429_BACKOFF_SCHEDULE_MS = [
 ] as const;
 
 const POLICY_META_KEY = "provider_quota_policy";
+const CUSTOM_PROVIDERS_META_KEY = "custom_quota_providers_v1";
+const MAX_CUSTOM_QUOTA_PROVIDERS = 32;
+
+const SENSITIVE_HEADER_KEY_RE =
+  /^(?:proxy-)?authorization$|^cookie$|^set-cookie$|token|api[-_]?key|secret|password|credential/i;
+
+const HUB_QUOTA_NODE_STUB = {
+  id: HUB_QUOTA_NODE_ID,
+  name: "Hub",
+} as Pick<NodeRecord, "id" | "name">;
+
+export function maskSecretFilePath(filePath: string): string {
+  const normalized = filePath.trim().replace(/\\/g, "/");
+  if (!normalized) return "***";
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length <= 1) return "***";
+  const base = parts[parts.length - 1]!;
+  return `.../${base}`;
+}
+
+/**
+ * Produces a client-safe redacted view of a CustomQuotaProviderConfig.
+ * Raw auth token file paths and sensitive header values are NEVER exposed.
+ */
+export function toCustomQuotaProviderView(
+  cfg: CustomQuotaProviderConfig,
+): CustomQuotaProviderView {
+  if (cfg.kind === "command") {
+    return {
+      id: cfg.id,
+      displayName: cfg.displayName,
+      enabled: cfg.enabled,
+      scope: cfg.scope,
+      ...(cfg.nodeId ? { nodeId: cfg.nodeId } : {}),
+      kind: "command",
+      command: cfg.command,
+      args: cfg.args.map((a) => redactSecrets(a)),
+      timeoutMs: cfg.timeoutMs,
+    };
+  }
+
+  const redactedHeaderNames: string[] = [];
+  let safeHeaders: Record<string, string> | undefined;
+  if (cfg.headers && Object.keys(cfg.headers).length > 0) {
+    safeHeaders = {};
+    for (const [k, v] of Object.entries(cfg.headers)) {
+      if (SENSITIVE_HEADER_KEY_RE.test(k)) {
+        safeHeaders[k] = "[REDACTED]";
+        redactedHeaderNames.push(k);
+      } else {
+        const cleaned = redactSecrets(v);
+        safeHeaders[k] = cleaned;
+        if (cleaned !== v) {
+          redactedHeaderNames.push(k);
+        }
+      }
+    }
+  }
+
+  const safeAuth = cfg.auth
+    ? {
+        type: cfg.auth.type,
+        ...(cfg.auth.headerName ? { headerName: cfg.auth.headerName } : {}),
+        hasTokenFile: Boolean(cfg.auth.tokenFilePath),
+        ...(cfg.auth.tokenFilePath
+          ? { tokenFilePathMasked: maskSecretFilePath(cfg.auth.tokenFilePath) }
+          : {}),
+      }
+    : undefined;
+
+  return {
+    id: cfg.id,
+    displayName: cfg.displayName,
+    enabled: cfg.enabled,
+    scope: cfg.scope,
+    ...(cfg.nodeId ? { nodeId: cfg.nodeId } : {}),
+    kind: "http_json",
+    url: cfg.url,
+    method: cfg.method,
+    ...(safeHeaders ? { headers: safeHeaders } : {}),
+    redactedHeaderNames,
+    ...(cfg.body !== undefined ? { body: redactSecrets(cfg.body) } : {}),
+    ...(safeAuth ? { auth: safeAuth } : {}),
+    timeoutMs: cfg.timeoutMs,
+    responseFormat: cfg.responseFormat,
+    ...(cfg.fieldMap ? { fieldMap: cfg.fieldMap } : {}),
+  };
+}
 
 const METHOD_NOT_FOUND_RE =
   /method_not_found|unknown\s+(?:rpc\s+)?method|unsupported\s+(?:rpc\s+)?method|not\s+implemented/i;
@@ -258,6 +353,7 @@ export class HubCliQuotaService {
   private readonly quotaCache = new Map<string, QuotaCacheRecord>();
   private readonly quotaInFlight = new Map<string, Promise<void>>();
   private readonly nodeQuotaStatus = new Map<string, ProviderQuotaNodeStatus>();
+  private customProviders: CustomQuotaProviderConfig[] = [];
   private policy: ProviderQuotaPolicy;
   private backgroundTimer: NodeJS.Timeout | null = null;
   private readonly backgroundIntervalMs: number;
@@ -270,6 +366,7 @@ export class HubCliQuotaService {
     this.now = opts.now ?? Date.now;
     this.jitter = opts.jitter ?? Math.random;
     this.policy = this.loadPersistedPolicy(opts.initialPolicy);
+    this.customProviders = this.loadPersistedCustomProviders();
     this.backgroundIntervalMs =
       opts.backgroundRefreshIntervalMs === 0
         ? 0
@@ -277,6 +374,275 @@ export class HubCliQuotaService {
             QUOTA_BACKGROUND_MIN_INTERVAL_MS,
             opts.backgroundRefreshIntervalMs ?? this.policy.backgroundRefreshMinIntervalMs,
           );
+  }
+
+  private loadPersistedCustomProviders(): CustomQuotaProviderConfig[] {
+    try {
+      const row = this.ctx.coreDb.db
+        .prepare("SELECT value FROM schema_meta WHERE key = ?")
+        .get(CUSTOM_PROVIDERS_META_KEY) as { value?: string } | undefined;
+      if (!row?.value) return [];
+      const rawArr = JSON.parse(row.value) as unknown;
+      if (!Array.isArray(rawArr)) return [];
+      const valid: CustomQuotaProviderConfig[] = [];
+      for (const item of rawArr) {
+        const parsed = CustomQuotaProviderConfigSchema.safeParse(item);
+        if (parsed.success) {
+          valid.push(parsed.data);
+        }
+      }
+      return valid;
+    } catch {
+      return [];
+    }
+  }
+
+  private persistCustomProviders(): void {
+    this.ctx.coreDb.db
+      .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)")
+      .run(CUSTOM_PROVIDERS_META_KEY, JSON.stringify(this.customProviders));
+  }
+
+  public listCustomProviders(): CustomQuotaProviderView[] {
+    return this.customProviders.map((cfg) => toCustomQuotaProviderView(cfg));
+  }
+
+  public upsertCustomProvider(rawInput: CustomQuotaProviderUpsert): CustomQuotaProviderView {
+    const parsedInput = CustomQuotaProviderUpsertSchema.safeParse(rawInput);
+    if (!parsedInput.success) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_CUSTOM_PROVIDER",
+        parsedInput.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
+      );
+    }
+
+    const input = parsedInput.data;
+    const existingIdx = this.customProviders.findIndex((c) => c.id === input.id);
+    const existing = existingIdx >= 0 ? this.customProviders[existingIdx] : undefined;
+
+    if (!existing && this.customProviders.length >= MAX_CUSTOM_QUOTA_PROVIDERS) {
+      throw new CliQuotaHttpError(
+        400,
+        "CUSTOM_PROVIDER_LIMIT_EXCEEDED",
+        `At most ${MAX_CUSTOM_QUOTA_PROVIDERS} custom quota providers are allowed.`,
+      );
+    }
+
+    let mergedCandidate: unknown = input;
+    if (input.kind === "http_json") {
+      const prevHttp = existing?.kind === "http_json" ? existing : undefined;
+      let mergedHeaders: Record<string, string> | undefined = input.headers
+        ? { ...input.headers }
+        : undefined;
+      if (mergedHeaders && prevHttp?.headers) {
+        for (const [k, v] of Object.entries(mergedHeaders)) {
+          if (v === "[REDACTED]" && prevHttp.headers[k] !== undefined) {
+            mergedHeaders[k] = prevHttp.headers[k]!;
+          }
+        }
+      }
+      let mergedAuth: Record<string, unknown> | undefined;
+      if (input.auth) {
+        if (input.auth.type === "none") {
+          mergedAuth = { type: "none" };
+        } else {
+          const tokenFilePath =
+            input.auth.tokenFilePath && input.auth.tokenFilePath.trim().length > 0
+              ? input.auth.tokenFilePath.trim()
+              : prevHttp?.auth?.tokenFilePath;
+          mergedAuth = {
+            type: input.auth.type,
+            ...(input.auth.type === "header_file" && input.auth.headerName
+              ? { headerName: input.auth.headerName }
+              : {}),
+            ...(tokenFilePath ? { tokenFilePath } : {}),
+          };
+        }
+      }
+
+      mergedCandidate = {
+        ...input,
+        ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+        ...(mergedAuth ? { auth: mergedAuth } : {}),
+      };
+    }
+
+    const validated = CustomQuotaProviderConfigSchema.safeParse(mergedCandidate);
+    if (!validated.success) {
+      throw new CliQuotaHttpError(
+        400,
+        "INVALID_CUSTOM_PROVIDER",
+        validated.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
+      );
+    }
+
+    const saved = validated.data;
+    if (existingIdx >= 0) {
+      this.customProviders[existingIdx] = saved;
+    } else {
+      this.customProviders.push(saved);
+    }
+    this.persistCustomProviders();
+
+    // Clear cached readings for this provider ID across nodes/hub so updated config takes effect cleanly
+    this.clearCachedReadingsForProvider(saved.id);
+    return toCustomQuotaProviderView(saved);
+  }
+
+  public deleteCustomProvider(id: string): { ok: true; id: string; deleted: true } {
+    const normalizedId = id.trim().toLowerCase();
+    const idx = this.customProviders.findIndex((c) => c.id === normalizedId);
+    if (idx < 0) {
+      throw new CliQuotaHttpError(
+        404,
+        "CUSTOM_PROVIDER_NOT_FOUND",
+        `Unknown custom quota provider: ${id}`,
+      );
+    }
+    this.customProviders.splice(idx, 1);
+    this.persistCustomProviders();
+    this.clearCachedReadingsForProvider(normalizedId);
+    return { ok: true, id: normalizedId, deleted: true };
+  }
+
+  private clearCachedReadingsForProvider(providerId: string): void {
+    const suffix = `::${normalizeQuotaProviderId(providerId)}`;
+    for (const key of [...this.quotaCache.keys()]) {
+      if (key.endsWith(suffix)) {
+        this.quotaCache.delete(key);
+      }
+    }
+  }
+
+  public async testCustomProvider(
+    id: string,
+  ): Promise<{ ok: boolean; reading: ProviderQuotaReading }> {
+    const normalizedId = id.trim().toLowerCase();
+    const cfg = this.customProviders.find((c) => c.id === normalizedId);
+    if (!cfg) {
+      throw new CliQuotaHttpError(
+        404,
+        "CUSTOM_PROVIDER_NOT_FOUND",
+        `Unknown custom quota provider: ${id}`,
+      );
+    }
+
+    if (cfg.scope === "hub") {
+      const rawReading = await probeCustomQuotaProvider(cfg, {
+        nodeId: HUB_QUOTA_NODE_ID,
+        fetchImpl: this.fetchImpl,
+        now: this.now,
+      });
+      const sanitized: ProviderQuotaReading = {
+        ...rawReading,
+        nodeId: HUB_QUOTA_NODE_ID,
+        nodeName: "Hub",
+        scope: "hub",
+        lastError: rawReading.lastError ? redactSecrets(rawReading.lastError).slice(0, 512) : null,
+      };
+      if (cfg.enabled) {
+        this.mergeQuotaReadingIntoCache(HUB_QUOTA_NODE_STUB, sanitized);
+      }
+      return { ok: sanitized.status === "ok", reading: sanitized };
+    }
+
+    const nodeId = cfg.nodeId!;
+    const node = this.ctx.orchestrator.getNode(nodeId);
+    if (!node) {
+      throw new CliQuotaHttpError(404, "NODE_NOT_FOUND", `Unknown node: ${nodeId}`);
+    }
+    if (!this.ctx.nodeBridge.isNodeConnected(nodeId)) {
+      throw new CliQuotaHttpError(503, "NODE_OFFLINE", `Node "${nodeId}" is offline`);
+    }
+
+    try {
+      const raw = await this.ctx.nodeBridge.callNodeRpc<unknown>(
+        nodeId,
+        "node.provider_quota",
+        {
+          provider: cfg.id,
+          force: true,
+          allowManualClaudeOAuth: false,
+          customProviders: [cfg],
+        },
+        { priority: "control", timeoutMs: Math.min(65_000, cfg.timeoutMs + 10_000) },
+      );
+      const report = NodeProviderQuotaReportSchema.parse(raw);
+      const found = report.readings.find((r) => normalizeQuotaProviderId(r.provider) === cfg.id);
+      const reading: ProviderQuotaReading = found
+        ? {
+            ...found,
+            nodeId: node.id,
+            nodeName: node.name,
+            scope: "node",
+            lastError: found.lastError ? redactSecrets(found.lastError).slice(0, 512) : null,
+          }
+        : {
+            nodeId: node.id,
+            nodeName: node.name,
+            scope: "node",
+            provider: cfg.id,
+            displayName: cfg.displayName,
+            status: "unsupported_by_node",
+            source: cfg.kind === "http_json" ? "custom_api" : "custom_command",
+            planType: null,
+            reason: "unsupported_by_node",
+            windows: [],
+            buckets: [],
+            extraUsage: null,
+            fetchedAt: this.now(),
+            stale: false,
+            lastError: "Node agent did not return a reading for this custom quota provider; upgrade the node agent.",
+          };
+      if (cfg.enabled && found) {
+        this.mergeQuotaReadingIntoCache(node, reading);
+      }
+      return { ok: reading.status === "ok", reading };
+    } catch (err) {
+      if (err instanceof NodeNotConnectedError) {
+        throw new CliQuotaHttpError(503, "NODE_OFFLINE", `Node "${nodeId}" is offline`);
+      }
+      if (isUnsupportedRpcError(err)) {
+        const reading: ProviderQuotaReading = {
+          nodeId: node.id,
+          nodeName: node.name,
+          scope: "node",
+          provider: cfg.id,
+          displayName: cfg.displayName,
+          status: "unsupported_by_node",
+          source: cfg.kind === "http_json" ? "custom_api" : "custom_command",
+          planType: null,
+          reason: "unsupported_by_node",
+          windows: [],
+          buckets: [],
+          extraUsage: null,
+          fetchedAt: this.now(),
+          stale: false,
+          lastError: "Node agent predates provider quota support; upgrade the node agent.",
+        };
+        return { ok: false, reading };
+      }
+      const safeErr = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
+      const reading: ProviderQuotaReading = {
+        nodeId: node.id,
+        nodeName: node.name,
+        scope: "node",
+        provider: cfg.id,
+        displayName: cfg.displayName,
+        status: "error",
+        source: cfg.kind === "http_json" ? "custom_api" : "custom_command",
+        planType: null,
+        reason: "rpc_error",
+        windows: [],
+        buckets: [],
+        extraUsage: null,
+        fetchedAt: this.now(),
+        stale: false,
+        lastError: safeErr,
+      };
+      return { ok: false, reading };
+    }
   }
 
   private loadPersistedPolicy(seed?: Partial<ProviderQuotaPolicy>): ProviderQuotaPolicy {
@@ -789,7 +1155,7 @@ export class HubCliQuotaService {
   }
 
   private mergeQuotaReadingIntoCache(
-    node: NodeRecord,
+    node: Pick<NodeRecord, "id" | "name">,
     incoming: ProviderQuotaReading,
   ): ProviderQuotaReading {
     const now = this.now();
@@ -908,12 +1274,92 @@ export class HubCliQuotaService {
     };
   }
 
+  private async refreshHubCustomProviders(opts: {
+    provider?: string;
+    force: boolean;
+  }): Promise<void> {
+    const targetProv = opts.provider ? normalizeQuotaProviderId(opts.provider) : undefined;
+    const hubCustoms = this.customProviders.filter(
+      (c) => c.enabled && c.scope === "hub" && (!targetProv || c.id === targetProv),
+    );
+    if (hubCustoms.length === 0) return;
+
+    const now = this.now();
+    await Promise.all(
+      hubCustoms.map(async (cfg) => {
+        const key = this.quotaKey(HUB_QUOTA_NODE_ID, cfg.id);
+        const existing = this.quotaCache.get(key);
+        if (!opts.force && existing && now - existing.latest.fetchedAt < this.policy.freshnessTtlMs) {
+          return;
+        }
+        if (existing?.cooldownUntilMs && now < existing.cooldownUntilMs && !opts.force) {
+          return;
+        }
+        const flightKey = `${HUB_QUOTA_NODE_ID}::${cfg.id}`;
+        const inflight = this.quotaInFlight.get(flightKey);
+        if (inflight) {
+          await inflight;
+          return;
+        }
+        const task = (async () => {
+          try {
+            const rawReading = await probeCustomQuotaProvider(cfg, {
+              nodeId: HUB_QUOTA_NODE_ID,
+              fetchImpl: this.fetchImpl,
+              now: this.now,
+            });
+            this.mergeQuotaReadingIntoCache(HUB_QUOTA_NODE_STUB, {
+              ...rawReading,
+              nodeId: HUB_QUOTA_NODE_ID,
+              nodeName: "Hub",
+              scope: "hub",
+            });
+          } catch (err) {
+            const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 512);
+            this.mergeQuotaReadingIntoCache(HUB_QUOTA_NODE_STUB, {
+              nodeId: HUB_QUOTA_NODE_ID,
+              nodeName: "Hub",
+              scope: "hub",
+              provider: cfg.id,
+              displayName: cfg.displayName,
+              status: "error",
+              source: cfg.kind === "http_json" ? "custom_api" : "custom_command",
+              planType: null,
+              reason: "probe_error",
+              windows: [],
+              buckets: [],
+              extraUsage: null,
+              fetchedAt: this.now(),
+              stale: false,
+              lastError: safeMsg,
+            });
+          } finally {
+            this.quotaInFlight.delete(flightKey);
+          }
+        })();
+        this.quotaInFlight.set(flightKey, task);
+        await task;
+      }),
+    );
+  }
+
   private async refreshSafeNativeQuotaForNode(
     node: NodeRecord,
     opts: { provider?: string; force: boolean },
   ): Promise<void> {
     const targetProv = opts.provider ? normalizeQuotaProviderId(opts.provider) : undefined;
     if (targetProv === "claude") return; // Never called via safe native path
+
+    const nodeCustoms = this.customProviders.filter(
+      (c) => c.enabled && c.scope === "node" && c.nodeId === node.id,
+    );
+    const matchingCustoms = targetProv
+      ? nodeCustoms.filter((c) => c.id === targetProv)
+      : nodeCustoms;
+    const isBuiltInTarget = targetProv === "antigravity" || targetProv === "codex";
+    if (targetProv && !isBuiltInTarget && matchingCustoms.length === 0) {
+      return;
+    }
 
     const now = this.now();
     if (!this.ctx.nodeBridge.isNodeConnected(node.id)) {
@@ -926,7 +1372,9 @@ export class HubCliQuotaService {
       return;
     }
 
-    const providersToCheck = targetProv ? [targetProv] : ["antigravity", "codex"];
+    const providersToCheck = targetProv
+      ? [targetProv]
+      : ["antigravity", "codex", ...matchingCustoms.map((c) => c.id)];
     if (!opts.force) {
       const allFresh = providersToCheck.every((p) => {
         const rec = this.quotaCache.get(this.quotaKey(node.id, p));
@@ -959,6 +1407,7 @@ export class HubCliQuotaService {
             ...(targetProv ? { provider: targetProv } : {}),
             force: opts.force,
             allowManualClaudeOAuth: false,
+            ...(matchingCustoms.length > 0 ? { customProviders: matchingCustoms } : {}),
           },
           { priority: "control", timeoutMs: 30_000 },
         );
@@ -998,14 +1447,23 @@ export class HubCliQuotaService {
           status: "error",
           error: safeMsg,
         });
+        const customById = new Map(matchingCustoms.map((c) => [c.id, c]));
         for (const p of providersToCheck) {
+          const customCfg = customById.get(p);
           this.mergeQuotaReadingIntoCache(node, {
             nodeId: node.id,
             nodeName: node.name,
+            ...(customCfg ? { scope: "node" as const } : {}),
             provider: p,
-            displayName: providerDisplayName(p),
+            displayName: customCfg?.displayName ?? providerDisplayName(p),
             status: "error",
-            source: p === "codex" ? "official_rpc" : "official_cli",
+            source: customCfg
+              ? customCfg.kind === "http_json"
+                ? "custom_api"
+                : "custom_command"
+              : p === "codex"
+                ? "official_rpc"
+                : "official_cli",
             planType: null,
             reason: "rpc_error",
             windows: [],
@@ -1135,9 +1593,10 @@ export class HubCliQuotaService {
     const onlineNodes = this.ctx.orchestrator
       .listNodes()
       .filter((n) => this.ctx.nodeBridge.isNodeConnected(n.id));
-    await Promise.all(
-      onlineNodes.map((node) => this.refreshSafeNativeQuotaForNode(node, { force: opts.force })),
-    );
+    await Promise.all([
+      this.refreshHubCustomProviders({ force: opts.force }),
+      ...onlineNodes.map((node) => this.refreshSafeNativeQuotaForNode(node, { force: opts.force })),
+    ]);
   }
 
   private buildProviderQuotaResponse(filter: {
@@ -1147,11 +1606,53 @@ export class HubCliQuotaService {
     const now = this.now();
     const targetProvider = filter.provider ? normalizeQuotaProviderId(filter.provider) : undefined;
     const allNodes = this.ctx.orchestrator.listNodes();
-    const targetNodes = filter.nodeId ? allNodes.filter((n) => n.id === filter.nodeId) : allNodes;
+    const targetNodes =
+      filter.nodeId === HUB_QUOTA_NODE_ID
+        ? []
+        : filter.nodeId
+          ? allNodes.filter((n) => n.id === filter.nodeId)
+          : allNodes;
 
     const readings: ProviderQuotaReading[] = [];
     const nodeStatuses: ProviderQuotaNodeStatus[] = [];
 
+    // 1. Hub-scoped enabled custom providers (visible across nodes or when filtering by nodeId="hub")
+    if (!filter.nodeId || filter.nodeId === HUB_QUOTA_NODE_ID) {
+      const hubCustoms = this.customProviders.filter(
+        (c) => c.enabled && c.scope === "hub" && (!targetProvider || c.id === targetProvider),
+      );
+      for (const cfg of hubCustoms) {
+        const rec = this.quotaCache.get(this.quotaKey(HUB_QUOTA_NODE_ID, cfg.id));
+        if (rec) {
+          readings.push({
+            ...this.materializeReading(rec),
+            nodeId: HUB_QUOTA_NODE_ID,
+            nodeName: "Hub",
+            scope: "hub",
+          });
+        } else {
+          readings.push({
+            nodeId: HUB_QUOTA_NODE_ID,
+            nodeName: "Hub",
+            scope: "hub",
+            provider: cfg.id,
+            displayName: cfg.displayName,
+            status: "unavailable",
+            source: cfg.kind === "http_json" ? "custom_api" : "custom_command",
+            planType: null,
+            reason: "not_yet_probed",
+            windows: [],
+            buckets: [],
+            extraUsage: null,
+            fetchedAt: now,
+            stale: false,
+            lastError: null,
+          });
+        }
+      }
+    }
+
+    // 2. Execution node built-in & node-scoped custom providers
     for (const node of targetNodes) {
       const online = this.ctx.nodeBridge.isNodeConnected(node.id);
       const st = this.nodeQuotaStatus.get(node.id) ?? {
@@ -1162,14 +1663,25 @@ export class HubCliQuotaService {
       };
       nodeStatuses.push(st);
 
+      const nodeCustoms = this.customProviders.filter(
+        (c) => c.enabled && c.scope === "node" && c.nodeId === node.id,
+      );
+      const customById = new Map(nodeCustoms.map((c) => [c.id, c]));
+
       const candidateProviders = targetProvider
-        ? [targetProvider]
-        : ["antigravity", "codex", "claude"];
+        ? (["antigravity", "codex", "claude"].includes(targetProvider) || customById.has(targetProvider)
+            ? [targetProvider]
+            : [])
+        : ["antigravity", "codex", "claude", ...nodeCustoms.map((c) => c.id)];
 
       for (const prov of candidateProviders) {
+        const customCfg = customById.get(prov);
         const rec = this.quotaCache.get(this.quotaKey(node.id, prov));
         if (rec) {
-          readings.push(this.materializeReading(rec));
+          readings.push({
+            ...this.materializeReading(rec),
+            ...(customCfg ? { scope: "node" as const } : {}),
+          });
         } else if (prov === "claude") {
           readings.push({
             nodeId: node.id,
@@ -1191,10 +1703,17 @@ export class HubCliQuotaService {
           readings.push({
             nodeId: node.id,
             nodeName: node.name,
+            ...(customCfg ? { scope: "node" as const } : {}),
             provider: prov,
-            displayName: providerDisplayName(prov),
+            displayName: customCfg?.displayName ?? providerDisplayName(prov),
             status: "unsupported_by_node",
-            source: prov === "codex" ? "official_rpc" : "official_cli",
+            source: customCfg
+              ? customCfg.kind === "http_json"
+                ? "custom_api"
+                : "custom_command"
+              : prov === "codex"
+                ? "official_rpc"
+                : "official_cli",
             planType: null,
             reason: "unsupported_by_node",
             windows: [],
@@ -1208,10 +1727,17 @@ export class HubCliQuotaService {
           readings.push({
             nodeId: node.id,
             nodeName: node.name,
+            ...(customCfg ? { scope: "node" as const } : {}),
             provider: prov,
-            displayName: providerDisplayName(prov),
+            displayName: customCfg?.displayName ?? providerDisplayName(prov),
             status: "offline",
-            source: prov === "codex" ? "official_rpc" : "official_cli",
+            source: customCfg
+              ? customCfg.kind === "http_json"
+                ? "custom_api"
+                : "custom_command"
+              : prov === "codex"
+                ? "official_rpc"
+                : "official_cli",
             planType: null,
             reason: "node_offline",
             windows: [],
@@ -1239,20 +1765,30 @@ export class HubCliQuotaService {
   } = {}): Promise<ProviderQuotaResponse> {
     const targetProvider = opts.provider ? normalizeQuotaProviderId(opts.provider) : undefined;
     const allNodes = this.ctx.orchestrator.listNodes();
-    const targetNodes = opts.nodeId ? allNodes.filter((n) => n.id === opts.nodeId) : allNodes;
+    const targetNodes =
+      opts.nodeId === HUB_QUOTA_NODE_ID
+        ? []
+        : opts.nodeId
+          ? allNodes.filter((n) => n.id === opts.nodeId)
+          : allNodes;
 
-    // On GET, refresh ONLY safe native CLI adapters (antigravity, codex) if stale beyond 5m TTL.
+    // On GET, refresh ONLY safe native CLI adapters (antigravity, codex) & enabled custom providers if stale beyond 5m TTL.
     // NEVER trigger Claude OAuth on GET!
+    const tasks: Array<Promise<void>> = [];
+    if (!opts.nodeId || opts.nodeId === HUB_QUOTA_NODE_ID) {
+      tasks.push(this.refreshHubCustomProviders({ provider: targetProvider, force: false }));
+    }
     if (targetProvider !== "claude") {
-      await Promise.all(
-        targetNodes.map((node) =>
+      for (const node of targetNodes) {
+        tasks.push(
           this.refreshSafeNativeQuotaForNode(node, {
             provider: targetProvider,
             force: false,
           }),
-        ),
-      );
+        );
+      }
     }
+    await Promise.all(tasks);
 
     return this.buildProviderQuotaResponse(opts);
   }
@@ -1263,10 +1799,15 @@ export class HubCliQuotaService {
     force?: boolean;
   } = {}): Promise<ProviderQuotaResponse> {
     const targetProvider = opts.provider ? normalizeQuotaProviderId(opts.provider) : undefined;
+    const isHubOnly = opts.nodeId === HUB_QUOTA_NODE_ID;
     const allNodes = this.ctx.orchestrator.listNodes();
-    const targetNodes = opts.nodeId ? allNodes.filter((n) => n.id === opts.nodeId) : allNodes;
+    const targetNodes = isHubOnly
+      ? []
+      : opts.nodeId
+        ? allNodes.filter((n) => n.id === opts.nodeId)
+        : allNodes;
 
-    if (opts.nodeId && targetNodes.length === 0) {
+    if (opts.nodeId && !isHubOnly && targetNodes.length === 0) {
       throw new CliQuotaHttpError(404, "NODE_NOT_FOUND", `Unknown node: ${opts.nodeId}`);
     }
 
@@ -1281,14 +1822,24 @@ export class HubCliQuotaService {
       }
       await Promise.all(targetNodes.map((node) => this.refreshClaudeManualOAuthForNode(node)));
     } else {
-      await Promise.all(
-        targetNodes.map((node) =>
+      const tasks: Array<Promise<void>> = [];
+      if (!opts.nodeId || isHubOnly) {
+        tasks.push(
+          this.refreshHubCustomProviders({
+            provider: targetProvider,
+            force: opts.force ?? true,
+          }),
+        );
+      }
+      for (const node of targetNodes) {
+        tasks.push(
           this.refreshSafeNativeQuotaForNode(node, {
             provider: targetProvider,
             force: opts.force ?? true,
           }),
-        ),
-      );
+        );
+      }
+      await Promise.all(tasks);
     }
 
     return this.buildProviderQuotaResponse({

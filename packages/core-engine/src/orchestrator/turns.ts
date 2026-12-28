@@ -5,6 +5,7 @@ import {
   deriveSidechatTitle,
   isHardL2Rule,
   isToolCallMutating,
+  MAX_ERROR_PARTIAL_TEXT_CHARS,
   parseApprovalTargetScope,
   parseSubagentCallId,
   type AcpExtensionEventPayload,
@@ -20,7 +21,11 @@ import {
   type SessionStatus,
   type ToolCategory,
 } from "@nous/protocol";
-import { buildCoreHandoffPrompt, type HandoffTurnSummary } from "../continuity.js";
+import {
+  buildCoreHandoffPrompt,
+  redactContinuitySecrets,
+  type HandoffTurnSummary,
+} from "../continuity.js";
 import { CoreEventBus, type DurableEventBroadcast } from "../event-bus.js";
 import type { TurnBudgetEvaluation } from "./cost-budgets.js";
 import type { LiveStepFlushState, OrchestratorContext } from "./context.js";
@@ -1602,7 +1607,7 @@ export class TurnService {
           );
           break;
 
-        case "error":
+        case "error": {
           this.ctx.coreDb.db
             .prepare(
               `UPDATE sessions
@@ -1623,19 +1628,37 @@ export class TurnService {
           this.ctx.coreDb.db
             .prepare("UPDATE outbox_effects SET status = 'dead', last_error = ?, updated_at = ? WHERE run_id = ? AND effect_type = 'node.run_turn'")
             .run(ev.message, now, params.runId);
+          let persistedErrorEvent = ev;
+          if (typeof ev.partialText === "string") {
+            let safePartial = redactContinuitySecrets(ev.partialText);
+            if (this.ctx.options.redactSecrets) {
+              safePartial = this.ctx.options.redactSecrets(safePartial);
+            }
+            if (safePartial.trim().length > 0) {
+              if (safePartial.length > MAX_ERROR_PARTIAL_TEXT_CHARS) {
+                const suffix = "\n\n…[truncated]";
+                safePartial = `${safePartial.slice(0, MAX_ERROR_PARTIAL_TEXT_CHARS - suffix.length)}${suffix}`;
+              }
+              persistedErrorEvent = { ...ev, partialText: safePartial };
+            } else {
+              const { partialText: _omitted, ...rest } = ev;
+              persistedErrorEvent = rest;
+            }
+          }
           published.push(
             this.ctx.appendEventInTx(
               locked.id,
               locked.turnCount,
               params.generation,
               "error",
-              ev,
+              persistedErrorEvent,
               now,
               undefined,
               dedupKey,
             ),
           );
           break;
+        }
 
         default:
           published.push(

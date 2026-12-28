@@ -29,6 +29,7 @@ import {
   type ProviderQuotaResponse,
   type QuotaBucket,
   type QuotaDataSource,
+  type QuotaExtraUsage,
 } from "../lib/api.js";
 import { copyTextToClipboard } from "../lib/platform.js";
 import { formatInstallSourceBadge } from "./NodeCliVersionsSection.js";
@@ -70,7 +71,77 @@ export function formatQuotaSourcePill(source: QuotaDataSource): {
       return { label: "Manual OAuth", badgeClass: "ui-badge-warn" };
     case "official_api":
       return { label: "Official API", badgeClass: "ui-badge-ok" };
+    case "custom_api":
+      return { label: "Custom API", badgeClass: "ui-badge-ok" };
+    case "custom_command":
+      return { label: "Custom CLI", badgeClass: "ui-badge-ok" };
   }
+}
+
+const CURRENCY_SYMBOL_MAP: Record<string, { symbol: string; code: string }> = {
+  USD: { symbol: "$", code: "USD" },
+  $: { symbol: "$", code: "USD" },
+  EUR: { symbol: "€", code: "EUR" },
+  "€": { symbol: "€", code: "EUR" },
+  GBP: { symbol: "£", code: "GBP" },
+  "£": { symbol: "£", code: "GBP" },
+  CNY: { symbol: "¥", code: "CNY" },
+  RMB: { symbol: "¥", code: "CNY" },
+  JPY: { symbol: "¥", code: "JPY" },
+  "¥": { symbol: "¥", code: "CNY" },
+};
+
+function formatNumericAmount(amount: number, isCurrency: boolean): string {
+  if (!Number.isFinite(amount)) return "0";
+  if (isCurrency) {
+    if (amount > 0 && amount < 0.01) {
+      return amount.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+    }
+    return amount.toFixed(2);
+  }
+  if (Number.isInteger(amount)) return String(amount);
+  return Number(amount.toFixed(2)).toString();
+}
+
+export function formatQuotaMonetaryRange(
+  remainingAmount: number | null | undefined,
+  limitAmount: number | null | undefined,
+  unit: string | null | undefined,
+): string | null {
+  const hasRem = typeof remainingAmount === "number" && Number.isFinite(remainingAmount);
+  const hasLim = typeof limitAmount === "number" && Number.isFinite(limitAmount);
+  if (!hasRem && !hasLim) return null;
+
+  const trimmedUnit = unit?.trim() ?? "";
+  const currencyMeta = trimmedUnit ? CURRENCY_SYMBOL_MAP[trimmedUnit.toUpperCase()] : undefined;
+  const isCurrency = Boolean(currencyMeta);
+  const prefix = currencyMeta?.symbol ?? "";
+  const suffix = currencyMeta ? ` ${currencyMeta.code}` : trimmedUnit ? ` ${trimmedUnit}` : "";
+
+  if (hasRem && hasLim) {
+    return `${prefix}${formatNumericAmount(remainingAmount!, isCurrency)} / ${prefix}${formatNumericAmount(limitAmount!, isCurrency)}${suffix}`;
+  }
+  if (hasRem) {
+    return `${prefix}${formatNumericAmount(remainingAmount!, isCurrency)}${suffix}`;
+  }
+  return `上限 ${prefix}${formatNumericAmount(limitAmount!, isCurrency)}${suffix}`;
+}
+
+export function formatQuotaExtraUsage(extra: QuotaExtraUsage): string {
+  if (extra.unlimited) return "无上限";
+  const range = formatQuotaMonetaryRange(extra.balance, extra.limit, extra.currency);
+  if (range) return range;
+  if (typeof extra.used === "number" && Number.isFinite(extra.used)) {
+    const usedRange = formatQuotaMonetaryRange(extra.used, extra.limit, extra.currency);
+    if (usedRange) return `已用 ${usedRange}`;
+  }
+  return "已启用";
+}
+
+export function isHubScopedQuotaReading(
+  reading: Pick<ProviderQuotaReading, "nodeId" | "scope">,
+): boolean {
+  return reading.scope === "hub" || reading.nodeId === "hub";
 }
 
 export function formatResetCountdown(
@@ -153,6 +224,7 @@ export function extractQuotaNodes(quota: ProviderQuotaResponse | null): QuotaNod
   const byId = new Map<string, QuotaNodeOption>();
 
   for (const st of quota.nodeStatuses ?? []) {
+    if (st.nodeId === "hub") continue;
     byId.set(st.nodeId, {
       nodeId: st.nodeId,
       nodeName: st.nodeName?.trim() || st.nodeId,
@@ -162,6 +234,7 @@ export function extractQuotaNodes(quota: ProviderQuotaResponse | null): QuotaNod
   }
 
   for (const reading of quota.readings ?? []) {
+    if (isHubScopedQuotaReading(reading)) continue;
     const existing = byId.get(reading.nodeId);
     if (existing) {
       if (reading.nodeName?.trim() && existing.nodeName === existing.nodeId) {
@@ -382,10 +455,14 @@ export function ProviderQuotaPopoverPanel({
     () => resolveSelectedQuotaNodeId(nodes, selectedNodeId),
     [nodes, selectedNodeId],
   );
+  const hubReadings = useMemo(
+    () => (quota?.readings ?? []).filter((r) => isHubScopedQuotaReading(r)),
+    [quota],
+  );
   const selectedNodeReadings = useMemo(() => {
-    const all = quota?.readings ?? [];
-    if (!effectiveNodeId) return all;
-    return all.filter((r) => r.nodeId === effectiveNodeId);
+    const nodeScoped = (quota?.readings ?? []).filter((r) => !isHubScopedQuotaReading(r));
+    if (!effectiveNodeId) return nodeScoped;
+    return nodeScoped.filter((r) => r.nodeId === effectiveNodeId);
   }, [quota, effectiveNodeId]);
 
   const outdatedItems = useMemo(() => collectOutdatedCliItems(fleetCli), [fleetCli]);
@@ -433,8 +510,16 @@ export function ProviderQuotaPopoverPanel({
     resetsAtMs: number | null | undefined,
     resetsAtIso: string | null | undefined,
     barColor: string,
+    monetary?: {
+      remainingAmount?: number | null;
+      limitAmount?: number | null;
+      unit?: string | null;
+    },
   ) => {
     const rem = typeof remainingPercent === "number" ? remainingPercent : null;
+    const monetaryText = monetary
+      ? formatQuotaMonetaryRange(monetary.remainingAmount, monetary.limitAmount, monetary.unit)
+      : null;
     const resetText = formatResetCountdown(resetsAtMs, resetsAtIso);
     const level = resolveQuotaBarLevel(rem);
     return (
@@ -465,6 +550,7 @@ export function ProviderQuotaPopoverPanel({
           <span
             data-testid="quota-metric-values"
             className="mono"
+            title={monetaryText && rem !== null ? `${monetaryText} (${rem}%)` : undefined}
             style={{
               display: "inline-flex",
               alignItems: "center",
@@ -474,10 +560,16 @@ export function ProviderQuotaPopoverPanel({
               fontVariantNumeric: "tabular-nums",
             }}
           >
-            {rem !== null && (
+            {monetaryText ? (
               <strong style={{ whiteSpace: "nowrap", color: "var(--text-primary)" }}>
-                剩余 {rem}%
+                {monetaryText}
               </strong>
+            ) : (
+              rem !== null && (
+                <strong style={{ whiteSpace: "nowrap", color: "var(--text-primary)" }}>
+                  剩余 {rem}%
+                </strong>
+              )
             )}
             {resetText && (
               <span style={{ color: "var(--text-muted)", fontSize: 10.5, whiteSpace: "nowrap" }}>
@@ -506,7 +598,8 @@ export function ProviderQuotaPopoverPanel({
     const sourceMeta = formatQuotaSourcePill(reading.source);
     const hasBuckets = reading.buckets.length > 0;
     const hasWindows = reading.windows.length > 0;
-    const hasBars = hasBuckets || hasWindows;
+    const hasExtra = Boolean(reading.extraUsage?.available);
+    const hasBars = hasBuckets || hasWindows || hasExtra;
     const bucketGroups = hasBuckets ? groupQuotaBuckets(reading.buckets) : [];
     const cooldownText =
       reading.cooldownUntilMs && reading.cooldownUntilMs > Date.now()
@@ -524,13 +617,27 @@ export function ProviderQuotaPopoverPanel({
     const unavailableText =
       reading.reason === "cli_not_found"
         ? "未检测到本地 CLI"
-        : reading.reason === "api_key_billing"
-          ? "API Key 按量计费（无订阅窗口）"
-          : reading.reason === "not_signed_in"
-            ? "本地 CLI 未登录订阅账号"
-            : reading.reason === "circuit_open_auth"
-              ? "认证失败已熔断，请重新登录"
-              : reading.lastError || "暂无配额数据";
+        : reading.reason === "command_not_found"
+          ? "未找到配置的自定义命令"
+          : reading.reason === "api_key_billing"
+            ? "API Key 按量计费（无订阅窗口）"
+            : reading.reason === "not_signed_in"
+              ? "本地 CLI 未登录订阅账号"
+              : reading.reason === "token_file_error"
+                ? "无法读取认证 Token 文件"
+                : reading.reason === "http_auth_error"
+                  ? "自定义接口认证失败（HTTP 401/403）"
+                  : reading.reason === "timeout"
+                    ? "自定义配额探测超时"
+                    : reading.reason === "invalid_response_format"
+                      ? "自定义接口返回的 JSON 不符合 nous_v1 格式"
+                      : reading.reason === "mapped_fields_empty"
+                        ? "未从响应中提取到映射字段"
+                        : reading.reason === "not_yet_probed"
+                          ? "等待首次探测"
+                          : reading.reason === "circuit_open_auth"
+                            ? "认证失败已熔断，请重新登录"
+                            : reading.lastError || "暂无配额数据";
 
     return (
       <div
@@ -719,17 +826,21 @@ export function ProviderQuotaPopoverPanel({
                     win.resetsAtMs,
                     win.resetsAt,
                     "var(--accent-teal)",
+                    {
+                      remainingAmount: win.remainingAmount,
+                      limitAmount: win.limitAmount,
+                      unit: win.unit,
+                    },
                   ),
                 )}
 
             {reading.extraUsage?.available && (
-              <div className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                额外额度：
-                {reading.extraUsage.unlimited
-                  ? "无上限"
-                  : reading.extraUsage.balance !== null && reading.extraUsage.balance !== undefined
-                    ? `${reading.extraUsage.balance} ${reading.extraUsage.currency ?? ""}`
-                    : "已启用"}
+              <div
+                data-testid={`quota-extra-usage-${reading.nodeId}-${reading.provider}`}
+                className="mono"
+                style={{ fontSize: 10.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}
+              >
+                额外额度：{formatQuotaExtraUsage(reading.extraUsage)}
               </div>
             )}
 
@@ -973,16 +1084,44 @@ export function ProviderQuotaPopoverPanel({
                 <Loader2 size={13} className="nous-spin" />
                 <span>正在读取账号安全配额快照...</span>
               </div>
-            ) : selectedNodeReadings.length === 0 ? (
+            ) : hubReadings.length === 0 && selectedNodeReadings.length === 0 ? (
               <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 0" }}>
                 暂无该节点配额数据，连接在线节点后自动显示。
               </div>
             ) : (
-              <div
-                data-testid="quota-readings-list"
-                style={{ display: "flex", flexDirection: "column", gap: 7 }}
-              >
-                {selectedNodeReadings.map(renderReadingCard)}
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {hubReadings.length > 0 && (
+                  <div
+                    data-testid="quota-hub-shared-section"
+                    style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <span>Hub 共享配额</span>
+                      <span className="mono" style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                        跨节点共享
+                      </span>
+                    </div>
+                    {hubReadings.map(renderReadingCard)}
+                  </div>
+                )}
+
+                {selectedNodeReadings.length > 0 && (
+                  <div
+                    data-testid="quota-readings-list"
+                    style={{ display: "flex", flexDirection: "column", gap: 7 }}
+                  >
+                    {selectedNodeReadings.map(renderReadingCard)}
+                  </div>
+                )}
               </div>
             )}
           </>

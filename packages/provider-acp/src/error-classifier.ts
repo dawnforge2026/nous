@@ -1,5 +1,6 @@
 import {
   DEFAULT_RETRYABLE_FAILOVER_CLASSES,
+  MAX_ERROR_PARTIAL_TEXT_CHARS,
   NON_FAILOVER_ERROR_CLASSES,
   type FailoverErrorClass,
 } from "@nous/protocol";
@@ -28,7 +29,23 @@ const RETRYABLE_CLASS_SET: ReadonlySet<FailoverErrorClass> = new Set(
   DEFAULT_RETRYABLE_FAILOVER_CLASSES,
 );
 
-const MAX_SUMMARY_CHARS = 512;
+const MAX_SUMMARY_CHARS = 768;
+const PARTIAL_TEXT_TRUNCATED_SUFFIX = "\n\n…[truncated]";
+
+/**
+ * Redacts inline secrets and bounds already-streamed assistant prose attached to terminal
+ * `error` events so `partialText` stays within protocol limits and never leaks credentials.
+ */
+export function sanitizeErrorPartialText(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string" || raw.trim().length === 0) return undefined;
+  const redacted = redactExtensionString(raw);
+  if (redacted.trim().length === 0) return undefined;
+  if (redacted.length <= MAX_ERROR_PARTIAL_TEXT_CHARS) {
+    return redacted;
+  }
+  const headBudget = Math.max(0, MAX_ERROR_PARTIAL_TEXT_CHARS - PARTIAL_TEXT_TRUNCATED_SUFFIX.length);
+  return `${redacted.slice(0, headBudget)}${PARTIAL_TEXT_TRUNCATED_SUFFIX}`;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -397,11 +414,13 @@ export class AcpTurnError extends Error {
   public readonly classified: ClassifiedProviderError;
   public readonly mutatingToolCalls: number;
   public readonly code?: string;
+  public readonly partialText?: string;
 
   constructor(
     originalError: unknown,
     classified: ClassifiedProviderError,
     mutatingToolCalls: number,
+    partialText?: string,
   ) {
     const raw = originalError instanceof Error ? originalError : new Error(String(originalError));
     super(raw.message, { cause: raw });
@@ -411,6 +430,10 @@ export class AcpTurnError extends Error {
     const errCode = (raw as NodeJS.ErrnoException).code;
     if (typeof errCode === "string" && errCode) {
       this.code = errCode;
+    }
+    const safePartial = sanitizeErrorPartialText(partialText);
+    if (safePartial !== undefined) {
+      this.partialText = safePartial;
     }
   }
 }

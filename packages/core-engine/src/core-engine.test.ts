@@ -7136,4 +7136,98 @@ describe("@nous/core-engine", () => {
 
     db.close();
   });
+
+  it("persists redacted partialText on terminal error events while preserving failed job and idle session semantics", () => {
+    const db = new CoreDatabase(":memory:");
+    const bus = new CoreEventBus();
+    const customSecret = "SYNTHETIC_CUSTOM_TOKEN_987654";
+    const ghSecret = ["ghp", "SyntheticPartialErr1234567890"].join("_");
+    const orch = new CoreOrchestrator(db, bus, {
+      redactSecrets: (text) => text.replaceAll(customSecret, "[REDACTED_CUSTOM]"),
+    });
+    orch.upsertNode({
+      id: "node-err-partial",
+      name: "Err Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: "pk",
+      capabilities: { acpProviders: ["agy-acp"], herdrCore: false, agentBrowser: false, osSandbox: "none", cow: "none" },
+    });
+    const bot = orch.createBot({
+      id: "bot-err-partial",
+      name: "Err Bot",
+      defaultNodeId: "node-err-partial",
+      defaultProvider: "agy-acp",
+      defaultModel: "gemini-2.5-pro",
+      defaultEffort: "medium",
+      homeDir: "/tmp/nous-err-partial",
+      permissionPolicy: "L1",
+    });
+    const sess = orch.createSession({ botId: bot.id, title: "Partial Text On Error" });
+
+    // Turn 1: error WITH partialText containing secrets
+    const t1 = orch.submitTurn({
+      callerId: "owner",
+      requestId: "err-partial-1",
+      sessionId: sess.id,
+      userPrompt: "Analyze logs",
+    });
+    const r1 = orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t1.runId,
+      generation: t1.generation,
+      event: {
+        type: "error",
+        code: "ACP_TURN_FAILED",
+        message: "ACP turn inactivity timeout (300000ms)",
+        retryable: true,
+        partialText: `Partial summary before timeout.\nSecret A: ${ghSecret}\nSecret B: ${customSecret}`,
+      },
+    });
+    expect(r1.accepted).toBe(true);
+
+    const updatedSess1 = orch.getSession(sess.id);
+    expect(updatedSess1?.status).toBe("idle");
+    const job1 = db.db
+      .prepare("SELECT state, error_text FROM jobs WHERE run_id = ?")
+      .get(t1.runId) as { state: string; error_text: string } | undefined;
+    expect(job1?.state).toBe("failed");
+    expect(job1?.error_text).toContain("ACP turn inactivity timeout");
+
+    const events1 = orch.listSessionEvents(sess.id);
+    expect(events1.some((e) => e.kind === "assistant_final")).toBe(false);
+    const errEvt1 = events1.find((e) => e.kind === "error");
+    expect(errEvt1).toBeDefined();
+    const errPayload1 = errEvt1!.payload as { code?: string; message?: string; partialText?: string };
+    expect(errPayload1.code).toBe("ACP_TURN_FAILED");
+    expect(errPayload1.partialText).toContain("Partial summary before timeout.");
+    expect(errPayload1.partialText).not.toContain(ghSecret);
+    expect(errPayload1.partialText).not.toContain(customSecret);
+    expect(errPayload1.partialText).toContain("[REDACTED_CUSTOM]");
+
+    // Turn 2: error WITHOUT partialText remains backward-compatible
+    const t2 = orch.submitTurn({
+      callerId: "owner",
+      requestId: "err-partial-2",
+      sessionId: sess.id,
+      userPrompt: "Retry",
+    });
+    orch.ingestTurnEvent({
+      sessionId: sess.id,
+      runId: t2.runId,
+      generation: t2.generation,
+      event: {
+        type: "error",
+        code: "ACP_TURN_FAILED",
+        message: "Process crashed",
+        retryable: true,
+      },
+    });
+    const events2 = orch.listSessionEvents(sess.id).filter((e) => e.kind === "error");
+    expect(events2).toHaveLength(2);
+    const errPayload2 = events2[1]!.payload as { partialText?: string };
+    expect(errPayload2.partialText).toBeUndefined();
+
+    db.close();
+  });
 });

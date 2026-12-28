@@ -1,6 +1,7 @@
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { redactSecrets } from "@nous/knowledge";
 import {
+  CustomQuotaProviderUpsertSchema,
   NodeCliUpdateParamsSchema,
   NodeCliVersionsParamsSchema,
   ProviderQuotaPolicyPatchSchema,
@@ -11,14 +12,18 @@ import { CliQuotaHttpError } from "../services/cli-quota-service.js";
 
 /**
  * Registers Multi-Node Agent CLI Version Audit, Owner-Only Safe CLI Update,
- * and Account-Safe Provider Plan Quota Monitor REST APIs:
- * - `GET  /api/v1/fleet/cli-versions` (`?refresh=1&nodeId=...`)
- * - `POST /api/v1/nodes/:nodeId/cli-versions/check`
- * - `POST /api/v1/nodes/:nodeId/cli-versions/update` (owner control plane ONLY — never registered in MCP)
- * - `GET  /api/v1/providers/quota` (`?nodeId=...&provider=...`)
- * - `POST /api/v1/providers/quota/refresh`
- * - `GET  /api/v1/settings/provider-quota`
- * - `PATCH /api/v1/settings/provider-quota`
+ * Account-Safe Provider Plan Quota Monitor, and Generic Custom Quota Provider REST APIs:
+ * - `GET    /api/v1/fleet/cli-versions` (`?refresh=1&nodeId=...`)
+ * - `POST   /api/v1/nodes/:nodeId/cli-versions/check`
+ * - `POST   /api/v1/nodes/:nodeId/cli-versions/update` (owner control plane ONLY — never registered in MCP)
+ * - `GET    /api/v1/providers/quota` (`?nodeId=...&provider=...`)
+ * - `POST   /api/v1/providers/quota/refresh`
+ * - `GET    /api/v1/settings/provider-quota`
+ * - `PATCH  /api/v1/settings/provider-quota`
+ * - `GET    /api/v1/cli-quota/custom-providers`
+ * - `PUT    /api/v1/cli-quota/custom-providers` (and `PUT /api/v1/cli-quota/custom-providers/:id`)
+ * - `DELETE /api/v1/cli-quota/custom-providers/:id`
+ * - `POST   /api/v1/cli-quota/custom-providers/:id/test`
  */
 export function registerCliQuotaRoutes(app: Hono, ctx: HubContext): void {
   const parseOptionalJsonBody = async (req: { text: () => Promise<string> }) => {
@@ -154,5 +159,73 @@ export function registerCliQuotaRoutes(app: Hono, ctx: HubContext): void {
     }
     const policy = ctx.services.cliQuota.updatePolicy(parsed.data);
     return c.json({ ok: true, policy });
+  });
+
+  // Generic Custom Quota Providers CRUD & Live Probe Test (redacted views only — zero plaintext secret exposure)
+  app.get("/api/v1/cli-quota/custom-providers", (c) => {
+    return c.json({ providers: ctx.services.cliQuota.listCustomProviders() });
+  });
+
+  const handleUpsertCustomProvider = async (c: Context, paramId?: string) => {
+    let rawBody: unknown = {};
+    try {
+      rawBody = await parseOptionalJsonBody(c.req);
+    } catch {
+      return c.json({ error: "INVALID_JSON", message: "Request body must be valid JSON" }, 400);
+    }
+    const candidate =
+      paramId && rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? { ...(rawBody as Record<string, unknown>), id: paramId }
+        : rawBody;
+    const parsed = CustomQuotaProviderUpsertSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: "INVALID_REQUEST",
+          message: parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join("; "),
+        },
+        400,
+      );
+    }
+    try {
+      const provider = ctx.services.cliQuota.upsertCustomProvider(parsed.data);
+      return c.json({ ok: true, provider });
+    } catch (err) {
+      if (err instanceof CliQuotaHttpError) {
+        return c.json({ error: err.code, message: redactSecrets(err.message) }, err.status);
+      }
+      throw err;
+    }
+  };
+
+  app.put("/api/v1/cli-quota/custom-providers", (c) => handleUpsertCustomProvider(c));
+  app.put("/api/v1/cli-quota/custom-providers/:id", (c) =>
+    handleUpsertCustomProvider(c, c.req.param("id")),
+  );
+
+  app.delete("/api/v1/cli-quota/custom-providers/:id", (c) => {
+    const id = c.req.param("id");
+    try {
+      const result = ctx.services.cliQuota.deleteCustomProvider(id);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof CliQuotaHttpError) {
+        return c.json({ error: err.code, message: redactSecrets(err.message) }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/cli-quota/custom-providers/:id/test", async (c) => {
+    const id = c.req.param("id");
+    try {
+      const result = await ctx.services.cliQuota.testCustomProvider(id);
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof CliQuotaHttpError) {
+        return c.json({ error: err.code, message: redactSecrets(err.message) }, err.status);
+      }
+      throw err;
+    }
   });
 }

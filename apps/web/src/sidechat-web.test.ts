@@ -478,4 +478,69 @@ describe("Web UI Side Chat (helpers, shortcuts, SSR contract & L0 ceiling)", () 
     expect(buildSidechatStarterChips({ ...mockSession, turnCount: 0 })).toHaveLength(0);
     expect(deriveSidechatDisplayTitle({ title: null, firstUserPreview: "Check diff" })).toBe("Check diff");
   });
+
+  it("renders SidechatTurnItem preserved partialText above sidechat-error-box and omits it when absent", () => {
+    const partialHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, {
+        theme: "light",
+        turn: {
+          turnIndex: 1,
+          userEvent: {
+            eventId: "u_sc_1",
+            text: "帮我查一下异常",
+            permissionLevel: "L0",
+            artifacts: [],
+            createdAt: 1_700_000_000_000,
+          },
+          childReports: [],
+          steers: [],
+          tools: [],
+          failovers: [],
+          acpExtensions: [],
+          approvals: [],
+          takeovers: [],
+          decisions: [],
+          delegations: [],
+          error: {
+            eventId: "e_sc_1",
+            code: "ACP_TURN_FAILED",
+            message: "ACP turn inactivity timeout (300000ms)",
+            partialText: "已定位到根因位于 `acp-adapter.ts`。",
+          },
+        },
+      }),
+    );
+    const partialPos = partialHtml.indexOf('data-testid="sidechat-error-partial-text"');
+    const errPos = partialHtml.indexOf('data-testid="sidechat-error-box"');
+    expect(partialPos).toBeGreaterThan(-1);
+    expect(errPos).toBeGreaterThan(partialPos);
+    expect(partialHtml).toContain('data-testid="sidechat-copy-partial-text-btn"');
+    expect(partialHtml).toContain("已定位到根因位于");
+
+    const plainErrHtml = renderToStaticMarkup(
+      createElement(SidechatTurnItem, {
+        theme: "light",
+        turn: {
+          turnIndex: 1,
+          childReports: [],
+          steers: [],
+          tools: [],
+          failovers: [],
+          acpExtensions: [],
+          approvals: [],
+          takeovers: [],
+          decisions: [],
+          delegations: [],
+          error: {
+            eventId: "e_sc_2",
+            code: "ACP_TURN_FAILED",
+            message: "Network dropped",
+          },
+        },
+      }),
+    );
+    expect(plainErrHtml).not.toContain('data-testid="sidechat-error-partial-text"');
+    expect(plainErrHtml).toContain('data-testid="sidechat-error-box"');
+    expect(plainErrHtml).toContain("Network dropped");
+  });
 });

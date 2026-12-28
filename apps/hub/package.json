@@ -23,6 +23,7 @@
     "@nous/cloud-relay": "workspace:*",
     "@nous/core-engine": "workspace:*",
     "@nous/knowledge": "workspace:*",
+    "@nous/node-runtimes": "workspace:*",
     "@nous/protocol": "workspace:*",
     "hono": "^4.7.10",
     "ws": "^8.23.4",
