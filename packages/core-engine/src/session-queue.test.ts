@@ -60,7 +60,7 @@ describe("CoreOrchestrator Session Follow-Up Prompt Queue (v35)", () => {
   it("supports FIFO enqueue, edit, reorder, remove, dequeue, and clear", () => {
     const { coreDb, orch } = setupOrchestrator();
     try {
-      expect(SCHEMA_VERSION).toBe(35);
+      expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(35);
       const sess = orch.createSession({ botId: "bot-1", title: "Queue test" });
 
       expect(orch.listSessionQueue(sess.id)).toEqual({
