@@ -608,11 +608,11 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
       });
       expect((blockedExec.error as { message: string }).message).toContain("READONLY_ROOT_FORBIDDEN");
 
-      // 2. host.exec read-only command inside readOnlyRoots -> allowed
+      // 2. host.exec read-only command inside readOnlyRoots -> allowed (cross-platform: `findstr` on Windows, `cat` on Unix)
       const allowedExec = await callRpc("host.exec", {
         execId: "exec-ro-allow-1",
-        command: "cat",
-        args: ["README.md"],
+        command: process.platform === "win32" ? "findstr" : "cat",
+        args: process.platform === "win32" ? ["ReadOnly", "README.md"] : ["README.md"],
         cwd: roRepo,
       });
       expect(allowedExec.error).toBeUndefined();

@@ -304,7 +304,9 @@ describe("@nous/node-runtimes BrowserBridge (agent-browser)", () => {
         observe: false,
       });
       const argv = JSON.parse(openRes.output) as string[];
-      expect(argv).toContain(urlWithAmpersand);
+      // `&` parameters survive intact (zero cmd.exe truncation) while sensitive `token=` query param is redacted
+      expect(argv).toContain("https://example.com/app?a=1&b=2&token=[REDACTED]");
+      expect(openRes.output).not.toContain("token=xyz");
       expect(argv).toContain("--");
     }
 
