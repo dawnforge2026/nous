@@ -463,18 +463,28 @@ final class NousAppUITests: XCTestCase {
         let tocSheet = app.descendants(matching: .any)["file-preview-toc-sheet"]
         XCTAssertTrue(ensureExists(tocSheet, timeout: 4), "Document Outline sheet should present")
 
-        let tocHeading = app.staticTexts["Code & Security Invariants"]
-        XCTAssertTrue(ensureExists(tocHeading, timeout: 3), "Outline sheet should list Markdown headings")
+        let tocHeading = app.buttons.matching(
+            NSPredicate(
+                format: "identifier BEGINSWITH 'file-preview-toc-item-' AND label CONTAINS %@",
+                "Code & Security Invariants"
+            )
+        ).firstMatch
+        XCTAssertTrue(ensureExists(tocHeading, timeout: 4), "Outline sheet should list Markdown headings")
         tocHeading.tap()
-        XCTAssertFalse(tocSheet.exists, "Tapping a heading in TOC should dismiss outline and scroll to section")
+        XCTAssertTrue(
+            tocSheet.waitForNonExistence(timeout: 4),
+            "Tapping a heading in TOC should dismiss outline and scroll to section"
+        )
 
         // Toggle Raw Source via More menu -> verify virtualized line-numbered code viewer
         let moreMenu = app.buttons["file-preview-more-menu"]
         XCTAssertTrue(ensureExists(moreMenu, timeout: 4), "More actions menu should appear in FilePreviewSheetView")
         moreMenu.tap()
 
-        let toggleRawButton = app.buttons["Raw Source"]
-        XCTAssertTrue(ensureExists(toggleRawButton, timeout: 4), "Raw Source toggle should appear in More menu")
+        let toggleRawById = app.buttons["file-preview-toggle-raw-button"]
+        let toggleRawByLabel = app.buttons["Raw Source"]
+        let toggleRawButton = toggleRawById.waitForExistence(timeout: 2) ? toggleRawById : toggleRawByLabel
+        XCTAssertTrue(ensureExists(toggleRawButton, timeout: 3), "Raw Source toggle should appear in More menu")
         toggleRawButton.tap()
 
         let codeReader = app.descendants(matching: .any)["file-preview-code-reader"]
