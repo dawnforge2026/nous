@@ -25,6 +25,7 @@ import { registerExecCommand, registerNodesCommand } from "./commands/nodes.js";
 import { registerProjectWorkstreamCommands } from "./commands/projects-workstreams.js";
 import { registerRuntimeCommands } from "./commands/runtime.js";
 import { registerSessionCommands } from "./commands/sessions.js";
+import { registerSidechatCommands } from "./commands/sidechat.js";
 import { registerStatusCommand } from "./commands/status.js";
 import { registerSystemCommands } from "./commands/system.js";
 
@@ -203,6 +204,7 @@ export function buildCli(): Command {
   registerNodesCommand(ctx);
   registerBotsCommands(ctx);
   registerSessionCommands(ctx);
+  registerSidechatCommands(ctx);
   registerExecCommand(ctx);
   registerKnowledgeCommands(ctx);
   registerInboxDecisionCommands(ctx);

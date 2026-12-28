@@ -45,6 +45,10 @@ import { broadcastExternalDelegationUpdated } from "../routes/federation.js";
 import { getAnomalyService } from "./anomaly-service.js";
 import { extractFirstSafePullRequestUrl } from "./federation.js";
 import {
+  buildSidechatParentContext,
+  buildSidechatSystemInstructions,
+} from "./sidechat-context.js";
+import {
   extractBindingChannelMeta,
   isWildcardBindHost,
   truncateToUtf8Bytes,
@@ -1091,10 +1095,12 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       if (evt.kind === "assistant_final") {
         const payload = evt.payload as { finalText?: string };
         const finalText = payload.finalText ?? "";
+        const completedSess = this.ctx.orchestrator.getSession(evt.sessionId);
+        const isSidechatSession = completedSess?.edgeKind === "sidechat";
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
 
         // 1. Deliver final assistant reply back to bound IM channels (STRICT NO_REPLY sentinel filter!)
-        if (finalText.trim() && !isSilentNoReply(finalText)) {
+        if (!isSidechatSession && finalText.trim() && !isSilentNoReply(finalText)) {
           for (const b of bindings) {
             if (!this.ctx.channels.getAdapter(b.channelId)) continue;
             const convKey = String(
@@ -1112,19 +1118,21 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 1b. Native cross-Hub Target-Hub terminal completion callback via SQLite Outbox
-        this.enqueueFederationTerminalCallback({
-          sessionId: evt.sessionId,
-          generation: evt.generation,
-          status: "completed",
-          rawSummary: finalText,
-          extractPrUrl: true,
-        });
+        if (!isSidechatSession) {
+          this.enqueueFederationTerminalCallback({
+            sessionId: evt.sessionId,
+            generation: evt.generation,
+            status: "completed",
+            rawSummary: finalText,
+            extractPrUrl: true,
+          });
+        }
 
-        // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
+        // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0 and L0 sidechats!)
         const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
         const isReadOnlyOrNonOwner = this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(evt.sessionId);
         const memoryConsolidatorEnabled = this.ctx.services.memoryConsolidator.isEnabled();
-        if (effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
+        if (!isSidechatSession && effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
           const existingSkills = this.ctx.knowledge.listSkillIndex(target);
@@ -1142,6 +1150,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
           }
         } else if (
+          !isSidechatSession &&
           !memoryConsolidatorEnabled &&
           effPerm !== "L0" &&
           !isReadOnlyOrNonOwner &&
@@ -1197,7 +1206,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 2c. Diff-First Background State Memory Consolidation (high-signal gated, read-only L0 ephemeral ACP)
-        if (memoryConsolidatorEnabled) {
+        if (memoryConsolidatorEnabled && !(isSidechatSession && effPerm === "L0")) {
           this.ctx.services.memoryConsolidator.schedulePostTurnConsolidation({
             sessionId: evt.sessionId,
             turnIndex: evt.turnIndex,
@@ -1212,11 +1221,13 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // 4. Parent-child async wakeup + drain any recovered steers / child reports / deferred one-shot wakeups queued while running
-        this.ctx.services.delegation.handleChildSessionTerminalEvent(
-          evt.sessionId,
-          "succeeded",
-          finalText,
-        );
+        if (!isSidechatSession) {
+          this.ctx.services.delegation.handleChildSessionTerminalEvent(
+            evt.sessionId,
+            "succeeded",
+            finalText,
+          );
+        }
         this.drainIdleFollowups(evt.sessionId);
         return;
       }
@@ -1224,24 +1235,28 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       if (evt.kind === "error") {
         const payload = evt.payload as { message?: string; code?: string; source?: string };
         const msg = payload.message ?? payload.code ?? "Turn failed";
+        const erroredSess = this.ctx.orchestrator.getSession(evt.sessionId);
+        const isSidechatErr = erroredSess?.edgeKind === "sidechat";
         const bindings = this.ctx.orchestrator.listChannelBindingsBySession(evt.sessionId);
-        for (const b of bindings) {
-          if (!this.ctx.channels.getAdapter(b.channelId)) continue;
-          const convKey = String(
-            b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
-          );
-          const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
-          const channelMeta = extractBindingChannelMeta(b.meta);
-          this.ctx.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
-            conversationKey: convKey,
-            threadKey,
-            markdown: `⚠️ Turn failed: ${msg}`,
-            ...(channelMeta ? { channelMeta } : {}),
-          });
+        if (!isSidechatErr) {
+          for (const b of bindings) {
+            if (!this.ctx.channels.getAdapter(b.channelId)) continue;
+            const convKey = String(
+              b.meta.conversationKey ?? b.externalKey.split("::")[0] ?? b.externalKey,
+            );
+            const threadKey = typeof b.meta.threadKey === "string" ? b.meta.threadKey : undefined;
+            const channelMeta = extractBindingChannelMeta(b.meta);
+            this.ctx.orchestrator.enqueueChannelOutbound(evt.sessionId, b.channelId, evt.generation, {
+              conversationKey: convKey,
+              threadKey,
+              markdown: `⚠️ Turn failed: ${msg}`,
+              ...(channelMeta ? { channelMeta } : {}),
+            });
+          }
         }
 
         // Native cross-Hub Target-Hub terminal failure callback via SQLite Outbox
-        if (payload.source !== "child_wakeup") {
+        if (!isSidechatErr && payload.source !== "child_wakeup") {
           this.enqueueFederationTerminalCallback({
             sessionId: evt.sessionId,
             generation: evt.generation,
@@ -1251,7 +1266,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         }
 
         // [BE-P0-1] CRITICAL RECURSION GUARD: never re-trigger child wakeup from a child_wakeup or budget error!
-        if (payload.source !== "child_wakeup") {
+        if (!isSidechatErr && payload.source !== "child_wakeup") {
           this.ctx.services.delegation.handleChildSessionTerminalEvent(
             evt.sessionId,
             "failed",
@@ -1511,6 +1526,18 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
           invariants: inv.entries,
         };
       }
+      if (sess.edgeKind === "sidechat" && sess.parentSessionId) {
+        const parentSnapshot = buildSidechatParentContext(this.ctx, sess.parentSessionId);
+        payload.ephemeralContext = parentSnapshot.xml;
+        const sidechatRules = buildSidechatSystemInstructions({
+          canRun: sess.sidechatCanRun,
+          parentSessionId: sess.parentSessionId,
+          parentStatus: parentSnapshot.parentStatus,
+        });
+        const baseSys = typeof payload.systemPrompt === "string" ? payload.systemPrompt.trim() : "";
+        payload.systemPrompt = baseSys ? `${baseSys}\n\n${sidechatRules}` : sidechatRules;
+      }
+
       const isWarmFollowup = Boolean(payload.nativeSessionRef) || sess.turnCount >= 2;
       // Track Workstream briefMd hash even if turn was submitted directly via orchestrator.submitTurn,
       // and attach incremental systemContextUpdate on Turn 2+ if briefMd changed since previous turn.

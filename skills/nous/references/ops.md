@@ -118,6 +118,12 @@ nous session delete --session <sessionId> --json
 # Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
 nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
 nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json
+
+# Non-intrusive contextual Side Chat (旁聊) attached to a parent session (unlisted by default, read-only L0 unless --can-run)
+nous sidechat list <parentSessionId> --json
+nous sidechat create <parentSessionId> [--title "..."] [--provider <id>] [--model <id>] [--effort medium|high] [--can-run] --json
+nous sidechat update <sidechatId> [--title "..."] [--can-run|--read-only] [--close|--reopen] --json
+nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--can-run] [--wait] --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
 nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
 

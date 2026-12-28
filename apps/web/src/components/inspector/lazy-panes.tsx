@@ -5,6 +5,10 @@ export const LazyInspectorDiffPane = lazy(() =>
   import("./InspectorDiffPane.js").then((m) => ({ default: m.InspectorDiffPane })),
 );
 
+export const LazyInspectorSidechatPane = lazy(() =>
+  import("./InspectorSidechatPane.js").then((m) => ({ default: m.InspectorSidechatPane })),
+);
+
 export const LazyInspectorFilesPane = lazy(() =>
   import("./InspectorFilesPane.js").then((m) => ({ default: m.InspectorFilesPane })),
 );

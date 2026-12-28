@@ -35,6 +35,7 @@ import {
   StreamRateTracker,
 } from "../lib/stream-rate.js";
 import { liveStreamStore } from "../lib/live-stream-store.js";
+import { dispatchSidechatWsEvent } from "../components/inspector/sidechat-helpers.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -693,6 +694,36 @@ export function useHubWebSocket({
           } else if (parsed.scope === "durable") {
             const sid = parsed.event?.sessionId;
             const kind = parsed.event?.kind;
+            const rawPayloadObj =
+              parsed.event?.payload && typeof parsed.event.payload === "object"
+                ? (parsed.event.payload as Record<string, unknown>)
+                : null;
+            if (kind === "sidechat_updated") {
+              dispatchSidechatWsEvent({
+                kind,
+                sessionId: sid,
+                parentSessionId:
+                  typeof rawPayloadObj?.parentSessionId === "string"
+                    ? rawPayloadObj.parentSessionId
+                    : null,
+                action: typeof rawPayloadObj?.action === "string" ? rawPayloadObj.action : undefined,
+              });
+              return;
+            }
+            if (
+              sid &&
+              (sid.startsWith("side_") || rawPayloadObj?.edgeKind === "sidechat") &&
+              typeof kind === "string"
+            ) {
+              dispatchSidechatWsEvent({
+                kind,
+                sessionId: sid,
+                parentSessionId:
+                  typeof rawPayloadObj?.parentSessionId === "string"
+                    ? rawPayloadObj.parentSessionId
+                    : null,
+              });
+            }
             const hydratedDurable = extractHydratableDurableEvent(parsed.event);
             if (hydratedDurable) {
               liveStreamStore.appendHydratedDurableEvent(hydratedDurable);

@@ -294,7 +294,26 @@ export interface SessionArchivePreview {
   hasRisks: boolean;
 }
 
-export type SessionEdgeKind = "root" | "delegation" | "rollover" | "fork";
+export type SessionEdgeKind = "root" | "delegation" | "rollover" | "fork" | "sidechat";
+
+export interface SidechatSummary {
+  id: string;
+  parentSessionId: string;
+  botId: string;
+  nodeId: string;
+  title: string | null;
+  provider: string;
+  model: string;
+  effort: string;
+  canRun: boolean;
+  closed: boolean;
+  status: string;
+  turnCount: number;
+  firstUserPreview?: string | null;
+  lastMessagePreview?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export type SessionForkStrategy = "native_acp" | "continuity_brief";
 
@@ -356,6 +375,8 @@ export interface SessionSummary {
   title?: string | null;
   archived?: boolean;
   pinned?: boolean;
+  sidechatCanRun?: boolean;
+  sidechatClosed?: boolean;
   firstUserPreview?: string | null;
   lastMessagePreview?: string | null;
   source?: string | null;
@@ -3941,6 +3962,69 @@ export async function broadcastSessions(
     },
     body: JSON.stringify(payload),
   });
+}
+
+export async function fetchSidechats(
+  hubUrl: string,
+  parentSessionId: string,
+): Promise<SidechatSummary[]> {
+  const res = await hubFetch<{ sidechats: SidechatSummary[] }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(parentSessionId)}/sidechats`,
+  );
+  return Array.isArray(res.sidechats) ? res.sidechats : [];
+}
+
+export async function createSidechat(
+  hubUrl: string,
+  parentSessionId: string,
+  input: {
+    title?: string;
+    firstQuestion?: string;
+    provider?: string;
+    model?: string;
+    effort?: string;
+    canRun?: boolean;
+  } = {},
+): Promise<{ sidechat: SidechatSummary; session: SessionSummary }> {
+  return hubFetch<{ sidechat: SidechatSummary; session: SessionSummary }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(parentSessionId)}/sidechats`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function updateSidechat(
+  hubUrl: string,
+  sidechatId: string,
+  patch: {
+    title?: string | null;
+    canRun?: boolean;
+    closed?: boolean;
+  },
+): Promise<{ sidechat: SidechatSummary; session: SessionSummary }> {
+  return hubFetch<{ sidechat: SidechatSummary; session: SessionSummary }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sidechatId)}/sidechat`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
+export async function deleteSidechat(
+  hubUrl: string,
+  sidechatId: string,
+): Promise<{ deleted: boolean; deletedSessionIds?: string[] }> {
+  return hubFetch<{ deleted: boolean; deletedSessionIds?: string[] }>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sidechatId)}`,
+    { method: "DELETE" },
+  );
 }
 
 export async function forkSession(

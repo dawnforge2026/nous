@@ -7,6 +7,7 @@ import {
   Globe,
   Info,
   Maximize2,
+  MessagesSquare,
   Minimize2,
   RefreshCw,
   Sparkles,
@@ -36,7 +37,9 @@ import {
   LazyInspectorCollaborationPanel,
   LazyInspectorDiffPane,
   LazyInspectorFilesPane,
+  LazyInspectorSidechatPane,
 } from "./inspector/lazy-panes.js";
+import { useSidechatTabSummary } from "./inspector/sidechat-helpers.js";
 import { useInspectorCollaboration } from "./inspector/useInspectorCollaboration.js";
 
 export {
@@ -50,7 +53,7 @@ export {
   type TraceAbortRecoveryResult,
 };
 
-type PrimaryInspectorTab = "diff" | "child" | "preview" | "schedule";
+type PrimaryInspectorTab = "sidechat" | "diff" | "child" | "preview" | "schedule";
 type PreviewSubTab = "files" | "web";
 
 function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
@@ -140,9 +143,12 @@ function RightInspectorInner({
 
   const [visitedDiff, setVisitedDiff] = useState(effectiveActiveTab === "diff");
   const [visitedFiles, setVisitedFiles] = useState(effectiveActiveTab === "files");
+  const [visitedSidechat, setVisitedSidechat] = useState(effectiveActiveTab === "sidechat");
+  const sidechatMeta = useSidechatTabSummary(session?.id);
 
   useEffect(() => {
     if (effectiveActiveTab === "diff") setVisitedDiff(true);
+    if (effectiveActiveTab === "sidechat") setVisitedSidechat(true);
     if (effectiveActiveTab === "files" || effectiveActiveTab === "web") {
       setLastPreviewSubTab(effectiveActiveTab);
       if (effectiveActiveTab === "files") setVisitedFiles(true);
@@ -258,6 +264,7 @@ function RightInspectorInner({
     hasDot?: boolean;
     onClick: () => void;
   }> = [
+    { id: "sidechat", label: "旁聊", icon: MessagesSquare, active: effectiveActiveTab === "sidechat", badgeCount: sidechatMeta.openCount > 0 ? sidechatMeta.openCount : undefined, hasDot: sidechatMeta.streamingCount > 0, onClick: () => handleSelectTab("sidechat") },
     { id: "diff", label: "变更", icon: GitCompare, active: effectiveActiveTab === "diff", onClick: () => handleSelectTab("diff") },
     { id: "child", label: "协作", icon: Sparkles, active: effectiveActiveTab === "child", badgeCount: compactCollabCount > 0 ? compactCollabCount : undefined, onClick: () => handleSelectTab("child") },
     { id: "preview", label: "预览", icon: effectiveActiveTab === "web" ? Globe : FolderOpen, active: isPreviewActive, onClick: () => handleSelectTab(lastPreviewSubTab) },
@@ -340,6 +347,16 @@ function RightInspectorInner({
       {splitPaneIndicator && <InspectorSplitPanePill {...splitPaneIndicator} />}
 
       <div className="v2-inspector-body">
+        {(visitedSidechat || activeTab === "sidechat") && (
+          <Suspense fallback={<InspectorLazySkeleton />}>
+            <LazyInspectorSidechatPane
+              active={activeTab === "sidechat"} hubUrl={hubUrl} theme={theme} session={session}
+              bot={bot} node={resolvedNode} bots={_bots} linkContext={inspectorLinkContext}
+              onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onRefresh={onRefresh}
+            />
+          </Suspense>
+        )}
+
         {(visitedDiff || activeTab === "diff") && (
           <Suspense fallback={<InspectorLazySkeleton />}>
             <LazyInspectorDiffPane

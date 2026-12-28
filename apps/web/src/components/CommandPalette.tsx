@@ -16,6 +16,7 @@ import {
   Layers,
   Loader2,
   MessageSquare,
+  MessagesSquare,
   Moon,
   PanelLeft,
   PanelRight,
@@ -38,7 +39,7 @@ import {
   type WorkstreamSearchMatchSource,
   type WorkstreamSummary,
 } from "../lib/api.js";
-import { formatShortcut, inspectorShortcutLabel, isMacOS } from "../lib/platform.js";
+import { formatShortcut, inspectorShortcutLabel, isMacOS, sidechatShortcutLabel } from "../lib/platform.js";
 import { dispatchOpenSplitSession } from "../hooks/useCockpitNavigation.js";
 import { foldRolloverChains, stripMarkdownSummary } from "../lib/rollover-chains.js";
 import { isTauriDesktop, toggleWindowAlwaysOnTop } from "../lib/tauri-bridge.js";
@@ -1034,6 +1035,25 @@ export function CommandPalette({
                         <PanelLeft size={15} /> 折叠 / 展开侧边栏
                       </span>
                       <kbd className="nous-kbd">{formatShortcut("B")}</kbd>
+                    </Command.Item>
+                    <Command.Item
+                      data-testid="cmdk-open-sidechat"
+                      value="action side chat sidechat btw aside 旁聊 侧边提问"
+                      onSelect={() =>
+                        closeAfter(() => {
+                          window.dispatchEvent(
+                            new CustomEvent("nous:open-inspector-tab", {
+                              cancelable: true,
+                              detail: { tab: "sidechat", toggle: true },
+                            }),
+                          );
+                        })
+                      }
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <MessagesSquare size={15} color="var(--accent-primary)" /> 旁聊 / Side Chat
+                      </span>
+                      <kbd className="nous-kbd">{sidechatShortcutLabel()}</kbd>
                     </Command.Item>
                     <Command.Item
                       value="action toggle inspector 切换右侧检查器 工作区"

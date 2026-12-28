@@ -17,6 +17,7 @@ import {
   History,
   Info,
   Layers,
+  MessagesSquare,
   MoreHorizontal,
   PanelRight,
   Pencil,
@@ -40,7 +41,7 @@ import {
 } from "../../lib/api.js";
 import { routeToHash } from "../../lib/app-routing.js";
 import { useImeCompositionGuard } from "../../lib/ime.js";
-import { inspectorShortcutLabel, macDragRegionProps } from "../../lib/platform.js";
+import { inspectorShortcutLabel, macDragRegionProps, sidechatShortcutLabel } from "../../lib/platform.js";
 import { canForkSessionAtTurn } from "../../lib/rollback-ux.js";
 import {
   getSessionDerivedStateMeta,
@@ -740,6 +741,35 @@ export function ConversationHeader({
             rolloverBadgeLabel={rolloverBadgeLabel}
             onOpenSession={onOpenSession}
           />
+
+          {/* 1b. Quick Side Chat (旁聊) Toggle Button */}
+          {session.edgeKind !== "sidechat" && (
+            <button
+              type="button"
+              data-testid="header-sidechat-toggle"
+              className="ui-btn ui-btn-ghost ui-btn-sm nous-touch-target"
+              aria-label={`旁聊 (${sidechatShortcutLabel()})`}
+              title={`旁聊 (${sidechatShortcutLabel()})`}
+              onClick={() => {
+                const evt = new CustomEvent("nous:open-inspector-tab", {
+                  cancelable: true,
+                  detail: { tab: "sidechat", toggle: true },
+                });
+                window.dispatchEvent(evt);
+                if (!evt.defaultPrevented) {
+                  onOpenInspector("sidechat");
+                }
+              }}
+              style={{
+                height: 28,
+                padding: "0 7px",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <MessagesSquare size={14} />
+              <span className="nous-chat-topbar-btn-label">旁聊</span>
+            </button>
+          )}
 
           {/* 2. Single Inspector Toggle Button (工作区; preserves aria-label="查看速览" when closed for E2E compatibility) */}
           <button

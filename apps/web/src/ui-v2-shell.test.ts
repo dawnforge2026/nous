@@ -384,7 +384,8 @@ describe("UI v2 Calm Precision Design System & Shell", () => {
     expect(actionsStart).toBeGreaterThan(-1);
     const actionsSlice = html.slice(actionsStart);
     const rightButtons = actionsSlice.match(/<button\b/g) ?? [];
-    expect(rightButtons.length).toBe(3);
+    expect(rightButtons.length).toBe(4);
+    expect(actionsSlice).toContain('data-testid="header-sidechat-toggle"');
 
     expect(actionsSlice).toContain('data-testid="context-water-level"');
     expect(actionsSlice).toContain("48%");

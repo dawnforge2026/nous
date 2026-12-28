@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   ArtifactRefSchema,
   classifyToolCategory,
+  deriveSidechatTitle,
   isHardL2Rule,
   isToolCallMutating,
   parseApprovalTargetScope,
@@ -251,11 +252,28 @@ export class TurnService {
       const hasActiveRun = this.isSessionRecordBusy(initialSess);
 
       const bot = this.deps.getBot(initialSess.botId)!;
-      const effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
+      const isSidechat = initialSess.edgeKind === "sidechat";
+      let effectivePermission = narrowPermissionLevel(params.permissionLevel, bot.permissionPolicy);
+      if (isSidechat) {
+        if (!initialSess.sidechatCanRun) {
+          effectivePermission = "L0";
+        } else {
+          const parentPerm = initialSess.parentSessionId
+            ? this.getSessionEffectivePermission(initialSess.parentSessionId)
+            : "L0";
+          effectivePermission = narrowPermissionLevel(
+            effectivePermission,
+            narrowPermissionLevel("L1", parentPerm),
+          );
+        }
+      }
       let effectiveAcpPermissionPolicy = params.acpPermissionPolicy ?? bot.acpPermissionPolicy;
 
-      const rootTokens = bot.tokenBudgetPerRoot > 0 ? this.deps.getRootTreeTokenUsage(initialSess.rootSessionId) : 0;
-      const budgetExceeded = bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot;
+      const rootTokens =
+        !isSidechat && bot.tokenBudgetPerRoot > 0
+          ? this.deps.getRootTreeTokenUsage(initialSess.rootSessionId)
+          : 0;
+      const budgetExceeded = !isSidechat && bot.tokenBudgetPerRoot > 0 && rootTokens >= bot.tokenBudgetPerRoot;
       if (budgetExceeded && params.allowNewRootOnBudgetExceeded !== true) {
         throw new GuardrailError(
           "ROOT_TOKEN_BUDGET_EXCEEDED",
@@ -318,8 +336,10 @@ export class TurnService {
       let dispatchedUserPrompt = params.userPrompt;
 
       // 2. Budget-triggered fresh-root rollover (when explicitly allowed) OR normal Auto-Rollover.
-      //    NEVER roll over or close a session while it still has an active run in flight!
-      if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
+      //    NEVER roll over or close a session while it still has an active run in flight, and NEVER roll over sidechats!
+      if (isSidechat) {
+        // Sidechats stay on their own stable session ID and logical lane.
+      } else if (budgetExceeded && params.allowNewRootOnBudgetExceeded === true) {
         if (hasActiveRun) {
           throw new GuardrailError(
             "SESSION_BUSY",
@@ -468,7 +488,9 @@ export class TurnService {
       const eventKind = params.eventKind ?? "user_msg";
       const autoTitle =
         !activeSess.title && eventKind !== "child_report"
-          ? deriveAutoSessionTitle(params.userPrompt)
+          ? isSidechat
+            ? deriveSidechatTitle(params.userPrompt)
+            : deriveAutoSessionTitle(params.userPrompt)
           : null;
       const turnPreview = formatSessionPreviewText(params.userPrompt, 120);
 
@@ -2388,6 +2410,18 @@ export class TurnService {
       return queuedJob.permission_level;
     }
 
+    const sess = this.deps.getSession(sessionId);
+    if (sess?.edgeKind === "sidechat") {
+      if (!sess.sidechatCanRun) {
+        return "L0";
+      }
+      const parentPerm = sess.parentSessionId
+        ? this.getSessionEffectivePermission(sess.parentSessionId)
+        : "L0";
+      const botPerm = this.deps.getBot(sess.botId)?.permissionPolicy ?? "L0";
+      return narrowPermissionLevel("L1", narrowPermissionLevel(parentPerm, botPerm));
+    }
+
     const row = this.ctx.coreDb.db
       .prepare(
         `SELECT payload_json FROM session_events
@@ -2401,7 +2435,6 @@ export class TurnService {
         return parsed.permissionLevel;
       }
     }
-    const sess = this.deps.getSession(sessionId);
     const bot = sess ? this.deps.getBot(sess.botId) : null;
     return bot?.permissionPolicy ?? "L0";
   }

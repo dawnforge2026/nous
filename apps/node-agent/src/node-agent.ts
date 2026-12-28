@@ -1498,6 +1498,7 @@ export class NodeAgent {
               prompt: parsed.userPrompt,
               systemPrompt: parsed.systemPrompt,
               systemContextUpdate: parsed.systemContextUpdate,
+              ephemeralContext: parsed.ephemeralContext,
               model: parsed.model,
               effort: parsed.effort,
               nativeSessionRef: parsed.nativeSessionRef,

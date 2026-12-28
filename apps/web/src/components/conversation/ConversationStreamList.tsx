@@ -34,6 +34,7 @@ import {
   type RolloverPriorMetrics,
 } from "./RolloverChapterDivider.js";
 import { ThinkingBlock } from "./ToolTimelineGroup.js";
+import { SelectionSidechatPill } from "./SelectionSidechatPill.js";
 import { ConversationTurnBlock, type ConversationTurnBlockProps } from "./TurnBlock.js";
 
 const EMPTY_TURN_EVENTS: DurableEventRecord[] = [];
@@ -1005,6 +1006,21 @@ function ConversationStreamListInner({
           )}
         </div>
       </div>
+
+      {/* Floating Text-Selection Pill (`在旁聊中提问`) */}
+      <SelectionSidechatPill
+        containerRef={scrollContainerRef}
+        sessionId={activeStreamSessionId}
+        disabled={session.edgeKind === "sidechat"}
+        onOpenSidechat={() => {
+          window.dispatchEvent(
+            new CustomEvent("nous:open-inspector-tab", {
+              cancelable: true,
+              detail: { tab: "sidechat", toggle: false },
+            }),
+          );
+        }}
+      />
 
       {/* Floating Scroll-to-Bottom Button with comfortable clearance above SessionPlanBar / bottom dock */}
       {showScrollBottomBtn && (

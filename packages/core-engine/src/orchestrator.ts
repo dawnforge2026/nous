@@ -1061,10 +1061,42 @@ export class CoreOrchestrator {
 
   public getSession(sessionId: string): SessionRecord | null { return this.sessions.getSession(sessionId); }
 
+  public createSidechatSession(params: {
+    parentSessionId: string;
+    title?: string;
+    firstQuestion?: string;
+    provider?: string;
+    model?: string;
+    effort?: EffortLevel;
+    canRun?: boolean;
+  }): SessionRecord {
+    return this.sessions.createSidechatSession(params);
+  }
+
+  public listSidechats(parentSessionId: string): SessionRecord[] {
+    return this.sessions.listSidechats(parentSessionId);
+  }
+
+  public updateSidechat(
+    sessionId: string,
+    patch: {
+      title?: string | null;
+      canRun?: boolean;
+      closed?: boolean;
+    },
+  ): SessionRecord | null {
+    return this.sessions.updateSidechat(sessionId, patch);
+  }
+
+  public toSidechatSummary(sess: SessionRecord) {
+    return this.sessions.toSidechatSummary(sess);
+  }
+
   public listSessions(opts?: {
     archived?: boolean;
     workstreamId?: string;
     botId?: string;
+    includeSidechats?: boolean;
   }): SessionRecord[] {
     return this.sessions.listSessions(opts);
   }

@@ -504,6 +504,8 @@ export const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|ico|heic|avif)$/i;
 export const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v)$/i;
 
 export const SLASH_COMMANDS = [
+  { cmd: "/side", desc: "在右侧打开旁聊提问（不打断主会话）" },
+  { cmd: "/btw", desc: "快速发起上下文旁聊提问（/side 别名）" },
   { cmd: "/new", desc: "为当前 Bot 开启新会话" },
   { cmd: "/diff", desc: "在右侧打开代码 Diff 抽屉" },
   { cmd: "/files", desc: "在右侧打开仓库文件浏览器" },
