@@ -6,6 +6,7 @@ import { GuardrailError, hashClientDeviceToken } from "@nous/core-engine";
 import {
   CreatePairingTicketInputSchema,
   isLoopbackHostname,
+  MuteDevicePushSessionInputSchema,
   PairDeviceInputSchema,
   UpdateClientDeviceInputSchema,
   UpsertDevicePushChannelInputSchema,
@@ -126,8 +127,11 @@ function isAdminAuth(auth: ControlAuthResult): boolean {
  * - `POST /api/v1/devices/pairing-tickets` (admin-only, 60s single-use QR ticket)
  * - `POST /api/v1/devices/pair` (pre-auth, ticket + Ed25519 signature -> scoped deviceToken + optional 1-step relay peer activation)
  * - `GET /api/v1/devices` (sanitized list, never exposes `token_hash` or push secrets)
+ * - `GET /api/v1/devices/me` (calling paired device metadata & push summary)
+ * - `PATCH /api/v1/devices/:deviceId` (rename `label`, or admin-only `scopes` update)
+ * - `POST /api/v1/devices/:deviceId/rotate-token` (atomic zero-downtime token rotation)
  * - `POST /api/v1/devices/:deviceId/revoke` (admin-only, instant WS + E2EE relay + push teardown)
- * - `GET / PUT / POST /test` for `/api/v1/devices/:deviceId/push`
+ * - `GET / PUT / POST /test / POST /mute-session` for `/api/v1/devices/:deviceId/push`
  * - `GET /api/v1/sync/delta` (monotonic delta sync with pruning reset detection)
  */
 export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
@@ -299,6 +303,22 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     );
   });
 
+  // Helper enforcing admin OR self-device access for device-scoped endpoints
+  const ensureDeviceAccess = (c: Context, deviceId: string): Response | null => {
+    const auth = readAuthFromContext(ctx, c.req);
+    if (isAdminAuth(auth)) return null;
+    if (auth.authorized && auth.kind === "device" && auth.deviceId === deviceId) {
+      return null;
+    }
+    return c.json(
+      {
+        error: "FORBIDDEN_DEVICE_ACCESS",
+        message: "Devices may only access or update their own configuration",
+      },
+      403,
+    );
+  };
+
   // 3. List paired devices (sanitized: never returns token_hash or push secrets)
   app.get("/api/v1/devices", (c) => {
     const statusParam = c.req.query("status")?.trim();
@@ -313,58 +333,56 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     return c.json({ devices });
   });
 
-  // 3b. Current authenticated caller/device identity (MUST be registered before /:deviceId!)
+  // 3b. Calling paired device self-service metadata & push summary (MUST be registered before /:deviceId!)
   app.get("/api/v1/devices/me", (c) => {
     const auth = readAuthFromContext(ctx, c.req);
-    if (auth.kind === "device" && auth.deviceId) {
-      const device = ctx.orchestrator.getClientDevice(auth.deviceId);
-      if (!device) {
-        return c.json({ error: "DEVICE_NOT_FOUND", message: `Unknown device: ${auth.deviceId}` }, 404);
-      }
-      return c.json({
-        kind: "device",
-        device,
-        scopes: auth.scopes,
-        push: ctx.orchestrator.getDevicePushChannelSummary(device.deviceId),
-      });
+    if (!auth.authorized || auth.kind !== "device" || !auth.deviceId) {
+      return c.json(
+        {
+          error: "DEVICE_AUTH_REQUIRED",
+          message: "GET /api/v1/devices/me requires a paired device bearer token",
+        },
+        400,
+      );
     }
+    const device = ctx.orchestrator.getClientDevice(auth.deviceId);
+    if (!device || device.status !== "active") {
+      return c.json(
+        { error: "DEVICE_NOT_FOUND", message: `Unknown or revoked device: ${auth.deviceId}` },
+        404,
+      );
+    }
+    const push = ctx.orchestrator.getDevicePushChannelSummary(device.deviceId);
     return c.json({
-      kind: auth.kind,
-      device: null,
+      kind: "device",
+      device,
       scopes: auth.scopes,
-      push: null,
+      push,
     });
   });
 
-  // 3c. Update paired device metadata (label rename or admin-only scope update)
+  // 3c. Rename device label (self or admin) or update scopes (admin-only)
   app.patch("/api/v1/devices/:deviceId", async (c) => {
     const deviceId = c.req.param("deviceId");
-    const auth = readAuthFromContext(ctx, c.req);
-    const admin = isAdminAuth(auth);
-    const isSelf = auth.authorized && auth.kind === "device" && auth.deviceId === deviceId;
-    if (!admin && !isSelf) {
-      return c.json(
-        {
-          error: "FORBIDDEN_DEVICE_ACCESS",
-          message: "Only admins or the device itself may update device metadata",
-        },
-        403,
-      );
-    }
+    const denied = ensureDeviceAccess(c, deviceId);
+    if (denied) return denied;
 
     try {
       const rawBody = await c.req.json();
-      const patch = UpdateClientDeviceInputSchema.parse(rawBody);
-      if (patch.scopes !== undefined && !admin) {
-        return c.json(
-          {
-            error: "FORBIDDEN_SCOPE",
-            message: "Admin scope is required to modify device scopes",
-          },
-          403,
-        );
+      const input = UpdateClientDeviceInputSchema.parse(rawBody);
+      if (input.scopes !== undefined) {
+        const auth = readAuthFromContext(ctx, c.req);
+        if (!isAdminAuth(auth)) {
+          return c.json(
+            {
+              error: "FORBIDDEN_SCOPE",
+              message: "Primary Hub admin auth or admin device scope is required to update device scopes",
+            },
+            403,
+          );
+        }
       }
-      const updated = ctx.orchestrator.updateClientDevice(deviceId, patch);
+      const updated = ctx.orchestrator.updateClientDevice(deviceId, input);
       if (!updated) {
         return c.json({ error: "DEVICE_NOT_FOUND", message: `Unknown device: ${deviceId}` }, 404);
       }
@@ -374,6 +392,10 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
         push: ctx.orchestrator.getDevicePushChannelSummary(updated.deviceId),
       });
     } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code === "DEVICE_NOT_FOUND" ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
       if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
         return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
       }
@@ -381,6 +403,31 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  // 3d. Atomic zero-downtime device token rotation (admin OR the paired device itself)
+  app.post("/api/v1/devices/:deviceId/rotate-token", (c) => {
+    const deviceId = c.req.param("deviceId");
+    const denied = ensureDeviceAccess(c, deviceId);
+    if (denied) return denied;
+
+    try {
+      const deviceToken = `nous_dev_${randomBytes(32).toString("hex")}`;
+      const tokenHash = hashClientDeviceToken(deviceToken);
+      const updated = ctx.orchestrator.rotateClientDeviceToken(deviceId, tokenHash);
+      if (!updated) {
+        return c.json({ error: "DEVICE_NOT_FOUND", message: `Unknown device: ${deviceId}` }, 404);
+      }
+      return c.json({
+        device: updated,
+        deviceToken,
+      });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code === "DEVICE_NOT_FOUND" ? 404 : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      throw err;
+    }
+  });
   // 4. Instant device revocation (admin-only)
   app.post("/api/v1/devices/:deviceId/revoke", (c) => {
     const auth = readAuthFromContext(ctx, c.req);
@@ -428,24 +475,9 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
   });
 
   // 5. Push channel endpoints (admin OR the paired device itself; NEVER echoes secrets in plaintext)
-  const ensureDevicePushAccess = (c: Context, deviceId: string): Response | null => {
-    const auth = readAuthFromContext(ctx, c.req);
-    if (isAdminAuth(auth)) return null;
-    if (auth.authorized && auth.kind === "device" && auth.deviceId === deviceId) {
-      return null;
-    }
-    return c.json(
-      {
-        error: "FORBIDDEN_DEVICE_ACCESS",
-        message: "Devices may only access or update their own push notification configuration",
-      },
-      403,
-    );
-  };
-
   app.get("/api/v1/devices/:deviceId/push", (c) => {
     const deviceId = c.req.param("deviceId");
-    const denied = ensureDevicePushAccess(c, deviceId);
+    const denied = ensureDeviceAccess(c, deviceId);
     if (denied) return denied;
 
     const device = ctx.orchestrator.getClientDevice(deviceId);
@@ -461,7 +493,7 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
   app.put("/api/v1/devices/:deviceId/push", async (c) => {
     const deviceId = c.req.param("deviceId");
-    const denied = ensureDevicePushAccess(c, deviceId);
+    const denied = ensureDeviceAccess(c, deviceId);
     if (denied) return denied;
 
     try {
@@ -487,9 +519,38 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.post("/api/v1/devices/:deviceId/push/mute-session", async (c) => {
+    const deviceId = c.req.param("deviceId");
+    const denied = ensureDeviceAccess(c, deviceId);
+    if (denied) return denied;
+
+    try {
+      const rawBody = await c.req.json();
+      const input = MuteDevicePushSessionInputSchema.parse(rawBody);
+      const channel = ctx.orchestrator.setDevicePushSessionMuted(
+        deviceId,
+        input.sessionId,
+        input.muted,
+      );
+      return c.json({ ok: true, channel });
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status =
+          err.code === "DEVICE_NOT_FOUND" || err.code === "PUSH_CHANNEL_NOT_CONFIGURED"
+            ? 404
+            : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/devices/:deviceId/push/test", async (c) => {
     const deviceId = c.req.param("deviceId");
-    const denied = ensureDevicePushAccess(c, deviceId);
+    const denied = ensureDeviceAccess(c, deviceId);
     if (denied) return denied;
 
     const device = ctx.orchestrator.getClientDevice(deviceId);

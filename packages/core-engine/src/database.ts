@@ -14,8 +14,9 @@ import { applyMigrationV23 } from "./migrations/v23-steer-recovery.js";
 import { applyMigrationV24 } from "./migrations/v24-mobile-devices-and-sync.js";
 import { applyMigrationV25 } from "./migrations/v25-perf-hooks-sync-triggers.js";
 import { applyMigrationV26 } from "./migrations/v26-agentops-budgets-and-batch-meta.js";
+import { applyMigrationV27 } from "./migrations/v27-push-preferences.js";
 
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -876,6 +877,8 @@ export class CoreDatabase {
     applyMigrationV25(this.db);
     // Idempotent v26 migration: cost_budgets & pending_child_reports.meta_json
     applyMigrationV26(this.db);
+    // Idempotent v27 migration: device_push_channels.preferences_json for quiet hours & muted sessions
+    applyMigrationV27(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

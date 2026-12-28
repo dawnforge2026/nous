@@ -84,6 +84,13 @@ export function buildInboxPayload(ctx: HubContext) {
     }));
   const offlineNodes = ctx.orchestrator.listOfflineNodesForInbox();
   const failedJobs = ctx.orchestrator.listActiveFailedJobs(200);
+  const actionableCount =
+    pendingApprovals.length +
+    pendingDecisions.length +
+    pendingDrafts.length +
+    pendingTakeovers.length +
+    pendingTerminalAttention.length +
+    failedJobs.length;
   return {
     generatedAt: Date.now(),
     pendingApprovals,
@@ -93,14 +100,8 @@ export function buildInboxPayload(ctx: HubContext) {
     pendingTerminalAttention,
     offlineNodes,
     failedJobs,
-    totalCount:
-      pendingApprovals.length +
-      pendingDecisions.length +
-      pendingDrafts.length +
-      pendingTakeovers.length +
-      pendingTerminalAttention.length +
-      offlineNodes.length +
-      failedJobs.length,
+    actionableCount,
+    totalCount: actionableCount + offlineNodes.length,
   };
 }
 

@@ -156,6 +156,7 @@ import {
   type RegisterClientDeviceParams,
   type SyncDeltaQueryResult,
   type SyncWatermarks,
+  type UpdateClientDeviceParams,
 } from "./orchestrator/mobile-devices-sync.js";
 import { NodeService } from "./orchestrator/nodes.js";
 import { ObservatoryService } from "./orchestrator/observatory.js";
@@ -321,6 +322,7 @@ export {
   type RegisterClientDeviceParams,
   type SyncDeltaQueryResult,
   type SyncWatermarks,
+  type UpdateClientDeviceParams,
 } from "./orchestrator/mobile-devices-sync.js";
 export {
   getUtcWindowBounds,
@@ -2283,11 +2285,17 @@ export class CoreOrchestrator {
 
   public updateClientDevice(
     deviceId: string,
-    patch: { label?: string; scopes?: ClientDeviceScope[] },
+    patch: UpdateClientDeviceParams,
   ): ClientDeviceRecord | null {
     return this.mobileDevicesSync.updateClientDevice(deviceId, patch);
   }
 
+  public rotateClientDeviceToken(
+    deviceId: string,
+    newTokenHash: string,
+  ): ClientDeviceRecord | null {
+    return this.mobileDevicesSync.rotateClientDeviceToken(deviceId, newTokenHash);
+  }
   public revokeClientDevice(deviceId: string, now = Date.now()): ClientDeviceRecord | null {
     return this.mobileDevicesSync.revokeClientDevice(deviceId, now);
   }
@@ -2323,6 +2331,15 @@ export class CoreOrchestrator {
     now = Date.now(),
   ): DevicePushChannelSummary {
     return this.mobileDevicesSync.upsertDevicePushChannel(deviceId, input, now);
+  }
+
+  public setDevicePushSessionMuted(
+    deviceId: string,
+    sessionId: string,
+    muted: boolean,
+    now = Date.now(),
+  ): DevicePushChannelSummary {
+    return this.mobileDevicesSync.setDevicePushSessionMuted(deviceId, sessionId, muted, now);
   }
 
   public getDevicePushChannelSummary(deviceId: string): DevicePushChannelSummary | null {

@@ -26,7 +26,7 @@ async function runCliCapture(argv: string[]): Promise<string> {
 }
 
 describe("@nous/cli Mobile Client Foundation: `nous devices` commands", () => {
-  it("registers devices (list, pair-ticket, revoke) subcommands and manages devices end-to-end with --json", async () => {
+  it("registers devices (list, pair-ticket, revoke, rotate-token, mute-session) subcommands and manages devices end-to-end with --json", async () => {
     const cli = buildCli();
     const devicesCmd = cli.commands.find((c) => c.name() === "devices");
     expect(devicesCmd).toBeDefined();
@@ -34,6 +34,8 @@ describe("@nous/cli Mobile Client Foundation: `nous devices` commands", () => {
       "list",
       "pair-ticket",
       "revoke",
+      "rotate-token",
+      "mute-session",
     ]);
 
     const hub = new HubServer({
@@ -88,7 +90,85 @@ describe("@nous/cli Mobile Client Foundation: `nous devices` commands", () => {
       }),
     });
     expect(pairRes.status).toBe(201);
-    const { device } = (await pairRes.json()) as { device: { deviceId: string } };
+    const { device, deviceToken: initialToken } = (await pairRes.json()) as {
+      device: { deviceId: string };
+      deviceToken: string;
+    };
+
+    // Configure push channel so mute-session can toggle session mutes
+    const pushSetup = await fetch(`${info.baseUrl}/api/v1/devices/${device.deviceId}/push`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${initialToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        provider: "bark",
+        endpointUrl: "https://bark.example.org",
+        deviceKeyOrToken: "cli_bark_key_001",
+      }),
+    });
+    expect(pushSetup.status).toBe(200);
+
+    // Mute and unmute a session via CLI
+    const muteRaw = await runCliCapture([
+      ...commonArgs,
+      "devices",
+      "mute-session",
+      "--device",
+      device.deviceId,
+      "--session",
+      "sess_cli_mute_1",
+    ]);
+    const muteJson = JSON.parse(muteRaw) as {
+      ok: boolean;
+      channel: { mutedSessionIds: string[] };
+    };
+    expect(muteJson.ok).toBe(true);
+    expect(muteJson.channel.mutedSessionIds).toContain("sess_cli_mute_1");
+
+    const unmuteRaw = await runCliCapture([
+      ...commonArgs,
+      "devices",
+      "mute-session",
+      "--device",
+      device.deviceId,
+      "--session",
+      "sess_cli_mute_1",
+      "--unmute",
+    ]);
+    const unmuteJson = JSON.parse(unmuteRaw) as {
+      ok: boolean;
+      channel: { mutedSessionIds: string[] };
+    };
+    expect(unmuteJson.ok).toBe(true);
+    expect(unmuteJson.channel.mutedSessionIds).not.toContain("sess_cli_mute_1");
+
+    // Rotate device token via CLI and verify old token is rejected while new token succeeds
+    const rotateRaw = await runCliCapture([
+      ...commonArgs,
+      "devices",
+      "rotate-token",
+      "--device",
+      device.deviceId,
+    ]);
+    const rotateJson = JSON.parse(rotateRaw) as {
+      device: { deviceId: string };
+      deviceToken: string;
+    };
+    expect(rotateJson.device.deviceId).toBe(device.deviceId);
+    expect(rotateJson.deviceToken).toMatch(/^nous_dev_[a-f0-9]{64}$/);
+    expect(rotateJson.deviceToken).not.toBe(initialToken);
+
+    const oldMe = await fetch(`${info.baseUrl}/api/v1/devices/me`, {
+      headers: { authorization: `Bearer ${initialToken}` },
+    });
+    expect(oldMe.status).toBe(401);
+
+    const newMe = await fetch(`${info.baseUrl}/api/v1/devices/me`, {
+      headers: { authorization: `Bearer ${rotateJson.deviceToken}` },
+    });
+    expect(newMe.status).toBe(200);
 
     // List devices via CLI
     const listRaw = await runCliCapture([...commonArgs, "devices", "list"]);

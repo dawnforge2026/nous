@@ -81,6 +81,8 @@ nous nodes files-tree --node <nodeId> --cwd <absPath> [--path <relPath>] --json
 nous nodes files-content --node <nodeId> --cwd <absPath> --path <relPath> --json
 nous devices list [--status all|active|revoked] --json
 nous devices pair-ticket [--ttl 60] [--hub-name "My Hub"] --json
+nous devices rotate-token --device <deviceId> --json
+nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] --json
 nous devices revoke <deviceId> --json
 nous providers models --json
 nous updates latest [--force] [--endpoint <http(s)Url>] --json

@@ -4,7 +4,9 @@ import {
   ClientDeviceScopeSchema,
   DEFAULT_MOBILE_PUSH_EVENTS,
   DevicePushProviderSchema,
+  MAX_MUTED_PUSH_SESSIONS,
   MobilePushEventKindSchema,
+  PushQuietHoursSchema,
   UpsertDevicePushChannelInputSchema,
   type ClientDevicePlatform,
   type ClientDeviceRecord,
@@ -13,6 +15,7 @@ import {
   type DevicePushChannelSummary,
   type DevicePushProvider,
   type MobilePushEventKind,
+  type PushQuietHours,
   type SyncChangelogEntry,
   type SyncEntityType,
   type SyncOp,
@@ -55,6 +58,7 @@ interface DevicePushChannelRow {
   events_json: string;
   deep_link_scheme: string;
   enabled: number;
+  preferences_json: string | null;
   updated_at: number;
 }
 
@@ -95,7 +99,14 @@ export interface DevicePushChannelInternalRecord {
   events: MobilePushEventKind[];
   deepLinkScheme: string;
   enabled: boolean;
+  quietHours: PushQuietHours | null;
+  mutedSessionIds: string[];
   updatedAt: number;
+}
+
+export interface UpdateClientDeviceParams {
+  label?: string;
+  scopes?: ClientDeviceScope[];
 }
 
 export function hashClientDeviceToken(token: string): string {
@@ -161,9 +172,54 @@ function maskDeviceKeyHint(secret: string | null): string | null {
   return `****${secret.slice(-4)}`;
 }
 
+function normalizeMutedSessionIds(rawList: readonly string[]): string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawList) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    deduped.push(trimmed);
+  }
+  if (deduped.length <= MAX_MUTED_PUSH_SESSIONS) return deduped;
+  return deduped.slice(deduped.length - MAX_MUTED_PUSH_SESSIONS);
+}
+
+function parsePushPreferencesJson(raw: string | null | undefined): {
+  quietHours: PushQuietHours | null;
+  mutedSessionIds: string[];
+} {
+  if (!raw || !raw.trim()) {
+    return { quietHours: null, mutedSessionIds: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw) as {
+      quietHours?: unknown;
+      mutedSessionIds?: unknown;
+    };
+    let quietHours: PushQuietHours | null = null;
+    if (parsed && typeof parsed === "object" && parsed.quietHours !== undefined && parsed.quietHours !== null) {
+      const qhRes = PushQuietHoursSchema.safeParse(parsed.quietHours);
+      if (qhRes.success) {
+        quietHours = qhRes.data;
+      }
+    }
+    let mutedSessionIds: string[] = [];
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.mutedSessionIds)) {
+      mutedSessionIds = normalizeMutedSessionIds(
+        parsed.mutedSessionIds.filter((s): s is string => typeof s === "string"),
+      );
+    }
+    return { quietHours, mutedSessionIds };
+  } catch {
+    return { quietHours: null, mutedSessionIds: [] };
+  }
+}
+
 function mapPushChannelSummary(row: DevicePushChannelRow): DevicePushChannelSummary {
   const hasKey = Boolean(row.device_key_or_token && row.device_key_or_token.length > 0);
   const hasEnc = Boolean(row.encryption_key_b64 && row.encryption_key_b64.length > 0);
+  const prefs = parsePushPreferencesJson(row.preferences_json);
   return {
     deviceId: row.device_id,
     provider: row.provider,
@@ -174,11 +230,14 @@ function mapPushChannelSummary(row: DevicePushChannelRow): DevicePushChannelSumm
     events: parsePushEventsJson(row.events_json),
     deepLinkScheme: row.deep_link_scheme || "nous",
     enabled: Boolean(row.enabled),
+    quietHours: prefs.quietHours,
+    mutedSessionIds: prefs.mutedSessionIds,
     updatedAt: Number(row.updated_at),
   };
 }
 
 function mapPushChannelInternal(row: DevicePushChannelRow): DevicePushChannelInternalRecord {
+  const prefs = parsePushPreferencesJson(row.preferences_json);
   return {
     deviceId: row.device_id,
     provider: row.provider,
@@ -188,6 +247,8 @@ function mapPushChannelInternal(row: DevicePushChannelRow): DevicePushChannelInt
     events: parsePushEventsJson(row.events_json),
     deepLinkScheme: row.deep_link_scheme || "nous",
     enabled: Boolean(row.enabled),
+    quietHours: prefs.quietHours,
+    mutedSessionIds: prefs.mutedSessionIds,
     updatedAt: Number(row.updated_at),
   };
 }
@@ -360,22 +421,30 @@ export class MobileDevicesSyncService {
 
   public updateClientDevice(
     deviceId: string,
-    patch: { label?: string; scopes?: ClientDeviceScope[] },
+    patch: UpdateClientDeviceParams,
   ): ClientDeviceRecord | null {
     return this.ctx.coreDb.transaction(() => {
       const existing = this.getClientDevice(deviceId);
       if (!existing) return null;
-      const nextLabel = patch.label !== undefined ? patch.label.trim() : existing.label;
-      if (!nextLabel) {
-        throw new GuardrailError("INVALID_DEVICE", "Device label must be non-empty");
+      if (existing.status !== "active") {
+        throw new GuardrailError(
+          "DEVICE_REVOKED",
+          `Cannot update revoked device: ${deviceId}`,
+        );
       }
-      const nextScopes =
+      const nextLabel =
+        patch.label !== undefined ? patch.label.trim() : existing.label;
+      if (!nextLabel) {
+        throw new GuardrailError("INVALID_DEVICE", "Device label cannot be empty");
+      }
+      const nextScopes: ClientDeviceScope[] =
         patch.scopes !== undefined
           ? [...new Set(patch.scopes.map((s) => ClientDeviceScopeSchema.parse(s)))]
           : existing.scopes;
       if (nextScopes.length === 0) {
-        throw new GuardrailError("INVALID_DEVICE", "At least one scope is required");
+        throw new GuardrailError("INVALID_DEVICE", "Device scopes cannot be empty");
       }
+
       this.ctx.coreDb.db
         .prepare("UPDATE client_devices SET label = ?, scopes_json = ? WHERE device_id = ?")
         .run(nextLabel, JSON.stringify(nextScopes), deviceId);
@@ -387,6 +456,33 @@ export class MobileDevicesSyncService {
     });
   }
 
+  public rotateClientDeviceToken(
+    deviceId: string,
+    newTokenHash: string,
+  ): ClientDeviceRecord | null {
+    const normalizedHash = newTokenHash.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(normalizedHash)) {
+      throw new GuardrailError(
+        "INVALID_DEVICE",
+        "Device tokenHash must be 64-char hex SHA-256",
+      );
+    }
+
+    return this.ctx.coreDb.transaction(() => {
+      const existing = this.getClientDevice(deviceId);
+      if (!existing) return null;
+      if (existing.status !== "active") {
+        throw new GuardrailError(
+          "DEVICE_REVOKED",
+          `Cannot rotate token on revoked device: ${deviceId}`,
+        );
+      }
+      this.ctx.coreDb.db
+        .prepare("UPDATE client_devices SET token_hash = ? WHERE device_id = ? AND status = 'active'")
+        .run(normalizedHash, deviceId);
+      return this.getClientDevice(deviceId);
+    });
+  }
   public revokeClientDevice(deviceId: string, now = Date.now()): ClientDeviceRecord | null {
     return this.ctx.coreDb.transaction(() => {
       const existing = this.getClientDevice(deviceId);
@@ -573,13 +669,22 @@ export class MobileDevicesSyncService {
     const events = input.events ?? existing?.events ?? [...DEFAULT_MOBILE_PUSH_EVENTS];
     const deepLinkScheme = input.deepLinkScheme ?? existing?.deepLinkScheme ?? "nous";
     const enabled = input.enabled ?? existing?.enabled ?? true;
+    const quietHours =
+      input.quietHours !== undefined
+        ? input.quietHours
+        : (existing?.quietHours ?? null);
+    const mutedSessionIds =
+      input.mutedSessionIds !== undefined
+        ? normalizeMutedSessionIds(input.mutedSessionIds)
+        : (existing?.mutedSessionIds ?? []);
+    const preferencesJson = JSON.stringify({ quietHours, mutedSessionIds });
 
     this.ctx.coreDb.db
       .prepare(
         `INSERT INTO device_push_channels (
            device_id, provider, endpoint_url, device_key_or_token, encryption_key_b64,
-           events_json, deep_link_scheme, enabled, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           events_json, deep_link_scheme, enabled, preferences_json, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(device_id) DO UPDATE SET
            provider = excluded.provider,
            endpoint_url = excluded.endpoint_url,
@@ -588,6 +693,7 @@ export class MobileDevicesSyncService {
            events_json = excluded.events_json,
            deep_link_scheme = excluded.deep_link_scheme,
            enabled = excluded.enabled,
+           preferences_json = excluded.preferences_json,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -599,17 +705,69 @@ export class MobileDevicesSyncService {
         JSON.stringify(events),
         deepLinkScheme,
         enabled ? 1 : 0,
+        preferencesJson,
         now,
       );
 
     return this.getDevicePushChannelSummary(deviceId)!;
   }
 
+  public setDevicePushSessionMuted(
+    deviceId: string,
+    sessionId: string,
+    muted: boolean,
+    now = Date.now(),
+  ): DevicePushChannelSummary {
+    const cleanSessionId = sessionId.trim();
+    if (!cleanSessionId) {
+      throw new GuardrailError("INVALID_SESSION_ID", "sessionId is required");
+    }
+
+    return this.ctx.coreDb.transaction(() => {
+      const device = this.getClientDevice(deviceId);
+      if (!device) {
+        throw new GuardrailError("DEVICE_NOT_FOUND", `Unknown client device: ${deviceId}`);
+      }
+      if (device.status !== "active") {
+        throw new GuardrailError(
+          "DEVICE_REVOKED",
+          `Cannot update push preferences on revoked device: ${deviceId}`,
+        );
+      }
+      const existing = this.getDevicePushChannelInternal(deviceId);
+      if (!existing) {
+        throw new GuardrailError(
+          "PUSH_CHANNEL_NOT_CONFIGURED",
+          `Push channel is not configured for device: ${deviceId}`,
+        );
+      }
+
+      const nextMuted = muted
+        ? normalizeMutedSessionIds([...existing.mutedSessionIds, cleanSessionId])
+        : existing.mutedSessionIds.filter((id) => id !== cleanSessionId);
+
+      const preferencesJson = JSON.stringify({
+        quietHours: existing.quietHours,
+        mutedSessionIds: nextMuted,
+      });
+
+      this.ctx.coreDb.db
+        .prepare(
+          `UPDATE device_push_channels
+           SET preferences_json = ?, updated_at = ?
+           WHERE device_id = ?`,
+        )
+        .run(preferencesJson, now, deviceId);
+
+      return this.getDevicePushChannelSummary(deviceId)!;
+    });
+  }
+
   public getDevicePushChannelSummary(deviceId: string): DevicePushChannelSummary | null {
     const row = this.ctx.coreDb.db
       .prepare(
         `SELECT device_id, provider, endpoint_url, device_key_or_token, encryption_key_b64,
-                events_json, deep_link_scheme, enabled, updated_at
+                events_json, deep_link_scheme, enabled, preferences_json, updated_at
          FROM device_push_channels WHERE device_id = ?`,
       )
       .get(deviceId) as DevicePushChannelRow | undefined;
@@ -620,7 +778,7 @@ export class MobileDevicesSyncService {
     const row = this.ctx.coreDb.db
       .prepare(
         `SELECT device_id, provider, endpoint_url, device_key_or_token, encryption_key_b64,
-                events_json, deep_link_scheme, enabled, updated_at
+                events_json, deep_link_scheme, enabled, preferences_json, updated_at
          FROM device_push_channels WHERE device_id = ?`,
       )
       .get(deviceId) as DevicePushChannelRow | undefined;
@@ -633,7 +791,7 @@ export class MobileDevicesSyncService {
     const rows = this.ctx.coreDb.db
       .prepare(
         `SELECT p.device_id, p.provider, p.endpoint_url, p.device_key_or_token, p.encryption_key_b64,
-                p.events_json, p.deep_link_scheme, p.enabled, p.updated_at
+                p.events_json, p.deep_link_scheme, p.enabled, p.preferences_json, p.updated_at
          FROM device_push_channels p
          JOIN client_devices d ON d.device_id = p.device_id
          WHERE p.enabled = 1 AND d.status = 'active'`,
