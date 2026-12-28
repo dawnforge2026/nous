@@ -5,7 +5,21 @@ import SwiftUI
 import UserNotifications
 
 private final class NotificationCenterDelegateBridge: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
-    var onDeepLink: (@Sendable (URL) -> Void)?
+    private let lock = NSLock()
+    private var _onDeepLink: (@Sendable (URL) -> Void)?
+
+    var onDeepLink: (@Sendable (URL) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onDeepLink
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _onDeepLink = newValue
+        }
+    }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
@@ -41,10 +55,9 @@ final class MobileNotificationManager {
 
     init() {
         UNUserNotificationCenter.current().delegate = delegateBridge
-        delegateBridge.onDeepLink = { [weak self] url in
-            Task { @MainActor [weak self] in
-                guard let store = self?.attachedStore else { return }
-                await store.handleDeepLink(url)
+        delegateBridge.onDeepLink = { url in
+            Task { @MainActor in
+                await NousAppCoordinator.shared.openDeepLink(url)
             }
         }
     }
@@ -122,7 +135,10 @@ final class MobileNotificationManager {
     func handleIncomingAlert(_ alert: MobileAlertItem, store: MultiHubStore) {
         guard !store.isShowcaseMode else { return }
 
-        if store.isAppActive {
+        if store.currentScenePhase == .background {
+            scheduleLocalNotification(alert, badgeCount: store.snapshot.inbox.actionableCount)
+        } else {
+            // Active or transient `.inactive` (Face ID / permission prompt): never fire local notification.
             guard !MobileAlertTracker.shouldSuppressForegroundBanner(
                 alert: alert,
                 isAppActive: true,
@@ -132,8 +148,6 @@ final class MobileNotificationManager {
                 return
             }
             presentInAppBanner(alert)
-        } else {
-            scheduleLocalNotification(alert, badgeCount: store.snapshot.inbox.actionableCount)
         }
     }
 
@@ -161,9 +175,7 @@ final class MobileNotificationManager {
         content.title = alert.title
         content.body = alert.body
         content.sound = .default
-        if badgeCount > 0 {
-            content.badge = NSNumber(value: badgeCount)
-        }
+        content.badge = NSNumber(value: max(0, badgeCount))
         content.interruptionLevel = alert.isUrgent ? .timeSensitive : .active
         content.threadIdentifier = alert.sessionId.isEmpty ? "nous-alerts" : alert.sessionId
         content.userInfo = [
@@ -216,6 +228,17 @@ struct InAppAlertBannerView: View {
             : L10n.t("Open", "查看")
     }
 
+    private var buttonFillColor: Color {
+        switch alert.kind {
+        case .approvalReq, .turnFailed, .anomalyCritical: return NousTheme.dangerButtonFill
+        case .decisionRequested: return NousTheme.warnButtonBg
+        case .turnCompleted: return NousTheme.okButtonBg
+        case .browserTakeoverReq, .terminalAttentionOpened: return NousTheme.delegationButtonBg
+        }
+    }
+
+    @State private var dragOffsetY: CGFloat = 0
+
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             ZStack {
@@ -249,9 +272,9 @@ struct InAppAlertBannerView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(accentColor, in: Capsule())
+                    .background(buttonFillColor, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(CalmPressButtonStyle())
             .accessibilityIdentifier("in-app-alert-open-button")
 
             Button {
@@ -261,7 +284,8 @@ struct InAppAlertBannerView: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(NousTheme.inkTertiary)
-                    .padding(6)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("Dismiss alert", "关闭提醒"))
@@ -275,6 +299,30 @@ struct InAppAlertBannerView: View {
                 .strokeBorder(accentColor.opacity(0.32), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.14), radius: 12, y: 6)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            Haptics.medium()
+            onOpen()
+        }
+        .offset(y: min(0, dragOffsetY))
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    if value.translation.height < 0 {
+                        dragOffsetY = value.translation.height
+                    }
+                }
+                .onEnded { value in
+                    if value.translation.height < -24 || value.predictedEndTranslation.height < -48 {
+                        Haptics.light()
+                        onDismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            dragOffsetY = 0
+                        }
+                    }
+                }
+        )
         .padding(.horizontal, 14)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("in-app-alert-banner")

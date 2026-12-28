@@ -25,17 +25,34 @@ struct QRScannerSheetView: View {
     var startInManualMode: Bool = false
     @Environment(\.dismiss) private var dismiss
 
-    @State private var inputMode: PairingInputMode = .qrOrLink
+    @State private var inputMode: PairingInputMode
     @State private var manualInput: String = ""
     @State private var manualHubUrl: String = ""
     @State private var manualHubName: String = "Nous Hub"
     @State private var manualTicket: String = ""
-    @State private var deviceLabel: String = "Nous iPhone"
+    @State private var editableQrHubName: String = ""
+    @State private var lastSeededQrTicket: String = ""
+    @State private var isDecodedTicketExpired = false
+    @State private var deviceLabel: String
     @State private var isPairing = false
     @State private var errorMessage: String? = nil
     @State private var scanStatusText: String = ""
     @State private var scanEpoch: Int = 0
     @State private var cameraPermission: CameraPermissionState = .checking
+
+    @MainActor
+    init(store: MultiHubStore, initialInput: String? = nil, startInManualMode: Bool = false) {
+        self.store = store
+        self.initialInput = initialInput
+        self.startInManualMode = startInManualMode
+        let hasInitial = !(initialInput?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        _inputMode = State(initialValue: (startInManualMode && !hasInitial) ? .manualUrl : .qrOrLink)
+        #if canImport(UIKit)
+        _deviceLabel = State(initialValue: UIDevice.current.userInterfaceIdiom == .pad ? "Nous iPad" : "Nous iOS")
+        #else
+        _deviceLabel = State(initialValue: "Nous iOS")
+        #endif
+    }
 
     private var decodedPreview: PairingQrPayload? {
         let trimmed = manualInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -47,7 +64,12 @@ struct QRScannerSheetView: View {
         if isPairing { return false }
         switch inputMode {
         case .qrOrLink:
-            return !manualInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let trimmed = manualInput.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            if let payload = decodedPreview, payload.isExpired() || isDecodedTicketExpired {
+                return false
+            }
+            return true
         case .manualUrl:
             return !manualHubUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !manualTicket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -106,18 +128,20 @@ struct QRScannerSheetView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                         .background(
-                            canSubmit ? NousTheme.primaryButtonBg : NousTheme.primaryButtonBg.opacity(0.45),
+                            NousTheme.primaryButtonBg,
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(CalmPressButtonStyle())
                     .disabled(!canSubmit)
+                    .opacity(canSubmit ? 1.0 : 0.45)
                     .padding(.horizontal)
                     .padding(.bottom, 16)
                     .accessibilityIdentifier("pairing-submit-button")
                 }
                 .padding(.top, 10)
             }
+            .scrollDismissesKeyboard(.interactively)
             .background(NousTheme.canvas)
             .navigationTitle(L10n.t("Pair Nous Hub", "配对 Nous Hub"))
             .navigationBarTitleDisplayMode(.inline)
@@ -126,10 +150,19 @@ struct QRScannerSheetView: View {
                     Button(L10n.t("Cancel", "取消")) { dismiss() }
                 }
             }
-            .task {
-                if startInManualMode && (initialInput?.isEmpty ?? true) {
-                    inputMode = .qrOrLink
+            .onChange(of: inputMode) { _, nextMode in
+                if nextMode == .qrOrLink && cameraPermission == .checking {
+                    Task { await checkCameraPermission() }
                 }
+            }
+            .onChange(of: decodedPreview?.ticket) { _, _ in
+                syncDecodedHubNameIfNeeded()
+            }
+            .task(id: decodedPreview?.ticket ?? "") {
+                syncDecodedHubNameIfNeeded()
+                await watchDecodedTicketExpiry()
+            }
+            .task {
                 if scanStatusText.isEmpty {
                     scanStatusText = L10n.t("Point camera at Hub Pairing QR", "将镜头对准桌面端配对二维码")
                 }
@@ -138,8 +171,12 @@ struct QRScannerSheetView: View {
                    manualInput.isEmpty {
                     manualInput = initial
                     scanStatusText = L10n.t("Pairing link loaded — verify preview below", "已加载配对链接，请核对下方信息")
+                    syncDecodedHubNameIfNeeded()
                 }
-                await checkCameraPermission()
+                // Skip camera permission prompt when opened directly in manual mode
+                if !startInManualMode && inputMode == .qrOrLink {
+                    await checkCameraPermission()
+                }
             }
         }
     }
@@ -208,70 +245,71 @@ struct QRScannerSheetView: View {
     }
 
     private func pairingPreviewCard(_ payload: PairingQrPayload) -> some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
-            let expired = payload.isExpired(nowMs: nowMs)
-            let remaining = payload.remainingSeconds(nowMs: nowMs)
+        let expired = payload.isExpired() || isDecodedTicketExpired
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    PrismFacetMark(size: 36, showTileBackground: true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(payload.hubName)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                PrismFacetMark(size: 36, showTileBackground: true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 5) {
+                        TextField(payload.hubName, text: $editableQrHubName)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(NousTheme.inkPrimary)
-                        Text(L10n.t("Profile: \(payload.profile)", "实例：\(payload.profile)"))
-                            .font(.caption)
-                            .foregroundStyle(NousTheme.inkSecondary)
+                            .textInputAutocapitalization(.words)
+                            .accessibilityIdentifier("pairing-preview-hub-name-field")
+                        Image(systemName: "pencil")
+                            .font(.caption2)
+                            .foregroundStyle(NousTheme.inkTertiary)
                     }
-                    Spacer()
-                    if payload.exp > 0 {
-                        Label(
-                            expired
-                                ? L10n.t("Expired", "已过期")
-                                : L10n.t("\(remaining)s left", "剩余 \(remaining)s"),
-                            systemImage: expired ? "exclamationmark.triangle.fill" : "timer"
-                        )
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(expired ? NousTheme.danger : (remaining < 15 ? NousTheme.warn : NousTheme.ok))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background((expired ? NousTheme.danger : NousTheme.ok).opacity(0.12), in: Capsule())
-                    }
-                }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(NousTheme.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(NousTheme.hairline, lineWidth: 1)
+                    )
 
-                HStack(spacing: 6) {
-                    NetworkBoundaryBadge(boundary: payload.networkBoundary)
-                    if payload.relay != nil && payload.networkBoundary.allowsRelay {
-                        Label(L10n.t("Relay Ready", "支持中继"), systemImage: "lock.icloud")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(NousTheme.delegation)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(NousTheme.delegation.opacity(0.12), in: Capsule())
-                    }
+                    Text(L10n.t("Profile: \(payload.profile)", "实例：\(payload.profile)"))
+                        .font(.caption)
+                        .foregroundStyle(NousTheme.inkSecondary)
                 }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(L10n.t("DIRECT ENDPOINTS", "直连地址"))
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(NousTheme.inkTertiary)
-                    ForEach(payload.orderedDirectUrls.prefix(3), id: \.self) { url in
-                        Text(url)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(NousTheme.inkSecondary)
-                            .lineLimit(1)
-                    }
+                Spacer(minLength: 4)
+                if payload.exp > 0 {
+                    PairingTicketExpiryBadge(expMs: payload.exp)
                 }
             }
-            .padding(14)
-            .calmCard(
-                cornerRadius: 16,
-                fill: NousTheme.cardBackground,
-                border: expired ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
-            )
-            .accessibilityIdentifier("pairing-preview-card")
+
+            HStack(spacing: 6) {
+                NetworkBoundaryBadge(boundary: payload.networkBoundary)
+                if payload.relay != nil && payload.networkBoundary.allowsRelay {
+                    Label(L10n.t("Relay Ready", "支持中继"), systemImage: "lock.icloud")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(NousTheme.delegation)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(NousTheme.delegation.opacity(0.12), in: Capsule())
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(L10n.t("DIRECT ENDPOINTS", "直连地址"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(NousTheme.inkTertiary)
+                ForEach(payload.orderedDirectUrls.prefix(3), id: \.self) { url in
+                    Text(url)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(1)
+                }
+            }
         }
+        .padding(14)
+        .calmCard(
+            cornerRadius: 16,
+            fill: NousTheme.cardBackground,
+            border: expired ? NousTheme.danger.opacity(0.45) : NousTheme.accent.opacity(0.35)
+        )
+        .accessibilityIdentifier("pairing-preview-card")
     }
 
     // MARK: - Manual URL + Ticket Mode
@@ -293,6 +331,7 @@ struct QRScannerSheetView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(NousTheme.inkTertiary)
                 TextField("http://192.168.1.42:8788", text: $manualHubUrl)
+                    .textContentType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
@@ -303,10 +342,35 @@ struct QRScannerSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.t("ONE-TIME PAIRING TICKET", "一次性配对票据"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(NousTheme.inkTertiary)
-                SecureField(L10n.t("Paste 64-char ticket…", "粘贴 64 位配对票据…"), text: $manualTicket)
+                HStack {
+                    Text(L10n.t("ONE-TIME PAIRING TICKET", "一次性配对票据"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkTertiary)
+                    Spacer()
+                    PasteButton(payloadType: String.self) { items in
+                        Haptics.light()
+                        if let clip = items.first?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty {
+                            errorMessage = nil
+                            if let parsed = try? PairingQrPayload.parse(from: clip) {
+                                manualInput = clip
+                                manualHubName = parsed.hubName
+                                if let firstUrl = parsed.orderedDirectUrls.first {
+                                    manualHubUrl = firstUrl
+                                }
+                                manualTicket = parsed.ticket
+                            } else {
+                                manualTicket = clip
+                            }
+                        }
+                    }
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.mini)
+                    .tint(NousTheme.accent)
+                    .accessibilityIdentifier("pairing-paste-clipboard-button")
+                }
+
+                TextField(L10n.t("Paste 64-char ticket…", "粘贴 64 位配对票据…"), text: $manualTicket)
+                    .textContentType(.oneTimeCode)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.subheadline.monospaced())
@@ -354,8 +418,12 @@ struct QRScannerSheetView: View {
                     onCodeScanned: { scanned in
                         Haptics.success()
                         manualInput = scanned
+                        syncDecodedHubNameIfNeeded()
                         scanStatusText = L10n.t("QR detected — pairing with Hub…", "已识别二维码，正在配对…")
                         Task { await completePairing(rawInput: scanned) }
+                    },
+                    onStatusChanged: { status in
+                        scanStatusText = status
                     }
                 )
                 .frame(height: 220)
@@ -440,6 +508,38 @@ struct QRScannerSheetView: View {
     }
     #endif
 
+    private func syncDecodedHubNameIfNeeded() {
+        guard let payload = decodedPreview else {
+            lastSeededQrTicket = ""
+            isDecodedTicketExpired = false
+            return
+        }
+        if payload.ticket != lastSeededQrTicket {
+            lastSeededQrTicket = payload.ticket
+            editableQrHubName = payload.hubName
+        }
+    }
+
+    private func watchDecodedTicketExpiry() async {
+        guard let payload = decodedPreview, payload.exp > 0 else {
+            isDecodedTicketExpired = false
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let remainingMs = payload.exp - nowMs
+        if remainingMs <= 0 {
+            isDecodedTicketExpired = true
+            return
+        }
+        isDecodedTicketExpired = false
+        do {
+            try await Task.sleep(for: .milliseconds(remainingMs + 50))
+        } catch {
+            return
+        }
+        isDecodedTicketExpired = true
+    }
+
     private func checkCameraPermission() async {
         #if targetEnvironment(simulator)
         cameraPermission = .unavailable
@@ -476,9 +576,10 @@ struct QRScannerSheetView: View {
             let url = manualHubUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             let ticket = manualTicket.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = manualHubName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let customName = name.isEmpty ? "Nous Hub" : name
             let payload = PairingQrPayload(
                 v: 1,
-                hubName: name.isEmpty ? "Nous Hub" : name,
+                hubName: customName,
                 profile: "default",
                 networkBoundary: .lan,
                 directUrls: [url],
@@ -486,7 +587,7 @@ struct QRScannerSheetView: View {
                 ticket: ticket,
                 exp: Int64(Date().timeIntervalSince1970 * 1000) + 60_000
             )
-            await completePairing(payload: payload)
+            await completePairing(payload: payload, customHubName: name.isEmpty ? nil : customName)
         }
     }
 
@@ -497,7 +598,23 @@ struct QRScannerSheetView: View {
         scanStatusText = L10n.t("Pairing with Hub…", "正在与 Hub 配对…")
         defer { isPairing = false }
         do {
-            _ = try await store.pairHub(from: rawInput, deviceLabel: deviceLabel)
+            let parsed = try PairingQrPayload.parse(from: rawInput)
+            let editedName = editableQrHubName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let overrideName = (!editedName.isEmpty && editedName != parsed.hubName) ? editedName : nil
+            let effectivePayload = PairingQrPayload(
+                v: parsed.v,
+                hubName: overrideName ?? parsed.hubName,
+                profile: parsed.profile,
+                networkBoundary: parsed.networkBoundary,
+                directUrls: parsed.directUrls,
+                relay: parsed.relay,
+                ticket: parsed.ticket,
+                exp: parsed.exp
+            )
+            let profile = try await store.pairHub(payload: effectivePayload, deviceLabel: deviceLabel)
+            if let overrideName, profile.name != overrideName {
+                store.renameHub(profile.id, to: overrideName)
+            }
             store.pendingPairingUri = nil
             Haptics.success()
             dismiss()
@@ -514,13 +631,16 @@ struct QRScannerSheetView: View {
         }
     }
 
-    private func completePairing(payload: PairingQrPayload) async {
+    private func completePairing(payload: PairingQrPayload, customHubName: String? = nil) async {
         guard !isPairing else { return }
         isPairing = true
         errorMessage = nil
         defer { isPairing = false }
         do {
-            _ = try await store.pairHub(payload: payload, deviceLabel: deviceLabel)
+            let profile = try await store.pairHub(payload: payload, deviceLabel: deviceLabel)
+            if let customHubName, !customHubName.isEmpty, profile.name != customHubName {
+                store.renameHub(profile.id, to: customHubName)
+            }
             store.pendingPairingUri = nil
             Haptics.success()
             dismiss()
@@ -531,19 +651,51 @@ struct QRScannerSheetView: View {
     }
 }
 
+private struct PairingTicketExpiryBadge: View {
+    let expMs: Int64
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let nowMs = Int64(ctx.date.timeIntervalSince1970 * 1000)
+            let expired = expMs > 0 && nowMs > expMs
+            let remaining = max(0, Int((expMs - nowMs) / 1000))
+            let isUrgent = !expired && remaining < 15
+            let tint: Color = expired ? NousTheme.danger : (isUrgent ? NousTheme.warn : NousTheme.ok)
+            let bgColor: Color = expired
+                ? NousTheme.danger.opacity(0.12)
+                : (isUrgent ? NousTheme.warn.opacity(0.14) : NousTheme.ok.opacity(0.12))
+
+            Label(
+                expired
+                    ? L10n.t("Expired", "已过期")
+                    : L10n.t("\(remaining)s left", "剩余 \(remaining)s"),
+                systemImage: expired ? "exclamationmark.triangle.fill" : "timer"
+            )
+            .font(.caption2.monospacedDigit().weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(bgColor, in: Capsule())
+        }
+    }
+}
+
 #if canImport(UIKit) && !targetEnvironment(simulator)
 private struct CameraQRScannerView: UIViewControllerRepresentable {
     let scanEpoch: Int
     let onCodeScanned: @MainActor (String) -> Void
+    let onStatusChanged: @MainActor (String) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
         vc.onCodeScanned = onCodeScanned
+        vc.onStatusChanged = onStatusChanged
         return vc
     }
 
     func updateUIViewController(_ uiViewController: QRScannerViewController, context: Context) {
         uiViewController.onCodeScanned = onCodeScanned
+        uiViewController.onStatusChanged = onStatusChanged
         uiViewController.resumeIfEpochChanged(scanEpoch)
     }
 }
@@ -582,12 +734,80 @@ private final class QRScannerMetadataCoordinator: NSObject, AVCaptureMetadataOut
     }
 }
 
+/// Thread-safe observer container so `nonisolated deinit` cleanly detaches NotificationCenter observers under Swift 6.
+private final class QRScannerObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func replace(_ next: [NSObjectProtocol]) {
+        lock.lock()
+        let old = tokens
+        tokens = next
+        lock.unlock()
+        for token in old {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    func removeAll() {
+        replace([])
+    }
+}
+
+/// Serializes ALL `AVCaptureSession` mutations (`beginConfiguration`/`addInput`/`addOutput`/`metadataObjectTypes`/`commitConfiguration`)
+/// and lifecycle (`startRunning`/`stopRunning`) onto a single dedicated serial queue.
 private final class QRScannerCaptureRunner: @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "org.nous.ios.qr.capture", qos: .userInitiated)
+    private var isConfigured = false
+
+    func configureAndStart(
+        coordinator: QRScannerMetadataCoordinator,
+        onFailure: @escaping @Sendable (String) -> Void
+    ) {
+        queue.async {
+            if !self.isConfigured {
+                if let failure = self.configureSessionOnQueue(coordinator: coordinator) {
+                    onFailure(failure)
+                    return
+                }
+                self.isConfigured = true
+            }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
+
+    private func configureSessionOnQueue(coordinator: QRScannerMetadataCoordinator) -> String? {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            return "Camera device is unavailable."
+        }
+        guard let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            return "Unable to attach camera input."
+        }
+        session.addInput(input)
+
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else {
+            return "Unable to attach QR metadata output."
+        }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(coordinator, queue: .main)
+        guard output.availableMetadataObjectTypes.contains(.qr) else {
+            return "QR scanning is not supported on this camera."
+        }
+        output.metadataObjectTypes = [.qr]
+        return nil
+    }
 
     func start() {
         queue.async {
+            guard self.isConfigured else { return }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -606,29 +826,95 @@ private final class QRScannerCaptureRunner: @unchecked Sendable {
 @MainActor
 private final class QRScannerViewController: UIViewController {
     var onCodeScanned: (@MainActor (String) -> Void)?
+    var onStatusChanged: (@MainActor (String) -> Void)?
     private let captureRunner = QRScannerCaptureRunner()
+    private let observerBag = QRScannerObserverBag()
     private var metadataCoordinator: QRScannerMetadataCoordinator?
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var lastAppliedEpoch: Int = 0
-    private var isConfigured = false
+    private var didRequestSetup = false
+
+    deinit {
+        observerBag.removeAll()
+        captureRunner.stop()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        installPreviewLayer()
+        installSessionObservers()
         configureCaptureSessionIfAuthorized()
     }
 
-    private func configureCaptureSessionIfAuthorized() {
-        guard !isConfigured,
-              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
-        let session = captureRunner.session
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else { return }
-        session.addInput(input)
+    private func installPreviewLayer() {
+        guard previewLayer == nil else { return }
+        let preview = AVCaptureVideoPreviewLayer(session: captureRunner.session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        view.layer.addSublayer(preview)
+        self.previewLayer = preview
+    }
 
-        let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else { return }
-        session.addOutput(output)
+    private func installSessionObservers() {
+        let session = captureRunner.session
+        var tokens: [NSObjectProtocol] = []
+
+        tokens.append(
+            NotificationCenter.default.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.onStatusChanged?(L10n.t("Camera interrupted — paused", "摄像头已暂停"))
+                }
+            }
+        )
+
+        tokens.append(
+            NotificationCenter.default.addObserver(
+                forName: AVCaptureSession.interruptionEndedNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.captureRunner.start()
+                    self.onStatusChanged?(L10n.t("Point camera at Hub Pairing QR", "将镜头对准桌面端配对二维码"))
+                }
+            }
+        )
+
+        tokens.append(
+            NotificationCenter.default.addObserver(
+                forName: AVCaptureSession.runtimeErrorNotification,
+                object: session,
+                queue: nil
+            ) { [weak self] notification in
+                let avError = notification.userInfo?[AVCaptureSessionErrorKey] as? AVError
+                let shouldRestart = avError?.code == .mediaServicesWereReset
+                let message = avError?.localizedDescription
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if shouldRestart {
+                        self.captureRunner.start()
+                        self.onStatusChanged?(L10n.t("Camera restarted — point at QR", "摄像头已恢复，请对准二维码"))
+                    } else if let message, !message.isEmpty {
+                        self.onStatusChanged?(message)
+                    } else {
+                        self.onStatusChanged?(L10n.t("Camera error — paste pairing URI below", "摄像头异常，可在下方粘贴配对链接"))
+                    }
+                }
+            }
+        )
+
+        observerBag.replace(tokens)
+    }
+
+    private func configureCaptureSessionIfAuthorized() {
+        guard !didRequestSetup,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        didRequestSetup = true
 
         let coordinator = QRScannerMetadataCoordinator { [weak self] scannedText in
             Task { @MainActor [weak self] in
@@ -638,27 +924,28 @@ private final class QRScannerViewController: UIViewController {
             }
         }
         self.metadataCoordinator = coordinator
-        output.setMetadataObjectsDelegate(coordinator, queue: .main)
-        output.metadataObjectTypes = [.qr]
-
-        let preview = AVCaptureVideoPreviewLayer(session: session)
-        preview.videoGravity = .resizeAspectFill
-        preview.frame = view.bounds
-        view.layer.addSublayer(preview)
-        self.previewLayer = preview
-
-        isConfigured = true
-        captureRunner.start()
+        captureRunner.configureAndStart(coordinator: coordinator) { [weak self] failureMsg in
+            Task { @MainActor [weak self] in
+                self?.onStatusChanged?(failureMsg)
+            }
+        }
     }
 
     func resumeIfEpochChanged(_ epoch: Int) {
-        if !isConfigured {
+        if !didRequestSetup {
             configureCaptureSessionIfAuthorized()
         }
         guard epoch != lastAppliedEpoch else { return }
         lastAppliedEpoch = epoch
         metadataCoordinator?.resetLatch()
-        if isConfigured {
+        if didRequestSetup {
+            captureRunner.start()
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if didRequestSetup {
             captureRunner.start()
         }
     }
@@ -670,6 +957,11 @@ private final class QRScannerViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        captureRunner.stop()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
         captureRunner.stop()
     }
 }

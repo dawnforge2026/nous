@@ -101,6 +101,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var revokedNotice: String?
     public private(set) var isSyncing: Bool = false
     public private(set) var isAppActive: Bool = true
+    public private(set) var currentScenePhase: AppScenePhase = .active
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
@@ -707,6 +708,7 @@ public final class MultiHubStore: SyncEngineDelegate {
     /// `.inactive` (e.g. Face ID prompt, permission alert, Control Center) does NOT mark
     /// `backgroundEnteredAt`, avoiding spurious reconnects or `memoryOnly` wipes.
     public func handleScenePhaseChanged(_ phase: AppScenePhase) {
+        self.currentScenePhase = phase
         switch phase {
         case .inactive:
             self.isAppActive = false
@@ -1240,8 +1242,15 @@ public final class MultiHubStore: SyncEngineDelegate {
         projectId: String? = nil,
         model: String? = nil,
         effort: String? = nil,
+        workstreamId: String? = nil,
         initialPrompt: String? = nil
     ) async -> Bool {
+        let normalizedWorkstreamId: String? = {
+            guard let ws = workstreamId?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty else {
+                return nil
+            }
+            return ws
+        }()
         if isShowcaseMode {
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let newId = "sess_demo_\(Int.random(in: 100...999))"
@@ -1252,6 +1261,7 @@ public final class MultiHubStore: SyncEngineDelegate {
                 nodeId: bot?.defaultNodeId ?? "node_mac",
                 title: title ?? initialPrompt.map { String($0.prefix(48)) } ?? "New Session",
                 projectId: projectId,
+                workstreamId: normalizedWorkstreamId,
                 provider: bot?.defaultProvider ?? "codex-acp",
                 model: model ?? bot?.defaultModel ?? "gpt-5.4",
                 effort: effort ?? bot?.defaultEffort,
@@ -1288,7 +1298,8 @@ public final class MultiHubStore: SyncEngineDelegate {
                     projectId: projectId,
                     mode: "new_worktree",
                     botId: botId,
-                    title: title
+                    title: title,
+                    workstreamId: normalizedWorkstreamId
                 )
             } else {
                 created = try await engine.createSession(
@@ -1296,7 +1307,8 @@ public final class MultiHubStore: SyncEngineDelegate {
                     title: title,
                     projectId: nil,
                     model: model,
-                    effort: effort
+                    effort: effort,
+                    workstreamId: normalizedWorkstreamId
                 )
             }
             selectedTab = .sessions
@@ -1906,6 +1918,159 @@ public final class MultiHubStore: SyncEngineDelegate {
         cronJobs.insert(created, at: 0)
         lastErrorMessage = nil
         return created
+    }
+
+    @discardableResult
+    public func updateCronJob(id: String, patch: UpdateCronJobInput) async throws -> CronJobRecord {
+        if isShowcaseMode {
+            if let idx = cronJobs.firstIndex(where: { $0.id == id }) {
+                let old = cronJobs[idx]
+                let updated = CronJobRecord(
+                    id: old.id,
+                    name: patch.name ?? old.name,
+                    scheduleMode: old.scheduleMode,
+                    cronExpr: patch.cronExpr ?? old.cronExpr,
+                    timezone: patch.timezone ?? old.timezone,
+                    runAt: patch.runAt ?? old.runAt,
+                    autoDelete: old.autoDelete,
+                    firedAt: old.firedAt,
+                    kind: old.kind,
+                    botId: old.botId,
+                    sessionId: old.sessionId,
+                    prompt: patch.prompt ?? old.prompt,
+                    enabled: patch.enabled ?? old.enabled,
+                    lastRunAt: old.lastRunAt,
+                    createdAt: old.createdAt
+                )
+                cronJobs[idx] = updated
+                lastErrorMessage = nil
+                return updated
+            }
+            throw HubTransportError.httpError(status: 404, body: "Cron job not found")
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        let updated = try await engine.updateCronJob(id: id, patch: patch)
+        if let idx = cronJobs.firstIndex(where: { $0.id == id }) {
+            cronJobs[idx] = updated
+        } else {
+            cronJobs.insert(updated, at: 0)
+        }
+        lastErrorMessage = nil
+        return updated
+    }
+
+    @discardableResult
+    public func updateWorkstream(
+        id: String,
+        title: String? = nil,
+        phase: String? = nil,
+        briefMd: String? = nil
+    ) async throws -> WorkstreamSummary {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if isShowcaseMode {
+            if let idx = snapshot.workstreams.firstIndex(where: { $0.id == id }) {
+                let old = snapshot.workstreams[idx]
+                let updated = WorkstreamSummary(
+                    id: old.id,
+                    title: title ?? old.title,
+                    status: old.status,
+                    phase: phase ?? old.phase,
+                    coordinatorBotId: old.coordinatorBotId,
+                    briefMd: briefMd ?? old.briefMd,
+                    closureSummary: old.closureSummary,
+                    tags: old.tags,
+                    activeSessionCount: old.activeSessionCount,
+                    totalSessionCount: old.totalSessionCount,
+                    activeWorktreeCount: old.activeWorktreeCount,
+                    docCount: old.docCount,
+                    createdAt: old.createdAt,
+                    updatedAt: nowMs
+                )
+                snapshot.workstreams[idx] = updated
+                if let detail = showcaseWorkstreamDetailsById[id] {
+                    showcaseWorkstreamDetailsById[id] = WorkstreamDetail(
+                        workstream: updated,
+                        docs: detail.docs,
+                        sessions: detail.sessions
+                    )
+                }
+                return updated
+            }
+            throw HubTransportError.httpError(status: 404, body: "Workstream not found")
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        let updated = try await engine.updateWorkstream(id: id, title: title, phase: phase, briefMd: briefMd)
+        if let idx = snapshot.workstreams.firstIndex(where: { $0.id == id }) {
+            snapshot.workstreams[idx] = updated
+        }
+        lastErrorMessage = nil
+        return updated
+    }
+
+    public func toggleWorkstreamArchive(id: String, archive: Bool) async throws {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if isShowcaseMode {
+            if let idx = snapshot.workstreams.firstIndex(where: { $0.id == id }) {
+                let old = snapshot.workstreams[idx]
+                let updated = WorkstreamSummary(
+                    id: old.id,
+                    title: old.title,
+                    status: archive ? "archived" : "active",
+                    phase: old.phase,
+                    coordinatorBotId: old.coordinatorBotId,
+                    briefMd: old.briefMd,
+                    closureSummary: old.closureSummary,
+                    tags: old.tags,
+                    activeSessionCount: old.activeSessionCount,
+                    totalSessionCount: old.totalSessionCount,
+                    activeWorktreeCount: old.activeWorktreeCount,
+                    docCount: old.docCount,
+                    createdAt: old.createdAt,
+                    updatedAt: nowMs
+                )
+                snapshot.workstreams[idx] = updated
+                if let detail = showcaseWorkstreamDetailsById[id] {
+                    showcaseWorkstreamDetailsById[id] = WorkstreamDetail(
+                        workstream: updated,
+                        docs: detail.docs,
+                        sessions: detail.sessions
+                    )
+                }
+            }
+            return
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        if archive {
+            try await engine.archiveWorkstream(id: id)
+        } else {
+            try await engine.reopenWorkstream(id: id, restoreSessions: false)
+        }
+        await refreshActiveHub()
+    }
+
+    public func runNodeDoctor(nodeId: String) async throws -> JSONValue {
+        if isShowcaseMode {
+            return .object([
+                "ok": .bool(true),
+                "report": .object([
+                    "nodeId": .string(nodeId),
+                    "status": .string("healthy"),
+                    "checkedAt": .number(Double(Int64(Date().timeIntervalSince1970 * 1000))),
+                ]),
+            ])
+        }
+        guard let engine = activeEngine else {
+            throw HubTransportError.disconnected("Offline")
+        }
+        let res = try await engine.runNodeDoctor(nodeId: nodeId)
+        await refreshActiveHub()
+        return res
     }
 
     public func toggleCronJobEnabled(_ job: CronJobRecord) async {

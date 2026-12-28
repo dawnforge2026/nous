@@ -285,7 +285,8 @@ public actor SyncEngine {
         title: String? = nil,
         projectId: String? = nil,
         model: String? = nil,
-        effort: String? = nil
+        effort: String? = nil,
+        workstreamId: String? = nil
     ) async throws -> SessionSummary {
         struct Body: Encodable {
             let botId: String
@@ -293,6 +294,7 @@ public actor SyncEngine {
             let projectId: String?
             let model: String?
             let effort: String?
+            let workstreamId: String?
             let source: String
         }
         let res = try await executeWithRevocationGuard { transport in
@@ -305,6 +307,7 @@ public actor SyncEngine {
                     projectId: projectId,
                     model: model,
                     effort: effort,
+                    workstreamId: workstreamId,
                     source: "ios"
                 ),
                 idempotencyKey: UUID().uuidString,
@@ -850,6 +853,71 @@ public actor SyncEngine {
             )
         }
         return res.doc
+    }
+
+    public func updateWorkstream(
+        id: String,
+        title: String? = nil,
+        phase: String? = nil,
+        briefMd: String? = nil
+    ) async throws -> WorkstreamSummary {
+        struct Body: Encodable {
+            let title: String?
+            let phase: String?
+            let briefMd: String?
+        }
+        struct Res: Decodable { let workstream: WorkstreamSummary }
+        let res = try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "PATCH",
+                path: "/api/v1/workstreams/\(urlEscape(id))",
+                body: Body(title: title, phase: phase, briefMd: briefMd),
+                idempotencyKey: nil,
+                as: Res.self
+            )
+        }
+        return res.workstream
+    }
+
+    public func archiveWorkstream(id: String) async throws {
+        struct EmptyBody: Encodable {}
+        struct Res: Decodable { let ok: Bool? }
+        _ = try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/workstreams/\(urlEscape(id))/archive",
+                body: EmptyBody(),
+                idempotencyKey: UUID().uuidString,
+                as: Res.self
+            )
+        }
+    }
+
+    public func reopenWorkstream(id: String, restoreSessions: Bool = false) async throws {
+        struct Body: Encodable { let restoreSessions: Bool }
+        struct Res: Decodable { let ok: Bool? }
+        _ = try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/workstreams/\(urlEscape(id))/reopen",
+                body: Body(restoreSessions: restoreSessions),
+                idempotencyKey: UUID().uuidString,
+                as: Res.self
+            )
+        }
+    }
+
+    public func runNodeDoctor(nodeId: String) async throws -> JSONValue {
+        struct EmptyBody: Encodable {}
+        return try await executeWithRevocationGuard { transport in
+            try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/nodes/\(urlEscape(nodeId))/doctor",
+                body: EmptyBody(),
+                idempotencyKey: nil,
+                as: JSONValue.self
+            )
+        }
     }
 
     public func fetchCronJobs() async throws -> [CronJobRecord] {

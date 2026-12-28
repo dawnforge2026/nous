@@ -1079,12 +1079,14 @@ public struct SessionSummary: Codable, Sendable, Equatable, Identifiable {
 
     public var displayTitle: String {
         if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
-            return t
+            let clean = SessionTitleSanitizer.sanitize(t, maxChars: 64)
+            if !clean.isEmpty { return clean }
         }
         if let preview = firstUserPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !preview.isEmpty {
-            return String(preview.prefix(64))
+            let clean = SessionTitleSanitizer.sanitize(preview, maxChars: 64)
+            if !clean.isEmpty { return clean }
         }
-        return "Session \(id.prefix(8))"
+        return SessionTitleSanitizer.formatFallbackTitle(sessionId: id)
     }
 
     public var isActiveTurn: Bool {

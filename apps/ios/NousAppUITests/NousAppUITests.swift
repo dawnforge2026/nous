@@ -319,8 +319,34 @@ final class NousAppUITests: XCTestCase {
         let appearancePicker = app.descendants(matching: .any)["settings-appearance-picker"]
         XCTAssertTrue(ensureExists(appearancePicker, timeout: 4), "Appearance segmented picker should appear in Settings")
 
+        // Open extracted Self-Hosted Bark Push sub-view
+        let barkRow = app.buttons["settings-bark-status-row"]
+        for _ in 0..<4 where !barkRow.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(barkRow, timeout: 4), "Self-Hosted Bark Push NavigationLink row should appear in Settings")
+        barkRow.tap()
+
+        // Expand AES-256-CBC Encryption DisclosureGroup and verify 32-char Key Generation, Reveal, Copy & Clear
+        let encryptionToggle = app.buttons["settings-bark-encryption-disclosure"]
+        let encryptionLabel = app.staticTexts["End-to-End Encryption (AES-256-CBC)"]
+        for _ in 0..<4 where !encryptionToggle.isHittable && !encryptionLabel.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(
+            ensureExists(encryptionToggle, timeout: 4) || ensureExists(encryptionLabel, timeout: 2),
+            "Bark E2EE DisclosureGroup should appear"
+        )
+        if !app.buttons["settings-generate-bark-key-button"].exists {
+            if encryptionToggle.exists && encryptionToggle.isHittable {
+                encryptionToggle.tap()
+            } else {
+                encryptionLabel.tap()
+            }
+        }
+
         let generateKeyButton = app.buttons["settings-generate-bark-key-button"]
-        for _ in 0..<5 where !generateKeyButton.isHittable {
+        for _ in 0..<3 where !generateKeyButton.isHittable {
             scrollDown(app)
         }
         XCTAssertTrue(ensureExists(generateKeyButton, timeout: 3), "Generate Bark E2EE Key button should exist")
@@ -328,9 +354,10 @@ final class NousAppUITests: XCTestCase {
 
         XCTAssertTrue(app.buttons["settings-reveal-bark-key-button"].exists, "Bark E2EE Reveal/Hide key button should exist")
         XCTAssertTrue(ensureExists(app.buttons["settings-copy-bark-key-button"], timeout: 3), "Bark E2EE Copy Key button should appear")
+        XCTAssertTrue(app.buttons["settings-clear-bark-key-button"].exists, "Bark E2EE Clear Key button should appear")
 
         let quietHoursToggle = app.switches["settings-quiet-hours-toggle"]
-        for _ in 0..<4 where !quietHoursToggle.isHittable {
+        for _ in 0..<5 where !quietHoursToggle.isHittable {
             scrollDown(app)
         }
         XCTAssertTrue(ensureExists(quietHoursToggle, timeout: 3), "Quiet Hours DND toggle should appear in Settings Push section")
@@ -346,8 +373,11 @@ final class NousAppUITests: XCTestCase {
         }
         XCTAssertTrue(ensureExists(bypassToggle, timeout: 3), "Hard L2 bypass DND toggle should appear when Quiet Hours is enabled")
 
+        // Navigate back to root Settings sheet to verify Paired Devices & Revoke guard
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
         let revokeOtherButton = app.buttons["settings-revoke-device-dev_ipad_studio"]
-        for _ in 0..<4 where !revokeOtherButton.isHittable {
+        for _ in 0..<5 where !revokeOtherButton.isHittable {
             scrollDown(app)
         }
         XCTAssertTrue(ensureExists(revokeOtherButton, timeout: 3), "Other paired device should display Revoke button")

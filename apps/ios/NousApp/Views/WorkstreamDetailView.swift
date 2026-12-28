@@ -11,9 +11,22 @@ private enum WorkstreamDetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum WorkstreamModalSheet: Identifiable {
+    case newSession
+    case editWorkstream
+
+    var id: String {
+        switch self {
+        case .newSession: return "newSession"
+        case .editWorkstream: return "editWorkstream"
+        }
+    }
+}
+
 /// Calm Precision Workstream Detail & Markdown Docs Reader.
 /// Supports switching between the Workstream Brief, individual Markdown docs (`prd.md`, `design.md`,
-/// `verification.md`, etc.) with native `ShareLink`, and linked Sessions with direct tap-to-open.
+/// `verification.md`, etc.) with native share, creating new sessions bound to the workstream,
+/// editing workstream phase & brief, and archiving/reopening.
 struct WorkstreamDetailView: View {
     @Bindable var store: MultiHubStore
     let workstreamId: String
@@ -29,8 +42,16 @@ struct WorkstreamDetailView: View {
     @State private var copiedActiveDoc = false
     @State private var pendingSharePayload: LazySharePayload? = nil
 
+    @State private var activeSheet: WorkstreamModalSheet? = nil
+    @State private var showArchiveToggleAlert = false
+    @State private var isTogglingArchive = false
+
     private var workstream: WorkstreamSummary? {
         detail?.workstream ?? store.snapshot.workstreams.first(where: { $0.id == workstreamId })
+    }
+
+    private var isArchived: Bool {
+        workstream?.status == "archived"
     }
 
     private var docs: [WorkstreamDocSummary] {
@@ -81,6 +102,12 @@ struct WorkstreamDetailView: View {
             return loadedDocsBySlug[slug]?.contentMd ?? ""
         }
         return workstream?.briefMd ?? ""
+    }
+
+    private var isDocActionDisabled: Bool {
+        activeMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || isLoadingDoc
+            || (isLoadingDetail && workstream == nil)
     }
 
     private func buildShareableMarkdown() -> String {
@@ -137,6 +164,48 @@ struct WorkstreamDetailView: View {
         .navigationTitle(workstream?.title ?? L10n.t("Workstream", "工作流"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        Haptics.light()
+                        activeSheet = .newSession
+                    } label: {
+                        Label(L10n.t("New Session in Workstream", "在工作流中新建会话"), systemImage: "plus.bubble")
+                    }
+                    .disabled(store.snapshot.bots.isEmpty)
+
+                    Button {
+                        Haptics.light()
+                        activeSheet = .editWorkstream
+                    } label: {
+                        Label(L10n.t("Edit Phase & Brief", "编辑阶段与概览"), systemImage: "pencil")
+                    }
+                    .disabled(workstream == nil)
+
+                    Divider()
+
+                    Button(role: isArchived ? nil : .destructive) {
+                        Haptics.light()
+                        showArchiveToggleAlert = true
+                    } label: {
+                        Label(
+                            isArchived
+                                ? L10n.t("Reopen Workstream", "重新开启工作流")
+                                : L10n.t("Archive Workstream", "归档工作流"),
+                            systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
+                        )
+                    }
+                    .disabled(workstream == nil || isTogglingArchive)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                }
+                .accessibilityLabel(L10n.t("Workstream Actions", "工作流操作"))
+                .accessibilityIdentifier("workstream-actions-menu")
+            }
+        }
         .refreshable {
             await loadWorkstreamDetail(forceReloadActiveDoc: true)
         }
@@ -147,6 +216,58 @@ struct WorkstreamDetailView: View {
         }
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)
+        }
+        .sheet(item: $activeSheet) { modal in
+            switch modal {
+            case .newSession:
+                WorkstreamNewSessionSheet(
+                    store: store,
+                    workstreamId: workstreamId,
+                    defaultBotId: workstream?.coordinatorBotId
+                ) { createdSessionId in
+                    Task { await loadWorkstreamDetail() }
+                    if let onSelectSession {
+                        onSelectSession(createdSessionId)
+                    }
+                }
+            case .editWorkstream:
+                if let ws = workstream {
+                    WorkstreamEditorSheet(store: store, workstream: ws) { updated in
+                        detail = WorkstreamDetail(
+                            workstream: updated,
+                            docs: detail?.docs ?? [],
+                            sessions: detail?.sessions ?? linkedSessions
+                        )
+                        Task { await loadWorkstreamDetail() }
+                    }
+                }
+            }
+        }
+        .alert(
+            isArchived
+                ? L10n.t("Reopen Workstream?", "重新开启工作流？")
+                : L10n.t("Archive Workstream?", "归档工作流？"),
+            isPresented: $showArchiveToggleAlert
+        ) {
+            Button(L10n.t("Cancel", "取消"), role: .cancel) {}
+            Button(
+                isArchived ? L10n.t("Reopen", "确认开启") : L10n.t("Archive", "确认归档"),
+                role: isArchived ? nil : .destructive
+            ) {
+                toggleWorkstreamArchive()
+            }
+        } message: {
+            Text(
+                isArchived
+                    ? L10n.t(
+                        "This workstream will return to the active list in Fleet.",
+                        "该工作流将重新回到军团页的活跃工作流列表。"
+                    )
+                    : L10n.t(
+                        "Archived workstreams are hidden from the default active list and can be reopened anytime.",
+                        "归档后的工作流将从默认活跃列表隐藏，可随时重新开启。"
+                    )
+            )
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workstream-detail-view")
@@ -210,6 +331,7 @@ struct WorkstreamDetailView: View {
                         }
                     }
                 }
+                .scrollClipDisabled()
             }
 
             HStack(spacing: 14) {
@@ -229,6 +351,63 @@ struct WorkstreamDetailView: View {
 
                 Spacer()
             }
+
+            // Quick Workstream Actions Strip
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button {
+                        Haptics.light()
+                        activeSheet = .newSession
+                    } label: {
+                        Label(L10n.t("New Session", "新建会话"), systemImage: "plus.bubble")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.primaryButtonFg)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.primaryButtonBg, in: Capsule())
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(store.snapshot.bots.isEmpty)
+                    .opacity(store.snapshot.bots.isEmpty ? 0.45 : 1.0)
+                    .accessibilityIdentifier("workstream-new-session-button")
+
+                    Button {
+                        Haptics.light()
+                        activeSheet = .editWorkstream
+                    } label: {
+                        Label(L10n.t("Edit Phase & Brief", "编辑阶段与概览"), systemImage: "pencil")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(NousTheme.surfaceElevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("workstream-edit-button")
+
+                    Button {
+                        Haptics.light()
+                        showArchiveToggleAlert = true
+                    } label: {
+                        Label(
+                            isArchived ? L10n.t("Reopen", "重新开启") : L10n.t("Archive", "归档"),
+                            systemImage: isArchived ? "tray.and.arrow.up" : "archivebox"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isArchived ? NousTheme.ok : NousTheme.inkSecondary)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(NousTheme.surfaceElevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(NousTheme.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .disabled(isTogglingArchive)
+                    .opacity(isTogglingArchive ? 0.45 : 1.0)
+                    .accessibilityIdentifier("workstream-archive-toggle-button")
+                }
+            }
+            .scrollClipDisabled()
         }
         .padding(14)
         .calmCard()
@@ -269,6 +448,7 @@ struct WorkstreamDetailView: View {
                 }
                 .padding(.vertical, 2)
             }
+            .scrollClipDisabled()
 
             // Document Reader Card
             VStack(alignment: .leading, spacing: 12) {
@@ -327,7 +507,8 @@ struct WorkstreamDetailView: View {
                             .background(NousTheme.surfaceElevated, in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(activeMarkdown.isEmpty)
+                    .disabled(isDocActionDisabled)
+                    .opacity(isDocActionDisabled ? 0.45 : 1.0)
                     .accessibilityLabel(L10n.t("Copy Markdown", "复制 Markdown"))
                     .accessibilityIdentifier("workstream-copy-doc-button")
 
@@ -352,7 +533,8 @@ struct WorkstreamDetailView: View {
                         .background(NousTheme.accentSoft, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(activeMarkdown.isEmpty)
+                    .disabled(isDocActionDisabled)
+                    .opacity(isDocActionDisabled ? 0.45 : 1.0)
                     .accessibilityIdentifier("workstream-share-doc-button")
                 }
 
@@ -380,6 +562,7 @@ struct WorkstreamDetailView: View {
                     .padding(.vertical, 24)
                 } else {
                     MarkdownContentView(text: activeMarkdown, store: store)
+                        .equatable()
                 }
             }
             .padding(14)
@@ -440,9 +623,26 @@ struct WorkstreamDetailView: View {
                     .font(.caption)
                     .foregroundStyle(NousTheme.inkSecondary)
                     .multilineTextAlignment(.center)
+
+                    if !store.snapshot.bots.isEmpty {
+                        Button {
+                            Haptics.light()
+                            activeSheet = .newSession
+                        } label: {
+                            Label(L10n.t("New Session in Workstream", "在工作流中新建会话"), systemImage: "plus.bubble")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NousTheme.primaryButtonFg)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(NousTheme.primaryButtonBg, in: Capsule())
+                        }
+                        .buttonStyle(CalmPressButtonStyle())
+                        .padding(.top, 4)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 28)
+                .padding(.horizontal, 16)
                 .calmCard()
             } else {
                 ForEach(linkedSessions) { session in
@@ -519,7 +719,26 @@ struct WorkstreamDetailView: View {
         .accessibilityIdentifier("workstream-session-row-\(session.id)")
     }
 
-    // MARK: - Data Loading
+    // MARK: - Mutations & Data Loading
+
+    private func toggleWorkstreamArchive() {
+        guard !isTogglingArchive else { return }
+        let targetArchive = !isArchived
+        Haptics.warning()
+        isTogglingArchive = true
+        loadError = nil
+        Task {
+            do {
+                try await store.toggleWorkstreamArchive(id: workstreamId, archive: targetArchive)
+                Haptics.success()
+                await loadWorkstreamDetail()
+            } catch {
+                Haptics.error()
+                loadError = error.localizedDescription
+            }
+            isTogglingArchive = false
+        }
+    }
 
     private func loadWorkstreamDetail(forceReloadActiveDoc: Bool = false) async {
         isLoadingDetail = true
@@ -568,5 +787,243 @@ struct WorkstreamDetailView: View {
             return String(format: "%.1f KB", Double(bytes) / 1024.0)
         }
         return "\(bytes) B"
+    }
+}
+
+// MARK: - New Session in Workstream Sheet
+
+private struct WorkstreamNewSessionSheet: View {
+    @Bindable var store: MultiHubStore
+    let workstreamId: String
+    let defaultBotId: String?
+    let onCreated: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedBotId: String = ""
+    @State private var titleText: String = ""
+    @State private var promptText: String = ""
+    @State private var isCreating = false
+
+    private var selectedBot: BotSummary? {
+        store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L10n.t("Select Bot", "选择智能体")) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(store.snapshot.bots) { bot in
+                                let isSelected = selectedBot?.id == bot.id
+                                Button {
+                                    Haptics.selection()
+                                    selectedBotId = bot.id
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        BotMonogramAvatar(
+                                            name: bot.name,
+                                            seed: bot.slug,
+                                            size: 24,
+                                            invertedOnAccent: isSelected
+                                        )
+                                        Text(bot.name)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(isSelected ? NousTheme.primaryButtonFg : NousTheme.inkPrimary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isSelected ? NousTheme.primaryButtonBg : NousTheme.surfaceElevated,
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().strokeBorder(isSelected ? Color.clear : NousTheme.hairline, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .scrollClipDisabled()
+                }
+
+                Section(L10n.t("Session Details (Optional)", "会话信息（可选）")) {
+                    TextField(L10n.t("Session title", "会话标题"), text: $titleText)
+                    TextField(
+                        L10n.t("Opening prompt to dispatch immediately…", "首条指令（留空则仅创建会话）…"),
+                        text: $promptText,
+                        axis: .vertical
+                    )
+                    .lineLimit(3...6)
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(L10n.t("New Workstream Session", "在工作流中新建会话"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L10n.t("Cancel", "取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        createSession()
+                    } label: {
+                        if isCreating {
+                            ProgressView()
+                        } else {
+                            Text(L10n.t("Start", "创建"))
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isCreating || selectedBot == nil)
+                    .accessibilityIdentifier("workstream-new-session-confirm")
+                }
+            }
+            .onAppear {
+                if selectedBotId.isEmpty {
+                    selectedBotId = defaultBotId ?? store.snapshot.bots.first?.id ?? ""
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func createSession() {
+        guard let bot = selectedBot, !isCreating else { return }
+        Haptics.medium()
+        isCreating = true
+        let cleanTitle = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPrompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            let ok = await store.startNewSession(
+                botId: bot.id,
+                title: cleanTitle.isEmpty ? nil : cleanTitle,
+                workstreamId: workstreamId,
+                initialPrompt: cleanPrompt.isEmpty ? nil : cleanPrompt
+            )
+            isCreating = false
+            if ok {
+                Haptics.success()
+                let createdId = store.selectedSessionId
+                dismiss()
+                if let createdId {
+                    onCreated(createdId)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Edit Phase & Brief Sheet
+
+private struct WorkstreamEditorSheet: View {
+    @Bindable var store: MultiHubStore
+    let workstream: WorkstreamSummary
+    let onSaved: (WorkstreamSummary) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var titleText: String
+    @State private var phase: String
+    @State private var briefMd: String
+    @State private var isSaving = false
+    @State private var saveError: String? = nil
+
+    private let phases = ["planning", "in_progress", "verifying", "ready_to_archive"]
+
+    init(store: MultiHubStore, workstream: WorkstreamSummary, onSaved: @escaping (WorkstreamSummary) -> Void) {
+        self.store = store
+        self.workstream = workstream
+        self.onSaved = onSaved
+        _titleText = State(initialValue: workstream.title)
+        _phase = State(initialValue: workstream.phase)
+        _briefMd = State(initialValue: workstream.briefMd)
+    }
+
+    private var trimmedTitle: String {
+        titleText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L10n.t("Title & Phase", "标题与阶段")) {
+                    TextField(L10n.t("Workstream title", "工作流标题"), text: $titleText)
+                        .accessibilityIdentifier("workstream-editor-title-field")
+
+                    Picker(L10n.t("Phase", "阶段"), selection: $phase) {
+                        ForEach(phases, id: \.self) { p in
+                            Text(L10n.workstreamPhase(p)).tag(p)
+                        }
+                    }
+                    .accessibilityIdentifier("workstream-editor-phase-picker")
+                }
+
+                Section(L10n.t("Brief (Markdown)", "工作流概览 (Markdown)")) {
+                    TextEditor(text: $briefMd)
+                        .font(.subheadline.monospaced())
+                        .frame(minHeight: 180)
+                        .accessibilityIdentifier("workstream-editor-brief-field")
+                }
+
+                if let saveError {
+                    Section {
+                        Text(saveError)
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.danger)
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle(L10n.t("Edit Workstream", "编辑工作流"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L10n.t("Cancel", "取消")) { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        save()
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                        } else {
+                            Text(L10n.t("Save", "保存"))
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(isSaving || trimmedTitle.isEmpty)
+                    .accessibilityIdentifier("workstream-editor-save-button")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func save() {
+        guard !isSaving, !trimmedTitle.isEmpty else { return }
+        Haptics.medium()
+        isSaving = true
+        saveError = nil
+        Task {
+            do {
+                let updated = try await store.updateWorkstream(
+                    id: workstream.id,
+                    title: trimmedTitle,
+                    phase: phase,
+                    briefMd: briefMd
+                )
+                Haptics.success()
+                isSaving = false
+                onSaved(updated)
+                dismiss()
+            } catch {
+                Haptics.error()
+                isSaving = false
+                saveError = error.localizedDescription
+            }
+        }
     }
 }
