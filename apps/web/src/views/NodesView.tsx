@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
+  Activity,
   Check,
   ChevronDown,
   ChevronRight,
@@ -10,10 +11,12 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  Lock,
   Monitor,
   RefreshCw,
   Server,
   Shield,
+  Stethoscope,
   Tag,
   Terminal,
   Trash2,
@@ -27,28 +30,96 @@ import {
   hubFetch,
   type NodeSummary,
   type ProjectSummary,
+  type SessionSummary,
 } from "../lib/api.js";
+import { sanitizeSessionTitle } from "../lib/rollover-chains.js";
 import { copyTextToClipboard, macDragRegionProps } from "../lib/platform.js";
 import { useConfirm } from "../components/ConfirmDialog.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
+import { NodeDoctorModal } from "../components/NodeDoctorModal.js";
 
 export interface NodesViewProps {
   hubUrl: string;
   nodes: NodeSummary[];
   projects: ProjectSummary[];
+  /** Optional loaded sessions for per-node active workload breakdown & 1-click jump. */
+  sessions?: SessionSummary[];
   /** True only on macOS Overlay titlebar; Windows/Linux never attach in-page drag regions. */
   isMacOverlay?: boolean;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
   onOpenTerminalForNode?: (nodeId: string) => void;
   onOpenProject?: (projectId: string) => void;
+  onOpenSession?: (sessionId: string) => void;
   onRefreshNodes?: () => void;
 }
 
-function formatMemoryMb(mb: number): string {
+export function formatMemoryMb(mb: number): string {
   if (!Number.isFinite(mb) || mb < 0) return "0 MB";
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
   return `${Math.round(mb)} MB`;
+}
+
+export interface NodeMemoryMetricSummary {
+  hasTotal: boolean;
+  pct: number | null;
+  level: "normal" | "warn" | "danger";
+  label: string;
+  tooltip: string;
+}
+
+/**
+ * Computes real memory utilization against reported `memoryTotalMb` without ever assuming
+ * a hardcoded 16 GB ceiling. Older nodes that omit `memoryTotalMb` render clean used-MB/GB
+ * telemetry with `hasTotal: false` so no misleading 100% progress bar is drawn.
+ */
+export function formatNodeMemoryMetric(
+  memoryUsedMb: number,
+  memoryTotalMb?: number | null,
+): NodeMemoryMetricSummary {
+  const safeUsed = Number.isFinite(memoryUsedMb) && memoryUsedMb >= 0 ? memoryUsedMb : 0;
+  const hasTotal =
+    typeof memoryTotalMb === "number" && Number.isFinite(memoryTotalMb) && memoryTotalMb > 0;
+  if (!hasTotal) {
+    return {
+      hasTotal: false,
+      pct: null,
+      level: "normal",
+      label: formatMemoryMb(safeUsed),
+      tooltip: `内存占用 ${Math.round(safeUsed)} MB（该节点未上报物理总内存）`,
+    };
+  }
+  const pct = Math.max(0, Math.min(100, Math.round((safeUsed / memoryTotalMb) * 100)));
+  const level = pct >= 90 ? "danger" : pct >= 75 ? "warn" : "normal";
+  return {
+    hasTotal: true,
+    pct,
+    level,
+    label: `${formatMemoryMb(safeUsed)} / ${formatMemoryMb(memoryTotalMb)} (${pct}%)`,
+    tooltip: `内存占用 ${Math.round(safeUsed)} MB / ${Math.round(memoryTotalMb)} MB (${pct}%)`,
+  };
+}
+
+/**
+ * Selects active running or attention-needing sessions currently executing on `nodeId`.
+ */
+export function selectActiveNodeSessions(
+  sessions: readonly SessionSummary[] | undefined,
+  nodeId: string,
+): SessionSummary[] {
+  if (!sessions || sessions.length === 0) return [];
+  return sessions
+    .filter((s) => {
+      if (s.nodeId !== nodeId || s.archived || s.status === "closed") return false;
+      return (
+        s.status === "running" ||
+        s.status === "awaiting_approval" ||
+        s.status === "checkpointing" ||
+        s.derivedState === "running" ||
+        s.derivedState === "needs_you"
+      );
+    })
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
 
 export interface MacOsCuaBadgeSummary {
@@ -101,10 +172,12 @@ export function NodesView({
   hubUrl,
   nodes,
   projects,
+  sessions,
   isMacOverlay = false,
   topBarLeftInset = 0,
   onOpenTerminalForNode,
   onOpenProject,
+  onOpenSession,
   onRefreshNodes,
 }: NodesViewProps) {
   const confirm = useConfirm();
@@ -115,6 +188,7 @@ export function NodesView({
   const [enrollData, setEnrollData] = useState<{ token: string; expiresAt: number; wsNodeUrl: string } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [expandedCuaNodeIds, setExpandedCuaNodeIds] = useState<Record<string, boolean>>({});
+  const [doctorModalNodeId, setDoctorModalNodeId] = useState<string | null>(null);
   const [, setHeartbeatTick] = useState(0);
 
   // Ref-stabilized callback ensures 60fps streaming re-renders NEVER reset or starve the 15s polling timer (PR-A-P0-8)
@@ -206,6 +280,9 @@ export function NodesView({
   }
 
   const onlineCount = nodes.filter((n) => n.status === "online").length;
+  const doctorModalNode = doctorModalNodeId
+    ? (nodes.find((n) => n.id === doctorModalNodeId) ?? null)
+    : null;
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", minWidth: 0 }}>
@@ -321,15 +398,15 @@ export function NodesView({
           <div className="v2-nodes-grid" data-testid="nodes-grid">
             {nodes.map((node) => {
               const nodeProjects = projects.filter((p) => p.nodeId === node.id);
+              const activeNodeSessions = selectActiveNodeSessions(sessions, node.id);
               const online = node.status === "online";
               const hasCpu = typeof node.cpuLoadPct === "number" && Number.isFinite(node.cpuLoadPct);
               const hasMem = typeof node.memoryUsedMb === "number" && Number.isFinite(node.memoryUsedMb);
               const cpuPct = hasCpu ? Math.max(0, Math.min(100, Math.round(node.cpuLoadPct!))) : 0;
               const cpuLevel = cpuPct >= 90 ? "danger" : cpuPct >= 75 ? "warn" : "normal";
-              // Visual memory bar scale against a 16 GB reference baseline when total RAM isn't reported
-              const memVisualPct = hasMem
-                ? Math.max(4, Math.min(100, Math.round((node.memoryUsedMb! / 16384) * 100)))
-                : 0;
+              const memMetric = hasMem
+                ? formatNodeMemoryMetric(node.memoryUsedMb!, node.memoryTotalMb)
+                : null;
               const cleanVersion = node.agentVersion?.trim();
               const cuaExpanded = Boolean(expandedCuaNodeIds[node.id]);
               const cuaBadge = resolveMacOsCuaPermissionBadge(node.capabilities.desktopCua);
@@ -355,7 +432,20 @@ export function NodesView({
                         {node.id} · 心跳 {formatRelativeTime(node.lastHeartbeat)}
                       </div>
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      {online && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-xs"
+                          data-testid={`node-doctor-btn-${node.id}`}
+                          onClick={() => setDoctorModalNodeId(node.id)}
+                          title="运行远程节点诊断 (Doctor)"
+                          style={{ whiteSpace: "nowrap" }}
+                        >
+                          <Stethoscope size={12} />
+                          <span>节点体检 (Doctor)</span>
+                        </button>
+                      )}
                       {onOpenTerminalForNode && (
                         <button
                           type="button"
@@ -383,7 +473,7 @@ export function NodesView({
                   </div>
 
                   {/* Crisp CPU / Memory Thin Progress Bars */}
-                  {(hasCpu || hasMem) && (
+                  {(hasCpu || memMetric) && (
                     <div className="v2-node-metrics" data-testid={`node-metrics-${node.id}`}>
                       {hasCpu && (
                         <div className="v2-node-metric-item" title={`CPU 负载 ${node.cpuLoadPct!.toFixed(1)}%`}>
@@ -404,22 +494,36 @@ export function NodesView({
                           </div>
                         </div>
                       )}
-                      {hasMem && (
-                        <div className="v2-node-metric-item" title={`内存占用 ${Math.round(node.memoryUsedMb!)} MB`}>
+                      {memMetric && (
+                        <div className="v2-node-metric-item" title={memMetric.tooltip}>
                           <div className="v2-node-metric-head">
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                               <HardDrive size={11} /> 内存
                             </span>
-                            <span className="mono" style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                              {formatMemoryMb(node.memoryUsedMb!)}
+                            <span
+                              className="mono"
+                              data-testid={`node-memory-value-${node.id}`}
+                              style={{ fontWeight: 600, color: "var(--text-primary)", whiteSpace: "nowrap" }}
+                            >
+                              {memMetric.label}
                             </span>
                           </div>
-                          <div className="v2-progress-track">
-                            <div
-                              className="v2-progress-fill"
-                              style={{ width: `${memVisualPct}%`, background: "var(--accent-teal)" }}
-                            />
-                          </div>
+                          {memMetric.hasTotal && memMetric.pct !== null && (
+                            <div className="v2-progress-track">
+                              <div
+                                className="v2-progress-fill"
+                                data-testid={`node-memory-bar-${node.id}`}
+                                data-memory-pct={memMetric.pct}
+                                data-level={memMetric.level}
+                                style={{
+                                  width: `${memMetric.pct}%`,
+                                  ...(memMetric.level === "normal"
+                                    ? { background: "var(--accent-teal)" }
+                                    : {}),
+                                }}
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -475,6 +579,98 @@ export function NodesView({
                             {root}
                           </div>
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Read-only protected roots */}
+                  {node.readOnlyRoots && node.readOnlyRoots.length > 0 && (
+                    <div data-testid={`node-readonly-roots-${node.id}`}>
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          color: "var(--text-muted)",
+                          marginBottom: 4,
+                        }}
+                      >
+                        <Lock size={11} color="var(--status-warn)" />
+                        <span>只读保护路径 (readOnlyRoots)</span>
+                      </div>
+                      <div className="v2-node-ro-list">
+                        {node.readOnlyRoots.map((root) => (
+                          <div key={root} className="v2-node-ro-pill mono" title={`只读保护路径：${root}`}>
+                            <span className="v2-node-ro-pill-path">
+                              <Shield size={11} color="var(--status-warn)" style={{ flexShrink: 0 }} />
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{root}</span>
+                            </span>
+                            <span className="v2-node-ro-tag">只读</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Active running sessions on this node — 1-click jump */}
+                  {activeNodeSessions.length > 0 && (
+                    <div data-testid={`node-active-sessions-${node.id}`}>
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          color: "var(--text-muted)",
+                          marginBottom: 5,
+                        }}
+                      >
+                        <Activity size={11} color="var(--accent-primary)" />
+                        <span>活跃会话 ({activeNodeSessions.length})</span>
+                      </div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {activeNodeSessions.slice(0, 6).map((sess) => {
+                          const label = sanitizeSessionTitle(sess.title ?? "") || sess.id;
+                          const needsAttention =
+                            sess.status === "awaiting_approval" || sess.derivedState === "needs_you";
+                          return onOpenSession ? (
+                            <button
+                              key={sess.id}
+                              type="button"
+                              className="v2-node-session-chip"
+                              data-testid={`node-session-chip-${sess.id}`}
+                              title={`跳转到会话：${label} (${sess.id})`}
+                              onClick={() => onOpenSession(sess.id)}
+                            >
+                              <span
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  flexShrink: 0,
+                                  background: needsAttention
+                                    ? "var(--status-warn)"
+                                    : "var(--status-ok)",
+                                }}
+                              />
+                              <span className="v2-node-session-chip-label">{label}</span>
+                            </button>
+                          ) : (
+                            <span
+                              key={sess.id}
+                              className="ui-badge"
+                              data-testid={`node-session-chip-${sess.id}`}
+                            >
+                              {label}
+                            </span>
+                          );
+                        })}
+                        {activeNodeSessions.length > 6 && (
+                          <span className="ui-badge mono">+{activeNodeSessions.length - 6}</span>
+                        )}
                       </div>
                     </div>
                   )}
@@ -555,6 +751,16 @@ export function NodesView({
           </div>
         </div>
       </div>
+
+      <NodeDoctorModal
+        open={Boolean(doctorModalNode)}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setDoctorModalNodeId(null);
+        }}
+        hubUrl={hubUrl}
+        node={doctorModalNode}
+        onRefreshNodes={onRefreshNodes}
+      />
     </div>
   );
 }

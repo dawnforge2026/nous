@@ -743,6 +743,8 @@ export class ObservatoryService {
       capabilities: n.capabilities,
       cpuLoadPct: n.cpuLoadPct ?? null,
       memoryUsedMb: n.memoryUsedMb ?? null,
+      memoryTotalMb: n.memoryTotalMb ?? null,
+      readOnlyRoots: n.readOnlyRoots ?? [],
       agentVersion: n.agentVersion ?? null,
     }));
 

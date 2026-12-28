@@ -14,7 +14,8 @@ nous traces get <rootSessionId> --json
 nous doctor --json
 nous doctor --sync --dry-run --json
 
-# Remote Owner-only online node dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
+# Remote Owner-only online node diagnostics & dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
+nous nodes doctor --node <nodeId> --json
 nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 ```
 
@@ -57,6 +58,7 @@ export NOUS_API_TOKEN="nous_..." # or pass --token <token>
 nous nodes list --json
 nous nodes enroll-token --ttl 900 --max-uses 1 --json
 nous nodes repos --node <nodeId> --depth 2 --json
+nous nodes doctor --node <nodeId> --json
 nous nodes doctor-sync --node <nodeId> [--scope browser|all] [--dry-run] --json
 nous nodes dismiss-offline <offlineNodeId> --json
 nous nodes delete <offlineNodeId> [--force] --json

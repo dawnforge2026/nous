@@ -30,8 +30,10 @@ export interface NodeSummary {
   lastHeartbeat: number;
   offlineDismissedAt?: number | null;
   allowedRoots?: string[];
+  readOnlyRoots?: string[];
   cpuLoadPct?: number | null;
   memoryUsedMb?: number | null;
+  memoryTotalMb?: number | null;
   agentVersion?: string | null;
   capabilities: {
     acpProviders: string[];
@@ -1080,6 +1082,25 @@ export type BrowserStreamEvent =
       message: string;
     };
 
+export interface NodeDoctorCheckItem {
+  name: string;
+  status: "ok" | "warn" | "missing" | "error";
+  expectedVersion?: string;
+  detectedVersion?: string;
+  path?: string | null;
+  note?: string;
+}
+
+export interface NodeDoctorReport {
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  osSandbox: string;
+  checks: NodeDoctorCheckItem[];
+  capabilities?: NodeSummary["capabilities"];
+  healthy: boolean;
+}
+
 export interface NodeDoctorSyncAction {
   name: string;
   kind: "standalone_binary" | "npm_package";
@@ -1098,7 +1119,7 @@ export interface NodeDoctorSyncResult {
   dryRun: boolean;
   actions: NodeDoctorSyncAction[];
   allSynced: boolean;
-  doctor?: {
+  doctor?: Partial<NodeDoctorReport> & {
     healthy: boolean;
     capabilities?: NodeSummary["capabilities"];
   };
@@ -3450,6 +3471,27 @@ export async function upsertNodeBrowserProfileMeta(
     {
       method: "PUT",
       body: JSON.stringify(meta),
+    },
+  );
+}
+
+export async function runNodeDoctor(
+  hubUrl: string,
+  nodeId: string,
+): Promise<{
+  ok: boolean;
+  report: NodeDoctorReport;
+  capabilities?: NodeSummary["capabilities"];
+}> {
+  return await hubFetch<{
+    ok: boolean;
+    report: NodeDoctorReport;
+    capabilities?: NodeSummary["capabilities"];
+  }>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/doctor`,
+    {
+      method: "POST",
     },
   );
 }

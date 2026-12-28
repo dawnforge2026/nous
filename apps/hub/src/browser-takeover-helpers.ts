@@ -7,6 +7,7 @@ import {
   BrowserTakeoverOriginSchema,
   BrowserTakeoverStatusSchema,
   NodeCapabilitiesSchema,
+  NodeDoctorReportSchema,
   NodeDoctorSyncResultSchema,
   type BrowserProfileMeta,
   type BrowserProfileSummary,
@@ -14,6 +15,7 @@ import {
   type BrowserStreamMode,
   type BrowserTakeoverRecord,
   type NodeCapabilities,
+  type NodeDoctorReport,
   type NodeDoctorSyncResult,
 } from "@nous/protocol";
 
@@ -233,6 +235,33 @@ export function mergeBrowserProfilesWithMeta(params: {
   }
 
   return merged;
+}
+
+export function extractDoctorReportResponse(raw: unknown): {
+  report: NodeDoctorReport | Record<string, unknown>;
+  capabilities?: NodeCapabilities;
+} {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const candidateReport =
+      obj.report && typeof obj.report === "object" && !Array.isArray(obj.report)
+        ? (obj.report as Record<string, unknown>)
+        : obj;
+    const parsedReport = NodeDoctorReportSchema.safeParse(candidateReport);
+    const report: NodeDoctorReport | Record<string, unknown> = parsedReport.success
+      ? parsedReport.data
+      : candidateReport;
+
+    const rawCaps =
+      obj.capabilities ??
+      (parsedReport.success ? parsedReport.data.capabilities : candidateReport.capabilities);
+    const parsedCaps = NodeCapabilitiesSchema.safeParse(rawCaps);
+    return {
+      report,
+      ...(parsedCaps.success ? { capabilities: parsedCaps.data } : {}),
+    };
+  }
+  return { report: {} };
 }
 
 export function extractDoctorSyncResponse(raw: unknown): {

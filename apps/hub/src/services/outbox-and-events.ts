@@ -78,6 +78,8 @@ export function broadcastNodeStatus(
     lastHeartbeat?: number;
     cpuLoadPct?: number | null;
     memoryUsedMb?: number | null;
+    memoryTotalMb?: number | null;
+    readOnlyRoots?: string[];
     agentVersion?: string | null;
     action?: string;
     offlineDismissedAt?: number | null;
@@ -93,6 +95,8 @@ export function broadcastNodeStatus(
         ...(extra?.lastHeartbeat !== undefined ? { lastHeartbeat: extra.lastHeartbeat } : {}),
         ...(extra?.cpuLoadPct !== undefined ? { cpuLoadPct: extra.cpuLoadPct } : {}),
         ...(extra?.memoryUsedMb !== undefined ? { memoryUsedMb: extra.memoryUsedMb } : {}),
+        ...(extra?.memoryTotalMb !== undefined ? { memoryTotalMb: extra.memoryTotalMb } : {}),
+        ...(extra?.readOnlyRoots !== undefined ? { readOnlyRoots: extra.readOnlyRoots } : {}),
         ...(extra?.agentVersion !== undefined ? { agentVersion: extra.agentVersion } : {}),
         ...(extra?.action !== undefined ? { action: extra.action } : {}),
         ...(extra?.offlineDismissedAt !== undefined

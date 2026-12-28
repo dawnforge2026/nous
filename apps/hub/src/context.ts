@@ -856,6 +856,8 @@ export interface HubContext {
       lastHeartbeat?: number;
       cpuLoadPct?: number | null;
       memoryUsedMb?: number | null;
+      memoryTotalMb?: number | null;
+      readOnlyRoots?: string[];
       agentVersion?: string | null;
       action?: string;
       offlineDismissedAt?: number | null;

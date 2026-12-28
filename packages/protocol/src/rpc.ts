@@ -24,6 +24,7 @@ import {
   BrowserStreamStartParamsSchema,
   BrowserTabLeaseSchema,
   NodeCapabilitiesUpdateParamsSchema,
+  NodeDoctorParamsSchema,
   NodeDoctorSyncParamsSchema,
 } from "./browser.js";
 import { CanonicalTurnEventSchema } from "./events.js";
@@ -96,6 +97,8 @@ export const NodeRegisterParamsSchema = z.object({
   enrollToken: z.string().min(1).optional(),
   /** Optional NodeAgent package version string (e.g. "0.7.2"). */
   agentVersion: z.string().min(1).max(64).optional(),
+  /** Optional host total physical RAM in MiB reported on register (backward-compatible with older nodes). */
+  memoryTotalMb: z.number().nonnegative().optional(),
 });
 export type NodeRegisterParams = z.infer<typeof NodeRegisterParamsSchema>;
 
@@ -104,6 +107,7 @@ export const NodeHeartbeatParamsSchema = z.object({
   timestamp: z.number().int().positive(),
   cpuLoadPct: z.number().min(0).max(100).optional(),
   memoryUsedMb: z.number().nonnegative().optional(),
+  memoryTotalMb: z.number().nonnegative().optional(),
   agentVersion: z.string().min(1).max(64).optional(),
   activeRuns: z.array(ActiveRunReportSchema).default([]),
 });
@@ -384,6 +388,7 @@ export type RpcFrame = z.infer<typeof RpcFrameSchema>;
 export const RpcMethodSchemas = {
   "node.register": NodeRegisterParamsSchema,
   "node.heartbeat": NodeHeartbeatParamsSchema,
+  "node.doctor": NodeDoctorParamsSchema,
   "node.doctor_sync": NodeDoctorSyncParamsSchema,
   "node.capabilities_update": NodeCapabilitiesUpdateParamsSchema,
   "session.run_turn": RunTurnParamsSchema,
