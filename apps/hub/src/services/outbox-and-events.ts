@@ -1030,7 +1030,11 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
       }
 
       if (evt.kind === "session_rolled_over") {
-        const payload = evt.payload as { successorSessionId?: unknown; toSessionId?: unknown };
+        const payload = evt.payload as {
+          successorSessionId?: unknown;
+          toSessionId?: unknown;
+          continuityBrief?: unknown;
+        };
         const successorId =
           typeof payload.successorSessionId === "string"
             ? payload.successorSessionId
@@ -1040,6 +1044,14 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         if (successorId) {
           this.transferDeferredWakeups(evt.sessionId, successorId);
           this.ctx.orchestrator.transferPendingSteerRecoveries(evt.sessionId, successorId);
+        }
+        if (this.ctx.services.memoryConsolidator.isEnabled()) {
+          const continuityBrief =
+            typeof payload.continuityBrief === "string" ? payload.continuityBrief : undefined;
+          this.ctx.services.memoryConsolidator.scheduleRolloverConsolidation({
+            sessionId: evt.sessionId,
+            continuityBrief,
+          });
         }
         this.ctx.services.turnLifecycle.cleanupDeletedSessionMemory(evt.sessionId, {
           preserveLaneGrants: true,
@@ -1109,6 +1121,7 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
         // 2. Meta-Evolution Friction Distillation (strictly explicit `## Friction` H2 + dedup; blocked for L0!)
         const effPerm = this.ctx.orchestrator.getSessionEffectivePermission(evt.sessionId);
         const isReadOnlyOrNonOwner = this.ctx.orchestrator.isReadOnlyOrNonOwnerSession(evt.sessionId);
+        const memoryConsolidatorEnabled = this.ctx.services.memoryConsolidator.isEnabled();
         if (effPerm !== "L0" && !isReadOnlyOrNonOwner && hasExplicitFrictionHeading(finalText)) {
           const frictions = extractFrictionEntries(finalText, evt.sessionId);
           const target = this.ctx.services.knowledge.resolveSessionBotTarget(evt.sessionId);
@@ -1127,12 +1140,14 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
             this.ctx.services.knowledge.pushDraftCardToBoundChannels(evt.sessionId, draft);
           }
         } else if (
+          !memoryConsolidatorEnabled &&
           effPerm !== "L0" &&
           !isReadOnlyOrNonOwner &&
           finalText.trim().length > 0 &&
           !isSilentNoReply(finalText)
         ) {
-          // 2b. Self-Learning Post-Turn Trajectory Distillation (non-blocking, max 1 deduped draft, never auto-commits)
+          // 2b. Self-Learning Post-Turn Trajectory Distillation (suppressed automatically when MemoryConsolidator is enabled;
+          //     manual POST /api/v1/sessions/:id/distill-trajectory remains intact).
           // Guard: ignore intentional task cancellation/termination failures so killed background tasks do not trigger noisy runs.
           const recentEvents = this.ctx.orchestrator.listSessionEvents(evt.sessionId, { tail: 200 });
           const turnEvents = recentEvents.filter((e) => e.turnIndex === evt.turnIndex);
@@ -1177,6 +1192,15 @@ export class OutboxAndEventsService implements OutboxAndEventsServiceFacade {
               }
             });
           }
+        }
+
+        // 2c. Diff-First Background State Memory Consolidation (high-signal gated, read-only L0 ephemeral ACP)
+        if (memoryConsolidatorEnabled) {
+          this.ctx.services.memoryConsolidator.schedulePostTurnConsolidation({
+            sessionId: evt.sessionId,
+            turnIndex: evt.turnIndex,
+            finalText,
+          });
         }
 
         // 3. Browser Takeover async handoff: flush any takeover resolved while turn was finishing,

@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { z } from "zod";
 import { GuardrailError } from "@nous/core-engine";
 import { KnowledgeGuardError } from "@nous/knowledge";
 import {
@@ -17,7 +18,11 @@ function handleMemoryError(err: unknown) {
     return { status, body: { error: err.code, message: err.message } } as const;
   }
   if (err instanceof GuardrailError) {
-    const status = err.code.endsWith("_NOT_FOUND") ? 404 : 400;
+    const status = err.code === "FORBIDDEN_BY_L0_POLICY"
+      ? 403
+      : err.code.endsWith("_NOT_FOUND")
+        ? 404
+        : 400;
     return { status, body: { error: err.code, message: err.message } } as const;
   }
   if (err instanceof SyntaxError || (err instanceof Error && err.name === "ZodError")) {
@@ -26,13 +31,25 @@ function handleMemoryError(err: unknown) {
   return null;
 }
 
+const ConsolidateRequestSchema = z.object({
+  sessionId: z.string().trim().min(1),
+  reason: z.string().trim().min(1).max(120).optional(),
+});
+
+const MemoryGcRequestSchema = z.object({
+  dryRun: z.boolean().optional().default(false),
+});
+
 /**
- * Registers the 5 pinned Bounded State Memory REST endpoints under `/api/v1/knowledge/memory*`:
+ * Registers the Bounded State Memory REST endpoints under `/api/v1/knowledge/memory*`:
  * 1. `GET    /api/v1/knowledge/memory`
  * 2. `GET    /api/v1/knowledge/memory/card`
  * 3. `PUT    /api/v1/knowledge/memory/card`
  * 4. `DELETE /api/v1/knowledge/memory/card`
  * 5. `POST   /api/v1/knowledge/memory/promote`
+ * 6. `GET    /api/v1/knowledge/memory/consolidations`
+ * 7. `POST   /api/v1/knowledge/memory/consolidate`
+ * 8. `POST   /api/v1/knowledge/memory/gc`
  */
 export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
   // 1. GET /api/v1/knowledge/memory
@@ -200,6 +217,72 @@ export function registerMemoryRoutes(app: Hono, ctx: HubContext): void {
       const input = MemoryCardPromoteInputSchema.parse(rawBody);
       const result = ctx.services.memory.promoteCardToDraft(input);
       return c.json(result, 201);
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 6. GET /api/v1/knowledge/memory/consolidations
+  app.get("/api/v1/knowledge/memory/consolidations", (c) => {
+    try {
+      const rawLimit = c.req.query("limit")?.trim();
+      let limit = 30;
+      if (rawLimit) {
+        const parsed = Number.parseInt(rawLimit, 10);
+        if (!Number.isFinite(parsed) || parsed < 1) {
+          return c.json(
+            { error: "VALIDATION_ERROR", message: `Invalid limit: "${rawLimit}"` },
+            400,
+          );
+        }
+        limit = Math.min(200, parsed);
+      }
+      const sessionId = c.req.query("sessionId")?.trim() || undefined;
+      const result = ctx.services.memoryConsolidator.listConsolidations({
+        limit,
+        sessionId,
+      });
+      return c.json(result);
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 7. POST /api/v1/knowledge/memory/consolidate
+  app.post("/api/v1/knowledge/memory/consolidate", async (c) => {
+    try {
+      const rawBody = await c.req.json();
+      const input = ConsolidateRequestSchema.parse(rawBody);
+      const run = await ctx.services.memoryConsolidator.consolidateSession({
+        sessionId: input.sessionId,
+        triggerReason: input.reason ?? "manual",
+        manual: true,
+      });
+      return c.json({ run });
+    } catch (err) {
+      const mapped = handleMemoryError(err);
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  // 8. POST /api/v1/knowledge/memory/gc
+  app.post("/api/v1/knowledge/memory/gc", async (c) => {
+    try {
+      let rawBody: unknown = {};
+      const text = await c.req.text();
+      if (text.trim().length > 0) {
+        rawBody = JSON.parse(text);
+      }
+      const input = MemoryGcRequestSchema.parse(rawBody);
+      const result = await ctx.services.memoryConsolidator.runMemoryGc({
+        dryRun: input.dryRun,
+      });
+      return c.json(result);
     } catch (err) {
       const mapped = handleMemoryError(err);
       if (mapped) return c.json(mapped.body, mapped.status);

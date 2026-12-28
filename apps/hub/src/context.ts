@@ -45,6 +45,7 @@ import type {
   MemoryCardPromoteInput,
   MemoryCardScope,
   MemoryCardUpsertInput,
+  MemoryConsolidatorConfig,
   MemoryListResponse,
   MemoryQuotasConfig,
   NetworkBoundary,
@@ -77,6 +78,12 @@ import type { ControlledToolGateway } from "./controlled-tools.js";
 import type { DesktopCuaMaterializedScreenshot } from "./desktop-cua-helpers.js";
 import type { HubHookRegistry } from "./hook-registry.js";
 import type { NodeHttp2ApnsProviderConfig } from "./services/apns-provider.js";
+import type {
+  EnrichedMemoryConsolidationRun,
+  MemoryConsolidationsListResponse,
+  MemoryGcResult,
+  TurnTriggerEvaluation,
+} from "./services/memory-consolidator.js";
 import type { ApnsPushProvider, MobilePushService } from "./services/mobile-push.js";
 import type { RelayTunnelService } from "./services/relay-tunnel.js";
 import type { BrowserLeaseRegistry } from "./utils/browser-lease-registry.js";
@@ -188,6 +195,10 @@ export interface HubServerOptions {
   memoryQuotas?: Partial<MemoryQuotasConfig>;
   /** Enable L4 active memory index injection into Turn 1 context (default true). */
   memoryEnabled?: boolean;
+  /** Optional L4 background Diff-First memory consolidator & nightly GC configuration. */
+  memoryConsolidator?: Partial<MemoryConsolidatorConfig>;
+  /** Optional tick interval (ms) for periodic memory GC cron checks (0 disables timer in tests). */
+  memoryGcTickMs?: number;
   /** Optional directory containing built `apps/web/dist` PWA static bundle. */
   webDistDir?: string;
   hmacSecret?: string;
@@ -628,6 +639,42 @@ export interface MemoryServiceFacade {
   buildMemoryDiagnostics(opts?: { now?: Date }): KnowledgeMemoryDiagnostics;
 }
 
+export interface MemoryConsolidatorServiceFacade {
+  isEnabled(): boolean;
+  getConfig(): MemoryConsolidatorConfig;
+  evaluateTurnTrigger(params: {
+    sessionId: string;
+    turnIndex?: number;
+    finalText?: string;
+    isRollover?: boolean;
+    continuityBrief?: string;
+  }): TurnTriggerEvaluation;
+  schedulePostTurnConsolidation(params: {
+    sessionId: string;
+    turnIndex: number;
+    finalText: string;
+  }): boolean;
+  scheduleRolloverConsolidation(params: {
+    sessionId: string;
+    continuityBrief?: string;
+  }): boolean;
+  consolidateSession(params: {
+    sessionId: string;
+    triggerReason: string;
+    turnIndex?: number;
+    continuityBrief?: string;
+    manual?: boolean;
+  }): Promise<EnrichedMemoryConsolidationRun>;
+  listConsolidations(opts?: {
+    limit?: number;
+    sessionId?: string;
+    windowMs?: number;
+  }): MemoryConsolidationsListResponse;
+  runMemoryGc(opts?: { dryRun?: boolean; now?: Date }): Promise<MemoryGcResult>;
+  startGcScheduler(): void;
+  stopGcScheduler(): void;
+}
+
 export interface LifecycleServiceFacade {
   buildHealthSnapshot(): HealthSnapshot;
   buildLifecycleStatusPayload(
@@ -865,6 +912,7 @@ export interface HubServices {
   decisions: DecisionServiceFacade;
   knowledge: KnowledgeServiceFacade;
   memory: MemoryServiceFacade;
+  memoryConsolidator: MemoryConsolidatorServiceFacade;
   lifecycle: LifecycleServiceFacade;
   outboxAndEvents: OutboxAndEventsServiceFacade;
   sessionFork: SessionForkServiceFacade;
