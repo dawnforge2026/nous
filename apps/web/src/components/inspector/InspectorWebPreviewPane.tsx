@@ -390,8 +390,13 @@ export function InspectorWebPreviewPane({
 
   // Critical Overlay Occlusion Guard: automatically hide native child webview whenever any modal,
   // dropdown menu, popover, or Needs You drawer is open or document is hidden.
+  // Strictly gated on `useNativeWebview && active && nativeAttached` so Diff/Files/Collab tabs
+  // never pay a per-frame `document.body` MutationObserver cost during 60fps streaming.
   useEffect(() => {
-    if (!useNativeWebview || typeof document === "undefined") return;
+    if (!useNativeWebview || !active || !nativeAttached || typeof document === "undefined") {
+      setDomOverlayOccluded(false);
+      return;
+    }
 
     const recomputeOcclusion = () => {
       setDomOverlayOccluded(hasVisibleOverlayInDocument(document, previewHostRef.current));
@@ -426,7 +431,7 @@ export function InspectorWebPreviewPane({
       observer?.disconnect();
       document.removeEventListener("visibilitychange", recomputeOcclusion);
     };
-  }, [useNativeWebview]);
+  }, [useNativeWebview, active, nativeAttached]);
 
   // Track preview container bounds via ResizeObserver + window resize/scroll
   useEffect(() => {

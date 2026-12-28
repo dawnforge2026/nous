@@ -181,8 +181,11 @@ function AppShell() {
     setInspectorFilePath: nav.setInspectorFilePath,
     setSidebarHidden,
     sessionInspectorOpenPrefRef: nav.sessionInspectorOpenPrefRef,
+    splitSessionId: nav.splitSessionId,
+    inspectedSessionId: nav.inspectedSessionId,
+    setInspectedSessionId: nav.setInspectedSessionId,
     setLiveRolloverEvent: ws.setLiveRolloverEvent,
-    setLiveStepUsageBySession: ws.setLiveStepUsageBySession,
+    clearLiveStepUsage: ws.clearLiveStepUsage,
     confirmLeaveUnsavedDrafts: nav.confirmLeaveUnsavedDrafts,
     navigateGuarded: nav.navigateGuarded,
     navigateGuardedRef: nav.navigateGuardedRef,
@@ -383,12 +386,10 @@ function AppShell() {
       activeLogicalLaneKey={cockpit.activeLogicalLaneKey}
       activeRolloverSegments={cockpit.activeRolloverSegments}
       childSessionsForActive={cockpit.childSessionsForActive}
-      liveTextBySession={ws.liveTextBySession}
-      liveThinkingBySession={ws.liveThinkingBySession}
-      liveStepUsageBySession={ws.liveStepUsageBySession}
-      liveStreamRateBySession={ws.liveStreamRateBySession}
-      liveDurableEventsBySession={ws.liveDurableEventsBySession}
       liveRolloverEvent={ws.liveRolloverEvent}
+      splitSessionId={nav.splitSessionId}
+      onOpenSplitSession={nav.openSplitSession}
+      onCloseSplitSession={nav.closeSplitSession}
       eventTick={ws.eventTick}
       takeoverEventTick={ws.takeoverEventTick}
       lastEventSessionId={ws.lastEventSessionId}
@@ -464,23 +465,24 @@ function AppShell() {
       maximized={nav.inspectorMaximized}
       onToggleMaximize={() => nav.setInspectorMaximized((v) => !v)}
       onClose={nav.closeInspectorPanel}
-      session={cockpit.activeSession}
-      bot={cockpit.activeBot}
-      node={cockpit.activeNode}
-      project={cockpit.activeProject}
+      session={cockpit.inspectedSession}
+      bot={cockpit.inspectedBot}
+      node={cockpit.inspectedNode}
+      project={cockpit.inspectedProject}
+      splitPaneIndicator={cockpit.inspectorSplitPaneIndicator}
       nodes={conn.nodes}
       bots={conn.bots}
       workstreams={conn.workstreams}
       eventTick={ws.eventTick}
       cronEventTick={ws.cronEventTick}
       sessionCheckpointTick={
-        cockpit.activeSession ? (ws.sessionCheckpointTickBySession[cockpit.activeSession.id] ?? 0) : 0
+        cockpit.inspectedSession ? (ws.sessionCheckpointTickBySession[cockpit.inspectedSession.id] ?? 0) : 0
       }
       topBarLeftInset={
         isMacOverlay && !isMacFullscreen && (nav.inspectorMaximized || isMobileViewport) ? 78 : 0
       }
       isMacOverlay={isMacOverlay}
-      childSessions={cockpit.childSessionsForActive}
+      childSessions={cockpit.inspectedChildSessions}
       activeChildSessionId={nav.inspectorChildSessionId}
       onSelectChildSession={nav.setInspectorChildSessionId}
       onPromoteChildToMain={(sid) => {
@@ -497,9 +499,8 @@ function AppShell() {
       initialDiffRange={nav.inspectorDiffRange}
       initialWorktreePath={nav.inspectorWorktreePath}
       initialDiffMode={nav.inspectorDiffMode}
-      rolloverChainSessionIds={cockpit.activeRolloverChainIds}
+      rolloverChainSessionIds={cockpit.inspectedRolloverChainIds}
       allSessions={conn.sessions}
-      liveStepUsageBySession={ws.liveStepUsageBySession}
       initialFocusBotId={nav.inspectorFocusBotId}
       onClearInitialFocusBotId={nav.handleClearInitialFocusBotId}
       initialFilePath={nav.inspectorFilePath}

@@ -340,7 +340,7 @@ describe("ws-self-heal: /ws/ui heartbeat watchdog, stale live-stream pruning & c
     ].join("\n");
 
     expect(appSrc).toContain("createWsHeartbeatWatchdog");
-    expect(appSrc).toContain("pruneInactiveLiveSessionMap");
+    expect(appSrc).toContain("liveStreamStore.pruneForSessions");
     expect(appSrc).toContain("detectSessionReconciliationChange");
     expect(appSrc).toContain("evaluateForegroundCatchUp");
     expect(appSrc).toContain("shouldReconcileStaleRunningSessions");
@@ -348,8 +348,7 @@ describe("ws-self-heal: /ws/ui heartbeat watchdog, stale live-stream pruning & c
     expect(appSrc).toContain('window.addEventListener("focus"');
     expect(appSrc).toContain('window.addEventListener("online"');
     // Reconnect reset + shared clearLiveStateForHubSwitch() invoked on BOTH warm & cold Hub switch = 3 full resets
-    expect(appSrc.match(/setLiveTextBySession\(\{\}\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
-    expect(appSrc.match(/setLiveThinkingBySession\(\{\}\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+    expect(appSrc.match(/liveStreamStore\.clearAll\(\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
     expect(appSrc.match(/onClearLiveOnHubSwitchRef\.current\(\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
   });
 });

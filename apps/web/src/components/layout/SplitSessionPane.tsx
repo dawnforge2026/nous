@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
 import { ArrowLeftRight, ArrowUpLeft, Columns2, X } from "lucide-react";
 import {
   getSessionDisplayTitle,
@@ -31,19 +31,27 @@ export {
   MIN_SPLIT_PANEL_RATIO,
   OPEN_SPLIT_SESSION_EVENT,
   SPLIT_PANEL_RATIO_STORAGE_KEY,
+  SPLIT_SESSION_ID_STORAGE_KEY,
   SPLIT_VIEW_MIN_WIDTH_PX,
   clampSplitPanelRatio,
   dispatchCloseSplitSession,
   dispatchOpenSplitSession,
   readSavedSplitPanelRatio,
+  readSavedSplitSessionId,
   reduceSplitSessionState,
   saveSplitPanelRatio,
+  saveSplitSessionId,
   triggerPopoutRouteWindow,
   type PopoutRouteWindowResult,
   type SplitFocusPane,
   type SplitSessionAction,
   type SplitSessionState,
 } from "../../hooks/useCockpitNavigation.js";
+
+const EMPTY_PENDING_APPROVALS: NonNullable<InboxPayload["pendingApprovals"]> = [];
+const EMPTY_PENDING_TAKEOVERS: NonNullable<InboxPayload["pendingTakeovers"]> = [];
+const EMPTY_PENDING_DECISIONS: NonNullable<InboxPayload["pendingDecisions"]> = [];
+const EMPTY_PENDING_DRAFTS: NonNullable<InboxPayload["pendingDrafts"]> = [];
 
 export interface SplitSessionPaneProps {
   hubUrl: string;
@@ -58,9 +66,10 @@ export interface SplitSessionPaneProps {
   workstreams: WorkstreamSummary[];
   inbox: InboxPayload | null;
   nodeById: Map<string, NodeSummary>;
-  liveTextBySession: Record<string, string>;
-  liveThinkingBySession: Record<string, string>;
-  liveStepUsageBySession: Record<string, LiveStepUsage>;
+  /** Optional explicit live maps for tests; omitted in runtime so `liveStreamStore` isolates streaming. */
+  liveTextBySession?: Record<string, string>;
+  liveThinkingBySession?: Record<string, string>;
+  liveStepUsageBySession?: Record<string, LiveStepUsage>;
   liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
   liveDurableEventsBySession?: Record<string, DurableEventRecord[]>;
   liveRolloverEvent: LiveRolloverEvent | null;
@@ -72,7 +81,7 @@ export interface SplitSessionPaneProps {
   onPromoteToPrimary: () => void;
   onCloseSplit: () => void;
   onChangeSplitSession: (sessionId: string) => void;
-  onOpenFile: (filePath: string) => void;
+  onOpenFile: (filePath: string, sessionId?: string) => void;
   onOpenBot: (botId: string, subTab?: BotHubSubTab) => void;
   onOpenWorkstream: (workstreamId: string) => void;
   onPromoteToWorkstream: (session: SessionSummary) => void;
@@ -83,7 +92,7 @@ export interface SplitSessionPaneProps {
   onConsumeLiveRollover: () => void;
 }
 
-export function SplitSessionPane({
+function SplitSessionPaneInner({
   hubUrl,
   resolvedTheme,
   session,
@@ -162,6 +171,73 @@ export function SplitSessionPane({
     });
   }, [session, splitRolloverChain, sessions]);
 
+  const latestHandlersRef = useRef({
+    sessionId: session.id,
+    onChangeSplitSession,
+    onOpenFile,
+    onOpenBot,
+    onOpenWorkstream,
+    onPromoteToWorkstream,
+    onOpenBrowserTakeover,
+    onOpenInspector,
+    onCreateNewSessionForBot,
+    onRefresh,
+    onConsumeLiveRollover,
+  });
+  latestHandlersRef.current = {
+    sessionId: session.id,
+    onChangeSplitSession,
+    onOpenFile,
+    onOpenBot,
+    onOpenWorkstream,
+    onPromoteToWorkstream,
+    onOpenBrowserTakeover,
+    onOpenInspector,
+    onCreateNewSessionForBot,
+    onRefresh,
+    onConsumeLiveRollover,
+  };
+
+  const handleSeamlessRollover = useCallback((nextSessionId: string, prevSessionId: string) => {
+    const { sessionId, onChangeSplitSession: changeSplit } = latestHandlersRef.current;
+    if (prevSessionId === sessionId && nextSessionId && nextSessionId !== sessionId) {
+      changeSplit(nextSessionId);
+    }
+  }, []);
+  const handleOpenFile = useCallback((filePath: string) => {
+    latestHandlersRef.current.onOpenFile(filePath, latestHandlersRef.current.sessionId);
+  }, []);
+  const handleOpenInspector = useCallback((tab: InspectorTab, ctx?: InspectorOpenContext) => {
+    latestHandlersRef.current.onOpenInspector(tab, {
+      ...ctx,
+      sessionId: ctx?.sessionId ?? latestHandlersRef.current.sessionId,
+    });
+  }, []);
+  const handleOpenBot = useCallback((bid: string, subTab?: BotHubSubTab) => {
+    latestHandlersRef.current.onOpenBot(bid, subTab);
+  }, []);
+  const handleOpenSession = useCallback((sid: string) => {
+    latestHandlersRef.current.onChangeSplitSession(sid);
+  }, []);
+  const handleOpenWorkstream = useCallback((wid: string) => {
+    latestHandlersRef.current.onOpenWorkstream(wid);
+  }, []);
+  const handlePromoteToWorkstream = useCallback((sess: SessionSummary) => {
+    latestHandlersRef.current.onPromoteToWorkstream(sess);
+  }, []);
+  const handleOpenBrowserTakeover = useCallback((params: BrowserTakeoverRouteParams) => {
+    latestHandlersRef.current.onOpenBrowserTakeover(params);
+  }, []);
+  const handleCreateNewSessionForBot = useCallback((bid: string) => {
+    latestHandlersRef.current.onCreateNewSessionForBot(bid);
+  }, []);
+  const handleRefresh = useCallback(() => {
+    latestHandlersRef.current.onRefresh();
+  }, []);
+  const handleConsumeLiveRollover = useCallback(() => {
+    latestHandlersRef.current.onConsumeLiveRollover();
+  }, []);
+
   const displayTitle = getSessionDisplayTitle(session, splitBot?.name);
   const scopedLiveRollover =
     liveRolloverEvent &&
@@ -169,6 +245,11 @@ export function SplitSessionPane({
       liveRolloverEvent.toSessionId === session.id)
       ? liveRolloverEvent
       : null;
+
+  const pendingApprovals = inbox?.pendingApprovals ?? EMPTY_PENDING_APPROVALS;
+  const pendingTakeovers = inbox?.pendingTakeovers ?? EMPTY_PENDING_TAKEOVERS;
+  const pendingDecisions = inbox?.pendingDecisions ?? EMPTY_PENDING_DECISIONS;
+  const pendingDrafts = inbox?.pendingDrafts ?? EMPTY_PENDING_DRAFTS;
 
   return (
     <div
@@ -261,13 +342,14 @@ export function SplitSessionPane({
           nodes={nodes}
           workstreams={workstreams}
           childSessions={splitChildSessions}
-          liveText={liveTextBySession[session.id] ?? ""}
-          liveThinking={liveThinkingBySession[session.id] ?? ""}
-          liveDurableEvents={liveDurableEventsBySession?.[session.id]}
-          liveStepUsage={liveStepUsageBySession[session.id] ?? null}
-          liveStreamRate={liveStreamRateBySession?.[session.id] ?? null}
+          isFocusedPane={focused}
+          liveText={liveTextBySession ? (liveTextBySession[session.id] ?? "") : undefined}
+          liveThinking={liveThinkingBySession ? (liveThinkingBySession[session.id] ?? "") : undefined}
+          liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[session.id] : undefined}
+          liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[session.id] ?? null) : undefined}
+          liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[session.id] ?? null) : undefined}
           liveRolloverEvent={scopedLiveRollover}
-          onConsumeLiveRollover={onConsumeLiveRollover}
+          onConsumeLiveRollover={handleConsumeLiveRollover}
           eventTick={eventTick}
           lastEventSessionId={lastEventSessionId}
           reconnectTick={reconnectTick}
@@ -276,27 +358,25 @@ export function SplitSessionPane({
           isMacOverlay={false}
           inspectorOpen={inspectorOpen}
           rolloverSegments={splitRolloverSegments}
-          pendingApprovals={inbox?.pendingApprovals ?? []}
-          pendingTakeovers={inbox?.pendingTakeovers ?? []}
-          pendingDecisions={inbox?.pendingDecisions ?? []}
-          pendingDrafts={inbox?.pendingDrafts ?? []}
+          pendingApprovals={pendingApprovals}
+          pendingTakeovers={pendingTakeovers}
+          pendingDecisions={pendingDecisions}
+          pendingDrafts={pendingDrafts}
           allSessions={sessions}
-          onOpenFile={onOpenFile}
-          onSeamlessSessionRollover={(nextSessionId, prevSessionId) => {
-            if (prevSessionId === session.id && nextSessionId && nextSessionId !== session.id) {
-              onChangeSplitSession(nextSessionId);
-            }
-          }}
-          onOpenBot={onOpenBot}
-          onOpenSession={onChangeSplitSession}
-          onOpenWorkstream={onOpenWorkstream}
-          onPromoteToWorkstream={onPromoteToWorkstream}
-          onOpenBrowserTakeover={onOpenBrowserTakeover}
-          onRefresh={onRefresh}
-          onOpenInspector={onOpenInspector}
-          onCreateNewSessionForBot={onCreateNewSessionForBot}
+          onOpenFile={handleOpenFile}
+          onSeamlessSessionRollover={handleSeamlessRollover}
+          onOpenBot={handleOpenBot}
+          onOpenSession={handleOpenSession}
+          onOpenWorkstream={handleOpenWorkstream}
+          onPromoteToWorkstream={handlePromoteToWorkstream}
+          onOpenBrowserTakeover={handleOpenBrowserTakeover}
+          onRefresh={handleRefresh}
+          onOpenInspector={handleOpenInspector}
+          onCreateNewSessionForBot={handleCreateNewSessionForBot}
         />
       </div>
     </div>
   );
 }
+
+export const SplitSessionPane = memo(SplitSessionPaneInner);

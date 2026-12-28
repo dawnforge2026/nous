@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
@@ -206,7 +206,7 @@ export interface CockpitSidebarProps {
   initialTab?: SidebarTabId;
 }
 
-export function CockpitSidebar({
+function CockpitSidebarInner({
   hubUrl,
   activeProfile,
   switchingHub,
@@ -1914,6 +1914,8 @@ export function CockpitSidebar({
     </div>
   );
 }
+
+export const CockpitSidebar = memo(CockpitSidebarInner);
 
 export interface CollapsedSidebarRailProps {
   isMacOverlay: boolean;

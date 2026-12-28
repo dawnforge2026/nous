@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { useImeCompositionGuard } from "../lib/ime.js";
 import {
@@ -126,6 +126,32 @@ export function buildVisibleNeedsYouFilterTabs(counts: {
     label: `${item.label} (${countMap[item.id]})`,
     count: countMap[item.id],
   }));
+}
+
+/**
+ * Automatically resets an active category filter back to `"all"` whenever its count drops to `0`
+ * while other pending items still remain (`total > 0`), preventing empty dead-ends after resolving
+ * the last item in a filtered category.
+ */
+export function resolveEffectiveNeedsYouFilter<T extends NeedsYouFilterId | "alerts">(
+  filter: T,
+  counts: {
+    total: number;
+    decisions: number;
+    approvals: number;
+    takeovers: number;
+    drafts: number;
+    terminals: number;
+    nodes: number;
+    failed: number;
+  },
+): T | "all" {
+  if (filter === "all" || counts.total <= 0) return filter;
+  const activeCount =
+    filter === "alerts"
+      ? counts.nodes + counts.failed
+      : counts[filter as Exclude<NeedsYouFilterId, "all">];
+  return activeCount <= 0 ? "all" : filter;
 }
 
 export interface TerminalAttentionTarget {
@@ -498,14 +524,32 @@ export function NeedsYouView({
     [sessions],
   );
 
-  const showDecisions = (filter === "all" || filter === "decisions") && decisions.length > 0;
-  const showTakeovers = (filter === "all" || filter === "takeovers") && takeovers.length > 0;
+  const filterCounts = {
+    total: effectiveTotalCount,
+    decisions: decisions.length,
+    approvals: approvals.length,
+    takeovers: takeovers.length,
+    drafts: drafts.length,
+    terminals: terminalAttention.length,
+    nodes: offlineNodes.length,
+    failed: failedJobs.length,
+  };
+  const effectiveFilter = resolveEffectiveNeedsYouFilter(filter, filterCounts);
+
+  useEffect(() => {
+    if (effectiveFilter !== filter) {
+      setFilter("all");
+    }
+  }, [effectiveFilter, filter]);
+
+  const showDecisions = (effectiveFilter === "all" || effectiveFilter === "decisions") && decisions.length > 0;
+  const showTakeovers = (effectiveFilter === "all" || effectiveFilter === "takeovers") && takeovers.length > 0;
   const showTerminalAttention =
-    (filter === "all" || filter === "terminals") && terminalAttention.length > 0;
-  const showApprovals = (filter === "all" || filter === "approvals") && approvals.length > 0;
-  const showDrafts = (filter === "all" || filter === "drafts") && drafts.length > 0;
-  const showNodes = (filter === "all" || filter === "nodes") && offlineNodes.length > 0;
-  const showFailed = (filter === "all" || filter === "failed") && failedJobs.length > 0;
+    (effectiveFilter === "all" || effectiveFilter === "terminals") && terminalAttention.length > 0;
+  const showApprovals = (effectiveFilter === "all" || effectiveFilter === "approvals") && approvals.length > 0;
+  const showDrafts = (effectiveFilter === "all" || effectiveFilter === "drafts") && drafts.length > 0;
+  const showNodes = (effectiveFilter === "all" || effectiveFilter === "nodes") && offlineNodes.length > 0;
+  const showFailed = (effectiveFilter === "all" || effectiveFilter === "failed") && failedJobs.length > 0;
   const filterEmpty =
     !allClear &&
     !showDecisions &&
@@ -609,9 +653,9 @@ export function NeedsYouView({
                       type="button"
                       role="tab"
                       data-testid={`needs-you-filter-${tab.id}`}
-                      aria-selected={filter === tab.id}
+                      aria-selected={effectiveFilter === tab.id}
                       className="nous-segmented-item"
-                      data-active={filter === tab.id}
+                      data-active={effectiveFilter === tab.id}
                       onClick={() => setFilter(tab.id)}
                     >
                       {tab.label}

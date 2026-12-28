@@ -15,14 +15,15 @@ import {
   mergeLiveStepUsageIntoTrace,
   type TokenMetricMode,
 } from "../../lib/rollover-chains.js";
+import { useLiveStepUsageMap } from "../../lib/live-stream-store.js";
 import {
   CHILD_REFRESH_FALLBACK_COOLDOWN_MS,
+  TRACE_REFRESH_THROTTLE_MS,
   extractDelegatedChildIdsFromEvents,
   isAbortError,
   resolveTraceAbortRecovery,
   type InspectorTab,
 } from "./helpers.js";
-import { TRACE_REFRESH_THROTTLE_MS } from "./InspectorCollaborationPanel.js";
 
 export interface UseInspectorCollaborationParams {
   hubUrl: string;
@@ -423,11 +424,6 @@ export function useInspectorCollaboration({
     [hubUrl],
   );
 
-  const liveTrace = useMemo(() => {
-    if (!rawTrace) return null;
-    return mergeLiveStepUsageIntoTrace(rawTrace, liveStepUsageBySession ?? {});
-  }, [rawTrace, liveStepUsageBySession]);
-
   const traceKnownSessionIds = useMemo(() => {
     const ids = new Set<string>();
     if (session?.id) ids.add(session.id);
@@ -441,6 +437,17 @@ export function useInspectorCollaboration({
     }
     return ids;
   }, [session?.id, traceRootId, chainSessionIdList, aggregatedChildSessions, rawTrace]);
+
+  const storeStepUsageBySession = useLiveStepUsageMap(
+    activeTab === "child" && liveStepUsageBySession === undefined,
+    traceKnownSessionIds,
+  );
+  const effectiveLiveStepUsageBySession = liveStepUsageBySession ?? storeStepUsageBySession;
+
+  const liveTrace = useMemo(() => {
+    if (!rawTrace) return null;
+    return mergeLiveStepUsageIntoTrace(rawTrace, effectiveLiveStepUsageBySession);
+  }, [rawTrace, effectiveLiveStepUsageBySession]);
 
   // Cleanup trace request & timer on unmount or leaving child tab (FE-R2-P1-3)
   useEffect(() => {

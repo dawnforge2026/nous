@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LiveStreamRateSnapshot } from "../../lib/stream-rate.js";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { Group, Panel, Separator } from "react-resizable-panels";
@@ -8,8 +8,10 @@ import {
   OPEN_SPLIT_SESSION_EVENT,
   SPLIT_VIEW_MIN_WIDTH_PX,
   readSavedSplitPanelRatio,
+  readSavedSplitSessionId,
   reduceSplitSessionState,
   saveSplitPanelRatio,
+  saveSplitSessionId,
   type SplitFocusPane,
 } from "../../hooks/useCockpitNavigation.js";
 import "../../styles/split-view-v2.css";
@@ -44,18 +46,57 @@ import {
   type LocalProfileSummary,
   type WebBundleStatus,
 } from "../../lib/tauri-bridge.js";
-import { BotHubView, type BotHubSubTab } from "../../views/BotHubView.js";
-import { BrowserTakeoverView } from "../../views/BrowserTakeoverView.js";
+import type { BotHubSubTab } from "../../views/BotHubView.js";
 import { NeedsYouView } from "../../views/NeedsYouView.js";
-import { NodesView } from "../../views/NodesView.js";
-import { ObservatoryView } from "../../views/ObservatoryView.js";
-import { ProjectView } from "../../views/ProjectView.js";
-import { SettingsView } from "../../views/SettingsView.js";
-import { WorkstreamListView, WorkstreamView } from "../../views/WorkstreamView.js";
 import { ConversationStage, type InspectorOpenContext } from "../ConversationStage.js";
 import type { InspectorTab } from "../RightInspector.js";
 import { UpdateBanner } from "../UpdateBanner.js";
 import { SplitSessionPane } from "./SplitSessionPane.js";
+
+const BotHubView = lazy(() =>
+  import("../../views/BotHubView.js").then((m) => ({ default: m.BotHubView })),
+);
+const BrowserTakeoverView = lazy(() =>
+  import("../../views/BrowserTakeoverView.js").then((m) => ({ default: m.BrowserTakeoverView })),
+);
+const NodesView = lazy(() =>
+  import("../../views/NodesView.js").then((m) => ({ default: m.NodesView })),
+);
+const ObservatoryView = lazy(() =>
+  import("../../views/ObservatoryView.js").then((m) => ({ default: m.ObservatoryView })),
+);
+const ProjectView = lazy(() =>
+  import("../../views/ProjectView.js").then((m) => ({ default: m.ProjectView })),
+);
+const SettingsView = lazy(() =>
+  import("../../views/SettingsView.js").then((m) => ({ default: m.SettingsView })),
+);
+const WorkstreamListView = lazy(() =>
+  import("../../views/WorkstreamView.js").then((m) => ({ default: m.WorkstreamListView })),
+);
+const WorkstreamView = lazy(() =>
+  import("../../views/WorkstreamView.js").then((m) => ({ default: m.WorkstreamView })),
+);
+
+function RouteViewSkeleton() {
+  return (
+    <div
+      data-testid="route-lazy-skeleton"
+      style={{
+        height: "100%",
+        padding: "24px 28px",
+        display: "flex",
+        flexDirection: "column",
+        gap: 14,
+        background: "var(--bg-canvas)",
+      }}
+    >
+      <div className="nous-skeleton" style={{ height: 28, width: 220 }} />
+      <div className="nous-skeleton" style={{ height: 112, width: "100%", maxWidth: 880 }} />
+      <div className="nous-skeleton" style={{ height: 180, width: "100%", maxWidth: 880 }} />
+    </div>
+  );
+}
 
 const EMPTY_PENDING_APPROVALS: NonNullable<InboxPayload["pendingApprovals"]> = [];
 const EMPTY_PENDING_TAKEOVERS: NonNullable<InboxPayload["pendingTakeovers"]> = [];
@@ -102,9 +143,10 @@ export interface CenterStageProps {
   activeLogicalLaneKey: string;
   activeRolloverSegments: SessionSummary[] | undefined;
   childSessionsForActive: SessionSummary[];
-  liveTextBySession: Record<string, string>;
-  liveThinkingBySession: Record<string, string>;
-  liveStepUsageBySession: Record<string, LiveStepUsage>;
+  /** Optional live maps for tests; omitted in runtime so `liveStreamStore` isolates 60fps streaming. */
+  liveTextBySession?: Record<string, string>;
+  liveThinkingBySession?: Record<string, string>;
+  liveStepUsageBySession?: Record<string, LiveStepUsage>;
   liveStreamRateBySession?: Record<string, LiveStreamRateSnapshot>;
   liveDurableEventsBySession?: Record<string, DurableEventRecord[]>;
   liveRolloverEvent: LiveRolloverEvent | null;
@@ -132,7 +174,7 @@ export interface CenterStageProps {
   onOpenCreateBot: () => void;
   onOpenCreateWorkstream: (promoteSession?: SessionSummary | null) => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
-  onOpenInspectorFile: (filePath: string) => void;
+  onOpenInspectorFile: (filePath: string, sessionId?: string) => void;
   onOpenSessionWithTrace: (sessionId: string) => void;
   onConsumeLiveRollover: () => void;
   onSeamlessSessionRollover: (
@@ -262,7 +304,9 @@ export function CenterStage({
 
   // Dual-Pane Split Conversation View state (supports both controlled props and self-contained event mode)
   const isSplitControlled = controlledSplitSessionId !== undefined;
-  const [internalSplitSessionId, setInternalSplitSessionId] = useState<string | null>(null);
+  const [internalSplitSessionId, setInternalSplitSessionId] = useState<string | null>(() =>
+    readSavedSplitSessionId(),
+  );
   const [activeSplitPane, setActiveSplitPane] = useState<SplitFocusPane>("primary");
   const [splitRatioPct, setSplitRatioPct] = useState<number>(() => readSavedSplitPanelRatio());
   const [viewportAllowsSplit, setViewportAllowsSplit] = useState<boolean>(() => {
@@ -285,6 +329,7 @@ export function CenterStage({
 
   const applySplitSessionId = useCallback(
     (nextId: string | null) => {
+      saveSplitSessionId(nextId);
       if (isSplitControlled) {
         if (nextId) {
           onOpenSplitSession?.(nextId);
@@ -568,13 +613,33 @@ export function CenterStage({
   }, []);
   const handleStageOpenInspector = useCallback(
     (tab: InspectorTab, ctx?: InspectorOpenContext) =>
-      latestStageHandlersRef.current.onOpenInspector(tab, ctx),
+      latestStageHandlersRef.current.onOpenInspector(tab, {
+        ...ctx,
+        sessionId: ctx?.sessionId ?? primarySessionIdRef.current ?? undefined,
+      }),
     [],
   );
   const handleStageOpenFile = useCallback(
-    (filePath: string) => latestStageHandlersRef.current.onOpenInspectorFile(filePath),
+    (filePath: string) =>
+      latestStageHandlersRef.current.onOpenInspectorFile(
+        filePath,
+        primarySessionIdRef.current ?? undefined,
+      ),
     [],
   );
+  const handleSplitOpenInspector = useCallback(
+    (tab: InspectorTab, ctx?: InspectorOpenContext) =>
+      latestStageHandlersRef.current.onOpenInspector(tab, ctx),
+    [],
+  );
+  const handleSplitOpenFile = useCallback(
+    (filePath: string, sessionId?: string) =>
+      latestStageHandlersRef.current.onOpenInspectorFile(filePath, sessionId),
+    [],
+  );
+  const handleFocusSecondaryPane = useCallback(() => {
+    setActiveSplitPane("secondary");
+  }, []);
   const handleStageConsumeLiveRollover = useCallback(
     () => latestStageHandlersRef.current.onConsumeLiveRollover(),
     [],
@@ -711,68 +776,72 @@ export function CenterStage({
         )}
 
         {route.kind === "workstreams" && (
-          <WorkstreamListView
-            workstreams={workstreams}
-            sessions={sessions}
-            bots={bots}
-            pendingApprovals={inbox?.pendingApprovals}
-            topBarLeftInset={centerTopBarLeftInset}
-            isMacOverlay={isMacOverlay}
-            onOpenWorkstream={(wid) =>
-              onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })
-            }
-            onCreateWorkstream={() => onOpenCreateWorkstream(null)}
-            onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}
-            onRefresh={() => {
-              void onRefreshWorkstreams();
-              void onRefreshSessions();
-              void onRefreshInbox();
-            }}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <WorkstreamListView
+              workstreams={workstreams}
+              sessions={sessions}
+              bots={bots}
+              pendingApprovals={inbox?.pendingApprovals}
+              topBarLeftInset={centerTopBarLeftInset}
+              isMacOverlay={isMacOverlay}
+              onOpenWorkstream={(wid) =>
+                onNavigateAndCloseDrawer({ kind: "workstream", workstreamId: wid })
+              }
+              onCreateWorkstream={() => onOpenCreateWorkstream(null)}
+              onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}
+              onRefresh={() => {
+                void onRefreshWorkstreams();
+                void onRefreshSessions();
+                void onRefreshInbox();
+              }}
+            />
+          </Suspense>
         )}
 
         {route.kind === "workstream" && (
-          <WorkstreamView
-            key={route.workstreamId}
-            hubUrl={hubUrl}
-            workstreamId={route.workstreamId}
-            workstreamSummary={activeWorkstream}
-            bots={bots}
-            nodes={nodes}
-            projects={projects}
-            theme={resolvedTheme}
-            topBarLeftInset={centerTopBarLeftInset}
-            eventTick={eventTick}
-            workstreamEventTick={workstreamEventTick}
-            lastEventWorkstreamId={lastEventWorkstreamId}
-            reconnectTick={reconnectTick}
-            isMacOverlay={isMacOverlay}
-            pendingApprovals={inbox?.pendingApprovals}
-            onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}
-            onBackToList={() => onNavigateAndCloseDrawer({ kind: "workstreams" })}
-            onDirtyChange={onWorkstreamDirtyChange}
-            onOpenSession={(sid: string) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onOpenBot={(bid: string) => {
-              void onNavigateGuarded({ kind: "bot", botId: bid, subTab: "chats" }).then((ok) => {
-                if (ok) setLastBotSubTab("chats");
-              });
-            }}
-            onOpenProject={(pid: string) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
-            onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
-            onDeleted={() => {
-              workstreamDirtyRef.current = false;
-              setRoute({ kind: "workstreams" });
-              void onRefreshWorkstreams();
-              void onRefreshSessions();
-            }}
-            onRefresh={() => {
-              void onRefreshWorkstreams();
-              void onRefreshSessions();
-              void onRefreshProjects();
-            }}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <WorkstreamView
+              key={route.workstreamId}
+              hubUrl={hubUrl}
+              workstreamId={route.workstreamId}
+              workstreamSummary={activeWorkstream}
+              bots={bots}
+              nodes={nodes}
+              projects={projects}
+              theme={resolvedTheme}
+              topBarLeftInset={centerTopBarLeftInset}
+              eventTick={eventTick}
+              workstreamEventTick={workstreamEventTick}
+              lastEventWorkstreamId={lastEventWorkstreamId}
+              reconnectTick={reconnectTick}
+              isMacOverlay={isMacOverlay}
+              pendingApprovals={inbox?.pendingApprovals}
+              onNavigateNeedsYou={() => onNavigateAndCloseDrawer({ kind: "inbox" })}
+              onBackToList={() => onNavigateAndCloseDrawer({ kind: "workstreams" })}
+              onDirtyChange={onWorkstreamDirtyChange}
+              onOpenSession={(sid: string) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenBot={(bid: string) => {
+                void onNavigateGuarded({ kind: "bot", botId: bid, subTab: "chats" }).then((ok) => {
+                  if (ok) setLastBotSubTab("chats");
+                });
+              }}
+              onOpenProject={(pid: string) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
+              onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
+              onDeleted={() => {
+                workstreamDirtyRef.current = false;
+                setRoute({ kind: "workstreams" });
+                void onRefreshWorkstreams();
+                void onRefreshSessions();
+              }}
+              onRefresh={() => {
+                void onRefreshWorkstreams();
+                void onRefreshSessions();
+                void onRefreshProjects();
+              }}
+            />
+          </Suspense>
         )}
 
         {route.kind === "session" && activeSession && (
@@ -819,11 +888,12 @@ export function CenterStage({
                   nodes={nodes}
                   workstreams={workstreams}
                   childSessions={childSessionsForActive}
-                  liveText={liveTextBySession[activeSession.id] ?? ""}
-                  liveThinking={liveThinkingBySession[activeSession.id] ?? ""}
-                  liveDurableEvents={liveDurableEventsBySession?.[activeSession.id]}
-                  liveStepUsage={activeSession ? liveStepUsageBySession[activeSession.id] ?? null : null}
-                  liveStreamRate={activeSession ? (liveStreamRateBySession?.[activeSession.id] ?? null) : null}
+                  isFocusedPane={!isSplitActive || activeSplitPane === "primary"}
+                  liveText={liveTextBySession ? (liveTextBySession[activeSession.id] ?? "") : undefined}
+                  liveThinking={liveThinkingBySession ? (liveThinkingBySession[activeSession.id] ?? "") : undefined}
+                  liveDurableEvents={liveDurableEventsBySession ? liveDurableEventsBySession[activeSession.id] : undefined}
+                  liveStepUsage={liveStepUsageBySession ? (liveStepUsageBySession[activeSession.id] ?? null) : undefined}
+                  liveStreamRate={liveStreamRateBySession ? (liveStreamRateBySession[activeSession.id] ?? null) : undefined}
                   liveRolloverEvent={liveRolloverEvent}
                   onConsumeLiveRollover={handleStageConsumeLiveRollover}
                   eventTick={eventTick}
@@ -888,31 +958,20 @@ export function CenterStage({
                     eventTick={eventTick}
                     lastEventSessionId={lastEventSessionId}
                     reconnectTick={reconnectTick}
-                    onFocusPane={() => setActiveSplitPane("secondary")}
+                    onFocusPane={handleFocusSecondaryPane}
                     onSwapPanes={handleSwapSplitPanes}
                     onPromoteToPrimary={handlePromoteSplitToPrimary}
                     onCloseSplit={handleCloseSplit}
                     onChangeSplitSession={handleChangeSplitSession}
-                    onOpenFile={onOpenInspectorFile}
-                    onOpenBot={(bid: string, subTab?: BotHubSubTab) => {
-                      const targetTab = subTab ?? "chats";
-                      void onNavigateGuarded({ kind: "bot", botId: bid, subTab: targetTab }).then((ok) => {
-                        if (ok) setLastBotSubTab(targetTab);
-                      });
-                    }}
-                    onOpenWorkstream={(wid: string) =>
-                      void onNavigateGuarded({ kind: "workstream", workstreamId: wid }, { highlightTurnIndex: null })
-                    }
-                    onPromoteToWorkstream={(sess: SessionSummary) => onOpenCreateWorkstream(sess)}
-                    onOpenBrowserTakeover={(params) => onNavigateAndCloseDrawer({ kind: "browser", ...params })}
-                    onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
-                    onCreateNewSessionForBot={(bid: string) => void onCreateSessionForBot(bid)}
-                    onRefresh={() => {
-                      void onRefreshSessions();
-                      void onRefreshWorkstreams();
-                      void onRefreshInbox();
-                    }}
-                    onConsumeLiveRollover={onConsumeLiveRollover}
+                    onOpenFile={handleSplitOpenFile}
+                    onOpenBot={handleStageOpenBot}
+                    onOpenWorkstream={handleStageOpenWorkstream}
+                    onPromoteToWorkstream={handleStagePromoteToWorkstream}
+                    onOpenBrowserTakeover={handleStageOpenBrowserTakeover}
+                    onOpenInspector={handleSplitOpenInspector}
+                    onCreateNewSessionForBot={handleStageCreateNewSessionForBot}
+                    onRefresh={handleStageRefresh}
+                    onConsumeLiveRollover={handleStageConsumeLiveRollover}
                   />
                 </Panel>
               </>
@@ -944,42 +1003,44 @@ export function CenterStage({
         )}
 
         {route.kind === "bot" && activeBot && (
-          <BotHubView
-            hubUrl={hubUrl}
-            bot={activeBot}
-            nodes={nodes}
-            projects={projects}
-            allBots={bots}
-            sessions={sessions}
-            cronJobs={cronJobs}
-            theme={resolvedTheme}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            initialTab={route.subTab ?? lastBotSubTab}
-            onSubTabChange={(nextTab: BotHubSubTab) => {
-              setLastBotSubTab(nextTab);
-              setRoute((prev) =>
-                prev.kind === "bot" ? { ...prev, subTab: nextTab } : prev,
-              );
-            }}
-            onKnowledgeDirtyChange={onKnowledgeDirtyChange}
-            onDirtyChange={onKnowledgeDirtyChange}
-            onBotDeleted={() => {
-              knowledgeDirtyRef.current = false;
-              setRoute({ kind: "inbox" });
-              void onRefreshAll();
-            }}
-            onOpenSession={(sid: string) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onCreateSession={onCreateSessionForBot}
-            onRefresh={() => {
-              void onRefreshBots();
-              void onRefreshSessions();
-              void onRefreshWorkstreams();
-              void onRefreshObservatory();
-            }}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <BotHubView
+              hubUrl={hubUrl}
+              bot={activeBot}
+              nodes={nodes}
+              projects={projects}
+              allBots={bots}
+              sessions={sessions}
+              cronJobs={cronJobs}
+              theme={resolvedTheme}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              initialTab={route.subTab ?? lastBotSubTab}
+              onSubTabChange={(nextTab: BotHubSubTab) => {
+                setLastBotSubTab(nextTab);
+                setRoute((prev) =>
+                  prev.kind === "bot" ? { ...prev, subTab: nextTab } : prev,
+                );
+              }}
+              onKnowledgeDirtyChange={onKnowledgeDirtyChange}
+              onDirtyChange={onKnowledgeDirtyChange}
+              onBotDeleted={() => {
+                knowledgeDirtyRef.current = false;
+                setRoute({ kind: "inbox" });
+                void onRefreshAll();
+              }}
+              onOpenSession={(sid: string) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onCreateSession={onCreateSessionForBot}
+              onRefresh={() => {
+                void onRefreshBots();
+                void onRefreshSessions();
+                void onRefreshWorkstreams();
+                void onRefreshObservatory();
+              }}
+            />
+          </Suspense>
         )}
 
         {route.kind === "bot" && !activeBot && (
@@ -1006,30 +1067,32 @@ export function CenterStage({
         )}
 
         {route.kind === "project" && activeProject && (
-          <ProjectView
-            key={activeProject.id}
-            hubUrl={hubUrl}
-            theme={resolvedTheme}
-            project={activeProject}
-            nodes={nodes}
-            bots={bots}
-            sessions={sessions}
-            workstreams={workstreams}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            onOpenSession={(sid: string) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
-            onProjectDeleted={() => {
-              setRoute({ kind: "inbox" });
-              void onRefreshProjects();
-            }}
-            onRefresh={() => {
-              void onRefreshProjects();
-              void onRefreshSessions();
-            }}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <ProjectView
+              key={activeProject.id}
+              hubUrl={hubUrl}
+              theme={resolvedTheme}
+              project={activeProject}
+              nodes={nodes}
+              bots={bots}
+              sessions={sessions}
+              workstreams={workstreams}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onOpenSession={(sid: string) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenInspector={(tab: InspectorTab, ctx?: InspectorOpenContext) => onOpenInspector(tab, ctx)}
+              onProjectDeleted={() => {
+                setRoute({ kind: "inbox" });
+                void onRefreshProjects();
+              }}
+              onRefresh={() => {
+                void onRefreshProjects();
+                void onRefreshSessions();
+              }}
+            />
+          </Suspense>
         )}
 
         {route.kind === "project" && !activeProject && (
@@ -1056,97 +1119,105 @@ export function CenterStage({
         )}
 
         {route.kind === "nodes" && (
-          <NodesView
-            hubUrl={hubUrl}
-            nodes={nodes}
-            projects={projects}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
-            onRefreshNodes={onRefreshNodes}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <NodesView
+              hubUrl={hubUrl}
+              nodes={nodes}
+              projects={projects}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
+              onRefreshNodes={onRefreshNodes}
+            />
+          </Suspense>
         )}
 
         {route.kind === "browser" && (
-          <BrowserTakeoverView
-            hubUrl={hubUrl}
-            nodes={nodes}
-            bots={bots}
-            sessions={sessions}
-            pendingTakeovers={inbox?.pendingTakeovers ?? []}
-            routeParams={{
-              nodeId: route.nodeId,
-              profileId: route.profileId,
-              leaseId: route.leaseId,
-              takeoverId: route.takeoverId,
-              mode: route.mode,
-            }}
-            takeoverEventTick={takeoverEventTick}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            onUpdateRoute={(nextParams) =>
-              setRoute((prev) => {
-                if (prev.kind !== "browser") return prev;
-                const next: MainRoute = { kind: "browser", ...nextParams };
-                return routesEqual(prev, next) ? prev : next;
-              })
-            }
-            onOpenSession={(sid) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onRefreshInbox={() => void onRefreshInbox()}
-            onRefreshNodes={onRefreshNodes}
-            onRefreshSessions={() => void onRefreshSessions()}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <BrowserTakeoverView
+              hubUrl={hubUrl}
+              nodes={nodes}
+              bots={bots}
+              sessions={sessions}
+              pendingTakeovers={inbox?.pendingTakeovers ?? []}
+              routeParams={{
+                nodeId: route.nodeId,
+                profileId: route.profileId,
+                leaseId: route.leaseId,
+                takeoverId: route.takeoverId,
+                mode: route.mode,
+              }}
+              takeoverEventTick={takeoverEventTick}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onUpdateRoute={(nextParams) =>
+                setRoute((prev) => {
+                  if (prev.kind !== "browser") return prev;
+                  const next: MainRoute = { kind: "browser", ...nextParams };
+                  return routesEqual(prev, next) ? prev : next;
+                })
+              }
+              onOpenSession={(sid) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onRefreshInbox={() => void onRefreshInbox()}
+              onRefreshNodes={onRefreshNodes}
+              onRefreshSessions={() => void onRefreshSessions()}
+            />
+          </Suspense>
         )}
 
         {route.kind === "observatory" && (
-          <ObservatoryView
-            hubUrl={hubUrl}
-            overview={overview}
-            drafts={drafts}
-            cronJobs={cronJobs}
-            bots={bots}
-            sessions={sessions}
-            theme={resolvedTheme}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            onOpenSession={(sid) =>
-              void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
-            }
-            onOpenSessionWithTrace={onOpenSessionWithTrace}
-            onRefresh={() => {
-              void onRefreshObservatory();
-              void onRefreshInbox();
-            }}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <ObservatoryView
+              hubUrl={hubUrl}
+              overview={overview}
+              drafts={drafts}
+              cronJobs={cronJobs}
+              bots={bots}
+              sessions={sessions}
+              theme={resolvedTheme}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onOpenSession={(sid) =>
+                void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
+              }
+              onOpenSessionWithTrace={onOpenSessionWithTrace}
+              onRefresh={() => {
+                void onRefreshObservatory();
+                void onRefreshInbox();
+              }}
+            />
+          </Suspense>
         )}
 
         {route.kind === "settings" && (
-          <SettingsView
-            hubUrl={hubUrl}
-            activeProfile={activeProfile}
-            themePreference={themePref}
-            resolvedTheme={resolvedTheme}
-            isDesktop={isTauriDesktop()}
-            isMacOverlay={isMacOverlay}
-            topBarLeftInset={centerTopBarLeftInset}
-            localProfiles={localProfiles}
-            savedHubs={savedHubs}
-            nodes={nodes}
-            onRefreshNodes={onRefreshNodes}
-            onChangeThemePreference={onChangeThemePreference}
-            onUpdateHubUrl={onUpdateHubUrl}
-            onConnectLocalProfile={onConnectLocalProfile}
-            onConnectSavedHub={onConnectSavedHub}
-            onSaveHubBookmark={(name, url) => onSetSavedHubs(saveSavedHub({ name, hubUrl: url }))}
-            onRemoveHubBookmark={(id) => onSetSavedHubs(removeSavedHub(id))}
-            onDisconnect={onDisconnect}
-            onCheckUpdates={onCheckUpdates}
-            onKnowledgeDirtyChange={onKnowledgeDirtyChange}
-            webBundleStatus={webBundleStatus}
-            onWebBundleStatusChange={onWebBundleStatusChange}
-          />
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <SettingsView
+              hubUrl={hubUrl}
+              activeProfile={activeProfile}
+              themePreference={themePref}
+              resolvedTheme={resolvedTheme}
+              isDesktop={isTauriDesktop()}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              localProfiles={localProfiles}
+              savedHubs={savedHubs}
+              nodes={nodes}
+              onRefreshNodes={onRefreshNodes}
+              onChangeThemePreference={onChangeThemePreference}
+              onUpdateHubUrl={onUpdateHubUrl}
+              onConnectLocalProfile={onConnectLocalProfile}
+              onConnectSavedHub={onConnectSavedHub}
+              onSaveHubBookmark={(name, url) => onSetSavedHubs(saveSavedHub({ name, hubUrl: url }))}
+              onRemoveHubBookmark={(id) => onSetSavedHubs(removeSavedHub(id))}
+              onDisconnect={onDisconnect}
+              onCheckUpdates={onCheckUpdates}
+              onKnowledgeDirtyChange={onKnowledgeDirtyChange}
+              webBundleStatus={webBundleStatus}
+              onWebBundleStatusChange={onWebBundleStatusChange}
+            />
+          </Suspense>
         )}
       </div>
     </main>

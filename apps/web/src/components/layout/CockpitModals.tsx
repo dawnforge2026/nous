@@ -1,4 +1,4 @@
-import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
+import { memo, useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { toast } from "sonner";
 import {
   bindSessionToWorkstream,
@@ -12,6 +12,7 @@ import {
   type WorkstreamSummary,
 } from "../../lib/api.js";
 import type { MainRoute, SidebarSection } from "../../lib/app-routing.js";
+import { dispatchOpenSplitSession } from "../../hooks/useCockpitNavigation.js";
 import { inferIsLocalNode, setActiveLinkContext } from "../../lib/link-policy.js";
 import {
   getDesktopRuntimeInfo,
@@ -62,7 +63,7 @@ export interface CockpitModalsProps {
   onRefreshWorkstreams: () => Promise<void>;
 }
 
-export function CockpitModals({
+function CockpitModalsInner({
   hubUrl,
   resolvedTheme,
   route,
@@ -152,6 +153,13 @@ export function CockpitModals({
             { highlightTurnIndex: typeof turnIndex === "number" ? turnIndex : null },
           )
         }
+        onOpenSessionInSplit={(sid) => {
+          if (route.kind === "session" && route.sessionId !== sid) {
+            dispatchOpenSplitSession(sid);
+          } else {
+            void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null });
+          }
+        }}
         onSelectBot={(bid) =>
           onNavigateAndCloseDrawer({
             kind: "bot",
@@ -242,3 +250,5 @@ export function CockpitModals({
     </>
   );
 }
+
+export const CockpitModals = memo(CockpitModalsInner);

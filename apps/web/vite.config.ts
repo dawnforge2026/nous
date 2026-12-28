@@ -2,6 +2,31 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
+function resolveManualChunk(id: string): string | undefined {
+  if (!id.includes("node_modules")) return undefined;
+  const normalized = id.replace(/\\/g, "/");
+  if (/\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:react|react-dom|scheduler)\//.test(normalized)) {
+    return "vendor-react";
+  }
+  if (/\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:@radix-ui\/|cmdk\/|sonner\/)/.test(normalized)) {
+    return "vendor-radix";
+  }
+  if (/\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:@uiw\/react-codemirror|@codemirror\/|@lezer\/|codemirror\/)/.test(normalized)) {
+    return "vendor-codemirror";
+  }
+  if (/\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?@git-diff-view\//.test(normalized)) {
+    return "vendor-diff";
+  }
+  if (
+    /\/node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?(?:react-markdown|remark-|rehype-|highlight\.js|lowlight|unified|mdast-|hast-|micromark|unist-|vfile|property-information|comma-separated-tokens|space-separated-tokens|devlop|decode-named-character-reference|character-entities)/.test(
+      normalized,
+    )
+  ) {
+    return "vendor-markdown";
+  }
+  return undefined;
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
@@ -19,5 +44,10 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: resolveManualChunk,
+      },
+    },
   },
 });

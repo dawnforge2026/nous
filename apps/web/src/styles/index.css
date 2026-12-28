@@ -2294,6 +2294,11 @@ a:focus-visible,
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
+  border-radius: var(--radius-sm);
+}
+.nous-obs-daily-col:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
 }
 .nous-obs-daily-stack {
   width: 100%;

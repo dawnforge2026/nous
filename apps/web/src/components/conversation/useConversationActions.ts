@@ -85,6 +85,31 @@ import {
   type PendingAttachment,
 } from "./helpers.js";
 
+export const INSERT_COMPOSER_QUOTE_EVENT = "nous:insert-composer-quote";
+
+export interface InsertComposerQuoteDetail {
+  text: string;
+  sessionId?: string | null;
+}
+
+export function dispatchInsertComposerQuote(text: string, sessionId?: string | null): void {
+  const clean = text.trim();
+  if (!clean || typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<InsertComposerQuoteDetail>(INSERT_COMPOSER_QUOTE_EVENT, {
+      detail: { text: clean, sessionId: sessionId ?? null },
+    }),
+  );
+}
+
+/**
+ * Pure guard for native Tauri drag-hover / file-drop scoping in Split View.
+ * Only the focused pane may show the native drop overlay or attach dropped files.
+ */
+export function shouldHandleNativeDropForPane(isFocusedPane: boolean): boolean {
+  return Boolean(isFocusedPane);
+}
+
 export interface UseConversationActionsParams {
   hubUrl: string;
   session: SessionSummary;
@@ -92,6 +117,7 @@ export interface UseConversationActionsParams {
   node: NodeSummary | null;
   bots: BotSummary[];
   effectiveCwd: string;
+  isFocusedPane?: boolean;
   isRunning: boolean;
   turns: ConversationTurn[];
   activeStreamSessionId: string;
@@ -126,6 +152,7 @@ export function useConversationActions({
   node,
   bots,
   effectiveCwd,
+  isFocusedPane = true,
   isRunning,
   turns,
   activeStreamSessionId,
@@ -154,6 +181,8 @@ export function useConversationActions({
   );
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
+  const isFocusedPaneRef = useRef(isFocusedPane);
+  isFocusedPaneRef.current = isFocusedPane;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const activeBlobUrlsRef = useRef<Set<string>>(new Set());
@@ -533,12 +562,46 @@ export function useConversationActions({
     bot?.permissionPolicy,
   ]);
 
-  // Native Tauri drag-hover overlay + smart cross-node/image/video upload with optimistic progress & abort (P0-05)
+  // Listen for Inspector File Preview `@path#Lstart-Lend` quote insertions scoped to active/focused pane
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onInsertQuote = (evt: Event) => {
+      const detail = (evt as CustomEvent<InsertComposerQuoteDetail>).detail;
+      const quote = detail?.text?.trim();
+      if (!quote) return;
+      const targetSid = detail?.sessionId?.trim() || null;
+      const matchesPane = targetSid
+        ? activeStreamSessionIdRef.current === targetSid
+        : isFocusedPaneRef.current;
+      if (!matchesPane) return;
+      const prev = promptRef.current;
+      const next = prev.trim().length > 0 ? `${prev.replace(/[ \t]+$/, "")} ${quote} ` : `${quote} `;
+      setPromptProgrammatically(next);
+      focusComposerEnd();
+    };
+    window.addEventListener(INSERT_COMPOSER_QUOTE_EVENT, onInsertQuote);
+    return () => window.removeEventListener(INSERT_COMPOSER_QUOTE_EVENT, onInsertQuote);
+  }, [activeStreamSessionIdRef, setPromptProgrammatically, focusComposerEnd]);
+
+  // Native Tauri drag-hover overlay + smart cross-node/image/video upload with optimistic progress & abort (P0-05)
+  // Strictly scoped to the focused pane in Split View so a native file drop NEVER double-attaches into both panes!
+  useEffect(() => {
+    if (!shouldHandleNativeDropForPane(isFocusedPane)) {
+      setDragHoverActive(false);
+      return;
+    }
     const unsubHover = subscribeNativeDragHover((active) => {
+      if (!shouldHandleNativeDropForPane(isFocusedPaneRef.current)) {
+        setDragHoverActive(false);
+        return;
+      }
       setDragHoverActive(active);
     });
     const unsubDrop = subscribeNativeFileDrop((paths) => {
+      if (!shouldHandleNativeDropForPane(isFocusedPaneRef.current)) {
+        setDragHoverActive(false);
+        return;
+      }
       setDragHoverActive(false);
       void (async () => {
         const targetSessionId = activeStreamSessionIdRef.current;
@@ -759,7 +822,7 @@ export function useConversationActions({
       unsubHover();
       unsubDrop();
     };
-  }, [hubUrl, activeStreamSessionId, node?.platform, activeStreamSessionIdRef]);
+  }, [hubUrl, activeStreamSessionId, node?.platform, activeStreamSessionIdRef, isFocusedPane]);
 
   const modelGroups = useMemo(() => {
     const primary: Array<{ id: string; label: string; contextWindowTokens?: number }> = [];

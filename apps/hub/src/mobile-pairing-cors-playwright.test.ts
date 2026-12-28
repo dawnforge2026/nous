@@ -158,7 +158,13 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
       res.end(bytes);
     });
     await new Promise<void>((resolveListen) => webServer.listen(0, "127.0.0.1", () => resolveListen()));
-    cleanupCallbacks.push(() => new Promise<void>((r) => webServer.close(() => r())));
+    cleanupCallbacks.push(
+      () =>
+        new Promise<void>((r) => {
+          webServer.close(() => r());
+          webServer.closeAllConnections?.();
+        }),
+    );
     const webPort = (webServer.address() as AddressInfo).port;
     const crossOriginWebUrl = `http://localhost:${webPort}`;
 
@@ -179,6 +185,7 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
     cleanupCallbacks.push(() => hub.stop());
 
     const context = await browser.newContext();
+    cleanupCallbacks.push(() => context.close());
     const page = await context.newPage();
 
     // Seed cross-origin Hub URL & Bearer token BEFORE loading the SPA
@@ -220,10 +227,12 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
     expect(pathD!.length).toBeGreaterThan(50);
 
     const countdownText = await page.getByTestId("mobile-pairing-countdown").textContent();
-    expect(countdownText).toMatch(/Expires in \d+s/);
+    expect(countdownText).toMatch(/(?:有效期剩余\s*\d+s|剩余\s*\d+\s*秒|\d+s|Expires in \d+s)/);
 
-    const modeBadgeText = await page.getByTestId("mobile-pairing-mode-badge").textContent();
-    expect(modeBadgeText?.trim()).toBe("Direct Only");
+    const modeBadge = page.getByTestId("mobile-pairing-mode-badge");
+    const modeBadgeText = await modeBadge.textContent();
+    expect(modeBadgeText?.trim()).toMatch(/^(?:仅局域网直连|Direct Only)$/);
+    expect(await modeBadge.getAttribute("data-mode")).toBe("direct");
 
     const pairingUri = await page.getByTestId("mobile-pairing-uri-input").inputValue();
     expect(pairingUri.startsWith("nous://pair?v=1&data=")).toBe(true);
@@ -255,17 +264,25 @@ describe("@nous/hub + @nous/web: Cross-Origin CORS & Chromium Playwright Mobile 
     expect(pairRes.status).toBe(201);
     const { device } = (await pairRes.json()) as { device: { deviceId: string } };
 
-    // Refresh paired devices list in Settings UI -> verify new device row appears
-    await panel.getByRole("button", { name: "Refresh" }).click();
+    // Verify 2s QR pairing poll auto-closes the QR modal and surfaces the newly paired device row!
+    await modal.waitFor({ state: "hidden", timeout: 8_000 });
     const row = page.getByTestId(`mobile-device-row-${device.deviceId}`);
     await row.waitFor({ state: "visible", timeout: 10_000 });
+
+    // Also verify manual Refresh button works cleanly via stable data-testid
+    await page.getByTestId("refresh-mobile-devices-btn").click();
+    await row.waitFor({ state: "visible", timeout: 10_000 });
     expect(await row.textContent()).toContain("Playwright iPhone");
-    expect(await row.textContent()).toContain("active");
+
+    const statusBadge = page.getByTestId(`mobile-device-status-${device.deviceId}`);
+    expect(await statusBadge.getAttribute("data-status")).toBe("active");
+    expect((await statusBadge.textContent())?.trim()).toMatch(/^(?:活跃|active)$/);
 
     // Click Revoke -> confirm dialog -> verify device status transitions to "revoked"
     await page.getByTestId(`revoke-device-btn-${device.deviceId}`).click();
-    await page.getByRole("button", { name: "Revoke Device" }).click();
-    await row.getByText("revoked", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
+    await page.getByTestId("confirm-dialog-confirm-btn").click();
+    await row.locator('[data-status="revoked"]').waitFor({ state: "visible", timeout: 10_000 });
+    expect((await statusBadge.textContent())?.trim()).toMatch(/^(?:已吊销|revoked)$/);
 
     expect(hub.orchestrator.getClientDevice(device.deviceId)?.status).toBe("revoked");
     expect(consoleErrors).toEqual([]);
