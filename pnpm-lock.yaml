@@ -259,6 +259,9 @@ importers:
       '@nous/knowledge':
         specifier: workspace:*
         version: link:../../packages/knowledge
+      '@nous/node-runtimes':
+        specifier: workspace:*
+        version: link:../../packages/node-runtimes
       '@nous/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol

@@ -152,5 +152,59 @@ describe("NodeAgent <-> Hub E2E: CLI versions, safe update & provider quota RPCs
     const claudeReading = quota.readings.find((r) => r.provider === "claude");
     expect(claudeReading?.status).toBe("passive_waiting");
     expect(claudeReading?.source).toBe("passive_session");
+
+    // Node-scoped custom command provider over live Hub <-> NodeAgent WS RPC
+    const putCustomRes = await fetch(`${hub.baseUrl}/api/v1/cli-quota/custom-providers`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        id: "node-script-pool",
+        displayName: "Node Script Credit Pool",
+        enabled: true,
+        scope: "node",
+        nodeId: "node-e2e-cli",
+        kind: "command",
+        command: process.execPath,
+        args: [
+          "-e",
+          `console.log(JSON.stringify({ planType: "Node Pool", currency: "USD", windows: [{ label: "Credits", remainingAmount: 120.5, limitAmount: 200 }], extraUsage: { available: true, balance: 10, limit: 50, currency: "USD" } }))`,
+        ],
+      }),
+    });
+    expect(putCustomRes.status).toBe(200);
+
+    const testCustomRes = await fetch(
+      `${hub.baseUrl}/api/v1/cli-quota/custom-providers/node-script-pool/test`,
+      { method: "POST", headers },
+    );
+    expect(testCustomRes.status).toBe(200);
+    const testCustomJson = (await testCustomRes.json()) as {
+      ok: boolean;
+      reading: {
+        provider: string;
+        scope: string;
+        source: string;
+        status: string;
+        windows: Array<{ remainingAmount: number; limitAmount: number; unit: string }>;
+        extraUsage: { balance: number; limit: number; currency: string };
+      };
+    };
+    expect(testCustomJson.ok).toBe(true);
+    expect(testCustomJson.reading).toMatchObject({
+      provider: "node-script-pool",
+      scope: "node",
+      source: "custom_command",
+      status: "ok",
+    });
+    expect(testCustomJson.reading.windows[0]).toMatchObject({
+      remainingAmount: 120.5,
+      limitAmount: 200,
+      unit: "USD",
+    });
+    expect(testCustomJson.reading.extraUsage).toMatchObject({
+      balance: 10,
+      limit: 50,
+      currency: "USD",
+    });
   });
 });

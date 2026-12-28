@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   CliUpdateResultSchema,
+  CustomQuotaProviderConfigSchema,
+  CustomQuotaProviderViewSchema,
   FleetCliVersionsResponseSchema,
+  HUB_QUOTA_NODE_ID,
   NodeCliUpdateParamsSchema,
   NodeCliVersionsParamsSchema,
   NodeProviderQuotaParamsSchema,
+  NousV1QuotaPayloadSchema,
   ProviderQuotaPolicySchema,
   ProviderQuotaResponseSchema,
+  QuotaDataSourceSchema,
   RpcMethodSchemas,
 } from "./index.js";
 
@@ -123,5 +128,168 @@ describe("cli-quota protocol schemas", () => {
     expect(res.policy.claudeOAuthManualCheckEnabled).toBe(false);
     expect(res.readings[0]?.buckets[0]?.remainingPercent).toBe(82.5);
     expect(res.nodeStatuses[0]?.status).toBe("unsupported_by_node");
+  });
+
+  it("validates CustomQuotaProviderConfigSchema for http_json (nous_v1 & mapped) and command adapters", () => {
+    expect(HUB_QUOTA_NODE_ID).toBe("hub");
+    expect(QuotaDataSourceSchema.parse("custom_api")).toBe("custom_api");
+    expect(QuotaDataSourceSchema.parse("custom_command")).toBe("custom_command");
+
+    const httpNousV1 = CustomQuotaProviderConfigSchema.parse({
+      id: "gateway-pool",
+      displayName: "API Gateway Pool",
+      kind: "http_json",
+      url: "https://gateway.example.com/v1/quota",
+      auth: { type: "bearer_file", tokenFilePath: "/etc/nous/gateway.token" },
+      responseFormat: "nous_v1",
+    });
+    expect(httpNousV1.scope).toBe("hub");
+    expect(httpNousV1.enabled).toBe(true);
+    expect(httpNousV1.kind).toBe("http_json");
+    if (httpNousV1.kind === "http_json") {
+      expect(httpNousV1.method).toBe("GET");
+    }
+    expect(httpNousV1.timeoutMs).toBe(15_000);
+
+    const httpMapped = CustomQuotaProviderConfigSchema.parse({
+      id: "credit-pool",
+      displayName: "Prepaid Credit Pool",
+      scope: "node",
+      nodeId: "node-1",
+      kind: "http_json",
+      url: "https://router.example.com/api/v1/credits",
+      auth: {
+        type: "header_file",
+        headerName: "X-API-Key",
+        tokenFilePath: "/home/dev/.secrets/router-key",
+      },
+      responseFormat: "mapped",
+      fieldMap: {
+        usedAmount: "data.total_usage",
+        limitAmount: "data.total_credits",
+        defaultCurrency: "USD",
+      },
+    });
+    expect(httpMapped.scope).toBe("node");
+    expect(httpMapped.nodeId).toBe("node-1");
+
+    const cmdCfg = CustomQuotaProviderConfigSchema.parse({
+      id: "local-quota-script",
+      displayName: "Local Quota CLI",
+      kind: "command",
+      command: "/usr/local/bin/quota-check",
+      args: ["--json"],
+    });
+    expect(cmdCfg.kind).toBe("command");
+    if (cmdCfg.kind === "command") {
+      expect(cmdCfg.args).toEqual(["--json"]);
+    }
+
+    // Rejects non-http(s) URLs
+    expect(() =>
+      CustomQuotaProviderConfigSchema.parse({
+        id: "bad-proto",
+        displayName: "Bad Proto",
+        kind: "http_json",
+        url: "file:///etc/passwd",
+      }),
+    ).toThrow();
+
+    // Rejects reserved built-in provider IDs
+    expect(() =>
+      CustomQuotaProviderConfigSchema.parse({
+        id: "claude",
+        displayName: "Fake Claude",
+        kind: "http_json",
+        url: "https://example.com/quota",
+      }),
+    ).toThrow();
+
+    // Rejects scope=node without nodeId
+    expect(() =>
+      CustomQuotaProviderConfigSchema.parse({
+        id: "missing-node",
+        displayName: "Missing Node",
+        scope: "node",
+        kind: "command",
+        command: "quota-cli",
+      }),
+    ).toThrow();
+
+    // Rejects responseFormat=mapped without fieldMap
+    expect(() =>
+      CustomQuotaProviderConfigSchema.parse({
+        id: "missing-map",
+        displayName: "Missing Map",
+        kind: "http_json",
+        url: "https://example.com/quota",
+        responseFormat: "mapped",
+      }),
+    ).toThrow();
+
+    // Rejects bearer_file without tokenFilePath and header_file without headerName
+    expect(() =>
+      CustomQuotaProviderConfigSchema.parse({
+        id: "missing-token-file",
+        displayName: "Missing Token File",
+        kind: "http_json",
+        url: "https://example.com/quota",
+        auth: { type: "bearer_file" },
+      }),
+    ).toThrow();
+    expect(() =>
+      CustomQuotaProviderConfigSchema.parse({
+        id: "missing-header-name",
+        displayName: "Missing Header Name",
+        kind: "http_json",
+        url: "https://example.com/quota",
+        auth: { type: "header_file", tokenFilePath: "/tmp/key" },
+      }),
+    ).toThrow();
+
+    // Validates NousV1QuotaPayloadSchema and redacted CustomQuotaProviderViewSchema
+    const payload = NousV1QuotaPayloadSchema.parse({
+      planType: "Prepaid Pool",
+      currency: "USD",
+      windows: [
+        {
+          label: "Monthly Pool",
+          remainingAmount: 483.78,
+          limitAmount: 483.87,
+          unit: "USD",
+        },
+      ],
+      extraUsage: {
+        available: true,
+        balance: 50,
+        limit: 100,
+        currency: "USD",
+      },
+    });
+    expect(payload.windows[0]?.remainingAmount).toBe(483.78);
+
+    const view = CustomQuotaProviderViewSchema.parse({
+      id: "gateway-pool",
+      displayName: "API Gateway Pool",
+      enabled: true,
+      scope: "hub",
+      kind: "http_json",
+      url: "https://gateway.example.com/v1/quota",
+      method: "GET",
+      headers: { Authorization: "[REDACTED]", "X-Tenant": "team-a" },
+      redactedHeaderNames: ["Authorization"],
+      auth: {
+        type: "bearer_file",
+        hasTokenFile: true,
+        tokenFilePathMasked: ".../gateway.token",
+      },
+      timeoutMs: 15_000,
+      responseFormat: "nous_v1",
+    });
+    expect(view.kind).toBe("http_json");
+    if (view.kind === "http_json") {
+      expect(view.auth?.hasTokenFile).toBe(true);
+      expect(view.headers?.Authorization).toBe("[REDACTED]");
+    }
   });
 });
