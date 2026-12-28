@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -262,5 +262,150 @@ await acp
     expect(afterCompact.lastTurnContextTokens).toBe(25_000);
     expect(afterCompact.peakContextTokens).toBe(170_000);
     expect(hub.orchestrator.assessRollover(sess.id).level).toBe("ok");
+  });
+
+  it("populates Hub native capabilities on cold startup via zero-token NodeAgent background probe without sending any Turn 1 prompt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-e2e-startup-probe-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const req = createRequire(import.meta.url);
+    const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+    const statsFile = join(dir, "startup-probe-stats.json");
+    const agentScript = join(dir, "startup-probe-agent.mjs");
+
+    writeFileSync(
+      agentScript,
+      `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { writeFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+
+const statsFile = ${JSON.stringify(statsFile)};
+const stats = { newCalls: 0, promptCalls: 0 };
+const save = () => writeFileSync(statsFile, JSON.stringify(stats), "utf-8");
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+await acp
+  .agent({ name: "startup-probe-agent", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: { sessionCapabilities: { close: {} } },
+    agentInfo: { name: "startup-probe-agent", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async (ctx) => {
+    stats.newCalls += 1;
+    save();
+    setImmediate(() => {
+      void ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: "startup_probe_sess_1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [
+            { name: "compact", description: "Compact context" },
+            { name: "review-branch", description: "Review branch", input: { hint: "branch name" } },
+            { name: "$repo-audit", description: "Repo audit skill" },
+          ],
+        },
+      });
+    });
+    return {
+      sessionId: "startup_probe_sess_1",
+      modes: {
+        currentModeId: "default",
+        availableModes: [
+          { id: "default", name: "Default" },
+          { id: "plan", name: "Plan" },
+        ],
+      },
+    };
+  })
+  .onRequest(acp.methods.agent.session.close, async () => ({}))
+  .onRequest(acp.methods.agent.session.prompt, async () => {
+    stats.promptCalls += 1;
+    save();
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "probe-e2e-token",
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const node = new NodeAgent({
+      nodeId: "node-startup-probe",
+      hubWsUrl: hub.wsNodeUrl,
+      keyDir: join(dir, "keys"),
+      allowedRoots: [dir],
+      providers: [
+        {
+          id: "codex-acp",
+          command: process.execPath,
+          args: [agentScript],
+          initializeTimeoutMs: 10_000,
+        },
+      ],
+    });
+    await node.start(10_000);
+    cleanups.push(async () => {
+      await node.stop();
+    });
+
+    const bot = hub.orchestrator.createBot({
+      name: "codex-cold",
+      defaultNodeId: "node-startup-probe",
+      defaultProvider: "codex-acp",
+      defaultModel: "gpt-5.4",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const sess = hub.orchestrator.createSession({ botId: bot.id });
+
+    // Poll until background zero-token probe populates source === "live" (NO Turn 1 sent!)
+    const headers = { authorization: "Bearer probe-e2e-token" };
+    let liveSnap: ProviderNativeCapabilitiesSnapshot | null = null;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const res = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/native-capabilities`, {
+        headers,
+      });
+      const body = (await res.json()) as ProviderNativeCapabilitiesSnapshot;
+      if (body.source === "live" && body.availableCommands.some((c) => c.name === "$repo-audit")) {
+        liveSnap = body;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    expect(liveSnap).not.toBeNull();
+    expect(liveSnap!.source).toBe("live");
+    expect(liveSnap!.supportsCompact).toBe(true);
+    expect(liveSnap!.availableCommands.map((c) => c.name)).toEqual([
+      "compact",
+      "review-branch",
+      "$repo-audit",
+    ]);
+
+    const stats = JSON.parse(readFileSync(statsFile, "utf-8")) as {
+      newCalls: number;
+      promptCalls: number;
+    };
+    expect(stats.newCalls).toBe(1);
+    expect(stats.promptCalls).toBe(0);
   });
 });

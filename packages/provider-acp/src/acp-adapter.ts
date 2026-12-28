@@ -2851,6 +2851,7 @@ export class AcpProviderAdapter {
     string,
     { entry: WarmProcessEntry; sessionId: string; turn: ActiveTurnContext }
   >();
+  private readonly activeProbes = new Set<AbortController>();
   private nativeMetaListener?: (info: {
     provider: string;
     nativeSessionRef: string;
@@ -2910,6 +2911,287 @@ export class AcpProviderAdapter {
     const entry = this.findWarmEntryForSession(nativeSessionRef);
     if (!entry) return null;
     return this.buildSessionNativeSnapshot(entry, nativeSessionRef);
+  }
+
+  /**
+   * Zero-token, non-destructive read-only background probe that runs `initialize` + `session/new`
+   * (with `mcpServers: []` and NEVER sends `session/prompt`) in an isolated ephemeral ACP subprocess
+   * to capture `availableCommands`, `availableModes`, `currentModeId`, and `extraConfigOptions`.
+   *
+   * On any error, timeout, auth failure, or abort, returns `null` without poisoning the warm pool
+   * or leaking child processes.
+   */
+  public async probeNativeCapabilities(opts?: {
+    cwd?: string;
+    waitForCommandsMs?: number;
+    signal?: AbortSignal;
+  }): Promise<ProviderNativeCapabilitiesSnapshot | null> {
+    if (opts?.signal?.aborted) return null;
+
+    const probeCwd = resolve(opts?.cwd ?? process.cwd());
+    const waitForCommandsMs = Math.max(
+      0,
+      Math.min(10_000, Math.trunc(opts?.waitForCommandsMs ?? 1_500)),
+    );
+    const probeAc = new AbortController();
+    this.activeProbes.add(probeAc);
+
+    const onExternalAbort = () => probeAc.abort();
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        this.activeProbes.delete(probeAc);
+        return null;
+      }
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const spawnArgs = resolveEffectiveSpawnArgs(this.config, "L0", "strict_ask", undefined, {
+      ignoreMissingReadDirs: true,
+    });
+    const cleanEnv = sanitizeAgentEnv(process.env, {
+      allowlistKeys: this.config.allowlistEnvKeys,
+      extraEnv: { NO_BROWSER: "1", ...this.config.extraEnv },
+    });
+
+    let child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
+    let conn: acp.ClientConnection | null = null;
+    let childClosed: Promise<void> = Promise.resolve();
+
+    try {
+      child = spawn(this.config.command, spawnArgs, {
+        cwd: probeCwd,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+        env: cleanEnv,
+      });
+
+      let spawnError: Error | null = null;
+      let rejectOnSpawnError: ((err: Error) => void) | undefined;
+      const spawnErrorPromise = new Promise<never>((_, reject) => {
+        rejectOnSpawnError = reject;
+      });
+      spawnErrorPromise.catch(() => undefined);
+
+      childClosed = new Promise<void>((resolveClosed) => {
+        if (!child || child.exitCode !== null || child.signalCode !== null) {
+          resolveClosed();
+        } else {
+          child.once("close", () => resolveClosed());
+        }
+      });
+
+      child.on("error", (err) => {
+        spawnError = err instanceof Error ? err : new Error(String(err));
+        rejectOnSpawnError?.(spawnError);
+      });
+      child.stdin.on("error", () => undefined);
+      child.stdout.on("error", () => undefined);
+      child.stderr.on("error", () => undefined);
+      child.stderr.resume();
+
+      const stream = acp.ndJsonStream(
+        Writable.toWeb(child.stdin),
+        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+      );
+
+      let probeSessionId: string | null = null;
+      let capturedCommands: ProviderSlashCommand[] = [];
+      let capturedConfigOptions: acp.SessionConfigOption[] = [];
+      let capturedModes: ProviderMode[] = [];
+      let capturedCurrentModeId: string | null = null;
+      let capturedGoalState: SessionNativeGoalState | null | undefined;
+      let commandsArrived = false;
+      let resolveCommandsArrived: (() => void) | undefined;
+      const commandsArrivedPromise = new Promise<void>((resolveWait) => {
+        resolveCommandsArrived = resolveWait;
+      });
+
+      const clientApp = acp
+        .client({ name: "nous-node-agent-probe" })
+        .onRequest(acp.methods.client.session.requestPermission, async () => ({
+          outcome: { outcome: "cancelled" as const },
+        }))
+        .onNotification(acp.methods.client.session.update, async (ctx) => {
+          const { sessionId, update: u } = ctx.params;
+          if (probeSessionId && sessionId !== probeSessionId) return;
+          const rawUpdate = u as unknown as Record<string, unknown>;
+          if (u.sessionUpdate === "available_commands_update") {
+            const extracted = extractAvailableCommandsFromAcp(rawUpdate.availableCommands);
+            capturedCommands = extracted;
+            commandsArrived = true;
+            resolveCommandsArrived?.();
+            return;
+          }
+          if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
+            capturedConfigOptions = u.configOptions;
+            const extractedModes = extractModesFromAcp({ configOptions: u.configOptions });
+            if (extractedModes.availableModes.length > 0 && capturedModes.length === 0) {
+              capturedModes = extractedModes.availableModes;
+            }
+            if (extractedModes.currentModeId) {
+              capturedCurrentModeId = extractedModes.currentModeId;
+            }
+            return;
+          }
+          if (u.sessionUpdate === "current_mode_update") {
+            if (typeof rawUpdate.currentModeId === "string" && rawUpdate.currentModeId.trim()) {
+              capturedCurrentModeId = rawUpdate.currentModeId.trim();
+            }
+            return;
+          }
+          const goalState = extractGoalStateFromUpdate(rawUpdate);
+          if (goalState) {
+            capturedGoalState = goalState;
+          }
+        });
+
+      conn = clientApp.connect(stream);
+
+      if (spawnError || probeAc.signal.aborted) {
+        return null;
+      }
+
+      const initPromise = this.requestWithTimeoutAndAbort(
+        conn.agent.request(acp.methods.agent.initialize, {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            plan: {},
+          },
+          clientInfo: { name: "nous-node-agent", version: "0.9.0" },
+        }),
+        {
+          label: "probe/initialize",
+          timeoutMs: Math.min(this.initTimeoutMs, 15_000),
+          signal: probeAc.signal,
+        },
+      );
+      initPromise.catch(() => undefined);
+      const init = await Promise.race([initPromise, spawnErrorPromise]);
+
+      if (probeAc.signal.aborted) return null;
+
+      const caps = init.agentCapabilities as Record<string, unknown> | undefined;
+      const sessCaps = caps?.sessionCapabilities as Record<string, unknown> | undefined;
+      const supportsSessionClose = Boolean(sessCaps?.close);
+
+      const newSessionPromise = this.requestWithTimeoutAndAbort(
+        conn.agent.request(acp.methods.agent.session.new, {
+          cwd: probeCwd,
+          mcpServers: [],
+        } as acp.NewSessionRequest),
+        {
+          label: "probe/session/new",
+          timeoutMs: Math.min(this.setupRpcTimeoutMs, 15_000),
+          signal: probeAc.signal,
+        },
+      );
+      newSessionPromise.catch(() => undefined);
+      const created = await Promise.race([newSessionPromise, spawnErrorPromise]);
+      probeSessionId = created.sessionId;
+
+      const createdRec = created as unknown as Record<string, unknown>;
+      if (Array.isArray(createdRec.configOptions)) {
+        capturedConfigOptions = createdRec.configOptions as acp.SessionConfigOption[];
+      }
+      const extractedFromNew = extractModesFromAcp({
+        modes: createdRec.modes,
+        configOptions: capturedConfigOptions,
+      });
+      if (extractedFromNew.availableModes.length > 0) {
+        capturedModes = extractedFromNew.availableModes;
+      }
+      if (extractedFromNew.currentModeId) {
+        capturedCurrentModeId = extractedFromNew.currentModeId;
+      }
+      if (Array.isArray(createdRec.availableCommands) && createdRec.availableCommands.length > 0) {
+        capturedCommands = extractAvailableCommandsFromAcp(createdRec.availableCommands);
+        commandsArrived = true;
+      }
+
+      if (!commandsArrived && waitForCommandsMs > 0 && !probeAc.signal.aborted) {
+        let waitTimer: NodeJS.Timeout | undefined;
+        let onWaitAbort: (() => void) | undefined;
+        try {
+          await Promise.race([
+            commandsArrivedPromise,
+            new Promise<void>((r) => {
+              waitTimer = setTimeout(r, waitForCommandsMs);
+              waitTimer.unref?.();
+            }),
+            new Promise<void>((r) => {
+              onWaitAbort = () => r();
+              probeAc.signal.addEventListener("abort", onWaitAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          if (waitTimer) clearTimeout(waitTimer);
+          if (onWaitAbort) probeAc.signal.removeEventListener("abort", onWaitAbort);
+        }
+      }
+
+      if (probeAc.signal.aborted) return null;
+
+      if (supportsSessionClose && probeSessionId) {
+        try {
+          await this.requestWithTimeoutAndAbort(
+            conn.agent.request(acp.methods.agent.session.close, {
+              sessionId: probeSessionId,
+            }),
+            { label: "probe/session/close", timeoutMs: 2_000, signal: probeAc.signal },
+          );
+        } catch {
+          // Best-effort close; ignore errors
+        }
+      }
+
+      const extraConfigOptions = extractExtraConfigOptionsFromAcp(capturedConfigOptions);
+      const snapshot = buildNativeCapabilitiesSnapshot({
+        provider: this.config.id,
+        source: "live",
+        availableCommands: capturedCommands,
+        availableModes: capturedModes,
+        currentModeId: capturedCurrentModeId,
+        extraConfigOptions,
+        ...(capturedGoalState !== undefined ? { goalState: capturedGoalState } : {}),
+      });
+
+      if (
+        snapshot.availableCommands.length > 0 ||
+        snapshot.availableModes.length > 0 ||
+        snapshot.extraConfigOptions.length > 0
+      ) {
+        this.latestProviderSnapshot = snapshot;
+      }
+
+      return snapshot;
+    } catch {
+      return null;
+    } finally {
+      this.activeProbes.delete(probeAc);
+      if (opts?.signal) {
+        opts.signal.removeEventListener("abort", onExternalAbort);
+      }
+      try {
+        conn?.close();
+      } catch {
+        // ignore
+      }
+      if (child) {
+        try {
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+        } catch {
+          // ignore
+        }
+        if (child.pid) {
+          await killProcessTree(child.pid, 500).catch(() => undefined);
+        }
+        await Promise.race([childClosed, new Promise<void>((r) => setTimeout(r, 2_000))]);
+      }
+    }
   }
 
   private findWarmEntryForSession(nativeSessionRef: string): WarmProcessEntry | null {
@@ -3234,6 +3516,10 @@ export class AcpProviderAdapter {
    * (prevents Windows `EBUSY` directory locks on teardown).
    */
   public async dispose(): Promise<void> {
+    for (const probeAc of this.activeProbes) {
+      probeAc.abort();
+    }
+    this.activeProbes.clear();
     for (const pending of this.pendingSpawns.values()) {
       pending.waiters.clear();
       pending.abortController.abort();

@@ -6,6 +6,8 @@ import {
   detectBlockedNativeSlashPrompt,
   EffortLevelSchema,
   EphemeralDeltaEventSchema,
+  getBuiltinProviderNativeCapabilitiesFallback,
+  isPermissionShadowedModeSemantic,
   isWriteCapableModeId,
   ProviderNativeCapabilitiesSnapshotSchema,
   RunTurnParamsSchema,
@@ -211,5 +213,94 @@ describe("@nous/protocol native ACP slash commands, modes, and config options", 
         value: "on",
       }).value,
     ).toBe("on");
+    expect(snap.source).toBe("live");
+  });
+
+  it("identifies permission-shadowed mode semantics cleanly", () => {
+    expect(isPermissionShadowedModeSemantic("default")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("accept_edits")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("auto")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("bypass")).toBe(true);
+    expect(isPermissionShadowedModeSemantic("plan")).toBe(false);
+    expect(isPermissionShadowedModeSemantic("custom")).toBe(false);
+  });
+
+  it("provides static built-in fallback catalogs for agy-acp, claude-acp, codex-acp and null for unknown providers", () => {
+    const agy = getBuiltinProviderNativeCapabilitiesFallback("AGY-ACP", 1_700_000_000_000);
+    expect(agy).not.toBeNull();
+    expect(agy!.source).toBe("fallback");
+    expect(agy!.supportsCompact).toBe(true);
+    expect(agy!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+    expect(agy!.availableCommands.map((c) => c.name)).toEqual([
+      "plan",
+      "compact",
+      "goal",
+      "boost",
+      "swarm",
+      "teamwork",
+      "grill-me",
+      "schedule",
+      "browser",
+      "learn",
+      "usage",
+    ]);
+    expect(agy!.availableCommands.find((c) => c.name === "plan")?.action).toBe("mode_toggle");
+    expect(agy!.availableCommands.find((c) => c.name === "usage")?.tier).toBe("info");
+
+    const claude = getBuiltinProviderNativeCapabilitiesFallback("claude-acp", 1_700_000_000_000);
+    expect(claude).not.toBeNull();
+    expect(claude!.source).toBe("fallback");
+    expect(claude!.supportsCompact).toBe(true);
+    expect(claude!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+    expect(claude!.extraConfigOptions.map((o) => o.id)).toEqual(["fast", "ultracode"]);
+    expect(claude!.extraConfigOptions[0]?.options.map((o) => o.value)).toEqual(["off", "on"]);
+    expect(claude!.availableCommands.map((c) => c.name)).toEqual([
+      "plan",
+      "compact",
+      "goal",
+      "loop",
+      "batch",
+      "verify",
+      "simplify",
+      "code-review",
+      "security-review",
+      "deep-research",
+      "usage",
+      "context",
+      "mcp",
+      "recap",
+    ]);
+
+    const codex = getBuiltinProviderNativeCapabilitiesFallback("codex-acp", 1_700_000_000_000);
+    expect(codex).not.toBeNull();
+    expect(codex!.source).toBe("fallback");
+    expect(codex!.supportsCompact).toBe(true);
+    expect(codex!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+    expect(codex!.availableCommands.map((c) => c.name)).toEqual([
+      "plan",
+      "compact",
+      "goal",
+      "review",
+      "review-branch",
+      "review-commit",
+      "status",
+      "skills",
+      "mcp",
+    ]);
+    expect(codex!.availableCommands.find((c) => c.name === "goal")?.inputHint).toBe(
+      "[<objective>|clear|pause|resume]",
+    );
+    expect(codex!.availableCommands.find((c) => c.name === "review-branch")?.inputHint).toBe(
+      "branch name",
+    );
+    expect(codex!.availableCommands.find((c) => c.name === "review-commit")?.inputHint).toBe(
+      "commit sha",
+    );
+
+    // Aliases resolve cleanly; unknown custom provider returns null
+    expect(getBuiltinProviderNativeCapabilitiesFallback("claude")?.source).toBe("fallback");
+    expect(getBuiltinProviderNativeCapabilitiesFallback("codex")?.source).toBe("fallback");
+    expect(getBuiltinProviderNativeCapabilitiesFallback("agy")?.source).toBe("fallback");
+    expect(getBuiltinProviderNativeCapabilitiesFallback("custom-internal-acp")).toBeNull();
   });
 });

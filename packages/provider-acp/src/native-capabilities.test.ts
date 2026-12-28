@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -458,6 +458,183 @@ await acp
       expect(switched.currentModeId).toBe("plan");
     } finally {
       await adapter.dispose();
+    }
+  });
+
+  it("probeNativeCapabilities captures commands/modes/configOptions with zero session/prompt calls and closes cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-acp-probe-ok-"));
+    tempDirs.push(dir);
+    const req = createRequire(import.meta.url);
+    const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+    const statsFile = join(dir, "probe-stats.json");
+    const agentScript = join(dir, "probe-ok-agent.mjs");
+
+    writeFileSync(
+      agentScript,
+      `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { writeFileSync } from "node:fs";
+import { Readable, Writable } from "node:stream";
+
+const statsFile = ${JSON.stringify(statsFile)};
+const stats = { newCalls: 0, promptCalls: 0, closeCalls: 0 };
+const save = () => writeFileSync(statsFile, JSON.stringify(stats), "utf-8");
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+await acp
+  .agent({ name: "probe-ok-agent", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: {
+      loadSession: true,
+      sessionCapabilities: { close: {} },
+    },
+    agentInfo: { name: "probe-ok-agent", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async (ctx) => {
+    stats.newCalls += 1;
+    save();
+    setTimeout(() => {
+      void ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: "probe_sess_1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [
+            { name: "compact", description: "Compact context" },
+            { name: "plan", description: "Enter plan mode" },
+            { name: "code-review", description: "Review diff" },
+          ],
+        },
+      });
+    }, 30);
+    return {
+      sessionId: "probe_sess_1",
+      modes: {
+        currentModeId: "default",
+        availableModes: [
+          { id: "default", name: "Default" },
+          { id: "plan", name: "Plan" },
+        ],
+      },
+      configOptions: [
+        {
+          id: "fast",
+          name: "Fast Mode",
+          type: "select",
+          currentValue: "off",
+          options: [
+            { value: "off", name: "Off" },
+            { value: "on", name: "On" },
+          ],
+        },
+      ],
+    };
+  })
+  .onRequest(acp.methods.agent.session.close, async () => {
+    stats.closeCalls += 1;
+    save();
+    return {};
+  })
+  .onRequest(acp.methods.agent.session.prompt, async () => {
+    stats.promptCalls += 1;
+    save();
+    return { stopReason: "end_turn" };
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const adapter = new AcpProviderAdapter({
+      id: "claude-acp",
+      command: process.execPath,
+      args: [agentScript],
+      initializeTimeoutMs: 10_000,
+    });
+
+    try {
+      const snap = await adapter.probeNativeCapabilities({ cwd: dir, waitForCommandsMs: 2_000 });
+      expect(snap).not.toBeNull();
+      expect(snap!.source).toBe("live");
+      expect(snap!.supportsCompact).toBe(true);
+      expect(snap!.availableCommands.map((c) => c.name)).toEqual(["compact", "plan", "code-review"]);
+      expect(snap!.availableModes.map((m) => m.id)).toEqual(["default", "plan"]);
+      expect(snap!.extraConfigOptions.map((o) => o.id)).toEqual(["fast"]);
+      // Isolated ephemeral probe NEVER inserts into warm pool
+      expect(adapter.warmProcessCount).toBe(0);
+
+      const stats = JSON.parse(readFileSync(statsFile, "utf-8")) as {
+        newCalls: number;
+        promptCalls: number;
+        closeCalls: number;
+      };
+      expect(stats.newCalls).toBe(1);
+      expect(stats.promptCalls).toBe(0);
+      expect(stats.closeCalls).toBe(1);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it("probeNativeCapabilities returns null cleanly on unauthenticated/erroring or missing server without poisoning pool", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-acp-probe-err-"));
+    tempDirs.push(dir);
+    const req = createRequire(import.meta.url);
+    const sdkUrl = pathToFileURL(req.resolve("@agentclientprotocol/sdk")).href;
+    const agentScript = join(dir, "probe-unauth-agent.mjs");
+
+    writeFileSync(
+      agentScript,
+      `
+import * as acp from ${JSON.stringify(sdkUrl)};
+import { Readable, Writable } from "node:stream";
+
+const stream = acp.ndJsonStream(
+  Writable.toWeb(process.stdout),
+  Readable.toWeb(process.stdin),
+);
+
+await acp
+  .agent({ name: "probe-unauth-agent", version: "1.0.0" })
+  .onRequest(acp.methods.agent.initialize, async () => ({
+    protocolVersion: acp.PROTOCOL_VERSION,
+    agentCapabilities: {},
+    agentInfo: { name: "probe-unauth-agent", version: "1.0.0" },
+  }))
+  .onRequest(acp.methods.agent.session.new, async () => {
+    throw new Error("401 Unauthorized: login required");
+  })
+  .connect(stream).closed;
+`,
+      "utf-8",
+    );
+
+    const unauthAdapter = new AcpProviderAdapter({
+      id: "codex-acp",
+      command: process.execPath,
+      args: [agentScript],
+      initializeTimeoutMs: 10_000,
+    });
+    const missingAdapter = new AcpProviderAdapter({
+      id: "missing-acp",
+      command: join(dir, "definitely-missing-binary"),
+      initializeTimeoutMs: 5_000,
+    });
+
+    try {
+      expect(await unauthAdapter.probeNativeCapabilities({ cwd: dir })).toBeNull();
+      expect(unauthAdapter.warmProcessCount).toBe(0);
+      expect(unauthAdapter.getCachedNativeCapabilities()).toBeNull();
+
+      expect(await missingAdapter.probeNativeCapabilities({ cwd: dir })).toBeNull();
+      expect(missingAdapter.warmProcessCount).toBe(0);
+    } finally {
+      await unauthAdapter.dispose();
+      await missingAdapter.dispose();
     }
   });
 });

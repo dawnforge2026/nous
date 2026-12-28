@@ -1,8 +1,9 @@
 import type { SessionRecord } from "@nous/core-engine";
-import type {
-  NativeMetaEvent,
-  ProviderExtraConfigOption,
-  ProviderNativeCapabilitiesSnapshot,
+import {
+  getBuiltinProviderNativeCapabilitiesFallback,
+  type NativeMetaEvent,
+  type ProviderExtraConfigOption,
+  type ProviderNativeCapabilitiesSnapshot,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 
@@ -48,6 +49,7 @@ function mergeSnapshots(
 
   return {
     provider: incoming.provider,
+    source: incoming.source ?? base?.source ?? "live",
     availableCommands,
     availableModes,
     currentModeId,
@@ -95,8 +97,9 @@ export class HubNativeCapabilitiesService {
       updatedAt: number;
     };
   }): ProviderNativeCapabilitiesSnapshot {
-    const pKey = providerCacheKey(params.nodeId, params.snapshot.provider);
-    const mergedProvider = mergeSnapshots(this.providerSnapshots.get(pKey), params.snapshot);
+    const liveIncoming = { ...params.snapshot, source: "live" as const };
+    const pKey = providerCacheKey(params.nodeId, liveIncoming.provider);
+    const mergedProvider = mergeSnapshots(this.providerSnapshots.get(pKey), liveIncoming);
     this.providerSnapshots.set(pKey, mergedProvider);
 
     const resolvedSessionId =
@@ -107,7 +110,7 @@ export class HubNativeCapabilitiesService {
     if (resolvedSessionId) {
       const mergedSession = mergeSnapshots(
         this.sessionSnapshots.get(resolvedSessionId) ?? mergedProvider,
-        params.snapshot,
+        liveIncoming,
       );
       this.sessionSnapshots.set(resolvedSessionId, mergedSession);
       effectiveSnapshot = mergedSession;
@@ -157,27 +160,50 @@ export class HubNativeCapabilitiesService {
   public getSessionSnapshot(sess: SessionRecord): ProviderNativeCapabilitiesSnapshot {
     const provSnap = this.providerSnapshots.get(providerCacheKey(sess.nodeId, sess.provider));
     const sessSnap = this.sessionSnapshots.get(sess.id);
+    const hasLive = Boolean(provSnap || sessSnap);
 
-    const merged = mergeSnapshots(provSnap, {
-      provider: sess.provider,
-      ...(sessSnap ? sessSnap : {}),
-      updatedAt: Math.max(provSnap?.updatedAt ?? 0, sessSnap?.updatedAt ?? 0, sess.updatedAt),
-    });
-
-    // Reflect persisted session mode & extraConfigOptions overrides
-    const persistedMode = sess.currentModeId ?? merged.currentModeId ?? null;
-    const persistedExtra = sess.extraConfigOptions ?? {};
-    const extraConfigOptions: ProviderExtraConfigOption[] = merged.extraConfigOptions.map((opt) => {
-      if (Object.prototype.hasOwnProperty.call(persistedExtra, opt.id)) {
-        return { ...opt, currentValue: persistedExtra[opt.id]! };
-      }
-      return opt;
-    });
-
-    return {
-      ...merged,
-      currentModeId: persistedMode,
-      extraConfigOptions,
+    const applySessionOverrides = (
+      snap: ProviderNativeCapabilitiesSnapshot,
+    ): ProviderNativeCapabilitiesSnapshot => {
+      const persistedMode = sess.currentModeId ?? snap.currentModeId ?? null;
+      const persistedExtra = sess.extraConfigOptions ?? {};
+      const extraConfigOptions: ProviderExtraConfigOption[] = snap.extraConfigOptions.map((opt) => {
+        if (Object.prototype.hasOwnProperty.call(persistedExtra, opt.id)) {
+          return { ...opt, currentValue: persistedExtra[opt.id]! };
+        }
+        return opt;
+      });
+      return {
+        ...snap,
+        currentModeId: persistedMode,
+        extraConfigOptions,
+      };
     };
+
+    if (hasLive) {
+      const merged = mergeSnapshots(provSnap, {
+        provider: sess.provider,
+        source: "live",
+        ...(sessSnap ? sessSnap : {}),
+        updatedAt: Math.max(provSnap?.updatedAt ?? 0, sessSnap?.updatedAt ?? 0, sess.updatedAt),
+      });
+      return applySessionOverrides({ ...merged, source: "live" });
+    }
+
+    const fallback = getBuiltinProviderNativeCapabilitiesFallback(sess.provider, sess.updatedAt);
+    if (fallback) {
+      return applySessionOverrides(fallback);
+    }
+
+    return applySessionOverrides({
+      provider: sess.provider,
+      source: "fallback",
+      availableCommands: [],
+      availableModes: [],
+      currentModeId: null,
+      extraConfigOptions: [],
+      supportsCompact: false,
+      updatedAt: sess.updatedAt,
+    });
   }
 }

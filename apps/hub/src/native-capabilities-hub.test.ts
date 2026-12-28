@@ -18,9 +18,10 @@ afterEach(async () => {
 async function connectMockNode(opts: {
   wsUrl: string;
   nodeId: string;
+  keyPair?: { publicKeyPem: string; privateKeyPem: string };
   onRpc: (method: string, params: unknown) => unknown | Promise<unknown>;
 }): Promise<{ ws: WebSocket; sendNotification: (method: string, params: unknown) => void; close: () => Promise<void> }> {
-  const { publicKeyPem, privateKeyPem } = generateEd25519KeyPair();
+  const { publicKeyPem, privateKeyPem } = opts.keyPair ?? generateEd25519KeyPair();
 
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(opts.wsUrl);
@@ -186,6 +187,7 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
 
     const snapshot: ProviderNativeCapabilitiesSnapshot = {
       provider: "agy-acp",
+      source: "live",
       availableCommands: [
         classifyNativeSlashCommand({ name: "compact", description: "Compact context" }),
         classifyNativeSlashCommand({ name: "plan", description: "Plan mode" }),
@@ -331,5 +333,137 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
 
     // Verify UI WS received session_native_meta broadcasts
     expect(uiEvents.some((e) => e.kind === "session_native_meta")).toBe(true);
+  });
+
+  it("serves static fallback catalog (source: 'fallback') for cold standard providers and immediately supersedes with live data (source: 'live')", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nous-hub-native-fallback-"));
+    cleanups.push(async () => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+
+    const hub = new HubServer({
+      dbPath: join(dir, "hub.db"),
+      artifactDir: join(dir, "artifacts"),
+      knowledgeDir: join(dir, "knowledge"),
+      apiToken: "fallback-token",
+    });
+    await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+    });
+
+    const coldKeyPair = generateEd25519KeyPair();
+    hub.orchestrator.upsertNode({
+      id: "node-cold",
+      name: "Cold Node",
+      platform: "linux",
+      arch: "x64",
+      publicKey: coldKeyPair.publicKeyPem,
+      capabilities: {
+        acpProviders: ["claude-acp", "codex-acp", "custom-acp"],
+        osSandbox: "none",
+        cow: "none",
+        herdrCore: false,
+        agentBrowser: false,
+      },
+      allowedRoots: [dir],
+    });
+
+    const claudeBot = hub.orchestrator.createBot({
+      name: "claude-cold-bot",
+      defaultNodeId: "node-cold",
+      defaultProvider: "claude-acp",
+      defaultModel: "claude-opus-4-6",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const customBot = hub.orchestrator.createBot({
+      name: "custom-cold-bot",
+      defaultNodeId: "node-cold",
+      defaultProvider: "custom-acp",
+      defaultModel: "custom-1",
+      permissionPolicy: "L1",
+      homeDir: dir,
+    });
+    const claudeSess = hub.orchestrator.createSession({ botId: claudeBot.id });
+    const customSess = hub.orchestrator.createSession({ botId: customBot.id });
+
+    // Persist session-level overrides before live data arrives
+    hub.orchestrator.setSessionMode(claudeSess.id, "plan");
+    hub.orchestrator.setSessionConfigOption(claudeSess.id, "fast", "on");
+
+    const headers = {
+      authorization: "Bearer fallback-token",
+      "content-type": "application/json",
+    };
+
+    // Cold claude-acp session receives source="fallback" with built-in commands/modes/extraConfigOptions + persisted overrides
+    const coldRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${claudeSess.id}/native-capabilities`,
+      { headers },
+    );
+    expect(coldRes.status).toBe(200);
+    const coldSnap = (await coldRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(coldSnap.source).toBe("fallback");
+    expect(coldSnap.supportsCompact).toBe(true);
+    expect(coldSnap.currentModeId).toBe("plan");
+    expect(coldSnap.availableCommands.map((c) => c.name)).toContain("code-review");
+    expect(coldSnap.availableCommands.map((c) => c.name)).toContain("recap");
+    expect(coldSnap.extraConfigOptions.find((o) => o.id === "fast")?.currentValue).toBe("on");
+    expect(coldSnap.extraConfigOptions.find((o) => o.id === "ultracode")?.currentValue).toBe("off");
+
+    // Cold unknown custom provider returns empty fallback cleanly
+    const customRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${customSess.id}/native-capabilities`,
+      { headers },
+    );
+    expect(customRes.status).toBe(200);
+    const customSnap = (await customRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(customSnap.source).toBe("fallback");
+    expect(customSnap.availableCommands).toEqual([]);
+    expect(customSnap.availableModes).toEqual([]);
+
+    // Connect node and push live snapshot -> completely supersedes fallback with source="live"
+    const node = await connectMockNode({
+      wsUrl: hub.wsNodeUrl,
+      nodeId: "node-cold",
+      keyPair: coldKeyPair,
+      onRpc: () => ({}),
+    });
+    cleanups.push(async () => {
+      await node.close();
+    });
+
+    node.sendNotification("session.native_meta", {
+      nodeId: "node-cold",
+      snapshot: {
+        provider: "claude-acp",
+        source: "live",
+        availableCommands: [
+          classifyNativeSlashCommand({ name: "compact", description: "Live compact" }),
+          classifyNativeSlashCommand({ name: "custom-live-cmd", description: "Live user cmd (user)" }),
+        ],
+        availableModes: [
+          { id: "default", name: "Default", semantic: "default", requiresWritePermission: false },
+          { id: "plan", name: "Plan", semantic: "plan", requiresWritePermission: false },
+        ],
+        currentModeId: "default",
+        extraConfigOptions: [],
+        supportsCompact: true,
+        updatedAt: Date.now(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    const liveRes = await fetch(
+      `${hub.baseUrl}/api/v1/sessions/${claudeSess.id}/native-capabilities`,
+      { headers },
+    );
+    expect(liveRes.status).toBe(200);
+    const liveSnap = (await liveRes.json()) as ProviderNativeCapabilitiesSnapshot;
+    expect(liveSnap.source).toBe("live");
+    expect(liveSnap.availableCommands.map((c) => c.name)).toEqual(["compact", "custom-live-cmd"]);
+    // Persisted session mode still reflected cleanly
+    expect(liveSnap.currentModeId).toBe("plan");
   });
 });

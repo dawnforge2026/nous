@@ -3,11 +3,14 @@ import {
   classifyNativeSlashCommand,
   classifyProviderModeSemantic,
   detectBlockedNativeSlashPrompt,
+  getBuiltinProviderNativeCapabilitiesFallback,
+  isPermissionShadowedModeSemantic,
   isWriteCapableModeId,
   type ProviderExtraConfigOption,
   type ProviderExtraConfigOptionItem,
   type ProviderMode,
   type ProviderNativeCapabilitiesSnapshot,
+  type ProviderNativeCapabilitiesSource,
   type ProviderSlashCommand,
   type SessionNativeGoalState,
 } from "@nous/protocol";
@@ -16,6 +19,8 @@ export {
   classifyNativeSlashCommand,
   classifyProviderModeSemantic,
   detectBlockedNativeSlashPrompt,
+  getBuiltinProviderNativeCapabilitiesFallback,
+  isPermissionShadowedModeSemantic,
   isWriteCapableModeId,
 };
 
@@ -299,6 +304,7 @@ export function extractGoalStateFromUpdate(
  */
 export function buildNativeCapabilitiesSnapshot(params: {
   provider: string;
+  source?: ProviderNativeCapabilitiesSource;
   availableCommands?: readonly ProviderSlashCommand[];
   availableModes?: readonly ProviderMode[];
   currentModeId?: string | null;
@@ -313,6 +319,7 @@ export function buildNativeCapabilitiesSnapshot(params: {
   );
   return {
     provider: params.provider,
+    source: params.source ?? "live",
     availableCommands,
     availableModes: [...(params.availableModes ?? [])],
     currentModeId: params.currentModeId ?? null,

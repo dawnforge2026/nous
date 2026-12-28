@@ -71,8 +71,14 @@ export const SessionNativeGoalStateSchema = z.object({
 });
 export type SessionNativeGoalState = z.infer<typeof SessionNativeGoalStateSchema>;
 
+export const ProviderNativeCapabilitiesSourceSchema = z.enum(["live", "fallback"]);
+export type ProviderNativeCapabilitiesSource = z.infer<
+  typeof ProviderNativeCapabilitiesSourceSchema
+>;
+
 export const ProviderNativeCapabilitiesSnapshotSchema = z.object({
   provider: z.string().min(1),
+  source: ProviderNativeCapabilitiesSourceSchema.default("live"),
   availableCommands: z.array(ProviderSlashCommandSchema).default([]),
   availableModes: z.array(ProviderModeSchema).default([]),
   currentModeId: z.string().nullable().optional(),
@@ -467,6 +473,20 @@ export function classifyProviderModeSemantic(
 }
 
 /**
+ * Returns true for CLI permission-tier modes (`default`, `accept_edits`, `auto`, `bypass`)
+ * that are shadowed by Nous's own L0/L1/L2 permission control plane, allowing UI surfaces
+ * to hide redundant permission toggles while preserving orthogonal workflow modes (`plan`, `custom`).
+ */
+export function isPermissionShadowedModeSemantic(semantic: ProviderModeSemantic): boolean {
+  return (
+    semantic === "default" ||
+    semantic === "accept_edits" ||
+    semantic === "auto" ||
+    semantic === "bypass"
+  );
+}
+
+/**
  * Returns true if the target modeId grants automatic write/edit/bypass capabilities
  * that must be rejected on L0 read-only sessions.
  */
@@ -483,4 +503,158 @@ export function isWriteCapableModeId(
     return matched.requiresWritePermission;
   }
   return classifyProviderModeSemantic(trimmed).requiresWritePermission;
+}
+
+const DEFAULT_FALLBACK_MODES: readonly ProviderMode[] = [
+  {
+    id: "default",
+    name: "Default",
+    description: "Standard interactive mode",
+    semantic: "default",
+    requiresWritePermission: false,
+  },
+  {
+    id: "plan",
+    name: "Plan",
+    description: "Read-only planning and design mode before making edits",
+    semantic: "plan",
+    requiresWritePermission: false,
+  },
+];
+
+function buildFallbackCommandList(
+  specs: ReadonlyArray<{ name: string; description: string; inputHint?: string | null }>,
+): ProviderSlashCommand[] {
+  return specs.map((spec) =>
+    classifyNativeSlashCommand({
+      name: spec.name,
+      description: spec.description,
+      inputHint: spec.inputHint ?? null,
+    }),
+  );
+}
+
+/**
+ * Returns a concise, honest static fallback capabilities catalog (`source: "fallback"`)
+ * for standard ACP providers (`agy-acp`, `claude-acp`, `codex-acp`) before live probe or
+ * Turn 1 capabilities have arrived. Returns `null` for unknown custom providers.
+ */
+export function getBuiltinProviderNativeCapabilitiesFallback(
+  provider: string,
+  now = Date.now(),
+): ProviderNativeCapabilitiesSnapshot | null {
+  const normalized = provider.trim().toLowerCase();
+  if (!normalized) return null;
+
+  if (normalized === "agy-acp" || normalized === "agy" || normalized === "antigravity") {
+    return {
+      provider: provider.trim(),
+      source: "fallback",
+      availableCommands: buildFallbackCommandList([
+        { name: "plan", description: "Switch to read-only planning mode" },
+        { name: "compact", description: "Compact conversation history to free context window" },
+        { name: "goal", description: "Run an autonomous goal loop until completion", inputHint: "<objective>" },
+        { name: "boost", description: "Deep multi-perspective planning and verification", inputHint: "<task>" },
+        { name: "swarm", description: "Coordinate a multi-agent swarm on a shared board", inputHint: "<goal>" },
+        { name: "teamwork", description: "Launch a team of autonomous agents on a large task", inputHint: "<task>" },
+        { name: "grill-me", description: "Align on requirements and design decisions interactively", inputHint: "[topic]" },
+        { name: "schedule", description: "Schedule a one-shot timer or recurring task", inputHint: "<schedule>" },
+        { name: "browser", description: "Browse and interact with web applications", inputHint: "<url or task>" },
+        { name: "learn", description: "Persist a workflow or correction for future tasks", inputHint: "[lesson]" },
+        { name: "usage", description: "Inspect account and context usage" },
+      ]),
+      availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
+      currentModeId: "default",
+      extraConfigOptions: [],
+      supportsCompact: true,
+      updatedAt: now,
+    };
+  }
+
+  if (
+    normalized === "claude-acp" ||
+    normalized === "claude" ||
+    normalized === "claude-agent-acp" ||
+    normalized === "claude-code"
+  ) {
+    return {
+      provider: provider.trim(),
+      source: "fallback",
+      availableCommands: buildFallbackCommandList([
+        { name: "plan", description: "Switch to read-only planning mode" },
+        { name: "compact", description: "Compact conversation history to free context window" },
+        { name: "goal", description: "Drive an iterative goal to completion", inputHint: "<objective>" },
+        { name: "loop", description: "Run a prompt or check repeatedly on an interval", inputHint: "<interval> <prompt>" },
+        { name: "batch", description: "Execute parallel batch changes across the codebase", inputHint: "<instruction>" },
+        { name: "verify", description: "Verify implementation behavior and tests", inputHint: "[target]" },
+        { name: "simplify", description: "Review changed code for reuse, clarity, and efficiency", inputHint: "[scope]" },
+        { name: "code-review", description: "Review code changes for defects and maintainability", inputHint: "[target]" },
+        { name: "security-review", description: "Audit changes for security vulnerabilities", inputHint: "[target]" },
+        { name: "deep-research", description: "Perform thorough multi-source investigation", inputHint: "<topic>" },
+        { name: "usage", description: "Inspect plan and session usage" },
+        { name: "context", description: "Inspect current context window usage breakdown" },
+        { name: "mcp", description: "List connected MCP servers and tools" },
+        { name: "recap", description: "Summarize session progress and open items" },
+      ]),
+      availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
+      currentModeId: "default",
+      extraConfigOptions: [
+        {
+          id: "fast",
+          name: "Fast Mode",
+          description: "Lower-latency response mode",
+          category: null,
+          type: "select",
+          currentValue: "off",
+          options: [
+            { value: "off", name: "Off", description: null },
+            { value: "on", name: "On", description: null },
+          ],
+        },
+        {
+          id: "ultracode",
+          name: "Ultracode",
+          description: "Extended deep coding reasoning mode",
+          category: null,
+          type: "select",
+          currentValue: "off",
+          options: [
+            { value: "off", name: "Off", description: null },
+            { value: "on", name: "On", description: null },
+          ],
+        },
+      ],
+      supportsCompact: true,
+      updatedAt: now,
+    };
+  }
+
+  if (normalized === "codex-acp" || normalized === "codex") {
+    return {
+      provider: provider.trim(),
+      source: "fallback",
+      availableCommands: buildFallbackCommandList([
+        { name: "plan", description: "Switch to read-only planning mode" },
+        { name: "compact", description: "Compact conversation history to free context window" },
+        {
+          name: "goal",
+          description: "Set, pause, resume, or clear an autonomous goal",
+          inputHint: "[<objective>|clear|pause|resume]",
+        },
+        { name: "review", description: "Review working tree changes", inputHint: "[focus]" },
+        { name: "review-branch", description: "Review changes against a target branch", inputHint: "branch name" },
+        { name: "review-commit", description: "Review a specific Git commit", inputHint: "commit sha" },
+        { name: "status", description: "Show current session and account status" },
+        { name: "skills", description: "List available Codex skills" },
+        { name: "mcp", description: "List connected MCP servers and tools" },
+      ]),
+      availableModes: DEFAULT_FALLBACK_MODES.map((m) => ({ ...m })),
+      currentModeId: "default",
+      extraConfigOptions: [],
+      supportsCompact: true,
+      updatedAt: now,
+    };
+  }
+
+  return null;
 }
