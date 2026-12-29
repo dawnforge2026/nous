@@ -3,6 +3,7 @@ import type { HubContext } from "../context.js";
 import { registerBotRoutes } from "./bots.js";
 import { registerBrowserCuaRoutes } from "./browser-cua.js";
 import { registerBudgetRoutes } from "./budgets.js";
+import { registerChannelRoutes } from "./channels.js";
 import { registerCronDecisionsLifecycleRoutes } from "./cron-decisions-lifecycle.js";
 import { registerDesktopCuaRoutes } from "./desktop-cua.js";
 import { registerDevicesAndSyncRoutes } from "./devices-and-sync.js";
@@ -64,6 +65,7 @@ export function buildHubHttpApp(ctx: HubContext): Hono {
   registerBudgetRoutes(app, ctx);
   registerBrowserCuaRoutes(app, ctx);
   registerDesktopCuaRoutes(app, ctx);
+  registerChannelRoutes(app, ctx);
   registerHookRoutes(app, ctx);
   registerRelayRoutes(app, ctx);
   registerFederationRoutes(app, ctx);

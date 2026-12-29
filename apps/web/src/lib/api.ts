@@ -6923,6 +6923,409 @@ export async function triggerSessionCompact(
   );
 }
 
+// ---------- Desktop CUA Control Deck APIs ----------
+
+export type DesktopCuaSensitiveCategory =
+  | "password_manager"
+  | "security_agent"
+  | "terminal"
+  | "browser"
+  | "im_mail"
+  | "system_settings"
+  | "none";
+
+export interface DesktopCuaVerifiedAppIdentity {
+  appId: string;
+  pid: number;
+  processStartTimeMs?: number;
+  bundleId?: string;
+  executablePath?: string;
+  packageFamilyName?: string;
+  signingTeamId?: string;
+  codeSignValid?: boolean;
+  elevated?: boolean;
+  sensitiveCategory?: DesktopCuaSensitiveCategory;
+}
+
+export interface DesktopCuaRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopCuaAppInfo {
+  app: DesktopCuaVerifiedAppIdentity;
+  name: string;
+  active: boolean;
+  windowCount: number;
+}
+
+export interface DesktopCuaAppsResult {
+  apps: DesktopCuaAppInfo[];
+}
+
+export interface DesktopCuaWindowInfo {
+  windowId: string;
+  pid: number;
+  processStartTimeMs?: number;
+  title: string;
+  app: DesktopCuaVerifiedAppIdentity;
+  bounds: DesktopCuaRect;
+  dpiScale: number;
+  minimized: boolean;
+  focused: boolean;
+  elevated: boolean;
+}
+
+export interface DesktopCuaWindowsResult {
+  windows: DesktopCuaWindowInfo[];
+}
+
+export interface DesktopCuaA11yNode {
+  ref: string;
+  role: string;
+  name?: string;
+  value?: string;
+  description?: string;
+  bounds?: DesktopCuaRect;
+  enabled?: boolean;
+  focused?: boolean;
+  isPassword?: boolean;
+  interactive?: boolean;
+  children?: DesktopCuaA11yNode[];
+}
+
+export interface DesktopCuaSnapshotRequest {
+  windowId: string;
+  maxDepth?: number;
+  interactiveOnly?: boolean;
+  delta?: boolean;
+  baseSnapshotId?: string;
+}
+
+export interface DesktopCuaSnapshotResult {
+  snapshotId: string;
+  windowId: string;
+  app: DesktopCuaVerifiedAppIdentity;
+  bounds: DesktopCuaRect;
+  dpiScale: number;
+  tree: DesktopCuaA11yNode[];
+  redactedPasswordCount: number;
+  nodeCount: number;
+}
+
+export interface DesktopCuaScreenshotRequest {
+  windowId: string;
+  annotated?: boolean;
+  format?: "jpeg" | "png";
+  quality?: number;
+  maxWidth?: number;
+}
+
+export interface DesktopCuaMaterializedScreenshot {
+  nodeId: string;
+  screenshotId: string;
+  windowId: string;
+  app: DesktopCuaVerifiedAppIdentity;
+  artifactId: string;
+  mime: string;
+  mimeType: "image/jpeg" | "image/png";
+  byteSize: number;
+  sha256: string;
+  filename: string;
+  downloadUrl: string;
+  expiresAt: number | null;
+  imageSizePx: { width: number; height: number };
+  windowBoundsLogical: DesktopCuaRect;
+  dpiScale: number;
+  redactedRegionsCount: number;
+  borderShown?: boolean;
+  captureBackend?: string;
+}
+
+export type DesktopCuaActionName =
+  | "click"
+  | "double_click"
+  | "right_click"
+  | "set_value"
+  | "type_text"
+  | "press_key"
+  | "scroll"
+  | "focus"
+  | "move_resize"
+  | "launch_app";
+
+export type DesktopCuaScrollDirection = "up" | "down" | "left" | "right";
+export type DesktopCuaFocusPolicy = "background_only" | "allow_focus";
+
+export interface DesktopCuaActionRequest {
+  windowId?: string;
+  action: DesktopCuaActionName;
+  target?: string;
+  snapshotId?: string;
+  point?: {
+    x: number;
+    y: number;
+    space: "image_px" | "window_norm";
+    screenshotId?: string;
+  };
+  text?: string;
+  keys?: string[];
+  direction?: DesktopCuaScrollDirection;
+  amount?: number;
+  bounds?: DesktopCuaRect;
+  appId?: string;
+  focusPolicy?: DesktopCuaFocusPolicy;
+}
+
+export interface DesktopCuaActionResult {
+  ok: boolean;
+  action: DesktopCuaActionName;
+  windowId?: string;
+  tierUsed?: "a11y_semantic" | "background_event" | "foreground_input" | "window_api";
+  focusChanged?: boolean;
+  detail?: string;
+}
+
+export async function fetchNodeComputerCapabilities(
+  hubUrl: string,
+  nodeId: string,
+  opts?: { refresh?: boolean; signal?: AbortSignal },
+): Promise<DesktopCuaCapabilitiesSummary> {
+  const qs = opts?.refresh ? "?refresh=true" : "";
+  return await hubFetch<DesktopCuaCapabilitiesSummary>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/capabilities${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchNodeComputerApps(
+  hubUrl: string,
+  nodeId: string,
+  opts?: { includeBackground?: boolean; signal?: AbortSignal },
+): Promise<DesktopCuaAppsResult> {
+  const qs =
+    opts?.includeBackground !== undefined
+      ? `?includeBackground=${opts.includeBackground ? "true" : "false"}`
+      : "";
+  return await hubFetch<DesktopCuaAppsResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/apps${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function fetchNodeComputerWindows(
+  hubUrl: string,
+  nodeId: string,
+  opts?: { appId?: string; includeMinimized?: boolean; signal?: AbortSignal },
+): Promise<DesktopCuaWindowsResult> {
+  const params = new URLSearchParams();
+  if (opts?.appId?.trim()) params.set("appId", opts.appId.trim());
+  if (opts?.includeMinimized !== undefined) {
+    params.set("includeMinimized", opts.includeMinimized ? "true" : "false");
+  }
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return await hubFetch<DesktopCuaWindowsResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/windows${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined,
+  );
+}
+
+export async function captureNodeComputerSnapshot(
+  hubUrl: string,
+  nodeId: string,
+  body: DesktopCuaSnapshotRequest,
+): Promise<DesktopCuaSnapshotResult> {
+  return await hubFetch<DesktopCuaSnapshotResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/snapshot`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function captureNodeComputerScreenshot(
+  hubUrl: string,
+  nodeId: string,
+  body: DesktopCuaScreenshotRequest,
+): Promise<DesktopCuaMaterializedScreenshot> {
+  return await hubFetch<DesktopCuaMaterializedScreenshot>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/screenshot`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function runNodeComputerAction(
+  hubUrl: string,
+  nodeId: string,
+  body: DesktopCuaActionRequest,
+): Promise<DesktopCuaActionResult> {
+  return await hubFetch<DesktopCuaActionResult>(
+    hubUrl,
+    `/api/v1/nodes/${encodeURIComponent(nodeId)}/computer/action`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+// ---------- IM Channel Bridge Management Console APIs ----------
+
+export type ChannelNonOwnerMode = "read_only_l0" | "ignore";
+
+export interface ChannelAdapterStatusSummary {
+  id: string;
+  platform: string;
+  connected: boolean;
+  lastInboundAt: number | null;
+  lastOutboundAt: number | null;
+  lastError: string | null;
+  bindingCount: number;
+  configuredAuth: boolean;
+}
+
+export interface ChannelBindingSummary {
+  channelId: string;
+  conversationKey: string;
+  sessionId: string;
+  botId: string | null;
+  updatedAt: number;
+  metaSummary: Record<string, string | number | boolean | null>;
+}
+
+export interface ChannelConfigState {
+  nonOwnerMode: ChannelNonOwnerMode;
+  defaultBotId: string | null;
+}
+
+export interface ChannelListResponse {
+  channels: ChannelAdapterStatusSummary[];
+  config: ChannelConfigState;
+  totalBindings: number;
+}
+
+export interface ChannelBindingsListResponse {
+  channelId: string;
+  bindings: ChannelBindingSummary[];
+}
+
+export interface SessionChannelBindingsResponse {
+  sessionId: string;
+  bindings: ChannelBindingSummary[];
+}
+
+export interface ChannelTestPingResponse {
+  ok: boolean;
+  channelId: string;
+  externalMessageId?: string;
+  targetChatId?: string;
+  message?: string;
+}
+
+export async function fetchChannels(
+  hubUrl: string,
+  signal?: AbortSignal,
+): Promise<ChannelListResponse> {
+  return await hubFetch<ChannelListResponse>(
+    hubUrl,
+    "/api/v1/channels",
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchChannelBindings(
+  hubUrl: string,
+  channelId: string,
+  signal?: AbortSignal,
+): Promise<ChannelBindingsListResponse> {
+  return await hubFetch<ChannelBindingsListResponse>(
+    hubUrl,
+    `/api/v1/channels/${encodeURIComponent(channelId)}/bindings`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function fetchSessionChannelBindings(
+  hubUrl: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionChannelBindingsResponse> {
+  return await hubFetch<SessionChannelBindingsResponse>(
+    hubUrl,
+    `/api/v1/sessions/${encodeURIComponent(sessionId)}/channel-bindings`,
+    signal ? { signal } : undefined,
+  );
+}
+
+export async function rebindChannelConversation(
+  hubUrl: string,
+  channelId: string,
+  body: { conversationKey: string; sessionId: string },
+): Promise<{ ok: true; binding: ChannelBindingSummary }> {
+  return await hubFetch<{ ok: true; binding: ChannelBindingSummary }>(
+    hubUrl,
+    `/api/v1/channels/${encodeURIComponent(channelId)}/bindings`,
+    {
+      method: "PUT",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function unbindChannelConversation(
+  hubUrl: string,
+  channelId: string,
+  conversationKey: string,
+): Promise<{ ok: true; deleted: boolean; channelId: string; conversationKey: string }> {
+  return await hubFetch<{ ok: true; deleted: boolean; channelId: string; conversationKey: string }>(
+    hubUrl,
+    `/api/v1/channels/${encodeURIComponent(channelId)}/bindings/${encodeURIComponent(conversationKey)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function sendChannelTestPing(
+  hubUrl: string,
+  channelId: string,
+  body?: { targetChatId?: string; text?: string },
+): Promise<ChannelTestPingResponse> {
+  return await hubFetch<ChannelTestPingResponse>(
+    hubUrl,
+    `/api/v1/channels/${encodeURIComponent(channelId)}/test`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+}
+
+export async function updateChannelsConfig(
+  hubUrl: string,
+  patch: { nonOwnerMode?: ChannelNonOwnerMode; defaultBotId?: string | null },
+): Promise<{ ok: true; config: ChannelConfigState }> {
+  return await hubFetch<{ ok: true; config: ChannelConfigState }>(
+    hubUrl,
+    "/api/v1/channels/config",
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+  );
+}
+
 // ---------- Session Follow-Up Prompt Queue ----------
 
 export type QueuedTurnStatus = "queued" | "dispatched" | "cancelled";
@@ -7059,7 +7462,5 @@ export async function promoteQueuedTurnToSteer(
     { method: "POST" },
   );
 }
-
-
 
 

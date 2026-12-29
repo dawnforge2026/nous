@@ -1641,6 +1641,14 @@ export class CoreOrchestrator {
     return this.channelsCronDrafts.listChannelBindingsByChannel(channelId);
   }
 
+  public listAllChannelBindings(): ChannelBindingRecord[] {
+    return this.channelsCronDrafts.listAllChannelBindings();
+  }
+
+  public deleteChannelBinding(channelId: string, externalKey: string): boolean {
+    return this.channelsCronDrafts.deleteChannelBinding(channelId, externalKey);
+  }
+
   public enqueueChannelOutbound(
     sessionId: string,
     channelId: string,

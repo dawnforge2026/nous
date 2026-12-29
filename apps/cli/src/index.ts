@@ -18,6 +18,7 @@ import { registerAuthSearchCommands } from "./commands/auth-search.js";
 import { registerBotsCommands } from "./commands/bots.js";
 import { registerBrowserCommands } from "./commands/browser.js";
 import { registerBudgetCommands } from "./commands/budgets.js";
+import { registerChannelsCommands } from "./commands/channels.js";
 import { registerCompletionCommand } from "./commands/completion.js";
 import { registerComputerCommands } from "./commands/computer.js";
 import { registerCronOpsCommands } from "./commands/cron-ops.js";
@@ -337,6 +338,7 @@ export function buildCli(): Command {
   registerGitPtyCommands(ctx);
   registerBrowserCommands(ctx);
   registerComputerCommands(ctx);
+  registerChannelsCommands(ctx);
   registerDevicesCommands(ctx);
   registerFederationCommands(ctx);
   registerLogsCommand(ctx);

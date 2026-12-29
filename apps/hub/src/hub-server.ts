@@ -354,6 +354,7 @@ export class HubServer {
   private readonly requestedPort: number;
   private channelRoutes: ChannelRouteRule[];
   private readonly channelDefaultBots: Map<string, string>;
+  private runtimeDefaultBotId?: string;
   private readonly defaultUseSandbox: boolean;
   private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly staleInflightTurnTtlMs: number;
@@ -649,13 +650,17 @@ export class HubServer {
       this.hooks,
     );
 
+    this.runtimeDefaultBotId = opts.defaultBotId?.trim() || undefined;
     this.channels = new ChannelGateway(
       createChannelGatewayHost({
         getCtx: () => this.ctx,
         getChannelRoutes: () => this.channelRoutes,
         channelDefaultBots: this.channelDefaultBots,
       }),
-      { nonOwnerMode: opts.nonOwnerMode ?? "ignore" },
+      {
+        nonOwnerMode: opts.nonOwnerMode ?? "ignore",
+        defaultBotId: this.runtimeDefaultBotId ?? null,
+      },
     );
 
     this.cron = new HubCronScheduler(
@@ -830,6 +835,7 @@ export class HubServer {
     this.ptyProxy = new PtyWsProxy(this.nodeBridge);
 
     // Shared HubContext passed to services, routes, and MCP registrars
+    const self = this;
     this.ctx = {
       coreDb: this.coreDb,
       eventBus: this.eventBus,
@@ -862,7 +868,13 @@ export class HubServer {
       cloudPortAllowed: this.cloudPortAllowed,
       profileLogsDir,
       hubVersion,
-      defaultBotId: opts.defaultBotId,
+      get defaultBotId() {
+        return self.runtimeDefaultBotId;
+      },
+      setDefaultBotId: (botId) => {
+        this.runtimeDefaultBotId = botId && botId.trim().length > 0 ? botId.trim() : undefined;
+        this.channels.setDefaultBotId(this.runtimeDefaultBotId ?? null);
+      },
       defaultCwd: opts.defaultCwd,
       defaultUseSandbox: this.defaultUseSandbox,
       hasContinuityBriefGenerator: typeof opts.generateContinuityBrief === "function",

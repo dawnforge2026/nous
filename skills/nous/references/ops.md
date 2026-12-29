@@ -306,3 +306,20 @@ nous federation delegations [--status active|pending|running|completed|failed|ca
 nous federation overview [--limit 50] --json
 ```
 
+## IM Channel Bridge Management Console
+```bash
+# List registered IM channel adapters with sanitized live health, binding counts, and runtime routing config (zero secrets)
+nous channels list --json
+
+# Inspect, rebind, or unbind external conversation -> Nous session bindings
+nous channels bindings <channelId> --json
+nous channels rebind <channelId> --key <conversationKey> --session <sessionId> --json
+nous channels unbind <channelId> --key <conversationKey> --json
+
+# Send an owner-only connectivity test ping through a channel adapter (returns 501 NOT_SUPPORTED if unimplemented)
+nous channels test <channelId> [--chat <targetChatId>] [--text "Ping from Nous"] --json
+
+# Live-update non-owner security policy (`read_only_l0` | `ignore`) or default routing Bot without Hub restart
+nous channels config --non-owner-mode read_only_l0 --default-bot <botId> --json
+```
+

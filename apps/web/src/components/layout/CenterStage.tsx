@@ -69,6 +69,9 @@ const BotHubView = lazy(() =>
 const BrowserTakeoverView = lazy(() =>
   import("../../views/BrowserTakeoverView.js").then((m) => ({ default: m.BrowserTakeoverView })),
 );
+const DesktopCuaView = lazy(() =>
+  import("../../views/DesktopCuaView.js").then((m) => ({ default: m.DesktopCuaView })),
+);
 const NodesView = lazy(() =>
   import("../../views/NodesView.js").then((m) => ({ default: m.NodesView })),
 );
@@ -1285,10 +1288,30 @@ export function CenterStage({
               sessions={sessions}
               isMacOverlay={isMacOverlay}
               topBarLeftInset={centerTopBarLeftInset}
+              onOpenCuaForNode={(nodeId) => onNavigateAndCloseDrawer({ kind: "cua", nodeId })}
               onOpenProject={(pid) => onNavigateAndCloseDrawer({ kind: "project", projectId: pid })}
               onOpenSession={(sid) =>
                 void onNavigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null })
               }
+              onRefreshNodes={onRefreshNodes}
+            />
+          </Suspense>
+        )}
+
+        {route.kind === "cua" && (
+          <Suspense fallback={<RouteViewSkeleton />}>
+            <DesktopCuaView
+              hubUrl={hubUrl}
+              nodes={nodes}
+              initialNodeId={route.nodeId}
+              isMacOverlay={isMacOverlay}
+              topBarLeftInset={centerTopBarLeftInset}
+              onSelectNode={(nodeId) =>
+                setRoute((prev) =>
+                  prev.kind === "cua" && prev.nodeId === nodeId ? prev : { kind: "cua", nodeId },
+                )
+              }
+              onBackToNodes={() => onNavigateAndCloseDrawer({ kind: "nodes" })}
               onRefreshNodes={onRefreshNodes}
             />
           </Suspense>

@@ -1,13 +1,26 @@
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { BookOpen, ChevronDown, ChevronRight, GitBranch, Layers, Plus, Shield } from "lucide-react";
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  GitBranch,
+  Layers,
+  Plus,
+  Radio,
+  Shield,
+  Unlink,
+} from "lucide-react";
 import "../../styles/views-v2.css";
 import {
   bindSessionToWorkstream,
+  fetchSessionChannelBindings,
   formatCompactNumber,
   formatNodeDisplay,
   hubFetch,
+  unbindChannelConversation,
   type BotSummary,
+  type ChannelBindingSummary,
   type NodeSummary,
   type ProjectSummary,
   type SessionSummary,
@@ -15,6 +28,7 @@ import {
 } from "../../lib/api.js";
 import { getSessionDerivedStateMeta } from "../../lib/rollover-chains.js";
 import type { ActiveLinkContext } from "../../lib/link-policy.js";
+import { useOptionalConfirm } from "../ConfirmDialog.js";
 import { MarkdownRenderer } from "../MarkdownRenderer.js";
 import { ActiveApprovalGrantsCard } from "./ActiveApprovalGrantsCard.js";
 
@@ -53,6 +67,7 @@ export function InspectorInfoPane({
   onOpenWebPreview,
   onEditBotKnowledge,
 }: InspectorInfoPaneProps) {
+  const confirm = useOptionalConfirm();
   const [soulExpanded, setSoulExpanded] = useState(false);
   const [invariantsExpanded, setInvariantsExpanded] = useState(false);
   const [soulPreview, setSoulPreview] = useState<string>("");
@@ -61,6 +76,28 @@ export function InspectorInfoPane({
   const [showQuickBind, setShowQuickBind] = useState(false);
   const [selectedWsId, setSelectedWsId] = useState("");
   const [bindingWs, setBindingWs] = useState(false);
+  const [channelBindings, setChannelBindings] = useState<ChannelBindingSummary[]>([]);
+  const [unbindingChannelKey, setUnbindingChannelKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!active || !hubUrl || !session?.id) {
+      setChannelBindings([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    void fetchSessionChannelBindings(hubUrl, session.id, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) {
+          setChannelBindings(res.bindings);
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setChannelBindings([]);
+        }
+      });
+    return () => ctrl.abort();
+  }, [active, hubUrl, session?.id]);
 
   // Lazy-fetch raw SOUL.md / INVARIANTS.md ONLY when user expands an accordion
   useEffect(() => {
@@ -79,7 +116,39 @@ export function InspectorInfoPane({
         }
       })
       .catch(() => undefined);
-    return () => {
+    async function handleUnbindChannel(binding: ChannelBindingSummary) {
+    if (confirm) {
+      const ok = await confirm({
+        title: `解绑 IM 通道「${binding.channelId} / ${binding.conversationKey}」？`,
+        description: "解绑后该外部会话的下一条消息将创建全新 Nous 会话，不影响当前会话历史。",
+        confirmLabel: "确认解绑",
+        variant: "danger",
+      });
+      if (!ok) return;
+    }
+    const key = `${binding.channelId}::${binding.conversationKey}`;
+    setUnbindingChannelKey(key);
+    try {
+      await unbindChannelConversation(hubUrl, binding.channelId, binding.conversationKey);
+      setChannelBindings((prev) =>
+        prev.filter(
+          (item) =>
+            !(
+              item.channelId === binding.channelId &&
+              item.conversationKey === binding.conversationKey
+            ),
+        ),
+      );
+      toast.success(`已解绑 ${binding.channelId} / ${binding.conversationKey}`);
+      onRefresh?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "解绑 IM 通道失败");
+    } finally {
+      setUnbindingChannelKey(null);
+    }
+  }
+
+  return () => {
       cancelled = true;
     };
   }, [active, bot?.id, hubUrl, soulExpanded, invariantsExpanded, knowledgeLoadedForBot]);
@@ -110,6 +179,38 @@ export function InspectorInfoPane({
       toast.error(err instanceof Error ? err.message : "关联需求失败");
     } finally {
       setBindingWs(false);
+    }
+  }
+
+  async function handleUnbindChannel(binding: ChannelBindingSummary) {
+    if (confirm) {
+      const ok = await confirm({
+        title: `解绑 IM 通道「${binding.channelId} / ${binding.conversationKey}」？`,
+        description: "解绑后该外部会话的下一条消息将创建全新 Nous 会话，不影响当前会话历史。",
+        confirmLabel: "确认解绑",
+        variant: "danger",
+      });
+      if (!ok) return;
+    }
+    const key = `${binding.channelId}::${binding.conversationKey}`;
+    setUnbindingChannelKey(key);
+    try {
+      await unbindChannelConversation(hubUrl, binding.channelId, binding.conversationKey);
+      setChannelBindings((prev) =>
+        prev.filter(
+          (item) =>
+            !(
+              item.channelId === binding.channelId &&
+              item.conversationKey === binding.conversationKey
+            ),
+        ),
+      );
+      toast.success(`已解绑 ${binding.channelId} / ${binding.conversationKey}`);
+      onRefresh?.();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "解绑 IM 通道失败");
+    } finally {
+      setUnbindingChannelKey(null);
     }
   }
 
@@ -244,6 +345,77 @@ export function InspectorInfoPane({
               </div>
             )}
           </div>
+
+          {channelBindings.length > 0 && (
+            <div
+              data-testid="inspector-channel-bindings"
+              style={{
+                marginTop: 4,
+                paddingTop: 8,
+                borderTop: "1px solid var(--border-hairline)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
+              <div className="v2-info-row">
+                <span className="v2-info-label" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <Radio size={12} color="var(--accent-primary)" /> 已绑定 IM 通道 ({channelBindings.length})
+                </span>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                {channelBindings.map((b) => {
+                  const key = `${b.channelId}::${b.conversationKey}`;
+                  return (
+                    <div
+                      key={key}
+                      data-testid={`inspector-channel-pill-${b.channelId}-${b.conversationKey}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                        padding: "4px 8px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-subtle)",
+                        border: "1px solid var(--border-hairline)",
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                        <span className="ui-badge mono" style={{ fontSize: 10 }}>
+                          {b.channelId}
+                        </span>
+                        <code
+                          className="mono"
+                          title={b.conversationKey}
+                          style={{
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          {b.conversationKey}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                        data-testid={`inspector-unbind-channel-btn-${b.channelId}-${b.conversationKey}`}
+                        style={{ height: 20, padding: "0 6px", fontSize: 10.5, flexShrink: 0 }}
+                        disabled={unbindingChannelKey === key}
+                        onClick={() => void handleUnbindChannel(b)}
+                      >
+                        <Unlink size={10} />
+                        <span>解绑</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

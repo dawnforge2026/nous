@@ -17,6 +17,7 @@ import {
   Loader2,
   MessageSquare,
   MessagesSquare,
+  Monitor,
   Moon,
   PanelLeft,
   PanelRight,
@@ -167,7 +168,7 @@ export interface CommandPaletteProps {
   onSelectWorkstream?: (workstreamId: string) => void;
   onCreateWorkstream?: () => void;
   onOpenGlobalSearch?: () => void;
-  onNavigate: (view: "inbox" | "nodes" | "browser" | "observatory" | "settings") => void;
+  onNavigate: (view: "inbox" | "nodes" | "cua" | "browser" | "observatory" | "settings") => void;
   onToggleTheme: () => void;
 }
 
@@ -1235,6 +1236,15 @@ export function CommandPalette({
                     >
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                         <Server size={15} /> 主机与节点管理
+                      </span>
+                    </Command.Item>
+                    <Command.Item
+                      data-testid="cmdk-open-cua"
+                      value="action goto cua desktop computer use 打开桌面 CUA 控制台 远程桌面 窗口控制"
+                      onSelect={() => closeAfter(() => onNavigate("cua"))}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <Monitor size={15} color="var(--accent-primary)" /> 打开桌面 CUA 控制台
                       </span>
                     </Command.Item>
                     <Command.Item

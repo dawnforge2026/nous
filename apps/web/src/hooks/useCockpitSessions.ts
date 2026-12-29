@@ -1158,6 +1158,8 @@ export function useCockpitSessions({
       pageTitle = `${activeProject.name} — Nous`;
     } else if (route.kind === "nodes") {
       pageTitle = "主机与节点 — Nous";
+    } else if (route.kind === "cua") {
+      pageTitle = "远程桌面 CUA 控制台 — Nous";
     } else if (route.kind === "browser") {
       pageTitle =
         pendingTakeoverCount > 0 ? `浏览器接管 (${pendingTakeoverCount}) — Nous` : "浏览器接管 — Nous";

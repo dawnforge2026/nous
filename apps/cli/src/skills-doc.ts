@@ -104,6 +104,7 @@ This manual is version-bound to the installed \`nous\` binary. Always use \`--js
 - \`nous workstreams archive <workstreamId> [--summary "<md>"|--summary-file <path>] [--keep-sessions] [--cancel-running] [--remove-worktrees <csv>] [--force-worktrees <csv>] --json\` — Freeze brief, archive sessions, index closure summary, and safely reclaim selected worktrees.
 - \`nous workstreams reopen <workstreamId> [--restore-sessions] --json\` — Reactivate an archived workstream.
 - \`nous federation peers --json\` / \`nous federation delegations [--status active|pending|running|completed|failed|cancelled] [--limit <n>] --json\` / \`nous federation overview [--limit <n>] --json\` — Inspect sanitized Cross-Hub Federation peers, DLP status, summary counters, and external delegations.
+- \`nous channels list --json\` / \`nous channels bindings <channelId> --json\` / \`nous channels rebind <channelId> --key <conversationKey> --session <sessionId> --json\` / \`nous channels unbind <channelId> --key <conversationKey> --json\` / \`nous channels test <channelId> [--chat <targetChatId>] [--text <msg>] --json\` / \`nous channels config [--non-owner-mode read_only_l0|ignore] [--default-bot <botId>] --json\` — Inspect sanitized IM channel adapter health (zero secret fields), manage conversation bindings, send owner-only test pings, and live-update \`nonOwnerMode\` / default Bot routing without Hub restart.
 
 ## Remote Browser (\`agent-browser\`), Persistent PTY (\`herdr-core\` + built-in interactive PTY) & Git Time Machine
 
