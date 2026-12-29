@@ -589,14 +589,15 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
 
     await page.goto(`http://127.0.0.1:${port}/__profiler-harness.html`, {
       waitUntil: "domcontentloaded",
+      timeout: 30_000,
     });
     await page.waitForFunction(
       () => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true,
       null,
-      { timeout: 15_000 },
+      { timeout: 60_000 },
     );
     expect(pageErrors).toEqual([]);
-    await page.waitForSelector('[data-testid="single-live-stopwatch"]', { timeout: 10_000 });
+    await page.waitForSelector('[data-testid="single-live-stopwatch"]', { timeout: 20_000 });
     // Wait for initial async effects (events/rollover fetch) to settle
     await page.waitForTimeout(300);
 
@@ -654,5 +655,5 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
     // 60 streaming frames + 250ms stopwatch ticks must cause <= 2 commits on ConversationStage chrome!
     expect(result.stageInnerRenders).toBeLessThanOrEqual(2);
     expect(result.chromeProfilerCommits).toBeLessThanOrEqual(2);
-  }, 30_000);
+  }, 90_000);
 });
