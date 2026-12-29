@@ -419,6 +419,7 @@ struct ApprovalCardView: View {
     let requireFaceId: Bool
     var store: MultiHubStore? = nil
     var onOpenSession: (() -> Void)? = nil
+    var onInspectDiff: (() -> Void)? = nil
     let onResolve: (ApprovalDecision) async -> Void
 
     @State private var isSubmitting = false
@@ -427,6 +428,7 @@ struct ApprovalCardView: View {
     @State private var isExpired = false
     @State private var didAutoRefreshOnExpiry = false
     @State private var biometricCancelledHint = false
+    @State private var showInlineDiffSheet = false
 
     private var commandText: String? {
         let preview = approval.commandPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -533,6 +535,35 @@ struct ApprovalCardView: View {
             // Command Preview Box with Crimson Danger Rail, `▶` Matched Line Highlight, Collapsible >8 Lines & Copy
             if let cmd = commandText {
                 commandPreviewBox(cmd)
+            }
+
+            // Compact Inspect Diff button for git/file-mutating L2 approvals
+            if approval.isLikelyGitOrFileMutating && (onInspectDiff != nil || store != nil) {
+                HStack {
+                    Button {
+                        Haptics.light()
+                        if let onInspectDiff {
+                            onInspectDiff()
+                        } else {
+                            showInlineDiffSheet = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.forwardslash.minus")
+                                .font(.caption2.weight(.semibold))
+                            Text(L10n.t("Inspect Diff", "查看变更 Diff"))
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.26), lineWidth: 0.75))
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("approval-inspect-diff-\(approval.approvalId)")
+                    Spacer()
+                }
             }
 
             if biometricCancelledHint {
@@ -706,6 +737,16 @@ struct ApprovalCardView: View {
             }
             isExpired = true
             await triggerOneTimeExpiryRefresh()
+        }
+        .sheet(isPresented: $showInlineDiffSheet) {
+            if let store {
+                let targetWorktree = store.snapshot.sessions.first(where: { $0.id == approval.sessionId })?.worktreePath
+                SessionDiffSheetView(
+                    store: store,
+                    sessionId: approval.sessionId,
+                    worktreePath: targetWorktree
+                )
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval-card-\(approval.approvalId)")

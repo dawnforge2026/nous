@@ -121,6 +121,8 @@ struct ConversationDetailView: View {
     @State private var renameSessionDraft: String = ""
     @State private var pendingSlashSheetAction: PendingSlashSheetAction? = nil
     @State private var showSessionInspector = false
+    @State private var showSideChatSheet = false
+    @State private var diffSheetSessionId: String? = nil
     @State private var showNativeSlashSheet = false
     @State private var activeNativeCommand: ProviderSlashCommand? = nil
     @State private var isSwitchingMode = false
@@ -506,6 +508,17 @@ struct ConversationDetailView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     Haptics.light()
+                    showSideChatSheet = true
+                } label: {
+                    Image(systemName: "bubble.left.and.text.bubble.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                }
+                .accessibilityLabel(L10n.t("Side Chat", "旁聊"))
+                .accessibilityIdentifier("conversation-sidechat-button")
+
+                Button {
+                    Haptics.light()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isFindBarPresented.toggle()
                     }
@@ -617,7 +630,37 @@ struct ConversationDetailView: View {
             ToolCallDetailSheet(call: call)
         }
         .sheet(isPresented: $showSessionInspector) {
-            SessionInspectorSheetView(store: store, sessionId: sessionId)
+            SessionInspectorSheetView(
+                store: store,
+                sessionId: sessionId,
+                onQuoteToComposer: { quoted in
+                    appendQuotedTextToComposer(quoted)
+                }
+            )
+        }
+        .sheet(isPresented: $showSideChatSheet) {
+            SideChatSheetView(
+                store: store,
+                parentSessionId: sessionId,
+                onInsertIntoMainComposer: { quoted in
+                    appendQuotedTextToComposer(quoted)
+                }
+            )
+        }
+        .sheet(isPresented: Binding(
+            get: { diffSheetSessionId != nil },
+            set: { if !$0 { diffSheetSessionId = nil } }
+        )) {
+            if let targetSid = diffSheetSessionId {
+                SessionDiffSheetView(
+                    store: store,
+                    sessionId: targetSid,
+                    worktreePath: session?.worktreePath,
+                    onQuoteToComposer: { quoted in
+                        appendQuotedTextToComposer(quoted)
+                    }
+                )
+            }
         }
         .sheet(isPresented: $showNativeSlashSheet, onDismiss: {
             executePendingSlashSheetAction()
@@ -691,6 +734,17 @@ struct ConversationDetailView: View {
     }
 
     // MARK: - Timeline Memoization & Find Cache
+
+    private func appendQuotedTextToComposer(_ quoted: String) {
+        let trimmed = quoted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composerText = trimmed
+        } else {
+            composerText = composerText.trimmingCharacters(in: .newlines) + "\n\n" + trimmed
+        }
+        isComposerFocused = true
+    }
 
     private func rebuildTimelineCache() {
         let events = store.activeSessionEvents
@@ -1480,6 +1534,9 @@ struct ConversationDetailView: View {
                                 bot: resolvedBot,
                                 requireFaceId: store.requireFaceIdForHardL2,
                                 store: store,
+                                onInspectDiff: {
+                                    diffSheetSessionId = approval.sessionId
+                                },
                                 onResolve: { decision in
                                     await store.resolveApproval(approval, decision: decision)
                                 }

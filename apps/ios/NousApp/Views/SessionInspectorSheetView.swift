@@ -10,6 +10,7 @@ import UIKit
 struct SessionInspectorSheetView: View {
     @Bindable var store: MultiHubStore
     let sessionId: String
+    var onQuoteToComposer: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var isEditingTitle = false
@@ -30,6 +31,7 @@ struct SessionInspectorSheetView: View {
     @State private var showDeleteConfirm = false
     @State private var isDeletingSession = false
     @State private var pendingSharePayload: LazySharePayload? = nil
+    @State private var showSessionDiff = false
     @State private var isSwitchingMode = false
     @State private var switchingConfigId: String? = nil
 
@@ -228,6 +230,19 @@ struct SessionInspectorSheetView: View {
         .presentationDetents([.medium, .large])
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)
+        }
+        .sheet(isPresented: $showSessionDiff) {
+            SessionDiffSheetView(
+                store: store,
+                sessionId: sessionId,
+                worktreePath: workspaceRootCwd,
+                onQuoteToComposer: onQuoteToComposer.map { callback in
+                    { quoted in
+                        callback(quoted)
+                        dismiss()
+                    }
+                }
+            )
         }
         .task(id: sessionId) {
             await loadPushMuteState()
@@ -698,6 +713,35 @@ struct SessionInspectorSheetView: View {
             .accessibilityIdentifier("inspector-provenance-card")
 
             if let cwd = workspaceRootCwd, !session.nodeId.isEmpty {
+                Button {
+                    Haptics.light()
+                    showSessionDiff = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus.forwardslash.minus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.ok)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.t("Changes / Diff", "代码变更 / Diff"))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(NousTheme.inkPrimary)
+                            Text(L10n.t("Inspect working tree, base diff & checkpoints", "查看工作区差异、基线对比与检查点"))
+                                .font(.caption2)
+                                .foregroundStyle(NousTheme.inkSecondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkTertiary)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(NousTheme.cardBackground)
+                .accessibilityIdentifier("inspector-changes-diff-button")
+
                 NavigationLink {
                     WorkspaceFilesBrowserView(
                         store: store,

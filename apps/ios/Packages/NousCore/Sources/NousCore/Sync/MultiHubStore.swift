@@ -190,6 +190,18 @@ public final class MultiHubStore: SyncEngineDelegate {
         return hubs.first(where: { $0.id == id }) ?? hubs.first
     }
 
+    internal var sharedEngine: SyncEngine? {
+        activeEngine
+    }
+
+    internal var sharedBiometricGuard: BiometricGuard {
+        biometricGuard
+    }
+
+    internal func setLastErrorMessage(_ message: String?) {
+        lastErrorMessage = message
+    }
+
     public func showError(_ message: String) {
         lastErrorMessage = message
     }

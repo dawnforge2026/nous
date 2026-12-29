@@ -30,6 +30,7 @@ private enum WorkstreamModalSheet: Identifiable {
 struct WorkstreamDetailView: View {
     @Bindable var store: MultiHubStore
     let workstreamId: String
+    var initialDocSlug: String? = nil
     var onSelectSession: ((String) -> Void)? = nil
 
     @State private var activeTab: WorkstreamDetailTab = .docs
@@ -231,9 +232,12 @@ struct WorkstreamDetailView: View {
             await loadWorkstreamDetail(forceReloadActiveDoc: true)
         }
         .task(id: workstreamId) {
-            selectedDocSlug = nil
+            selectedDocSlug = initialDocSlug
             loadedDocsBySlug = [:]
             await loadWorkstreamDetail()
+            if let slug = initialDocSlug, !slug.isEmpty {
+                await loadDocIfNeeded(slug: slug)
+            }
         }
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)

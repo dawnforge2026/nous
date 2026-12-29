@@ -2000,6 +2000,10 @@ public actor SyncEngine {
         await MainActor.run { del?.syncEngineDidFollowRollover(from: oldId, to: newId) }
     }
 
+    internal func removeCachedSessionEvents(sessionId: String) async {
+        try? await cacheStore.removeSessionEvents(sessionId: sessionId, hubId: hub.id, policy: hub.storagePolicy)
+    }
+
     private func urlEscape(_ value: String) -> String {
         Self.escapePathSegment(value)
     }
