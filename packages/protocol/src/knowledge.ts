@@ -860,6 +860,59 @@ export const MEMORY_CARD_MAX_BODY_BYTES = 2048;
 export const MEMORY_CARD_MAX_SUMMARY_CHARS = 160;
 export const MEMORY_CARD_DEFAULT_STALE_DAYS = 60;
 export const MEMORY_L4_INDEX_MAX_BYTES = 2048;
+export const MEMORY_CARD_MAX_PATH_GLOBS = 16;
+export const MEMORY_CARD_MAX_STAGE_TAGS = 8;
+export const MEMORY_CARD_PATH_GLOB_MAX_CHARS = 128;
+export const MEMORY_CARD_STAGE_TAG_REGEX = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+
+const SAFE_MEMORY_PATH_GLOB_CHARS_RE = /^[A-Za-z0-9._/*?[\]{}-]+$/;
+const MEMORY_PATH_TRAVERSAL_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+/**
+ * Validates that a memory card `pathGlobs` entry is a safe relative glob pattern
+ * (e.g. `apps/web/**`, `packages/protocol/**`) with zero path traversal or absolute prefixes.
+ */
+export function isSafeMemoryPathGlob(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MEMORY_CARD_PATH_GLOB_MAX_CHARS) return false;
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.startsWith("~")) return false;
+  if (WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) return false;
+  if (trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  if (!SAFE_MEMORY_PATH_GLOB_CHARS_RE.test(trimmed)) return false;
+  if (MEMORY_PATH_TRAVERSAL_RE.test(trimmed)) return false;
+  return true;
+}
+
+export const MemoryCardPathGlobSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(MEMORY_CARD_PATH_GLOB_MAX_CHARS)
+  .refine(
+    isSafeMemoryPathGlob,
+    "pathGlob must be a safe relative glob pattern without '..' or absolute prefix",
+  );
+
+export const MemoryCardPathGlobsSchema = z
+  .array(MemoryCardPathGlobSchema)
+  .max(MEMORY_CARD_MAX_PATH_GLOBS);
+
+export const MemoryCardStageTagSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32)
+  .transform((v) => v.toLowerCase())
+  .pipe(
+    z
+      .string()
+      .regex(MEMORY_CARD_STAGE_TAG_REGEX, "stageTag must match ^[a-z0-9][a-z0-9._-]{0,31}$"),
+  );
+
+export const MemoryCardStageTagsSchema = z
+  .array(MemoryCardStageTagSchema)
+  .max(MEMORY_CARD_MAX_STAGE_TAGS);
 
 export const DEFAULT_MEMORY_QUOTAS = {
   global: 30,
@@ -921,6 +974,8 @@ export const MemoryCardRecordSchema = z.object({
   byteSize: z.number().int().nonnegative(),
   hitCount: z.number().int().nonnegative(),
   lastHitAt: z.number().int().nonnegative().nullable(),
+  pathGlobs: MemoryCardPathGlobsSchema.optional(),
+  stageTags: MemoryCardStageTagsSchema.optional(),
 });
 export type MemoryCardRecord = z.infer<typeof MemoryCardRecordSchema>;
 
@@ -941,6 +996,8 @@ export const MemoryCardUpsertInputSchema = z.object({
   verifiedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "verifiedAt must be YYYY-MM-DD").optional(),
   sourceSession: z.string().trim().min(1).max(128).optional(),
   commitMessage: z.string().trim().max(200).optional(),
+  pathGlobs: MemoryCardPathGlobsSchema.optional(),
+  stageTags: MemoryCardStageTagsSchema.optional(),
 });
 export type MemoryCardUpsertInput = z.infer<typeof MemoryCardUpsertInputSchema>;
 
@@ -990,6 +1047,8 @@ export const MemoryConsolidationOpSchema = z.discriminatedUnion("op", [
     summary: z.string().trim().min(1).max(MEMORY_CARD_MAX_SUMMARY_CHARS),
     content: z.string().min(1),
     ttlDays: z.number().int().positive().max(3650).nullable().optional(),
+    pathGlobs: MemoryCardPathGlobsSchema.optional(),
+    stageTags: MemoryCardStageTagsSchema.optional(),
     reason: z.string().trim().max(240).optional(),
   }),
   z.object({

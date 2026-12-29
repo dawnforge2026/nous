@@ -10,6 +10,7 @@ import {
   buildMemoryPromoteDraftContent,
   KnowledgeGuardError,
   toProjectSlug,
+  type SelectedMemoryCardMatch,
 } from "@nous/knowledge";
 import type {
   KnowledgeMemoryDiagnostics,
@@ -303,6 +304,8 @@ export class MemoryService implements MemoryServiceFacade {
       ttlDays: input.ttlDays ?? null,
       verifiedAt: input.verifiedAt,
       sourceSession: input.sourceSession ?? null,
+      pathGlobs: input.pathGlobs,
+      stageTags: input.stageTags,
       commitMessage: input.commitMessage,
     });
 
@@ -311,6 +314,62 @@ export class MemoryService implements MemoryServiceFacade {
       card: this.enrichCard(result.card, lookups),
       commitOid: result.commitOid,
     };
+  }
+
+  public selectRelevantCards(opts: {
+    projectId?: string | null;
+    botId?: string | null;
+    stageTag?: string | null;
+    targetPaths?: readonly string[];
+    categories?: readonly MemoryCardCategory[];
+    maxCards?: number;
+    maxBytes?: number;
+    recordHits?: boolean;
+  }): SelectedMemoryCardMatch[] {
+    let projectSlug: string | null = null;
+    if (opts.projectId?.trim()) {
+      try {
+        projectSlug = this.resolveProjectScope(opts.projectId, { requireKnownProject: false }).slug;
+      } catch {
+        projectSlug = null;
+      }
+    }
+
+    let botSlug: string | null = null;
+    if (opts.botId?.trim()) {
+      try {
+        botSlug = this.resolveBotScope(opts.botId, { requireKnownBot: false }).slug;
+      } catch {
+        botSlug = null;
+      }
+    }
+
+    const result = this.ctx.knowledge.memory.selectRelevantMemoryCards({
+      projectSlug,
+      botSlug,
+      stageTag: opts.stageTag,
+      targetPaths: opts.targetPaths,
+      categories: opts.categories,
+      maxCards: opts.maxCards,
+      maxBytes: opts.maxBytes,
+    });
+
+    if (opts.recordHits !== false) {
+      for (const match of result.matches) {
+        this.ctx.orchestrator.recordMemoryCardHit({
+          scope: match.card.scope,
+          scopeId: match.card.scopeId,
+          category: match.card.category,
+          key: match.card.key,
+        });
+      }
+    }
+
+    const lookups = this.buildRegistryLookups();
+    return result.matches.map((match) => ({
+      ...match,
+      card: this.enrichCard(match.card, lookups),
+    }));
   }
 
   public async deleteCard(opts: {

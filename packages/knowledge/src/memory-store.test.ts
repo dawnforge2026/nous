@@ -6,9 +6,13 @@ import {
   buildMemoryPromoteDraftContent,
   KnowledgeGuardError,
   KnowledgeRegistry,
+  matchesMemoryPathGlob,
   MemoryStore,
   parseAndValidateInvariants,
   parseAndValidateSkillMarkdown,
+  parseMemoryCardMarkdown,
+  selectRelevantMemoryCards,
+  serializeMemoryCardMarkdown,
 } from "./index.js";
 
 describe("@nous/knowledge bounded state memory store & L4 turn context", () => {
@@ -363,5 +367,212 @@ describe("@nous/knowledge bounded state memory store & L4 turn context", () => {
     const parsedInv = parseAndValidateInvariants(invDraft.contentMd);
     expect(parsedInv.entries).toHaveLength(1);
     expect(parsedInv.entries[0]?.verifiedAt).toBe("2026-12-28");
+  });
+
+  it("round-trips pathGlobs and stageTags through YAML frontmatter while keeping legacy cards identical", async () => {
+    const repoDir = makeTempDir("nous-mem-path-meta-");
+    const store = new MemoryStore(repoDir);
+
+    const legacySerialized = serializeMemoryCardMarkdown({
+      key: "legacy-note",
+      category: "env",
+      summary: "Legacy card without pathGlobs or stageTags",
+      updatedAt: "2026-12-29",
+      verifiedAt: "2026-12-29",
+      content: "Plain body without path or stage metadata.",
+    });
+    expect(legacySerialized.markdown).not.toContain("path_globs");
+    expect(legacySerialized.markdown).not.toContain("stage_tags");
+    const legacyParsed = parseMemoryCardMarkdown(legacySerialized.markdown);
+    expect(legacyParsed.pathGlobs).toBeUndefined();
+    expect(legacyParsed.stageTags).toBeUndefined();
+
+    const upsertRes = await store.upsertCard({
+      scope: "project",
+      scopeSlug: "nous",
+      category: "pitfall",
+      key: "web-sandbox-rule",
+      summary: "Keep InlineVisualCard sandbox strict without allow-same-origin",
+      content: "InlineVisualCard must keep sandbox=allow-scripts only.",
+      pathGlobs: ["apps/web/**", "apps/web/src/components/InlineVisualCard.tsx"],
+      stageTags: ["Dev", "QA"],
+      now: new Date("2026-12-29T00:00:00Z"),
+    });
+    expect(upsertRes.card.pathGlobs).toEqual([
+      "apps/web/**",
+      "apps/web/src/components/InlineVisualCard.tsx",
+    ]);
+    expect(upsertRes.card.stageTags).toEqual(["dev", "qa"]);
+
+    const loaded = store.readCard({
+      scope: "project",
+      scopeSlug: "nous",
+      category: "pitfall",
+      key: "web-sandbox-rule",
+    });
+    expect(loaded?.pathGlobs).toEqual([
+      "apps/web/**",
+      "apps/web/src/components/InlineVisualCard.tsx",
+    ]);
+    expect(loaded?.stageTags).toEqual(["dev", "qa"]);
+
+    // Unsafe pathGlobs rejected on upsert
+    await expect(
+      store.upsertCard({
+        scope: "project",
+        scopeSlug: "nous",
+        category: "map",
+        key: "bad-glob",
+        summary: "Unsafe glob",
+        content: "Should fail",
+        pathGlobs: ["../secrets/**"],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_MEMORY_FRONTMATTER" });
+  });
+
+  it("matches relative/absolute paths safely and scores selectRelevantMemoryCards in deterministic priority order within byte budget", async () => {
+    expect(matchesMemoryPathGlob("apps/web/src/App.tsx", "apps/web/**")).toBe(true);
+    expect(matchesMemoryPathGlob("apps/web", "apps/web/**")).toBe(true);
+    expect(matchesMemoryPathGlob("apps/web-legacy/src/App.tsx", "apps/web/**")).toBe(false);
+    expect(
+      matchesMemoryPathGlob(
+        "/workspace/repo/worktrees/feat-1/packages/protocol/src/knowledge.ts",
+        "packages/protocol/**",
+      ),
+    ).toBe(true);
+    expect(matchesMemoryPathGlob("packages/protocol/src/knowledge.ts", "packages/protocol/src/*.ts")).toBe(
+      true,
+    );
+    expect(matchesMemoryPathGlob("apps/hub/src/context.ts", "../escape/**")).toBe(false);
+
+    const repoDir = makeTempDir("nous-mem-select-");
+    const store = new MemoryStore(repoDir);
+    const now = new Date("2026-12-29T00:00:00Z");
+
+    await store.upsertCard({
+      scope: "global",
+      category: "pitfall",
+      key: "global-pitfall",
+      summary: "Global pitfall baseline",
+      content: "Global pitfall details.",
+      now,
+    });
+    await store.upsertCard({
+      scope: "bot",
+      scopeSlug: "coder",
+      category: "map",
+      key: "bot-map",
+      summary: "Bot map baseline",
+      content: "Bot map details.",
+      now,
+    });
+    await store.upsertCard({
+      scope: "bot",
+      scopeSlug: "coder",
+      category: "pitfall",
+      key: "bot-pitfall",
+      summary: "Bot pitfall baseline",
+      content: "Bot pitfall details.",
+      now,
+    });
+    await store.upsertCard({
+      scope: "project",
+      scopeSlug: "nous",
+      category: "map",
+      key: "proj-map",
+      summary: "Project map baseline",
+      content: "Project map details.",
+      now,
+    });
+    await store.upsertCard({
+      scope: "project",
+      scopeSlug: "nous",
+      category: "pitfall",
+      key: "proj-pitfall",
+      summary: "Project pitfall baseline",
+      content: "Project pitfall details.",
+      now,
+    });
+    await store.upsertCard({
+      scope: "bot",
+      scopeSlug: "coder",
+      category: "env",
+      key: "qa-stage-card",
+      summary: "QA stage checklist",
+      content: "Always run targeted black-box E2E checks.",
+      stageTags: ["qa"],
+      now,
+    });
+    await store.upsertCard({
+      scope: "project",
+      scopeSlug: "nous",
+      category: "map",
+      key: "protocol-glob-card",
+      summary: "Protocol glob match",
+      content: "Schemas live in packages/protocol/src.",
+      pathGlobs: ["packages/protocol/**"],
+      now,
+    });
+    await store.upsertCard({
+      scope: "project",
+      scopeSlug: "nous",
+      category: "pitfall",
+      key: "protocol-exact-card",
+      summary: "Exact file pitfall",
+      content: "knowledge.ts requires Zod v4 schemas.",
+      pathGlobs: ["packages/protocol/src/knowledge.ts"],
+      now,
+    });
+    // Card from a different project must be ignored
+    await store.upsertCard({
+      scope: "project",
+      scopeSlug: "other-project",
+      category: "pitfall",
+      key: "wrong-project-card",
+      summary: "Must not leak across projects",
+      content: "Other project secret map.",
+      pathGlobs: ["packages/protocol/src/knowledge.ts"],
+      now,
+    });
+
+    const selected = selectRelevantMemoryCards({
+      store,
+      projectSlug: "nous",
+      botSlug: "coder",
+      stageTag: "qa",
+      targetPaths: ["packages/protocol/src/knowledge.ts"],
+      maxCards: 8,
+      maxBytes: 4096,
+      now,
+    });
+
+    expect(selected.cards.map((c) => c.key)).toEqual([
+      "protocol-exact-card",
+      "protocol-glob-card",
+      "qa-stage-card",
+      "proj-pitfall",
+      "proj-map",
+      "bot-pitfall",
+      "bot-map",
+      "global-pitfall",
+    ]);
+    expect(selected.cards.map((c) => c.key)).not.toContain("wrong-project-card");
+    expect(selected.matches[0]?.matchedPathGlobs).toEqual(["packages/protocol/src/knowledge.ts"]);
+    expect(selected.matches[2]?.matchedStageTag).toBe("qa");
+
+    // Byte budget enforcement
+    const tightlyCapped = store.selectRelevantMemoryCards({
+      projectSlug: "nous",
+      botSlug: "coder",
+      stageTag: "qa",
+      targetPaths: ["packages/protocol/src/knowledge.ts"],
+      maxCards: 8,
+      maxBytes: 220,
+      now,
+    });
+    expect(tightlyCapped.cards.length).toBeGreaterThanOrEqual(1);
+    expect(tightlyCapped.cards.length).toBeLessThan(8);
+    expect(tightlyCapped.totalBytes).toBeLessThanOrEqual(220);
+    expect(tightlyCapped.cards[0]?.key).toBe("protocol-exact-card");
   });
 });

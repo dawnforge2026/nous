@@ -491,6 +491,11 @@ export class DelegationService implements DelegationServiceFacade {
       }
     }
 
+    const targetPaths = Array.isArray(task.targetPaths)
+      ? task.targetPaths.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      : undefined;
+    const skipContextPack = task.skipContextPack === true ? true : undefined;
+
     return {
       targetBot,
       childSess,
@@ -500,7 +505,22 @@ export class DelegationService implements DelegationServiceFacade {
       createdNewSession,
       ...(inheritedSoftGrants ? { inheritedSoftGrants } : {}),
       ...(createdNewWorktree ? { createdNewWorktree } : {}),
+      ...(targetPaths && targetPaths.length > 0 ? { targetPaths } : {}),
+      ...(skipContextPack ? { skipContextPack } : {}),
     };
+  }
+
+  /**
+   * Compiles a pre-run `<context_pack>` for a prepared delegated child session (opt-out safe).
+   */
+  public async compilePreRunContextForChild(
+    prepared: Pick<PreparedDelegatedTask, "childSess" | "prompt" | "targetPaths" | "skipContextPack">,
+  ) {
+    return this.ctx.services.contextCompiler.compilePreRunContextPack(prepared.childSess, {
+      prompt: prepared.prompt,
+      targetPaths: prepared.targetPaths,
+      disabled: prepared.skipContextPack === true,
+    });
   }
 
   /**

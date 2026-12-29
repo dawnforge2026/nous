@@ -932,3 +932,39 @@ export const ProviderCatalogEntrySchema = z.object({
   supportsEffort: z.boolean().optional(),
 });
 export type ProviderCatalogEntry = z.infer<typeof ProviderCatalogEntrySchema>;
+
+export const BOT_SOFT_ROLLOVER_STEPS_MIN = 50;
+export const BOT_SOFT_ROLLOVER_STEPS_MAX = 500;
+
+export const BotSoftRolloverStepsSchema = z
+  .number()
+  .int()
+  .min(BOT_SOFT_ROLLOVER_STEPS_MIN)
+  .max(BOT_SOFT_ROLLOVER_STEPS_MAX);
+
+export const BotRolloverConfigSchema = z.object({
+  softRolloverSteps: BotSoftRolloverStepsSchema.optional(),
+});
+export type BotRolloverConfig = z.infer<typeof BotRolloverConfigSchema>;
+
+/**
+ * Extracts and validates optional `softRolloverSteps` (50..500) from a Bot's `config_json`
+ * string or parsed config object. Returns `null` when unset or out of bounds.
+ */
+export function parseBotSoftRolloverSteps(rawConfig: unknown): number | null {
+  let obj: unknown = rawConfig;
+  if (typeof rawConfig === "string") {
+    const trimmed = rawConfig.trim();
+    if (!trimmed) return null;
+    try {
+      obj = JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const rawSteps = (obj as Record<string, unknown>).softRolloverSteps;
+  if (rawSteps === undefined || rawSteps === null) return null;
+  const parsed = BotSoftRolloverStepsSchema.safeParse(rawSteps);
+  return parsed.success ? parsed.data : null;
+}
