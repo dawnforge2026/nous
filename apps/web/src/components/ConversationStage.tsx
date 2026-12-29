@@ -336,7 +336,7 @@ function ConversationStageInner({
       )}
 
       <MemoConversationHeader
-        session={session} bot={bot} node={node} project={project}
+        hubUrl={hubUrl} session={session} bot={bot} node={node} project={project}
         activeStreamSessionId={stream.activeStreamSessionId}
         topBarLeftInset={topBarLeftInset} isMacOverlay={isMacOverlay} inspectorOpen={inspectorOpen}
         editingTitle={actions.editingTitle} setEditingTitle={actions.setEditingTitle}

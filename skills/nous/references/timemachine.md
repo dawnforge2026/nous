@@ -27,6 +27,11 @@ nous worktree diff --node <nodeId> --worktree <absWorktreePath> --mode working_t
 nous worktree commits --node <nodeId> --worktree <absWorktreePath> [--base <ref>] [--limit 30] --json
 nous worktree commit-diff --node <nodeId> --worktree <absWorktreePath> --sha <commitSha> --json
 nous worktree stage --node <nodeId> --worktree <absWorktreePath> --paths <file1,file2> [--unstage] --json
+nous worktree commit [--node <nodeId>] --worktree <absWorktreePath> -m "<message>" [--stage-all] --json
+nous worktree discard [--node <nodeId>] --worktree <absWorktreePath> --paths <file1,file2> [--include-untracked] --json
+nous worktree checkout [--node <nodeId>] --worktree <absWorktreePath> --branch <branch> [--create] [--base <ref>] --json
+nous worktree push [--node <nodeId>] --worktree <absWorktreePath> [--remote origin] [--branch <branch>] [--set-upstream] --json
+nous worktree pr-status [--node <nodeId>] --worktree <absWorktreePath> --json
 nous worktree remove --node <nodeId> --repo <absRepoPath> --worktree <absWorktreePath> [--force] --json
 nous worktree gc --repo <absRepoPath> [--dry-run] [--force] [--prune-checkpoints] --json
 ```

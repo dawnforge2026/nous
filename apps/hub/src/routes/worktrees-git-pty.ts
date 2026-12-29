@@ -6,11 +6,16 @@ import {
   RepoReadFileParamsSchema,
   TerminalAttentionReplyParamsSchema,
   TerminalAttentionStatusSchema,
+  WorktreeCheckoutParamsSchema,
   WorktreeCommitDiffParamsSchema,
   WorktreeCommitLogParamsSchema,
+  WorktreeCommitParamsSchema,
   WorktreeCreateParamsSchema,
+  WorktreeDiscardParamsSchema,
   WorktreeListParamsSchema,
   WorktreeLiveDiffModeSchema,
+  WorktreePrStatusParamsSchema,
+  WorktreePushParamsSchema,
   WorktreeRemoveParamsSchema,
   WorktreeStageParamsSchema,
   type RepoListFilesResult,
@@ -19,9 +24,14 @@ import {
   type SessionWorkspaceLiveGit,
   type TerminalAttentionRecord,
   type TerminalAttentionStatus,
+  type WorktreeCheckoutResult,
   type WorktreeCommitDiffResult,
   type WorktreeCommitLogResult,
+  type WorktreeCommitResult,
+  type WorktreeDiscardResult,
   type WorktreeLiveDiffResult,
+  type WorktreePrStatusResult,
+  type WorktreePushResult,
   type WorktreeStatus,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
@@ -243,27 +253,56 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
   });
 
   app.get("/api/v1/nodes/:nodeId/worktrees/status", async (c) => {
-    const nodeId = c.req.param("nodeId");
-    const worktreePath = c.req.query("worktreePath")?.trim() ?? "";
-    if (!worktreePath) {
-      return c.json(
-        { error: "MISSING_WORKTREE_PATH", message: "worktreePath query parameter is required" },
-        400,
+    try {
+      const nodeId = c.req.param("nodeId");
+      const node = ctx.orchestrator.getNode(nodeId);
+      if (!node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+      }
+      const worktreePath = c.req.query("worktreePath")?.trim() ?? "";
+      if (!worktreePath) {
+        return c.json(
+          { error: "MISSING_WORKTREE_PATH", message: "worktreePath query parameter is required" },
+          400,
+        );
+      }
+      if (
+        !isPathPlatformCompatible(node.platform, worktreePath) ||
+        (node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+      ) {
+        return c.json(
+          {
+            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+            message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+          },
+          400,
+        );
+      }
+      const repoPath = c.req.query("repoPath")?.trim() || undefined;
+      const baseRef = c.req.query("baseRef")?.trim() || undefined;
+      const includeRefs =
+        c.req.query("includeRefs") === "true" || c.req.query("includeRefs") === "1";
+      const res = await ctx.nodeBridge.callNodeRpc(
+        nodeId,
+        "worktree.status",
+        {
+          worktreePath,
+          ...(repoPath ? { repoPath } : {}),
+          ...(baseRef ? { baseRef } : {}),
+          ...(includeRefs ? { includeRefs: true } : {}),
+        },
+        { priority: "normal", timeoutMs: 15_000 },
       );
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+      if (mapped) return c.json(mapped.body, mapped.status);
+      if (err instanceof Error) {
+        return c.json({ error: "GIT_OPERATION_FAILED", message: err.message }, 400);
+      }
+      throw err;
     }
-    const repoPath = c.req.query("repoPath")?.trim() || undefined;
-    const baseRef = c.req.query("baseRef")?.trim() || undefined;
-    const res = await ctx.nodeBridge.callNodeRpc(
-      nodeId,
-      "worktree.status",
-      {
-        worktreePath,
-        ...(repoPath ? { repoPath } : {}),
-        ...(baseRef ? { baseRef } : {}),
-      },
-      { priority: "normal", timeoutMs: 15_000 },
-    );
-    return c.json(res);
   });
 
   app.get("/api/v1/nodes/:nodeId/worktrees/live-diff", async (c) => {
@@ -429,6 +468,258 @@ export function registerWorktreesGitPtyRoutes(app: Hono, ctx: HubContext): void 
         { priority: "normal", timeoutMs: 20_000 },
       );
       return c.json(res);
+    } catch (err) {
+      const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+      if (mapped) return c.json(mapped.body, mapped.status);
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/nodes/:nodeId/worktrees/commit", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const node = ctx.orchestrator.getNode(nodeId);
+      if (!node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+      }
+      const parsed = WorktreeCommitParamsSchema.parse(await c.req.json());
+      const worktreePath = parsed.worktreePath.trim();
+      if (
+        !isPathPlatformCompatible(node.platform, worktreePath) ||
+        (node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+      ) {
+        return c.json(
+          {
+            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+            message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+          },
+          400,
+        );
+      }
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreeCommitResult>(
+        nodeId,
+        "worktree.commit",
+        {
+          worktreePath,
+          message: parsed.message,
+          ...(parsed.stageAll !== undefined ? { stageAll: parsed.stageAll } : {}),
+        },
+        { priority: "normal", timeoutMs: 60_000 },
+      );
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+      if (mapped) return c.json(mapped.body, mapped.status);
+      if (err instanceof Error) {
+        return c.json({ error: "GIT_OPERATION_FAILED", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/nodes/:nodeId/worktrees/discard", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const node = ctx.orchestrator.getNode(nodeId);
+      if (!node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+      }
+      const parsed = WorktreeDiscardParamsSchema.parse(await c.req.json());
+      const worktreePath = parsed.worktreePath.trim();
+      if (
+        !isPathPlatformCompatible(node.platform, worktreePath) ||
+        (node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+      ) {
+        return c.json(
+          {
+            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+            message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+          },
+          400,
+        );
+      }
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreeDiscardResult>(
+        nodeId,
+        "worktree.discard",
+        {
+          worktreePath,
+          paths: parsed.paths,
+          ...(parsed.includeUntracked !== undefined
+            ? { includeUntracked: parsed.includeUntracked }
+            : {}),
+        },
+        { priority: "normal", timeoutMs: 30_000 },
+      );
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+      if (mapped) return c.json(mapped.body, mapped.status);
+      if (err instanceof Error) {
+        return c.json({ error: "GIT_OPERATION_FAILED", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/nodes/:nodeId/worktrees/checkout", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const node = ctx.orchestrator.getNode(nodeId);
+      if (!node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+      }
+      const parsed = WorktreeCheckoutParamsSchema.parse(await c.req.json());
+      const worktreePath = parsed.worktreePath.trim();
+      if (
+        !isPathPlatformCompatible(node.platform, worktreePath) ||
+        (node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+      ) {
+        return c.json(
+          {
+            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+            message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+          },
+          400,
+        );
+      }
+      const branch = assertSafeGitRef(parsed.branch, "branch");
+      const baseRef =
+        parsed.baseRef !== undefined && parsed.baseRef !== ""
+          ? assertSafeGitRef(parsed.baseRef, "baseRef")
+          : undefined;
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreeCheckoutResult>(
+        nodeId,
+        "worktree.checkout",
+        {
+          worktreePath,
+          branch,
+          ...(parsed.create !== undefined ? { create: parsed.create } : {}),
+          ...(baseRef ? { baseRef } : {}),
+        },
+        { priority: "normal", timeoutMs: 30_000 },
+      );
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+      if (mapped) return c.json(mapped.body, mapped.status);
+      if (err instanceof Error) {
+        return c.json({ error: "GIT_OPERATION_FAILED", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/v1/nodes/:nodeId/worktrees/push", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const node = ctx.orchestrator.getNode(nodeId);
+      if (!node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+      }
+      const parsed = WorktreePushParamsSchema.parse(await c.req.json());
+      const worktreePath = parsed.worktreePath.trim();
+      if (
+        !isPathPlatformCompatible(node.platform, worktreePath) ||
+        (node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+      ) {
+        return c.json(
+          {
+            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+            message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+          },
+          400,
+        );
+      }
+      const remote = assertSafeGitRef(parsed.remote, "remote");
+      let branch: string | undefined;
+      if (parsed.branch !== undefined && parsed.branch !== "") {
+        if (parsed.branch.startsWith("+")) {
+          return c.json(
+            {
+              error: "FORCE_PUSH_FORBIDDEN",
+              message: `Disallowed force refspec "${parsed.branch}"`,
+            },
+            400,
+          );
+        }
+        branch = assertSafeGitRef(parsed.branch, "branch");
+      }
+      const res = await ctx.nodeBridge.callNodeRpc<WorktreePushResult>(
+        nodeId,
+        "worktree.push",
+        {
+          worktreePath,
+          remote,
+          ...(branch ? { branch } : {}),
+          ...(parsed.setUpstream !== undefined ? { setUpstream: parsed.setUpstream } : {}),
+        },
+        { priority: "normal", timeoutMs: 60_000 },
+      );
+      return c.json(res);
+    } catch (err) {
+      const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
+      if (mapped) return c.json(mapped.body, mapped.status);
+      if (err instanceof Error) {
+        const isForce = /\bFORCE_PUSH_FORBIDDEN\b/i.test(err.message);
+        return c.json(
+          { error: isForce ? "FORCE_PUSH_FORBIDDEN" : "GIT_OPERATION_FAILED", message: err.message },
+          400,
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/v1/nodes/:nodeId/worktrees/pr-status", async (c) => {
+    try {
+      const nodeId = c.req.param("nodeId");
+      const node = ctx.orchestrator.getNode(nodeId);
+      if (!node) {
+        return c.json({ error: "NODE_NOT_FOUND", message: `Unknown node: ${nodeId}` }, 404);
+      }
+      const worktreePath = c.req.query("worktreePath")?.trim() ?? "";
+      if (!worktreePath) {
+        return c.json(
+          { error: "MISSING_WORKTREE_PATH", message: "worktreePath query parameter is required" },
+          400,
+        );
+      }
+      if (
+        !isPathPlatformCompatible(node.platform, worktreePath) ||
+        (node.allowedRoots.length > 0 &&
+          !isUnderRemoteRoot(node.platform, worktreePath, node.allowedRoots))
+      ) {
+        return c.json(
+          {
+            error: "PATH_OUTSIDE_ALLOWED_ROOTS",
+            message: `Worktree path "${worktreePath}" is outside allowedRoots for node "${node.id}".`,
+          },
+          400,
+        );
+      }
+      const params = WorktreePrStatusParamsSchema.parse({ worktreePath });
+      try {
+        const res = await ctx.nodeBridge.callNodeRpc<WorktreePrStatusResult>(
+          nodeId,
+          "worktree.pr_status",
+          params,
+          { priority: "normal", timeoutMs: 10_000 },
+        );
+        return c.json(res);
+      } catch (rpcErr) {
+        const mappedRpc = classifyNodeFsRpcError(rpcErr, { notFoundCode: "INVALID_WORKTREE_PATH" });
+        if (mappedRpc?.body.error === "PATH_OUTSIDE_ALLOWED_ROOTS") {
+          return c.json(mappedRpc.body, mappedRpc.status);
+        }
+        return c.json<WorktreePrStatusResult>({
+          available: false,
+          reason: mappedRpc?.body.error === "NODE_OFFLINE" ? "node_offline" : "unavailable",
+        });
+      }
     } catch (err) {
       const mapped = classifyNodeFsRpcError(err, { notFoundCode: "INVALID_WORKTREE_PATH" });
       if (mapped) return c.json(mapped.body, mapped.status);
