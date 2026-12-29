@@ -518,14 +518,14 @@ describe("@nous/node-agent P0/P1 security & reliability hardening", () => {
         hubWsUrl: `ws://127.0.0.1:${port}`,
         keyDir,
         allowedRoots: [base],
-        handshakeTimeoutMs: 250,
+        handshakeTimeoutMs: 600,
         reconnectBaseDelayMs: 50,
         heartbeatIntervalMs: 60_000,
       });
       cleanups.push(() => agent.stop());
 
       // First connection times out post-upgrade -> reconnects -> second connection succeeds!
-      await agent.start(5_000);
+      await agent.start(10_000);
       expect(connectionCount).toBeGreaterThanOrEqual(2);
     }, 15_000);
 

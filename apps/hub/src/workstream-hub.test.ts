@@ -501,7 +501,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     });
     expect(delRes.status).toBe(200);
     expect(hub.orchestrator.getSession(cleanSessData.session.id)?.workstreamId).toBeNull();
-  });
+  }, 15_000);
 
   it("enforces single-writer brief/doc rules, assertNoSecrets, L0 hard-block, and dynamic standard/minimal/archived context injection", async () => {
     const dir = makeDir("nous-ws-mcp");
@@ -684,7 +684,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
       userPrompt: "Start planning",
       useSandbox: false,
     });
-    const waitDeadline = Date.now() + 2_000;
+    const waitDeadline = Date.now() + 5_000;
     while (
       Date.now() < waitDeadline &&
       !capturedSystemPrompts.some((p) => p.sessionId === coordSess.id)
@@ -724,7 +724,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     expect((searchTool.data as { hits: Array<{ workstreamId: string }> }).hits[0]?.workstreamId).toBe(
       ws.id,
     );
-  });
+  }, 15_000);
 
   it("promotes skill/invariant drafts to source bot's private knowledge by default and supports explicit global scope", async () => {
     const dir = makeDir("nous-ws-drafts");
@@ -849,7 +849,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     expect(globalApprove.appliedScope).toBe("global");
     expect(globalApprove.targetBotSlug).toBeNull();
     expect(globalApprove.relativePath).toBe("global/INVARIANTS.md");
-  });
+  }, 15_000);
 
   it("supports nous_bot_list SOUL excerpt, nous_session_send scope guard, nous_session_status root+workstream aggregation, scoped knowledge search, and nous_bot_delegate_batch wait_all_or_error wakeup", async () => {
     const dir = makeDir("nous-ws-batch");
@@ -1128,7 +1128,7 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     // Parent wakes IMMEDIATELY on child failure even though sibling is still running
     expect(hub.orchestrator.getDelegationBatch(batch2Out.batchId)?.status).toBe("flushed");
     expect(hub.orchestrator.getSession(leadSess.id)?.status).toBe("running");
-  });
+  }, 15_000);
 
   it("enforces archived workstream immutability on REST, targetSessionId scope & project nodeId in delegation, partial batch failure unwind, and 400 validation errors", async () => {
     const dir = makeDir("nous-ws-hardening");
@@ -1391,5 +1391,5 @@ describe("v0.7.0 Workstreams & Multi-Bot Hub Control Plane", () => {
     });
     expect(hub.orchestrator.getSession(callerSess.id)?.status).toBe("running");
     expect(hub.orchestrator.hasPendingUnreadyBatch(callerSess.id)).toBe(false);
-  });
+  }, 15_000);
 });

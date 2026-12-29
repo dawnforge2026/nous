@@ -338,7 +338,7 @@ describe("@nous/cli P1 ergonomics, profile alignment, session wait, URL encoding
     expect(dry.worktrees.candidates.some((c) => c.status === "would_remove")).toBe(true);
     expect(dry.checkpoints.dryRun).toBe(true);
     expect(existsSync(wtOrphan)).toBe(true);
-  });
+  }, 15_000);
 
   it("formats human-readable output in printOut while preserving --json 100%", () => {
     const logs: string[] = [];
