@@ -83,7 +83,8 @@ function ConversationStageInner({
   onOpenSession,
   onOpenWorkstream,
   onPromoteToWorkstream, pendingApprovals = EMPTY_LIST, pendingTakeovers = EMPTY_LIST, pendingDecisions = EMPTY_LIST,
-  pendingDrafts = EMPTY_LIST, allSessions = EMPTY_LIST, onOpenBrowserTakeover, onRefresh, onOpenInspector, onCreateNewSessionForBot,
+  pendingDrafts = EMPTY_LIST, allSessions = EMPTY_LIST, onOpenBrowserTakeover, onRefresh, onOpenInspector,
+  onToggleInspector, isSecondaryPane = false, onCreateNewSessionForBot,
   raceContext = null, compactRacePane = false, hideComposer = false,
 }: ConversationStageProps) {
   const effectiveCwd = session.worktreePath || project?.repoPath || bot?.homeDir || "";
@@ -100,6 +101,16 @@ function ConversationStageInner({
     onSeamlessSessionRollover, onClearHighlightTurn, onOpenSession, onRefresh, onCleanSessionResetRef,
   });
 
+  const nativeCaps = useSessionNativeCapabilities({
+    hubUrl,
+    session,
+    activeStreamSessionId: stream.activeStreamSessionId,
+    effectiveCwd,
+    isRunning: stream.isRunning,
+    reconnectTick,
+    onRefresh,
+  });
+
   const actions = useConversationActions({
     hubUrl, session, bot, node, bots, effectiveCwd, isFocusedPane, isMobileViewport,
     isViewingOlderSegment: stream.rolloverChainInfo.isViewingOlderSegment,
@@ -112,15 +123,12 @@ function ConversationStageInner({
     setOptimisticMsg: stream.setOptimisticMsg, onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
     onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
-  });
-
-  const nativeCaps = useSessionNativeCapabilities({
-    hubUrl,
-    session,
-    activeStreamSessionId: stream.activeStreamSessionId,
-    effectiveCwd,
-    isRunning: stream.isRunning,
-    onRefresh,
+    nativeCommands: nativeCaps.capabilities?.availableCommands,
+    supportsCompact: nativeCaps.supportsCompact,
+    hasPlanMode: nativeCaps.hasPlanMode,
+    onTriggerCompact: nativeCaps.handleTriggerCompact,
+    onTogglePlanMode: nativeCaps.handleTogglePlanMode,
+    onSetMode: nativeCaps.handleSetMode,
   });
 
   onCleanSessionResetRef.current = () => {
@@ -351,6 +359,7 @@ function ConversationStageInner({
         onJumpToTurn={stream.jumpToTurn} onJumpToEdge={stream.jumpToEdge} paneFocused={paneFocused}
         onOpenBot={onOpenBot} onOpenSession={onOpenSession} onOpenWorkstream={onOpenWorkstream}
         onPromoteToWorkstream={onPromoteToWorkstream} onOpenInspector={onOpenInspector}
+        onToggleInspector={onToggleInspector}
         onExportSession={actions.handleExportSession}
         raceContext={raceContext} compactRacePane={compactRacePane}
         supportsCompact={nativeCaps.supportsCompact} compacting={nativeCaps.compacting}
@@ -440,6 +449,8 @@ function ConversationStageInner({
           onTriggerCompact={nativeCaps.handleTriggerCompact}
           onSendImmediateCommand={actions.handleSendImmediateCommand}
           onOpenRenameTitle={() => actions.setEditingTitle(true)}
+          modelMenuOpenNonce={actions.modelMenuOpenNonce}
+          isSecondaryPane={isSecondaryPane}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}

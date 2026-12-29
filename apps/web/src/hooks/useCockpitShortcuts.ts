@@ -297,7 +297,7 @@ export function useCockpitShortcuts({
       );
       const hasOtherDomDialogOpen = Array.from(
         document.querySelectorAll(
-          '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
+          '[role="dialog"][aria-modal="true"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], .radix-content',
         ),
       ).some((el) => el.getAttribute("data-testid") !== "shortcut-cheatsheet-modal");
       const hasOtherModalOpen =

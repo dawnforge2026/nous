@@ -126,6 +126,13 @@
   opacity: 1;
 }
 
+@media (hover: none), (pointer: coarse) {
+  .sidechat-tab-close {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 .sidechat-tab-close:hover {
   background: var(--bg-active);
   color: var(--text-primary);
