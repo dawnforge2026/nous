@@ -10,6 +10,7 @@ enum ShowcaseRoute: String {
     case sessions
     case conversation
     case conversationTop
+    case conversationLong
     case conversationError
     case mermaidShowcase
     case visualsShowcase
@@ -944,7 +945,7 @@ enum DemoShowcaseFixtures {
             targetTab = .needsYou
         case .sessions, .raceArena, .hubMaintenance:
             targetTab = .sessions
-        case .conversation, .conversationTop, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode:
+        case .conversation, .conversationTop, .conversationLong, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode:
             targetTab = .sessions
             targetSessionId = showcaseSessionId
         case .fleet:
@@ -1053,6 +1054,69 @@ enum DemoShowcaseFixtures {
                     createdAt: nowMs - 60_000
                 ),
             ]
+        } else if route == .conversationLong {
+            var longEvents: [SessionEvent] = []
+            var seqNum = 1
+            for turn in 1...10 {
+                let userPrompt = "Turn \(turn): Explain subsystem #\(turn) architecture, edge cases, and verification plan in detail."
+                longEvents.append(
+                    SessionEvent(
+                        seq: seqNum,
+                        sessionId: showcaseSessionId,
+                        turnIndex: turn,
+                        generation: 1,
+                        kind: "user_msg",
+                        payload: .object(["text": .string(userPrompt)]),
+                        createdAt: nowMs - Int64((11 - turn) * 120_000)
+                    )
+                )
+                seqNum += 1
+
+                let turnBody: String
+                if turn == 10 {
+                    turnBody = """
+                    ## Turn 10 Summary — Final Milestone
+
+                    Final bottom message settled cleanly with all blocks rendered and zero blank viewport culling.
+
+                    - Verified `.defaultScrollAnchor(.bottom, for: .initialOffset)` on initial entry
+                    - Verified `ScrollPosition.scrollTo(edge: .bottom)` after long upward scroll
+                    - Verified native `UITextView` partial text selection sheet
+
+                    ```swift
+                    scrollPosition.scrollTo(edge: .bottom)
+                    ```
+                    """
+                } else {
+                    turnBody = """
+                    ### Subsystem #\(turn) Detailed Analysis
+
+                    Detailed engineering breakdown for turn \(turn) covering state transitions, persistence guarantees, and cross-platform invariants across Swift, TypeScript, and Rust.
+
+                    | Check | Target | Result |
+                    | :--- | :--- | :---: |
+                    | Invariant \(turn).A | Strict ordering | Verified |
+                    | Invariant \(turn).B | Memory budget | Verified |
+
+                    - Step \(turn).1: Validate protocol schema compatibility across Hub and mobile clients
+                    - Step \(turn).2: Confirm deterministic scroll height measurements with `LazyVStack`
+                    - Step \(turn).3: Ensure light and dark mode contrast tokens stay above WCAG AA
+                    """
+                }
+                longEvents.append(
+                    SessionEvent(
+                        seq: seqNum,
+                        sessionId: showcaseSessionId,
+                        turnIndex: turn,
+                        generation: 1,
+                        kind: "assistant_final",
+                        payload: .object(["finalText": .string(turnBody)]),
+                        createdAt: nowMs - Int64((11 - turn) * 120_000) + 35_000
+                    )
+                )
+                seqNum += 1
+            }
+            finalEvents = longEvents
         } else if route == .conversationError {
             finalEvents.append(
                 SessionEvent(
@@ -1540,6 +1604,60 @@ enum DemoShowcaseFixtures {
             bots: ["architect": MemoryScopeQuotaUsage(used: 1, limit: 30, pitfallUsed: 1, pitfallLimit: 10, label: "Architect")]
         )
 
+        let showcaseNativeCapabilities: [String: ProviderNativeCapabilitiesSnapshot] = [
+            showcaseSessionId: ProviderNativeCapabilitiesSnapshot(
+                provider: "codex-acp",
+                source: "live",
+                availableCommands: [
+                    ProviderSlashCommand(
+                        name: "plan",
+                        description: "Toggle read-only Plan mode before editing files",
+                        tier: .workflow,
+                        action: .modeToggle,
+                        semanticTags: ["plan"],
+                        targetModeId: "plan"
+                    ),
+                    ProviderSlashCommand(
+                        name: "compact",
+                        description: "Compact conversation context in-place",
+                        tier: .workflow,
+                        action: .immediate,
+                        semanticTags: ["compact"]
+                    ),
+                    ProviderSlashCommand(
+                        name: "code-review",
+                        description: "Review branch changes for correctness and regressions",
+                        inputHint: "<branch or PR>",
+                        tier: .workflow,
+                        action: .promptPrefix,
+                        semanticTags: ["review"]
+                    ),
+                    ProviderSlashCommand(
+                        name: "status",
+                        description: "Show provider session status and limits",
+                        tier: .info,
+                        action: .immediate,
+                        semanticTags: ["quota", "status"]
+                    ),
+                    ProviderSlashCommand(
+                        name: "audit-security",
+                        description: "Run static security and secret-isolation audit skill",
+                        inputHint: "<target path>",
+                        tier: .skill,
+                        action: .promptPrefix,
+                        semanticTags: ["security", "skill"]
+                    ),
+                ],
+                availableModes: [
+                    ProviderMode(id: "default", name: "Default", semantic: .default, requiresWritePermission: false),
+                    ProviderMode(id: "plan", name: "Plan", description: "Read-only architecture mode", semantic: .plan, requiresWritePermission: false),
+                ],
+                currentModeId: "default",
+                supportsCompact: true,
+                updatedAt: nowMs - 10_000
+            ),
+        ]
+
         store.loadShowcaseState(
             hubs: [hubHome, hubWork],
             activeHubId: hubHome.id,
@@ -1559,6 +1677,7 @@ enum DemoShowcaseFixtures {
             promptTemplates: showcasePromptTemplates,
             memoryCards: showcaseMemoryCards,
             memoryQuotas: showcaseMemoryQuotas,
+            nativeCapabilitiesBySessionId: showcaseNativeCapabilities,
             selectedTab: targetTab,
             selectedSessionId: targetSessionId,
             selectedWorkstreamId: targetWorkstreamId

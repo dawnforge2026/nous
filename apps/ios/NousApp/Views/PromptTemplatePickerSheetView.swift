@@ -262,6 +262,130 @@ struct PromptTemplatePickerSheetView: View {
     // MARK: - Variable Fill-In & Live Preview
 
     private func templateFillView(_ detail: PromptTemplateDetail) -> some View {
+        PromptTemplateFillFormView(
+            detail: detail,
+            variableValues: $variableValues,
+            isLoadingDetail: isLoadingDetail,
+            onInsert: { rendered in
+                onInsert(rendered)
+                dismiss()
+            }
+        )
+    }
+
+    private var unsupportedView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "doc.badge.ellipsis")
+                .font(.title2)
+                .foregroundStyle(NousTheme.warn)
+            Text(L10n.t("Prompt Templates Unavailable", "当前 Hub 不支持提示词模板"))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(NousTheme.inkPrimary)
+            Text(L10n.t(
+                "This Hub returned HTTP 404 for prompt templates. Upgrade your Nous Hub to browse reusable templates.",
+                "该 Hub 对提示词模板接口返回 HTTP 404，升级 Nous Hub 后即可使用。"
+            ))
+            .font(.caption)
+            .foregroundStyle(NousTheme.inkSecondary)
+            .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    // MARK: - Helpers
+
+    private func selectTemplate(_ summary: PromptTemplateSummary) async {
+        if let immediate = summary.toDetail() {
+            applySelectedTemplate(immediate)
+        }
+        isLoadingDetail = true
+        defer { isLoadingDetail = false }
+        if let full = await store.fetchPromptTemplateDetail(slug: summary.slug, botId: botId) {
+            applySelectedTemplate(full)
+        }
+    }
+
+    private func applySelectedTemplate(_ detail: PromptTemplateDetail) {
+        selectedTemplate = detail
+        var initial: [String: String] = [:]
+        for v in detail.resolvedVariables {
+            if let existing = variableValues[v.name], !existing.isEmpty {
+                initial[v.name] = existing
+            } else if let def = v.defaultValue, !def.isEmpty {
+                initial[v.name] = def
+            }
+        }
+        variableValues = initial
+    }
+
+    private func categoryLabel(_ category: PromptTemplateCategory) -> String {
+        switch category {
+        case .engineering: return L10n.t("Engineering", "工程研发")
+        case .review: return L10n.t("Review", "代码评审")
+        case .ops: return L10n.t("Ops", "运维诊断")
+        case .planning: return L10n.t("Planning", "规划设计")
+        case .custom: return L10n.t("Custom", "自定义")
+        case .unknown(let raw): return raw
+        }
+    }
+
+    private func scopeLabel(_ scope: PromptTemplateScope) -> String {
+        switch scope {
+        case .builtin: return L10n.t("Built-in", "内置")
+        case .global: return L10n.t("Global", "全局")
+        case .bot: return L10n.t("Bot", "智能体")
+        case .unknown(let raw): return raw
+        }
+    }
+
+    private func scopeTint(_ scope: PromptTemplateScope) -> Color {
+        PromptTemplateDisplayHelper.scopeTint(scope)
+    }
+}
+
+enum PromptTemplateDisplayHelper {
+    @MainActor
+    static func categoryLabel(_ category: PromptTemplateCategory) -> String {
+        switch category {
+        case .engineering: return L10n.t("Engineering", "工程研发")
+        case .review: return L10n.t("Review", "代码评审")
+        case .ops: return L10n.t("Ops", "运维诊断")
+        case .planning: return L10n.t("Planning", "规划设计")
+        case .custom: return L10n.t("Custom", "自定义")
+        case .unknown(let raw): return raw
+        }
+    }
+
+    @MainActor
+    static func scopeLabel(_ scope: PromptTemplateScope) -> String {
+        switch scope {
+        case .builtin: return L10n.t("Built-in", "内置")
+        case .global: return L10n.t("Global", "全局")
+        case .bot: return L10n.t("Bot", "智能体")
+        case .unknown(let raw): return raw
+        }
+    }
+
+    static func scopeTint(_ scope: PromptTemplateScope) -> Color {
+        switch scope {
+        case .builtin: return NousTheme.inkSecondary
+        case .global: return NousTheme.accent
+        case .bot: return NousTheme.delegation
+        case .unknown: return NousTheme.inkTertiary
+        }
+    }
+}
+
+/// Shared variable fill-in & live preview form used by both `PromptTemplatePickerSheetView`
+/// and the unified `/` Slash Hub (`NativeSlashCommandsSheet`).
+struct PromptTemplateFillFormView: View {
+    let detail: PromptTemplateDetail
+    @Binding var variableValues: [String: String]
+    var isLoadingDetail: Bool = false
+    let onInsert: (String) -> Void
+
+    var body: some View {
         let variables = detail.resolvedVariables
         let defaultsMap = Dictionary(
             variables.compactMap { v -> (String, String)? in
@@ -282,7 +406,7 @@ struct PromptTemplatePickerSheetView: View {
             return val.isEmpty && def.isEmpty
         }
 
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if !detail.description.isEmpty {
@@ -378,7 +502,6 @@ struct PromptTemplatePickerSheetView: View {
                 Button {
                     Haptics.success()
                     onInsert(rendered)
-                    dismiss()
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "text.insert")
@@ -405,80 +528,5 @@ struct PromptTemplatePickerSheetView: View {
         .scrollDismissesKeyboard(.interactively)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("prompt-templates-sheet")
-    }
-
-    private var unsupportedView: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "doc.badge.ellipsis")
-                .font(.title2)
-                .foregroundStyle(NousTheme.warn)
-            Text(L10n.t("Prompt Templates Unavailable", "当前 Hub 不支持提示词模板"))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(NousTheme.inkPrimary)
-            Text(L10n.t(
-                "This Hub returned HTTP 404 for prompt templates. Upgrade your Nous Hub to browse reusable templates.",
-                "该 Hub 对提示词模板接口返回 HTTP 404，升级 Nous Hub 后即可使用。"
-            ))
-            .font(.caption)
-            .foregroundStyle(NousTheme.inkSecondary)
-            .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(24)
-    }
-
-    // MARK: - Helpers
-
-    private func selectTemplate(_ summary: PromptTemplateSummary) async {
-        if let immediate = summary.toDetail() {
-            applySelectedTemplate(immediate)
-        }
-        isLoadingDetail = true
-        defer { isLoadingDetail = false }
-        if let full = await store.fetchPromptTemplateDetail(slug: summary.slug, botId: botId) {
-            applySelectedTemplate(full)
-        }
-    }
-
-    private func applySelectedTemplate(_ detail: PromptTemplateDetail) {
-        selectedTemplate = detail
-        var initial: [String: String] = [:]
-        for v in detail.resolvedVariables {
-            if let existing = variableValues[v.name], !existing.isEmpty {
-                initial[v.name] = existing
-            } else if let def = v.defaultValue, !def.isEmpty {
-                initial[v.name] = def
-            }
-        }
-        variableValues = initial
-    }
-
-    private func categoryLabel(_ category: PromptTemplateCategory) -> String {
-        switch category {
-        case .engineering: return L10n.t("Engineering", "工程研发")
-        case .review: return L10n.t("Review", "代码评审")
-        case .ops: return L10n.t("Ops", "运维诊断")
-        case .planning: return L10n.t("Planning", "规划设计")
-        case .custom: return L10n.t("Custom", "自定义")
-        case .unknown(let raw): return raw
-        }
-    }
-
-    private func scopeLabel(_ scope: PromptTemplateScope) -> String {
-        switch scope {
-        case .builtin: return L10n.t("Built-in", "内置")
-        case .global: return L10n.t("Global", "全局")
-        case .bot: return L10n.t("Bot", "智能体")
-        case .unknown(let raw): return raw
-        }
-    }
-
-    private func scopeTint(_ scope: PromptTemplateScope) -> Color {
-        switch scope {
-        case .builtin: return NousTheme.inkSecondary
-        case .global: return NousTheme.accent
-        case .bot: return NousTheme.delegation
-        case .unknown: return NousTheme.inkTertiary
-        }
     }
 }
