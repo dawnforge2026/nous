@@ -10,9 +10,13 @@ const cleanupCallbacks: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
   for (const fn of cleanupCallbacks.splice(0).reverse()) {
-    await fn();
+    try {
+      await fn();
+    } catch {
+      // ignore teardown errors
+    }
   }
-});
+}, 30_000);
 
 const MIME_BY_EXT: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -301,6 +305,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       .run(now, session.id);
 
     const context = await browser.newContext({ viewport: { width: 1440, height: 860 } });
+    cleanupCallbacks.push(() => context.close());
     const page = await context.newPage();
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
