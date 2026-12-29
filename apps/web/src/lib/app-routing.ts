@@ -14,7 +14,8 @@ export type MainRoute =
   | { kind: "cua"; nodeId?: string }
   | ({ kind: "browser" } & BrowserTakeoverRouteParams)
   | { kind: "observatory" }
-  | { kind: "settings" };
+  | { kind: "settings" }
+  | { kind: "spotlight" };
 
 export type Route = MainRoute;
 
@@ -70,6 +71,8 @@ export function routeToHash(route: MainRoute): string {
       return "#/observatory";
     case "settings":
       return "#/settings";
+    case "spotlight":
+      return "#/spotlight";
   }
 }
 
@@ -131,6 +134,7 @@ export function hashToRoute(hash: string): MainRoute | null {
     }
     if (head === "observatory") return { kind: "observatory" };
     if (head === "settings") return { kind: "settings" };
+    if (head === "spotlight") return { kind: "spotlight" };
     return null;
   }
 

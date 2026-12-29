@@ -1014,17 +1014,26 @@ export async function sendNativeNotification(
       const notif = new Notification(cleanTitle, { body });
       notif.onclick = () => {
         try {
-          window.focus();
+          window.focus?.();
         } catch {
           // Ignore focus errors
         }
         if (validRoute) {
           window.location.hash = validRoute;
-          window.dispatchEvent(
-            new CustomEvent(DESKTOP_NAVIGATE_ROUTE_EVENT, {
-              detail: { hashRoute: validRoute },
-            }),
-          );
+          try {
+            window.dispatchEvent?.(
+              new CustomEvent(DESKTOP_NAVIGATE_ROUTE_EVENT, {
+                detail: { hashRoute: validRoute },
+              }),
+            );
+          } catch {
+            // Ignore CustomEvent / dispatchEvent absence in minimal test mocks
+          }
+        }
+        try {
+          notif.close?.();
+        } catch {
+          // Ignore close errors
         }
       };
       return true;
@@ -1198,6 +1207,127 @@ export async function takePendingDesktopDeepLink(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+export interface GlobalShortcutStatus {
+  shortcut: string | null;
+  active: boolean;
+  error: string | null;
+}
+
+export const SPOTLIGHT_OPENED_EVENT = "nous:spotlight-opened";
+
+/**
+ * Queries the currently configured OS global shortcut status for the Spotlight Quick-Dispatch HUD.
+ * Returns `null` outside Tauri Desktop.
+ */
+export async function getDesktopGlobalShortcut(): Promise<GlobalShortcutStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    return await internals.invoke<GlobalShortcutStatus>("get_global_shortcut");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Registers (or disables when `null`) the OS global shortcut for summoning the Spotlight HUD.
+ * Returns `{ shortcut, active, error }` so OS shortcut conflicts surface cleanly inline.
+ */
+export async function setDesktopGlobalShortcut(
+  shortcut: string | null,
+): Promise<GlobalShortcutStatus | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  const normalized = shortcut && shortcut.trim().length > 0 ? shortcut.trim() : null;
+  try {
+    return await internals.invoke<GlobalShortcutStatus>("set_global_shortcut", {
+      shortcut: normalized,
+    });
+  } catch (err) {
+    return {
+      shortcut: normalized,
+      active: false,
+      error: err instanceof Error ? err.message : String(err ?? "设置全局快捷键失败"),
+    };
+  }
+}
+
+/**
+ * Toggles the reusable always-on-top `"nous-spotlight"` HUD window on Tauri Desktop.
+ * Clean no-op returning `false` outside Tauri Desktop.
+ */
+export async function toggleDesktopSpotlightHud(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    return Boolean(await internals.invoke<boolean>("toggle_spotlight_hud"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Hides the `"nous-spotlight"` HUD window cleanly (no-op returning `false` outside Tauri Desktop).
+ */
+export async function hideDesktopSpotlightHud(): Promise<boolean> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return false;
+  try {
+    await internals.invoke<boolean>("hide_spotlight_hud");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Brings the primary `"main"` cockpit window to foreground and navigates it to the validated
+ * internal SPA `hashRoute` (hiding Spotlight HUD if open). On standard Web browsers, focuses
+ * the current window and updates `window.location.hash`.
+ */
+export async function focusDesktopMainWithRoute(hashRoute: string): Promise<boolean> {
+  const clean = hashRoute.trim();
+  if (!isValidPopoutHashRoute(clean)) return false;
+  const internals = getTauriInternals();
+  if (internals?.invoke) {
+    try {
+      return Boolean(await internals.invoke<boolean>("focus_main_with_route", { hashRoute: clean }));
+    } catch {
+      return false;
+    }
+  }
+  if (typeof window !== "undefined") {
+    window.focus?.();
+    window.location.hash = clean;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Fallback helper to focus `"main"` and jump to the last stored OS notification route.
+ */
+export async function openLastDesktopNotificationRoute(): Promise<string | null> {
+  const internals = getTauriInternals();
+  if (!internals?.invoke) return null;
+  try {
+    const route = await internals.invoke<string | null>("open_last_notification_route");
+    return typeof route === "string" && isValidPopoutHashRoute(route) ? route : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Subscribes to `"nous:spotlight-opened"` events emitted when Spotlight HUD is summoned.
+ */
+export function subscribeSpotlightOpened(onOpened: () => void): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const handler = () => onOpened();
+  window.addEventListener(SPOTLIGHT_OPENED_EVENT, handler);
+  return () => window.removeEventListener(SPOTLIGHT_OPENED_EVENT, handler);
 }
 
 /**

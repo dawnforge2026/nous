@@ -149,6 +149,7 @@ export function classifyCockpitShortcut(
 }
 
 export interface UseCockpitShortcutsParams {
+  disabled?: boolean;
   isMobileViewport: boolean;
   inspectorOpen: boolean;
   cmdkOpen: boolean;
@@ -181,6 +182,7 @@ export interface UseCockpitShortcutsParams {
 }
 
 export function useCockpitShortcuts({
+  disabled = false,
   isMobileViewport,
   inspectorOpen,
   cmdkOpen,
@@ -307,6 +309,7 @@ export function useCockpitShortcuts({
 
   // Global Platform Keyboard Shortcuts (P1-02, PR-A-P0-4, PR-A-P0-7, PR-2, Calm Precision 2.0)
   useEffect(() => {
+    if (disabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const targetElForGuard = e.target instanceof Element ? e.target : null;
       if (
@@ -413,6 +416,7 @@ export function useCockpitShortcuts({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    disabled,
     refreshAll,
     isMobileViewport,
     inspectorOpen,

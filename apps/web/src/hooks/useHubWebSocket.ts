@@ -17,6 +17,7 @@ import {
 import {
   classifyDurableWsEvent,
   nextWsReconnectDelayMs,
+  routeToHash,
   type ConnectionState,
   type LiveRolloverEvent,
   type MainRoute,
@@ -183,7 +184,9 @@ export function appendHydratedDurableEvent(
 
 /**
  * Dispatches an OS native notification only from the primary desktop window (`"main"`),
- * suppressing duplicates when secondary pop-out windows (`isSecondaryWindow === true`) are open.
+ * suppressing duplicates when secondary pop-out or Spotlight windows (`isSecondaryWindow === true`)
+ * are open. When `hashRoute` is provided and valid, wires click-to-jump navigation through Tauri
+ * (`send_native_notification`) or Browser `Notification.onclick`.
  */
 export function dispatchPrimaryNativeNotification(
   isSecondaryWindow: boolean | undefined,
@@ -1124,7 +1127,7 @@ export function useHubWebSocket({
                     isSecondaryWindowRef.current,
                     `Nous · ${decision.toastTitle}`,
                     sessionTitle.slice(0, 120),
-                    `#/session/${sid}`,
+                    routeToHash({ kind: "session", sessionId: sid }),
                   );
                 }
               }
@@ -1209,7 +1212,7 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你审批 (L2)",
                   String(summary).slice(0, 120),
-                  sid ? `#/session/${sid}` : "#/inbox",
+                  sid ? routeToHash({ kind: "session", sessionId: sid }) : "#/inbox",
                 );
               }
             } else if (kind === "decision_requested") {
@@ -1231,7 +1234,7 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你决策",
                   questionText.slice(0, 120),
-                  sid ? `#/session/${sid}` : "#/inbox",
+                  sid ? routeToHash({ kind: "session", sessionId: sid }) : "#/inbox",
                 );
               }
             } else if (kind === "browser_takeover_req") {
@@ -1272,7 +1275,14 @@ export function useHubWebSocket({
                     isSecondaryWindowRef.current,
                     "Nous · 浏览器待你接管",
                     `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(0, 120),
-                    "#/inbox",
+                    routeToHash({
+                      kind: "browser",
+                      ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+                      ...(targetProfileId ? { profileId: targetProfileId } : {}),
+                      ...(targetLeaseId ? { leaseId: targetLeaseId } : {}),
+                      ...(takeoverId ? { takeoverId } : {}),
+                      mode: "interactive",
+                    }),
                   );
                 }
               }
