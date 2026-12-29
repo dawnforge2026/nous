@@ -248,7 +248,7 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           missing=()
@@ -290,7 +290,9 @@ jobs:
               rm -f "$UPDATER_ARCHIVE" "$UPDATER_SIG"
               COPYFILE_DISABLE=1 tar -czf "$UPDATER_ARCHIVE" -C "${BUNDLE_DIR}/macos" Nous.app
               if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
-                if [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+                if [ -n "${TAURI_UPDATER_KEY_PASSWORD:-}" ]; then
+                  export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_UPDATER_KEY_PASSWORD}"
+                else
                   unset TAURI_SIGNING_PRIVATE_KEY_PASSWORD
                 fi
                 APP_VERSION="$(jq -r '.version // empty' apps/desktop-tauri/src-tauri/tauri.conf.json)"
