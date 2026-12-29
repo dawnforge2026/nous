@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -26,8 +26,9 @@ describe("@nous/node-runtimes Browser Efficiency PR-1 (Code-Mode, Extract, Nativ
   });
 
   function makeTempDir(prefix: string): string {
-    const dir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-    mkdirSync(dir, { recursive: true });
+    const rawDir = join(tmpdir(), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(rawDir, { recursive: true });
+    const dir = realpathSync(rawDir);
     cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
     return dir;
   }
