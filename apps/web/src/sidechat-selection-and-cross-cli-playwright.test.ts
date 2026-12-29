@@ -1010,7 +1010,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                 writable: true,
                 updatePlan: {
                   runnable: true,
-                  command: "npm install --prefix /home/dev/.nous/tools --no-save @openai/codex@latest",
+                  command: "npm install --prefix /home/dev/.nous/tools --save @openai/codex@latest",
                   execArgs: [],
                 },
                 checkedAt: Date.now(),
@@ -1027,7 +1027,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                 writable: true,
                 updatePlan: {
                   runnable: true,
-                  command: "npm install --prefix /home/dev/.nous/tools --no-save @agentclientprotocol/codex-acp@latest",
+                  command: "npm install --prefix /home/dev/.nous/tools --save @agentclientprotocol/codex-acp@latest",
                   execArgs: [],
                 },
                 checkedAt: Date.now(),
@@ -1044,7 +1044,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                 writable: true,
                 updatePlan: {
                   runnable: true,
-                  command: "npm install --prefix /home/dev/.nous/tools --no-save @agentclientprotocol/claude-agent-acp@latest",
+                  command: "npm install --prefix /home/dev/.nous/tools --save @agentclientprotocol/claude-agent-acp@latest",
                   execArgs: [],
                 },
                 checkedAt: Date.now(),

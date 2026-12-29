@@ -521,7 +521,7 @@ describe("ProviderQuotaPopover helpers", () => {
               status: "outdated",
               installSource: "npm_global",
               writable: true,
-              updatePlan: { runnable: true, command: "npm install --prefix ~/.nous/tools --no-save @openai/codex@latest" },
+              updatePlan: { runnable: true, command: "npm install --prefix ~/.nous/tools --save @openai/codex@latest" },
               checkedAt: 1_700_000_000_000,
             },
           ],

@@ -13,7 +13,7 @@ import type {
   NodeCliVersionsReport,
   Platform,
 } from "@nous/protocol";
-import { readInstalledNpmPackageVersion } from "./doctor.js";
+import { ensureManagedNpmToolsManifest, readInstalledNpmPackageVersion } from "./doctor.js";
 import {
   currentArch,
   currentPlatform,
@@ -367,7 +367,7 @@ function isGlobalNpmPrefix(prefixNorm: string): boolean {
  * npm prefix (e.g. `~/.nous/tools` or caller-provided `npmToolsDir`) rather than a global
  * npm directory (`.../lib/node_modules`, `AppData\Roaming\npm\node_modules`).
  *
- * Returns the exact `<prefixDir>` for `npm install --prefix <prefixDir> --no-save`, or `null`
+ * Returns the exact `<prefixDir>` for `npm install --prefix <prefixDir> --save`, or `null`
  * when the package should be updated globally (`npm install -g`).
  */
 export function detectManagedNpmPrefix(input: {
@@ -528,7 +528,7 @@ export function buildCliUpdatePlan(input: BuildCliUpdatePlanInput): CliUpdatePla
         : managedPrefix
       : null;
     const command = managedPrefix
-      ? `npm install --prefix ${displayPrefix} --no-save ${safePkg}@latest`
+      ? `npm install --prefix ${displayPrefix} --save ${safePkg}@latest`
       : `npm install -g ${safePkg}@latest`;
     if (!writable) {
       return { runnable: false, command, execArgs: [], note: nonWritableNote };
@@ -545,7 +545,7 @@ export function buildCliUpdatePlan(input: BuildCliUpdatePlanInput): CliUpdatePla
     }
     let execCommand = npmPath;
     let execArgs = managedPrefix
-      ? ["install", "--prefix", managedPrefix, "--no-save", `${safePkg}@latest`]
+      ? ["install", "--prefix", managedPrefix, "--save", `${safePkg}@latest`]
       : ["install", "-g", `${safePkg}@latest`];
     if (platform === "win32" && /\.(cmd|bat)$/i.test(npmPath) && existsFn(npmPath)) {
       try {
@@ -1459,6 +1459,17 @@ export async function runLocalCliUpdate(
       error: `Install directory for "${cliId}" is not writable by the current node user.`,
       updatedAt: nowFn(),
     };
+  }
+
+  const managedPrefix = entry.updatePlan.execArgs.includes("--prefix")
+    ? detectManagedNpmPrefix({
+        binaryPath: entry.binaryPath,
+        realPath: entry.realPath,
+        npmToolsDir: opts.npmToolsDir,
+      })
+    : null;
+  if (managedPrefix) {
+    ensureManagedNpmToolsManifest(managedPrefix);
   }
 
   const execDir = dirname(entry.updatePlan.execCommand);

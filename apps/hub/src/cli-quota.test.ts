@@ -1115,13 +1115,13 @@ describe("Hub CLI Version Audit & Account-Safe Provider Quota", () => {
                 writable: true,
                 updatePlan: {
                   runnable: true,
-                  command: "npm install --prefix /home/dev/.nous/tools --no-save @openai/codex@latest",
+                  command: "npm install --prefix /home/dev/.nous/tools --save @openai/codex@latest",
                   execCommand: "/usr/bin/npm",
                   execArgs: [
                     "install",
                     "--prefix",
                     "/home/dev/.nous/tools",
-                    "--no-save",
+                    "--save",
                     "@openai/codex@latest",
                   ],
                 },

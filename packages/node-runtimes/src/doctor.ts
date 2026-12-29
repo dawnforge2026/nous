@@ -10,13 +10,14 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { basename, delimiter, dirname, join, posix, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
@@ -203,26 +204,247 @@ export function isInstallableArchiveBinary(filePath: string): boolean {
   return true;
 }
 
+export const KNOWN_MANAGED_NPM_TOOL_PACKAGES: ReadonlySet<string> = new Set([
+  "@openai/codex",
+  "@anthropic-ai/claude-code",
+  "@earendil-works/pi-coding-agent",
+  "@agentclientprotocol/claude-agent-acp",
+  "@agentclientprotocol/codex-acp",
+  "agent-browser",
+  "@anthropic-ai/sandbox-runtime",
+]);
+
+function loadKnownManagedNpmPackages(opts?: {
+  extraKnownPackages?: Iterable<string>;
+  manifestPath?: string;
+}): Set<string> {
+  const known = new Set<string>(KNOWN_MANAGED_NPM_TOOL_PACKAGES);
+  if (opts?.extraKnownPackages) {
+    for (const pkg of opts.extraKnownPackages) {
+      if (typeof pkg === "string" && pkg.trim()) {
+        known.add(pkg.trim());
+      }
+    }
+  }
+  try {
+    const mPath = opts?.manifestPath ? resolve(opts.manifestPath) : resolveDefaultManifestPath();
+    if (existsSync(mPath)) {
+      const parsed = JSON.parse(readFileSync(mPath, "utf-8")) as {
+        npmPackages?: Record<string, unknown>;
+      };
+      if (parsed.npmPackages && typeof parsed.npmPackages === "object") {
+        for (const pkgName of Object.keys(parsed.npmPackages)) {
+          if (pkgName.trim()) known.add(pkgName.trim());
+        }
+      }
+    }
+  } catch {
+    // ignore missing/unreadable manifest
+  }
+  return known;
+}
+
+export interface ManagedNpmManifestResult {
+  manifestPath: string;
+  dependencies: Record<string, string>;
+  addedPackages: string[];
+}
+
 /**
- * Reads the real installed semver version from `<pkgName>/package.json` across `npmToolsDir`,
- * `extraBinDirs` (resolving sibling `node_modules/<pkgName>/package.json`), and Node module resolution.
+ * Ensures `<prefixDir>/package.json` exists and declares all currently installed managed
+ * packages under `<prefixDir>/node_modules/` in `dependencies` BEFORE invoking
+ * `npm install --prefix <prefixDir> --save ...`.
+ *
+ * In npm 10+ (Arborist), running `npm install --prefix <dir>` when `package.json` is absent
+ * or lacks sibling packages causes Arborist to prune and delete all undeclared packages in
+ * `<dir>/node_modules/`. Reconciling existing managed packages atomically prevents pruning.
+ */
+export function ensureManagedNpmToolsManifest(
+  prefixDir: string,
+  opts?: {
+    extraKnownPackages?: Iterable<string>;
+    manifestPath?: string;
+  },
+): ManagedNpmManifestResult {
+  const absPrefix = resolve(prefixDir);
+  mkdirSync(absPrefix, { recursive: true });
+  const pkgJsonPath = join(absPrefix, "package.json");
+
+  let existingObj: Record<string, unknown> = {};
+  if (existsSync(pkgJsonPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existingObj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      existingObj = {};
+    }
+  }
+
+  const dependencies: Record<string, string> = {};
+  const rawDeps = existingObj.dependencies;
+  if (rawDeps && typeof rawDeps === "object" && !Array.isArray(rawDeps)) {
+    for (const [k, v] of Object.entries(rawDeps as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) {
+        dependencies[k] = v.trim();
+      }
+    }
+  }
+
+  const knownPackages = loadKnownManagedNpmPackages(opts);
+  const addedPackages: string[] = [];
+  const nodeModulesDir = join(absPrefix, "node_modules");
+
+  const tryRecordPackage = (pkgName: string, installedPkgJsonPath: string) => {
+    if (!knownPackages.has(pkgName) || pkgName in dependencies) return;
+    try {
+      if (!existsSync(installedPkgJsonPath)) return;
+      const parsed = JSON.parse(readFileSync(installedPkgJsonPath, "utf-8")) as {
+        version?: unknown;
+      };
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        dependencies[pkgName] = parsed.version.trim();
+        addedPackages.push(pkgName);
+      }
+    } catch {
+      // ignore malformed installed package.json
+    }
+  };
+
+  if (existsSync(nodeModulesDir)) {
+    try {
+      for (const entry of readdirSync(nodeModulesDir)) {
+        if (!entry || entry.startsWith(".")) continue;
+        const entryPath = join(nodeModulesDir, entry);
+        let st;
+        try {
+          st = statSync(entryPath);
+        } catch {
+          continue;
+        }
+        if (!st.isDirectory()) continue;
+
+        if (entry.startsWith("@")) {
+          try {
+            for (const sub of readdirSync(entryPath)) {
+              if (!sub || sub.startsWith(".")) continue;
+              const scopedName = `${entry}/${sub}`;
+              tryRecordPackage(scopedName, join(entryPath, sub, "package.json"));
+            }
+          } catch {
+            // ignore unreadable scope dir
+          }
+        } else {
+          tryRecordPackage(entry, join(entryPath, "package.json"));
+        }
+      }
+    } catch {
+      // ignore unreadable node_modules
+    }
+  }
+
+  const sortedDeps: Record<string, string> = {};
+  for (const key of Object.keys(dependencies).sort()) {
+    sortedDeps[key] = dependencies[key]!;
+  }
+
+  const nextManifest: Record<string, unknown> = {
+    ...existingObj,
+    name:
+      typeof existingObj.name === "string" && existingObj.name.trim()
+        ? existingObj.name
+        : "nous-managed-tools",
+    private: typeof existingObj.private === "boolean" ? existingObj.private : true,
+    dependencies: sortedDeps,
+  };
+
+  const tmpPath = join(
+    absPrefix,
+    `.package.json.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(nextManifest, null, 2)}\n`, "utf-8");
+    renameSync(tmpPath, pkgJsonPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+
+  return {
+    manifestPath: pkgJsonPath,
+    dependencies: sortedDeps,
+    addedPackages,
+  };
+}
+
+/**
+ * Reads the real installed semver version from `<pkgName>/package.json` across:
+ * 1. `npmToolsDir` (`<npmToolsDir>/node_modules/<pkgName>/package.json`)
+ * 2. `extraBinDirs` ending in `node_modules/.bin`
+ * 3. Global npm directories derived from `extraBinDirs`, `PATH`, and `process.execPath`
+ *    (POSIX `<binDir>/../lib/node_modules/<pkgName>/package.json` and Windows `<binDir>/node_modules/<pkgName>/package.json`)
+ * 4. Node module resolution (`createRequire`)
  */
 export function readInstalledNpmPackageVersion(
   pkgName: string,
-  opts: { npmToolsDir?: string; extraBinDirs?: string[] } = {},
+  opts: {
+    npmToolsDir?: string;
+    extraBinDirs?: string[];
+    pathEnv?: string;
+    execPath?: string;
+  } = {},
 ): { version: string; path: string } | null {
   const pkgJsonCandidates: string[] = [];
+  const seenCandidates = new Set<string>();
+  const addCandidate = (p: string) => {
+    const key = process.platform === "win32" ? p.toLowerCase() : p;
+    if (!seenCandidates.has(key)) {
+      seenCandidates.add(key);
+      pkgJsonCandidates.push(p);
+    }
+  };
   const parts = pkgName.split("/");
 
+  // 1. Managed npmToolsDir (highest priority)
   if (opts.npmToolsDir) {
-    pkgJsonCandidates.push(join(resolve(opts.npmToolsDir), "node_modules", ...parts, "package.json"));
+    addCandidate(join(resolve(opts.npmToolsDir), "node_modules", ...parts, "package.json"));
   }
+
+  // 2. Sibling node_modules from `.../node_modules/.bin` entries in extraBinDirs
   for (const dir of opts.extraBinDirs ?? []) {
     if (!dir) continue;
     const absDir = resolve(dir);
     if (basename(absDir) === ".bin" && basename(dirname(absDir)) === "node_modules") {
-      pkgJsonCandidates.push(join(dirname(absDir), ...parts, "package.json"));
+      addCandidate(join(dirname(absDir), ...parts, "package.json"));
     }
+  }
+
+  // 3. Global npm fallback derived from extraBinDirs, PATH, and process.execPath
+  const rawBinDirs: string[] = [
+    ...(opts.extraBinDirs ?? []),
+    ...(opts.pathEnv ?? process.env.PATH ?? "").split(delimiter),
+    dirname(opts.execPath ?? process.execPath),
+  ];
+  const seenBinDirs = new Set<string>();
+  for (const rawDir of rawBinDirs) {
+    const trimmed = rawDir?.trim();
+    if (!trimmed) continue;
+    const absDir = resolve(trimmed);
+    const binKey = process.platform === "win32" ? absDir.toLowerCase() : absDir;
+    if (seenBinDirs.has(binKey)) continue;
+    seenBinDirs.add(binKey);
+    if (basename(absDir) === ".bin" && basename(dirname(absDir)) === "node_modules") {
+      continue;
+    }
+    // POSIX global npm: <prefix>/bin -> <prefix>/lib/node_modules/<pkg>/package.json
+    addCandidate(join(dirname(absDir), "lib", "node_modules", ...parts, "package.json"));
+    // Windows global npm (e.g. AppData\Roaming\npm or Program Files\nodejs): <binDir>/node_modules/<pkg>/package.json
+    addCandidate(join(absDir, "node_modules", ...parts, "package.json"));
   }
 
   for (const candidate of pkgJsonCandidates) {
@@ -801,7 +1023,8 @@ export async function syncManifestDependencies(
     }
 
     const pinnedSpec = `${item.pkg}@${pkgSpec.version}`;
-    const installCmd = `npm install --prefix ${npmToolsDir} --no-save ${pinnedSpec}`;
+    const displayToolsDir = /\s/.test(npmToolsDir) ? `"${npmToolsDir}"` : npmToolsDir;
+    const installCmd = `npm install --prefix ${displayToolsDir} --save ${pinnedSpec}`;
 
     if (dryRun || !installNpmPackages) {
       actions.push({
@@ -818,13 +1041,13 @@ export async function syncManifestDependencies(
     }
 
     try {
-      mkdirSync(npmToolsDir, { recursive: true });
-      const npmBin = findExecutableOnPath("npm");
+      ensureManagedNpmToolsManifest(npmToolsDir, { manifestPath });
+      const npmBin = findExecutableOnPath("npm", extraBinDirs);
       if (!npmBin) throw new Error("npm binary not found on PATH");
       const unwrappedNpm = unwrapWindowsCommandShim(npmBin, { rejectUnwrappedBatch: true });
       await execFileAsync(
         unwrappedNpm.command,
-        [...unwrappedNpm.argsPrefix, "install", "--prefix", npmToolsDir, "--no-save", pinnedSpec],
+        [...unwrappedNpm.argsPrefix, "install", "--prefix", npmToolsDir, "--save", pinnedSpec],
         {
           timeout: 120_000,
           shell: false,
