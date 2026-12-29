@@ -293,6 +293,11 @@ export interface UseConversationActionsParams {
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
   onCreateNewSessionForBot: (botId: string) => void;
+  busySendMode?: "queue" | "steer";
+  onEnqueueTurn?: (
+    userPrompt: string,
+    artifacts?: UploadedArtifactRef[],
+  ) => Promise<{ dispatched?: boolean }>;
   /** Optional native provider capabilities & handlers for direct-typed slash commands. */
   nativeCommands?: readonly ProviderSlashCommand[];
   supportsCompact?: boolean;
@@ -328,6 +333,8 @@ export function useConversationActions({
   onRefresh,
   onOpenInspector,
   onCreateNewSessionForBot,
+  busySendMode = "queue",
+  onEnqueueTurn,
   nativeCommands,
   supportsCompact = false,
   hasPlanMode = false,
@@ -1600,6 +1607,28 @@ export function useConversationActions({
     let clearedOptimistically = false;
     setSending(true);
     try {
+      if (isRunning && busySendMode === "queue" && onEnqueueTurn) {
+        const queuedRes = await onEnqueueTurn(
+          composedText,
+          artifactRefs.length > 0 ? artifactRefs : undefined,
+        );
+        setPromptProgrammatically("");
+        setActiveNativeCommand(null);
+        clearAllAttachments({ revokeUrls: true });
+        clearSessionComposerDraft(targetSessionId, { revokeUrls: true });
+        if (queuedRes.dispatched) {
+          onUserSubmittedMessage();
+          toast.success("前轮刚结束，已自动发出该条指令");
+        } else {
+          toast.success(
+            artifactRefs.length > 0
+              ? `已加入待发队列（附带 ${artifactRefs.length} 个附件，本轮完成后自动执行）`
+              : "已加入待发队列（本轮完成后自动执行）",
+          );
+        }
+        return;
+      }
+
       if (isRunning) {
         onUserSubmittedMessage();
         const res = await hubFetch<{ ok: boolean; mode?: string }>(

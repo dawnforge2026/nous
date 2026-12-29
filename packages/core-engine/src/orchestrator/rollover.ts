@@ -289,8 +289,9 @@ export class RolloverService {
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
           continuity_brief, latest_plan_json, effective_tool_groups_json, current_mode_id, extra_config_options_json,
+          queue_paused, queue_pause_reason,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -323,6 +324,8 @@ export class RolloverService {
         initialSess.extraConfigOptions && Object.keys(initialSess.extraConfigOptions).length > 0
           ? JSON.stringify(initialSess.extraConfigOptions)
           : null,
+        initialSess.queuePaused ? 1 : 0,
+        initialSess.queuePauseReason ?? null,
         now,
         now,
       );
@@ -386,6 +389,15 @@ export class RolloverService {
          WHERE session_id = ? AND status IN ('pending', 'claiming')`,
       )
       .run(nextSessionId, initialSess.id);
+
+    // Migrate queued follow-up turns atomically to successor session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE session_queued_turns
+         SET session_id = ?, updated_at = ?
+         WHERE session_id = ? AND status = 'queued'`,
+      )
+      .run(nextSessionId, now, initialSess.id);
 
     // Migrate unconsumed child reports & active delegation batches if this rolled-over session is a parent
     this.ctx.coreDb.db

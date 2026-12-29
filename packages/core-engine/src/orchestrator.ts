@@ -58,11 +58,13 @@ import type {
   ProjectRecord,
   ProjectUpdateInput,
   ProviderHealthEntry,
+  QueuedTurnItem,
   RelayPeerRecord,
   RollbackSkipReason,
   RolloverChainResponse,
   SessionArchivePreview,
   SessionContextMode,
+  SessionQueueState,
   SessionRaceRecord,
   SessionRaceStatus,
   SessionWorktreeRecord,
@@ -181,6 +183,11 @@ import {
   type SessionDerivedStateSignals,
 } from "./orchestrator/session-derived-state.js";
 import { SessionForkService } from "./orchestrator/session-fork.js";
+import {
+  SessionQueueService,
+  type EnqueueTurnParams,
+  type UpdateQueuedTurnParams,
+} from "./orchestrator/session-queue.js";
 import {
   SessionRaceService,
   generateRandomizedBlindAliases,
@@ -318,6 +325,10 @@ export {
   type UpsertSessionWorktreeResult,
 } from "./orchestrator/session-worktrees.js";
 export {
+  type EnqueueTurnParams,
+  type UpdateQueuedTurnParams,
+} from "./orchestrator/session-queue.js";
+export {
   generateRandomizedBlindAliases,
   type CreateRaceLaneInput,
   type CreateRaceParams,
@@ -406,6 +417,7 @@ export class CoreOrchestrator {
   private readonly turns: TurnService;
   private readonly sessionControl: SessionControlService;
   private readonly sessionFork: SessionForkService;
+  private readonly sessionQueue: SessionQueueService;
   private readonly sessionRaces: SessionRaceService;
   private readonly sessionWorktrees: SessionWorktreeService;
   private readonly historySearch: HistorySearchService;
@@ -542,6 +554,9 @@ export class CoreOrchestrator {
       getSessionEffectivePermission: (sessionId) => this.turns.getSessionEffectivePermission(sessionId),
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
       isReadOnlyOrNonOwnerSession: (sessionId) => this.sessions.isReadOnlyOrNonOwnerSession(sessionId),
+    });
+    this.sessionQueue = new SessionQueueService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
     });
     this.sessionRaces = new SessionRaceService(this.ctx, {
       getBot: (botId) => this.botsProjects.getBot(botId),
@@ -2721,5 +2736,72 @@ export class CoreOrchestrator {
 
   public deleteRace(raceId: string): boolean {
     return this.sessionRaces.deleteRace(raceId);
+  }
+
+  // ---------- Session Follow-Up Prompt Queue (v35) ----------
+
+  public listSessionQueue(sessionId: string): SessionQueueState {
+    return this.sessionQueue.listSessionQueue(sessionId);
+  }
+
+  public enqueueTurn(
+    sessionId: string,
+    params: EnqueueTurnParams,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } {
+    return this.sessionQueue.enqueueTurn(sessionId, params);
+  }
+
+  public updateQueuedTurn(
+    sessionId: string,
+    itemId: string,
+    patch: UpdateQueuedTurnParams,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } {
+    return this.sessionQueue.updateQueuedTurn(sessionId, itemId, patch);
+  }
+
+  public removeQueuedTurn(
+    sessionId: string,
+    itemId: string,
+  ): { removed: boolean; queue: SessionQueueState } {
+    return this.sessionQueue.removeQueuedTurn(sessionId, itemId);
+  }
+
+  public clearSessionQueue(
+    sessionId: string,
+  ): { clearedCount: number; queue: SessionQueueState } {
+    return this.sessionQueue.clearSessionQueue(sessionId);
+  }
+
+  public pauseSessionQueue(sessionId: string, reason: string): SessionQueueState {
+    return this.sessionQueue.pauseSessionQueue(sessionId, reason);
+  }
+
+  public pauseSessionQueueIfNonEmpty(sessionId: string, reason: string): SessionQueueState | null {
+    return this.sessionQueue.pauseSessionQueueIfNonEmpty(sessionId, reason);
+  }
+
+  public resumeSessionQueue(sessionId: string): SessionQueueState {
+    return this.sessionQueue.resumeSessionQueue(sessionId);
+  }
+
+  public dequeueNextTurnForDispatch(
+    sessionId: string,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } | null {
+    return this.sessionQueue.dequeueNextTurnForDispatch(sessionId);
+  }
+
+  public requeueTurnAtFront(
+    sessionId: string,
+    itemId: string,
+    opts?: { pauseReason?: string },
+  ): SessionQueueState | null {
+    return this.sessionQueue.requeueTurnAtFront(sessionId, itemId, opts);
+  }
+
+  public promoteQueuedTurnToSteer(
+    sessionId: string,
+    itemId: string,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } {
+    return this.sessionQueue.promoteQueuedTurnToSteer(sessionId, itemId);
   }
 }

@@ -324,11 +324,12 @@ export function registerSessionCommands(ctx: CliContext): void {
     });
   sessCmd
     .command("send [sessionId]")
-    .description("Submit a user turn to a session (optionally blocking with --wait or streaming with --stream)")
+    .description("Submit a user turn to a session (optionally staging with --queue, blocking with --wait, or streaming with --stream)")
     .option("--session <sessionId>", "Session ID (alternative to positional <sessionId>)")
     .option("--cwd <dir>", "Optional working directory override (defaults to session worktree or bot homeDir)")
     .option("--prompt <text>", "Prompt text (pass `-` to read from stdin)")
     .option("--prompt-file <path>", "Read UTF-8 prompt text from a local file")
+    .option("--queue", "Stage the prompt in the session follow-up queue instead of interrupting an active turn", false)
     .option("--request-id <id>", "Idempotency key")
     .option("--artifact <artifactIds...>", "Hub Artifact IDs to attach to this turn (e.g. images/files)")
     .option("--acp-policy <policy>", "Optional per-turn ACP permission policy (auto_l1|strict_ask|bypass)")
@@ -349,11 +350,29 @@ export function registerSessionCommands(ctx: CliContext): void {
         prompt: opts.prompt,
         promptFile: opts.promptFile,
       });
+      const encodedSessionId = encodeURIComponent(resolvedSessionId);
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
+
+      if (opts.queue) {
+        const queuedResp = await hubApi(`/api/v1/sessions/${encodedSessionId}/queue`, {
+          method: "POST",
+          headers: { "x-caller-id": "cli" },
+          body: JSON.stringify({
+            userPrompt: promptText,
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+          }),
+        });
+        printOut(queuedResp, g.json);
+        return;
+      }
+
       const shouldWait = Boolean(opts.wait || opts.stream);
       const waitTimeoutSec = shouldWait
         ? parseBoundedIntOption(String(opts.waitTimeoutSec ?? "300"), "--wait-timeout-sec", 1, 3600)
         : 300;
-      const encodedSessionId = encodeURIComponent(resolvedSessionId);
 
       let cursorSeq = 0;
       if (shouldWait) {
@@ -371,9 +390,6 @@ export function registerSessionCommands(ctx: CliContext): void {
 
       const explicitSandbox =
         cmd.getOptionValueSource("sandbox") === "cli" ? Boolean(opts.sandbox) : undefined;
-      const artifacts = Array.isArray(opts.artifact)
-        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
-        : undefined;
       const turnResp = (await hubApi(`/api/v1/sessions/${encodedSessionId}/turns`, {
         method: "POST",
         headers: opts.requestId
@@ -611,6 +627,130 @@ export function registerSessionCommands(ctx: CliContext): void {
         g.json,
       );
     });
+  const queueCmd = sessCmd
+    .command("queue")
+    .description("Manage non-interrupting follow-up prompt queue for a session");
+  queueCmd
+    .command("list <sessionId>")
+    .description("List queued follow-up prompts and pause state for a session")
+    .action(async (sessionId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue`),
+        g.json,
+      );
+    });
+  queueCmd
+    .command("add <sessionId>")
+    .description("Enqueue a follow-up prompt (with optional artifacts/cwd) for a session")
+    .option("--prompt <text>", "Prompt text (pass `-` to read from stdin)")
+    .option("--prompt-file <path>", "Read UTF-8 prompt text from a local file")
+    .option("--cwd <dir>", "Optional working directory for the queued turn")
+    .option("--artifact <artifactIds...>", "Optional Hub Artifact IDs to attach")
+    .action(async (sessionId: string, opts) => {
+      const g = program.opts<{ json: boolean }>();
+      const promptText = await resolveSessionPromptInput({
+        prompt: opts.prompt,
+        promptFile: opts.promptFile,
+      });
+      const artifacts = Array.isArray(opts.artifact)
+        ? (opts.artifact as string[]).map((artifactId) => ({ artifactId }))
+        : undefined;
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue`, {
+          method: "POST",
+          headers: { "x-caller-id": "cli" },
+          body: JSON.stringify({
+            userPrompt: promptText,
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+            ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  queueCmd
+    .command("edit <sessionId> <itemId>")
+    .description("Edit prompt text and/or reorder position (0-indexed) of a queued follow-up item")
+    .option("--prompt <text>", "Updated prompt text")
+    .option("--position <n>", "Updated 0-indexed queue position")
+    .action(async (sessionId: string, itemId: string, opts: { prompt?: string; position?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      const body: Record<string, unknown> = {};
+      if (opts.prompt !== undefined) body.userPrompt = opts.prompt;
+      if (opts.position !== undefined) {
+        body.position = parseNonNegativeIntOption(opts.position, "--position");
+      }
+      if (Object.keys(body).length === 0) {
+        throw new Error("At least one of --prompt or --position is required.");
+      }
+      printOut(
+        await hubApi(
+          `/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue/${encodeURIComponent(itemId.trim())}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(body),
+          },
+        ),
+        g.json,
+      );
+    });
+  queueCmd
+    .command("remove <sessionId> <itemId>")
+    .description("Remove a queued follow-up item by ID")
+    .action(async (sessionId: string, itemId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue/${encodeURIComponent(itemId.trim())}`,
+          { method: "DELETE" },
+        ),
+        g.json,
+      );
+    });
+  queueCmd
+    .command("clear <sessionId>")
+    .description("Clear all queued follow-up items and reset queue pause state for a session")
+    .action(async (sessionId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue`, {
+          method: "DELETE",
+        }),
+        g.json,
+      );
+    });
+  queueCmd
+    .command("resume <sessionId>")
+    .description("Resume a paused follow-up queue and immediately dispatch the next item if idle")
+    .option("--cwd <dir>", "Optional working directory override when dispatching immediately")
+    .action(async (sessionId: string, opts: { cwd?: string }) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(`/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue/resume`, {
+          method: "POST",
+          headers: { "x-caller-id": "cli:queue_resume" },
+          body: JSON.stringify({
+            ...(opts.cwd ? { cwd: normalizeRemotePathInput(opts.cwd) } : {}),
+          }),
+        }),
+        g.json,
+      );
+    });
+  queueCmd
+    .command("promote <sessionId> <itemId>")
+    .description("Atomically remove a queued follow-up item and inject it into the active run via live steer")
+    .action(async (sessionId: string, itemId: string) => {
+      const g = program.opts<{ json: boolean }>();
+      printOut(
+        await hubApi(
+          `/api/v1/sessions/${encodeURIComponent(sessionId.trim())}/queue/${encodeURIComponent(itemId.trim())}/promote-steer`,
+          { method: "POST" },
+        ),
+        g.json,
+      );
+    });
+
   sessCmd
     .command("steer [sessionId]")
     .description("Send live mid-turn steering instruction (and optional artifacts) to an in-flight session run")

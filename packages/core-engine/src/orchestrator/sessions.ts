@@ -899,6 +899,9 @@ export class SessionService {
     const delCompletionCallbacks = this.ctx.coreDb.db.prepare(
       "DELETE FROM session_completion_callbacks WHERE session_id = ?",
     );
+    const delQueuedTurns = this.ctx.coreDb.db.prepare(
+      "DELETE FROM session_queued_turns WHERE session_id = ?",
+    );
     const clearArtifacts = this.ctx.coreDb.db.prepare("UPDATE artifacts SET session_id = NULL WHERE session_id = ?");
     const clearCron = this.ctx.coreDb.db.prepare("UPDATE cron_jobs SET session_id = NULL WHERE session_id = ?");
     const clearRolledOverTo = this.ctx.coreDb.db.prepare(
@@ -928,6 +931,7 @@ export class SessionService {
       delApprovals.run(id);
       delSessionWorktrees.run(id);
       delCompletionCallbacks.run(id);
+      delQueuedTurns.run(id);
       clearArtifacts.run(id);
       clearCron.run(id);
       clearRolledOverTo.run(id);

@@ -17,6 +17,7 @@ import {
 import "../styles/conversation-v2.css";
 import { ConversationHeader } from "./conversation/ConversationHeader.js";
 import { ConversationStreamList } from "./conversation/ConversationStreamList.js";
+import { QueuedTurnsTray } from "./conversation/QueuedTurnsTray.js";
 import { enrichRolloverDividerMeta } from "./conversation/RolloverChapterDivider.js";
 import { collectInlineRenderedDockKeys, scrollToInlineDockCard, SessionActionDock, type SessionDockItem } from "./conversation/SessionActionDock.js";
 import {
@@ -27,6 +28,7 @@ import {
 import { useConversationActions } from "./conversation/useConversationActions.js";
 import { useConversationStream } from "./conversation/useConversationStream.js";
 import { useSessionNativeCapabilities } from "./conversation/useSessionNativeCapabilities.js";
+import { useSessionQueue } from "./conversation/useSessionQueue.js";
 
 export * from "../lib/rollback-ux.js";
 export {
@@ -102,14 +104,10 @@ function ConversationStageInner({
     onSeamlessSessionRollover, onClearHighlightTurn, onOpenSession, onRefresh, onCleanSessionResetRef,
   });
 
+  const sessionQueue = useSessionQueue({ hubUrl, sessionId: stream.activeStreamSessionId, effectiveCwd, reconnectTick, onRefresh });
   const nativeCaps = useSessionNativeCapabilities({
-    hubUrl,
-    session,
-    activeStreamSessionId: stream.activeStreamSessionId,
-    effectiveCwd,
-    isRunning: stream.isRunning,
-    reconnectTick,
-    onRefresh,
+    hubUrl, session, activeStreamSessionId: stream.activeStreamSessionId, effectiveCwd,
+    isRunning: stream.isRunning, reconnectTick, onRefresh,
   });
 
   const actions = useConversationActions({
@@ -124,12 +122,10 @@ function ConversationStageInner({
     setOptimisticMsg: stream.setOptimisticMsg, onUserSubmittedMessage: stream.onUserSubmittedMessage,
     performSeamlessRolloverHandoff: stream.performSeamlessRolloverHandoff,
     onConsumeLiveRollover, onOpenSession, onRefresh, onOpenInspector, onCreateNewSessionForBot,
-    nativeCommands: nativeCaps.capabilities?.availableCommands,
-    supportsCompact: nativeCaps.supportsCompact,
-    hasPlanMode: nativeCaps.hasPlanMode,
-    onTriggerCompact: nativeCaps.handleTriggerCompact,
-    onTogglePlanMode: nativeCaps.handleTogglePlanMode,
-    onSetMode: nativeCaps.handleSetMode,
+    busySendMode: sessionQueue.busySendMode, onEnqueueTurn: sessionQueue.handleEnqueueTurn,
+    nativeCommands: nativeCaps.capabilities?.availableCommands, supportsCompact: nativeCaps.supportsCompact,
+    hasPlanMode: nativeCaps.hasPlanMode, onTriggerCompact: nativeCaps.handleTriggerCompact,
+    onTogglePlanMode: nativeCaps.handleTogglePlanMode, onSetMode: nativeCaps.handleSetMode,
   });
 
   onCleanSessionResetRef.current = () => {
@@ -429,6 +425,16 @@ function ConversationStageInner({
       />
 
       {!hideComposer && (
+        <QueuedTurnsTray
+          queue={sessionQueue.queue} isRunning={stream.isRunning}
+          busyItemId={sessionQueue.busyItemId} resuming={sessionQueue.resuming} clearing={sessionQueue.clearing}
+          onEditItem={sessionQueue.handleEditQueuedTurn} onMoveItem={sessionQueue.handleMoveQueuedTurn}
+          onDeleteItem={sessionQueue.handleDeleteQueuedTurn} onClearQueue={sessionQueue.handleClearQueue}
+          onResumeQueue={sessionQueue.handleResumeQueue} onPromoteToSteer={sessionQueue.handlePromoteToSteer}
+        />
+      )}
+
+      {!hideComposer && (
         <ConversationComposer
           hubUrl={hubUrl} session={session} isRunning={stream.isRunning} sending={actions.sending}
           isViewingOlderSegment={stream.rolloverChainInfo.isViewingOlderSegment}
@@ -450,21 +456,15 @@ function ConversationStageInner({
           sendShortcut={actions.sendShortcut} onChangeSendShortcut={actions.handleChangeSendShortcut}
           mentionItems={composerMentionItems} onQuickEditLastTurn={actions.handleQuickEditLastTurn}
           blindRaceAlias={raceContext?.blindHidden ? raceContext.lane.blindAlias : null}
-          nativeCapabilities={nativeCaps.capabilities}
-          activeNativeCommand={actions.activeNativeCommand}
-          onChangeActiveNativeCommand={actions.setActiveNativeCommand}
-          compacting={nativeCaps.compacting}
-          goalState={nativeCaps.goalState}
-          switchingMode={nativeCaps.switchingMode}
-          switchingConfigId={nativeCaps.switchingConfigId}
-          onSetMode={nativeCaps.handleSetMode}
-          onTogglePlanMode={nativeCaps.handleTogglePlanMode}
-          onSetConfigOption={nativeCaps.handleSetConfigOption}
-          onTriggerCompact={nativeCaps.handleTriggerCompact}
-          onSendImmediateCommand={actions.handleSendImmediateCommand}
-          onOpenRenameTitle={handleOpenRenameTitle}
-          modelMenuOpenNonce={actions.modelMenuOpenNonce}
-          isSecondaryPane={isSecondaryPane}
+          nativeCapabilities={nativeCaps.capabilities} activeNativeCommand={actions.activeNativeCommand}
+          onChangeActiveNativeCommand={actions.setActiveNativeCommand} compacting={nativeCaps.compacting}
+          goalState={nativeCaps.goalState} switchingMode={nativeCaps.switchingMode}
+          switchingConfigId={nativeCaps.switchingConfigId} onSetMode={nativeCaps.handleSetMode}
+          onTogglePlanMode={nativeCaps.handleTogglePlanMode} onSetConfigOption={nativeCaps.handleSetConfigOption}
+          onTriggerCompact={nativeCaps.handleTriggerCompact} onSendImmediateCommand={actions.handleSendImmediateCommand}
+          onOpenRenameTitle={handleOpenRenameTitle} modelMenuOpenNonce={actions.modelMenuOpenNonce}
+          isSecondaryPane={isSecondaryPane} busySendMode={sessionQueue.busySendMode}
+          onChangeBusySendMode={sessionQueue.setBusySendMode}
           onCancel={actions.handleCancel} onSendOrSteer={actions.handleSendOrSteer}
         />
       )}
