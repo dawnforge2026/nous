@@ -144,6 +144,15 @@ export interface AggregatedFederatedTopology {
   unsyncedDelegationCount: number;
 }
 
+/**
+ * Returns `n` when finite and `> 0`, otherwise `0`.
+ * Guards all Sankey & attribution token/ratio calculations against `NaN`/`Infinity`.
+ */
+export function safeNonNegFinite(n: unknown): number {
+  const num = typeof n === "number" ? n : Number(n);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
 function emptyQuadrant(): TokenQuadrant {
   return {
     grossInput: 0,
@@ -154,14 +163,34 @@ function emptyQuadrant(): TokenQuadrant {
   };
 }
 
-function addQuadrants(a: TokenQuadrant, b: TokenQuadrant): TokenQuadrant {
+function sanitizeTokenQuadrant(q: TokenQuadrant | null | undefined): TokenQuadrant {
+  if (!q) return emptyQuadrant();
   return {
-    grossInput: a.grossInput + b.grossInput,
-    cachedInput: a.cachedInput + b.cachedInput,
-    uncachedInput: a.uncachedInput + b.uncachedInput,
-    output: a.output + b.output,
-    weightedCostUnits: a.weightedCostUnits + b.weightedCostUnits,
+    grossInput: safeNonNegFinite(q.grossInput),
+    cachedInput: safeNonNegFinite(q.cachedInput),
+    uncachedInput: safeNonNegFinite(q.uncachedInput),
+    output: safeNonNegFinite(q.output),
+    weightedCostUnits: safeNonNegFinite(q.weightedCostUnits),
   };
+}
+
+function addQuadrants(a: TokenQuadrant, b: TokenQuadrant): TokenQuadrant {
+  const sa = sanitizeTokenQuadrant(a);
+  const sb = sanitizeTokenQuadrant(b);
+  return {
+    grossInput: sa.grossInput + sb.grossInput,
+    cachedInput: sa.cachedInput + sb.cachedInput,
+    uncachedInput: sa.uncachedInput + sb.uncachedInput,
+    output: sa.output + sb.output,
+    weightedCostUnits: sa.weightedCostUnits + sb.weightedCostUnits,
+  };
+}
+
+function computeSafeCacheHitRatio(tokens: TokenQuadrant): number {
+  const gross = safeNonNegFinite(tokens.grossInput);
+  const cached = safeNonNegFinite(tokens.cachedInput);
+  if (gross <= 0) return 0;
+  return Math.min(1, Math.max(0, cached / gross));
 }
 
 function resolveEffectiveExternalStatus(
@@ -283,7 +312,7 @@ export function extractAggregatedFederatedTopology(
       if (d.status === "running" || d.status === "pending") runningCount += 1;
       else if (d.status === "completed") completedCount += 1;
       else if (d.status === "failed" || d.status === "cancelled") failedCount += 1;
-      directStepSum += Math.max(0, d.stepCount);
+      directStepSum += safeNonNegFinite(d.stepCount);
 
       const parentBotId = resolveParentBotId(d);
       if (parentBotId) {
@@ -312,10 +341,11 @@ export function extractAggregatedFederatedTopology(
       const remoteBotIdToGraphId = new Map<string, string>();
 
       for (const rb of rt.bots) {
+        const cleanRbTokens = sanitizeTokenQuadrant(rb.tokens);
         if (entryBot && rb.botId === entryBot.botId) {
           remoteBotIdToGraphId.set(rb.botId, bucket.groupKey);
-          entryTokens = addQuadrants(entryTokens, rb.tokens);
-          entryRemoteStepSum += Math.max(0, rb.stepCount);
+          entryTokens = addQuadrants(entryTokens, cleanRbTokens);
+          entryRemoteStepSum += safeNonNegFinite(rb.stepCount);
           if (!entryNodeName && rb.nodeName?.trim()) {
             entryNodeName = rb.nodeName.trim();
           }
@@ -324,8 +354,8 @@ export function extractAggregatedFederatedTopology(
           remoteBotIdToGraphId.set(rb.botId, hopId);
           const existingHop = remoteHopMap.get(hopId);
           if (existingHop) {
-            existingHop.tokens = addQuadrants(existingHop.tokens, rb.tokens);
-            existingHop.stepCount += Math.max(0, rb.stepCount);
+            existingHop.tokens = addQuadrants(existingHop.tokens, cleanRbTokens);
+            existingHop.stepCount += safeNonNegFinite(rb.stepCount);
             existingHop.status = mergeRemoteBotStatus(existingHop.status, rb.status);
             if (!existingHop.nodeName && rb.nodeName?.trim()) {
               existingHop.nodeName = rb.nodeName.trim();
@@ -340,8 +370,8 @@ export function extractAggregatedFederatedTopology(
               name: rb.name,
               ...(rb.nodeName?.trim() ? { nodeName: rb.nodeName.trim() } : {}),
               status: rb.status,
-              stepCount: Math.max(0, rb.stepCount),
-              tokens: { ...rb.tokens },
+              stepCount: safeNonNegFinite(rb.stepCount),
+              tokens: cleanRbTokens,
             });
           }
         }
@@ -655,13 +685,11 @@ function collectUnifiedFinOpsParticipants(
 
   for (const bot of trace.bots) {
     const color = getBotVizColor(colorIndex++);
-    const buckets = computeBotBucketFlows(bot.tokens, metric);
+    const cleanTokens = sanitizeTokenQuadrant(bot.tokens);
+    const buckets = computeBotBucketFlows(cleanTokens, metric);
     const flowValue = buckets.cached + buckets.uncached + buckets.output;
-    const metricValue = getTokenMetricValue(bot.tokens, metric);
-    const cacheHitRatio =
-      bot.tokens.grossInput > 0
-        ? Math.min(1, Math.max(0, bot.tokens.cachedInput / bot.tokens.grossInput))
-        : 0;
+    const metricValue = safeNonNegFinite(getTokenMetricValue(cleanTokens, metric));
+    const cacheHitRatio = computeSafeCacheHitRatio(cleanTokens);
     participants.push({
       id: bot.botId,
       botId: bot.botId,
@@ -670,7 +698,7 @@ function collectUnifiedFinOpsParticipants(
       isRemote: false,
       nodeName: bot.nodeName?.trim() || bot.nodeId,
       unsynced: false,
-      tokens: bot.tokens,
+      tokens: cleanTokens,
       buckets,
       flowValue,
       metricValue,
@@ -680,14 +708,11 @@ function collectUnifiedFinOpsParticipants(
 
   for (const group of fedTopology.groups) {
     const color = getBotVizColor(colorIndex++);
-    const tokens = group.tokens ?? emptyQuadrant();
+    const tokens = sanitizeTokenQuadrant(group.tokens);
     const buckets = computeBotBucketFlows(tokens, metric);
     const flowValue = buckets.cached + buckets.uncached + buckets.output;
-    const metricValue = getTokenMetricValue(tokens, metric);
-    const cacheHitRatio =
-      tokens.grossInput > 0
-        ? Math.min(1, Math.max(0, tokens.cachedInput / tokens.grossInput))
-        : 0;
+    const metricValue = safeNonNegFinite(getTokenMetricValue(tokens, metric));
+    const cacheHitRatio = computeSafeCacheHitRatio(tokens);
     participants.push({
       id: group.groupKey,
       botId: group.groupKey,
@@ -707,13 +732,11 @@ function collectUnifiedFinOpsParticipants(
 
   for (const hop of fedTopology.remoteHops) {
     const color = getBotVizColor(colorIndex++);
-    const buckets = computeBotBucketFlows(hop.tokens, metric);
+    const cleanTokens = sanitizeTokenQuadrant(hop.tokens);
+    const buckets = computeBotBucketFlows(cleanTokens, metric);
     const flowValue = buckets.cached + buckets.uncached + buckets.output;
-    const metricValue = getTokenMetricValue(hop.tokens, metric);
-    const cacheHitRatio =
-      hop.tokens.grossInput > 0
-        ? Math.min(1, Math.max(0, hop.tokens.cachedInput / hop.tokens.grossInput))
-        : 0;
+    const metricValue = safeNonNegFinite(getTokenMetricValue(cleanTokens, metric));
+    const cacheHitRatio = computeSafeCacheHitRatio(cleanTokens);
     participants.push({
       id: hop.nodeId,
       botId: hop.nodeId,
@@ -723,7 +746,7 @@ function collectUnifiedFinOpsParticipants(
       hubLabel: hop.targetHubLabel,
       ...(hop.nodeName ? { nodeName: hop.nodeName } : {}),
       unsynced: false,
-      tokens: hop.tokens,
+      tokens: cleanTokens,
       buckets,
       flowValue,
       metricValue,
@@ -1158,11 +1181,11 @@ export function computeTokenSankeyLayout(
   const links: TokenSankeyLink[] = [];
 
   // Layer 0: single Root node
-  const grossTotal = participants.reduce((s, p) => s + p.tokens.grossInput, 0);
-  const cachedTotal = participants.reduce((s, p) => s + p.tokens.cachedInput, 0);
-  const uncachedTotal = participants.reduce((s, p) => s + p.tokens.uncachedInput, 0);
-  const outputTotal = participants.reduce((s, p) => s + p.tokens.output, 0);
-  const weightedTotal = participants.reduce((s, p) => s + p.tokens.weightedCostUnits, 0);
+  const grossTotal = participants.reduce((s, p) => s + safeNonNegFinite(p.tokens.grossInput), 0);
+  const cachedTotal = participants.reduce((s, p) => s + safeNonNegFinite(p.tokens.cachedInput), 0);
+  const uncachedTotal = participants.reduce((s, p) => s + safeNonNegFinite(p.tokens.uncachedInput), 0);
+  const outputTotal = participants.reduce((s, p) => s + safeNonNegFinite(p.tokens.output), 0);
+  const weightedTotal = participants.reduce((s, p) => s + safeNonNegFinite(p.tokens.weightedCostUnits), 0);
   const rootCacheHitRatio =
     grossTotal > 0 ? Math.min(1, Math.max(0, cachedTotal / grossTotal)) : 0;
 
@@ -1443,9 +1466,10 @@ function formatRichTokenDetail(
   flowValue: number,
   sharePct: number,
 ): string {
-  const cacheHitPct =
-    tokens.grossInput > 0 ? Math.round((tokens.cachedInput / tokens.grossInput) * 100) : 0;
-  return `${label}: ${formatTokenCompact(flowValue)} (${sharePct}%) · 缓存 ${formatTokenCompact(tokens.cachedInput)} (${cacheHitPct}%) · 净新增 ${formatTokenCompact(tokens.uncachedInput)} · 输出 ${formatTokenCompact(tokens.output)}`;
+  const safeTokens = sanitizeTokenQuadrant(tokens);
+  const cacheHitPct = Math.round(computeSafeCacheHitRatio(safeTokens) * 100);
+  const safeSharePct = Number.isFinite(sharePct) ? Math.round(sharePct) : 0;
+  return `${label}: ${formatTokenCompact(safeNonNegFinite(flowValue))} (${safeSharePct}%) · 缓存 ${formatTokenCompact(safeTokens.cachedInput)} (${cacheHitPct}%) · 净新增 ${formatTokenCompact(safeTokens.uncachedInput)} · 输出 ${formatTokenCompact(safeTokens.output)}`;
 }
 
 export function TokenFinOpsSankey({

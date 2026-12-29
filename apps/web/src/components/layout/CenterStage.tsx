@@ -1143,6 +1143,7 @@ export function CenterStage({
         {route.kind === "bot" && activeBot && (
           <Suspense fallback={<RouteViewSkeleton />}>
             <BotHubView
+              key={activeBot.id}
               hubUrl={hubUrl}
               bot={activeBot}
               nodes={nodes}

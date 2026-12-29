@@ -263,6 +263,9 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
     if (!projectManuallyPickedRef.current) {
       const chosenBot = botById.get(nextBotId);
       if (chosenBot?.defaultProjectId && projectById.has(chosenBot.defaultProjectId)) {
+        if (chosenBot.defaultProjectId !== sessProjectId) {
+          setSessWorktreePath("");
+        }
         setSessProjectId(chosenBot.defaultProjectId);
       }
     }
@@ -702,8 +705,12 @@ export const WorkstreamSessionsTab = memo(function WorkstreamSessionsTab({
                 className="ui-select"
                 value={sessProjectId}
                 onChange={(e) => {
+                  const nextProjectId = e.target.value;
                   projectManuallyPickedRef.current = true;
-                  setSessProjectId(e.target.value);
+                  if (nextProjectId !== sessProjectId) {
+                    setSessWorktreePath("");
+                  }
+                  setSessProjectId(nextProjectId);
                 }}
               >
                 <option value="">不绑定仓库（纯对话 / 协调）</option>
