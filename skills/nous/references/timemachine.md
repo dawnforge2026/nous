@@ -36,6 +36,21 @@ nous worktree remove --node <nodeId> --repo <absRepoPath> --worktree <absWorktre
 nous worktree gc --repo <absRepoPath> [--dry-run] [--force] [--prune-checkpoints] --json
 ```
 
+## Pre-Warmed Worktree Pool Commands
+```bash
+# Pre-warm 1..8 detached worktree slots with CoW/hardlinked node_modules + .worktreeinclude preservation
+nous worktree pool warmup [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slots 3 [--base main] --json
+
+# Inspect live pool slot states, HEAD OIDs, branches, and dependency preservation metadata
+nous worktree pool status [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --json
+
+# Acquire an idle slot onto a new branch in < 1s (preserves node_modules when lockfile hash matches)
+nous worktree pool acquire [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --branch feat/task --base main [--owner bot-1] [--workstream <workstreamId>] [--auto-expand-max 4] --json
+
+# Clean untracked files (preserving node_modules), detach back to baseRef, and return slot to idle
+nous worktree pool release [--node <nodeId>] --repo <absRepoPath> --pool <absPoolRoot> --slot slot-1 [--base main] [--delete-branch] --json
+```
+
 ## Time Machine Commands
 ```bash
 # List captured per-turn checkpoints
