@@ -659,4 +659,176 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
       });
     }
   });
+
+  it("preserves quote state across multiline shell commands while still failing closed on genuine unclosed quotes and writes", () => {
+    const base = makeDir("nous-ro-multiline");
+    const roRepo = join(base, "ro-repo");
+    const scratch = join(base, "scratch");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const readOnlyRoots = [roRepo];
+
+    const allowedMultilineCmds = [
+      `python3 -c '\nimport json\ndata = {"ok": True}\nprint(json.dumps(data))\n' && git -C ${roRepo} rev-parse --short HEAD`,
+      `node -e '\nconst x = { a: 1, b: "hello" };\nconsole.log(JSON.stringify(x));\n' && git -C ${roRepo} grep -n "export"`,
+      `python3 -c "\nmsg = 'line1'\nprint(msg)\n" && git -C ${roRepo} status --short`,
+      `python3 -c '\ntext = "<<EOF\\nhello\\nEOF"\nprint(text)\n' && git -C ${roRepo} log -n 1 --oneline`,
+      `echo 'hello\nworld' && git -C ${roRepo} diff --stat`,
+    ];
+
+    for (const command of allowedMultilineCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: scratch,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command } },
+      });
+      expect(verdict.action, `expected multiline command allowed: ${command}`).toBe("allow");
+    }
+
+    const blockedMultilineCmds = [
+      // Genuine unclosed quote at EOF must fail closed
+      `python3 -c '\nimport json\nprint(1)\ngit -C ${roRepo} rev-parse --short HEAD`,
+      `echo "unterminated\ngit -C ${roRepo} status`,
+      // Multiline interpreter writing to roRepo must still be hard-denied
+      `python3 -c '\nopen("${join(roRepo, "pwn.txt")}", "w").write("x")\n' && git -C ${roRepo} rev-parse --short HEAD`,
+      `node -e '\nrequire("fs").writeFileSync("${join(roRepo, "pwn.txt")}", "x");\n'`,
+      // Multiline safe script chained with mutating git command in roRepo
+      `python3 -c '\nprint("ok")\n' && git -C ${roRepo} commit -m "sneaky"`,
+      // Multiline script redirecting output into roRepo
+      `python3 -c '\nprint("pwn")\n' > ${join(roRepo, "out.txt")}`,
+    ];
+
+    for (const command of blockedMultilineCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: scratch,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command } },
+      });
+      expect(verdict, `expected multiline command blocked: ${command}`).toMatchObject({
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+      });
+    }
+  });
+
+  it("allows cross-node nous exec, read-only nous/gh subcommands, and --help/--version probes while hard-denying mutations", () => {
+    const base = makeDir("nous-ro-cli-probes");
+    const roRepo = join(base, "ro-repo");
+    const scratch = join(base, "scratch");
+    mkdirSync(join(roRepo, "apps", "cli", "dist"), { recursive: true });
+    mkdirSync(join(roRepo, "node_modules", ".bin"), { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const readOnlyRoots = [roRepo];
+
+    const allowedCases: Array<{ cwd: string; command: string }> = [
+      // Cross-node `nous exec --node <target>` (remote args execute on target node, not caller's readOnlyRoots)
+      {
+        cwd: scratch,
+        command: `nous exec --node mac-mini --cwd /Users/dev/proj --cmd git --args -C ${roRepo} status`,
+      },
+      {
+        cwd: roRepo,
+        command: `nous --json exec --node=win-box --cwd C:\\work --cmd node --args -e "console.log('${roRepo}')"`,
+      },
+      {
+        cwd: roRepo,
+        command: `nous --profile work exec --node remote-1 --cwd /tmp --cmd echo --args ${roRepo}/file.ts`,
+      },
+      // Strictly read-only `nous` subcommands
+      { cwd: roRepo, command: "nous nodes list" },
+      { cwd: roRepo, command: "nous --json sessions list" },
+      { cwd: roRepo, command: "nous sessions get sess_123" },
+      { cwd: roRepo, command: "nous providers models" },
+      { cwd: roRepo, command: "nous profile validate" },
+      { cwd: roRepo, command: "nous status" },
+      { cwd: roRepo, command: "nous --version" },
+      { cwd: roRepo, command: "nous --help" },
+      // Strictly read-only `gh` subcommands
+      { cwd: scratch, command: `cd ${roRepo} && gh run list` },
+      { cwd: roRepo, command: "gh run view 123456 --log-failed" },
+      { cwd: roRepo, command: "gh pr view 42 --json state,title" },
+      { cwd: roRepo, command: "gh pr list --state open" },
+      { cwd: roRepo, command: "gh pr checks 42" },
+      { cwd: roRepo, command: "gh pr diff 42" },
+      { cwd: roRepo, command: "gh pr status" },
+      { cwd: roRepo, command: "gh issue list --limit 10" },
+      { cwd: roRepo, command: "gh issue view 99" },
+      { cwd: roRepo, command: "gh repo view" },
+      { cwd: roRepo, command: "gh auth status" },
+      { cwd: roRepo, command: "gh api repos/owner/repo/pulls/42" },
+      { cwd: roRepo, command: "gh api -X GET repos/owner/repo/issues" },
+      { cwd: roRepo, command: "gh api --method=HEAD repos/owner/repo" },
+      // Strictly read-only `--help` / `-h` / `--version` / `-V` probes inside readOnlyRoots
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} hub start --help` },
+      { cwd: roRepo, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} --version` },
+      { cwd: scratch, command: `${join(roRepo, "node_modules", ".bin", "agent-browser")} batch --help` },
+      { cwd: scratch, command: `python3 ${join(roRepo, "scripts", "check.py")} -h` },
+      { cwd: roRepo, command: `${join(roRepo, "bin", "tool")} -V` },
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} --help 2>&1` },
+    ];
+
+    for (const tc of allowedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict.action, `expected CLI/probe command allowed: ${tc.command}`).toBe("allow");
+    }
+
+    const blockedCases: Array<{ cwd: string; command: string }> = [
+      // `nous exec` missing `--node` or redirecting/mutating local roRepo
+      { cwd: roRepo, command: "nous exec --cwd /tmp --cmd echo --args hi" },
+      { cwd: scratch, command: `nous exec --node mac-mini --cwd /tmp --cmd echo --args hi > ${join(roRepo, "out.txt")}` },
+      { cwd: scratch, command: `nous exec --node mac-mini --cwd /tmp --cmd echo --args "$(touch ${join(roRepo, "pwn")})"` },
+      // Non-read-only `nous` subcommands inside roRepo
+      { cwd: roRepo, command: "nous profile init" },
+      { cwd: roRepo, command: "nous worktree create --branch feat/x" },
+      // Mutating `gh` subcommands and mutating `gh api` calls inside roRepo
+      { cwd: roRepo, command: "gh pr merge 42 --squash" },
+      { cwd: roRepo, command: "gh issue create --title bug --body x" },
+      { cwd: roRepo, command: "gh run download 123456" },
+      { cwd: roRepo, command: "gh repo clone owner/repo" },
+      { cwd: roRepo, command: "gh api -X POST repos/owner/repo/issues" },
+      { cwd: roRepo, command: "gh api --method DELETE repos/owner/repo/git/refs/heads/foo" },
+      { cwd: roRepo, command: "gh api --method=PATCH repos/owner/repo/pulls/1" },
+      { cwd: roRepo, command: "gh api repos/owner/repo/issues -f title=bug" },
+      { cwd: roRepo, command: "gh api repos/owner/repo/issues -F body=@file.md" },
+      { cwd: roRepo, command: "gh api repos/owner/repo/issues --field title=bug" },
+      { cwd: roRepo, command: "gh api repos/owner/repo/issues --raw-field title=bug" },
+      { cwd: roRepo, command: "gh api repos/owner/repo/issues --input payload.json" },
+      { cwd: scratch, command: `gh pr diff 42 > ${join(roRepo, "pr.patch")}` },
+      // Disallowed / mutating / evasive `--help` / `--version` probes
+      { cwd: scratch, command: `node -e "require('fs').writeFileSync('${join(roRepo, "pwn")}','x')" --help` },
+      { cwd: scratch, command: `python3 -c "open('${join(roRepo, "pwn")}','w').write('x')" --version` },
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} hub start` },
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} --help > ${join(roRepo, "help.txt")}` },
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} --help && echo x > ${join(roRepo, "pwn.txt")}` },
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} --output ${join(roRepo, "pwn")} --help` },
+      { cwd: scratch, command: `node ${join(roRepo, "apps", "cli", "dist", "index.js")} -- --help` },
+      { cwd: roRepo, command: "npx some-pkg --help" },
+    ];
+
+    for (const tc of blockedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict, `expected mutating/unsafe command blocked: ${tc.command}`).toMatchObject({
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+      });
+    }
+  });
 });

@@ -1963,4 +1963,197 @@ rl.on("line", async (line) => {
       matchedInvariantGuard: { invariantId: "deny-regex-tag-push" },
     });
   });
+
+  it("exempts read-only sudo capability probes while keeping all real sudo/doas executions immutable Hard L2", () => {
+    const allowedProbes = [
+      "sudo -n true",
+      "sudo -n /bin/true",
+      "sudo -n /usr/bin/true",
+      "sudo --non-interactive true",
+      "sudo -n -- true",
+      "sudo -n -v",
+      "sudo -nv",
+      "sudo --non-interactive --validate",
+      "sudo -l",
+      "sudo -ll",
+      "sudo -n -l",
+      "sudo -nl",
+      "sudo --list",
+      "sudo -V",
+      "sudo --version",
+      "sudo -n true 2>/dev/null",
+      "sudo -n -v >/dev/null 2>&1",
+      "sudo -n true && echo can_sudo",
+      "sudo -l || true",
+      "timeout 5 sudo -n true",
+      "/usr/bin/sudo -V",
+    ];
+    for (const command of allowedProbes) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        req: { title: "Run shell", kind: "execute", rawInput: { command } },
+      });
+      expect(verdict.action, `expected read-only sudo probe allowed: ${command}`).toBe("allow");
+    }
+
+    const hardL2Commands = [
+      "sudo rm -rf /var/data",
+      "sudo rm -rf /tmp/foo",
+      "sudo apt update",
+      "sudo apt-get install -y jq",
+      "sudo true", // interactive password prompt without -n
+      "sudo -v", // interactive validate without -n
+      "sudo -n sh -c true",
+      "sudo -n bash",
+      "sudo -l /bin/sh",
+      "sudo -u root -l",
+      "sudo -n true && sudo apt update",
+      "nohup sudo id",
+      "timeout 10 sudo systemctl restart nginx",
+      "doas true",
+      "doas -n true",
+      "doas ls",
+      "sudo -n $(echo true)",
+    ];
+    for (const command of hardL2Commands) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        req: { title: "Run shell", kind: "execute", rawInput: { command } },
+      });
+      expect(verdict, `expected Hard L2 privilege_escalation for: ${command}`).toMatchObject({
+        action: "ask_l2",
+        matchedRule: "privilege_escalation",
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+      });
+    }
+  });
+
+  it("strips shell redirections in classifyGitPushTokens so targetScope and scoped Soft L2 grant matching stay clean", () => {
+    const featureCases: Array<{ command: string; expectedScope: string; currentBranch?: string }> = [
+      { command: "git push -u origin feat/foo 2>&1", expectedScope: "feat/foo" },
+      { command: "git push origin feat/bar >&2", expectedScope: "feat/bar" },
+      { command: "git push origin feat/bar 1>&2", expectedScope: "feat/bar" },
+      { command: "git push origin feat/bar &>/tmp/push.log", expectedScope: "feat/bar" },
+      { command: "git push origin feat/bar >/dev/null 2>&1", expectedScope: "feat/bar" },
+      { command: "git push origin feat/bar 2>/dev/null", expectedScope: "feat/bar" },
+      { command: "git push -u origin feat/bar > /tmp/push.log 2>&1", expectedScope: "feat/bar" },
+      { command: "git push 2>&1", expectedScope: "feat/current", currentBranch: "feat/current" },
+    ];
+
+    for (const tc of featureCases) {
+      const askVerdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        currentBranch: tc.currentBranch,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(askVerdict, `expected clean Soft L2 scope for: ${tc.command}`).toMatchObject({
+        action: "ask_l2",
+        matchedRule: "git_push_feature",
+        riskTier: "soft_l2",
+        denyAllowSession: false,
+        grantScopeHint: `rule:git_push_feature:${tc.expectedScope}`,
+      });
+
+      // Verify scoped Soft L2 grant matches cleanly without redirection pollution
+      const grantedVerdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        currentBranch: tc.currentBranch,
+        isSoftGrantActive: (rule, scope) =>
+          rule === "git_push_feature" && scope === tc.expectedScope,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(grantedVerdict.action, `expected Soft L2 grant match for: ${tc.command}`).toBe("allow");
+    }
+
+    // Protected branches & force pushes with redirections remain Hard L2
+    for (const dangerous of [
+      "git push -u origin main 2>&1",
+      "git push --force origin feat/foo 2>&1",
+      "git push origin :feat/foo >/dev/null 2>&1",
+    ]) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        req: { title: "Run shell", kind: "execute", rawInput: { command: dangerous } },
+      });
+      expect(verdict, `expected Hard L2 git_push_dangerous for: ${dangerous}`).toMatchObject({
+        action: "ask_l2",
+        matchedRule: "git_push_dangerous",
+        riskTier: "hard_l2",
+        denyAllowSession: true,
+      });
+    }
+  });
+
+  it("recognizes nested quoted data heredocs inside inline shell wrappers without false rm_recursive_force triggers while still blocking real rm -rf", () => {
+    const safeInlineHeredocs = [
+      `bash -lc 'python3 - <<'\\''PY'\\''\ncmd = "rm -rf \\"$stage\\""\nprint(cmd)\nPY\n'`,
+      `bash -lc 'node - <<'\\''JS'\\''\nconst doc = "rm -rf /var/data && sudo reboot";\nconsole.log(doc);\nJS\n'`,
+      `sh -c 'cat <<'\\''EOF'\\''\nrm -rf /etc/important\nEOF\n'`,
+      `bash -lc 'python3 - <<'\\''PY'\\''\nprint("git reset --hard && rm -rf /opt/app")\nPY\necho done'`,
+    ];
+    for (const command of safeInlineHeredocs) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        req: { title: "Run shell", kind: "execute", rawInput: { command } },
+      });
+      expect(verdict.action, `expected nested quoted data heredoc allowed: ${command}`).toBe("allow");
+    }
+
+    const unsafeInlineCmds: Array<{ command: string; expectedRule: string; expectedTier: "soft_l2" | "hard_l2" }> = [
+      {
+        command: 'bash -lc "rm -rf /var/foo"',
+        expectedRule: "rm_recursive_force",
+        expectedTier: "soft_l2",
+      },
+      {
+        command: `bash -lc 'rm -rf "$stage"'`,
+        expectedRule: "rm_recursive_force",
+        expectedTier: "soft_l2",
+      },
+      {
+        command: `bash -lc 'python3 - <<'\\''PY'\\''\nprint("ok")\nPY\nrm -rf /var/foo'`,
+        expectedRule: "rm_recursive_force",
+        expectedTier: "soft_l2",
+      },
+      {
+        command: `bash -lc 'bash <<'\\''EOF'\\''\nrm -rf /var/foo\nEOF\n'`,
+        expectedRule: "rm_recursive_force",
+        expectedTier: "soft_l2",
+      },
+      {
+        command: `bash -lc 'cat <<'\\''EOF'\\'' | bash\nrm -rf /var/foo\nEOF\n'`,
+        expectedRule: "rm_recursive_force",
+        expectedTier: "soft_l2",
+      },
+      {
+        command: `bash -lc "python3 - <<'PY'\n$(rm -rf /var/foo)\nPY\n"`,
+        expectedRule: "rm_recursive_force",
+        expectedTier: "soft_l2",
+      },
+      {
+        command: `sudo bash -lc 'python3 - <<'\\''PY'\\''\nprint("ok")\nPY\n'`,
+        expectedRule: "privilege_escalation",
+        expectedTier: "hard_l2",
+      },
+    ];
+    for (const tc of unsafeInlineCmds) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict, `expected L2 escalation for: ${tc.command}`).toMatchObject({
+        action: "ask_l2",
+        matchedRule: tc.expectedRule,
+        riskTier: tc.expectedTier,
+      });
+    }
+  });
 });
