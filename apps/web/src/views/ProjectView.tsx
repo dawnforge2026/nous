@@ -70,6 +70,25 @@ function normalizePathTail(p: string): string {
 }
 
 /**
+ * Resolves the active Bot selection for a Project without clobbering a valid
+ * user-selected Bot when `bots` refreshes or project defaults are updated.
+ */
+export function resolveProjectFallbackBotId(
+  currentBotId: string,
+  defaultBotId: string | null | undefined,
+  nodeId: string,
+  bots: readonly Pick<BotSummary, "id" | "defaultNodeId">[],
+): string {
+  if (currentBotId && bots.some((b) => b.id === currentBotId)) {
+    return currentBotId;
+  }
+  if (defaultBotId && (bots.length === 0 || bots.some((b) => b.id === defaultBotId))) {
+    return defaultBotId;
+  }
+  return bots.find((b) => b.defaultNodeId === nodeId)?.id || bots[0]?.id || "";
+}
+
+/**
  * Computes the deduplicated dirty file count (matching `working_tree` live diff which
  * includes tracked edits + untracked non-ignored files without double-counting `MM` files).
  */
@@ -131,6 +150,11 @@ export function ProjectView({
   const wtReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
   const diffSectionRef = useRef<HTMLElement | null>(null);
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
+  const defaultBotIdRef = useRef(project.defaultBotId);
+  defaultBotIdRef.current = project.defaultBotId;
+  const prevProjectIdentityRef = useRef<string>(`${project.id}\0${project.repoPath}\0${project.nodeId}`);
 
   const node = nodes.find((n) => n.id === project.nodeId) ?? null;
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -160,13 +184,13 @@ export function ProjectView({
     [bots, project.nodeId],
   );
 
-  // Reset state immediately when switching projects (zero stale cross-project flash — P1-12)
+  // 1. Project identity reset: only wipe worktrees, open diff, and workstream when switching project identity
   useEffect(() => {
-    setEditBranch(project.defaultBranch);
-    setEditDefaultBot(project.defaultBotId ?? "");
-    setBotId(
-      project.defaultBotId || bots.find((b) => b.defaultNodeId === project.nodeId)?.id || bots[0]?.id || "",
-    );
+    const nextIdentity = `${project.id}\0${project.repoPath}\0${project.nodeId}`;
+    if (prevProjectIdentityRef.current === nextIdentity) return;
+    prevProjectIdentityRef.current = nextIdentity;
+    wtReqSeqRef.current += 1;
+    diffReqSeqRef.current += 1;
     setWorkstreamId("");
     setLiveWorktrees([]);
     setWorktreeStatuses({});
@@ -175,7 +199,19 @@ export function ProjectView({
     setLiveDiffMergeBaseOid(null);
     setLiveDiffError(null);
     setDiffPanelOpen(false);
-  }, [project.id, project.repoPath, project.defaultBranch, project.defaultBotId, project.nodeId, bots]);
+    setBotId(resolveProjectFallbackBotId("", defaultBotIdRef.current, project.nodeId, botsRef.current));
+  }, [project.id, project.repoPath, project.nodeId]);
+
+  // 2. Project metadata sync: update editable default fields without wiping loaded worktrees or open Diff
+  useEffect(() => {
+    setEditBranch(project.defaultBranch);
+    setEditDefaultBot(project.defaultBotId ?? "");
+  }, [project.id, project.defaultBranch, project.defaultBotId]);
+
+  // 3. Fallback botId sync: only re-pick default botId when current selection is empty or missing from bots
+  useEffect(() => {
+    setBotId((prev) => resolveProjectFallbackBotId(prev, project.defaultBotId, project.nodeId, bots));
+  }, [project.id, project.defaultBotId, project.nodeId, bots]);
 
   const loadWorktreeLiveDiff = useCallback(
     async (targetPath: string, diffMode: LiveDiffMode) => {

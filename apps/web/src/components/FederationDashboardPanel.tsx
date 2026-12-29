@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ArrowUpRight,
@@ -103,30 +103,70 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
   const [error, setError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<FederationStatusFilter>("all");
 
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+  const reqCtrlRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+
   useEffect(() => {
     if (initialOverview !== undefined) {
       setOverview(initialOverview);
     }
   }, [initialOverview]);
 
+  // Clear Hub-scoped federation overview & error immediately on Hub switch (when not controlled via initialOverview)
+  useEffect(() => {
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+    reqCtrlRef.current?.abort();
+    reqCtrlRef.current = null;
+    reqSeqRef.current += 1;
+    if (initialOverview === undefined) {
+      setOverview(null);
+      setError(null);
+      setLoading(false);
+    }
+  }, [hubUrl, initialOverview]);
+
+  useEffect(() => {
+    return () => {
+      reqCtrlRef.current?.abort();
+    };
+  }, []);
+
   const loadOverview = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!hubUrl) return;
+    async (externalSignal?: AbortSignal) => {
+      const targetHubUrl = hubUrl;
+      if (!targetHubUrl) return;
+      reqCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      reqCtrlRef.current = ctrl;
+      const onExternalAbort = () => ctrl.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          ctrl.abort();
+          return;
+        }
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       try {
-        const res = await fetchFederationOverview(hubUrl, { limit: 50, signal });
-        if (!signal?.aborted) {
+        const res = await fetchFederationOverview(targetHubUrl, { limit: 50, signal: ctrl.signal });
+        if (!ctrl.signal.aborted && seq === reqSeqRef.current && hubUrlRef.current === targetHubUrl) {
           setOverview(res);
         }
       } catch (err) {
-        if (!signal?.aborted) {
+        if (!ctrl.signal.aborted && seq === reqSeqRef.current && hubUrlRef.current === targetHubUrl) {
           const msg = err instanceof Error ? err.message : "加载跨 Hub 联邦状态失败";
           setError(msg);
           toast.error(msg);
         }
       } finally {
-        if (!signal?.aborted) {
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+        if (!ctrl.signal.aborted && seq === reqSeqRef.current && hubUrlRef.current === targetHubUrl) {
           setLoading(false);
         }
       }
@@ -230,8 +270,10 @@ export const FederationDashboardPanel = memo(function FederationDashboardPanel({
         展示当前 Hub 已配置的单向跨 Hub 联邦对端、DLP 出站脱敏门禁状态以及实时/历史委派记录（仅展示脱敏只读元数据，绝不暴露任何凭据或回调密钥）。
       </div>
 
-      {error && !overview && (
+      {error && (
         <div
+          role="alert"
+          data-testid="federation-error-banner"
           style={{
             padding: "10px 12px",
             borderRadius: "var(--radius-sm)",

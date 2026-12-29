@@ -175,6 +175,13 @@ export function KnowledgeHistoryAndDoctorPanel({
   onClose,
 }: KnowledgeHistoryAndDoctorPanelProps) {
   const confirm = useConfirm();
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const historyCtrlRef = useRef<AbortController | null>(null);
+  const historySeqRef = useRef(0);
+  const doctorCtrlRef = useRef<AbortController | null>(null);
+  const doctorSeqRef = useRef(0);
+  const diffCtrlRef = useRef<AbortController | null>(null);
   const diffSeqRef = useRef(0);
   const [tab, setTab] = useState<KnowledgePanelTab>(initialTab);
   const [filterByActiveFile, setFilterByActiveFile] = useState(false);
@@ -206,15 +213,24 @@ export function KnowledgeHistoryAndDoctorPanel({
 
   const loadHistory = useCallback(
     async (opts?: { selectSha?: string }) => {
+      const targetHubUrl = hubUrl;
+      historyCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      historyCtrlRef.current = ctrl;
+      const seq = ++historySeqRef.current;
       setHistoryLoading(true);
       setHistoryError(null);
       try {
         const params = new URLSearchParams({ limit: "30" });
         if (effectiveFilterPath) params.set("path", effectiveFilterPath);
         const res = await hubFetch<KnowledgeHistoryResponse>(
-          hubUrl,
+          targetHubUrl,
           `/api/v1/knowledge/history?${params.toString()}`,
+          { signal: ctrl.signal },
         );
+        if (ctrl.signal.aborted || seq !== historySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         const list = res.commits ?? [];
         setHistory(list);
         setSelectedSha((prev) => {
@@ -227,65 +243,104 @@ export function KnowledgeHistoryAndDoctorPanel({
           return list[0]?.sha ?? "";
         });
       } catch (err) {
+        if (ctrl.signal.aborted || seq !== historySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         setHistoryError(
           err instanceof HubApiError ? err.message : err instanceof Error ? err.message : "加载提交历史失败",
         );
       } finally {
-        setHistoryLoading(false);
+        if (!ctrl.signal.aborted && seq === historySeqRef.current && hubUrlRef.current === targetHubUrl) {
+          setHistoryLoading(false);
+        }
       }
     },
     [hubUrl, effectiveFilterPath],
   );
 
   const loadDiagnostics = useCallback(async () => {
+    const targetHubUrl = hubUrl;
+    doctorCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    doctorCtrlRef.current = ctrl;
+    const seq = ++doctorSeqRef.current;
     setDoctorLoading(true);
     setDoctorError(null);
     try {
       const res = await hubFetch<KnowledgeDiagnosticsResult>(
-        hubUrl,
+        targetHubUrl,
         "/api/v1/knowledge/diagnostics?staleDays=90",
+        { signal: ctrl.signal },
       );
+      if (ctrl.signal.aborted || seq !== doctorSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       setDiagnostics(res);
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== doctorSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       setDoctorError(
         err instanceof HubApiError ? err.message : err instanceof Error ? err.message : "加载知识体检失败",
       );
     } finally {
-      setDoctorLoading(false);
+      if (!ctrl.signal.aborted && seq === doctorSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setDoctorLoading(false);
+      }
     }
   }, [hubUrl]);
 
   const loadCommitDiff = useCallback(
     async (sha: string) => {
       if (!sha) {
+        diffCtrlRef.current?.abort();
+        diffCtrlRef.current = null;
+        diffSeqRef.current += 1;
         setCommitDiff(null);
         setDiffError(null);
         return;
       }
+      const targetHubUrl = hubUrl;
+      diffCtrlRef.current?.abort();
+      const ctrl = new AbortController();
+      diffCtrlRef.current = ctrl;
       const seq = ++diffSeqRef.current;
       setDiffLoading(true);
       setDiffError(null);
       try {
         const res = await hubFetch<KnowledgeCommitDiff>(
-          hubUrl,
+          targetHubUrl,
           `/api/v1/knowledge/commits/${encodeURIComponent(sha)}`,
+          { signal: ctrl.signal },
         );
-        if (seq !== diffSeqRef.current) return;
+        if (ctrl.signal.aborted || seq !== diffSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         setCommitDiff(res);
       } catch (err) {
-        if (seq !== diffSeqRef.current) return;
+        if (ctrl.signal.aborted || seq !== diffSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         setCommitDiff(null);
         setDiffError(
           err instanceof HubApiError ? err.message : err instanceof Error ? err.message : "读取提交差异失败",
         );
       } finally {
-        if (seq === diffSeqRef.current) {
+        if (!ctrl.signal.aborted && seq === diffSeqRef.current && hubUrlRef.current === targetHubUrl) {
           setDiffLoading(false);
         }
       }
     },
     [hubUrl],
   );
+
+  useEffect(() => {
+    return () => {
+      historyCtrlRef.current?.abort();
+      doctorCtrlRef.current?.abort();
+      diffCtrlRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!initialHistory) {
@@ -527,6 +582,7 @@ export function KnowledgeHistoryAndDoctorPanel({
             >
               <input
                 type="checkbox"
+                data-testid="knowledge-filter-active-file"
                 checked={filterByActiveFile}
                 onChange={(e) => setFilterByActiveFile(e.target.checked)}
               />
