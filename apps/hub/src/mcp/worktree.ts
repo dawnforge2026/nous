@@ -14,13 +14,13 @@ import { assertSafeGitRef, normalizeRemotePath } from "../utils/path-git.js";
  * - `nous_worktree_remove`
  */
 export function registerWorktreeMcpTools(ctx: HubContext): void {
-  // L0: List Git worktrees for a repository on the target (or session's) Node
+  // L1: List Git worktrees for a repository on the target (or session's) Node
   ctx.tools.registerTool(
     {
       name: "nous_worktree_list",
       description:
         "List managed Git worktrees for a repository on a Node (defaults to the caller session's Node).",
-      level: "L0",
+      level: "L1",
       group: "git",
       inputSchema: {
         type: "object",

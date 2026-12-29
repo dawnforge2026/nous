@@ -17,6 +17,7 @@ import {
 import {
   classifyDurableWsEvent,
   nextWsReconnectDelayMs,
+  routeToHash,
   type ConnectionState,
   type LiveRolloverEvent,
   type MainRoute,
@@ -40,6 +41,12 @@ import {
   dispatchRaceUpdatedEvent,
   type RaceUpdatedEventDetail,
 } from "../components/race/race-events.js";
+import {
+  dispatchCompactionUpdateEvent,
+  dispatchSessionNativeMetaEvent,
+} from "../components/conversation/useSessionNativeCapabilities.js";
+import { dispatchSessionQueueUpdatedEvent } from "../components/conversation/useSessionQueue.js";
+import type { ProviderNativeCapabilitiesSnapshot, SessionQueueState } from "../lib/api.js";
 import { isTauriDesktop, sendNativeNotification } from "../lib/tauri-bridge.js";
 import {
   createWsHeartbeatWatchdog,
@@ -177,15 +184,18 @@ export function appendHydratedDurableEvent(
 
 /**
  * Dispatches an OS native notification only from the primary desktop window (`"main"`),
- * suppressing duplicates when secondary pop-out windows (`isSecondaryWindow === true`) are open.
+ * suppressing duplicates when secondary pop-out or Spotlight windows (`isSecondaryWindow === true`)
+ * are open. When `hashRoute` is provided and valid, wires click-to-jump navigation through Tauri
+ * (`send_native_notification`) or Browser `Notification.onclick`.
  */
 export function dispatchPrimaryNativeNotification(
   isSecondaryWindow: boolean | undefined,
   title: string,
   body: string,
+  hashRoute?: string,
 ): boolean {
   if (isSecondaryWindow) return false;
-  void sendNativeNotification(title, body);
+  void sendNativeNotification(title, body, hashRoute);
   return true;
 }
 
@@ -298,6 +308,7 @@ export function useHubWebSocket({
   );
 
   const triggerSessionReload = useCallback((sessionId: string) => {
+    liveStreamStore.bumpDurableEventTick(sessionId);
     setLastEventSessionId(sessionId);
     setEventTick((t) => t + 1);
   }, []);
@@ -409,6 +420,11 @@ export function useHubWebSocket({
           : childHit
             ? activeInspectedChildId
             : latestEventSessionIdInBatch;
+        // Notify every session that received durable events in this batch independently
+        // so Split View & Race Arena panes never starve each other during concurrent activity.
+        if (pendingEventSessionIds.size > 0) {
+          liveStreamStore.bumpDurableEventTicks(pendingEventSessionIds);
+        }
         pendingEventSessionIds.clear();
         latestEventSessionIdInBatch = null;
         hasSessionEventTickInBatch = false;
@@ -636,6 +652,11 @@ export function useHubWebSocket({
                 parentDerivedState?: SessionDerivedState;
                 parentActiveDelegationsCount?: number;
                 parentActiveDelegationTargets?: string[];
+                provider?: string;
+                kind?: string;
+                tokensBefore?: number;
+                tokensAfter?: number;
+                sessionId?: string;
               };
               delta?: EphemeralInner;
               event?: EphemeralInner;
@@ -762,6 +783,93 @@ export function useHubWebSocket({
             }
             if (classification.incrementCronEventTick) {
               hasCronEventTickInBatch = true;
+            }
+
+            if (kind === "session_queue_updated") {
+              const rawEvent = parsed.event as unknown as {
+                sessionId?: string;
+                queue?: SessionQueueState;
+                payload?: { sessionId?: string; queue?: SessionQueueState };
+              };
+              const targetSid =
+                sid ||
+                (typeof rawEvent?.sessionId === "string" ? rawEvent.sessionId : undefined) ||
+                (typeof rawEvent?.payload?.sessionId === "string"
+                  ? rawEvent.payload.sessionId
+                  : undefined);
+              const queueState = rawEvent?.queue ?? rawEvent?.payload?.queue;
+              if (targetSid && queueState) {
+                dispatchSessionQueueUpdatedEvent({
+                  sessionId: targetSid,
+                  queue: queueState,
+                });
+              }
+              return;
+            }
+
+            if (kind === "session_native_meta") {
+              const p = rawPayloadObj;
+              const snap = p?.snapshot as ProviderNativeCapabilitiesSnapshot | undefined;
+              if (snap && typeof snap.provider === "string") {
+                const targetSid =
+                  sid || (typeof p?.sessionId === "string" && p.sessionId ? p.sessionId : undefined);
+                dispatchSessionNativeMetaEvent({
+                  ...(typeof p?.nodeId === "string" ? { nodeId: p.nodeId } : {}),
+                  ...(targetSid ? { sessionId: targetSid } : {}),
+                  ...(typeof p?.provider === "string" ? { provider: p.provider } : {}),
+                  snapshot: snap,
+                });
+                if (targetSid && snap.currentModeId !== undefined) {
+                  setSessions((prev) => {
+                    let changed = false;
+                    const next = prev.map((s) => {
+                      if (s.id !== targetSid) return s;
+                      if (s.currentModeId === snap.currentModeId) return s;
+                      changed = true;
+                      return { ...s, currentModeId: snap.currentModeId };
+                    });
+                    return changed ? next : prev;
+                  });
+                }
+              }
+              return;
+            }
+
+            if (kind === "acp_extension" && sid && rawPayloadObj?.kind === "compaction_update") {
+              const status = typeof rawPayloadObj.status === "string" ? rawPayloadObj.status : "";
+              const tokensBefore =
+                typeof rawPayloadObj.tokensBefore === "number"
+                  ? rawPayloadObj.tokensBefore
+                  : undefined;
+              const tokensAfter =
+                typeof rawPayloadObj.tokensAfter === "number"
+                  ? rawPayloadObj.tokensAfter
+                  : undefined;
+              const summary =
+                typeof rawPayloadObj.summary === "string" ? rawPayloadObj.summary : undefined;
+              dispatchCompactionUpdateEvent({
+                sessionId: sid,
+                status,
+                ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+                ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+                ...(summary !== undefined ? { summary } : {}),
+              });
+              if (
+                status === "completed" &&
+                typeof tokensAfter === "number" &&
+                Number.isFinite(tokensAfter) &&
+                tokensAfter >= 0
+              ) {
+                setSessions((prev) => {
+                  let changed = false;
+                  const next = prev.map((s) => {
+                    if (s.id !== sid) return s;
+                    changed = true;
+                    return { ...s, lastTurnContextTokens: Math.trunc(tokensAfter) };
+                  });
+                  return changed ? next : prev;
+                });
+              }
             }
 
             if (kind === "session_metrics_updated" && sid) {
@@ -932,7 +1040,16 @@ export function useHubWebSocket({
                 (parsed.event?.payload?.state === "failed" ||
                   parsed.event?.payload?.state === "interrupted_unknown"));
             const isTerminalCompletion =
-              kind === "turn_done" || kind === "assistant_final";
+              kind === "turn_done" || kind === "turn_completed" || kind === "assistant_final";
+
+            if (sid && (isTerminalCompletion || isTerminalError || isTerminalCancel)) {
+              // Unconditionally release any pending /compact spinner on terminal turn frames
+              // even if a fast provider finished before session.status polled "running".
+              dispatchCompactionUpdateEvent({
+                sessionId: sid,
+                status: "turn_terminated",
+              });
+            }
 
             if (sid && (isTerminalCompletion || isTerminalError)) {
               const outcome: "completed" | "error" = isTerminalError ? "error" : "completed";
@@ -1010,6 +1127,7 @@ export function useHubWebSocket({
                     isSecondaryWindowRef.current,
                     `Nous · ${decision.toastTitle}`,
                     sessionTitle.slice(0, 120),
+                    routeToHash({ kind: "session", sessionId: sid }),
                   );
                 }
               }
@@ -1094,6 +1212,7 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你审批 (L2)",
                   String(summary).slice(0, 120),
+                  sid ? routeToHash({ kind: "session", sessionId: sid }) : "#/inbox",
                 );
               }
             } else if (kind === "decision_requested") {
@@ -1115,6 +1234,7 @@ export function useHubWebSocket({
                   isSecondaryWindowRef.current,
                   "Nous · 待你决策",
                   questionText.slice(0, 120),
+                  sid ? routeToHash({ kind: "session", sessionId: sid }) : "#/inbox",
                 );
               }
             } else if (kind === "browser_takeover_req") {
@@ -1155,6 +1275,14 @@ export function useHubWebSocket({
                     isSecondaryWindowRef.current,
                     "Nous · 浏览器待你接管",
                     `${targetProfileId ? `[${targetProfileId}] ` : ""}${reasonText}`.slice(0, 120),
+                    routeToHash({
+                      kind: "browser",
+                      ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+                      ...(targetProfileId ? { profileId: targetProfileId } : {}),
+                      ...(targetLeaseId ? { leaseId: targetLeaseId } : {}),
+                      ...(takeoverId ? { takeoverId } : {}),
+                      mode: "interactive",
+                    }),
                   );
                 }
               }

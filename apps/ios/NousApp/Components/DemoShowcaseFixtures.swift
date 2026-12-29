@@ -22,6 +22,8 @@ enum ShowcaseRoute: String {
     case settings
     case pairing
     case voice
+    case raceArena
+    case hubMaintenance
 }
 
 struct DebugLaunchConfig {
@@ -31,7 +33,7 @@ struct DebugLaunchConfig {
 
     var modalRoute: String? {
         switch route {
-        case .settings, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode: return route.rawValue
+        case .settings, .pairing, .voice, .sessionInspector, .filePreview, .filePreviewCode, .raceArena: return route.rawValue
         default: return nil
         }
     }
@@ -940,7 +942,7 @@ enum DemoShowcaseFixtures {
         switch route {
         case .needsYou, .needsYouDecision, .settings, .pairing, .voice, .onboarding, .offline:
             targetTab = .needsYou
-        case .sessions:
+        case .sessions, .raceArena, .hubMaintenance:
             targetTab = .sessions
         case .conversation, .conversationTop, .conversationError, .mermaidShowcase, .visualsShowcase, .sessionInspector, .filePreview, .filePreviewCode:
             targetTab = .sessions
@@ -1345,6 +1347,199 @@ enum DemoShowcaseFixtures {
             "/workspace/nous/docs/diagram.svg": Data(showcaseVectorSvg.utf8),
         ]
 
+        let showcaseObservatoryByRange: [ObservatoryRange: ObservatoryOverview] = [
+            .h24: ObservatoryOverview(
+                generatedAt: nowMs - 15_000,
+                filters: ObservatoryQueryFilter(range: .h24, rangeHours: 24),
+                tokens: ObservatoryTokensSummary(
+                    totalInput: 162_400,
+                    totalCached: 126_672,
+                    totalOutput: 21_800,
+                    cacheHitRatio: 0.78,
+                    uncachedInput: 35_728,
+                    weightedCostUnits: 57_528,
+                    estimatedCostUsd: 1.48
+                ),
+                sessions: ObservatoryStatusCounts(total: 6, byStatus: ["running": 2, "idle": 3, "error": 1]),
+                jobs: ObservatoryJobCounts(total: 18, byState: ["running": 2, "failed": 1, "completed": 15]),
+                byBot: [
+                    ObservatoryBotUsageSummary(
+                        botId: "bot_architect",
+                        name: "Architect",
+                        slug: "architect",
+                        sessionCount: 3,
+                        uncachedInput: 21_200,
+                        cachedInput: 84_000,
+                        output: 14_200,
+                        grossInput: 105_200,
+                        cacheHitRatio: 0.80,
+                        estimatedCostUsd: 0.96
+                    ),
+                ]
+            ),
+            .d7: ObservatoryOverview(
+                generatedAt: nowMs - 15_000,
+                filters: ObservatoryQueryFilter(range: .d7, rangeHours: 168),
+                tokens: ObservatoryTokensSummary(
+                    totalInput: 1_240_000,
+                    totalCached: 917_600,
+                    totalOutput: 186_000,
+                    cacheHitRatio: 0.74,
+                    uncachedInput: 322_400,
+                    weightedCostUnits: 508_400,
+                    estimatedCostUsd: 9.82
+                ),
+                sessions: ObservatoryStatusCounts(total: 24, byStatus: ["running": 2, "idle": 20, "error": 2]),
+                jobs: ObservatoryJobCounts(total: 92, byState: ["running": 2, "failed": 3, "completed": 87]),
+                byBot: []
+            ),
+        ]
+
+        let showcaseAnomalies: [AgentAnomalyRecord] = [
+            AgentAnomalyRecord(
+                id: "anom_tool_loop_01",
+                kind: .toolErrorLoop,
+                severity: .critical,
+                status: .open,
+                title: "Repeated Shell Tool Error Loop",
+                summary: "Command exited non-zero 4 consecutive times while validating SwiftPM package manifest.",
+                botId: "bot_architect",
+                botName: "Architect",
+                botSlug: "architect",
+                sessionId: showcaseSessionId,
+                rootSessionId: showcaseSessionId,
+                sessionTitle: "Calm Precision iOS Overhaul & E2EE Fixes",
+                occurrenceCount: 4,
+                firstSeenAt: nowMs - 900_000,
+                lastSeenAt: nowMs - 120_000
+            ),
+            AgentAnomalyRecord(
+                id: "anom_cache_drop_02",
+                kind: .cacheCollapse,
+                severity: .warning,
+                status: .open,
+                title: "Prompt Cache Hit Ratio Drop",
+                summary: "Cache hit ratio dropped from 84% baseline to 21% across 2 consecutive turns.",
+                botId: "bot_qa",
+                botName: "Verifier",
+                botSlug: "verifier",
+                sessionId: "sess_qa_matrix",
+                rootSessionId: "sess_qa_matrix",
+                sessionTitle: "Cross-OS E2E Regression Matrix",
+                occurrenceCount: 2,
+                firstSeenAt: nowMs - 1_800_000,
+                lastSeenAt: nowMs - 300_000
+            ),
+            AgentAnomalyRecord(
+                id: "anom_stalled_03",
+                kind: .stalledRun,
+                severity: .info,
+                status: .resolved,
+                title: "Recovered Idle Wait",
+                summary: "Turn waited on remote build artifact and resumed automatically.",
+                botId: "bot_ops",
+                botName: "Ops Pilot",
+                botSlug: "ops",
+                sessionId: "sess_release_gate",
+                rootSessionId: "sess_release_gate",
+                occurrenceCount: 1,
+                firstSeenAt: nowMs - 7_200_000,
+                lastSeenAt: nowMs - 3_600_000,
+                resolvedAt: nowMs - 3_000_000
+            ),
+        ]
+
+        let showcasePromptTemplates: [PromptTemplateDetail] = [
+            PromptTemplateDetail(
+                slug: "code-review",
+                title: "Structured Code Review",
+                description: "Audit branch changes for correctness, concurrency safety, and edge cases.",
+                category: .review,
+                scope: .builtin,
+                body: "Review branch {{branch}} focusing on {{focus}}. Flag any regressions against {{base_ref}} with concrete fixes.",
+                variables: [
+                    PromptTemplateVariable(name: "branch", label: "Branch", defaultValue: "feat/ios-ops", required: true),
+                    PromptTemplateVariable(name: "focus", label: "Focus Area", defaultValue: "Swift 6 concurrency", required: true),
+                    PromptTemplateVariable(name: "base_ref", label: "Base Ref", defaultValue: "origin/main", required: false),
+                ]
+            ),
+            PromptTemplateDetail(
+                slug: "incident-triage",
+                title: "Anomaly Triage Plan",
+                description: "Inspect recurring tool failures and propose a minimal root-cause fix.",
+                category: .ops,
+                scope: .global,
+                body: "Triage anomaly {{anomaly_kind}} in service {{service}} and provide a minimal rollback-safe remediation checklist.",
+                variables: [
+                    PromptTemplateVariable(name: "anomaly_kind", label: "Anomaly Kind", defaultValue: "TOOL_ERROR_LOOP", required: true),
+                    PromptTemplateVariable(name: "service", label: "Service", defaultValue: "hub", required: true),
+                ]
+            ),
+            PromptTemplateDetail(
+                slug: "quick-summary",
+                title: "Concise Status Summary",
+                description: "Summarize current progress, open risks, and next verification step.",
+                category: .planning,
+                scope: .bot,
+                body: "Summarize current progress in 3 bullet points, call out any blockers, and list the next verification command.",
+                variables: []
+            ),
+        ]
+
+        let showcaseMemoryCards: [MemoryCardDetail] = [
+            MemoryCardDetail(
+                scope: .global,
+                scopeId: nil,
+                scopeLabel: "global",
+                category: .preference,
+                key: "code.style-conventions",
+                summary: "Prefer small focused files, strict typing, and deterministic tests.",
+                content: "## Coding Preferences\n\n- Keep shared-view diffs minimal to prevent rebase conflicts.\n- Always add unit tests for forward-compatible decoding.\n- Support both Light and Dark mode tokens.",
+                tags: ["swift", "architecture"],
+                updatedAt: "2026-12-28",
+                verifiedAt: "2026-12-28",
+                byteSize: 196,
+                hitCount: 12
+            ),
+            MemoryCardDetail(
+                scope: .bot,
+                scopeId: "architect",
+                scopeLabel: "Architect",
+                category: .pitfall,
+                key: "ios.transport-pipeline",
+                summary: "Always reuse SyncEngine withTransportRetry instead of throwaway SmartRouter.",
+                content: "## Transport Pitfall\n\nNever instantiate ad-hoc `SmartRouter` objects in feature extensions. Always route through `SyncEngine.withTransportRetry` or `executeWithRevocationGuard` so revocation checks and hot-switch retries stay unified.",
+                tags: ["ios", "sync"],
+                updatedAt: "2026-12-29",
+                verifiedAt: "2026-12-29",
+                byteSize: 248,
+                hitCount: 5,
+                botId: "architect"
+            ),
+            MemoryCardDetail(
+                scope: .project,
+                scopeId: "proj_nous",
+                scopeLabel: "nous",
+                category: .env,
+                key: "sim.headless-verify",
+                summary: "Use headless Simulator xcodebuild with CODE_SIGNING_ALLOWED=NO.",
+                content: "## Headless Simulator Verification\n\nRun `swift test` inside `apps/ios/Packages/NousCore` and headless `xcodebuild test` against iOS Simulator without opening Simulator GUI.",
+                tags: ["ci", "simulator"],
+                updatedAt: "2026-12-27",
+                verifiedAt: "2026-12-27",
+                isStale: true,
+                byteSize: 184,
+                hitCount: 9,
+                projectId: "proj_nous"
+            ),
+        ]
+
+        let showcaseMemoryQuotas = MemoryQuotasSnapshot(
+            global: MemoryScopeQuotaUsage(used: 1, limit: 30, pitfallUsed: 0, pitfallLimit: 10),
+            projects: ["proj_nous": MemoryScopeQuotaUsage(used: 1, limit: 30, pitfallUsed: 0, pitfallLimit: 10, label: "nous")],
+            bots: ["architect": MemoryScopeQuotaUsage(used: 1, limit: 30, pitfallUsed: 1, pitfallLimit: 10, label: "Architect")]
+        )
+
         store.loadShowcaseState(
             hubs: [hubHome, hubWork],
             activeHubId: hubHome.id,
@@ -1359,9 +1554,166 @@ enum DemoShowcaseFixtures {
             filePreviewsByPath: showcaseFilePreviews,
             fileRawDataByPath: showcaseFileRawData,
             workspaceTreesByKey: showcaseWorkspaceTrees,
+            observatoryByRange: showcaseObservatoryByRange,
+            anomalies: showcaseAnomalies,
+            promptTemplates: showcasePromptTemplates,
+            memoryCards: showcaseMemoryCards,
+            memoryQuotas: showcaseMemoryQuotas,
             selectedTab: targetTab,
             selectedSessionId: targetSessionId,
             selectedWorkstreamId: targetWorkstreamId
+        )
+
+        // Hydrate deterministic Multi-Lane Races, Active L2 Approval Grants & Hub Drain fixtures
+        let showcaseRaces: [SessionRaceRecord] = (route == .raceArena || route == .hubMaintenance)
+            ? [
+                SessionRaceRecord(
+                    id: "race_showcase_blind_01",
+                    title: "Optimize Relay FIFO Frame Scheduler",
+                    initialPrompt: "Compare two independent fixes for concurrent outbound E2EE sequence ordering and benchmark latency.",
+                    sourceSessionId: showcaseSessionId,
+                    parentSessionId: showcaseSessionId,
+                    workstreamId: "ws_ios_v2",
+                    projectId: "proj_nous",
+                    isolationMode: .newWorktree,
+                    blindMode: true,
+                    blindRevealedAt: nil,
+                    status: .running,
+                    createdAt: nowMs - 240_000,
+                    updatedAt: nowMs - 8_000,
+                    lanes: [
+                        SessionRaceLaneRecord(
+                            raceId: "race_showcase_blind_01",
+                            laneId: "lane_a",
+                            laneIndex: 0,
+                            label: "Architect · gpt-5.4",
+                            blindAlias: "Lane A",
+                            botId: "bot_architect",
+                            botName: "Architect",
+                            nodeId: "node_mac_studio",
+                            sessionId: showcaseSessionId,
+                            provider: "codex-acp",
+                            model: "gpt-5.4",
+                            effort: "high",
+                            branchName: "race/fifo-lane-a",
+                            status: .active,
+                            createdAt: nowMs - 240_000,
+                            sessionStatus: "idle",
+                            derivedState: "idle",
+                            turnCount: 2,
+                            stepCount: 9,
+                            elapsedMs: 42_600,
+                            totalInputTokens: 38_400,
+                            totalOutputTokens: 6_200,
+                            weightedCostUnits: 14,
+                            filesChanged: 3,
+                            additions: 118,
+                            deletions: 24,
+                            finalResponsePreview: "Serialized outbound frames through an actor-backed AsyncStream FIFO queue; 64 concurrent burst frames verified in strict monotonic order with 0.4ms overhead."
+                        ),
+                        SessionRaceLaneRecord(
+                            raceId: "race_showcase_blind_01",
+                            laneId: "lane_b",
+                            laneIndex: 1,
+                            label: "Verifier · claude-sonnet-4-5",
+                            blindAlias: "Lane B",
+                            botId: "bot_qa",
+                            botName: "Verifier",
+                            nodeId: "node_linux_ci",
+                            sessionId: "sess_qa_matrix",
+                            provider: "claude-acp",
+                            model: "claude-sonnet-4-5",
+                            effort: "medium",
+                            branchName: "race/fifo-lane-b",
+                            status: .active,
+                            createdAt: nowMs - 240_000,
+                            sessionStatus: "running",
+                            derivedState: "running",
+                            turnCount: 1,
+                            stepCount: 6,
+                            elapsedMs: 31_200,
+                            totalInputTokens: 29_100,
+                            totalOutputTokens: 4_850,
+                            weightedCostUnits: 9,
+                            filesChanged: 2,
+                            additions: 84,
+                            deletions: 19,
+                            latestStepPreview: "Running stress benchmark across 128 interleaved E2EE frames and checking disconnect drain semantics…"
+                        ),
+                    ]
+                ),
+            ]
+            : []
+
+        let showcaseGrants: [ApprovalGrantRecord] = [
+            ApprovalGrantRecord(
+                id: "grant_showcase_lane_01",
+                scopeKind: .lane,
+                scopeId: showcaseSessionId,
+                botId: "bot_architect",
+                matchedRule: "git_push_feature",
+                targetScope: "feat/ios-*",
+                grantedBy: "owner",
+                createdAt: nowMs - 600_000,
+                expiresAt: nowMs + 2_400_000,
+                usageCount: 3
+            ),
+            ApprovalGrantRecord(
+                id: "grant_showcase_tree_02",
+                scopeKind: .tree,
+                scopeId: showcaseSessionId,
+                botId: "bot_architect",
+                matchedRule: "pnpm_test_targeted",
+                targetScope: "apps/ios/**",
+                grantedBy: "owner",
+                createdAt: nowMs - 1_200_000,
+                expiresAt: nowMs + 5_400_000,
+                usageCount: 5
+            ),
+        ]
+
+        let showcaseDrainStatus: HubDrainStatus = (route == .hubMaintenance)
+            ? HubDrainStatus(
+                ok: true,
+                draining: true,
+                drained: false,
+                reason: "Scheduled Hub maintenance",
+                startedAt: nowMs - 90_000,
+                autoUndrainAt: nowMs + 510_000,
+                activeJobs: [
+                    HubDrainActiveJob(
+                        jobId: "job_drain_01",
+                        runId: "run_drain_01",
+                        sessionId: showcaseSessionId,
+                        botId: "bot_architect",
+                        nodeId: "node_mac_studio",
+                        state: "running",
+                        sessionTitle: "Calm Precision iOS Overhaul & E2EE Fixes"
+                    ),
+                ],
+                queuedTurns: 2
+            )
+            : HubDrainStatus(
+                ok: true,
+                draining: false,
+                drained: true,
+                activeJobs: [],
+                queuedTurns: 0
+            )
+
+        let showcaseLifecycleStatus = HubLifecycleStatusResponse(
+            ok: true,
+            profile: "home",
+            currentVersion: "0.9.4",
+            nodes: HubLifecycleNodesSummary(total: 3, online: 2, onlineIds: ["node_mac_studio", "node_linux_ci"]),
+            operations: []
+        )
+
+        store.loadArenaAndGovernanceShowcaseFixtures(
+            races: showcaseRaces,
+            approvalGrants: showcaseGrants,
+            hubDrainStatus: showcaseDrainStatus,
+            hubLifecycleStatus: showcaseLifecycleStatus
         )
     }
 }

@@ -412,15 +412,16 @@ describe("@nous/node-agent Wave B1: file-preview & open_external security and ki
       content: "# Architecture\nLine 2\n",
     });
 
-    // Live raw SVG served with nosniff + sandbox CSP
+    // Live raw SVG forced to attachment download (application/octet-stream) + nosniff + sandbox CSP
     const svgRes = await fetch(
       `${hubInfo.baseUrl}/api/v1/nodes/node-b1-live/files/raw?path=${encodeURIComponent(svgFile)}`,
       { headers: authHeaders },
     );
     expect(svgRes.status).toBe(200);
-    expect(svgRes.headers.get("content-type")).toBe("image/svg+xml");
+    expect(svgRes.headers.get("content-type")).toBe("application/octet-stream");
+    expect(svgRes.headers.get("content-disposition")).toBe('attachment; filename="diagram.svg"');
     expect(svgRes.headers.get("x-content-type-options")).toBe("nosniff");
-    expect(svgRes.headers.get("content-security-policy")).toContain("sandbox");
+    expect(svgRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
 
     // Real symlink inside allowedRoots escaping outside -> 403 PATH_OUTSIDE_ALLOWED_ROOTS
     const escapeRes = await fetch(

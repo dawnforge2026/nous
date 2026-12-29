@@ -58,6 +58,7 @@ import {
   NodeCliVersionsParamsSchema,
   NodeProviderQuotaParamsSchema,
 } from "./cli-quota.js";
+import { ProviderNativeCapabilitiesSnapshotSchema } from "./native-capabilities.js";
 
 export const WirePrioritySchema = z.enum(["control", "normal", "stream"]);
 export type WirePriority = z.infer<typeof WirePrioritySchema>;
@@ -158,9 +159,58 @@ export const RunTurnParamsSchema = z.object({
   allowedDomains: z.array(z.string()).default([]),
   /** Optional extra read-only workspace directories mounted for ACP sandboxes (e.g. `agy acp --add-dir`). */
   additionalReadDirs: z.array(z.string().trim().min(1)).optional(),
+  /** Optional persisted native ACP mode ID (e.g. `plan`, `default`, `accept-edits`). */
+  modeId: z.string().min(1).optional(),
+  /** Optional persisted provider-specific ACP config option overrides (e.g. `{ fast: "on" }`). */
+  extraConfigOptions: z.record(z.string(), z.string()).optional(),
   mcpServers: z.array(McpServerConfigSchema).default([]),
 });
 export type RunTurnParams = z.infer<typeof RunTurnParamsSchema>;
+
+export const SessionNativeMetaPushSchema = z.object({
+  nodeId: z.string().min(1).optional(),
+  sessionId: z.string().min(1).optional(),
+  nativeSessionRef: z.string().min(1).optional(),
+  snapshot: ProviderNativeCapabilitiesSnapshotSchema,
+});
+export type SessionNativeMetaPush = z.infer<typeof SessionNativeMetaPushSchema>;
+
+export const SessionSetModeParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  nativeSessionRef: z.string().min(1),
+  modeId: z.string().min(1),
+  permissionLevel: PermissionLevelSchema.default("L1"),
+});
+export type SessionSetModeParams = z.infer<typeof SessionSetModeParamsSchema>;
+
+export const SessionSetModeResultSchema = z.object({
+  applied: z.boolean(),
+  warm: z.boolean(),
+  currentModeId: z.string().nullable().optional(),
+  snapshot: ProviderNativeCapabilitiesSnapshotSchema.optional(),
+  reason: z.string().optional(),
+});
+export type SessionSetModeResult = z.infer<typeof SessionSetModeResultSchema>;
+
+export const SessionSetConfigOptionParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  provider: z.string().min(1),
+  nativeSessionRef: z.string().min(1),
+  configId: z.string().min(1),
+  value: z.string(),
+});
+export type SessionSetConfigOptionParams = z.infer<typeof SessionSetConfigOptionParamsSchema>;
+
+export const SessionSetConfigOptionResultSchema = z.object({
+  applied: z.boolean(),
+  warm: z.boolean(),
+  configId: z.string(),
+  value: z.string(),
+  snapshot: ProviderNativeCapabilitiesSnapshotSchema.optional(),
+  reason: z.string().optional(),
+});
+export type SessionSetConfigOptionResult = z.infer<typeof SessionSetConfigOptionResultSchema>;
 
 export const SessionSteerParamsSchema = z.object({
   sessionId: z.string().min(1),
@@ -312,6 +362,101 @@ export const WorktreeStageParamsSchema = z.object({
 });
 export type WorktreeStageParams = z.infer<typeof WorktreeStageParamsSchema>;
 
+export const WorktreeCommitParamsSchema = z
+  .object({
+    worktreePath: z.string().min(1),
+    message: z.string().trim().min(1, "Commit message must not be empty").max(16_384),
+    stageAll: z.boolean().optional(),
+  })
+  .strict();
+export type WorktreeCommitParams = z.infer<typeof WorktreeCommitParamsSchema>;
+
+export const WorktreeDiscardParamsSchema = z
+  .object({
+    worktreePath: z.string().min(1),
+    paths: z.array(z.string().min(1)).min(1).max(200),
+    includeUntracked: z.boolean().optional(),
+  })
+  .strict();
+export type WorktreeDiscardParams = z.infer<typeof WorktreeDiscardParamsSchema>;
+
+export const WorktreeCheckoutParamsSchema = z
+  .object({
+    worktreePath: z.string().min(1),
+    branch: z.string().trim().min(1).max(256),
+    create: z.boolean().optional(),
+    baseRef: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+export type WorktreeCheckoutParams = z.infer<typeof WorktreeCheckoutParamsSchema>;
+
+export const WorktreePushParamsSchema = z
+  .object({
+    worktreePath: z.string().min(1),
+    remote: z.string().trim().min(1).max(128).default("origin"),
+    branch: z.string().trim().min(1).max(256).optional(),
+    setUpstream: z.boolean().optional(),
+  })
+  .strict();
+export type WorktreePushParams = z.infer<typeof WorktreePushParamsSchema>;
+
+export const WorktreePrStatusParamsSchema = z
+  .object({
+    worktreePath: z.string().min(1),
+  })
+  .strict();
+export type WorktreePrStatusParams = z.infer<typeof WorktreePrStatusParamsSchema>;
+
+export const WorktreeCommitResultSchema = z.object({
+  commitSha: z.string().regex(/^[0-9a-fA-F]{7,40}$/),
+  shortSha: z.string().min(4).max(16),
+  branch: z.string(),
+  summary: z.string(),
+});
+export type WorktreeCommitResult = z.infer<typeof WorktreeCommitResultSchema>;
+
+export const WorktreeDiscardResultSchema = z.object({
+  discardedPaths: z.array(z.string().min(1)),
+  safetyCheckpointRef: z.string().min(1),
+  safetyCommitSha: z.string().regex(/^[0-9a-fA-F]{7,40}$/),
+});
+export type WorktreeDiscardResult = z.infer<typeof WorktreeDiscardResultSchema>;
+
+export const WorktreeCheckoutResultSchema = z.object({
+  branch: z.string().min(1),
+  headSha: z.string().regex(/^[0-9a-fA-F]{7,40}$/),
+  created: z.boolean(),
+});
+export type WorktreeCheckoutResult = z.infer<typeof WorktreeCheckoutResultSchema>;
+
+export const WorktreePushResultSchema = z.object({
+  remote: z.string().min(1),
+  branch: z.string().min(1),
+  summary: z.string(),
+});
+export type WorktreePushResult = z.infer<typeof WorktreePushResultSchema>;
+
+export const WorktreePrStatusCheckSummarySchema = z.object({
+  total: z.number().int().nonnegative(),
+  passed: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  conclusion: z.enum(["passing", "failing", "pending", "none"]),
+});
+export type WorktreePrStatusCheckSummary = z.infer<typeof WorktreePrStatusCheckSummarySchema>;
+
+export const WorktreePrStatusResultSchema = z.object({
+  available: z.boolean(),
+  reason: z.string().optional(),
+  number: z.number().int().positive().optional(),
+  url: z.string().url().optional(),
+  state: z.enum(["OPEN", "CLOSED", "MERGED"]).optional(),
+  title: z.string().optional(),
+  isDraft: z.boolean().optional(),
+  checks: WorktreePrStatusCheckSummarySchema.optional(),
+});
+export type WorktreePrStatusResult = z.infer<typeof WorktreePrStatusResultSchema>;
+
 export const GitDiscoverReposParamsSchema = z.object({
   maxDepth: z.number().int().min(0).max(4).default(2),
 });
@@ -411,6 +556,9 @@ export const RpcMethodSchemas = {
   "session.cancel": SessionCancelParamsSchema,
   "session.fork": SessionForkRpcParamsSchema,
   "session.event": SessionEventPushSchema,
+  "session.native_meta": SessionNativeMetaPushSchema,
+  "session.set_mode": SessionSetModeParamsSchema,
+  "session.set_config_option": SessionSetConfigOptionParamsSchema,
   "policy.approval_request": ApprovalRequestSchema,
   "policy.approval_resolve": ApprovalResolutionSchema,
   "host.exec": HostExecParamsSchema,
@@ -424,6 +572,11 @@ export const RpcMethodSchemas = {
   "worktree.commit_log": WorktreeCommitLogParamsSchema,
   "worktree.commit_diff": WorktreeCommitDiffParamsSchema,
   "worktree.stage": WorktreeStageParamsSchema,
+  "worktree.commit": WorktreeCommitParamsSchema,
+  "worktree.discard": WorktreeDiscardParamsSchema,
+  "worktree.checkout": WorktreeCheckoutParamsSchema,
+  "worktree.push": WorktreePushParamsSchema,
+  "worktree.pr_status": WorktreePrStatusParamsSchema,
   "worktree.checkpoint": WorktreeCheckpointParamsSchema,
   "worktree.checkpoints": WorktreeCheckpointsListParamsSchema,
   "worktree.diff": WorktreeDiffParamsSchema,

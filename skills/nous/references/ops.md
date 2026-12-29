@@ -6,28 +6,42 @@
 nous status --json
 nous status --watch 3
 
-# Auto-introspected shell tab-completion scripts (bash | zsh | fish)
+# Auto-introspected shell tab-completion scripts (bash | zsh | fish) & schema introspection
 nous completion bash
 nous completion zsh
 nous completion fish
+nous schema [command]
 
-# Native Observatory (direct Hub SQLite reads: dailyUsage, byBot, recentRuns, toolLatencyByCategory, node matrix)
+# Native Observatory (direct Hub SQLite reads: dailyUsage, byBot, recentRuns, toolLatencyByCategory, node matrix, anomalies)
 nous observatory --range 7d --bot <botId> --json
 nous observatory status [--range today|24h|7d|30d|all] [--bot <botId>] --json
 nous observatory compact --days 30 --json
+nous observatory anomalies [--status open|acknowledged|resolved|dismissed|all] [--scan] [--auto-distill] --json
+nous observatory anomaly-status <id> --status acknowledged --json
 
-# USD Cost Budgets (UTC daily/monthly soft warnings & hard limits for global/bot/workstream)
+# USD Cost Budgets (UTC daily/monthly soft warnings & hard limits; --id updates only specified fields)
 nous budget list --json
 nous budget status --json
 nous budget set --scope global --window daily --soft-warn 5 --hard-limit 15 --action block --json
+nous budget set --id <budgetId> --hard-limit 25 --json
 nous budget delete <budgetId> --json
 
 # Full-tree multi-Bot collaboration & FinOps traces (accepts any session in the task tree)
 nous traces get <rootSessionId> --json
 
-# Local node check & SHA-256 verified binary alignment against binary-manifest.json
+# Local node check, profile/Hub diagnostics & repair, and SHA-256 verified binary alignment
 nous doctor --json
+nous doctor --fix --profile <name> --check-hub --json
 nous doctor --sync --dry-run --json
+
+# Secret-redacted local log inspector (auto-detects newest .log or selects hub|node|all-in-one|lifecycle)
+nous logs [hub|node|all-in-one|lifecycle] [--profile <name>] [--operation <lcr_id>] [--lines 100] [--follow|-f] [--stderr] [--all] [--json]
+
+# Hub auth verification (NEVER prints token bytes)
+nous auth status --json
+
+# Real-time Needs You live event stream over /ws/ui
+nous watch [--kinds approvals,decisions,drafts,takeovers,failed_jobs,terminal_attention] [--json]
 
 # Remote Owner-only online node diagnostics & dependency sync (installs manifest-pinned agent-browser / binaries and refreshes capabilities live)
 nous nodes doctor --node <nodeId> --json
@@ -45,15 +59,26 @@ nous providers custom-quota delete <id> --json
 
 ## Physically Isolated Dual Instances (`work` / `home`)
 ```bash
-# Scaffold 100% isolated data dirs, SQLite DBs, Knowledge Git repos, keys, browser profiles, and 0600 credentials
+# Scaffold, inspect, and validate 100% isolated data dirs, SQLite DBs, Knowledge Git repos, keys, browser profiles, and 0600 credentials
 nous profile init --profile work --json
 nous profile init --profile home --json
+nous profile show --profile work --json
+nous profile use work --json            # Persist lowest-precedence default profile (<profilesRoot>/current-profile)
+nous profile use --clear --json         # Clear default profile pointer
 nous profile validate --profiles work,home --json
 
-# Render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
+# Start Hub / Node / All-in-One directly or render verified 3-OS daemon configs (Linux systemd --user, macOS LaunchAgent Aqua, Windows InteractiveToken)
+nous hub start --profile work --web-dist apps/web/dist
+nous node start --profile work
+nous all-in-one --profile home --web-dist apps/web/dist
 nous deploy render --profile work --os linux --role hub
 nous deploy render --profile home --os macos --role all-in-one
 nous deploy render --profile work --os windows --role node --node-bin "C:\\Program Files\\nodejs\\node.exe"
+
+# Manage bundled skills discovery & installation
+nous skills list --json
+nous skills get [name] --json
+nous skills install --target claude|codex|antigravity|cursor|agents|all [--include-meta] --json
 ```
 
 ## Native Detached Self-Lifecycle (Upgrade / Restart & Anti-Brick Rollback)
@@ -100,6 +125,7 @@ nous devices mute-session --device <deviceId> --session <sessionId> [--unmute] -
 nous devices revoke <deviceId> --json
 nous providers models --json
 # Built-in ACP providers: `agy-acp`, `claude-acp`, `codex-acp`, and optional embedded `pi-acp` (`nous-pi-acp`, models discovered from isolated `<profileRoot>/providers/pi/models.json`; supports `piMcpExposure`: `deferred` | `direct` | `codemode`).
+nous providers health [--node <nodeId>] [--provider <name>] [--model <model>] [--reset] --json
 nous providers quota [--node <nodeId>] [--provider <name>] [--refresh] --json
 nous updates latest [--force] [--endpoint <http(s)Url>] --json
 
@@ -111,23 +137,50 @@ nous updates latest [--force] [--endpoint <http(s)Url>] --json
 nous bots create --name dev --node <nodeId> --provider codex-acp --model <model> --home <dir> \
   --description "Backend specialist" --default-project <projectId> --policy L1 --acp-policy auto_l1 --token-budget 10000000 --tool-groups coder --json
 nous bots update dev --description "Lead backend engineer" --default-project <projectId|clear> --model <newModel> --effort high --acp-policy bypass --token-budget 0 --tool-groups core,git,scheduling,decisions --json
+nous bots failover dev --enable --fallback-providers codex-acp:gpt-5.4:high --max-attempts 2 --json
 nous bots mcp list --bot dev --json
 nous bots mcp add --bot dev --name docs-mcp --type http --url https://mcp.example.com --header "Authorization=Bearer ..." --probe --json
 nous bots mcp probe --bot dev --name docs-mcp --json
 nous bots mcp remove --bot dev --name docs-mcp --json
 nous bots delete <botId> --json
 
-nous session list --active --json
+nous session list --active [--bot <botId>] [--workstream <workstreamId>] [--include-sidechats] --json
 nous session get --session <sessionId> --json
+nous session retry <sessionId> [--cwd <absPath>] [--sandbox|--no-sandbox] --json
+nous session subagents <sessionId> [--subagent <subagentId>] [--turn <n>] [--only-errors] [--tail <n>] --json
 nous session rollover-chain <sessionId> --json
-nous session export --session <sessionId> [--format markdown|jsonl|trace_bundle] [--chain|--no-chain] [--out <file>]
+nous session export <sessionId> [--format markdown|jsonl|trace_bundle|html_report] [--chain|--no-chain] [--out <file>] --json
 nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
+nous session tail <sessionId> [--follow|-f] [--tail 20] [--show-thinking] [--json]
+nous artifacts upload <filePath> [--session <sessionId>] [--mime <type>] [--ttl-ms <ms>] --json
+nous artifacts sign <artifactId> [--ttl-ms <ms>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json
 nous session update --session <sessionId> --archive --json
 nous session delete --session <sessionId> --json
-# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` by rotating to a fresh root session while preserving unconsumed child reports and IM channel bindings
-nous session send --session <sessionId> --cwd <absPath> --prompt "Continue in fresh root" --allow-new-root --request-id req_new_root --json
+# Session Tags, Safe Bulk Operations & Server-Synced Turn Bookmarks
+nous session tag <sessionId> [--add <tag>...] [--remove <tag>...] [--set <csv>] --json   # alias: nous sessions tag
+nous session bulk --action archive|unarchive|delete|add_tag|remove_tag --ids <id1,id2,...> [--tag <tag>] [--cancel-pending-wakeups] --json   # alias: nous sessions bulk
+nous bookmarks list [--session <sessionId>] [--query <q>] [--limit <n>] --json
+nous bookmarks add --session <sessionId> --turn <n> [--note "<text>"] --json
+nous bookmarks remove --session <sessionId> --turn <n> --json
+# Unified ACP Native Slash Commands, Modes, Extra ConfigOptions & Compact–Rollover Synergy
+nous session commands <sessionId> --json                          # GET /api/v1/sessions/:id/native-capabilities
+nous session mode <sessionId> <modeId> --json                     # POST /api/v1/sessions/:id/mode (403 on L0 write modes)
+nous session config-option <sessionId> <configId> <value> --json  # POST /api/v1/sessions/:id/config-option
+nous session compact <sessionId> --json                           # POST /api/v1/sessions/:id/compact (202; syncs occupancy with rollover)
+# Recover from `ROOT_TOKEN_BUDGET_EXCEEDED` or wait/stream turns (optional --cwd, positional <sessionId> or --session)
+nous session send <sessionId> [--cwd <absPath>] --prompt "Continue in fresh root" --allow-new-root --wait --request-id req_new_root --json
+nous session send <sessionId> --prompt-file ./prompt.txt --stream
+# Non-interrupting Session Follow-Up Prompt Queue (up to 20 FIFO staged turns; auto-dispatches on clean completion, safely pauses on error/cancel/budget)
+nous session send <sessionId> --prompt "Run full test suite next" --queue --json
+nous session queue list <sessionId> --json
+nous session queue add <sessionId> --prompt "Open PR summary" [--cwd <absPath>] [--artifact <artId...>] --json
+nous session queue edit <sessionId> <itemId> [--prompt "<text>"] [--position 0] --json
+nous session queue remove <sessionId> <itemId> --json
+nous session queue clear <sessionId> --json
+nous session queue resume <sessionId> [--cwd <absPath>] --json
+nous session queue promote <sessionId> <itemId> --json
 nous session broadcast --bots <bot1,bot2> --prompt "Compare two architecture options" [--title "A/B Compare"] [--workstream <workstreamId>] --json
 # Unified Multi-Lane Race / Compare Arena (same-Bot heterogeneous CLI/Model/Effort or mixed multi-Bot; default isolated CoW/Git worktree per lane when --project is bound; shared_readonly enforces L0)
 nous races create --target <bot>:claude:claude-opus-4-6:high --target <bot>:codex:gpt-5.4:medium --prompt "Implement caching layer" --project <projectId> --blind --json
@@ -147,7 +200,7 @@ nous sidechat create <parentSessionId> [--title "..."] [--provider <id>] [--mode
 nous sidechat update <sidechatId> [--title "..."] [--can-run|--read-only] [--close|--reopen] --json
 nous sidechat ask <parentSessionId> "<question>" [--sidechat <id>] [--model <id>] [--can-run] [--wait] --json
 nous session steer --session <sessionId> --text "Focus only on failing unit tests" [--artifact <artId>] --json
-nous search "query" [--bot <botId>] [--workstream <workstreamId>] [--no-archived] --json
+nous search "query" [--types all|sessions|messages|workstreams|docs] [--bot <botId>] [--workstream <workstreamId>] [--no-archived] [--limit <n>] --json
 
 nous inbox --json
 nous inbox answer <decisionId> --option <optionId> [--text "Proceed with staging first"] --json
@@ -160,18 +213,31 @@ nous approve --approval <approvalId> --session <sessionId> --decision allow_once
 nous approval-grants list [--session <sessionId>] [--bot <botId>] [--scope-kind lane|tree|bot] --json
 nous approval-grants revoke <grantId> --json
 nous bots approval-rules <botIdOrName> [--safe-clean-roots <csv>] [--protected-branches <csv>] [--rule-override rule=mode] --json
+nous bots simulate-policy <botIdOrSlug> --tool <name> [--command <cmd>] [--path <filePath>] [--input <json>] [--session <id>] --json
+nous jobs retry <jobId> --json
 nous jobs dismiss <jobId> --json
 nous jobs dismiss-failed [--ids <jobId1,jobId2>] --json
+nous knowledge search "query" [--bot <botId>] [--project <projectId>] [--limit 20] --json
+nous memory list [--scope global|project|bot|all] [--category preference|env|map|pitfall] [--bot <id>] [--project <id>] [--include-expired] --json
+nous memory get --scope <scope> --category <cat> --key <key> [--bot <id>] [--project <id>] --json
+nous memory set --scope <scope> --category <cat> --key <key> --summary "<text>" (--content "<md>"|--file <path>) [--bot <id>] [--project <id>] [--ttl-days <n>] --json
+nous memory delete --scope <scope> --category <cat> --key <key> [--bot <id>] [--project <id>] --json
+nous memory promote --from-scope <scope> --category <cat> --key <key> [--to-scope <scope>] [--target-kind skill|invariant] [--bot <id>] [--project <id>] --json
+nous memory consolidations [--limit 30] [--session <sessionId>] --json
+nous memory consolidate --session <sessionId> --json
+nous memory gc [--dry-run] --json
 nous knowledge context --json
-nous knowledge doctor [--bot <botId>] [--stale-days 90] --json
+nous knowledge skill <name> [--bot <botId>] [--ref <relPath>] --json
 nous knowledge tree --bot <botId> --json
 nous knowledge read --bot <botId> --path SOUL.md --json
-nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md --json
+nous knowledge write --bot <botId> --path SOUL.md --file ./SOUL.md [--allow-empty] --json
+nous knowledge delete --bot <botId> --path skills/old/SKILL.md --json
 nous knowledge history [--limit 20] [--path <relPath>] --json
 nous knowledge diff <sha> --json
 nous knowledge revert --sha <sha> --json
-nous knowledge doctor [--stale-days 90] --json
+nous knowledge doctor [--bot <botId>] [--stale-days 90] --json
 nous knowledge verify-invariant --scope global --id <invariantId> --json
+nous knowledge distill-trajectory <sessionId> [--max-drafts 3] --json
 nous templates list [--bot <botId>] [--category review] --json
 nous templates show code-review --json
 nous templates create --name release-audit --title "Release Audit" --category ops --body "Audit {{version}} before release." --json
@@ -190,9 +256,28 @@ nous cron add --name deploy-followup --once --at "2026-12-27T09:00:00Z" --bot <b
 nous cron cancel <wakeupId> [--reason "Superseded by sibling check"] [--session <sessionId>] --json
 nous cron update <cronId> --expr "0 10 * * 1-5" --timezone Asia/Shanghai --enable --json
 nous cron run <cronId> --json
+nous cron tick --json
+nous cron delete <cronId> --json
 nous hooks list --json
-nous hooks runs [--event before_tool_call] [--hook <hookId>] [--outcome deny] [--limit 50] --json
+nous hooks add --name block-rm --event before_tool_call --type declarative --tool run_command --config '{"decision":"deny","inputPattern":"rm -rf"}' --json
+nous hooks update <hookId> [--enabled|--disabled] [--name <name>] [--config '<json>'] --json
+nous hooks delete <hookId> --json
+nous hooks runs [--event before_tool_call] [--kind guard|observer] [--hook <hookId>] [--bot <botId>] [--tool <toolName>] [--outcome deny] [--limit 50] [--offset 0] --json
 nous hooks test --event before_tool_call --tool run_command --prompt "rm -rf /tmp/demo" --json
+nous relay status --json
+nous relay peers [--status all|active|revoked] --json
+nous relay revoke <peerId> --json
+nous relay server --port 9090 --host 127.0.0.1
+
+# Executable Multi-Step Workflow Recipes (Knowledge Git `recipes/<slug>.json`, DAG-validated, secret-guarded, approval gates)
+nous recipes list --json
+nous recipes show pr-audit-pipeline --json
+nous recipes save custom-audit --file ./custom-audit.json --json
+nous recipes delete custom-audit --json
+nous recipes run pr-audit-pipeline --input target="feat/my-pr" --input focus="security,tests" [--workstream <id>] --json
+nous recipes runs [--recipe pr-audit-pipeline] [--limit 20] --json
+nous recipes approve-gate <runId> [--note "LGTM"] --json
+nous recipes cancel <runId> [--reason "Superseded"] --json
 ```
 
 ## Workstreams (Multi-Bot Workflows, On-Demand Docs & Cold Archiving)
@@ -218,7 +303,7 @@ nous workstreams session <workstreamId> --bot <reviewerBotId> --title "Independe
 
 # Manage on-demand workstream docs (<= 64 KiB each, loaded on demand to keep prompts lean)
 nous workstreams doc list <workstreamId> --json
-nous workstreams doc write <workstreamId> api-contract --title "API Contract" [--content "<md>" | --file ./api.md] --json
+nous workstreams doc write <workstreamId> api-contract --title "API Contract" [--content "<md>" | --file ./api.md | --allow-empty] --json
 nous workstreams doc read <workstreamId> api-contract --json
 nous workstreams doc delete <workstreamId> api-contract --json
 
@@ -236,5 +321,22 @@ nous workstreams reopen <workstreamId> [--restore-sessions] --json
 nous federation peers --json
 nous federation delegations [--status active|pending|running|completed|failed|cancelled] [--limit 50] --json
 nous federation overview [--limit 50] --json
+```
+
+## IM Channel Bridge Management Console
+```bash
+# List registered IM channel adapters with sanitized live health, binding counts, and runtime routing config (zero secrets)
+nous channels list --json
+
+# Inspect, rebind, or unbind external conversation -> Nous session bindings
+nous channels bindings <channelId> --json
+nous channels rebind <channelId> --key <conversationKey> --session <sessionId> --json
+nous channels unbind <channelId> --key <conversationKey> --json
+
+# Send an owner-only connectivity test ping through a channel adapter (returns 501 NOT_SUPPORTED if unimplemented)
+nous channels test <channelId> [--chat <targetChatId>] [--text "Ping from Nous"] --json
+
+# Live-update non-owner security policy (`read_only_l0` | `ignore`) or default routing Bot without Hub restart
+nous channels config --non-owner-mode read_only_l0 --default-bot <botId> --json
 ```
 

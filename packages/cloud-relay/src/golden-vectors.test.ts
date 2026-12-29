@@ -156,7 +156,7 @@ describe("@nous/cloud-relay: Hardening, Proxy Support & Cross-Language Golden Ve
     const relay = createBlindRelayServer({
       host: "127.0.0.1",
       port: 0,
-      maxPeersPerRoom: 2,
+      maxPeersPerRoom: 1,
     });
     const info = await relay.start();
     cleanupCallbacks.push(() => relay.stop());
@@ -264,7 +264,7 @@ describe("@nous/cloud-relay: Hardening, Proxy Support & Cross-Language Golden Ve
     expect(forgedSigRes.type).toBe("error");
     expect(forgedSigRes.code).toBe("INVALID_REGISTRATION_SIGNATURE");
 
-    // 5. Enforce maxPeersPerRoom = 2 (Hub + 1 peer succeed; 2nd peer hits ROOM_FULL)
+    // 5. Enforce maxPeersPerRoom = 1 (Hub slot is reserved + 1 peer succeeds; 2nd peer hits ROOM_FULL)
     const peer1 = generateIdentityKeyPair();
     const peer2 = generateIdentityKeyPair();
     const peersMap = new Map<string, RelayPeerRecord>([

@@ -21,23 +21,31 @@ import { promisify } from "node:util";
 import type {
   CowStrategy,
   GitRepoCandidate,
+  WorktreeCheckoutResult,
   WorktreeCloneCowMaterializedMode,
   WorktreeCommitDiffResult,
   WorktreeCommitEntry,
   WorktreeCommitLogResult,
+  WorktreeCommitResult,
+  WorktreeDiscardResult,
   WorktreeLiveDiffMode,
   WorktreeLiveDiffResult,
+  WorktreePrStatusCheckSummary,
+  WorktreePrStatusResult,
+  WorktreePushResult,
   WorktreeStageAction,
   WorktreeStatus,
   WorktreeStatusFile,
 } from "@nous/protocol";
 import {
   assertSafeCheckpointRestoreRef,
+  captureCheckpoint,
   materializeTreeishIntoWorktree,
 } from "./checkpoint.js";
 import {
   assertSafeGitRef,
   buildGitPathspecs,
+  buildSanitizedGitEnv,
   runGit,
   runGitBounded,
 } from "./git-exec.js";
@@ -1797,6 +1805,528 @@ export async function stageOrUnstageWorktreeFiles(
   }
 
   return getWorktreeStatus(cwd);
+}
+
+function extractExecErrorMessage(err: unknown, fallback: string): string {
+  if (err && typeof err === "object") {
+    const rec = err as { stderr?: unknown; stdout?: unknown; message?: unknown };
+    const stderr = typeof rec.stderr === "string" ? rec.stderr.trim() : "";
+    const stdout = typeof rec.stdout === "string" ? rec.stdout.trim() : "";
+    if (stderr) return stderr;
+    if (stdout) return stdout;
+    if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim();
+  }
+  return fallback;
+}
+
+export interface CommitWorktreeOptions {
+  worktreePath: string;
+  message: string;
+  stageAll?: boolean;
+}
+
+/**
+ * Safely creates a Git commit in `worktreePath`:
+ * - Validates a non-empty commit message.
+ * - Optionally stages tracked & non-sensitive untracked changes when `stageAll: true`.
+ * - Executes `git commit -m <message>` via `execFile` (STRICTLY NEVER passes `--no-verify`),
+ *   preserving pre-commit / commit-msg hook output cleanly on failure.
+ */
+export async function commitWorktree(opts: CommitWorktreeOptions): Promise<WorktreeCommitResult> {
+  if ("noVerify" in opts && (opts as Record<string, unknown>).noVerify !== undefined) {
+    throw new Error("GIT_HYGIENE_FORBIDDEN: --no-verify is strictly forbidden in commitWorktree");
+  }
+  const trimmedMessage = typeof opts.message === "string" ? opts.message.trim() : "";
+  if (!trimmedMessage) {
+    throw new Error("Invalid commit message: must not be empty");
+  }
+
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+  const realRoot = realpathSync(cwd);
+  const rootStat = safeLstat(realRoot);
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Worktree path is not a directory: ${cwd}`);
+  }
+
+  if (opts.stageAll) {
+    // Check non-ignored untracked files for sensitive secrets before staging everything
+    const { stdout: untrackedRaw } = await runGit(cwd, [
+      "-c",
+      "core.quotePath=false",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    const untracked = untrackedRaw.split("\0").filter(Boolean);
+    for (const rel of untracked) {
+      if (isSensitiveRepoFile(rel)) {
+        throw new RepoFileError(
+          "SENSITIVE_FILE_BLOCKED",
+          `SENSITIVE_FILE_BLOCKED: Refusing to stage sensitive file "${rel}" via stageAll`,
+        );
+      }
+    }
+    await runGit(cwd, ["add", "-A", "--", "."]);
+  }
+
+  let stdout = "";
+  try {
+    const res = await runGit(cwd, ["commit", "-m", trimmedMessage]);
+    stdout = res.stdout;
+  } catch (err) {
+    throw new Error(extractExecErrorMessage(err, "git commit failed"));
+  }
+
+  const commitSha = (await runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+  const shortSha = commitSha.slice(0, 7);
+  let branch = "HEAD";
+  try {
+    const sym = (await runGit(cwd, ["symbolic-ref", "--short", "HEAD"])).stdout.trim();
+    if (sym) branch = sym;
+  } catch {
+    try {
+      const abbrev = (await runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
+      if (abbrev) branch = abbrev;
+    } catch {
+      // keep HEAD
+    }
+  }
+  const firstLine =
+    stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? `[${branch} ${shortSha}] ${trimmedMessage.split(/\r?\n/)[0] ?? ""}`;
+
+  return {
+    commitSha,
+    shortSha,
+    branch,
+    summary: firstLine,
+  };
+}
+
+export interface DiscardWorktreeFilesOptions {
+  worktreePath: string;
+  paths: string[];
+  includeUntracked?: boolean;
+}
+
+/**
+ * Safely discards changes for the requested worktree-relative `paths`:
+ * - Validates every relative path (rejects `..` traversal, absolute paths, `.git`, escaping symlinks).
+ * - MANDATORY SAFETY CHECKPOINT: Captures an isolated-index Hidden Git Ref snapshot via
+ *   `captureCheckpoint` BEFORE discarding any file so pre-discard bytes remain 100% recoverable.
+ * - Restores tracked files (`git restore --source=HEAD --staged --worktree` with fallback) and
+ *   removes selected untracked files ONLY when `includeUntracked: true`.
+ */
+export async function discardWorktreeFiles(
+  opts: DiscardWorktreeFilesOptions,
+): Promise<WorktreeDiscardResult> {
+  if (!Array.isArray(opts.paths) || opts.paths.length === 0) {
+    throw new Error("Invalid paths: must provide at least one file path to discard");
+  }
+
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+  const realRoot = realpathSync(cwd);
+  const rootStat = safeLstat(realRoot);
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Worktree path is not a directory: ${cwd}`);
+  }
+
+  const normalizedPaths: string[] = [];
+  const seen = new Set<string>();
+  for (const rawPath of opts.paths) {
+    const normalizedRel = validateStageRelativePath(realRoot, rawPath);
+    if (!seen.has(normalizedRel)) {
+      seen.add(normalizedRel);
+      normalizedPaths.push(normalizedRel);
+    }
+  }
+
+  // Mandatory Safety Snapshot BEFORE any destructive discard
+  const safetySessionId = `discard-safety-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  const safety = await captureCheckpoint({
+    worktreePath: cwd,
+    sessionId: safetySessionId,
+    turnIndex: 0,
+  });
+
+  const hasHead = await resolveOptionalGitRef(cwd, "HEAD");
+  const headPathSet = new Set<string>();
+  if (hasHead) {
+    const { stdout: headTreeRaw } = await runGit(cwd, [
+      "-c",
+      "core.quotePath=false",
+      "ls-tree",
+      "-r",
+      "--name-only",
+      "-z",
+      "HEAD",
+      "--",
+      ...normalizedPaths,
+    ]);
+    for (const p of headTreeRaw.split("\0").filter(Boolean)) {
+      headPathSet.add(p);
+    }
+  }
+
+  const { stdout: cachedRaw } = await runGit(cwd, [
+    "-c",
+    "core.quotePath=false",
+    "ls-files",
+    "--cached",
+    "-z",
+    "--",
+    ...normalizedPaths,
+  ]);
+  const cachedPathSet = new Set(cachedRaw.split("\0").filter(Boolean));
+
+  const { stdout: untrackedRaw } = await runGit(cwd, [
+    "-c",
+    "core.quotePath=false",
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ...normalizedPaths,
+  ]);
+  const untrackedPathSet = new Set(untrackedRaw.split("\0").filter(Boolean));
+
+  const inHeadPaths: string[] = [];
+  const stagedOnlyNewPaths: string[] = [];
+  const untrackedPaths: string[] = [];
+
+  for (const rel of normalizedPaths) {
+    if (headPathSet.has(rel)) {
+      inHeadPaths.push(rel);
+    } else if (cachedPathSet.has(rel)) {
+      stagedOnlyNewPaths.push(rel);
+    } else if (untrackedPathSet.has(rel)) {
+      untrackedPaths.push(rel);
+    }
+  }
+
+  const discardedSet = new Set<string>();
+
+  if (inHeadPaths.length > 0) {
+    try {
+      await runGit(cwd, ["restore", "--source=HEAD", "--staged", "--worktree", "--", ...inHeadPaths]);
+    } catch {
+      await runGit(cwd, ["reset", "HEAD", "--", ...inHeadPaths]);
+      await runGit(cwd, ["checkout", "--", ...inHeadPaths]);
+    }
+    for (const rel of inHeadPaths) discardedSet.add(rel);
+  }
+
+  if (stagedOnlyNewPaths.length > 0) {
+    try {
+      await runGit(cwd, ["rm", "--cached", "--", ...stagedOnlyNewPaths]);
+    } catch {
+      await runGit(cwd, ["reset", "--", ...stagedOnlyNewPaths]);
+    }
+    for (const rel of stagedOnlyNewPaths) {
+      if (opts.includeUntracked) {
+        const absTarget = resolve(realRoot, rel);
+        if (isPathStrictlyInside(realRoot, absTarget) && !isGitMetadataPath(realRoot, absTarget)) {
+          rmSync(absTarget, { force: true });
+        }
+      }
+      discardedSet.add(rel);
+    }
+  }
+
+  if (opts.includeUntracked && untrackedPaths.length > 0) {
+    for (const rel of untrackedPaths) {
+      const absTarget = resolve(realRoot, rel);
+      if (!isPathStrictlyInside(realRoot, absTarget) || isGitMetadataPath(realRoot, absTarget)) {
+        continue;
+      }
+      rmSync(absTarget, { force: true });
+      discardedSet.add(rel);
+    }
+  }
+
+  const discardedPaths = normalizedPaths.filter((p) => discardedSet.has(p));
+
+  return {
+    discardedPaths,
+    safetyCheckpointRef: safety.refName,
+    safetyCommitSha: safety.commitOid,
+  };
+}
+
+export interface CheckoutBranchOptions {
+  worktreePath: string;
+  branch: string;
+  create?: boolean;
+  baseRef?: string;
+}
+
+/**
+ * Safely checks out an existing branch or creates & checks out a new branch (`-b`).
+ * Strictly validates `branch` and optional `baseRef` via `assertSafeGitRef`.
+ */
+export async function checkoutBranch(opts: CheckoutBranchOptions): Promise<WorktreeCheckoutResult> {
+  const safeBranch = assertSafeGitRef(opts.branch, "branch");
+  const safeBaseRef =
+    opts.baseRef !== undefined && opts.baseRef !== ""
+      ? assertSafeGitRef(opts.baseRef, "baseRef")
+      : undefined;
+
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+  const realRoot = realpathSync(cwd);
+  const rootStat = safeLstat(realRoot);
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Worktree path is not a directory: ${cwd}`);
+  }
+
+  const args = opts.create
+    ? ["checkout", "-b", safeBranch, ...(safeBaseRef ? [safeBaseRef] : [])]
+    : ["checkout", safeBranch];
+
+  try {
+    await runGit(cwd, args);
+  } catch (err) {
+    throw new Error(extractExecErrorMessage(err, `git checkout ${safeBranch} failed`));
+  }
+
+  const headSha = (await runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
+  return {
+    branch: safeBranch,
+    headSha,
+    created: Boolean(opts.create),
+  };
+}
+
+export interface PushWorktreeOptions {
+  worktreePath: string;
+  remote?: string;
+  branch?: string;
+  setUpstream?: boolean;
+}
+
+const FORCE_FLAG_PATTERN = /^(?:-f|--force|--force-with-lease(?:=.*)?|--force-if-includes)$/i;
+
+/**
+ * Safely pushes a branch to a remote (`git push [-u] <remote> <branch>`).
+ * Strictly forbids force-pushing (`--force`, `-f`, `--force-with-lease`, or `+refspec`)
+ * at both schema and runtime layers.
+ */
+export async function pushWorktree(opts: PushWorktreeOptions): Promise<WorktreePushResult> {
+  const rawRecord = opts as unknown as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rawRecord)) {
+    if (/force/i.test(k) && v !== undefined && v !== false) {
+      throw new Error("FORCE_PUSH_FORBIDDEN: Force-pushing is strictly forbidden");
+    }
+    if (typeof v === "string" && FORCE_FLAG_PATTERN.test(v.trim())) {
+      throw new Error(`FORCE_PUSH_FORBIDDEN: Disallowed force flag "${v}"`);
+    }
+  }
+
+  const rawRemote = opts.remote?.trim() || "origin";
+  if (FORCE_FLAG_PATTERN.test(rawRemote)) {
+    throw new Error(`FORCE_PUSH_FORBIDDEN: Disallowed remote "${rawRemote}"`);
+  }
+  const safeRemote = assertSafeGitRef(rawRemote, "remote");
+
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    throw new Error(`Worktree path does not exist: ${cwd}`);
+  }
+  const realRoot = realpathSync(cwd);
+  const rootStat = safeLstat(realRoot);
+  if (!rootStat || !rootStat.isDirectory()) {
+    throw new Error(`Worktree path is not a directory: ${cwd}`);
+  }
+
+  let targetBranch: string;
+  if (opts.branch !== undefined && opts.branch.trim() !== "") {
+    const trimmedBranch = opts.branch.trim();
+    if (trimmedBranch.startsWith("+") || FORCE_FLAG_PATTERN.test(trimmedBranch)) {
+      throw new Error(`FORCE_PUSH_FORBIDDEN: Disallowed force refspec or flag "${trimmedBranch}"`);
+    }
+    targetBranch = assertSafeGitRef(trimmedBranch, "branch");
+  } else {
+    try {
+      const sym = (await runGit(cwd, ["symbolic-ref", "--short", "HEAD"])).stdout.trim();
+      if (!sym) {
+        throw new Error("Cannot push detached HEAD without an explicit branch name");
+      }
+      targetBranch = assertSafeGitRef(sym, "branch");
+    } catch (err) {
+      throw new Error(
+        extractExecErrorMessage(err, "Cannot push detached HEAD without an explicit branch name"),
+      );
+    }
+  }
+
+  const args = ["push", ...(opts.setUpstream ? ["-u"] : []), safeRemote, targetBranch];
+  let stdout = "";
+  let stderr = "";
+  try {
+    const res = await runGit(cwd, args);
+    stdout = res.stdout;
+    stderr = res.stderr;
+  } catch (err) {
+    throw new Error(extractExecErrorMessage(err, `git push ${safeRemote} ${targetBranch} failed`));
+  }
+
+  const combined = (stderr.trim() || stdout.trim() || `Pushed ${targetBranch} to ${safeRemote}`)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .join("\n");
+
+  return {
+    remote: safeRemote,
+    branch: targetBranch,
+    summary: combined,
+  };
+}
+
+export interface GetWorktreePrStatusOptions {
+  worktreePath: string;
+  /** Optional binary override (defaults to `"gh"`), useful for deterministic tests. */
+  ghBinary?: string;
+  /** Optional probe timeout in ms (defaults to `6_000`). */
+  timeoutMs?: number;
+}
+
+function summarizePrChecks(rawRollup: unknown): WorktreePrStatusCheckSummary {
+  const items = Array.isArray(rawRollup) ? rawRollup : [];
+  let passed = 0;
+  let failed = 0;
+  let pending = 0;
+
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as { conclusion?: unknown; status?: unknown; state?: unknown };
+    const conclusion = typeof rec.conclusion === "string" ? rec.conclusion.toUpperCase() : "";
+    const status = typeof rec.status === "string" ? rec.status.toUpperCase() : "";
+    const state = typeof rec.state === "string" ? rec.state.toUpperCase() : "";
+
+    if (
+      conclusion === "SUCCESS" ||
+      conclusion === "NEUTRAL" ||
+      conclusion === "SKIPPED" ||
+      state === "SUCCESS"
+    ) {
+      passed += 1;
+    } else if (
+      conclusion === "FAILURE" ||
+      conclusion === "TIMED_OUT" ||
+      conclusion === "CANCELLED" ||
+      conclusion === "ACTION_REQUIRED" ||
+      conclusion === "STALE" ||
+      conclusion === "STARTUP_FAILURE" ||
+      state === "FAILURE" ||
+      state === "ERROR"
+    ) {
+      failed += 1;
+    } else if (status || state || conclusion) {
+      pending += 1;
+    } else {
+      pending += 1;
+    }
+  }
+
+  const total = passed + failed + pending;
+  const conclusion: WorktreePrStatusCheckSummary["conclusion"] =
+    total === 0 ? "none" : failed > 0 ? "failing" : pending > 0 ? "pending" : "passing";
+  return { total, passed, failed, pending, conclusion };
+}
+
+/**
+ * Non-blocking read-only probe for the current branch's GitHub Pull Request via `gh pr view`.
+ * Gracefully returns `{ available: false, reason }` if `gh` is missing, unauthenticated, timed out,
+ * or no PR exists — NEVER throws or stalls.
+ */
+export async function getWorktreePrStatus(
+  opts: GetWorktreePrStatusOptions,
+): Promise<WorktreePrStatusResult> {
+  const cwd = resolve(opts.worktreePath);
+  if (!existsSync(cwd)) {
+    return { available: false, reason: "worktree_not_found" };
+  }
+
+  const ghBin = opts.ghBinary?.trim() || "gh";
+  const timeoutMs = Math.max(500, Math.min(15_000, Math.trunc(opts.timeoutMs ?? 6_000)));
+
+  try {
+    const { stdout } = await execFileAsync(
+      ghBin,
+      ["pr", "view", "--json", "number,url,state,title,isDraft,statusCheckRollup"],
+      {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+        env: buildSanitizedGitEnv({ GH_PROMPT_DISABLED: "1" }),
+      },
+    );
+
+    const parsed = JSON.parse(stdout) as {
+      number?: unknown;
+      url?: unknown;
+      state?: unknown;
+      title?: unknown;
+      isDraft?: unknown;
+      statusCheckRollup?: unknown;
+    };
+
+    const prNumber = typeof parsed.number === "number" && Number.isInteger(parsed.number) && parsed.number > 0
+      ? parsed.number
+      : undefined;
+    const prUrl = typeof parsed.url === "string" && /^https?:\/\//i.test(parsed.url.trim())
+      ? parsed.url.trim()
+      : undefined;
+    const rawState = typeof parsed.state === "string" ? parsed.state.toUpperCase() : "";
+    const prState: "OPEN" | "CLOSED" | "MERGED" | undefined =
+      rawState === "OPEN" || rawState === "CLOSED" || rawState === "MERGED" ? rawState : undefined;
+
+    if (!prNumber || !prUrl) {
+      return { available: false, reason: "no_pr_for_branch" };
+    }
+
+    return {
+      available: true,
+      number: prNumber,
+      url: prUrl,
+      ...(prState ? { state: prState } : {}),
+      ...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
+      ...(typeof parsed.isDraft === "boolean" ? { isDraft: parsed.isDraft } : {}),
+      checks: summarizePrChecks(parsed.statusCheckRollup),
+    };
+  } catch (err) {
+    const rec = err as { code?: unknown; killed?: unknown; stderr?: unknown; message?: unknown };
+    if (rec?.code === "ENOENT") {
+      return { available: false, reason: "gh_not_installed" };
+    }
+    if (rec?.killed || rec?.code === "ETIMEDOUT") {
+      return { available: false, reason: "timeout" };
+    }
+    const stderrText =
+      (typeof rec?.stderr === "string" ? rec.stderr : "") ||
+      (typeof rec?.message === "string" ? rec.message : "");
+    if (/not logged into|gh auth login|authentication/i.test(stderrText)) {
+      return { available: false, reason: "gh_not_authenticated" };
+    }
+    if (/no pull requests found|could not resolve to a pullrequest/i.test(stderrText)) {
+      return { available: false, reason: "no_pr_for_branch" };
+    }
+    return { available: false, reason: "unavailable" };
+  }
 }
 
 const DISCOVER_SKIP_DIRS = new Set([

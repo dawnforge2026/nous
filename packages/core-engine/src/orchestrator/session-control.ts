@@ -589,14 +589,14 @@ export class SessionControlService {
         this.ctx.coreDb.db
           .prepare(
             `UPDATE jobs SET state = 'cancelled', error_text = ?, finished_at = ?
-             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled')`,
+             WHERE session_id = ? AND state IN ('queued', 'running', 'waiting_approval', 'stalled', 'checkpointing')`,
           )
           .run(reason, now, s.id);
 
         this.ctx.coreDb.db
           .prepare(
             `UPDATE outbox_effects SET status = 'retired', last_error = ?, updated_at = ?
-             WHERE session_id = ? AND effect_type = 'node.run_turn' AND status IN ('pending', 'inflight')`,
+             WHERE session_id = ? AND effect_type IN ('node.run_turn', 'git.checkpoint') AND status IN ('pending', 'inflight')`,
           )
           .run(reason, now, s.id);
 

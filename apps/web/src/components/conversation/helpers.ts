@@ -154,6 +154,10 @@ export interface ConversationStageProps {
   onOpenBrowserTakeover?: (params: BrowserTakeoverRouteParams) => void;
   onRefresh: () => void;
   onOpenInspector: (tab: InspectorTab, ctx?: InspectorOpenContext) => void;
+  /** Optional smart toggle handler for RightInspector (restores smart/saved tab instead of forcing info). */
+  onToggleInspector?: () => void;
+  /** True when rendered inside the secondary Split View pane (ensures unique DOM IDs). */
+  isSecondaryPane?: boolean;
   onCreateNewSessionForBot: (botId: string) => void;
 }
 
@@ -210,12 +214,14 @@ export function evaluateLiveRolloverEvent(params: {
 export function shouldReloadConversationEvents(opts: {
   targetChanged: boolean;
   eventTickChanged: boolean;
+  sessionEventTickChanged?: boolean;
   reconnectTickChanged: boolean;
   activeStreamSessionId: string;
   lastEventSessionId?: string | null;
 }): boolean {
   if (opts.targetChanged) return true;
   if (opts.reconnectTickChanged) return true;
+  if (opts.sessionEventTickChanged) return true;
   if (!opts.eventTickChanged) return false;
   if (opts.lastEventSessionId !== undefined) {
     return opts.lastEventSessionId === opts.activeStreamSessionId;

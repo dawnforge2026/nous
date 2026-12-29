@@ -19,6 +19,7 @@ import {
   PtyStatusSnapshotParamsSchema,
   RpcFrameSchema,
   SessionEventPushSchema,
+  SessionNativeMetaPushSchema,
   type ApprovalRequest,
   type ApprovalRulesConfig,
   type BrowserStreamEventRpc,
@@ -27,6 +28,7 @@ import {
   type CanonicalTurnEvent,
   type NodeCapabilities,
   type SessionEventPush,
+  type SessionNativeMetaPush,
   type WirePriority,
 } from "@nous/protocol";
 import {
@@ -63,6 +65,7 @@ export class NodeNotConnectedError extends Error implements OutboxRetryableError
 
 export const NODE_WS_STREAM_BACKPRESSURE_BYTES = 256 * 1024; // 256 KiB
 export const NODE_WS_DRAIN_POLL_MS = 16;
+export const NODE_WS_AUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 export interface ConnectedNode {
   nodeId: string;
@@ -175,6 +178,8 @@ export interface NodeWsBridgeCallbacks {
     worktreePath?: string;
     nodeSeq?: number;
   }) => { accepted: boolean; reason?: string };
+  onSessionNativeMeta?: (nodeId: string, push: SessionNativeMetaPush) => void;
+  onNodeDisconnected?: (nodeId: string, reason: string) => void;
   sanitizeApprovalRequestForPersistence: (req: ApprovalRequest) => ApprovalRequest;
   reconcileNodeBrowserLeases: (nodeId: string, activeBrowserLeases: BrowserTabLease[]) => void;
   onBrowserStreamFrame: (nodeId: string, frame: BrowserStreamFrame) => void;
@@ -504,14 +509,35 @@ export class NodeWsBridge implements NodeTransportBridge {
     let authedNodeId: string | null = null;
     const upgradeBearer = extractBearerToken(upgradeAuthHeader);
 
-    ws.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        priority: "control",
-        method: "node.challenge",
-        params: { nonce },
-      }),
-    );
+    const authTimer = setTimeout(() => {
+      if (!authedNodeId) {
+        try {
+          ws.close(4008, "Auth handshake timeout");
+        } catch {
+          // ignore
+        }
+      }
+    }, NODE_WS_AUTH_HANDSHAKE_TIMEOUT_MS);
+    authTimer.unref?.();
+
+    try {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          priority: "control",
+          method: "node.challenge",
+          params: { nonce },
+        }),
+      );
+    } catch {
+      clearTimeout(authTimer);
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+      return;
+    }
 
     ws.on("pong", () => {
       if (!authedNodeId) return;
@@ -614,6 +640,7 @@ export class NodeWsBridge implements NodeTransportBridge {
         }
 
         authedNodeId = reg.data.nodeId;
+        clearTimeout(authTimer);
         const registeredNode = this.opts.orchestrator.upsertNode({
           id: reg.data.nodeId,
           name: reg.data.name,
@@ -797,6 +824,13 @@ export class NodeWsBridge implements NodeTransportBridge {
           }
           break;
         }
+        case "session.native_meta": {
+          const parsed = SessionNativeMetaPushSchema.safeParse(frame.params);
+          if (parsed.success) {
+            this.opts.callbacks.onSessionNativeMeta?.(authedNodeId, parsed.data);
+          }
+          break;
+        }
         case "policy.approval_request": {
           const req = ApprovalRequestSchema.safeParse(frame.params);
           if (req.success) {
@@ -891,6 +925,7 @@ export class NodeWsBridge implements NodeTransportBridge {
     });
 
     ws.on("close", () => {
+      clearTimeout(authTimer);
       const current = authedNodeId ? this.nodes.get(authedNodeId) : undefined;
       if (authedNodeId && current?.ws === ws) {
         if (current.drainTimer) {
@@ -902,6 +937,7 @@ export class NodeWsBridge implements NodeTransportBridge {
         this.opts.callbacks.broadcastNodeStatus(authedNodeId, "offline");
         this.rejectPendingRpcsForNode(authedNodeId, `Node ${authedNodeId} disconnected`);
         this.opts.callbacks.closeBrowserViewersForNode(authedNodeId, "node_disconnected");
+        this.opts.callbacks.onNodeDisconnected?.(authedNodeId, "node_disconnected");
       }
     });
   }
@@ -927,6 +963,7 @@ export class NodeWsBridge implements NodeTransportBridge {
     this.opts.callbacks.broadcastNodeStatus(nodeId, "offline");
     this.rejectPendingRpcsForNode(nodeId, reason);
     this.opts.callbacks.closeBrowserViewersForNode(nodeId, "node_disconnected");
+    this.opts.callbacks.onNodeDisconnected?.(nodeId, reason);
     try {
       conn.ws.terminate();
     } catch {
@@ -965,7 +1002,12 @@ export class NodeWsBridge implements NodeTransportBridge {
         // Control frames ALWAYS bypass backpressure and flush immediately
         const controlNext = conn.controlQueue.shift();
         if (controlNext !== undefined) {
-          conn.ws.send(controlNext);
+          try {
+            conn.ws.send(controlNext);
+          } catch {
+            this.evictDeadNode(conn.nodeId, conn, `Node ${conn.nodeId} send failed`);
+            break;
+          }
           continue;
         }
         if (conn.normalQueue.length === 0 && conn.streamQueue.length === 0) {
@@ -977,7 +1019,12 @@ export class NodeWsBridge implements NodeTransportBridge {
         }
         const next = conn.normalQueue.shift() ?? conn.streamQueue.shift();
         if (next === undefined) break;
-        conn.ws.send(next);
+        try {
+          conn.ws.send(next);
+        } catch {
+          this.evictDeadNode(conn.nodeId, conn, `Node ${conn.nodeId} send failed`);
+          break;
+        }
       }
     } finally {
       conn.flushing = false;

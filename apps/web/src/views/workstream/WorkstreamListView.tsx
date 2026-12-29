@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  Workflow,
   X,
 } from "lucide-react";
 import {
@@ -29,6 +30,7 @@ import {
   workstreamPhaseBadgeClass,
   type WorkstreamListFilterStatus,
 } from "./helpers.js";
+import { WorkflowRecipesPanel } from "../../components/WorkflowRecipesPanel.js";
 
 /**
  * Strips leading Markdown heading lines (`# Title`, `## Subtitle`) from brief preview excerpts
@@ -76,13 +78,17 @@ export function stripLeadingDuplicateHeading(md: string, title: string): string 
 }
 
 export interface WorkstreamListViewProps {
+  hubUrl?: string;
   workstreams: WorkstreamSummary[];
   sessions?: SessionSummary[];
   bots: BotSummary[];
   pendingApprovals?: PendingApprovalRecord[];
+  eventTick?: number;
+  workstreamEventTick?: number;
   topBarLeftInset?: number;
   isMacOverlay?: boolean;
   onOpenWorkstream: (workstreamId: string) => void;
+  onOpenSession?: (sessionId: string) => void;
   onCreateWorkstream?: () => void;
   onNavigateNeedsYou?: () => void;
   onRefresh?: () => void;
@@ -94,19 +100,24 @@ export interface WorkstreamListViewProps {
  * logical session metrics, and pending L2 approval jump badges.
  */
 export const WorkstreamListView = memo(function WorkstreamListView({
+  hubUrl,
   workstreams,
   sessions,
   bots,
   pendingApprovals,
+  eventTick,
+  workstreamEventTick,
   topBarLeftInset = 0,
   isMacOverlay = false,
   onOpenWorkstream,
+  onOpenSession,
   onCreateWorkstream,
   onNavigateNeedsYou,
   onRefresh,
 }: WorkstreamListViewProps) {
   const [statusFilter, setStatusFilter] = useState<WorkstreamListFilterStatus>("active");
   const [searchQuery, setSearchQuery] = useState("");
+  const [showRecipes, setShowRecipes] = useState(false);
 
   const dragProps = macDragRegionProps(Boolean(isMacOverlay));
   const botById = useMemo(() => new Map(bots.map((b) => [b.id, b])), [bots]);
@@ -205,6 +216,19 @@ export const WorkstreamListView = memo(function WorkstreamListView({
         </div>
 
         <div className="nous-topbar-actions">
+          {hubUrl && (
+            <button
+              type="button"
+              data-testid="workstream-list-recipes-btn"
+              className={`ui-btn ui-btn-sm ${showRecipes ? "ui-btn-primary" : ""}`}
+              onClick={() => setShowRecipes((v) => !v)}
+              title="自动化配方 (Recipes)"
+              aria-label="自动化配方 (Recipes)"
+            >
+              <Workflow size={13} />
+              <span className="nous-topbar-btn-label">自动化配方 (Recipes)</span>
+            </button>
+          )}
           {onRefresh && (
             <button
               type="button"
@@ -261,6 +285,20 @@ export const WorkstreamListView = memo(function WorkstreamListView({
 
       {/* Body */}
       <div style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "18px 20px 28px" }}>
+        {showRecipes && hubUrl ? (
+          <WorkflowRecipesPanel
+            hubUrl={hubUrl}
+            bots={bots}
+            eventTick={eventTick}
+            workstreamEventTick={workstreamEventTick}
+            onOpenSession={onOpenSession}
+            onOpenWorkstream={(wid) => {
+              setShowRecipes(false);
+              onOpenWorkstream(wid);
+            }}
+            onRefreshWorkstreams={onRefresh}
+          />
+        ) : (
         <div className="v2-ws-list-container" data-testid="workstream-list-container">
           {/* Filter Segmented Control + Search Bar */}
           <div
@@ -444,15 +482,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                 return (
                   <div
                     key={ws.id}
-                    role="button"
-                    tabIndex={0}
                     onClick={() => onOpenWorkstream(ws.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onOpenWorkstream(ws.id);
-                      }
-                    }}
                     style={{
                       border: `1px solid ${metrics.pendingApprovalCount > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
                       borderRadius: "var(--radius-md, 10px)",
@@ -469,7 +499,28 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                   >
                     {/* Title + Status/Phase + Pending Approval */}
                     <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenWorkstream(ws.id);
+                        }}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          margin: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
+                          flex: 1,
+                          cursor: "pointer",
+                          textAlign: "left",
+                          color: "inherit",
+                          fontFamily: "inherit",
+                        }}
+                      >
                         {isArchived ? (
                           <Archive size={14} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                         ) : (
@@ -488,7 +539,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                         >
                           {ws.title}
                         </strong>
-                      </div>
+                      </button>
                       <span
                         className={`ui-badge ${isArchived ? "" : workstreamPhaseBadgeClass(phase)}`}
                         style={{ flexShrink: 0 }}
@@ -620,6 +671,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

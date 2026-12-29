@@ -330,12 +330,14 @@ public actor SmartRouter {
 
         guard currentStatus.badge == .e2eeRelay || currentStatus.badge == .offline else { return }
         let directUrls = hub.directUrls.compactMap { URL(string: $0) }
-        guard !directUrls.isEmpty else { return }
+        let canProbeRelay = (currentStatus.badge == .offline) && isRelayPermitted && hub.effectiveRelay != nil && identity != nil
+        guard !directUrls.isEmpty || canProbeRelay else { return }
 
         isTransitionProbing = true
         defer { isTransitionProbing = false }
 
-        if let (direct, rtt) = try? await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler) {
+        if !directUrls.isEmpty,
+           let (direct, rtt) = try? await probeFirstDirect(urls: directUrls, revokedHandler: revokedHandler) {
             guard hasStartedResolving,
                   inFlightResolveTask == nil,
                   (currentStatus.badge == .e2eeRelay || currentStatus.badge == .offline) else {
@@ -343,6 +345,35 @@ public actor SmartRouter {
                 return
             }
             await setActiveTransport(direct, rttMs: rtt, notifyHotSwitch: true)
+            return
+        }
+
+        // When currently offline and Direct is unreachable (or directUrls is empty, e.g. cellular recovery away from LAN),
+        // also probe E2EE Relay when permitted by network boundary & paired identity.
+        if currentStatus.badge == .offline,
+           isRelayPermitted,
+           let relayInfo = hub.effectiveRelay,
+           let identity {
+            do {
+                let relay = try relayFactory(relayInfo, identity, hub.allowLocalInsecureRelayWs, revokedHandler)
+                do {
+                    let rtt = try await relay.ping(timeoutSeconds: 8)
+                    guard hasStartedResolving,
+                          inFlightResolveTask == nil,
+                          currentStatus.badge == .offline else {
+                        await relay.close()
+                        return
+                    }
+                    await setActiveTransport(relay, rttMs: rtt, notifyHotSwitch: true)
+                } catch let err as HubTransportError where err.triggersSelfDestruct {
+                    await relay.close()
+                    await handleRevocation(reason: err.localizedDescription)
+                } catch {
+                    await relay.close()
+                }
+            } catch {
+                // Relay unavailable; stay offline until next retry or network change
+            }
         }
     }
 

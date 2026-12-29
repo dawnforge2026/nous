@@ -584,4 +584,207 @@ describe("@nous/channel-sdk", () => {
       "Takeover tk_43 cancel",
     ]);
   });
+
+  it("enforces splitMarkdownLossless fence boundary invariants across fuzz limits (<= limit bytes, balanced fences, zero empty code blocks)", () => {
+    const emptyCodeBlockRe = /(?:^|\n)(`{3,}|~{3,})[^\n]*\n\1(?:\n|$)/;
+    const samples = [
+      // Exact opening fence right at boundary + body line
+      `${"a".repeat(60)}\n\`\`\`ts\nconst x = 1;\nconst y = 2;\n\`\`\`\nend`,
+      // Exact closing fence right at boundary (would previously flush empty ```ts\n``` chunk)
+      `\`\`\`ts\n${"x".repeat(52)}\n\`\`\`\ntrailing`,
+      // Indented closing fence + tilde fences + multi-byte CJK
+      `前面说明文字\n~~~python\ndef greet():\n    print("你好世界，测试边界切分")\n    return 42\n~~~\n后续总结\n\`\`\`json\n{"key": "value-1234567890", "other": "中文内容"}\n\`\`\``,
+      // Single very long line inside a fenced code block
+      `Intro\n\`\`\`bash\n${"echo_very_long_segment_".repeat(12)}\n\`\`\`\nDone`,
+    ];
+
+    for (const sample of samples) {
+      for (const limit of [64, 65, 66, 67, 68, 70, 72, 75, 80, 96, 120]) {
+        const chunks = splitMarkdownLossless(sample, limit);
+        expect(chunks.length).toBeGreaterThanOrEqual(1);
+        for (const chunk of chunks) {
+          expect(
+            Buffer.byteLength(chunk, "utf-8"),
+            `chunk exceeded limit=${limit}: ${JSON.stringify(chunk)}`,
+          ).toBeLessThanOrEqual(limit);
+          expect(
+            emptyCodeBlockRe.test(chunk),
+            `spurious empty code block at limit=${limit}: ${JSON.stringify(chunk)}`,
+          ).toBe(false);
+          const backtickFences = (chunk.match(/^`{3,}/gm) ?? []).length;
+          const tildeFences = (chunk.match(/^~{3,}/gm) ?? []).length;
+          expect(backtickFences % 2).toBe(0);
+          expect(tildeFences % 2).toBe(0);
+        }
+      }
+    }
+  });
+
+  it("parses @botname suffix on /approve, /reject, /draft, /cancel, isolates non-owner L0 sessions, and releases idempotency with user feedback on SESSION_BUSY/budget errors", async () => {
+    const seenIds = new Set<string>();
+    const resolvedKeys: Array<{ externalKey: string; conversationKey: string; threadKey?: string }> = [];
+    const approvals: Array<{ approvalId: string; decision: string }> = [];
+    const drafts: Array<{ draftId: string; approve: boolean }> = [];
+    const cancelled: string[] = [];
+    let submitBehavior: "ok" | "busy" | "budget" = "ok";
+    let submitCount = 0;
+
+    const adapter = new InMemoryAdapter("mock", {
+      streamingEdit: true,
+      richCards: true,
+      interactiveButtons: true,
+      threads: true,
+      attachments: true,
+      recall: true,
+      maxMessageBytes: 4000,
+    });
+
+    const sessionsByKey = new Map<string, string>();
+    const gateway = new ChannelGateway(
+      {
+        claimIdempotency: (ch, key) => {
+          const k = `${ch}:${key}`;
+          if (seenIds.has(k)) return true;
+          seenIds.add(k);
+          return false;
+        },
+        releaseIdempotency: (ch, key) => {
+          seenIds.delete(`${ch}:${key}`);
+        },
+        resolveOrCreateSession: async ({ externalKey, conversationKey, threadKey }) => {
+          resolvedKeys.push({ externalKey, conversationKey, threadKey });
+          let sid = sessionsByKey.get(externalKey);
+          if (!sid) {
+            sid = `sess_${sessionsByKey.size + 1}`;
+            sessionsByKey.set(externalKey, sid);
+          }
+          return { sessionId: sid, cwd: "/tmp" };
+        },
+        submitTurn: async () => {
+          submitCount += 1;
+          if (submitBehavior === "busy") {
+            const err = new Error("Session already has an active run") as Error & { code: string };
+            err.code = "SESSION_BUSY";
+            throw err;
+          }
+          if (submitBehavior === "budget") {
+            const err = new Error("Daily budget exceeded") as Error & { code: string };
+            err.code = "BUDGET_EXCEEDED";
+            throw err;
+          }
+        },
+        resolveApproval: async ({ approvalId, decision }) => {
+          approvals.push({ approvalId, decision });
+        },
+        reviewSkillDraft: async ({ draftId, approve }) => {
+          drafts.push({ draftId, approve });
+          return { status: approve ? "applied" : "rejected", commitOid: "deadbeef" };
+        },
+        cancelSession: async (sessionId) => {
+          cancelled.push(sessionId);
+        },
+      },
+      { nonOwnerMode: "read_only_l0" },
+    );
+    gateway.register(adapter);
+
+    const baseEnv = {
+      channelId: "mock",
+      conversationKey: "grp-shared",
+      threadKey: "topic-1",
+      attachments: [],
+      timestamp: Date.now(),
+    };
+
+    // 1. Non-owner L0 group message uses isolated guest binding key (never shares owner session)
+    const ownerTurn = await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "m-owner-1",
+      sender: { id: "u-owner", name: "Owner", isOwner: true },
+      text: "Owner secret context",
+    });
+    const guestTurn = await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "m-guest-1",
+      sender: { id: "u-guest-42", name: "Guest", isOwner: false },
+      text: "Guest question in same group",
+    });
+    expect(ownerTurn.sessionId).not.toBe(guestTurn.sessionId);
+    expect(resolvedKeys[0]?.externalKey).toBe("grp-shared::topic-1");
+    expect(resolvedKeys[1]?.externalKey).toBe("grp-shared::topic-1::guest:u-guest-42");
+    expect(resolvedKeys[1]?.conversationKey).toBe("grp-shared");
+    expect(resolvedKeys[1]?.threadKey).toBe("topic-1");
+
+    // 2. @botname suffix on /approve, /reject, /draft, /cancel
+    await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "cmd-1",
+      sender: { id: "u-owner", name: "Owner", isOwner: true },
+      text: "/approve@nous_bot appr-10 allow_session",
+    });
+    await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "cmd-2",
+      sender: { id: "u-owner", name: "Owner", isOwner: true },
+      text: "/reject@nous_bot appr-11",
+    });
+    await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "cmd-3",
+      sender: { id: "u-owner", name: "Owner", isOwner: true },
+      text: "/draft@nous_bot approve draft-7",
+    });
+    await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "cmd-4",
+      sender: { id: "u-owner", name: "Owner", isOwner: true },
+      text: "/cancel@nous_bot",
+    });
+    expect(approvals).toEqual([
+      { approvalId: "appr-10", decision: "allow_session" },
+      { approvalId: "appr-11", decision: "reject" },
+    ]);
+    expect(drafts).toEqual([{ draftId: "draft-7", approve: true }]);
+    expect(cancelled).toEqual([ownerTurn.sessionId!]);
+
+    // 3. SESSION_BUSY releases idempotency key + sends user feedback, allowing retry with same key
+    adapter.sent.length = 0;
+    submitBehavior = "busy";
+    await expect(
+      gateway.handleInbound({
+        ...baseEnv,
+        idempotencyKey: "retry-key-1",
+        sender: { id: "u-owner", name: "Owner", isOwner: true },
+        text: "Run while busy",
+      }),
+    ).rejects.toThrow(/active run/i);
+    expect(adapter.sent.at(-1)?.markdown).toMatch(/currently busy/i);
+    expect(seenIds.has("mock:retry-key-1")).toBe(false);
+
+    // Retry with the exact same idempotencyKey now succeeds!
+    submitBehavior = "ok";
+    const retried = await gateway.handleInbound({
+      ...baseEnv,
+      idempotencyKey: "retry-key-1",
+      sender: { id: "u-owner", name: "Owner", isOwner: true },
+      text: "Run while busy",
+    });
+    expect(retried.status).toBe("turn_submitted");
+    expect(seenIds.has("mock:retry-key-1")).toBe(true);
+
+    // 4. BUDGET_EXCEEDED releases idempotency + sends clear budget feedback
+    adapter.sent.length = 0;
+    submitBehavior = "budget";
+    await expect(
+      gateway.handleInbound({
+        ...baseEnv,
+        idempotencyKey: "budget-key-1",
+        sender: { id: "u-owner", name: "Owner", isOwner: true },
+        text: "Run over budget",
+      }),
+    ).rejects.toThrow(/budget/i);
+    expect(adapter.sent.at(-1)?.markdown).toMatch(/budget limit/i);
+    expect(seenIds.has("mock:budget-key-1")).toBe(false);
+    expect(submitCount).toBeGreaterThanOrEqual(5);
+  });
 });

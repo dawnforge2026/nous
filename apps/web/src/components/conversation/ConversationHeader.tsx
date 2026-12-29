@@ -3,6 +3,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import type { ConversationTurn } from "../../lib/chat-stream.js";
 import { ConversationOutlinePopover } from "./ConversationOutlinePopover.js";
+import { ConversationHeaderGitPill } from "./ConversationHeaderGitPill.js";
 import {
   ArrowLeft,
   BookOpen,
@@ -20,6 +21,7 @@ import {
   Layers,
   MessagesSquare,
   MoreHorizontal,
+  Package,
   PanelRight,
   Pencil,
   Plus,
@@ -67,6 +69,7 @@ export interface RolloverChainInfo {
 }
 
 export interface ConversationHeaderProps {
+  hubUrl?: string;
   session: SessionSummary;
   bot: BotSummary | null;
   node: NodeSummary | null;
@@ -139,9 +142,15 @@ export interface ConversationHeaderProps {
   raceContext?: RaceSessionContext | null;
   /** When true, render a compact single-row race lane header instead of full 48px duplicate header. */
   compactRacePane?: boolean;
+  /** Native `/compact` controls forwarded to ContextWaterLevelPopover. */
+  supportsCompact?: boolean;
+  compacting?: boolean;
+  isRunning?: boolean;
+  onTriggerCompact?: () => void | Promise<void>;
 }
 
 export function ConversationHeader({
+  hubUrl,
   session,
   bot,
   node,
@@ -209,6 +218,10 @@ export function ConversationHeader({
   onExportSession,
   raceContext = null,
   compactRacePane = false,
+  supportsCompact = false,
+  compacting = false,
+  isRunning = false,
+  onTriggerCompact,
 }: ConversationHeaderProps) {
   const dragProps = useMemo(() => macDragRegionProps(Boolean(isMacOverlay)), [isMacOverlay]);
   const derivedState = useMemo(() => resolveEffectiveDerivedState(session), [session]);
@@ -699,26 +712,19 @@ export function ConversationHeader({
                 </span>
               </span>
 
-              {!blindHidden && session.branchName && (
+              {!blindHidden && (session.worktreePath || project?.repoPath || session.branchName) && (
                 <>
                   <span style={{ flexShrink: 0, opacity: 0.6 }}>·</span>
-                  <span
-                    className="mono"
-                    title={session.branchName}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 3,
-                      minWidth: 0,
-                      overflow: "hidden",
-                      flexShrink: 2,
-                    }}
-                  >
-                    <GitBranch size={10} style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {session.branchName}
-                    </span>
-                  </span>
+                  <ConversationHeaderGitPill
+                    hubUrl={hubUrl}
+                    nodeId={session.nodeId}
+                    nodeOnline={node ? node.status === "online" : undefined}
+                    worktreePath={session.worktreePath ?? project?.repoPath ?? null}
+                    fallbackBranchName={session.branchName}
+                    sessionId={session.id}
+                    turnCount={session.turnCount}
+                    onOpenDiff={() => onOpenInspector("diff")}
+                  />
                 </>
               )}
 
@@ -848,6 +854,10 @@ export function ConversationHeader({
             effectiveRolloverCount={effectiveRolloverCount}
             rolloverBadgeLabel={rolloverBadgeLabel}
             onOpenSession={onOpenSession}
+            supportsCompact={supportsCompact}
+            compacting={compacting}
+            isRunning={isRunning}
+            onTriggerCompact={onTriggerCompact}
           />
 
           {/* 1b. Quick Side Chat (旁聊) Toggle Button */}
@@ -861,11 +871,15 @@ export function ConversationHeader({
               onClick={() => {
                 const evt = new CustomEvent("nous:open-inspector-tab", {
                   cancelable: true,
-                  detail: { tab: "sidechat", toggle: true },
+                  detail: {
+                    tab: "sidechat",
+                    toggle: true,
+                    ctx: { sessionId: activeStreamSessionId },
+                  },
                 });
                 window.dispatchEvent(evt);
                 if (!evt.defaultPrevented) {
-                  onOpenInspector("sidechat");
+                  onOpenInspector("sidechat", { sessionId: activeStreamSessionId });
                 }
               }}
               style={{
@@ -1010,6 +1024,15 @@ export function ConversationHeader({
 
                 <DropdownMenu.Item
                   className="radix-menu-item nous-touch-target"
+                  onSelect={() => onOpenInspector("deliverables")}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <Package size={13} /> 会话产物画布
+                  </span>
+                </DropdownMenu.Item>
+
+                <DropdownMenu.Item
+                  className="radix-menu-item nous-touch-target"
                   onSelect={() => onOpenInspector("schedule")}
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
@@ -1049,6 +1072,15 @@ export function ConversationHeader({
                       >
                         <Download size={11} /> 导出会话（脱敏）
                       </div>
+                      <DropdownMenu.Item
+                        data-testid="export-html-report-btn"
+                        className="radix-menu-item nous-touch-target"
+                        onSelect={() => void onExportSession("html_report")}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                          <FileText size={12} /> 交互式 HTML 报告 (.html)
+                        </span>
+                      </DropdownMenu.Item>
                       <DropdownMenu.Item
                         data-testid="session-export-markdown"
                         className="radix-menu-item nous-touch-target"

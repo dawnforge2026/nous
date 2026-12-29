@@ -7,6 +7,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { generateIdentityKeyPair, signDevicePairing } from "@nous/cloud-relay";
 import {
+  APNS_CATEGORY_APPROVAL_HARD_L2,
+  APNS_CATEGORY_APPROVAL_SOFT_L2,
+  APNS_CATEGORY_DECISION_PROMPT,
+  resolveApnsInteractiveCategory,
+} from "./services/apns-provider.js";
+import {
   APNS_JWT_CACHE_TTL_MS,
   createApnsJwt,
   HubServer,
@@ -61,6 +67,9 @@ interface CapturedApnsRequest {
       sessionId: string;
       kind: string;
       entityId?: string;
+      approvalId?: string;
+      decisionId?: string;
+      riskTier?: string;
       workstreamId?: string;
       botName?: string;
     };
@@ -330,6 +339,7 @@ describe("Native HTTP/2 APNs Provider, Quiet Hours (DND), Rich Push & Token Rota
       badge: 3,
       "interruption-level": "time-sensitive",
       "thread-id": "sess_1",
+      category: APNS_CATEGORY_APPROVAL_HARD_L2,
     });
     expect(captured.body.nous).toEqual({
       deepLink: "nous://open?hub=home&session=sess_1&kind=approval_req&entityId=appr_1&workstreamId=ws_1",
@@ -337,6 +347,8 @@ describe("Native HTTP/2 APNs Provider, Quiet Hours (DND), Rich Push & Token Rota
       sessionId: "sess_1",
       kind: "approval_req",
       entityId: "appr_1",
+      approvalId: "appr_1",
+      riskTier: "hard_l2",
       workstreamId: "ws_1",
       botName: "Coder",
     });
@@ -950,6 +962,194 @@ describe("Native HTTP/2 APNs Provider, Quiet Hours (DND), Rich Push & Token Rota
       deviceKeyHint: "****1234",
       quietHours: { enabled: true, startHour: 22 },
       mutedSessionIds: ["sess_muted_preserve"],
+    });
+  });
+
+  it("assigns explicit interactive aps.category for soft_l2, hard_l2, missing/unknown riskTier fail-safe, and decision_requested", async () => {
+    const { privateKeyPem } = generateEcP256PemPair();
+    const deviceTokenHex = "0123456789abcdef".repeat(4);
+
+    const mockServer = await startMockApnsServer();
+    cleanupCallbacks.push(() => mockServer.close());
+
+    const provider = new NodeHttp2ApnsProvider({
+      teamId: "TEAM123456",
+      keyId: "KEY9876543",
+      privateKeyPem,
+      bundleId: "dev.nous.mobile",
+      baseUrlOverride: mockServer.baseUrl,
+    });
+    cleanupCallbacks.push(() => provider.close());
+
+    // 1. Soft L2 approval (explicit riskTier: "soft_l2") -> NOUS_APPROVAL_SOFT_L2
+    const softRes = await provider.send({
+      deviceToken: deviceTokenHex,
+      title: "Approval Needed · Coder",
+      body: "Run local unit tests",
+      deepLinkUrl: "nous://open?hub=home&session=sess_soft&kind=approval_req&entityId=appr_soft_1",
+      interruptionLevel: "active",
+      category: "approval_req",
+      payload: {
+        kind: "approval_req",
+        hubId: "home",
+        sessionId: "sess_soft",
+        title: "Approval Needed · Coder",
+        body: "Run local unit tests",
+        urgent: true,
+        riskTier: "soft_l2",
+        entityId: "appr_soft_1",
+        timestamp: Date.now(),
+      },
+    });
+    expect(softRes.ok).toBe(true);
+    expect(mockServer.requests[0]!.body.aps.category).toBe(APNS_CATEGORY_APPROVAL_SOFT_L2);
+    expect(mockServer.requests[0]!.body.nous).toMatchObject({
+      approvalId: "appr_soft_1",
+      sessionId: "sess_soft",
+      riskTier: "soft_l2",
+    });
+
+    // 2. Soft L2 approval coming from MobilePushService (isHardL2: false, no riskTier) -> NOUS_APPROVAL_SOFT_L2
+    const softFlagRes = await provider.send({
+      deviceToken: deviceTokenHex,
+      title: "Approval Needed · Coder",
+      body: "Edit local file",
+      deepLinkUrl: "nous://open?hub=home&session=sess_soft2&kind=approval_req&entityId=appr_soft_2",
+      interruptionLevel: "active",
+      category: "approval_req",
+      payload: {
+        kind: "approval_req",
+        hubId: "home",
+        sessionId: "sess_soft2",
+        title: "Approval Needed · Coder",
+        body: "Edit local file",
+        urgent: true,
+        isHardL2: false,
+        entityId: "appr_soft_2",
+        timestamp: Date.now(),
+      },
+    });
+    expect(softFlagRes.ok).toBe(true);
+    expect(mockServer.requests[1]!.body.aps.category).toBe(APNS_CATEGORY_APPROVAL_SOFT_L2);
+    expect(mockServer.requests[1]!.body.nous).toMatchObject({
+      approvalId: "appr_soft_2",
+      sessionId: "sess_soft2",
+      riskTier: "soft_l2",
+    });
+
+    // 3. Hard L2 approval -> NOUS_APPROVAL_HARD_L2
+    const hardRes = await provider.send({
+      deviceToken: deviceTokenHex,
+      title: "Approval Needed · Coder",
+      body: "Force push main",
+      deepLinkUrl: "nous://open?hub=home&session=sess_hard&kind=approval_req&entityId=appr_hard_1",
+      interruptionLevel: "time-sensitive",
+      category: "approval_req",
+      payload: {
+        kind: "approval_req",
+        hubId: "home",
+        sessionId: "sess_hard",
+        title: "Approval Needed · Coder",
+        body: "Force push main",
+        urgent: true,
+        riskTier: "hard_l2",
+        isHardL2: true,
+        entityId: "appr_hard_1",
+        timestamp: Date.now(),
+      },
+    });
+    expect(hardRes.ok).toBe(true);
+    expect(mockServer.requests[2]!.body.aps.category).toBe(APNS_CATEGORY_APPROVAL_HARD_L2);
+    expect(mockServer.requests[2]!.body.aps["interruption-level"]).toBe("time-sensitive");
+    expect(mockServer.requests[2]!.body.nous).toMatchObject({
+      approvalId: "appr_hard_1",
+      sessionId: "sess_hard",
+      riskTier: "hard_l2",
+    });
+
+    // 4. Missing riskTier & isHardL2 on approval_req -> FAIL-SAFE NOUS_APPROVAL_HARD_L2!
+    const missingTierRes = await provider.send({
+      deviceToken: deviceTokenHex,
+      title: "Approval Needed · Coder",
+      body: "Unclassified approval",
+      deepLinkUrl: "nous://open?hub=home&session=sess_unknown&kind=approval_req&entityId=appr_missing_1",
+      interruptionLevel: "active",
+      category: "approval_req",
+      payload: {
+        kind: "approval_req",
+        hubId: "home",
+        sessionId: "sess_unknown",
+        title: "Approval Needed · Coder",
+        body: "Unclassified approval",
+        urgent: true,
+        entityId: "appr_missing_1",
+        timestamp: Date.now(),
+      },
+    });
+    expect(missingTierRes.ok).toBe(true);
+    expect(mockServer.requests[3]!.body.aps.category).toBe(APNS_CATEGORY_APPROVAL_HARD_L2);
+    expect(mockServer.requests[3]!.body.aps["interruption-level"]).toBe("time-sensitive");
+    expect(mockServer.requests[3]!.body.nous.riskTier).toBe("hard_l2");
+
+    // 5. Unknown riskTier or contradictory soft_l2 + isHardL2:true -> FAIL-SAFE NOUS_APPROVAL_HARD_L2!
+    expect(
+      resolveApnsInteractiveCategory("approval_req", {
+        kind: "approval_req",
+        hubId: "home",
+        sessionId: "s1",
+        title: "t",
+        body: "b",
+        urgent: true,
+        riskTier: "weird_tier",
+        timestamp: 1,
+      }),
+    ).toEqual({
+      apsCategory: APNS_CATEGORY_APPROVAL_HARD_L2,
+      isHardL2: true,
+      riskTier: "hard_l2",
+    });
+    expect(
+      resolveApnsInteractiveCategory("approval_req", {
+        kind: "approval_req",
+        hubId: "home",
+        sessionId: "s1",
+        title: "t",
+        body: "b",
+        urgent: true,
+        riskTier: "soft_l2",
+        isHardL2: true,
+        timestamp: 1,
+      }),
+    ).toEqual({
+      apsCategory: APNS_CATEGORY_APPROVAL_HARD_L2,
+      isHardL2: true,
+      riskTier: "hard_l2",
+    });
+
+    // 6. Decision prompt -> NOUS_DECISION_PROMPT with decisionId + sessionId
+    const decisionRes = await provider.send({
+      deviceToken: deviceTokenHex,
+      title: "Deploy Target · Coder",
+      body: "Ship to staging or production?",
+      deepLinkUrl: "nous://open?hub=home&session=sess_dec&kind=decision_requested&entityId=dec_42",
+      interruptionLevel: "active",
+      category: "decision_requested",
+      payload: {
+        kind: "decision_requested",
+        hubId: "home",
+        sessionId: "sess_dec",
+        title: "Deploy Target · Coder",
+        body: "Ship to staging or production?",
+        urgent: true,
+        entityId: "dec_42",
+        timestamp: Date.now(),
+      },
+    });
+    expect(decisionRes.ok).toBe(true);
+    expect(mockServer.requests[4]!.body.aps.category).toBe(APNS_CATEGORY_DECISION_PROMPT);
+    expect(mockServer.requests[4]!.body.nous).toMatchObject({
+      decisionId: "dec_42",
+      sessionId: "sess_dec",
     });
   });
 });

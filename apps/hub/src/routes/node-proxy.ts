@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { parseCookieValue, timingSafeTokenEqual } from "../auth.js";
 import type { HubContext } from "../context.js";
+import { getRequestScheme } from "../utils/http-helpers.js";
 import { NodeNotConnectedError } from "../ws/node-bridge.js";
 
 export const NODE_PROXY_COOKIE_NAME = "nous_node_proxy";
@@ -204,7 +205,7 @@ function mapProxyRpcError(
 
 function applyAllowedCorsHeaders(c: Context, ctx: HubContext, resHeaders: Headers): void {
   const origin = c.req.header("origin");
-  if (origin && ctx.isOriginAllowed(origin, c.req.header("host"))) {
+  if (origin && ctx.isOriginAllowed(origin, c.req.header("host"), getRequestScheme(c))) {
     resHeaders.set("Access-Control-Allow-Origin", origin);
     resHeaders.set("Access-Control-Allow-Credentials", "true");
     const existingVary = resHeaders.get("vary");
@@ -228,7 +229,9 @@ export function registerNodeProxyDataRoutes(app: Hono, ctx: HubContext): void {
   const handleProxyRequest = async (c: Context): Promise<Response> => {
     const origin = c.req.header("origin");
     const allowedOrigin =
-      origin && ctx.isOriginAllowed(origin, c.req.header("host")) ? origin : null;
+      origin && ctx.isOriginAllowed(origin, c.req.header("host"), getRequestScheme(c))
+        ? origin
+        : null;
     if (c.req.method === "OPTIONS") {
       if (origin && !allowedOrigin) {
         return c.json({ error: "CORS_ORIGIN_DENIED" }, 403);

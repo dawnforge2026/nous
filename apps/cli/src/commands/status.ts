@@ -1,5 +1,32 @@
-import { isHardL2Rule } from "@nous/protocol";
-import { printOut, type CliContext } from "../cli-helpers.js";
+import { CliError, printOut, type CliContext } from "../cli-helpers.js";
+
+const HARD_L2_RULE_SET = new Set([
+  "privilege_escalation",
+  "git_push_dangerous",
+  "git_reset_hard",
+  "git_clean_force",
+  "remote_script_pipe_shell",
+  "remote_script_process_sub",
+  "remote_script_eval",
+  "system_destructive_cmd",
+  "chmod_recursive_777",
+  "sql_destructive_ddl",
+  "ifs_obfuscated_high_risk_cmd",
+  "rm_unquoted_expansion",
+  "nous_channel_send",
+  "hub_tool:nous_channel_send",
+]);
+
+function isHardL2RuleLocal(matchedRule: string | undefined | null): boolean {
+  const norm = matchedRule?.trim();
+  if (!norm) return false;
+  if (HARD_L2_RULE_SET.has(norm)) return true;
+  return (
+    norm.startsWith("hub_tool:nous_channel_send:") ||
+    norm.startsWith("hub_hook:") ||
+    norm.startsWith("invariant_guard:")
+  );
+}
 
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
@@ -362,7 +389,7 @@ export function parseWatchIntervalSeconds(raw: unknown): number | null {
 function classifyApprovalTier(approval: RawApprovalPayload): "hard_l2" | "soft_l2" {
   if (approval.riskTier === "hard_l2") return "hard_l2";
   if (approval.riskTier === "soft_l2") return "soft_l2";
-  if (approval.denyAllowSession === true || isHardL2Rule(approval.matchedRule)) {
+  if (approval.denyAllowSession === true || isHardL2RuleLocal(approval.matchedRule)) {
     return "hard_l2";
   }
   return "soft_l2";
@@ -651,6 +678,7 @@ export function buildClusterStatusError(hubUrl: string, err: unknown, now = Date
   const lower = rawMessage.toLowerCase();
 
   const isAuth =
+    (err instanceof CliError && (err.status === 401 || err.status === 403 || err.code === "HUB_UNAUTHORIZED")) ||
     /^http\s+(401|403)\b/i.test(rawMessage.trim()) ||
     lower.includes("unauthorized") ||
     lower.includes("forbidden");
@@ -669,7 +697,9 @@ export function buildClusterStatusError(hubUrl: string, err: unknown, now = Date
     };
   }
 
-  const isHttpError = /^http\s+\d{3}\b/i.test(rawMessage.trim());
+  const isHttpError =
+    (err instanceof CliError && typeof err.status === "number") ||
+    /^http\s+\d{3}\b/i.test(rawMessage.trim());
   if (isHttpError) {
     return {
       ok: false,
@@ -707,8 +737,8 @@ export async function fetchClusterStatus(params: {
   const timeoutMs = params.timeoutMs ?? 8_000;
   try {
     const [healthRaw, bootstrapRaw] = await Promise.all([
-      params.hubApi("/api/v1/health", { signal: AbortSignal.timeout(timeoutMs) }),
-      params.hubApi("/api/v1/bootstrap", { signal: AbortSignal.timeout(timeoutMs) }),
+      params.hubApi("/api/v1/health", { signal: AbortSignal.timeout(timeoutMs) }, { timeoutMs }),
+      params.hubApi("/api/v1/bootstrap", { signal: AbortSignal.timeout(timeoutMs) }, { timeoutMs }),
     ]);
     return buildClusterStatusSummary({
       hubUrl: params.hubUrl,
@@ -1062,17 +1092,18 @@ export async function runStatusWatchLoop(params: {
 }
 
 export function registerStatusCommand(ctx: CliContext): void {
-  const { program, hubApi } = ctx;
+  const { program, hubApi, resolveHubUrl, resolveTimeoutMs } = ctx;
 
   program
     .command("status")
     .description("Live cluster dashboard showing Hub health, execution nodes, active sessions, and Needs You attention")
     .option("--watch [seconds]", "Refresh dashboard continuously (default: 3s, min: 1s)")
     .option("--no-color", "Disable ANSI colors and styling")
-    .option("--json", "Output machine-readable JSON", false)
-    .action(async (opts: { watch?: string | boolean; color?: boolean; json?: boolean }) => {
-      const g = program.opts<{ hub: string; json: boolean }>();
-      const asJson = Boolean(opts.json || g.json);
+    .action(async (opts: { watch?: string | boolean; color?: boolean }) => {
+      const asJson = ctx.json();
+      const hubUrl = resolveHubUrl();
+      const timeoutMs =
+        program.getOptionValueSource("timeoutMs") === "cli" ? resolveTimeoutMs() : 8_000;
       const watchIntervalSec = parseWatchIntervalSeconds(opts.watch);
       const isTTY = Boolean(process.stdout.isTTY);
       const useColor = shouldUseAnsiColor({
@@ -1080,9 +1111,13 @@ export function registerStatusCommand(ctx: CliContext): void {
         isTTY,
       });
 
-      const emit = (result: ClusterStatusResult, clearScreen: boolean) => {
+      const emit = (result: ClusterStatusResult, clearScreen: boolean, ndjson: boolean) => {
         if (asJson) {
-          printOut(result, true);
+          if (ndjson) {
+            console.log(JSON.stringify(result));
+          } else {
+            printOut(result, true);
+          }
           return;
         }
         const rendered = renderClusterStatusDashboard(result, {
@@ -1102,17 +1137,17 @@ export function registerStatusCommand(ctx: CliContext): void {
       if (watchIntervalSec !== null) {
         await runStatusWatchLoop({
           intervalSec: watchIntervalSec,
-          pollOnce: () => fetchClusterStatus({ hubUrl: g.hub, hubApi }),
+          pollOnce: () => fetchClusterStatus({ hubUrl, hubApi, timeoutMs }),
           render: (result) => {
             process.exitCode = result.ok ? 0 : 1;
-            emit(result, !asJson);
+            emit(result, !asJson, true);
           },
         });
         return;
       }
 
-      const result = await fetchClusterStatus({ hubUrl: g.hub, hubApi });
-      emit(result, false);
+      const result = await fetchClusterStatus({ hubUrl, hubApi, timeoutMs });
+      emit(result, false, false);
       if (!result.ok) {
         process.exitCode = 1;
       }

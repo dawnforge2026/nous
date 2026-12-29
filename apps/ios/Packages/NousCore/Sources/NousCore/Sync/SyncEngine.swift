@@ -31,11 +31,15 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidSelfDestruct(hubId: String, reason: String)
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata)
     @MainActor func syncEngineDidReceiveCronUpdated()
+    @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate)
+    @MainActor func syncEngineDidReceiveRaceUpdated()
 }
 
 public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata) {}
     @MainActor func syncEngineDidReceiveCronUpdated() {}
+    @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {}
+    @MainActor func syncEngineDidReceiveRaceUpdated() {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -51,6 +55,7 @@ public actor SyncEngine {
     public let hub: HubProfile
     private let router: SmartRouter
     private let cacheStore: EncryptedCacheStore
+    private let offlineOutbox: EncryptedOfflineOutbox?
     private let biometricGuard: BiometricGuard
     private let reconnectBackoffSeconds: [TimeInterval]
     private let deltaDebounceMs: UInt64
@@ -84,6 +89,7 @@ public actor SyncEngine {
         hub: HubProfile,
         router: SmartRouter,
         cacheStore: EncryptedCacheStore,
+        offlineOutbox: EncryptedOfflineOutbox? = nil,
         biometricGuard: BiometricGuard = BiometricGuard(),
         reconnectBackoffSeconds: [TimeInterval] = SyncEngine.defaultReconnectBackoffSeconds,
         deltaDebounceMs: UInt64 = 120,
@@ -93,6 +99,7 @@ public actor SyncEngine {
         self.hub = hub
         self.router = router
         self.cacheStore = cacheStore
+        self.offlineOutbox = offlineOutbox
         self.biometricGuard = biometricGuard
         self.reconnectBackoffSeconds = reconnectBackoffSeconds.isEmpty ? Self.defaultReconnectBackoffSeconds : reconnectBackoffSeconds
         self.deltaDebounceMs = deltaDebounceMs
@@ -163,16 +170,53 @@ public actor SyncEngine {
             }
         }
 
-        // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
-        let transport = try await resolveWithRevocationGuard()
-        let connStatus = await router.status
-        await notifyConnection(connStatus)
+        do {
+            // 2. Resolve best transport via Happy Eyeballs & Layer 5 guard
+            let transport = try await resolveWithRevocationGuard()
+            let connStatus = await router.status
+            await notifyConnection(connStatus)
 
-        // 3. Synchronize state
-        try await syncDeltaOrBootstrap(via: transport, forceBootstrap: needsFullOnlineHydration)
+            // 3. Synchronize state
+            try await syncDeltaOrBootstrap(via: transport, forceBootstrap: needsFullOnlineHydration)
 
-        // 4. Open `/ws/ui` with `active_only` ephemeral filtering & strict FIFO consumer
-        try await openRealtimeStream(via: transport)
+            // 4. Open `/ws/ui` with `active_only` ephemeral filtering & strict FIFO consumer
+            try await openRealtimeStream(via: transport)
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            throw err
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            await notifyConnection(ConnectionStatus(badge: .offline))
+            scheduleReconnect()
+            throw error
+        }
+    }
+
+    /// Re-verifies transport liveness and reopens the `/ws/ui` realtime stream (e.g. after iOS background suspension).
+    public func ensureRealtimeConnected() async {
+        guard !isStopped, !revokedTriggered else { return }
+        do {
+            let transport: any HubTransport
+            if let existing = await router.currentTransport(),
+               (try? await existing.ping(timeoutSeconds: 3)) != nil {
+                transport = existing
+            } else {
+                transport = try await resolveWithRevocationGuard(forceReconnect: true)
+            }
+            let connStatus = await router.status
+            await notifyConnection(connStatus)
+            try await openRealtimeStream(via: transport)
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            reconnectAttempt = 0
+        } catch let err as HubTransportError where err.triggersSelfDestruct {
+            await handlePotentialRevocation(err)
+        } catch is CancellationError {
+            return
+        } catch {
+            await notifyConnection(ConnectionStatus(badge: .offline))
+            scheduleReconnect()
+        }
     }
 
     public func stop() async {
@@ -429,18 +473,20 @@ public actor SyncEngine {
     public func submitTurn(
         sessionId: String,
         prompt: String,
-        artifacts: [ArtifactRef] = []
+        artifacts: [ArtifactRef] = [],
+        idempotencyKey: String? = nil
     ) async throws -> SubmitTurnResponse {
         struct Body: Encodable {
             let userPrompt: String
             let artifacts: [ArtifactRef]?
         }
-        let res = try await executeWithRevocationGuard { transport in
+        let stableKey = idempotencyKey ?? UUID().uuidString
+        let res = try await withTransportRetry { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(urlEscape(sessionId))/turns",
                 body: Body(userPrompt: prompt, artifacts: artifacts.isEmpty ? nil : artifacts),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
                 as: SubmitTurnResponse.self
             )
         }
@@ -470,19 +516,21 @@ public actor SyncEngine {
     public func steerSession(
         sessionId: String,
         text: String,
-        artifacts: [ArtifactRef] = []
+        artifacts: [ArtifactRef] = [],
+        idempotencyKey: String? = nil
     ) async throws {
         struct Body: Encodable {
             let text: String
             let artifacts: [ArtifactRef]?
         }
         struct OkRes: Decodable { let ok: Bool? }
+        let stableKey = idempotencyKey ?? UUID().uuidString
         _ = try await executeWithRevocationGuard { transport in
             try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/sessions/\(urlEscape(sessionId))/steer",
                 body: Body(text: text, artifacts: artifacts.isEmpty ? nil : artifacts),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
                 as: OkRes.self
             )
         }
@@ -577,7 +625,8 @@ public actor SyncEngine {
         approval: ApprovalRequest,
         decision: ApprovalDecision,
         reason: String? = nil,
-        requireBiometricsForHardL2: Bool = true
+        requireBiometricsForHardL2: Bool = true,
+        idempotencyKey: String? = nil
     ) async throws {
         var effectiveDecision = decision
         if approval.isHardL2 && (decision == .allowSession || decision == .allowTree) {
@@ -587,8 +636,17 @@ public actor SyncEngine {
             let auth = await biometricGuard.authorizeHardL2Approval(
                 reason: "Authorize Hard L2 action: \(approval.matchedRule ?? approval.toolName)"
             )
-            guard auth.isAuthorized else {
+            switch auth {
+            case .authenticated, .unavailableFallbackAllowed:
+                break
+            case .cancelled:
                 throw HubTransportError.httpError(status: 403, body: "Biometric authorization cancelled")
+            case .failed(let detail):
+                let clean = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                let message = clean.isEmpty
+                    ? "Biometric verification failed"
+                    : "Biometric verification failed: \(clean)"
+                throw HubTransportError.httpError(status: 403, body: message)
             }
         }
 
@@ -599,6 +657,7 @@ public actor SyncEngine {
             let reason: String?
         }
         struct OkRes: Decodable { let ok: Bool }
+        let stableKey = idempotencyKey ?? UUID().uuidString
 
         try await executeWithRevocationGuard { transport in
             _ = try await transport.requestJSON(
@@ -610,7 +669,55 @@ public actor SyncEngine {
                     resolvedBy: "ios:\(hub.deviceId)",
                     reason: reason
                 ),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
+                as: OkRes.self
+            )
+            try? await syncDeltaOrBootstrap(via: transport)
+        }
+    }
+
+    /// Resolves a Soft L2 approval directly by `approvalId` (used by lock-screen quick actions and offline outbox replay).
+    /// Strictly refuses if the cached snapshot marks this approval as Hard L2, and always attaches `Idempotency-Key`.
+    public func resolveSoftApprovalById(
+        approvalId: String,
+        sessionId: String? = nil,
+        decision: ApprovalDecision,
+        reason: String? = nil,
+        idempotencyKey: String? = nil
+    ) async throws {
+        let existing = snapshot.inbox.pendingApprovals.first(where: { $0.approvalId == approvalId })
+        if existing?.isHardL2 == true {
+            throw HubTransportError.httpError(
+                status: 403,
+                body: "HARD_L2_BACKGROUND_FORBIDDEN: Hard L2 approvals require foreground inspection and Face ID."
+            )
+        }
+        // Soft L2 background/outbox actions strictly use allow_once or reject
+        let effectiveDecision: ApprovalDecision = (decision == .reject) ? .reject : .allowOnce
+        let effectiveSessionId = (sessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? sessionId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (existing?.sessionId ?? "")
+        let stableKey = idempotencyKey ?? UUID().uuidString
+
+        struct Body: Encodable {
+            let sessionId: String
+            let decision: String
+            let resolvedBy: String
+            let reason: String?
+        }
+        struct OkRes: Decodable { let ok: Bool }
+
+        try await withTransportRetry { transport in
+            _ = try await transport.requestJSON(
+                method: "POST",
+                path: "/api/v1/approvals/\(urlEscape(approvalId))/resolve",
+                body: Body(
+                    sessionId: effectiveSessionId,
+                    decision: effectiveDecision.rawValue,
+                    resolvedBy: "ios:\(hub.deviceId)",
+                    reason: reason
+                ),
+                idempotencyKey: stableKey,
                 as: OkRes.self
             )
             try? await syncDeltaOrBootstrap(via: transport)
@@ -620,7 +727,8 @@ public actor SyncEngine {
     public func answerDecision(
         decisionId: String,
         selectedOptionIds: [String],
-        customText: String?
+        customText: String?,
+        idempotencyKey: String? = nil
     ) async throws {
         struct Body: Encodable {
             let selectedOptionIds: [String]?
@@ -629,7 +737,8 @@ public actor SyncEngine {
         }
         struct OkRes: Decodable { let ok: Bool }
         let cleanedText = customText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await executeWithRevocationGuard { transport in
+        let stableKey = idempotencyKey ?? UUID().uuidString
+        try await withTransportRetry { transport in
             _ = try await transport.requestJSON(
                 method: "POST",
                 path: "/api/v1/decisions/\(urlEscape(decisionId))/answer",
@@ -638,10 +747,41 @@ public actor SyncEngine {
                     customText: (cleanedText?.isEmpty == false) ? cleanedText : nil,
                     answeredBy: "ios:\(hub.deviceId)"
                 ),
-                idempotencyKey: UUID().uuidString,
+                idempotencyKey: stableKey,
                 as: OkRes.self
             )
             try? await syncDeltaOrBootstrap(via: transport)
+        }
+    }
+
+    /// Replays a queued `OfflineQueuedMutation` through this engine's shared transport & revocation guard
+    /// with its stable `Idempotency-Key` header so flaky networks never double-execute mutations.
+    public func replayOfflineMutation(_ mutation: OfflineQueuedMutation) async throws {
+        switch mutation.kind {
+        case .sendTurn(let sessionId, let text):
+            _ = try await submitTurn(
+                sessionId: sessionId,
+                prompt: text,
+                artifacts: [],
+                idempotencyKey: mutation.idempotencyKey
+            )
+            try? await refreshDelta()
+
+        case .answerDecision(_, let decisionId, let selectedOptionIds, let customText):
+            try await answerDecision(
+                decisionId: decisionId,
+                selectedOptionIds: selectedOptionIds,
+                customText: customText,
+                idempotencyKey: mutation.idempotencyKey
+            )
+
+        case .resolveSoftApproval(let approvalId, let sessionId, let decision):
+            try await resolveSoftApprovalById(
+                approvalId: approvalId,
+                sessionId: sessionId,
+                decision: decision,
+                idempotencyKey: mutation.idempotencyKey
+            )
         }
     }
 
@@ -1410,7 +1550,7 @@ public actor SyncEngine {
         }
     }
 
-    private func executeWithRevocationGuard<T: Sendable>(
+    internal func executeWithRevocationGuard<T: Sendable>(
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
         let transport = try await resolveWithRevocationGuard()
@@ -1422,7 +1562,7 @@ public actor SyncEngine {
         }
     }
 
-    private func withTransportRetry<T: Sendable>(
+    internal func withTransportRetry<T: Sendable>(
         initialTransport: (any HubTransport)? = nil,
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
@@ -1749,6 +1889,42 @@ public actor SyncEngine {
                     await MainActor.run { del?.syncEngineDidReceiveCronUpdated() }
                 }
 
+                if kind == "race_updated" {
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceiveRaceUpdated() }
+                }
+
+                if kind == "session_native_meta",
+                   let payload = evt["payload"],
+                   let snapVal = payload["snapshot"],
+                   let snapData = try? JSONEncoder().encode(snapVal),
+                   let parsedSnap = try? JSONDecoder().decode(ProviderNativeCapabilitiesSnapshot.self, from: snapData) {
+                    let nodeId = payload["nodeId"]?.stringValue
+                    let targetSid = evt["sessionId"]?.stringValue ?? payload["sessionId"]?.stringValue
+                    let providerName = payload["provider"]?.stringValue ?? parsedSnap.provider
+                    let update = SessionNativeMetaUpdate(
+                        nodeId: nodeId,
+                        sessionId: targetSid,
+                        provider: providerName,
+                        snapshot: parsedSnap
+                    )
+                    if let targetSid,
+                       let modeId = parsedSnap.currentModeId,
+                       let idx = snapshot.sessions.firstIndex(where: { $0.id == targetSid }) {
+                        snapshot.sessions[idx].currentModeId = modeId
+                    }
+                    if let seq = frame.syncSeq, seq > snapshot.latestSyncSeq {
+                        if seq == snapshot.latestSyncSeq + 1 {
+                            snapshot.latestSyncSeq = seq
+                        } else {
+                            scheduleDebouncedDeltaRefresh()
+                        }
+                    }
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceiveNativeMeta(update) }
+                    return
+                }
+
                 if let sid = evt["sessionId"]?.stringValue {
                     let sessionEvt = SessionEvent(
                         seq: evt["seq"]?.intValue ?? 0,
@@ -1887,6 +2063,7 @@ public actor SyncEngine {
         await router.setOnRevoked(nil)
         await router.stop()
         try? await cacheStore.selfDestruct(hubId: hub.id)
+        try? await offlineOutbox?.wipe(hubId: hub.id)
         let del = delegate
         let hubId = hub.id
         await MainActor.run {
@@ -1919,6 +2096,10 @@ public actor SyncEngine {
     private func notifyRollover(from oldId: String, to newId: String) async {
         let del = delegate
         await MainActor.run { del?.syncEngineDidFollowRollover(from: oldId, to: newId) }
+    }
+
+    internal func removeCachedSessionEvents(sessionId: String) async {
+        try? await cacheStore.removeSessionEvents(sessionId: sessionId, hubId: hub.id, policy: hub.storagePolicy)
     }
 
     private func urlEscape(_ value: String) -> String {

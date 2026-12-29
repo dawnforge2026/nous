@@ -5,12 +5,14 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{
     image::Image,
@@ -24,6 +26,8 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartManagerExt};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
@@ -52,6 +56,13 @@ pub const POPOUT_DEFAULT_HEIGHT: f64 = 780.0;
 pub const POPOUT_MIN_WIDTH: f64 = 760.0;
 pub const POPOUT_MIN_HEIGHT: f64 = 520.0;
 pub const MAX_POPOUT_HASH_ROUTE_LEN: usize = 2048;
+pub const SPOTLIGHT_WINDOW_LABEL: &str = "nous-spotlight";
+pub const SPOTLIGHT_WINDOW_WIDTH: f64 = 640.0;
+pub const SPOTLIGHT_WINDOW_HEIGHT: f64 = 420.0;
+pub const SPOTLIGHT_OPENED_EVENT: &str = "nous:spotlight-opened";
+pub const GLOBAL_SHORTCUT_CONFIG_FILE: &str = "global_shortcut.json";
+pub const DEFAULT_GLOBAL_SHORTCUT_SPEC: &str = "CmdOrCtrl+Shift+Space";
+pub const MAX_GLOBAL_SHORTCUT_SPEC_LEN: usize = 64;
 const WORK_AREA_MARGIN: f64 = 32.0;
 const MAX_REASONABLE_CHROME_W: f64 = 120.0;
 const MAX_REASONABLE_CHROME_H: f64 = 160.0;
@@ -83,6 +94,208 @@ pub const NAVIGATE_ROUTE_EVENT: &str = "nous:navigate-route";
 pub const UPDATE_PROGRESS_EVAL_MIN_INTERVAL_MS: u64 = 100;
 pub const FULLSCREEN_RESIZE_PROBE_INTERVAL_MS: u64 = 80;
 pub const FULLSCREEN_PLAUSIBLE_JUMP_PX: u32 = 160;
+pub const UPDATER_CHECK_TIMEOUT_DEFAULT_MS: u64 = 10_000;
+pub const UPDATER_DOWNLOAD_TIMEOUT_DEFAULT_MS: u64 = 300_000;
+pub const UPDATER_DOWNLOAD_TIMEOUT_MIN_MS: u64 = 30_000;
+pub const UPDATER_DOWNLOAD_TIMEOUT_MAX_MS: u64 = 600_000;
+pub const WEBVIEW_ZOOM_MIN: f64 = 0.75;
+pub const WEBVIEW_ZOOM_MAX: f64 = 1.75;
+pub const WEBVIEW_ZOOM_DEFAULT: f64 = 1.0;
+pub const WEBVIEW_ZOOM_STEP: f64 = 0.1;
+pub const ZOOM_CHANGED_EVENT: &str = "nous:zoom-changed";
+pub const ALWAYS_ON_TOP_CHANGED_EVENT: &str = "nous:window-always-on-top-changed";
+
+/// Resolves the HTTP download timeout applied to `Update.timeout` before calling
+/// `download_and_install()`, preventing the short 10s manifest check timeout from aborting
+/// real 20–60 MiB release downloads. Defaults to 300s and clamps to `30s..=600s`.
+pub fn resolve_download_timeout(download_timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        download_timeout_ms
+            .unwrap_or(UPDATER_DOWNLOAD_TIMEOUT_DEFAULT_MS)
+            .clamp(
+                UPDATER_DOWNLOAD_TIMEOUT_MIN_MS,
+                UPDATER_DOWNLOAD_TIMEOUT_MAX_MS,
+            ),
+    )
+}
+
+/// Validates and clamps a webview zoom factor to `0.75..=1.75` (rounded to 2 decimal places).
+pub fn clamp_webview_zoom_factor(factor: f64) -> Result<f64, String> {
+    if !factor.is_finite() {
+        return Err("Zoom factor must be a finite number".to_string());
+    }
+    let clamped = factor.clamp(WEBVIEW_ZOOM_MIN, WEBVIEW_ZOOM_MAX);
+    Ok((clamped * 100.0).round() / 100.0)
+}
+
+/// Steps a webview zoom factor by `delta` and clamps cleanly to `0.75..=1.75`.
+pub fn step_webview_zoom_factor(current: f64, delta: f64) -> f64 {
+    let base = if current.is_finite() {
+        current
+    } else {
+        WEBVIEW_ZOOM_DEFAULT
+    };
+    clamp_webview_zoom_factor(base + delta).unwrap_or(WEBVIEW_ZOOM_DEFAULT)
+}
+
+/// Selects which trusted cockpit window should receive an application menu accelerator action.
+/// Prefers the currently focused trusted cockpit window (`"main"` or `"nous-popout-*"`),
+/// avoiding focus stealing from pop-out windows back to `"main"`, and falls back to `"main"`
+/// (or the first trusted window) when none is focused. Ignores untrusted labels like `"web-preview-*"`.
+pub fn select_target_cockpit_label<'a, I>(windows: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, bool)>,
+{
+    let mut has_main = false;
+    let mut first_trusted: Option<&'a str> = None;
+    for (label, is_focused) in windows {
+        if !is_trusted_cockpit_webview_label(label) {
+            continue;
+        }
+        if is_focused {
+            return Some(label.to_string());
+        }
+        if label == "main" {
+            has_main = true;
+        }
+        if first_trusted.is_none() {
+            first_trusted = Some(label);
+        }
+    }
+    if has_main {
+        Some("main".to_string())
+    } else {
+        first_trusted.map(ToOwned::to_owned)
+    }
+}
+
+/// Predicate for `tauri_plugin_window_state::Builder::with_filter` so only the persistent
+/// `"main"` window is saved in `.window-state.json`, preventing unbounded growth from ephemeral
+/// `nous-popout-<uuid>` windows.
+pub fn should_persist_window_state_for_label(label: &str) -> bool {
+    label == "main"
+}
+
+/// Stores a validated `#/...` hash route in the pending deep-link slot so cold-start
+/// macOS `RunEvent::Opened` deep links are never lost before the frontend mounts.
+pub fn store_pending_deep_link(
+    slot: &Mutex<Option<String>>,
+    raw_route: &str,
+) -> Result<String, String> {
+    let clean = validate_popout_hash_route(raw_route)?;
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "Pending deep-link state lock poisoned".to_string())?;
+    *guard = Some(clean.clone());
+    Ok(clean)
+}
+
+/// Consumes any queued cold-start deep-link hash route for a trusted caller.
+/// Rejects untrusted webviews (`web-preview-*`); returns `Ok(None)` without consuming for
+/// secondary pop-out windows so `"main"` always receives the pending deep link.
+pub fn take_pending_deep_link_for_caller(
+    slot: &Mutex<Option<String>>,
+    caller_label: &str,
+) -> Result<Option<String>, String> {
+    ensure_trusted_cockpit_caller(caller_label, "take_pending_deep_link")?;
+    if !is_primary_window_label(caller_label) {
+        return Ok(None);
+    }
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "Pending deep-link state lock poisoned".to_string())?;
+    Ok(guard.take())
+}
+
+/// Strips username, password, path, query string, and fragment from a URL, returning only
+/// `scheme://host[:port]` for secret-free diagnostics.
+pub fn sanitize_url_host_only(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => Some(format!("{}://{}:{}", parsed.scheme(), host, port)),
+        None => Some(format!("{}://{}", parsed.scheme(), host)),
+    }
+}
+
+/// Normalizes a Tauri notification plugin `PermissionState` into a stable lowercase string.
+pub fn normalize_notification_permission_state(
+    state: tauri_plugin_notification::PermissionState,
+) -> &'static str {
+    match state {
+        tauri_plugin_notification::PermissionState::Granted => "granted",
+        tauri_plugin_notification::PermissionState::Denied => "denied",
+        tauri_plugin_notification::PermissionState::Prompt
+        | tauri_plugin_notification::PermissionState::PromptWithRationale => "prompt",
+    }
+}
+
+/// Validates an optional SPA `#/...` hash route passed to `send_native_notification`.
+pub fn validate_optional_notification_hash_route(
+    hash_route: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = hash_route.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    validate_popout_hash_route(raw).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticMonitorInfo {
+    pub name: Option<String>,
+    pub scale_factor: f64,
+    pub work_area_x: i32,
+    pub work_area_y: i32,
+    pub work_area_width: u32,
+    pub work_area_height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopDiagnosticsSnapshot {
+    pub os: String,
+    pub arch: String,
+    pub app_version: String,
+    pub active_profile: String,
+    pub web_bundle: WebBundleStatus,
+    pub updater_host: Option<String>,
+    pub monitors: Vec<DiagnosticMonitorInfo>,
+    pub local_profile_names: Vec<String>,
+    pub cua_helper_present: bool,
+}
+
+/// Constructs a strictly secret-free diagnostic snapshot (never includes tokens, passwords,
+/// query strings, or credential paths).
+#[allow(clippy::too_many_arguments)]
+pub fn build_desktop_diagnostics_snapshot(
+    os: &str,
+    arch: &str,
+    app_version: &str,
+    active_profile: &str,
+    web_bundle: WebBundleStatus,
+    raw_updater_endpoint: Option<&str>,
+    monitors: Vec<DiagnosticMonitorInfo>,
+    profiles: &[LocalProfileSummary],
+    cua_helper_present: bool,
+) -> DesktopDiagnosticsSnapshot {
+    let updater_host = raw_updater_endpoint.and_then(sanitize_url_host_only);
+    let local_profile_names = profiles.iter().map(|p| p.profile.clone()).collect();
+    DesktopDiagnosticsSnapshot {
+        os: os.to_string(),
+        arch: arch.to_string(),
+        app_version: app_version.to_string(),
+        active_profile: active_profile.to_string(),
+        web_bundle,
+        updater_host,
+        monitors,
+        local_profile_names,
+        cua_helper_present,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -154,10 +367,11 @@ pub fn build_macos_sidebar_effects() -> tauri::utils::config::WindowEffectsConfi
         .build()
 }
 
-/// Returns true only for trusted Nous cockpit webviews (`"main"` and `"nous-popout-*"`),
-/// explicitly excluding untrusted embedded webviews such as `"web-preview"` and `"web-preview-*"`.
+/// Returns true only for trusted Nous cockpit webviews (`"main"`, `"nous-spotlight"`, and
+/// `"nous-popout-*"`), explicitly excluding untrusted embedded webviews such as `"web-preview"`
+/// and `"web-preview-*"`.
 pub fn is_trusted_cockpit_webview_label(label: &str) -> bool {
-    if label == "main" {
+    if label == "main" || label == SPOTLIGHT_WINDOW_LABEL {
         return true;
     }
     label.strip_prefix(POPOUT_WINDOW_LABEL_PREFIX).is_some_and(|suffix| {
@@ -172,6 +386,227 @@ pub fn is_trusted_cockpit_webview_label(label: &str) -> bool {
 /// (system tray status/tooltip, dock/taskbar badge count, and OS notifications).
 pub fn is_primary_window_label(label: &str) -> bool {
     label == "main"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutConfig {
+    pub shortcut: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalShortcutStatus {
+    pub shortcut: Option<String>,
+    pub active: bool,
+    pub error: Option<String>,
+}
+
+/// Strictly validates and canonicalizes a global hotkey accelerator string (e.g.
+/// `"CmdOrCtrl+Shift+Space"`, `"Alt+Space"`). Requires at least one modifier plus one main key,
+/// rejects duplicate modifiers, whitespace, control characters, or unsupported keys.
+pub fn validate_global_shortcut_spec(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("Global shortcut cannot contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Global shortcut cannot be empty".to_string());
+    }
+    if trimmed.len() > MAX_GLOBAL_SHORTCUT_SPEC_LEN {
+        return Err(format!(
+            "Global shortcut exceeds maximum length of {} bytes",
+            MAX_GLOBAL_SHORTCUT_SPEC_LEN
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii())
+    {
+        return Err("Global shortcut must use ASCII accelerator syntax without whitespace".to_string());
+    }
+
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if parts.len() < 2 || parts.len() > 5 {
+        return Err("Global shortcut must include at least one modifier and one key (e.g. CmdOrCtrl+Shift+Space)".to_string());
+    }
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err("Global shortcut contains empty modifier or key segment".to_string());
+    }
+
+    let mut modifiers: Vec<&'static str> = Vec::new();
+    for &part in &parts[..parts.len() - 1] {
+        let canonical = match part.to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "commandorcontrol" => "CmdOrCtrl",
+            "cmd" | "command" => "Cmd",
+            "ctrl" | "control" => "Ctrl",
+            "alt" | "option" => "Alt",
+            "shift" => "Shift",
+            "super" | "meta" => "Super",
+            other => {
+                return Err(format!(
+                    "Unsupported global shortcut modifier '{}'",
+                    other
+                ));
+            }
+        };
+        if modifiers.contains(&canonical) {
+            return Err(format!("Duplicate modifier '{}' in global shortcut", canonical));
+        }
+        modifiers.push(canonical);
+    }
+
+    let raw_key = parts[parts.len() - 1];
+    let key_lower = raw_key.to_ascii_lowercase();
+    let canonical_key: String = if raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_alphabetic() {
+        raw_key.to_ascii_uppercase()
+    } else if raw_key.len() == 1 && raw_key.as_bytes()[0].is_ascii_digit() {
+        raw_key.to_string()
+    } else if let Some(rest) = key_lower.strip_prefix("key") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() {
+            rest.to_ascii_uppercase()
+        } else {
+            return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+        }
+    } else if let Some(rest) = key_lower.strip_prefix("digit") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            rest.to_string()
+        } else {
+            return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+        }
+    } else if let Some(rest) = key_lower.strip_prefix('f') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (1..=24).contains(&num) {
+                format!("F{}", num)
+            } else {
+                return Err(format!("Unsupported function key '{}'", raw_key));
+            }
+        } else {
+            return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+        }
+    } else {
+        match key_lower.as_str() {
+            "space" => "Space".to_string(),
+            "enter" | "return" => "Enter".to_string(),
+            "tab" => "Tab".to_string(),
+            "backspace" => "Backspace".to_string(),
+            "escape" | "esc" => "Escape".to_string(),
+            "up" | "arrowup" => "ArrowUp".to_string(),
+            "down" | "arrowdown" => "ArrowDown".to_string(),
+            "left" | "arrowleft" => "ArrowLeft".to_string(),
+            "right" | "arrowright" => "ArrowRight".to_string(),
+            "home" => "Home".to_string(),
+            "end" => "End".to_string(),
+            "pageup" => "PageUp".to_string(),
+            "pagedown" => "PageDown".to_string(),
+            "minus" => "Minus".to_string(),
+            "equal" => "Equal".to_string(),
+            "bracketleft" => "BracketLeft".to_string(),
+            "bracketright" => "BracketRight".to_string(),
+            "backslash" => "Backslash".to_string(),
+            "semicolon" => "Semicolon".to_string(),
+            "quote" => "Quote".to_string(),
+            "backquote" => "Backquote".to_string(),
+            "comma" => "Comma".to_string(),
+            "period" => "Period".to_string(),
+            "slash" => "Slash".to_string(),
+            _ => {
+                return Err(format!("Unsupported global shortcut key '{}'", raw_key));
+            }
+        }
+    };
+
+    let canonical = format!("{}+{}", modifiers.join("+"), canonical_key);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        Shortcut::from_str(&canonical)
+            .map_err(|e| format!("Invalid OS shortcut '{}': {}", canonical, e))?;
+    }
+    Ok(canonical)
+}
+
+/// Returns true only when registering an OS-level global shortcut is permitted.
+/// Always returns `false` when `NOUS_TEST_INSTANCE=1` so automated tests never collide with
+/// a running production desktop app.
+pub fn should_register_global_shortcut(test_instance: bool, shortcut: Option<&str>) -> bool {
+    if test_instance {
+        return false;
+    }
+    shortcut.is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Validates an optional click-to-jump OS notification `hash_route` via `validate_popout_hash_route`.
+pub fn validate_notification_hash_route(raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(route) => validate_popout_hash_route(route).map(Some),
+    }
+}
+
+/// Resolves the storage path for persisted global shortcut settings, preferring `NOUS_TEST_DATA_DIR`
+/// in isolated test-instance mode.
+pub fn resolve_global_shortcut_config_path(
+    app_data_dir: Option<&Path>,
+    test_data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    test_data_dir
+        .or(app_data_dir)
+        .map(|base| base.join(GLOBAL_SHORTCUT_CONFIG_FILE))
+}
+
+pub fn load_global_shortcut_config_from(path: &Path) -> Option<GlobalShortcutConfig> {
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed: GlobalShortcutConfig = serde_json::from_str(&raw).ok()?;
+    let shortcut = match parsed.shortcut {
+        Some(spec) => validate_global_shortcut_spec(&spec).ok(),
+        None => None,
+    };
+    Some(GlobalShortcutConfig { shortcut })
+}
+
+pub fn save_global_shortcut_config_to(
+    path: &Path,
+    config: &GlobalShortcutConfig,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create global shortcut config directory: {}", e))?;
+    }
+    let body = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize global shortcut config: {}", e))?;
+    fs::write(path, body)
+        .map_err(|e| format!("Failed to persist global shortcut config: {}", e))
+}
+
+/// Centers the Spotlight HUD horizontally in the active monitor's work area and places it
+/// in the upper third (~22% from top), clamped safely inside the work area.
+pub fn compute_spotlight_upper_third_position(
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    win_w: u32,
+    win_h: u32,
+) -> (i32, i32) {
+    let x_offset = ((work_w as i32) - (win_w as i32)) / 2;
+    let x = work_x + x_offset.max(0);
+    let desired_y_offset = ((work_h as f64) * 0.22).round() as i32;
+    let max_y_offset = ((work_h as i32) - (win_h as i32)).max(0);
+    let y = work_y + desired_y_offset.clamp(0, max_y_offset);
+    (x, y)
+}
+
+pub fn build_spotlight_opened_dispatch_js() -> String {
+    format!(
+        "window.dispatchEvent(new CustomEvent('{}'));",
+        SPOTLIGHT_OPENED_EVENT
+    )
+}
+
+/// Returns true when a focus-loss (`WindowEvent::Focused(false)`) event should auto-hide the
+/// `"nous-spotlight"` HUD window (suppressed if pinned or busy).
+pub fn should_hide_spotlight_on_blur(label: &str, pinned_or_busy: bool) -> bool {
+    label == SPOTLIGHT_WINDOW_LABEL && !pinned_or_busy
 }
 
 /// Enforces that a privileged cockpit IPC command is invoked only by `"main"` or a trusted
@@ -1522,6 +1957,27 @@ impl UpdateProgressThrottle {
     }
 }
 
+/// Formats the disabled live connection status header shown at the top of the system tray menu
+/// so macOS/Linux tray users see live Hub/Node connection status directly inside the menu.
+pub fn format_tray_connection_status_label(status: &str, tooltip: &str) -> String {
+    let status_label = match status.trim().to_ascii_lowercase().as_str() {
+        "online" => "● 已连接",
+        "degraded" => "◐ 连接中 / 降级",
+        _ => "○ 未连接",
+    };
+    let clean_tooltip = tooltip.trim();
+    if clean_tooltip.is_empty()
+        || clean_tooltip == "Nous Agent OS Cockpit"
+        || clean_tooltip.contains('\n')
+        || clean_tooltip.contains('\r')
+    {
+        format!("状态：{}", status_label)
+    } else {
+        let summary: String = clean_tooltip.chars().take(48).collect();
+        format!("状态：{} · {}", status_label, summary)
+    }
+}
+
 /// Formats the dynamic system tray Needs You / Inbox menu item label.
 pub fn format_tray_pending_menu_label(pending_count: u32) -> String {
     if pending_count > 0 {
@@ -1565,9 +2021,16 @@ pub struct DesktopState {
     mac_vibrancy_active: AtomicBool,
     fullscreen_by_window: Mutex<HashMap<String, bool>>,
     fullscreen_probe_by_window: Mutex<FullscreenResizeProbeState>,
+    tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     tray_pending_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pending_deep_link: Mutex<Option<String>>,
+    zoom_by_window: Mutex<HashMap<String, f64>>,
     launch_binary: Option<LaunchBinaryFingerprint>,
     pending_update: Mutex<Option<PendingUpdate>>,
+    global_shortcut: Mutex<GlobalShortcutStatus>,
+    global_shortcut_config_path: Mutex<Option<PathBuf>>,
+    spotlight_pinned_or_busy: AtomicBool,
+    last_notification_route: Mutex<Option<String>>,
     test_instance: bool,
     test_data_dir: Option<PathBuf>,
     test_credentials: InMemoryCredentialStore,
@@ -2416,6 +2879,24 @@ pub fn build_update_progress_dispatch_js(payload: &Value) -> String {
     )
 }
 
+pub fn build_zoom_changed_dispatch_js(factor: f64) -> String {
+    let payload = serde_json::json!({ "factor": factor });
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
+        ZOOM_CHANGED_EVENT, serialized
+    )
+}
+
+pub fn build_always_on_top_changed_dispatch_js(always_on_top: bool) -> String {
+    let payload = serde_json::json!({ "alwaysOnTop": always_on_top });
+    let serialized = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    format!(
+        "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
+        ALWAYS_ON_TOP_CHANGED_EVENT, serialized
+    )
+}
+
 fn cancel_pending_main_window_hide(app: &AppHandle) {
     if let Some(state) = app.try_state::<DesktopState>() {
         state.hide_seq.fetch_add(1, Ordering::SeqCst);
@@ -2520,7 +3001,16 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
-fn emit_native_action(app: &AppHandle, action: &str) {
+fn resolve_focused_or_main_cockpit_label(app: &AppHandle) -> Option<String> {
+    let windows: Vec<(String, bool)> = app
+        .windows()
+        .into_iter()
+        .map(|(label, win)| (label, win.is_focused().unwrap_or(false)))
+        .collect();
+    select_target_cockpit_label(windows.iter().map(|(label, focused)| (label.as_str(), *focused)))
+}
+
+fn emit_native_action_to_main(app: &AppHandle, action: &str) {
     focus_main_window(app);
     if let Some(webview) = app.get_webview("main") {
         let js = build_native_action_dispatch_js(action);
@@ -2528,12 +3018,81 @@ fn emit_native_action(app: &AppHandle, action: &str) {
     }
 }
 
+fn emit_native_action_to_focused_cockpit(app: &AppHandle, action: &str) {
+    let target_label =
+        resolve_focused_or_main_cockpit_label(app).unwrap_or_else(|| "main".to_string());
+    if target_label == "main" {
+        // Focus main only if it is hidden/unfocused; never yank focus away from a pop-out window.
+        let main_already_focused = app
+            .get_window("main")
+            .is_some_and(|w| w.is_focused().unwrap_or(false));
+        if !main_already_focused {
+            focus_main_window(app);
+        }
+    }
+    if let Some(webview) = app.get_webview(&target_label) {
+        let js = build_native_action_dispatch_js(action);
+        let _ = webview.eval(&js);
+    }
+}
+
+fn apply_zoom_menu_action(app: &AppHandle, delta: Option<f64>) {
+    let target_label =
+        resolve_focused_or_main_cockpit_label(app).unwrap_or_else(|| "main".to_string());
+    let next_factor = app
+        .try_state::<DesktopState>()
+        .and_then(|state| {
+            state.zoom_by_window.lock().ok().map(|mut map| {
+                let current = map
+                    .get(&target_label)
+                    .copied()
+                    .unwrap_or(WEBVIEW_ZOOM_DEFAULT);
+                let next = match delta {
+                    Some(d) => step_webview_zoom_factor(current, d),
+                    None => WEBVIEW_ZOOM_DEFAULT,
+                };
+                map.insert(target_label.clone(), next);
+                next
+            })
+        })
+        .unwrap_or_else(|| match delta {
+            Some(d) => step_webview_zoom_factor(WEBVIEW_ZOOM_DEFAULT, d),
+            None => WEBVIEW_ZOOM_DEFAULT,
+        });
+    if let Some(webview) = app.get_webview(&target_label) {
+        if webview.set_zoom(next_factor).is_ok() {
+            let _ = webview.eval(&build_zoom_changed_dispatch_js(next_factor));
+        }
+    }
+}
+
+fn toggle_always_on_top_menu_action(app: &AppHandle) {
+    let target_label =
+        resolve_focused_or_main_cockpit_label(app).unwrap_or_else(|| "main".to_string());
+    if let Some(win) = app.get_window(&target_label) {
+        let current = win.is_always_on_top().unwrap_or(false);
+        let desired = !current;
+        if win.set_always_on_top(desired).is_ok() {
+            let actual = win.is_always_on_top().unwrap_or(desired);
+            if let Some(webview) = app.get_webview(&target_label) {
+                let _ = webview.eval(&build_always_on_top_changed_dispatch_js(actual));
+            }
+        }
+    }
+}
+
 fn dispatch_validated_hash_route(app: &AppHandle, hash_route: &str) -> bool {
-    let Ok(js) = build_navigate_route_dispatch_js(hash_route) else {
+    let Ok(clean_route) = validate_popout_hash_route(hash_route) else {
         return false;
     };
+    let Ok(js) = build_navigate_route_dispatch_js(&clean_route) else {
+        return false;
+    };
+    if let Some(state) = app.try_state::<DesktopState>() {
+        let _ = store_pending_deep_link(&state.pending_deep_link, &clean_route);
+    }
     focus_main_window(app);
-    let payload = serde_json::json!({ "hashRoute": hash_route });
+    let payload = serde_json::json!({ "hashRoute": clean_route });
     let _ = app.emit_to(
         tauri::EventTarget::webview("main"),
         NAVIGATE_ROUTE_EVENT,
@@ -3054,15 +3613,18 @@ fn launch_local_file_in_app_blocking(
         .stderr(std::process::Stdio::null());
 
     match command.spawn() {
-        Ok(_child) => Ok(LocalFileOpenResult {
-            ok: true,
-            opened: true,
-            path: path_str,
-            app: normalized_app.to_string(),
-            command: Some(cmd_display),
-            reason: None,
-            message: None,
-        }),
+        Ok(child) => {
+            reap_spawned_child_in_background(child);
+            Ok(LocalFileOpenResult {
+                ok: true,
+                opened: true,
+                path: path_str,
+                app: normalized_app.to_string(),
+                command: Some(cmd_display),
+                reason: None,
+                message: None,
+            })
+        }
         Err(err) => Ok(LocalFileOpenResult {
             ok: false,
             opened: false,
@@ -3075,8 +3637,23 @@ fn launch_local_file_in_app_blocking(
     }
 }
 
+/// Reaps a detached launcher child process on a background thread so finished
+/// `open` / `xdg-open` / `code` processes never accumulate as `<defunct>` zombies.
+fn reap_spawned_child_in_background(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("nous-child-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 #[tauri::command]
-fn get_desktop_info(window: Window, state: State<'_, DesktopState>) -> DesktopRuntimeInfo {
+fn get_desktop_info(
+    caller: Webview,
+    window: Window,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopRuntimeInfo, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_desktop_info")?;
     let profile = state
         .profile
         .lock()
@@ -3102,7 +3679,7 @@ fn get_desktop_info(window: Window, state: State<'_, DesktopState>) -> DesktopRu
         map.insert(window.label().to_string(), is_fullscreen);
     }
 
-    DesktopRuntimeInfo {
+    Ok(DesktopRuntimeInfo {
         platform: std::env::consts::OS.to_string(),
         hostname: resolve_local_hostname(),
         profile,
@@ -3115,21 +3692,24 @@ fn get_desktop_info(window: Window, state: State<'_, DesktopState>) -> DesktopRu
         mac_vibrancy,
         is_fullscreen,
         is_secondary_window: !is_primary_window_label(window.label()),
-    }
+    })
 }
 
 #[tauri::command]
-fn get_window_fullscreen_state(window: Window) -> bool {
-    window.is_fullscreen().unwrap_or(false)
+fn get_window_fullscreen_state(caller: Webview, window: Window) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_window_fullscreen_state")?;
+    Ok(window.is_fullscreen().unwrap_or(false))
 }
 
 #[tauri::command]
-fn window_minimize(window: Window) -> Result<(), String> {
+fn window_minimize(caller: Webview, window: Window) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "window_minimize")?;
     window.minimize().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn window_toggle_maximize(window: Window) -> Result<bool, String> {
+fn window_toggle_maximize(caller: Webview, window: Window) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "window_toggle_maximize")?;
     let currently_maximized = window.is_maximized().map_err(|e| e.to_string())?;
     if currently_maximized {
         window.unmaximize().map_err(|e| e.to_string())?;
@@ -3141,7 +3721,13 @@ fn window_toggle_maximize(window: Window) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn window_close(app: AppHandle, window: Window) -> Result<(), String> {
+fn window_close(app: AppHandle, caller: Webview, window: Window) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "window_close")?;
+    // Spotlight HUD hides instead of destroying so subsequent summons stay < 50ms.
+    if window.label() == SPOTLIGHT_WINDOW_LABEL {
+        let _ = window.hide();
+        return Ok(());
+    }
     // Secondary pop-out windows always close cleanly without hiding to tray or quitting the app.
     if window.label() != "main" {
         close_web_preview_webview_for_host(&app, window.label());
@@ -3166,12 +3752,14 @@ fn window_close(app: AppHandle, window: Window) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn window_is_maximized(window: Window) -> Result<bool, String> {
+fn window_is_maximized(caller: Webview, window: Window) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "window_is_maximized")?;
     window.is_maximized().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn window_start_dragging(window: Window) -> Result<(), String> {
+fn window_start_dragging(caller: Webview, window: Window) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "window_start_dragging")?;
     window.start_dragging().map_err(|e| e.to_string())
 }
 
@@ -3243,11 +3831,7 @@ fn open_route_window(
     hash_route: String,
     title: Option<String>,
 ) -> Result<String, String> {
-    if !is_trusted_cockpit_webview_label(caller.label()) {
-        return Err(
-            "open_route_window may only be invoked from a Nous cockpit webview".to_string(),
-        );
-    }
+    ensure_trusted_cockpit_caller(caller.label(), "open_route_window")?;
     let validated_route = validate_popout_hash_route(&hash_route)?;
     let use_hot_reloaded_bundle = app
         .try_state::<Arc<WebBundleStore>>()
@@ -3330,6 +3914,314 @@ fn open_route_window(
     Ok(label)
 }
 
+fn position_spotlight_window(app: &AppHandle, win: &tauri::WebviewWindow) {
+    let monitor = app
+        .get_window("main")
+        .and_then(|m| m.current_monitor().ok().flatten())
+        .or_else(|| win.current_monitor().ok().flatten())
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let scale = monitor.scale_factor().max(0.5);
+    let work = monitor.work_area();
+    let win_phys = win
+        .outer_size()
+        .map(|s| (s.width, s.height))
+        .unwrap_or((
+            (SPOTLIGHT_WINDOW_WIDTH * scale).round() as u32,
+            (SPOTLIGHT_WINDOW_HEIGHT * scale).round() as u32,
+        ));
+    let (x, y) = compute_spotlight_upper_third_position(
+        work.position.x,
+        work.position.y,
+        work.size.width,
+        work.size.height,
+        win_phys.0,
+        win_phys.1,
+    );
+    let _ = win.set_position(PhysicalPosition::new(x, y));
+}
+
+fn ensure_spotlight_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(SPOTLIGHT_WINDOW_LABEL) {
+        return Ok(existing);
+    }
+
+    let use_hot_reloaded_bundle = app
+        .try_state::<Arc<WebBundleStore>>()
+        .and_then(|store| {
+            store
+                .active_bundle_dir()
+                .and_then(|_| store.active_bundle_id())
+        })
+        .is_some();
+    let webview_url = resolve_popout_webview_url(use_hot_reloaded_bundle, "#/spotlight")?;
+
+    let (test_instance, test_data_dir) = app
+        .try_state::<DesktopState>()
+        .map(|s| (s.test_instance, s.test_data_dir.clone()))
+        .unwrap_or((false, None));
+
+    let app_for_new_win = app.clone();
+    let app_for_nav = app.clone();
+
+    let mut builder = WebviewWindowBuilder::new(app, SPOTLIGHT_WINDOW_LABEL, webview_url)
+        .title("Nous Spotlight")
+        .inner_size(SPOTLIGHT_WINDOW_WIDTH, SPOTLIGHT_WINDOW_HEIGHT)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .visible(false)
+        .zoom_hotkeys_enabled(false);
+
+    if !test_instance {
+        builder = builder.transparent(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.shadow(true);
+    }
+    if let Some(ref test_dir) = test_data_dir {
+        let webview_data_dir = test_dir.join("webview-data");
+        let _ = fs::create_dir_all(&webview_data_dir);
+        builder = builder.data_directory(webview_data_dir);
+    }
+
+    let win = builder
+        .on_new_window(move |url, _features| handle_cockpit_new_window(&app_for_new_win, &url))
+        .on_navigation(move |url| handle_cockpit_navigation(&app_for_nav, url))
+        .build()
+        .map_err(|e| format!("Failed to create Spotlight HUD window: {}", e))?;
+
+    Ok(win)
+}
+
+fn show_spotlight_hud_impl(app: &AppHandle) -> Result<bool, String> {
+    let win = ensure_spotlight_window(app)?;
+    position_spotlight_window(app, &win);
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = app.emit_to(
+        tauri::EventTarget::webview(SPOTLIGHT_WINDOW_LABEL),
+        SPOTLIGHT_OPENED_EVENT,
+        serde_json::json!({}),
+    );
+    if let Some(webview) = app.get_webview(SPOTLIGHT_WINDOW_LABEL) {
+        let _ = webview.set_focus();
+        let _ = webview.eval(&build_spotlight_opened_dispatch_js());
+    }
+    Ok(true)
+}
+
+fn hide_spotlight_hud_impl(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(SPOTLIGHT_WINDOW_LABEL) {
+        let _ = win.hide();
+    }
+    Ok(false)
+}
+
+fn toggle_spotlight_hud_impl(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(SPOTLIGHT_WINDOW_LABEL) {
+        let visible = win.is_visible().unwrap_or(false);
+        let focused = win.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = win.hide();
+            return Ok(false);
+        }
+    }
+    show_spotlight_hud_impl(app)
+}
+
+fn apply_global_shortcut_impl(
+    app: &AppHandle,
+    state: &DesktopState,
+    shortcut: Option<String>,
+    persist: bool,
+) -> Result<GlobalShortcutStatus, String> {
+    let normalized = match shortcut.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_global_shortcut_spec(raw)?),
+        None => None,
+    };
+
+    let config_path = state
+        .global_shortcut_config_path
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !state.test_instance {
+        let _ = app.global_shortcut().unregister_all();
+    }
+
+    let next_status = if let Some(ref clean_spec) = normalized {
+        if !should_register_global_shortcut(state.test_instance, Some(clean_spec.as_str())) {
+            if persist {
+                if let Some(ref path) = config_path {
+                    save_global_shortcut_config_to(
+                        path,
+                        &GlobalShortcutConfig {
+                            shortcut: Some(clean_spec.clone()),
+                        },
+                    )?;
+                }
+            }
+            GlobalShortcutStatus {
+                shortcut: Some(clean_spec.clone()),
+                active: false,
+                error: None,
+            }
+        } else {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let parsed = Shortcut::from_str(clean_spec)
+                    .map_err(|e| format!("Invalid OS shortcut '{}': {}", clean_spec, e))?;
+                match app
+                    .global_shortcut()
+                    .on_shortcut(parsed, |app_handle, _shortcut, event| {
+                        if event.state == ShortcutState::Pressed {
+                            let _ = toggle_spotlight_hud_impl(app_handle);
+                        }
+                    }) {
+                    Ok(()) => {
+                        if persist {
+                            if let Some(ref path) = config_path {
+                                save_global_shortcut_config_to(
+                                    path,
+                                    &GlobalShortcutConfig {
+                                        shortcut: Some(clean_spec.clone()),
+                                    },
+                                )?;
+                            }
+                        }
+                        GlobalShortcutStatus {
+                            shortcut: Some(clean_spec.clone()),
+                            active: true,
+                            error: None,
+                        }
+                    }
+                    Err(err) => {
+                        if persist {
+                            if let Some(ref path) = config_path {
+                                let _ = save_global_shortcut_config_to(
+                                    path,
+                                    &GlobalShortcutConfig { shortcut: None },
+                                );
+                            }
+                        }
+                        GlobalShortcutStatus {
+                            shortcut: Some(clean_spec.clone()),
+                            active: false,
+                            error: Some(format!(
+                                "全局快捷键 {} 注册失败（可能被其他应用占用）：{}",
+                                clean_spec, err
+                            )),
+                        }
+                    }
+                }
+            }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                let _ = app;
+                GlobalShortcutStatus {
+                    shortcut: Some(clean_spec.clone()),
+                    active: false,
+                    error: Some("Global shortcuts are only supported on desktop platforms".to_string()),
+                }
+            }
+        }
+    } else {
+        if persist {
+            if let Some(ref path) = config_path {
+                save_global_shortcut_config_to(path, &GlobalShortcutConfig { shortcut: None })?;
+            }
+        }
+        GlobalShortcutStatus {
+            shortcut: None,
+            active: false,
+            error: None,
+        }
+    };
+
+    if let Ok(mut guard) = state.global_shortcut.lock() {
+        *guard = next_status.clone();
+    }
+    Ok(next_status)
+}
+
+#[tauri::command]
+fn get_global_shortcut(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<GlobalShortcutStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_global_shortcut")?;
+    let status = state
+        .global_shortcut
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Ok(status)
+}
+
+#[tauri::command]
+fn set_global_shortcut(
+    app: AppHandle,
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    shortcut: Option<String>,
+) -> Result<GlobalShortcutStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_global_shortcut")?;
+    apply_global_shortcut_impl(&app, &state, shortcut, true)
+}
+
+#[tauri::command]
+fn toggle_spotlight_hud(app: AppHandle, caller: Webview) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "toggle_spotlight_hud")?;
+    toggle_spotlight_hud_impl(&app)
+}
+
+#[tauri::command]
+fn hide_spotlight_hud(app: AppHandle, caller: Webview) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "hide_spotlight_hud")?;
+    hide_spotlight_hud_impl(&app)
+}
+
+#[tauri::command]
+fn focus_main_with_route(
+    app: AppHandle,
+    caller: Webview,
+    hash_route: String,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "focus_main_with_route")?;
+    let clean_route = validate_popout_hash_route(&hash_route)?;
+    let _ = hide_spotlight_hud_impl(&app);
+    Ok(dispatch_validated_hash_route(&app, &clean_route))
+}
+
+#[tauri::command]
+fn open_last_notification_route(
+    app: AppHandle,
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "open_last_notification_route")?;
+    let stored = state
+        .last_notification_route
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let Some(raw) = stored else {
+        focus_main_window(&app);
+        return Ok(None);
+    };
+    let clean = validate_popout_hash_route(&raw)?;
+    let _ = dispatch_validated_hash_route(&app, &clean);
+    Ok(Some(clean))
+}
+
 #[tauri::command]
 async fn open_local_file_in_app(
     caller: Webview,
@@ -3389,12 +4281,19 @@ async fn save_and_open_remote_preview_file(
 }
 
 #[tauri::command]
-fn list_local_profiles() -> Vec<LocalProfileSummary> {
-    discover_local_profiles_in(resolve_profiles_root_dir().as_deref())
+fn list_local_profiles(caller: Webview) -> Result<Vec<LocalProfileSummary>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "list_local_profiles")?;
+    Ok(discover_local_profiles_in(
+        resolve_profiles_root_dir().as_deref(),
+    ))
 }
 
 #[tauri::command]
-fn get_local_profile_credentials(profile: String) -> Result<LocalProfileCredentials, String> {
+fn get_local_profile_credentials(
+    caller: Webview,
+    profile: String,
+) -> Result<LocalProfileCredentials, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_local_profile_credentials")?;
     let clean = profile.trim().to_string();
     if !is_safe_profile_name(&clean) {
         return Err(format!("Invalid profile name: {}", profile));
@@ -3418,6 +4317,7 @@ fn set_tray_status(
     tooltip: String,
     pending_count: Option<u32>,
 ) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_tray_status")?;
     // Only the primary `"main"` window owns global tray status/tooltip leadership.
     if !is_primary_window_label(caller.label()) {
         return Ok(());
@@ -3433,6 +4333,11 @@ fn set_tray_status(
         tray.set_tooltip(Some(formatted_tooltip))
             .map_err(|e| e.to_string())?;
     }
+    if let Ok(guard) = state.tray_status_item.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(format_tray_connection_status_label(&status, &tooltip));
+        }
+    }
     if let Some(count) = pending_count {
         if let Ok(guard) = state.tray_pending_item.lock() {
             if let Some(item) = guard.as_ref() {
@@ -3443,15 +4348,14 @@ fn set_tray_status(
     Ok(())
 }
 
-#[tauri::command]
-fn toggle_main_window(app: AppHandle) -> Result<(), String> {
+fn toggle_main_window_internal(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_window("main") {
         let visible = win.is_visible().unwrap_or(true);
         let minimized = win.is_minimized().unwrap_or(false);
         if visible && !minimized {
-            hide_main_window_safely(&app, &win);
+            hide_main_window_safely(app, &win);
         } else {
-            cancel_pending_main_window_hide(&app);
+            cancel_pending_main_window_hide(app);
             let _ = win.unminimize();
             win.show().map_err(|e| e.to_string())?;
             win.set_focus().map_err(|e| e.to_string())?;
@@ -3464,7 +4368,14 @@ fn toggle_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+fn toggle_main_window(app: AppHandle, caller: Webview) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "toggle_main_window")?;
+    toggle_main_window_internal(&app)
+}
+
+#[tauri::command]
+fn open_external_url(app: AppHandle, caller: Webview, url: String) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "open_external_url")?;
     let trimmed = url.trim();
     if !is_allowed_external_url(trimmed) {
         return Err(format!(
@@ -3478,13 +4389,22 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn allow_web_preview_url(state: State<'_, DesktopState>, url: String) -> Result<bool, String> {
+fn allow_web_preview_url(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    url: String,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "allow_web_preview_url")?;
     state.web_preview_allowlist.allow_url(&url)?;
     Ok(true)
 }
 
 #[tauri::command]
-fn clear_web_preview_allowlist(state: State<'_, DesktopState>) -> Result<(), String> {
+fn clear_web_preview_allowlist(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "clear_web_preview_allowlist")?;
     state.web_preview_allowlist.clear();
     Ok(())
 }
@@ -3648,10 +4568,12 @@ pub fn format_keyring_save_error(stage: &str, detail: &str) -> String {
 /// In `NOUS_TEST_INSTANCE=1` mode, stores credentials only in memory so OS Keychain is untouched.
 #[tauri::command]
 async fn save_hub_credential(
+    caller: Webview,
     state: State<'_, DesktopState>,
     hub_url: String,
     token: String,
 ) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "save_hub_credential")?;
     let (key, clean_token) = validate_save_hub_credential_inputs(&hub_url, &token)?;
     if should_skip_keyring(state.test_instance) {
         return state.test_credentials.save(key, clean_token);
@@ -3670,9 +4592,11 @@ async fn save_hub_credential(
 
 #[tauri::command]
 async fn load_hub_credential(
+    caller: Webview,
     state: State<'_, DesktopState>,
     hub_url: String,
 ) -> Result<Option<String>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "load_hub_credential")?;
     let Some(key) = normalize_hub_credential_key(&hub_url) else {
         return Ok(None);
     };
@@ -3693,9 +4617,11 @@ async fn load_hub_credential(
 
 #[tauri::command]
 async fn delete_hub_credential(
+    caller: Webview,
     state: State<'_, DesktopState>,
     hub_url: String,
 ) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "delete_hub_credential")?;
     let Some(key) = normalize_hub_credential_key(&hub_url) else {
         return Ok(false);
     };
@@ -3714,7 +4640,8 @@ async fn delete_hub_credential(
 }
 
 #[tauri::command]
-fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
+fn set_window_theme(app: AppHandle, caller: Webview, theme: String) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_window_theme")?;
     let parsed = match theme.trim().to_ascii_lowercase().as_str() {
         "light" => Some(Theme::Light),
         "dark" => Some(Theme::Dark),
@@ -3731,7 +4658,8 @@ fn set_window_theme(app: AppHandle, theme: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn set_window_theme_chrome(window: Window, dark: bool) -> Result<(), String> {
+fn set_window_theme_chrome(caller: Webview, window: Window, dark: bool) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_window_theme_chrome")?;
     #[cfg(target_os = "windows")]
     {
         apply_windows_dwm_theme_chrome(&window, dark)
@@ -3745,24 +4673,29 @@ fn set_window_theme_chrome(window: Window, dark: bool) -> Result<(), String> {
 
 #[tauri::command]
 fn register_inline_visual(
+    caller: Webview,
     state: State<'_, DesktopState>,
     html: String,
 ) -> Result<String, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "register_inline_visual")?;
     let token = state.inline_visuals.register(html)?;
     Ok(format_inline_visual_url(&token))
 }
 
 #[tauri::command]
 fn unregister_inline_visual(
+    caller: Webview,
     state: State<'_, DesktopState>,
     token_or_url: String,
 ) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "unregister_inline_visual")?;
     let _ = state.inline_visuals.unregister(&token_or_url);
     Ok(())
 }
 
 #[tauri::command]
-fn confirm_quit_ack(state: State<'_, QuitGuardState>) -> Result<(), String> {
+fn confirm_quit_ack(caller: Webview, state: State<'_, QuitGuardState>) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "confirm_quit_ack")?;
     state.ack();
     Ok(())
 }
@@ -3770,18 +4703,21 @@ fn confirm_quit_ack(state: State<'_, QuitGuardState>) -> Result<(), String> {
 #[tauri::command]
 fn confirm_app_quit(
     app: AppHandle,
+    caller: Webview,
     state: State<'_, DesktopState>,
     quit_guard: State<'_, QuitGuardState>,
-) {
+) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "confirm_app_quit")?;
     quit_guard.ack();
     state.hide_seq.fetch_add(1, Ordering::SeqCst);
     state.is_quitting.store(true, Ordering::SeqCst);
     app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
-fn set_window_title(window: Window, title: String) -> Result<(), String> {
-    ensure_trusted_cockpit_caller(window.label(), "set_window_title")?;
+fn set_window_title(caller: Webview, window: Window, title: String) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_window_title")?;
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -3791,6 +4727,7 @@ fn set_window_title(window: Window, title: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_badge_count(app: AppHandle, caller: Webview, count: Option<i64>) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_badge_count")?;
     // Only the primary `"main"` window owns global dock/taskbar badge leadership.
     if !is_primary_window_label(caller.label()) {
         return Ok(());
@@ -3816,14 +4753,34 @@ fn set_badge_count(app: AppHandle, caller: Webview, count: Option<i64>) -> Resul
 }
 
 #[tauri::command]
+fn ensure_notification_permission(app: AppHandle, caller: Webview) -> Result<String, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "ensure_notification_permission")?;
+    let notifier = app.notification();
+    let current = notifier.permission_state().map_err(|e| e.to_string())?;
+    let resolved = match current {
+        tauri_plugin_notification::PermissionState::Prompt
+        | tauri_plugin_notification::PermissionState::PromptWithRationale => {
+            notifier.request_permission().map_err(|e| e.to_string())?
+        }
+        other => other,
+    };
+    Ok(normalize_notification_permission_state(resolved).to_string())
+}
+
+#[tauri::command]
 fn send_native_notification(
     app: AppHandle,
     caller: Webview,
+    state: State<'_, DesktopState>,
     title: String,
     body: String,
+    hash_route: Option<String>,
 ) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "send_native_notification")?;
+    // Validate optional target route even before primary-window suppression so unsafe routes fail fast.
+    let validated_route = validate_optional_notification_hash_route(hash_route.as_deref())?;
     // Only the primary `"main"` window owns OS notification leadership to prevent duplicate alerts
-    // when secondary pop-out windows are open.
+    // when secondary pop-out or Spotlight windows are open.
     if !is_primary_window_label(caller.label()) {
         return Ok(false);
     }
@@ -3831,17 +4788,26 @@ fn send_native_notification(
     if clean_title.is_empty() {
         return Ok(false);
     }
-    let result = app
+    if let Some(ref clean_route) = validated_route {
+        if let Ok(mut slot) = state.last_notification_route.lock() {
+            *slot = Some(clean_route.clone());
+        }
+    }
+    let mut builder = app
         .notification()
         .builder()
         .title(clean_title)
-        .body(body.trim())
-        .show();
+        .body(body.trim());
+    if let Some(ref clean_route) = validated_route {
+        builder = builder.extra("hashRoute", clean_route);
+    }
+    let result = builder.show();
     Ok(result.is_ok())
 }
 
 #[tauri::command]
-fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+fn get_autostart_enabled(app: AppHandle, caller: Webview) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_autostart_enabled")?;
     Ok(app.autolaunch().is_enabled().unwrap_or(false))
 }
 
@@ -3849,7 +4815,12 @@ fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
 /// Returns `Ok(resulting_enabled_state)` (i.e. `Ok(false)` after cleanly disabling and `Ok(true)`
 /// after enabling) and returns `Err(message)` only on real OS/permission failure.
 #[tauri::command]
-fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+fn set_autostart_enabled(
+    app: AppHandle,
+    caller: Webview,
+    enabled: bool,
+) -> Result<bool, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_autostart_enabled")?;
     let manager = app.autolaunch();
     let res = if enabled {
         manager.enable()
@@ -3862,10 +4833,95 @@ fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> 
 
 #[tauri::command]
 fn read_dropped_file_base64(
+    caller: Webview,
     state: State<'_, DesktopState>,
     path: String,
 ) -> Result<DroppedFilePayload, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "read_dropped_file_base64")?;
     state.dropped_files.read_file_base64(&path)
+}
+
+#[tauri::command]
+fn take_pending_deep_link(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    take_pending_deep_link_for_caller(&state.pending_deep_link, caller.label())
+}
+
+#[tauri::command]
+fn set_webview_zoom(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    factor: f64,
+) -> Result<f64, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_webview_zoom")?;
+    let clamped = clamp_webview_zoom_factor(factor)?;
+    caller.set_zoom(clamped).map_err(|e| e.to_string())?;
+    if let Ok(mut map) = state.zoom_by_window.lock() {
+        map.insert(caller.label().to_string(), clamped);
+    }
+    Ok(clamped)
+}
+
+#[tauri::command]
+fn collect_desktop_diagnostics(
+    app: AppHandle,
+    caller: Webview,
+    state: State<'_, DesktopState>,
+    store: State<'_, Arc<WebBundleStore>>,
+) -> Result<DesktopDiagnosticsSnapshot, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "collect_desktop_diagnostics")?;
+    let active_profile = state
+        .profile
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "work".to_string());
+    let web_bundle = store.status(is_main_window_on_nous_app(&app));
+    let raw_updater_endpoint = resolve_effective_updater_endpoint(None).or_else(|| {
+        app.config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|u| u.get("endpoints"))
+            .and_then(|e| e.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+    });
+    let monitors: Vec<DiagnosticMonitorInfo> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let work = m.work_area();
+            DiagnosticMonitorInfo {
+                name: m.name().cloned(),
+                scale_factor: m.scale_factor(),
+                work_area_x: work.position.x,
+                work_area_y: work.position.y,
+                work_area_width: work.size.width,
+                work_area_height: work.size.height,
+            }
+        })
+        .collect();
+    let profiles = discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
+    #[cfg(target_os = "macos")]
+    let cua_helper_present = resolve_macos_cua_helper_bundle_path().1;
+    #[cfg(not(target_os = "macos"))]
+    let cua_helper_present = false;
+
+    Ok(build_desktop_diagnostics_snapshot(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env!("CARGO_PKG_VERSION"),
+        &active_profile,
+        web_bundle,
+        raw_updater_endpoint.as_deref(),
+        monitors,
+        &profiles,
+        cua_helper_present,
+    ))
 }
 
 fn resolve_effective_updater_endpoint(endpoint: Option<String>) -> Option<String> {
@@ -3887,7 +4943,11 @@ fn build_configured_updater(
     endpoint: Option<&str>,
     timeout_ms: Option<u64>,
 ) -> Result<tauri_plugin_updater::Updater, String> {
-    let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(1_000, 120_000));
+    let timeout = Duration::from_millis(
+        timeout_ms
+            .unwrap_or(UPDATER_CHECK_TIMEOUT_DEFAULT_MS)
+            .clamp(1_000, 120_000),
+    );
     let mut builder = app.updater_builder().timeout(timeout);
     if let Some(raw_ep) = endpoint {
         let parsed = validate_updater_endpoint(raw_ep)?;
@@ -3935,6 +4995,7 @@ async fn install_update_impl(
     state: State<'_, DesktopState>,
     endpoint: Option<String>,
     timeout_ms: Option<u64>,
+    download_timeout_ms: Option<u64>,
 ) -> Result<bool, String> {
     let explicit_ep = endpoint
         .as_deref()
@@ -3961,18 +5022,23 @@ async fn install_update_impl(
         }
     };
 
+    // Re-check for BOTH custom and default GitHub endpoints when no cached update is held
+    // (e.g. direct install call or retry after a prior failure).
     let maybe_update = match cached_update {
         Some(update) => Some(update),
-        None if explicit_ep.is_some() => {
+        None => {
             let updater = build_configured_updater(&app, effective_ep.as_deref(), timeout_ms)?;
             updater.check().await.map_err(|e| e.to_string())?
         }
-        None => None,
     };
 
-    let Some(update) = maybe_update else {
+    let Some(mut update) = maybe_update else {
         return Ok(false);
     };
+
+    // Override the 10s manifest check timeout inherited from `Updater` with a dedicated
+    // download timeout (default 300s, clamped 30s..=600s) for real release binary downloads.
+    update.timeout = Some(resolve_download_timeout(download_timeout_ms));
 
     let started = AtomicBool::new(false);
     let downloaded = AtomicU64::new(0);
@@ -3982,7 +5048,7 @@ async fn install_update_impl(
     let app_for_chunk = app.clone();
     let app_for_finish = app.clone();
 
-    update
+    let download_result = update
         .download_and_install(
             move |chunk_length, content_length| {
                 if !started.swap(true, Ordering::SeqCst) {
@@ -4027,8 +5093,18 @@ async fn install_update_impl(
                 }
             },
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+
+    if let Err(err) = download_result {
+        // Restore pending_update so clicking retry works cleanly without dropping the update handle.
+        if let Ok(mut guard) = state.pending_update.lock() {
+            *guard = Some(PendingUpdate {
+                endpoint: effective_ep,
+                update,
+            });
+        }
+        return Err(err.to_string());
+    }
 
     Ok(true)
 }
@@ -4036,50 +5112,68 @@ async fn install_update_impl(
 #[tauri::command]
 async fn check_custom_updater(
     app: AppHandle,
+    caller: Webview,
     state: State<'_, DesktopState>,
     endpoint: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<Option<CustomUpdateInfo>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "check_custom_updater")?;
     check_for_update_impl(app, state, endpoint, timeout_ms).await
 }
 
 #[tauri::command]
 async fn check_for_update(
     app: AppHandle,
+    caller: Webview,
     state: State<'_, DesktopState>,
     endpoint: Option<String>,
     timeout_ms: Option<u64>,
 ) -> Result<Option<CustomUpdateInfo>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "check_for_update")?;
     check_for_update_impl(app, state, endpoint, timeout_ms).await
 }
 
 #[tauri::command]
 async fn install_pending_update(
     app: AppHandle,
+    caller: Webview,
     state: State<'_, DesktopState>,
     endpoint: Option<String>,
     timeout_ms: Option<u64>,
+    download_timeout_ms: Option<u64>,
 ) -> Result<bool, String> {
-    install_update_impl(app, state, endpoint, timeout_ms).await
+    ensure_trusted_cockpit_caller(caller.label(), "install_pending_update")?;
+    install_update_impl(app, state, endpoint, timeout_ms, download_timeout_ms).await
 }
 
 #[tauri::command]
 async fn install_update(
     app: AppHandle,
+    caller: Webview,
     state: State<'_, DesktopState>,
     endpoint: Option<String>,
     timeout_ms: Option<u64>,
+    download_timeout_ms: Option<u64>,
 ) -> Result<bool, String> {
-    install_update_impl(app, state, endpoint, timeout_ms).await
+    ensure_trusted_cockpit_caller(caller.label(), "install_update")?;
+    install_update_impl(app, state, endpoint, timeout_ms, download_timeout_ms).await
 }
 
 #[tauri::command]
-fn check_local_binary_update(state: State<'_, DesktopState>) -> LocalBinaryUpdateStatus {
-    detect_local_binary_update(state.launch_binary.as_ref(), env!("CARGO_PKG_VERSION"))
+fn check_local_binary_update(
+    caller: Webview,
+    state: State<'_, DesktopState>,
+) -> Result<LocalBinaryUpdateStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "check_local_binary_update")?;
+    Ok(detect_local_binary_update(
+        state.launch_binary.as_ref(),
+        env!("CARGO_PKG_VERSION"),
+    ))
 }
 
 #[tauri::command]
-fn relaunch_desktop_app(app: AppHandle) {
+fn relaunch_desktop_app(app: AppHandle, caller: Webview) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "relaunch_desktop_app")?;
     cancel_pending_main_window_hide(&app);
     if let Some(guard) = app.try_state::<QuitGuardState>() {
         guard.ack();
@@ -4106,7 +5200,7 @@ fn relaunch_desktop_app(app: AppHandle) {
                     .spawn();
                 if spawned.is_ok() {
                     app.exit(0);
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -4116,7 +5210,8 @@ fn relaunch_desktop_app(app: AppHandle) {
 }
 
 #[tauri::command]
-async fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, String> {
+async fn read_clipboard_text(app: AppHandle, caller: Webview) -> Result<Option<String>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "read_clipboard_text")?;
     // Run on a blocking worker thread (never the main thread) to prevent Linux X11/Wayland deadlocks.
     tauri::async_runtime::spawn_blocking(move || match app.clipboard().read_text() {
         Ok(text) => Ok(Some(text)),
@@ -4127,7 +5222,12 @@ async fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-async fn write_clipboard_text(app: AppHandle, text: String) -> Result<(), String> {
+async fn write_clipboard_text(
+    app: AppHandle,
+    caller: Webview,
+    text: String,
+) -> Result<(), String> {
+    ensure_trusted_cockpit_caller(caller.label(), "write_clipboard_text")?;
     tauri::async_runtime::spawn_blocking(move || {
         app.clipboard().write_text(text).map_err(|e| e.to_string())
     })
@@ -4136,7 +5236,11 @@ async fn write_clipboard_text(app: AppHandle, text: String) -> Result<(), String
 }
 
 #[tauri::command]
-async fn open_macos_privacy_pane(pane: String) -> Result<MacOsCuaActionResult, String> {
+async fn open_macos_privacy_pane(
+    caller: Webview,
+    pane: String,
+) -> Result<MacOsCuaActionResult, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "open_macos_privacy_pane")?;
     let url = macos_privacy_pane_url(&pane)?;
     #[cfg(target_os = "macos")]
     {
@@ -4178,7 +5282,11 @@ async fn open_macos_privacy_pane(pane: String) -> Result<MacOsCuaActionResult, S
 }
 
 #[tauri::command]
-async fn trigger_macos_cua_permission_prompt(kind: String) -> Result<MacOsCuaActionResult, String> {
+async fn trigger_macos_cua_permission_prompt(
+    caller: Webview,
+    kind: String,
+) -> Result<MacOsCuaActionResult, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "trigger_macos_cua_permission_prompt")?;
     let normalized = normalize_macos_cua_permission_kind(&kind)?;
     #[cfg(target_os = "macos")]
     {
@@ -4246,7 +5354,8 @@ async fn trigger_macos_cua_permission_prompt(kind: String) -> Result<MacOsCuaAct
 }
 
 #[tauri::command]
-async fn reveal_cua_helper_in_finder() -> Result<MacOsCuaActionResult, String> {
+async fn reveal_cua_helper_in_finder(caller: Webview) -> Result<MacOsCuaActionResult, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "reveal_cua_helper_in_finder")?;
     #[cfg(target_os = "macos")]
     {
         return tauri::async_runtime::spawn_blocking(move || {
@@ -4313,7 +5422,8 @@ async fn reveal_cua_helper_in_finder() -> Result<MacOsCuaActionResult, String> {
 }
 
 #[tauri::command]
-async fn reset_macos_cua_permissions() -> Result<MacOsCuaActionResult, String> {
+async fn reset_macos_cua_permissions(caller: Webview) -> Result<MacOsCuaActionResult, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "reset_macos_cua_permissions")?;
     #[cfg(target_os = "macos")]
     {
         return tauri::async_runtime::spawn_blocking(move || {
@@ -4553,23 +5663,31 @@ fn trigger_safe_mode_builtin_reset(app: &AppHandle) {
 #[tauri::command]
 fn get_web_bundle_status(
     app: AppHandle,
+    caller: Webview,
     store: State<'_, Arc<WebBundleStore>>,
-) -> WebBundleStatus {
-    store.status(is_main_window_on_nous_app(&app))
+) -> Result<WebBundleStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "get_web_bundle_status")?;
+    Ok(store.status(is_main_window_on_nous_app(&app)))
 }
 
 #[tauri::command]
 async fn sync_hub_web_bundle(
     app: AppHandle,
+    caller: Webview,
     store: State<'_, Arc<WebBundleStore>>,
     hub_url: String,
     token: Option<String>,
     force_reload: Option<bool>,
 ) -> Result<SyncWebBundleResult, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "sync_hub_web_bundle")?;
     let trimmed_url = hub_url.trim().trim_end_matches('/').to_string();
     if !is_allowed_external_url(&trimmed_url) {
         return Err("Invalid Hub URL: expected http:// or https://".to_string());
     }
+
+    let store_arc = Arc::clone(store.inner());
+    // Single-flight async lock so concurrent windows or rapid triggers serialize cleanly.
+    let _sync_guard = store_arc.sync_lock.lock().await;
 
     let (skip_keyring, in_memory_token) = app
         .try_state::<DesktopState>()
@@ -4592,7 +5710,6 @@ async fn sync_hub_web_bundle(
     .unwrap_or(None);
 
     let currently_on_hub = is_main_window_on_nous_app(&app).unwrap_or(false);
-    let store_arc = Arc::clone(store.inner());
     let (status_kind, reloaded, message, bundle_status) = web_bundle::fetch_and_install_hub_bundle(
         &store_arc,
         &trimmed_url,
@@ -4626,9 +5743,11 @@ async fn sync_hub_web_bundle(
 #[tauri::command]
 fn set_web_bundle_follow_hub(
     app: AppHandle,
+    caller: Webview,
     store: State<'_, Arc<WebBundleStore>>,
     enabled: bool,
 ) -> Result<WebBundleStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "set_web_bundle_follow_hub")?;
     let _ = store.set_follow_hub(enabled)?;
     Ok(store.status(is_main_window_on_nous_app(&app)))
 }
@@ -4636,8 +5755,10 @@ fn set_web_bundle_follow_hub(
 #[tauri::command]
 fn reset_web_bundle_to_builtin(
     app: AppHandle,
+    caller: Webview,
     store: State<'_, Arc<WebBundleStore>>,
 ) -> Result<WebBundleStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "reset_web_bundle_to_builtin")?;
     let status = store.reset_to_builtin(None, None)?;
     let should_navigate = is_main_window_on_nous_app(&app).unwrap_or(true);
     if should_navigate {
@@ -4653,23 +5774,34 @@ fn reset_web_bundle_to_builtin(
 #[tauri::command]
 fn confirm_web_bundle_boot(
     app: AppHandle,
+    caller: Webview,
     store: State<'_, Arc<WebBundleStore>>,
-) -> WebBundleStatus {
-    let _ = store.watchdog.confirm();
-    store.status(is_main_window_on_nous_app(&app))
+) -> Result<WebBundleStatus, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "confirm_web_bundle_boot")?;
+    if is_primary_window_label(caller.label()) {
+        let _ = store.watchdog.confirm();
+        store.prefs_bridge.clear();
+    }
+    Ok(store.status(is_main_window_on_nous_app(&app)))
 }
 
 #[tauri::command]
 fn save_web_prefs_bridge(
+    caller: Webview,
     store: State<'_, Arc<WebBundleStore>>,
     entries: HashMap<String, String>,
 ) -> Result<usize, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "save_web_prefs_bridge")?;
     store.prefs_bridge.save(entries)
 }
 
 #[tauri::command]
-fn take_web_prefs_bridge(store: State<'_, Arc<WebBundleStore>>) -> HashMap<String, String> {
-    store.prefs_bridge.take()
+fn take_web_prefs_bridge(
+    caller: Webview,
+    store: State<'_, Arc<WebBundleStore>>,
+) -> Result<HashMap<String, String>, String> {
+    ensure_trusted_cockpit_caller(caller.label(), "take_web_prefs_bridge")?;
+    Ok(store.prefs_bridge.take())
 }
 
 fn switch_profile(app: &AppHandle, profile: &str) {
@@ -4701,9 +5833,26 @@ fn trigger_update_check(app: &AppHandle) {
 fn build_tray_menu(
     app: &tauri::App,
     discovered_profiles: &[LocalProfileSummary],
-) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>)> {
+) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)> {
     let menu = Menu::new(app)?;
+    let status_item = MenuItem::with_id(
+        app,
+        "tray:status_header",
+        format_tray_connection_status_label("degraded", ""),
+        false,
+        None::<&str>,
+    )?;
+    menu.append(&status_item)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+
     let show_item = MenuItem::with_id(app, "tray:show", "显示主窗口", true, None::<&str>)?;
+    let spotlight_item = MenuItem::with_id(
+        app,
+        "tray:spotlight",
+        "快速派单 (Quick Dispatch)",
+        true,
+        None::<&str>,
+    )?;
     let inbox_item = MenuItem::with_id(
         app,
         "tray:inbox",
@@ -4712,6 +5861,7 @@ fn build_tray_menu(
         None::<&str>,
     )?;
     menu.append(&show_item)?;
+    menu.append(&spotlight_item)?;
     menu.append(&inbox_item)?;
 
     if !discovered_profiles.is_empty() {
@@ -4746,7 +5896,7 @@ fn build_tray_menu(
 
     let quit_item = MenuItem::with_id(app, "tray:quit", "退出 Nous", true, None::<&str>)?;
     menu.append(&quit_item)?;
-    Ok((menu, inbox_item))
+    Ok((menu, status_item, inbox_item))
 }
 
 #[allow(dead_code)]
@@ -4808,6 +5958,8 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::copy(app, Some("拷贝"))?,
             &PredefinedMenuItem::paste(app, Some("粘贴"))?,
             &PredefinedMenuItem::select_all(app, Some("全选"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "app:find", "查找", true, Some("CmdOrCtrl+F"))?,
         ],
     )?;
 
@@ -4832,6 +5984,10 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             )?,
             &MenuItem::with_id(app, "app:reload_data", "刷新数据", true, Some("CmdOrCtrl+R"))?,
             &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "app:zoom_in", "放大", true, Some("CmdOrCtrl+="))?,
+            &MenuItem::with_id(app, "app:zoom_out", "缩小", true, Some("CmdOrCtrl+-"))?,
+            &MenuItem::with_id(app, "app:zoom_reset", "实际大小", true, Some("CmdOrCtrl+0"))?,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::fullscreen(app, Some("进入 / 退出全屏"))?,
         ],
     )?;
@@ -4843,6 +5999,13 @@ fn build_app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         &[
             &PredefinedMenuItem::minimize(app, Some("最小化"))?,
             &PredefinedMenuItem::zoom(app, Some("缩放"))?,
+            &MenuItem::with_id(
+                app,
+                "app:toggle_always_on_top",
+                "置顶窗口",
+                true,
+                None::<&str>,
+            )?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "app:show_main", "显示主窗口", true, None::<&str>)?,
         ],
@@ -4936,8 +6099,11 @@ fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
     }
     match id {
         "tray:show" => focus_main_window(app),
-        "tray:new_session" => emit_native_action(app, "new-session"),
-        "tray:settings" => emit_native_action(app, "open-settings"),
+        "tray:spotlight" => {
+            let _ = show_spotlight_hud_impl(app);
+        }
+        "tray:new_session" => emit_native_action_to_main(app, "new-session"),
+        "tray:settings" => emit_native_action_to_main(app, "open-settings"),
         "tray:check_updates" => trigger_update_check(app),
         "tray:reset_web_bundle" => trigger_safe_mode_builtin_reset(app),
         "tray:quit" => request_app_quit(app),
@@ -4947,12 +6113,19 @@ fn dispatch_tray_menu_event(app: &AppHandle, id: &str) {
 
 fn dispatch_app_menu_event(app: &AppHandle, id: &str) {
     match id {
-        "app:new_session" => emit_native_action(app, "new-session"),
-        "app:settings" => emit_native_action(app, "open-settings"),
-        "app:toggle_sidebar" => emit_native_action(app, "toggle-sidebar"),
-        "app:toggle_inspector" => emit_native_action(app, "toggle-inspector"),
-        "app:command_palette" => emit_native_action(app, "open-command-palette"),
-        "app:reload_data" => emit_native_action(app, "reload-data"),
+        "app:new_session" => emit_native_action_to_focused_cockpit(app, "new-session"),
+        "app:settings" => emit_native_action_to_focused_cockpit(app, "open-settings"),
+        "app:toggle_sidebar" => emit_native_action_to_focused_cockpit(app, "toggle-sidebar"),
+        "app:toggle_inspector" => emit_native_action_to_focused_cockpit(app, "toggle-inspector"),
+        "app:command_palette" => {
+            emit_native_action_to_focused_cockpit(app, "open-command-palette")
+        }
+        "app:reload_data" => emit_native_action_to_focused_cockpit(app, "reload-data"),
+        "app:find" => emit_native_action_to_focused_cockpit(app, "find"),
+        "app:zoom_in" => apply_zoom_menu_action(app, Some(WEBVIEW_ZOOM_STEP)),
+        "app:zoom_out" => apply_zoom_menu_action(app, Some(-WEBVIEW_ZOOM_STEP)),
+        "app:zoom_reset" => apply_zoom_menu_action(app, None),
+        "app:toggle_always_on_top" => toggle_always_on_top_menu_action(app),
         "app:check_updates" => trigger_update_check(app),
         "app:reset_web_bundle" => trigger_safe_mode_builtin_reset(app),
         "app:show_main" => focus_main_window(app),
@@ -4999,12 +6172,20 @@ pub fn run() {
             )
         });
 
-    // Persist window size, position, and maximized state (exclude VISIBLE so tray-hidden apps reopen visibly).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    }
+
+    // Persist window size, position, and maximized state ONLY for `"main"` (exclude VISIBLE so
+    // tray-hidden apps reopen visibly, and filter out ephemeral `nous-popout-*` UUID windows and
+    // transient `"nous-spotlight"` HUD so `.window-state.json` never grows unboundedly).
     // Skipped in `NOUS_TEST_INSTANCE=1` mode so user `.window-state.json` is never modified.
     if !test_instance {
         builder = builder.plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
+                .with_filter(|label| should_persist_window_state_for_label(label))
                 .build(),
         );
     }
@@ -5032,9 +6213,16 @@ pub fn run() {
             mac_vibrancy_active: AtomicBool::new(false),
             fullscreen_by_window: Mutex::new(HashMap::new()),
             fullscreen_probe_by_window: Mutex::new(FullscreenResizeProbeState::new()),
+            tray_status_item: Mutex::new(None),
             tray_pending_item: Mutex::new(None),
+            pending_deep_link: Mutex::new(None),
+            zoom_by_window: Mutex::new(HashMap::new()),
             launch_binary: capture_current_binary_fingerprint(),
             pending_update: Mutex::new(None),
+            global_shortcut: Mutex::new(GlobalShortcutStatus::default()),
+            global_shortcut_config_path: Mutex::new(None),
+            spotlight_pinned_or_busy: AtomicBool::new(false),
+            last_notification_route: Mutex::new(None),
             test_instance,
             test_data_dir,
             test_credentials: InMemoryCredentialStore::new(),
@@ -5051,6 +6239,12 @@ pub fn run() {
             set_window_always_on_top,
             get_window_always_on_top,
             open_route_window,
+            get_global_shortcut,
+            set_global_shortcut,
+            toggle_spotlight_hud,
+            hide_spotlight_hud,
+            focus_main_with_route,
+            open_last_notification_route,
             list_local_profiles,
             get_local_profile_credentials,
             set_tray_status,
@@ -5075,10 +6269,14 @@ pub fn run() {
             confirm_app_quit,
             set_window_title,
             set_badge_count,
+            ensure_notification_permission,
             send_native_notification,
             get_autostart_enabled,
             set_autostart_enabled,
             read_dropped_file_base64,
+            take_pending_deep_link,
+            set_webview_zoom,
+            collect_desktop_diagnostics,
             check_custom_updater,
             check_for_update,
             check_local_binary_update,
@@ -5210,14 +6408,61 @@ pub fn run() {
                 app.set_menu(app_menu)?;
             }
 
+            // Initialize global shortcut config path & restore persisted global shortcut (skipped in test_instance mode).
+            let shortcut_cfg_path = resolve_global_shortcut_config_path(
+                app.path().app_data_dir().ok().as_deref(),
+                test_data_dir_for_setup.as_deref(),
+            );
+            if let Some(state) = app.try_state::<DesktopState>() {
+                if let Ok(mut slot) = state.global_shortcut_config_path.lock() {
+                    *slot = shortcut_cfg_path.clone();
+                }
+                if let Some(ref path) = shortcut_cfg_path {
+                    if let Some(saved) = load_global_shortcut_config_from(path) {
+                        if let Some(spec) = saved.shortcut {
+                            let _ = apply_global_shortcut_impl(app.handle(), &state, Some(spec), false);
+                        }
+                    }
+                }
+            }
+
+            // Wire OS notification click-to-jump handler (bringing `"main"` to foreground and
+            // dispatching `nous:navigate-route` for the notification's validated hash route).
+            if !test_instance {
+                let app_for_notif = app.handle().clone();
+                let _ = app.notification().on_action(move |action| {
+                    let from_extra = action
+                        .notification()
+                        .and_then(|n| n.extra().get("hashRoute"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let route_candidate = from_extra.or_else(|| {
+                        app_for_notif
+                            .try_state::<DesktopState>()
+                            .and_then(|s| s.last_notification_route.lock().ok().and_then(|g| g.clone()))
+                    });
+                    if let Some(raw_route) = route_candidate {
+                        if let Ok(clean_route) = validate_popout_hash_route(&raw_route) {
+                            let _ = dispatch_validated_hash_route(&app_for_notif, &clean_route);
+                            return;
+                        }
+                    }
+                    focus_main_window(&app_for_notif);
+                });
+            }
+
             // Build localized Chinese system tray menu listing ONLY actually discovered local profiles.
             // Skipped in `NOUS_TEST_INSTANCE=1` mode so test instances never leave lingering tray
             // icons or collide with headless environments lacking a StatusNotifier daemon.
             if !test_instance {
                 let discovered_profiles =
                     discover_local_profiles_in(resolve_profiles_root_dir().as_deref());
-                let (tray_menu, tray_pending_item) = build_tray_menu(app, &discovered_profiles)?;
+                let (tray_menu, tray_status_item, tray_pending_item) =
+                    build_tray_menu(app, &discovered_profiles)?;
                 if let Some(state) = app.try_state::<DesktopState>() {
+                    if let Ok(mut slot) = state.tray_status_item.lock() {
+                        *slot = Some(tray_status_item);
+                    }
                     if let Ok(mut slot) = state.tray_pending_item.lock() {
                         *slot = Some(tray_pending_item);
                     }
@@ -5243,7 +6488,7 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            let _ = toggle_main_window(tray.app_handle().clone());
+                            let _ = toggle_main_window_internal(tray.app_handle());
                         }
                     })
                     .build(app)?;
@@ -5297,7 +6542,20 @@ pub fn run() {
                     if let Ok(mut probe) = state.fullscreen_probe_by_window.lock() {
                         probe.remove(window.label());
                     }
+                    if let Ok(mut zooms) = state.zoom_by_window.lock() {
+                        zooms.remove(window.label());
+                    }
                     state.drag_hover_by_window.remove(window.label());
+                }
+            }
+            // Auto-hide transient Spotlight HUD when it loses focus (unless pinned/busy).
+            WindowEvent::Focused(false) => {
+                let app = window.app_handle();
+                let pinned_or_busy = app
+                    .try_state::<DesktopState>()
+                    .is_some_and(|s| s.spotlight_pinned_or_busy.load(Ordering::SeqCst));
+                if should_hide_spotlight_on_blur(window.label(), pinned_or_busy) {
+                    let _ = window.hide();
                 }
             }
             // Sync keyboard focus directly into WebView2 when the Windows window becomes active
@@ -5357,9 +6615,20 @@ pub fn run() {
                 }
             }
             // Hide to tray on close unless confirmed quit, NOUS_QUIT_ON_CLOSE=1, or NOUS_TEST_INSTANCE=1
+            // Spotlight HUD prevents close and hides so subsequent summons stay < 50ms.
             // Secondary pop-out windows always close and destroy cleanly (along with any child preview).
             WindowEvent::CloseRequested { api, .. } => {
                 let app = window.app_handle();
+                if window.label() == SPOTLIGHT_WINDOW_LABEL {
+                    let quitting = app
+                        .try_state::<DesktopState>()
+                        .is_some_and(|s| s.is_quitting.load(Ordering::SeqCst));
+                    if !quitting {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    return;
+                }
                 if window.label() != "main" {
                     close_web_preview_webview_for_host(app, window.label());
                     return;
@@ -7480,5 +8749,544 @@ mod tests {
         for non_route_id in ["tray:show", "tray:new_session", "tray:quit", "tray:unknown", ""] {
             assert_eq!(tray_menu_route_for_id(non_route_id), None);
         }
+    }
+
+    #[test]
+    fn validates_global_shortcut_spec_and_persistence() {
+        // Valid shortcuts canonicalize cleanly
+        assert_eq!(
+            validate_global_shortcut_spec("CmdOrCtrl+Shift+Space").unwrap(),
+            "CmdOrCtrl+Shift+Space"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("commandorcontrol+shift+space").unwrap(),
+            "CmdOrCtrl+Shift+Space"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Alt+Space").unwrap(),
+            "Alt+Space"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Option+k").unwrap(),
+            "Alt+K"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Ctrl+Alt+F12").unwrap(),
+            "Ctrl+Alt+F12"
+        );
+        assert_eq!(
+            validate_global_shortcut_spec("Super+KeyP").unwrap(),
+            "Super+P"
+        );
+
+        // Invalid shortcuts are strictly rejected
+        for bad in [
+            "",
+            "   ",
+            "Space",
+            "A",
+            "Shift",
+            "CmdOrCtrl+",
+            "+Space",
+            "Shift+Shift+Space",
+            "CmdOrCtrl + Space",
+            "UnknownMod+Space",
+            "CmdOrCtrl+InvalidKey",
+            "CmdOrCtrl+F25",
+            "CmdOrCtrl+Space\n",
+            "CmdOrCtrl+<script>",
+        ] {
+            assert!(
+                validate_global_shortcut_spec(bad).is_err(),
+                "expected invalid shortcut to be rejected: {:?}",
+                bad
+            );
+        }
+
+        // Persistence round-trip & test_instance bypass
+        assert!(!should_register_global_shortcut(true, Some("CmdOrCtrl+Shift+Space")));
+        assert!(!should_register_global_shortcut(false, None));
+        assert!(!should_register_global_shortcut(false, Some("   ")));
+        assert!(should_register_global_shortcut(false, Some("CmdOrCtrl+Shift+Space")));
+
+        let tmp = make_temp_dir("global-shortcut-cfg");
+        let cfg_path = resolve_global_shortcut_config_path(Some(&tmp), None).unwrap();
+        assert!(cfg_path.ends_with(GLOBAL_SHORTCUT_CONFIG_FILE));
+        save_global_shortcut_config_to(
+            &cfg_path,
+            &GlobalShortcutConfig {
+                shortcut: Some("Alt+Space".to_string()),
+            },
+        )
+        .unwrap();
+        let loaded = load_global_shortcut_config_from(&cfg_path).unwrap();
+        assert_eq!(loaded.shortcut.as_deref(), Some("Alt+Space"));
+
+        // Corrupt/invalid shortcut in JSON degrades safely to None
+        fs::write(&cfg_path, r#"{"shortcut":"not-a-valid-shortcut"}"#).unwrap();
+        let sanitized = load_global_shortcut_config_from(&cfg_path).unwrap();
+        assert_eq!(sanitized.shortcut, None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_spotlight_trust_boundary_leadership_and_geometry() {
+        // Spotlight is trusted for cockpit commands, but NEVER primary for tray/badge/notifications
+        assert!(is_trusted_cockpit_webview_label(SPOTLIGHT_WINDOW_LABEL));
+        assert!(!is_primary_window_label(SPOTLIGHT_WINDOW_LABEL));
+        assert!(is_primary_window_label("main"));
+        assert!(!should_persist_window_state_for_label(SPOTLIGHT_WINDOW_LABEL));
+
+        // Untrusted web-preview webviews are rejected on ALL new Spotlight & shortcut commands
+        for cmd in [
+            "get_global_shortcut",
+            "set_global_shortcut",
+            "toggle_spotlight_hud",
+            "hide_spotlight_hud",
+            "focus_main_with_route",
+            "open_last_notification_route",
+        ] {
+            assert!(ensure_trusted_cockpit_caller("main", cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller(SPOTLIGHT_WINDOW_LABEL, cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller("nous-popout-abcd1234", cmd).is_ok());
+
+            for untrusted in [
+                WEB_PREVIEW_WEBVIEW_LABEL,
+                &web_preview_child_label_for_host("main"),
+                &web_preview_child_label_for_host(SPOTLIGHT_WINDOW_LABEL),
+                "nous-spotlight-evil",
+                "",
+                "external",
+            ] {
+                assert!(
+                    ensure_trusted_cockpit_caller(untrusted, cmd).is_err(),
+                    "untrusted '{}' must be rejected for {}",
+                    untrusted,
+                    cmd
+                );
+            }
+        }
+
+        // Upper-third positioning & blur hide policy
+        let (x, y) = compute_spotlight_upper_third_position(0, 0, 1920, 1080, 640, 420);
+        assert_eq!(x, 640);
+        assert!(y > 150 && y < 300);
+        assert!(should_hide_spotlight_on_blur(SPOTLIGHT_WINDOW_LABEL, false));
+        assert!(!should_hide_spotlight_on_blur(SPOTLIGHT_WINDOW_LABEL, true));
+        assert!(!should_hide_spotlight_on_blur("main", false));
+        assert!(build_spotlight_opened_dispatch_js().contains(SPOTLIGHT_OPENED_EVENT));
+    }
+
+    #[test]
+    fn validates_notification_hash_routes_strictly() {
+        assert_eq!(validate_notification_hash_route(None).unwrap(), None);
+        assert_eq!(validate_notification_hash_route(Some("  ")).unwrap(), None);
+        assert_eq!(
+            validate_notification_hash_route(Some("#/session/sess_123")).unwrap().as_deref(),
+            Some("#/session/sess_123")
+        );
+        assert_eq!(
+            validate_notification_hash_route(Some("#/inbox")).unwrap().as_deref(),
+            Some("#/inbox")
+        );
+        assert_eq!(
+            validate_notification_hash_route(Some("#/browser?node=n1&mode=interactive"))
+                .unwrap()
+                .as_deref(),
+            Some("#/browser?node=n1&mode=interactive")
+        );
+
+        for bad in [
+            "javascript:alert(1)",
+            "#/javascript:alert(1)",
+            "#//evil.com/phish",
+            "#/session/<script>alert(1)</script>",
+            "https://example.com/#/inbox",
+            "#/session/bad\\slash",
+            "#/session/bad\nline",
+        ] {
+            assert!(
+                validate_notification_hash_route(Some(bad)).is_err(),
+                "expected invalid notification route rejected: {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_caller_webview_guard_on_every_registered_tauri_command_and_scopes_capabilities() {
+        // 1. capabilities/default.json must scope strictly by `webviews` (never `windows`),
+        //    excluding untrusted embedded `web-preview-*` child webviews.
+        let cap_raw = include_str!("../capabilities/default.json");
+        let cap: Value = serde_json::from_str(cap_raw).expect("valid capabilities/default.json");
+        assert!(
+            cap.get("windows").is_none(),
+            "capabilities/default.json must not use `windows` (which includes web-preview child webviews)"
+        );
+        let webviews: Vec<&str> = cap["webviews"]
+            .as_array()
+            .expect("capabilities/default.json must declare `webviews`")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(webviews.contains(&"main"));
+        assert!(webviews.contains(&"nous-popout-*"));
+        assert!(webviews.contains(&SPOTLIGHT_WINDOW_LABEL));
+        assert!(!webviews.iter().any(|w| w.contains("web-preview")));
+
+        // 2. Every registered command in `tauri::generate_handler![...]` must accept
+        //    `caller: Webview`, validate `caller.label()`, and never use `window.label()` for trust checks.
+        let src = include_str!("lib.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains("ensure_trusted_cockpit_caller(window.label()"),
+            "commands must validate caller.label(), never window.label()"
+        );
+
+        let handler_start = prod_src
+            .find("tauri::generate_handler![")
+            .expect("generate_handler! must exist");
+        let after_start = &prod_src[handler_start + "tauri::generate_handler![".len()..];
+        let handler_end = after_start.find(']').expect("generate_handler! closing bracket");
+        let commands: Vec<&str> = after_start[..handler_end]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(
+            commands.len() >= 66,
+            "expected >= 66 registered commands, found {}",
+            commands.len()
+        );
+
+        for cmd in &commands {
+            // Runtime guard rejects untrusted web-preview child webviews for every command name
+            assert!(ensure_trusted_cockpit_caller("main", cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller("nous-popout-1234abcd", cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller(SPOTLIGHT_WINDOW_LABEL, cmd).is_ok());
+            assert!(ensure_trusted_cockpit_caller("web-preview-main", cmd).is_err());
+            assert!(
+                ensure_trusted_cockpit_caller("web-preview-nous-popout-1234abcd", cmd).is_err()
+            );
+
+            // Static audit of each #[tauri::command] definition
+            let fn_needle = format!("fn {}(", cmd);
+            let fn_pos = prod_src
+                .find(&fn_needle)
+                .unwrap_or_else(|| panic!("command definition missing for {}", cmd));
+            let attr_window_start = fn_pos.saturating_sub(80);
+            assert!(
+                prod_src[attr_window_start..fn_pos].contains("#[tauri::command]"),
+                "command {} must be annotated with #[tauri::command]",
+                cmd
+            );
+            let body_slice = &prod_src[fn_pos..(fn_pos + 700).min(prod_src.len())];
+            assert!(
+                body_slice.contains("caller: Webview"),
+                "command {} must accept `caller: Webview`",
+                cmd
+            );
+            assert!(
+                body_slice.contains("ensure_trusted_cockpit_caller(caller.label()")
+                    || body_slice.contains("ensure_trusted_cockpit_caller(&host_label")
+                    || body_slice.contains("take_pending_deep_link_for_caller(&state.pending_deep_link, caller.label())"),
+                "command {} must guard caller.label() via ensure_trusted_cockpit_caller",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_updater_download_timeout_and_preserves_retry_semantics() {
+        // Default download timeout is 300s — far above the 10s manifest check timeout
+        assert_eq!(
+            resolve_download_timeout(None),
+            Duration::from_millis(UPDATER_DOWNLOAD_TIMEOUT_DEFAULT_MS)
+        );
+        assert!(resolve_download_timeout(None) > Duration::from_millis(UPDATER_CHECK_TIMEOUT_DEFAULT_MS));
+
+        // Clamped strictly to [30s, 600s]
+        assert_eq!(
+            resolve_download_timeout(Some(0)),
+            Duration::from_millis(UPDATER_DOWNLOAD_TIMEOUT_MIN_MS)
+        );
+        assert_eq!(
+            resolve_download_timeout(Some(10_000)),
+            Duration::from_millis(UPDATER_DOWNLOAD_TIMEOUT_MIN_MS)
+        );
+        assert_eq!(
+            resolve_download_timeout(Some(120_000)),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            resolve_download_timeout(Some(999_999)),
+            Duration::from_millis(UPDATER_DOWNLOAD_TIMEOUT_MAX_MS)
+        );
+
+        // Verify install_update_impl overrides update.timeout, re-checks on cache miss for default
+        // endpoint too, and restores pending_update on download failure.
+        let src = include_str!("lib.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(prod_src.contains("update.timeout = Some(resolve_download_timeout(download_timeout_ms));"));
+        assert!(!prod_src.contains("None if explicit_ep.is_some() =>"));
+        assert!(prod_src.contains("if let Err(err) = download_result {"));
+    }
+
+    #[test]
+    fn queues_cold_start_deep_links_safely_and_registers_linux_mime_scheme() {
+        let slot: Mutex<Option<String>> = Mutex::new(None);
+
+        // Unsafe routes are rejected without mutating the slot
+        assert!(store_pending_deep_link(&slot, "javascript:alert(1)").is_err());
+        assert_eq!(take_pending_deep_link_for_caller(&slot, "main").unwrap(), None);
+
+        // Store valid cold-start route
+        assert_eq!(
+            store_pending_deep_link(&slot, "#/session/sess_cold_1").unwrap(),
+            "#/session/sess_cold_1"
+        );
+
+        // Untrusted web-preview webview is rejected and cannot read or steal the route
+        assert!(take_pending_deep_link_for_caller(&slot, "web-preview-main").is_err());
+        assert!(
+            take_pending_deep_link_for_caller(&slot, "web-preview-nous-popout-1234abcd").is_err()
+        );
+
+        // Secondary pop-out window returns Ok(None) without stealing the route from main
+        assert_eq!(
+            take_pending_deep_link_for_caller(&slot, "nous-popout-1234abcd").unwrap(),
+            None
+        );
+
+        // Newer deep link replaces older unconsumed one
+        assert_eq!(
+            store_pending_deep_link(&slot, "#/workstreams/ws_cold_2").unwrap(),
+            "#/workstreams/ws_cold_2"
+        );
+
+        // Main window consumes it once
+        assert_eq!(
+            take_pending_deep_link_for_caller(&slot, "main").unwrap().as_deref(),
+            Some("#/workstreams/ws_cold_2")
+        );
+        assert_eq!(take_pending_deep_link_for_caller(&slot, "main").unwrap(), None);
+
+        // Linux desktop entry & tauri.conf.json register x-scheme-handler/nous
+        let conf_raw = include_str!("../tauri.conf.json");
+        let conf: Value = serde_json::from_str(conf_raw).expect("valid tauri.conf.json");
+        assert_eq!(
+            conf["bundle"]["linux"]["deb"]["desktopTemplate"].as_str(),
+            Some("./linux/nous.desktop")
+        );
+        assert_eq!(
+            conf["bundle"]["linux"]["rpm"]["desktopTemplate"].as_str(),
+            Some("./linux/nous.desktop")
+        );
+        let desktop_tpl = include_str!("../linux/nous.desktop");
+        assert!(desktop_tpl.contains("MimeType=x-scheme-handler/nous;"));
+        assert!(desktop_tpl.contains("Exec={{exec}} %U"));
+    }
+
+    #[test]
+    fn selects_focused_cockpit_window_without_stealing_focus_and_filters_window_state() {
+        // Focused secondary pop-out window receives menu accelerators instead of stealing to main
+        assert_eq!(
+            select_target_cockpit_label([
+                ("main", false),
+                ("nous-popout-deadbeef", true),
+            ])
+            .as_deref(),
+            Some("nous-popout-deadbeef")
+        );
+
+        // Focused main window wins when main is focused
+        assert_eq!(
+            select_target_cockpit_label([
+                ("main", true),
+                ("nous-popout-deadbeef", false),
+            ])
+            .as_deref(),
+            Some("main")
+        );
+
+        // Unfocused fallback prefers main
+        assert_eq!(
+            select_target_cockpit_label([
+                ("nous-popout-deadbeef", false),
+                ("main", false),
+            ])
+            .as_deref(),
+            Some("main")
+        );
+
+        // Untrusted child webviews are ignored even if marked focused
+        assert_eq!(
+            select_target_cockpit_label([
+                ("web-preview-main", true),
+                ("web-preview-nous-popout-deadbeef", true),
+                ("main", false),
+            ])
+            .as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            select_target_cockpit_label([("web-preview-main", true)]),
+            None
+        );
+
+        // Window-state plugin filter persists ONLY `"main"`
+        assert!(should_persist_window_state_for_label("main"));
+        assert!(!should_persist_window_state_for_label("nous-popout-1234abcd"));
+        assert!(!should_persist_window_state_for_label(SPOTLIGHT_WINDOW_LABEL));
+        assert!(!should_persist_window_state_for_label("web-preview-main"));
+        assert!(!should_persist_window_state_for_label(""));
+    }
+
+    #[test]
+    fn clamps_webview_zoom_formats_tray_status_header_and_builds_secret_free_diagnostics() {
+        // Zoom clamping & stepping
+        assert_eq!(clamp_webview_zoom_factor(0.1).unwrap(), 0.75);
+        assert_eq!(clamp_webview_zoom_factor(0.75).unwrap(), 0.75);
+        assert_eq!(clamp_webview_zoom_factor(1.0).unwrap(), 1.0);
+        assert_eq!(clamp_webview_zoom_factor(1.75).unwrap(), 1.75);
+        assert_eq!(clamp_webview_zoom_factor(3.5).unwrap(), 1.75);
+        assert!(clamp_webview_zoom_factor(f64::NAN).is_err());
+        assert!(clamp_webview_zoom_factor(f64::INFINITY).is_err());
+        assert!(clamp_webview_zoom_factor(f64::NEG_INFINITY).is_err());
+
+        let z1 = step_webview_zoom_factor(1.0, WEBVIEW_ZOOM_STEP);
+        let z2 = step_webview_zoom_factor(z1, WEBVIEW_ZOOM_STEP);
+        assert_eq!(z1, 1.1);
+        assert_eq!(z2, 1.2);
+        assert_eq!(step_webview_zoom_factor(0.75, -WEBVIEW_ZOOM_STEP), 0.75);
+        assert_eq!(step_webview_zoom_factor(1.75, WEBVIEW_ZOOM_STEP), 1.75);
+
+        // Tray connection status header formatting
+        assert_eq!(
+            format_tray_connection_status_label("online", ""),
+            "状态：● 已连接"
+        );
+        assert_eq!(
+            format_tray_connection_status_label("online", "Nous Hub (work)"),
+            "状态：● 已连接 · Nous Hub (work)"
+        );
+        assert_eq!(
+            format_tray_connection_status_label("degraded", "Nous Agent OS Cockpit"),
+            "状态：◐ 连接中 / 降级"
+        );
+        assert_eq!(
+            format_tray_connection_status_label("offline", "连接已断开"),
+            "状态：○ 未连接 · 连接已断开"
+        );
+        assert_eq!(
+            format_tray_connection_status_label("online", "line1\nline2"),
+            "状态：● 已连接"
+        );
+
+        // URL host sanitizer strips userinfo, path, query, and tokens
+        assert_eq!(
+            sanitize_url_host_only("https://user:super_secret_pw@mirror.example.test:8443/releases/latest.json?token=tok_secret_999").as_deref(),
+            Some("https://mirror.example.test:8443")
+        );
+        assert_eq!(
+            sanitize_url_host_only("https://github.com/dawnforge2026/nous/releases/latest/download/latest.json").as_deref(),
+            Some("https://github.com")
+        );
+        assert_eq!(sanitize_url_host_only("file:///etc/passwd"), None);
+
+        // Secret-free diagnostics snapshot
+        let bundle_status = WebBundleStatus {
+            source: "builtin".to_string(),
+            builtin_version: "0.9.0".to_string(),
+            follow_hub: false,
+            active_bundle_id: None,
+            active_short_id: None,
+            active_hub_url: None,
+            active_hub_version: None,
+            active_built_at: None,
+            active_file_count: None,
+            active_total_bytes: None,
+            last_synced_at: None,
+            last_rollback_reason: None,
+            last_rollback_at: None,
+            pending_boot_confirm: false,
+            cached_bundle_count: 0,
+        };
+        let profiles = vec![
+            LocalProfileSummary {
+                profile: "work".to_string(),
+                hub_url: "https://hub.example.test".to_string(),
+                has_token: true,
+            },
+            LocalProfileSummary {
+                profile: "home".to_string(),
+                hub_url: "http://127.0.0.1:8788".to_string(),
+                has_token: false,
+            },
+        ];
+        let monitors = vec![DiagnosticMonitorInfo {
+            name: Some("Built-in Retina Display".to_string()),
+            scale_factor: 2.0,
+            work_area_x: 0,
+            work_area_y: 25,
+            work_area_width: 3024,
+            work_area_height: 1890,
+        }];
+        let snap = build_desktop_diagnostics_snapshot(
+            "macos",
+            "aarch64",
+            "0.9.0",
+            "work",
+            bundle_status,
+            Some("https://admin:topsecret@updates.example.test/latest.json?api_key=leak_me"),
+            monitors,
+            &profiles,
+            true,
+        );
+        assert_eq!(
+            snap.updater_host.as_deref(),
+            Some("https://updates.example.test")
+        );
+        assert_eq!(snap.local_profile_names, vec!["work", "home"]);
+        assert!(snap.cua_helper_present);
+        let serialized = serde_json::to_string(&snap).expect("serialize diagnostics");
+        assert!(!serialized.contains("topsecret"));
+        assert!(!serialized.contains("leak_me"));
+        assert!(!serialized.contains("admin"));
+        assert!(!serialized.contains("apiToken"));
+        assert!(!serialized.contains("hasToken"));
+
+        // Notification permission normalization & optional hash_route validation
+        assert_eq!(
+            normalize_notification_permission_state(tauri_plugin_notification::PermissionState::Granted),
+            "granted"
+        );
+        assert_eq!(
+            normalize_notification_permission_state(tauri_plugin_notification::PermissionState::Denied),
+            "denied"
+        );
+        assert_eq!(
+            normalize_notification_permission_state(tauri_plugin_notification::PermissionState::Prompt),
+            "prompt"
+        );
+        assert_eq!(
+            normalize_notification_permission_state(
+                tauri_plugin_notification::PermissionState::PromptWithRationale
+            ),
+            "prompt"
+        );
+        assert_eq!(validate_optional_notification_hash_route(None).unwrap(), None);
+        assert_eq!(
+            validate_optional_notification_hash_route(Some("  ")).unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_optional_notification_hash_route(Some("#/session/sess_9"))
+                .unwrap()
+                .as_deref(),
+            Some("#/session/sess_9")
+        );
+        assert!(validate_optional_notification_hash_route(Some("javascript:alert(1)")).is_err());
+        assert!(validate_optional_notification_hash_route(Some("https://evil.test")).is_err());
     }
 }

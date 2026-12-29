@@ -8,10 +8,14 @@ import {
 } from "../lib/api.js";
 import {
   getWindowFullscreenState,
+  loadUiZoomFactor,
+  setDesktopWebviewZoom,
   setWindowTheme,
   setWindowThemeChrome,
+  subscribeDesktopZoomChanged,
   subscribeWindowFullscreenChanged,
   syncMacFullscreenAttribute,
+  UI_ZOOM_DEFAULT,
 } from "../lib/tauri-bridge.js";
 
 export type UiDensityPreference = "comfortable" | "compact";
@@ -156,10 +160,15 @@ export function useThemeAndViewport() {
     typeof window !== "undefined" ? window.innerWidth : 1440,
   );
 
-  // Hydrate persisted UI density preference immediately on app boot & keep synced across tabs
+  // Hydrate persisted UI density & UI zoom preference immediately on app boot & keep synced across tabs
   useEffect(() => {
     hydrateUiDensityPreference();
+    const savedZoom = loadUiZoomFactor();
+    if (Math.abs(savedZoom - UI_ZOOM_DEFAULT) > 0.001) {
+      void setDesktopWebviewZoom(savedZoom, { dispatch: false });
+    }
     if (typeof window === "undefined") return undefined;
+    const unsubZoom = subscribeDesktopZoomChanged(() => undefined);
     const onStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === UI_DENSITY_STORAGE_KEY) {
         hydrateUiDensityPreference();
@@ -174,6 +183,7 @@ export function useThemeAndViewport() {
     window.addEventListener("storage", onStorage);
     window.addEventListener(UI_DENSITY_CHANGED_EVENT, onDensityChanged);
     return () => {
+      unsubZoom();
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(UI_DENSITY_CHANGED_EVENT, onDensityChanged);
     };

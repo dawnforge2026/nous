@@ -1585,6 +1585,22 @@ struct HubAuthenticatedImage: View {
     }
 }
 
+/// Shared pan-offset clamping for fullscreen Image / Mermaid / SVG lightboxes so zoomed
+/// content can never be dragged completely off-screen into empty space.
+enum LightboxZoomClamp {
+    static func clamp(offset: CGSize, scale: CGFloat, containerSize: CGSize) -> CGSize {
+        guard scale > 1.01, containerSize.width > 0, containerSize.height > 0 else {
+            return .zero
+        }
+        let maxX = max(0, (containerSize.width * (scale - 1.0)) / 2.0)
+        let maxY = max(0, (containerSize.height * (scale - 1.0)) / 2.0)
+        return CGSize(
+            width: min(maxX, max(-maxX, offset.width)),
+            height: min(maxY, max(-maxY, offset.height))
+        )
+    }
+}
+
 struct ImageLightboxSheet: View {
     let artifact: ArtifactRef
     var store: MultiHubStore?
@@ -1605,68 +1621,79 @@ struct ImageLightboxSheet: View {
         min(5.0, max(1.0, committedScale * liveMagnification))
     }
 
-    private var effectiveOffset: CGSize {
-        CGSize(
-            width: committedOffset.width + liveDrag.width,
-            height: committedOffset.height + liveDrag.height
-        )
+    private func clampedOffset(_ proposed: CGSize, scale: CGFloat, in container: CGSize) -> CGSize {
+        LightboxZoomClamp.clamp(offset: proposed, scale: scale, containerSize: container)
     }
 
-    private var panGesture: some Gesture {
+    private func panGesture(in containerSize: CGSize) -> some Gesture {
         DragGesture()
             .onChanged { value in
                 liveDrag = value.translation
             }
             .onEnded { value in
-                committedOffset = CGSize(
+                let proposed = CGSize(
                     width: committedOffset.width + value.translation.width,
                     height: committedOffset.height + value.translation.height
                 )
+                committedOffset = clampedOffset(proposed, scale: committedScale, in: containerSize)
                 liveDrag = .zero
             }
     }
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                #if canImport(UIKit)
-                if let uiImage {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(effectiveScale)
-                        .offset(effectiveScale > 1.01 ? effectiveOffset : .zero)
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { value in
-                                    liveMagnification = value.magnification
-                                }
-                                .onEnded { value in
-                                    committedScale = min(5.0, max(1.0, committedScale * value.magnification))
-                                    liveMagnification = 1.0
-                                    if committedScale <= 1.02 {
-                                        withAnimation(.spring(response: 0.25)) {
-                                            committedScale = 1.0
-                                            committedOffset = .zero
+            GeometryReader { proxy in
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    #if canImport(UIKit)
+                    if let uiImage {
+                        let proposed = CGSize(
+                            width: committedOffset.width + liveDrag.width,
+                            height: committedOffset.height + liveDrag.height
+                        )
+                        let boundedOffset = clampedOffset(proposed, scale: effectiveScale, in: proxy.size)
+
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .scaleEffect(effectiveScale)
+                            .offset(effectiveScale > 1.01 ? boundedOffset : .zero)
+                            .gesture(
+                                MagnifyGesture()
+                                    .onChanged { value in
+                                        liveMagnification = value.magnification
+                                    }
+                                    .onEnded { value in
+                                        committedScale = min(5.0, max(1.0, committedScale * value.magnification))
+                                        liveMagnification = 1.0
+                                        if committedScale <= 1.02 {
+                                            withAnimation(.spring(response: 0.25)) {
+                                                committedScale = 1.0
+                                                committedOffset = .zero
+                                            }
+                                        } else {
+                                            withAnimation(.easeOut(duration: 0.16)) {
+                                                committedOffset = clampedOffset(committedOffset, scale: committedScale, in: proxy.size)
+                                            }
                                         }
                                     }
-                                }
-                        )
-                        // Only attach pan gesture when zoomed in (> 1.01x) so native swipe-down-to-dismiss works at 1x!
-                        .gesture(panGesture, including: committedScale > 1.01 ? .all : .none)
-                        .onTapGesture(count: 2) {
-                            Haptics.light()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                if committedScale > 1.2 {
-                                    committedScale = 1.0
-                                    committedOffset = .zero
-                                } else {
-                                    committedScale = 2.5
+                            )
+                            // Only attach pan gesture when zoomed in (> 1.01x) so native swipe-down-to-dismiss works at 1x!
+                            .gesture(panGesture(in: proxy.size), including: committedScale > 1.01 ? .all : .none)
+                            .onTapGesture(count: 2) {
+                                Haptics.light()
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                    if committedScale > 1.2 {
+                                        committedScale = 1.0
+                                        committedOffset = .zero
+                                    } else {
+                                        committedScale = 2.5
+                                        committedOffset = clampedOffset(committedOffset, scale: 2.5, in: proxy.size)
+                                    }
                                 }
                             }
-                        }
-                } else if loadFailed {
+                    } else if loadFailed {
                     VStack(spacing: 12) {
                         Image(systemName: "photo.badge.exclamationmark")
                             .font(.largeTitle)
@@ -1695,6 +1722,7 @@ struct ImageLightboxSheet: View {
                 #else
                 ProgressView().tint(.white)
                 #endif
+                }
             }
             .navigationTitle(artifact.filename ?? L10n.t("Image", "图片"))
             .navigationBarTitleDisplayMode(.inline)

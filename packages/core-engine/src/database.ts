@@ -21,8 +21,13 @@ import { applyMigrationV30 } from "./migrations/v30-subagent-event-index.js";
 import { applyMigrationV31 } from "./migrations/v31-sidechat.js";
 import { applyMigrationV32 } from "./migrations/v32-wakeup-cancel-audit.js";
 import { applyMigrationV33 } from "./migrations/v33-session-races.js";
+import { applyMigrationV34 } from "./migrations/v34-session-native-mode-config.js";
+import { applyMigrationV35 } from "./migrations/v35-hot-composite-indexes.js";
+import { applyMigrationV36 } from "./migrations/v36-session-queue.js";
+import { applyMigrationV37 } from "./migrations/v37-tags-and-bookmarks.js";
+import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
 
-export const SCHEMA_VERSION = 33;
+export const SCHEMA_VERSION = 38;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -105,12 +110,16 @@ CREATE TABLE IF NOT EXISTS sessions (
   rolled_over_to           TEXT,
   latest_plan_json         TEXT,
   effective_tool_groups_json TEXT,
+  current_mode_id          TEXT,
+  extra_config_options_json TEXT,
   forked_from_session_id   TEXT,
   forked_at_turn           INTEGER,
   archived                 INTEGER NOT NULL DEFAULT 0,
   pinned                   INTEGER NOT NULL DEFAULT 0,
   sidechat_can_run         INTEGER NOT NULL DEFAULT 0,
   sidechat_closed          INTEGER NOT NULL DEFAULT 0,
+  queue_paused             INTEGER NOT NULL DEFAULT 0,
+  queue_pause_reason       TEXT,
   created_at               INTEGER NOT NULL,
   updated_at               INTEGER NOT NULL
 );
@@ -906,6 +915,16 @@ export class CoreDatabase {
     applyMigrationV32(this.db);
     // Idempotent v33 migration: session_races, session_race_lanes, and sessions.{race_id,race_lane_id}
     applyMigrationV33(this.db);
+    // Idempotent v34 migration: sessions.{current_mode_id,extra_config_options_json}
+    applyMigrationV34(this.db);
+    // Idempotent v35 migration: 6 hot composite indexes + external_delegations.remote_lane_session_ids_json
+    applyMigrationV35(this.db);
+    // Idempotent v36 migration: session_queued_turns + sessions.{queue_paused,queue_pause_reason}
+    applyMigrationV36(this.db);
+    // Idempotent v37 migration: sessions.tags_json + turn_bookmarks table
+    applyMigrationV37(this.db);
+    // Idempotent v38 migration: workflow_runs, workflow_stage_runs, and workflow_hook_cooldowns
+    applyMigrationV38(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

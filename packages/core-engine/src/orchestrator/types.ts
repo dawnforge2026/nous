@@ -399,10 +399,15 @@ export interface SessionRecord {
   raceLaneId: string | null;
   latestPlan: SessionPlanSnapshot | null;
   effectiveToolGroups: McpToolGroup[] | null;
+  currentModeId: string | null;
+  extraConfigOptions: Record<string, string>;
   archived: boolean;
   pinned: boolean;
+  tags: string[];
   sidechatCanRun: boolean;
   sidechatClosed: boolean;
+  queuePaused?: boolean;
+  queuePauseReason?: string | null;
   firstUserPreview: string | null;
   lastMessagePreview: string | null;
   createdAt: number;

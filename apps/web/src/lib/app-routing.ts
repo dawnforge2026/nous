@@ -11,9 +11,11 @@ export type MainRoute =
   | { kind: "bot"; botId: string; subTab?: BotHubSubTab }
   | { kind: "project"; projectId: string }
   | { kind: "nodes" }
+  | { kind: "cua"; nodeId?: string }
   | ({ kind: "browser" } & BrowserTakeoverRouteParams)
   | { kind: "observatory" }
-  | { kind: "settings" };
+  | { kind: "settings" }
+  | { kind: "spotlight" };
 
 export type Route = MainRoute;
 
@@ -49,6 +51,10 @@ export function routeToHash(route: MainRoute): string {
       return `#/project/${encodeURIComponent(route.projectId)}`;
     case "nodes":
       return "#/nodes";
+    case "cua":
+      return route.nodeId?.trim()
+        ? `#/nodes/${encodeURIComponent(route.nodeId.trim())}/cua`
+        : "#/cua";
     case "browser": {
       const qs = new URLSearchParams();
       if (route.nodeId?.trim()) qs.set("node", route.nodeId.trim());
@@ -65,6 +71,8 @@ export function routeToHash(route: MainRoute): string {
       return "#/observatory";
     case "settings":
       return "#/settings";
+    case "spotlight":
+      return "#/spotlight";
   }
 }
 
@@ -99,6 +107,12 @@ export function hashToRoute(hash: string): MainRoute | null {
     if (head === "needs-you" || head === "inbox") return { kind: "inbox" };
     if (head === "workstreams") return { kind: "workstreams" };
     if (head === "nodes") return { kind: "nodes" };
+    if (head === "cua") {
+      if (!rawQuery) return { kind: "cua" };
+      const params = new URLSearchParams(rawQuery);
+      const nodeId = params.get("node")?.trim() || undefined;
+      return nodeId ? { kind: "cua", nodeId } : { kind: "cua" };
+    }
     if (head === "browser") {
       if (!rawQuery) return { kind: "browser" };
       const params = new URLSearchParams(rawQuery);
@@ -120,6 +134,7 @@ export function hashToRoute(hash: string): MainRoute | null {
     }
     if (head === "observatory") return { kind: "observatory" };
     if (head === "settings") return { kind: "settings" };
+    if (head === "spotlight") return { kind: "spotlight" };
     return null;
   }
 
@@ -148,6 +163,15 @@ export function hashToRoute(hash: string): MainRoute | null {
     return null;
   }
 
+  if (parts.length === 3) {
+    if (head === "nodes" && parts[2] === "cua") {
+      const nodeId = decodePart(parts[1]);
+      if (!nodeId) return null;
+      return { kind: "cua", nodeId };
+    }
+    return null;
+  }
+
   return null;
 }
 
@@ -166,6 +190,8 @@ export function routesEqual(a: MainRoute, b: MainRoute): boolean {
       );
     case "project":
       return b.kind === "project" && a.projectId === b.projectId;
+    case "cua":
+      return b.kind === "cua" && (a.nodeId ?? "") === (b.nodeId ?? "");
     case "browser":
       return (
         b.kind === "browser" &&
@@ -438,7 +464,12 @@ export function classifyDurableWsEvent(event: {
       workstreamId: explicitWsId,
     };
   }
-  if (kind === "provider_health_updated" || kind === "session_metrics_updated") {
+  if (
+    kind === "provider_health_updated" ||
+    kind === "session_metrics_updated" ||
+    kind === "session_native_meta" ||
+    kind === "session_queue_updated"
+  ) {
     return {
       scopes: [],
       incrementEventTick: false,

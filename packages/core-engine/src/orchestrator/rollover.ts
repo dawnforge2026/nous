@@ -46,9 +46,9 @@ export class RolloverService {
   ) {}
 
   private resolveRolloverContextTokens(sess: SessionRecord): number {
-    if (sess.peakContextTokens > 0) {
-      return sess.peakContextTokens;
-    }
+    // Prioritize active context occupancy (`lastTurnContextTokens`) so post-compaction
+    // drops (e.g. 160K -> 25K) prevent false hard rollovers while keeping `peakContextTokens`
+    // intact as historical peak telemetry.
     if (typeof sess.lastTurnContextTokens === "number" && sess.lastTurnContextTokens > 0) {
       return sess.lastTurnContextTokens;
     }
@@ -71,18 +71,18 @@ export class RolloverService {
           outputTokens?: unknown;
         };
         if (
-          typeof p.peakContextTokens === "number" &&
-          Number.isFinite(p.peakContextTokens) &&
-          p.peakContextTokens > 0
-        ) {
-          return Math.trunc(p.peakContextTokens);
-        }
-        if (
           typeof p.currentContextTokens === "number" &&
           Number.isFinite(p.currentContextTokens) &&
           p.currentContextTokens > 0
         ) {
           return Math.trunc(p.currentContextTokens);
+        }
+        if (
+          typeof p.peakContextTokens === "number" &&
+          Number.isFinite(p.peakContextTokens) &&
+          p.peakContextTokens > 0
+        ) {
+          return Math.trunc(p.peakContextTokens);
         }
         const rawInput = typeof p.inputTokens === "number" && Number.isFinite(p.inputTokens) ? p.inputTokens : 0;
         const cached = typeof p.cachedTokens === "number" && Number.isFinite(p.cachedTokens) ? p.cachedTokens : 0;
@@ -92,6 +92,9 @@ export class RolloverService {
       } catch {
         // Fall through to legacy column if malformed
       }
+    }
+    if (sess.peakContextTokens > 0) {
+      return sess.peakContextTokens;
     }
     if (sess.lastTurnContextTokens !== null && sess.lastTurnContextTokens !== undefined) {
       return Math.max(0, sess.lastTurnContextTokens);
@@ -285,8 +288,10 @@ export class RolloverService {
           entity_key, title, source, project_id, workstream_id, stage_tag, context_mode,
           worktree_id, worktree_path, branch_name,
           provider, model, effort, context_window_tokens, peak_context_tokens,
-          continuity_brief, latest_plan_json, effective_tool_groups_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          continuity_brief, latest_plan_json, effective_tool_groups_json, current_mode_id, extra_config_options_json,
+          queue_paused, queue_pause_reason,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         nextSessionId,
@@ -315,6 +320,12 @@ export class RolloverService {
         brief,
         carriedPlan ? JSON.stringify(carriedPlan) : null,
         nextEffectiveToolGroups ? JSON.stringify(nextEffectiveToolGroups) : null,
+        initialSess.currentModeId ?? null,
+        initialSess.extraConfigOptions && Object.keys(initialSess.extraConfigOptions).length > 0
+          ? JSON.stringify(initialSess.extraConfigOptions)
+          : null,
+        initialSess.queuePaused ? 1 : 0,
+        initialSess.queuePauseReason ?? null,
         now,
         now,
       );
@@ -379,6 +390,15 @@ export class RolloverService {
       )
       .run(nextSessionId, initialSess.id);
 
+    // Migrate queued follow-up turns atomically to successor session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE session_queued_turns
+         SET session_id = ?, updated_at = ?
+         WHERE session_id = ? AND status = 'queued'`,
+      )
+      .run(nextSessionId, now, initialSess.id);
+
     // Migrate unconsumed child reports & active delegation batches if this rolled-over session is a parent
     this.ctx.coreDb.db
       .prepare(
@@ -390,6 +410,13 @@ export class RolloverService {
       .prepare(
         `UPDATE delegation_batches SET parent_session_id = ?, updated_at = ?
          WHERE parent_session_id = ? AND status IN ('open', 'flushed')`,
+      )
+      .run(nextSessionId, now, initialSess.id);
+    // Migrate active cross-Hub external delegations owned by this rolled-over parent session
+    this.ctx.coreDb.db
+      .prepare(
+        `UPDATE external_delegations SET parent_session_id = ?, updated_at = ?
+         WHERE parent_session_id = ? AND status IN ('pending', 'running')`,
       )
       .run(nextSessionId, now, initialSess.id);
 

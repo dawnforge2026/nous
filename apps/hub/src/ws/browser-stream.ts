@@ -194,9 +194,20 @@ export class BrowserStreamProxy {
     const sendIfReady = (viewer: BrowserViewerEntry) => {
       if (viewer.ws.readyState !== viewer.ws.OPEN) return;
       if (opts?.isFrame && viewer.ws.bufferedAmount > BROWSER_WS_MAX_BUFFERED_BYTES) {
+        // Never silently drop a frame under pacing=ack (which permanently deadlocks ack-paced streaming)
+        // and NEVER fabricate synthetic acks — close the stalled viewer so NodeAgent cleanly tears it down.
+        try {
+          viewer.ws.close(1008, "backpressure_timeout");
+        } catch {
+          // ignore
+        }
         return;
       }
-      viewer.ws.send(rawStr);
+      try {
+        viewer.ws.send(rawStr);
+      } catch {
+        // ignore send errors on closing socket
+      }
     };
     if (viewerId) {
       const viewer = this.browserViewers.get(viewerId);

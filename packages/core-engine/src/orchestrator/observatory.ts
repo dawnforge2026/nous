@@ -448,12 +448,11 @@ export class ObservatoryService {
           toolCategory?: unknown;
         };
         if (p.callId && p.name) {
-          callNames.set(`${r.session_id}::${p.callId}`, p.name);
-          callNames.set(p.callId, p.name);
+          const scopedKey = `${r.session_id}::${p.callId}`;
+          callNames.set(scopedKey, p.name);
           const parsedCat = ToolCategorySchema.safeParse(p.toolCategory);
           const cat: ToolCategory = parsedCat.success ? parsedCat.data : classifyToolCategory(p.name);
-          callCategories.set(`${r.session_id}::${p.callId}`, cat);
-          callCategories.set(p.callId, cat);
+          callCategories.set(scopedKey, cat);
         }
       } catch {
         // ignore malformed row
@@ -470,7 +469,16 @@ export class ObservatoryService {
       toolResConditions.push("e.created_at >= ?");
       toolResArgs.push(sinceMs);
     }
-    const toolBuckets = new Map<string, { calls: number; errors: number; totalMs: number; maxMs: number }>();
+    const toolBuckets = new Map<
+      string,
+      {
+        calls: number;
+        errors: number;
+        totalMs: number;
+        maxMs: number;
+        categoryCounts: Map<ToolCategory, number>;
+      }
+    >();
     const categoryBuckets = new Map<
       ObservatoryLatencyCategory,
       { durations: number[]; errors: number; totalMs: number }
@@ -505,24 +513,31 @@ export class ObservatoryService {
           durationMs?: number;
           toolCategory?: unknown;
         };
-        const rawName =
-          (p.callId ? (callNames.get(`${r.session_id}::${p.callId}`) ?? callNames.get(p.callId)) : undefined) ??
-          "tool";
+        const scopedKey = p.callId ? `${r.session_id}::${p.callId}` : undefined;
+        const rawName = (scopedKey ? callNames.get(scopedKey) : undefined) ?? "tool";
         const name = normalizeObservatoryToolName(rawName);
         const dur = Number(r.duration_ms ?? p.durationMs ?? 0);
-        const cur = toolBuckets.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
+
+        const parsedResCat = ToolCategorySchema.safeParse(p.toolCategory);
+        const cat: ToolCategory = parsedResCat.success
+          ? parsedResCat.data
+          : ((scopedKey ? callCategories.get(scopedKey) : undefined) ??
+            classifyToolCategory(rawName));
+
+        const cur = toolBuckets.get(name) ?? {
+          calls: 0,
+          errors: 0,
+          totalMs: 0,
+          maxMs: 0,
+          categoryCounts: new Map<ToolCategory, number>(),
+        };
         cur.calls += 1;
         if (p.isError) cur.errors += 1;
         cur.totalMs += dur;
         if (dur > cur.maxMs) cur.maxMs = dur;
+        cur.categoryCounts.set(cat, (cur.categoryCounts.get(cat) ?? 0) + 1);
         toolBuckets.set(name, cur);
 
-        const parsedResCat = ToolCategorySchema.safeParse(p.toolCategory);
-        const cat: ObservatoryLatencyCategory = parsedResCat.success
-          ? parsedResCat.data
-          : ((p.callId
-              ? (callCategories.get(`${r.session_id}::${p.callId}`) ?? callCategories.get(p.callId))
-              : undefined) ?? classifyToolCategory(rawName));
         recordCategorySample(cat, dur, Boolean(p.isError));
       } catch {
         // ignore
@@ -595,15 +610,48 @@ export class ObservatoryService {
       }
     }
 
+    const formatToolCategoryLabel = (cat: ToolCategory, toolName: string): string => {
+      if (toolName === "Search") return "Search";
+      if (toolName === "Plan") return "Plan";
+      switch (cat) {
+        case "shell":
+          return "Shell";
+        case "file_read":
+        case "file_edit":
+          return "File";
+        case "mcp":
+          return "MCP";
+        case "delegate":
+        case "subagent":
+          return "Subagent";
+        case "browser":
+          return "Browser";
+        case "computer":
+          return "Computer";
+        default:
+          return classifyObservatoryToolCategory(toolName);
+      }
+    };
+
     const toolStats: ObservatoryToolStat[] = [...toolBuckets.entries()]
-      .map(([toolName, b]) => ({
-        toolName,
-        category: classifyObservatoryToolCategory(toolName),
-        calls: b.calls,
-        errors: b.errors,
-        avgDurationMs: b.calls > 0 ? Math.round(b.totalMs / b.calls) : 0,
-        maxDurationMs: b.maxMs,
-      }))
+      .map(([toolName, b]) => {
+        let dominantCat: ToolCategory = "other";
+        let dominantCount = -1;
+        for (const [cat, cnt] of b.categoryCounts) {
+          if (cnt > dominantCount) {
+            dominantCat = cat;
+            dominantCount = cnt;
+          }
+        }
+        return {
+          toolName,
+          category: formatToolCategoryLabel(dominantCat, toolName),
+          calls: b.calls,
+          errors: b.errors,
+          avgDurationMs: b.calls > 0 ? Math.round(b.totalMs / b.calls) : 0,
+          maxDurationMs: b.maxMs,
+        };
+      })
       .sort((a, b) => b.calls - a.calls);
 
     const toolLatencyByCategory: ObservatoryCategoryLatency[] = [...categoryBuckets.entries()]

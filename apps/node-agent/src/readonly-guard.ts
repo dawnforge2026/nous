@@ -68,7 +68,9 @@ export function matchReadOnlyRoot(
     if (
       rel === "" ||
       (rel !== ".." &&
-        !rel.startsWith("..") &&
+        !rel.startsWith(`..${pathMod.sep}`) &&
+        !rel.startsWith("../") &&
+        !rel.startsWith("..\\") &&
         !pathMod.isAbsolute(rel) &&
         !/^[a-zA-Z]:/.test(rel))
     ) {
@@ -498,55 +500,231 @@ interface DetailedShellSplit {
   hasUnclosedQuote: boolean;
 }
 
+function parseReadOnlyHeredocOperator(rest: string): {
+  delimiter: string;
+  stripTabs: boolean;
+  isQuotedDelimiter: boolean;
+} | null {
+  const m = /^(-?)\s*((?:(?:'[^'\r\n]*')|(?:"[^"\r\n]*")|(?:\\[^\r\n])|[A-Za-z0-9_.-])+)/.exec(
+    rest,
+  );
+  if (!m) return null;
+  const stripTabs = m[1] === "-";
+  const rawDelim = m[2]!;
+  const isQuotedDelimiter = /['"\\]/.test(rawDelim);
+  let delimiter = "";
+  for (let k = 0; k < rawDelim.length; k++) {
+    const c = rawDelim[k]!;
+    if (c === "'") {
+      const end = rawDelim.indexOf("'", k + 1);
+      if (end < 0) return null;
+      delimiter += rawDelim.slice(k + 1, end);
+      k = end;
+    } else if (c === '"') {
+      const end = rawDelim.indexOf('"', k + 1);
+      if (end < 0) return null;
+      delimiter += rawDelim.slice(k + 1, end);
+      k = end;
+    } else if (c === "\\") {
+      if (k + 1 < rawDelim.length) {
+        delimiter += rawDelim[k + 1]!;
+        k++;
+      }
+    } else {
+      delimiter += c;
+    }
+  }
+  if (!delimiter) return null;
+  return { delimiter, stripTabs, isQuotedDelimiter };
+}
+
+function classifyReadOnlyHeredocMode(
+  rawLine: string,
+  hdOffset: number,
+): "shell" | "skip" | "opaque" {
+  // Split this heading line into simple segments to locate the segment owning `hdOffset`
+  const segs: Array<{ text: string; start: number; end: number; sepAfter: string }> = [];
+  let cur = "";
+  let segStart = 0;
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i]!;
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === "\\" && isDoubleQuoteEscapable(rawLine[i + 1])) escaped = true;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "\\") {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (
+      (ch === "&" && rawLine[i + 1] === "&") ||
+      (ch === "|" && (rawLine[i + 1] === "|" || rawLine[i + 1] === "&"))
+    ) {
+      segs.push({ text: cur, start: segStart, end: i, sepAfter: rawLine.slice(i, i + 2) });
+      cur = "";
+      segStart = i + 2;
+      i++;
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&") {
+      if (ch === "&" && (rawLine[i - 1] === ">" || rawLine[i + 1] === ">")) {
+        cur += ch;
+        continue;
+      }
+      segs.push({ text: cur, start: segStart, end: i, sepAfter: ch });
+      cur = "";
+      segStart = i + 1;
+      continue;
+    }
+    cur += ch;
+  }
+  segs.push({ text: cur, start: segStart, end: rawLine.length, sepAfter: "" });
+
+  let hdSegIdx = segs.findIndex((s) => hdOffset >= s.start && hdOffset <= s.end);
+  if (hdSegIdx < 0) hdSegIdx = 0;
+
+  const shellVerbs = new Set([
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "ash",
+    "csh",
+    "tcsh",
+    "powershell",
+    "pwsh",
+    "cmd",
+    "eval",
+    "source",
+    ".",
+  ]);
+  const hdSeg = segs[hdSegIdx]!;
+  const leadTokens = stripLeadingEnvAndWrappers(tokenizeShellSegment(hdSeg.text));
+  const leadVerb = leadTokens[0] ? normalizeCommandBasename(leadTokens[0]) : "";
+  if (shellVerbs.has(leadVerb)) {
+    return "shell";
+  }
+  for (let j = hdSegIdx; j < segs.length - 1; j++) {
+    const sep = segs[j]!.sepAfter;
+    if (sep !== "|" && sep !== "|&") break;
+    const nextTokens = stripLeadingEnvAndWrappers(tokenizeShellSegment(segs[j + 1]!.text));
+    const nextVerb = nextTokens[0] ? normalizeCommandBasename(nextTokens[0]) : "";
+    if (!nextVerb || shellVerbs.has(nextVerb)) {
+      return "shell";
+    }
+  }
+  if (PURE_DATA_HEREDOC_VERBS.has(leadVerb) || (!leadVerb && />/.test(hdSeg.text))) {
+    return "skip";
+  }
+  return "opaque";
+}
+
 function splitSegmentsDetailed(text: string): DetailedShellSplit {
   // Join backslash continuations and classify heredoc bodies before splitting
   const joined = text.replace(/(?<!\\)((?:\\\\)*)\\\r?\n/g, "$1 ");
   const lines = joined.split(/\r?\n/);
   const activeLines: string[] = [];
   const opaqueHeredocBodies: string[] = [];
+  const pendingHeredocs: Array<{
+    delimiter: string;
+    stripTabs: boolean;
+    mode: "shell" | "skip" | "opaque";
+    isQuotedDelimiter: boolean;
+  }> = [];
   let heredocDelim: {
     delimiter: string;
     stripTabs: boolean;
     mode: "shell" | "skip" | "opaque";
+    isQuotedDelimiter: boolean;
   } | null = null;
 
   for (const rawLine of lines) {
     if (heredocDelim) {
       const cmp = heredocDelim.stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
       if (cmp === heredocDelim.delimiter) {
-        heredocDelim = null;
+        heredocDelim = pendingHeredocs.shift() ?? null;
       } else if (heredocDelim.mode === "shell") {
         activeLines.push(rawLine);
       } else if (heredocDelim.mode === "opaque") {
         opaqueHeredocBodies.push(rawLine);
+      } else if (heredocDelim.mode === "skip" && !heredocDelim.isQuotedDelimiter) {
+        // Unquoted data heredocs execute embedded `$(...)` and backtick substitutions in POSIX shells
+        const { substitutions, hasUnclosed } = extractCommandSubstitutions(rawLine);
+        for (const sub of substitutions) {
+          activeLines.push(sub);
+        }
+        if (hasUnclosed) {
+          opaqueHeredocBodies.push(rawLine);
+        }
       }
       continue;
     }
     activeLines.push(rawLine);
-    const hdMatch = /<<(-?)\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([A-Za-z0-9_.-]+))/.exec(rawLine);
-    if (hdMatch && !/<<</.test(rawLine)) {
-      const delim = hdMatch[2] ?? hdMatch[3] ?? hdMatch[4];
-      if (delim) {
-        const isShellExecHeredoc =
-          /(?:^|[;&|]\s*)(?:env\s+)?(?:(?:\/[a-z0-9._-]+)+\/)?(?:ba|z|da|k)?sh\b|\|\s*(?:ba|z|da|k)?sh\b/i.test(
-            rawLine,
-          );
-        let mode: "shell" | "skip" | "opaque" = "opaque";
-        if (isShellExecHeredoc) {
-          mode = "shell";
-        } else {
-          const leadTokens = stripLeadingEnvAndWrappers(tokenizeShellSegment(rawLine));
-          const leadVerb = leadTokens[0] ? normalizeCommandBasename(leadTokens[0]) : "";
-          if (PURE_DATA_HEREDOC_VERBS.has(leadVerb) || (!leadVerb && />/.test(rawLine))) {
-            mode = "skip";
-          }
-        }
-        heredocDelim = {
-          delimiter: delim,
-          stripTabs: hdMatch[1] === "-",
-          mode,
-        };
+
+    // Scan heading line for all unquoted `<<` heredoc operators
+    let q: "'" | '"' | null = null;
+    let esc = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i]!;
+      if (esc) {
+        esc = false;
+        continue;
       }
+      if (q === "'") {
+        if (ch === "'") q = null;
+        continue;
+      }
+      if (q === '"') {
+        if (ch === "\\" && isDoubleQuoteEscapable(rawLine[i + 1])) esc = true;
+        else if (ch === '"') q = null;
+        continue;
+      }
+      if (ch === "\\") {
+        esc = true;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        q = ch;
+        continue;
+      }
+      if (ch === "#" && (i === 0 || /[\s;&|]/.test(rawLine[i - 1]!))) {
+        break;
+      }
+      if (ch === "<" && rawLine[i + 1] === "<" && rawLine[i + 2] !== "<" && rawLine[i - 1] !== "<") {
+        const parsed = parseReadOnlyHeredocOperator(rawLine.slice(i + 2));
+        if (parsed) {
+          pendingHeredocs.push({
+            ...parsed,
+            mode: classifyReadOnlyHeredocMode(rawLine, i),
+          });
+        }
+        i++;
+      }
+    }
+    if (!heredocDelim && pendingHeredocs.length > 0) {
+      heredocDelim = pendingHeredocs.shift() ?? null;
     }
   }
 
@@ -1046,6 +1224,90 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
     }
     if (base === "command" || base === "builtin" || base === "nohup" || base === "time") {
       i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i++;
+        if (flag === "--") break;
+        if (base === "time" && (flag === "-f" || flag === "-o" || flag === "--format" || flag === "--output")) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "exec") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i++;
+        if (flag === "--") break;
+        if (flag === "-a") {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "setsid") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i++;
+        if (flag === "--") break;
+      }
+      continue;
+    }
+    if (base === "stdbuf") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          flag === "-i" ||
+          flag === "-o" ||
+          flag === "-e" ||
+          flag === "--input" ||
+          flag === "--output" ||
+          flag === "--error"
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "ionice") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i++;
+        if (flag === "--") break;
+        if (
+          flag === "-c" ||
+          flag === "--class" ||
+          flag === "-n" ||
+          flag === "--classdata" ||
+          flag === "-p" ||
+          flag === "--pid" ||
+          flag === "-P" ||
+          flag === "--pgid" ||
+          flag === "-u" ||
+          flag === "--uid"
+        ) {
+          i++;
+        }
+      }
+      continue;
+    }
+    if (base === "chrt") {
+      i++;
+      while (i < tokens.length && tokens[i]!.startsWith("-")) {
+        const flag = tokens[i]!;
+        i++;
+        if (flag === "--") break;
+      }
+      // Skip numeric priority argument before wrapped command
+      if (i < tokens.length && /^-?\d+$/.test(tokens[i]!)) {
+        i++;
+      }
       continue;
     }
     if (base === "nice") {
@@ -1053,6 +1315,7 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
       while (i < tokens.length && tokens[i]!.startsWith("-")) {
         const flag = tokens[i]!;
         i++;
+        if (flag === "--") break;
         if (flag === "-n" || flag === "--adjustment") {
           i++;
         }
@@ -1064,6 +1327,7 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
       while (i < tokens.length && tokens[i]!.startsWith("-")) {
         const flag = tokens[i]!;
         i++;
+        if (flag === "--") break;
         if (flag === "-k" || flag === "--kill-after" || flag === "-s" || flag === "--signal") {
           i++;
         }
@@ -1079,6 +1343,7 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
       while (i < tokens.length && tokens[i]!.startsWith("-")) {
         const flag = tokens[i]!;
         i++;
+        if (flag === "--") break;
         if (flag === "-u" || flag === "-g" || flag === "-C" || flag === "-h" || flag === "-p") {
           i++;
         }
@@ -1436,6 +1701,9 @@ const OPAQUE_INTERPRETER_VERBS = new Set([
   "python2",
   "py",
   "node",
+  "tsx",
+  "ts-node",
+  "npx",
   "deno",
   "bun",
   "ruby",
@@ -1444,24 +1712,30 @@ const OPAQUE_INTERPRETER_VERBS = new Set([
   "eval",
 ]);
 
+function isOpaqueInterpreterVerb(verb: string): boolean {
+  return OPAQUE_INTERPRETER_VERBS.has(verb) || /^python3(?:\.\d+)+$/.test(verb);
+}
+
+/**
+ * Evaluates a shell command against `readOnlyRoots` using the unified fail-closed
+ * `collectMutatingShellPathCandidatesInner` analyzer (covering unknown/opaque mutating commands,
+ * versioned/JS interpreters, `opaqueHeredocBodies`, `hasUnclosedQuote`, `rsync --remove-source-files`,
+ * and wrapper-stripped verbs).
+ */
 function evaluateReadOnlyShellCommand(
   command: string,
   initialCwd: string | undefined,
   readOnlyRoots: readonly string[],
   opts: AllowedRootsCheckOptions = {},
-  depth = 0,
-  initialEnvVars: ReadonlyMap<string, string> = new Map(),
 ): ReadOnlyGuardVerdict {
-  if (depth > 3) return { blocked: false };
   const platform = opts.platform ?? process.platform;
-  let effectiveCwd = initialCwd;
-  const cwdStack: Array<string | undefined> = [];
-  const envVars = new Map<string, string>(initialEnvVars);
+  const candidates: string[] = [];
+  collectMutatingShellPathCandidatesInner(command, initialCwd, new Map(), candidates, 0);
 
-  const checkTarget = (rawTarget: string, detail: string): ReadOnlyGuardVerdict | null => {
-    const expanded = expandKnownEnvVars(rawTarget.trim(), envVars);
-    if (!expanded || expanded.includes(CMDSUB_PLACEHOLDER)) return null;
-    const resolved = resolveMaybeRelative(expanded, effectiveCwd, platform);
+  for (const rawCandidate of candidates) {
+    const trimmed = rawCandidate.trim();
+    if (!trimmed) continue;
+    const resolved = resolveMaybeRelative(trimmed, initialCwd, platform);
     const matchedRoot = matchReadOnlyRoot(resolved, readOnlyRoots, opts);
     if (matchedRoot) {
       return {
@@ -1469,748 +1743,9 @@ function evaluateReadOnlyShellCommand(
         reason: "readonly_root_write_denied",
         matchedRoot,
         targetPath: resolved,
-        detail,
+        detail: `Mutating shell command targeting readOnlyRoot "${resolved}"`,
       };
     }
-    return null;
-  };
-
-  const checkCwd = (detail: string): ReadOnlyGuardVerdict | null => {
-    if (!effectiveCwd) return null;
-    const matchedRoot = matchReadOnlyRoot(effectiveCwd, readOnlyRoots, opts);
-    if (matchedRoot) {
-      return {
-        blocked: true,
-        reason: "readonly_root_write_denied",
-        matchedRoot,
-        targetPath: effectiveCwd,
-        detail,
-      };
-    }
-    return null;
-  };
-
-  const split = splitSegmentsDetailed(command);
-  const pipelineUpstreamSegments: string[] = [];
-  let prevSeg: { text: string; piped: boolean } | null = null;
-  for (const segEntry of split.detailedSegments) {
-    if (prevSeg) {
-      if (prevSeg.piped) {
-        if (prevSeg.text) pipelineUpstreamSegments.push(prevSeg.text);
-      } else {
-        pipelineUpstreamSegments.length = 0;
-      }
-    }
-    const seg = segEntry.text.trim();
-    prevSeg = {
-      text: seg,
-      piped: segEntry.separatorAfter === "|" || segEntry.separatorAfter === "|&",
-    };
-    if (!seg) {
-      continue;
-    }
-
-    // 1. Check all unquoted top-level output redirections (`>`, `>>`, `2>`, `&>`, etc.)
-    const { targets: redirTargets, strippedSegment } = extractRedirectionTargets(seg);
-    for (const redir of redirTargets) {
-      if (redir.includes("$(") || redir.includes("`")) {
-        const subInfo = extractCommandSubstitutions(redir);
-        for (const sub of subInfo.substitutions) {
-          const inner = evaluateReadOnlyShellCommand(
-            sub,
-            effectiveCwd,
-            readOnlyRoots,
-            opts,
-            depth + 1,
-            envVars,
-          );
-          if (inner.blocked) return inner;
-          const opaqueTargets: string[] = [];
-          extractOpaquePathCandidatesFromText(sub, effectiveCwd, envVars, opaqueTargets);
-          for (const t of opaqueTargets) {
-            const hit = checkTarget(t, `shell redirection via command substitution to readOnlyRoot: > ${redir}`);
-            if (hit) return hit;
-          }
-        }
-      } else {
-        const hit = checkTarget(redir, `shell redirection to readOnlyRoot: > ${redir}`);
-        if (hit) return hit;
-      }
-    }
-
-    // Recurse into parenthesized subshells `( ... )` (including `! (...)`) with isolated cwd & env scope
-    const subshellBody = unwrapBalancedSubshell(strippedSegment);
-    if (subshellBody !== null) {
-      const inner = evaluateReadOnlyShellCommand(
-        subshellBody,
-        effectiveCwd,
-        readOnlyRoots,
-        opts,
-        depth + 1,
-        envVars,
-      );
-      if (inner.blocked) return inner;
-      continue;
-    }
-
-    // Recurse into executable command substitutions (`$(...)`, `` `...` ``, `<(...)`, `>(...)`)
-    const { substitutions, sanitizedSegment } = extractCommandSubstitutions(strippedSegment);
-    for (const subCmd of substitutions) {
-      const inner = evaluateReadOnlyShellCommand(
-        subCmd,
-        effectiveCwd,
-        readOnlyRoots,
-        opts,
-        depth + 1,
-        envVars,
-      );
-      if (inner.blocked) return inner;
-    }
-
-    const rawTokens = tokenizeShellSegment(sanitizedSegment);
-    const leadingAssigns: Array<[string, string]> = [];
-    for (const tok of rawTokens) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok);
-      if (m) {
-        leadingAssigns.push([m[1]!, m[2]!]);
-      } else {
-        break;
-      }
-    }
-    const tokens = stripLeadingEnvAndWrappers(rawTokens);
-    if (tokens.length === 0) {
-      for (const [k, v] of leadingAssigns) {
-        if (!v.includes(CMDSUB_PLACEHOLDER)) {
-          envVars.set(k, expandKnownEnvVars(v, envVars));
-        }
-      }
-      continue;
-    }
-
-    const verb = normalizeCommandBasename(tokens[0]!);
-    const args = tokens.slice(1);
-
-    if (verb === "export" || verb === "local" || verb === "readonly") {
-      for (const a of args) {
-        const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(a);
-        if (m && !m[2]!.includes(CMDSUB_PLACEHOLDER)) {
-          envVars.set(m[1]!, expandKnownEnvVars(m[2]!, envVars));
-        }
-      }
-      continue;
-    }
-
-    // Handle `... | xargs <mutating-cmd>` where upstream piped paths into xargs
-    if (verb === "xargs") {
-      if (!isXargsInvocationStrictlyReadOnly(args)) {
-        const candidatePaths: string[] = [];
-        for (const upSeg of pipelineUpstreamSegments) {
-          extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, envVars, candidatePaths);
-        }
-        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, candidatePaths);
-        for (const p of candidatePaths) {
-          const hit = checkTarget(p, `xargs target "${p}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-      }
-      continue;
-    }
-
-    // Track `cd` / `pushd` / `popd` directory transitions per clause
-    if (verb === "cd" || verb === "pushd") {
-      if (verb === "pushd") cwdStack.push(effectiveCwd);
-      const dirArg = args.find((a) => !a.startsWith("-"));
-      if (dirArg) {
-        const expandedDir = expandKnownEnvVars(dirArg, envVars);
-        effectiveCwd = expandedDir.includes(CMDSUB_PLACEHOLDER)
-          ? undefined
-          : resolveMaybeRelative(expandedDir, effectiveCwd, platform);
-      } else {
-        effectiveCwd = undefined;
-      }
-      continue;
-    }
-    if (verb === "popd") {
-      effectiveCwd = cwdStack.length > 0 ? cwdStack.pop() : undefined;
-      continue;
-    }
-
-    // Strictly read-only shell commands never mutate readOnlyRoots on their own
-    if (STRICT_READ_ONLY_SHELL_VERBS.has(verb)) {
-      continue;
-    }
-
-    // Recurse into inline shell wrappers (`sh -c`, `bash -c`, `pwsh -Command`, `cmd /c`)
-    if (
-      verb === "sh" ||
-      verb === "bash" ||
-      verb === "zsh" ||
-      verb === "dash" ||
-      verb === "ksh" ||
-      verb === "pwsh" ||
-      verb === "powershell" ||
-      verb === "cmd"
-    ) {
-      let foundInlineScript = false;
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i]!.toLowerCase();
-        if (
-          (a === "-c" || a === "-lc" || a === "/c" || a === "-command") &&
-          args[i + 1] !== undefined
-        ) {
-          foundInlineScript = true;
-          const inner = evaluateReadOnlyShellCommand(
-            args[i + 1]!,
-            effectiveCwd,
-            readOnlyRoots,
-            opts,
-            depth + 1,
-            envVars,
-          );
-          if (inner.blocked) return inner;
-          break;
-        }
-      }
-      if (foundInlineScript) {
-        continue;
-      }
-      // Executing a script file or piped stdin (`echo ... | sh`) -> fail-closed
-      const hitCwd = checkCwd(`${verb} script execution inside readOnlyRoot`);
-      if (hitCwd) return hitCwd;
-      const opaquePaths: string[] = [];
-      for (const upSeg of pipelineUpstreamSegments) {
-        extractOpaquePathCandidatesFromText(upSeg, effectiveCwd, envVars, opaquePaths);
-      }
-      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, opaquePaths);
-      for (const p of opaquePaths) {
-        const hit = checkTarget(p, `${verb} script execution referencing readOnlyRoot "${p}"`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    // 2. Git commands (distinguish read-only vs mutating git subcommands)
-    if (verb === "git") {
-      let gitWorkDir: string | undefined;
-      let explicitGitDir: string | undefined;
-      let idx = 0;
-      while (idx < args.length) {
-        const a = args[idx]!;
-        if (a === "-C" && args[idx + 1]) {
-          const val = expandKnownEnvVars(args[idx + 1]!, envVars);
-          gitWorkDir = resolveMaybeRelative(val, gitWorkDir ?? effectiveCwd, platform);
-          idx += 2;
-          continue;
-        }
-        if (a.startsWith("-C") && a.length > 2) {
-          const val = expandKnownEnvVars(a.slice(2), envVars);
-          gitWorkDir = resolveMaybeRelative(val, gitWorkDir ?? effectiveCwd, platform);
-          idx++;
-          continue;
-        }
-        if (a === "--work-tree" && args[idx + 1]) {
-          const val = expandKnownEnvVars(args[idx + 1]!, envVars);
-          gitWorkDir = resolveMaybeRelative(val, effectiveCwd, platform);
-          idx += 2;
-          continue;
-        }
-        if (a.startsWith("--work-tree=")) {
-          const val = expandKnownEnvVars(a.slice("--work-tree=".length), envVars);
-          gitWorkDir = resolveMaybeRelative(val, effectiveCwd, platform);
-          idx++;
-          continue;
-        }
-        if (a === "--git-dir" && args[idx + 1]) {
-          const val = expandKnownEnvVars(args[idx + 1]!, envVars);
-          explicitGitDir = resolveMaybeRelative(val, effectiveCwd, platform);
-          idx += 2;
-          continue;
-        }
-        if (a.startsWith("--git-dir=")) {
-          const val = expandKnownEnvVars(a.slice("--git-dir=".length), envVars);
-          explicitGitDir = resolveMaybeRelative(val, effectiveCwd, platform);
-          idx++;
-          continue;
-        }
-        if (
-          (a === "-c" ||
-            a === "--namespace" ||
-            a === "--super-prefix" ||
-            a === "--config-env" ||
-            a === "--exec-path" ||
-            a === "--attr-source") &&
-          args[idx + 1]
-        ) {
-          idx += 2;
-          continue;
-        }
-        if (a.startsWith("-")) {
-          idx++;
-          continue;
-        }
-        break;
-      }
-
-      const subcmd = (args[idx] ?? "").toLowerCase();
-      const subArgs = args.slice(idx + 1);
-      for (const outTarget of extractGitOutputFlagTargets(subArgs)) {
-        const hit = checkTarget(outTarget, `git ${subcmd || "cmd"} --output to readOnlyRoot`);
-        if (hit) return hit;
-      }
-      if (!subcmd || READ_ONLY_GIT_SUBCMDS.has(subcmd)) {
-        continue;
-      }
-
-      const targetGitDir = gitWorkDir ?? effectiveCwd;
-      const checkGitDirs = (detail: string): ReadOnlyGuardVerdict | null => {
-        if (explicitGitDir) {
-          const hit = checkTarget(explicitGitDir, detail);
-          if (hit) return hit;
-        }
-        if (targetGitDir) {
-          const hit = checkTarget(targetGitDir, detail);
-          if (hit) return hit;
-        }
-        return null;
-      };
-
-      if (subcmd === "fetch") {
-        if (!isGitFetchReadOnly(subArgs)) {
-          const hit = checkGitDirs("git fetch in readOnlyRoot");
-          if (hit) return hit;
-        }
-        continue;
-      }
-
-      if (subcmd === "clone") {
-        // `git clone <src> [dst]` mutates only `dst` (or basename in cwd)
-        const positional = collectNonFlagArgs(subArgs, new Set(["-b", "--branch", "-o", "--origin", "--depth", "--reference", "-j", "--jobs"]));
-        const cloneDst =
-          positional.length >= 2
-            ? positional[1]!
-            : positional[0]
-              ? positional[0].replace(/\/+$/, "").replace(/\.git$/i, "").split(/[/\\]/).pop() || "."
-              : ".";
-        const hit = checkTarget(cloneDst, `git clone into readOnlyRoot`);
-        if (hit) return hit;
-        continue;
-      }
-
-      if (subcmd === "stash") {
-        const stashAction = (subArgs[0] ?? "push").toLowerCase();
-        if (stashAction === "list" || stashAction === "show") continue;
-        const hit = checkGitDirs(`git stash ${stashAction} in readOnlyRoot`);
-        if (hit) return hit;
-        continue;
-      }
-
-      if (subcmd === "branch") {
-        if (!isGitBranchReadOnly(subArgs)) {
-          const hit = checkGitDirs("git branch mutation in readOnlyRoot");
-          if (hit) return hit;
-        }
-        continue;
-      }
-
-      if (subcmd === "tag") {
-        if (!isGitTagReadOnly(subArgs)) {
-          const hit = checkGitDirs("git tag mutation in readOnlyRoot");
-          if (hit) return hit;
-        }
-        continue;
-      }
-
-      if (subcmd === "config") {
-        if (!isGitConfigReadOnly(subArgs)) {
-          const hit = checkGitDirs("git config mutation in readOnlyRoot");
-          if (hit) return hit;
-        }
-        continue;
-      }
-
-      if (subcmd === "worktree") {
-        const wtAction = (subArgs[0] ?? "list").toLowerCase();
-        if (wtAction === "list") continue;
-        const hit = checkGitDirs(`git worktree ${wtAction} in readOnlyRoot`);
-        if (hit) return hit;
-        const wtPaths = collectNonFlagArgs(subArgs.slice(1), new Set(["-b", "-B", "--reason"]));
-        for (const p of wtPaths) {
-          const pHit = checkTarget(p, `git worktree ${wtAction} target in readOnlyRoot`);
-          if (pHit) return pHit;
-        }
-        continue;
-      }
-
-      if (subcmd === "remote") {
-        if (!isGitRemoteReadOnly(subArgs)) {
-          const hit = checkGitDirs("git remote mutation in readOnlyRoot");
-          if (hit) return hit;
-        }
-        continue;
-      }
-
-      if (MUTATING_GIT_SUBCMDS.has(subcmd)) {
-        const hit = checkGitDirs(`git ${subcmd} in readOnlyRoot`);
-        if (hit) return hit;
-        continue;
-      }
-
-      // Unknown git subcommand / alias -> fail-closed
-      const unknownHit = checkGitDirs(`git ${subcmd} in readOnlyRoot`);
-      if (unknownHit) return unknownHit;
-      continue;
-    }
-
-    // 3. Filesystem & text-mutating commands
-    if (
-      verb === "rm" ||
-      verb === "unlink" ||
-      verb === "rmdir" ||
-      verb === "mkdir" ||
-      verb === "md" ||
-      verb === "rd" ||
-      verb === "del" ||
-      verb === "erase" ||
-      verb === "touch" ||
-      verb === "truncate" ||
-      verb === "shred" ||
-      verb === "chmod" ||
-      verb === "chown" ||
-      verb === "chgrp"
-    ) {
-      const valueFlags =
-        verb === "truncate"
-          ? new Set(["-s", "--size", "-r", "--reference"])
-          : verb === "mkdir"
-            ? new Set(["-m", "--mode"])
-            : verb === "chmod" || verb === "chown" || verb === "chgrp"
-              ? new Set(["--reference"])
-              : new Set<string>();
-      const operands = collectNonFlagArgs(args, valueFlags);
-      // For chmod/chown/chgrp, first operand is mode/owner unless --reference was given
-      const hasRef = args.some((a) => a === "--reference" || a.startsWith("--reference="));
-      const pathArgs =
-        (verb === "chmod" || verb === "chown" || verb === "chgrp") && !hasRef
-          ? operands.slice(1)
-          : operands;
-      if (pathArgs.length === 0) {
-        const hit = checkCwd(`${verb} with cwd inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      for (const p of pathArgs) {
-        const hit = checkTarget(p, `${verb} target "${p}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    if (verb === "mv" || verb === "move" || verb === "ren" || verb === "rename") {
-      let targetDir: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if ((args[i] === "-t" || args[i] === "--target-directory") && args[i + 1]) {
-          targetDir = args[i + 1];
-        } else if (args[i]!.startsWith("--target-directory=")) {
-          targetDir = args[i]!.slice("--target-directory=".length);
-        }
-      }
-      if (targetDir) {
-        const hit = checkTarget(targetDir, `${verb} target directory inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      const operands = collectNonFlagArgs(args, new Set(["-t", "--target-directory", "-S", "--suffix"]));
-      for (const p of operands) {
-        const hit = checkTarget(p, `${verb} path "${p}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    if (verb === "cp" || verb === "install" || verb === "copy" || verb === "xcopy" || verb === "robocopy" || verb === "rsync") {
-      let targetDir: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if ((args[i] === "-t" || args[i] === "--target-directory") && args[i + 1]) {
-          targetDir = args[i + 1];
-        } else if (args[i]!.startsWith("--target-directory=")) {
-          targetDir = args[i]!.slice("--target-directory=".length);
-        }
-      }
-      if (targetDir) {
-        const hit = checkTarget(targetDir, `${verb} destination inside readOnlyRoot`);
-        if (hit) return hit;
-      } else {
-        const operands = collectNonFlagArgs(args, new Set(["-t", "--target-directory", "-S", "--suffix", "-m", "-o", "-g"]));
-        if (operands.length >= 2) {
-          const dst = operands[operands.length - 1]!;
-          const hit = checkTarget(dst, `${verb} destination "${dst}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-      }
-      continue;
-    }
-
-    if (verb === "ln") {
-      let targetDir: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if ((args[i] === "-t" || args[i] === "--target-directory") && args[i + 1]) {
-          targetDir = args[i + 1];
-        } else if (args[i]!.startsWith("--target-directory=")) {
-          targetDir = args[i]!.slice("--target-directory=".length);
-        }
-      }
-      if (targetDir) {
-        const hit = checkTarget(targetDir, "ln destination inside readOnlyRoot");
-        if (hit) return hit;
-      } else {
-        const operands = collectNonFlagArgs(args, new Set(["-t", "--target-directory", "-S", "--suffix"]));
-        if (operands.length >= 2) {
-          const hit = checkTarget(operands[operands.length - 1]!, "ln destination inside readOnlyRoot");
-          if (hit) return hit;
-        } else if (operands.length === 1) {
-          const hit = checkCwd("ln into cwd inside readOnlyRoot");
-          if (hit) return hit;
-        }
-      }
-      continue;
-    }
-
-    if (verb === "tee") {
-      const files = collectNonFlagArgs(args).filter((f) => f !== "-");
-      for (const f of files) {
-        const hit = checkTarget(f, `tee target "${f}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    if (verb === "sed") {
-      const hasInPlace = args.some(
-        (a) =>
-          a === "-i" ||
-          a === "--in-place" ||
-          a.startsWith("--in-place=") ||
-          /^-[a-zA-Z]*i/.test(a),
-      );
-      if (hasInPlace) {
-        // Filter out flags & script argument(s): if -e/-f used, all remaining operands are files; else first operand is script
-        const hasExplicitScript = args.some((a) => a === "-e" || a === "-f" || a === "--expression" || a === "--file");
-        const valueFlags = new Set(["-e", "-f", "--expression", "--file"]);
-        const operands: string[] = [];
-        for (let i = 0; i < args.length; i++) {
-          const a = args[i]!;
-          if (a === "--") {
-            operands.push(...args.slice(i + 1));
-            break;
-          }
-          if (a === "-i" && args[i + 1] !== undefined && (args[i + 1] === "" || args[i + 1]!.startsWith("."))) {
-            // macOS `sed -i ''` or `sed -i .bak`
-            i++;
-            continue;
-          }
-          if (a.startsWith("-")) {
-            if (valueFlags.has(a)) i++;
-            continue;
-          }
-          operands.push(a);
-        }
-        const fileArgs = hasExplicitScript ? operands : operands.slice(1);
-        if (fileArgs.length === 0) {
-          const hit = checkCwd("sed -i inside readOnlyRoot");
-          if (hit) return hit;
-        }
-        for (const f of fileArgs) {
-          const hit = checkTarget(f, `sed -i target "${f}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-      } else {
-        const sedWrites = extractSedWriteTargets(args);
-        for (const t of sedWrites.targets) {
-          const hit = checkTarget(t, `sed w target "${t}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-      }
-      continue;
-    }
-
-    if (verb === "perl") {
-      const hasInPlace = args.some((a) => /^-[a-zA-Z]*i/.test(a));
-      if (hasInPlace) {
-        const operands = collectNonFlagArgs(args, new Set(["-e", "-E", "-I", "-M", "-m"]));
-        if (operands.length === 0) {
-          const hit = checkCwd("perl -i inside readOnlyRoot");
-          if (hit) return hit;
-        }
-        for (const f of operands) {
-          const hit = checkTarget(f, `perl -i target "${f}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-        continue;
-      }
-      const hitCwd = checkCwd("perl script execution inside readOnlyRoot");
-      if (hitCwd) return hitCwd;
-      const perlTargets: string[] = [];
-      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, perlTargets);
-      for (const p of perlTargets) {
-        const hit = checkTarget(p, `perl target "${p}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    if (verb === "awk" || verb === "gawk" || verb === "mawk") {
-      if (!isAwkReadOnly(args)) {
-        const hitCwd = checkCwd(`${verb} mutation inside readOnlyRoot`);
-        if (hitCwd) return hitCwd;
-        const awkTargets: string[] = [];
-        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, awkTargets);
-        for (const p of awkTargets) {
-          const hit = checkTarget(p, `${verb} target "${p}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-      }
-      continue;
-    }
-
-    if (verb === "sort") {
-      for (const t of extractSortOutputTargets(args)) {
-        const hit = checkTarget(t, `sort -o target "${t}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    if (verb === "patch") {
-      let patchDir: string | undefined;
-      for (let i = 0; i < args.length; i++) {
-        if ((args[i] === "-d" || args[i] === "--directory") && args[i + 1]) {
-          patchDir = args[i + 1];
-        } else if (args[i]!.startsWith("--directory=")) {
-          patchDir = args[i]!.slice("--directory=".length);
-        }
-      }
-      if (patchDir) {
-        const hit = checkTarget(patchDir, "patch -d inside readOnlyRoot");
-        if (hit) return hit;
-      } else {
-        const hit = checkCwd("patch inside readOnlyRoot");
-        if (hit) return hit;
-      }
-      const operands = collectNonFlagArgs(args, new Set(["-p", "-i", "-o", "-d", "--directory", "--input", "--output", "-F", "-g"]));
-      for (const f of operands) {
-        const hit = checkTarget(f, `patch target "${f}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    if (verb === "dd") {
-      for (const a of args) {
-        if (a.toLowerCase().startsWith("of=")) {
-          const ofTarget = unquoteShellToken(a.slice(3));
-          if (ofTarget && ofTarget !== "/dev/null") {
-            const hit = checkTarget(ofTarget, `dd of="${ofTarget}" inside readOnlyRoot`);
-            if (hit) return hit;
-          }
-        }
-      }
-      continue;
-    }
-
-    if (verb === "find") {
-      if (args.includes("-delete")) {
-        const searchRoots: string[] = [];
-        for (const a of args) {
-          if (a.startsWith("-") || a === "(" || a === "!") break;
-          searchRoots.push(a);
-        }
-        if (searchRoots.length === 0) {
-          const hit = checkCwd("find -delete inside readOnlyRoot");
-          if (hit) return hit;
-        }
-        for (const r of searchRoots) {
-          const hit = checkTarget(r, `find -delete target "${r}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-        continue;
-      }
-      const hasFindMutOrExec = args.some((a) =>
-        [
-          "-exec",
-          "-execdir",
-          "-ok",
-          "-okdir",
-          "-fls",
-          "-fprint",
-          "-fprint0",
-          "-fprintf",
-        ].includes(a),
-      );
-      if (hasFindMutOrExec) {
-        const hitCwd = checkCwd("find -exec/-fprint inside readOnlyRoot");
-        if (hitCwd) return hitCwd;
-        const findTargets: string[] = [];
-        extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, findTargets);
-        for (const p of findTargets) {
-          const hit = checkTarget(p, `find -exec/-fprint target "${p}" inside readOnlyRoot`);
-          if (hit) return hit;
-        }
-      }
-      continue;
-    }
-
-    // PowerShell mutating cmdlets
-    if (
-      verb === "remove-item" ||
-      verb === "ri" ||
-      verb === "set-content" ||
-      verb === "add-content" ||
-      verb === "out-file" ||
-      verb === "new-item" ||
-      verb === "move-item" ||
-      verb === "copy-item" ||
-      verb === "rename-item" ||
-      verb === "clear-content"
-    ) {
-      const operands: string[] = [];
-      for (let i = 0; i < args.length; i++) {
-        const a = args[i]!;
-        const lower = a.toLowerCase();
-        if (
-          (lower === "-path" || lower === "-literalpath" || lower === "-destination" || lower === "-filepath") &&
-          args[i + 1]
-        ) {
-          operands.push(args[i + 1]!);
-          i++;
-          continue;
-        }
-        if (a.startsWith("-")) continue;
-        operands.push(a);
-      }
-      if (operands.length === 0) {
-        const hit = checkCwd(`${verb} inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      for (const p of operands) {
-        const hit = checkTarget(p, `${verb} target "${p}" inside readOnlyRoot`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
-    // Fail-closed on inline script interpreters (`python3 -c`, `node -e`, `ruby -e`, `eval`, etc.)
-    // scoped strictly to this clause's `effectiveCwd` and path literals so earlier read-only clauses
-    // touching a readOnlyRoot never bleed into an unrelated write outside readOnlyRoots.
-    if (OPAQUE_INTERPRETER_VERBS.has(verb)) {
-      const hitCwd = checkCwd(`${verb} execution inside readOnlyRoot`);
-      if (hitCwd) return hitCwd;
-      const opaquePaths: string[] = [];
-      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, opaquePaths);
-      for (const p of opaquePaths) {
-        const hit = checkTarget(p, `${verb} referencing readOnlyRoot "${p}"`);
-        if (hit) return hit;
-      }
-      continue;
-    }
-
   }
 
   return { blocked: false };
@@ -3259,10 +2794,26 @@ function collectMutatingShellPathCandidatesInner(
       continue;
     }
 
-    // 10. Unknown / opaque command (interpreters, scripts, custom tools) -> FAIL-CLOSED!
-    hadNonReadOnly = true;
-    if (effectiveCwd) out.push(effectiveCwd);
-    extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);
+    if (verb === "perl") {
+      const hasInPlace = args.some((a) => /^-[a-zA-Z]*i/.test(a));
+      if (hasInPlace) {
+        hadNonReadOnly = true;
+        const operands = collectNonFlagArgs(args, new Set(["-e", "-E", "-I", "-M", "-m"]));
+        if (operands.length === 0) {
+          if (effectiveCwd) out.push(effectiveCwd);
+        } else {
+          for (const f of operands) pushTarget(f, substitutions);
+        }
+        continue;
+      }
+    }
+
+    // 10. Opaque interpreters (`python3.x`, `tsx`, `ts-node`, `npx`, `node`, etc.) & unknown commands -> FAIL-CLOSED!
+    if (isOpaqueInterpreterVerb(verb) || verb) {
+      hadNonReadOnly = true;
+      if (effectiveCwd) out.push(effectiveCwd);
+      extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);
+    }
   }
 
   return { hadNonReadOnly };

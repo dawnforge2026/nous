@@ -48,8 +48,32 @@ export const HookRunOutcomeSchema = z.enum([
 ]);
 export type HookRunOutcome = z.infer<typeof HookRunOutcomeSchema>;
 
-export const HookHandlerTypeSchema = z.enum(["declarative", "webhook", "local"]);
+export const HookHandlerTypeSchema = z.enum(["declarative", "webhook", "local", "run_recipe"]);
 export type HookHandlerType = z.infer<typeof HookHandlerTypeSchema>;
+
+export const DEFAULT_RECIPE_HOOK_COOLDOWN_MS = 60_000;
+export const MIN_RECIPE_HOOK_COOLDOWN_MS = 100;
+export const MAX_RECIPE_HOOK_COOLDOWN_MS = 86_400_000;
+
+export const HookRunRecipeConfigSchema = z.object({
+  recipeSlug: z
+    .string()
+    .min(1)
+    .max(63)
+    .regex(
+      /^[a-z0-9][a-z0-9-]{0,62}$/,
+      "recipeSlug must be lowercase alphanumeric with hyphens (1-63 chars)",
+    ),
+  inputs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  cooldownMs: z
+    .number()
+    .int()
+    .min(MIN_RECIPE_HOOK_COOLDOWN_MS)
+    .max(MAX_RECIPE_HOOK_COOLDOWN_MS)
+    .default(DEFAULT_RECIPE_HOOK_COOLDOWN_MS),
+});
+export type HookRunRecipeConfig = z.infer<typeof HookRunRecipeConfigSchema>;
+export type HookRunRecipeConfigInput = z.input<typeof HookRunRecipeConfigSchema>;
 
 const DISALLOWED_WEBHOOK_HEADER_NAMES = new Set([
   "host",
@@ -108,6 +132,8 @@ export const HubHookDefinitionSchema = z
     webhookSecret: z.string().min(1).max(256).optional(),
     /** Optional custom HTTP headers sent with webhook requests. */
     webhookHeaders: HookWebhookHeadersSchema.optional(),
+    /** Workflow recipe trigger configuration when `handlerType === "run_recipe"` (observer-only). */
+    recipeConfig: HookRunRecipeConfigSchema.optional(),
     /** Optional glob (`*` wildcard) or `/regex/` pattern matching `toolName`. */
     toolPattern: z.string().min(1).max(256).optional(),
     /** Optional bot ID (or slug/name) scope filter. */
@@ -169,6 +195,31 @@ export const HubHookDefinitionSchema = z
         }
       }
     }
+    if (val.handlerType === "run_recipe") {
+      if (val.kind !== "observer") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["kind"],
+          message: `"run_recipe" hooks are strictly observer-only and cannot be registered as guard hooks`,
+        });
+      }
+      for (const ev of val.events) {
+        if (ev === "before_tool_call" || ev === "before_turn") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["events"],
+            message: `"run_recipe" hooks are strictly observer-only and cannot subscribe to blocking event "${ev}"`,
+          });
+        }
+      }
+      if (!val.recipeConfig) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["recipeConfig"],
+          message: `"run_recipe" hook requires recipeConfig with a valid recipeSlug`,
+        });
+      }
+    }
   });
 export type HubHookDefinition = z.infer<typeof HubHookDefinitionSchema>;
 export type HubHookDefinitionInput = z.input<typeof HubHookDefinitionSchema>;
@@ -182,6 +233,7 @@ export const HubHookUpdateInputSchema = z.object({
   webhookUrl: z.string().url().nullable().optional(),
   webhookSecret: z.string().min(1).max(256).nullable().optional(),
   webhookHeaders: HookWebhookHeadersSchema.nullable().optional(),
+  recipeConfig: HookRunRecipeConfigSchema.nullable().optional(),
   toolPattern: z.string().min(1).max(256).nullable().optional(),
   botId: z.string().min(1).max(128).nullable().optional(),
   inputPattern: z.string().min(1).max(256).nullable().optional(),

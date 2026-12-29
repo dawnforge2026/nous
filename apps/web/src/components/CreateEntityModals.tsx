@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import { FolderSearch, Layers, Loader2, X } from "lucide-react";
@@ -22,6 +22,7 @@ import {
   type WorkstreamPhase,
   type WorkstreamRecord,
 } from "../lib/api.js";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   WorkstreamBlueprintPicker,
   applyWorkstreamBlueprintSelection,
@@ -66,6 +67,10 @@ export function CreateBotDialog({
   const [homeDir, setHomeDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
+  const userEditedModelRef = useRef(false);
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const botIme = useImeCompositionGuard();
 
   const effectiveNodeId = nodeId || nodes[0]?.id || "";
   const selectedNode = useMemo(
@@ -85,21 +90,26 @@ export function CreateBotDialog({
     [catalog, provider],
   );
 
-  // Reset form cleanly when dialog opens/closes (P1-11, P1-13)
+  // Reset form cleanly ONLY when dialog closes/opens (background node updates must not wipe user input)
   useEffect(() => {
     if (!open) {
       setName("");
       setDescription("");
       setDefaultProjectId("");
-      setNodeId(nodes[0]?.id ?? "");
+      setNodeId(nodesRef.current[0]?.id ?? "");
       setProvider("");
       setModel("");
       setEffort("medium");
       setPermissionPolicy("L1");
       setToolGroupPreset("default");
       setHomeDir("");
-      return;
+      userEditedModelRef.current = false;
     }
+  }, [open]);
+
+  // Fetch provider model catalog once per dialog open (decoupled from node heartbeats)
+  useEffect(() => {
+    if (!open) return;
     let cancelled = false;
     void hubFetch<{ providers: ProviderCatalogEntry[] }>(hubUrl, "/api/v1/providers/models")
       .then((res) => {
@@ -111,14 +121,15 @@ export function CreateBotDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, hubUrl, nodes]);
+  }, [open, hubUrl]);
 
-  // Keep provider & model aligned with node capabilities / catalog instead of stale hardcoded models
+  // Keep provider & model aligned with node capabilities / loaded catalog unless user manually edited model
   useEffect(() => {
     if (!open) return;
     if (!provider || !nodeProviders.includes(provider)) {
       const nextProv = nodeProviders[0] ?? "claude-acp";
       setProvider(nextProv);
+      userEditedModelRef.current = false;
       const entry = catalog.find((c) => c.id === nextProv);
       const catalogDefault =
         entry?.defaultModel && entry.defaultModel !== "default"
@@ -131,17 +142,14 @@ export function CreateBotDialog({
       );
       return;
     }
-    if (!model || model === "default") {
-      const entry = catalog.find((c) => c.id === provider);
-      const catalogDefault =
-        entry?.defaultModel && entry.defaultModel !== "default"
-          ? entry.defaultModel
-          : entry?.models[0]?.id;
-      if (catalogDefault) {
-        setModel(catalogDefault);
-      }
+    const activeDefault =
+      activeCatalogEntry?.defaultModel && activeCatalogEntry.defaultModel !== "default"
+        ? activeCatalogEntry.defaultModel
+        : activeCatalogEntry?.models[0]?.id;
+    if (!userEditedModelRef.current && activeDefault && model !== activeDefault) {
+      setModel(activeDefault);
     }
-  }, [open, nodeProviders, provider, model, catalog]);
+  }, [open, nodeProviders, provider, catalog, activeCatalogEntry, model]);
 
   const suggestedHomeDir = useMemo(() => {
     const root = selectedNode?.allowedRoots?.[0];
@@ -154,6 +162,7 @@ export function CreateBotDialog({
 
   function handleProviderChange(nextProv: string) {
     setProvider(nextProv);
+    userEditedModelRef.current = false;
     const entry = catalog.find((c) => c.id === nextProv);
     const catalogDefault =
       entry?.defaultModel && entry.defaultModel !== "default"
@@ -170,6 +179,7 @@ export function CreateBotDialog({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting || botIme.isRecentlyComposing()) return;
     if (!name.trim() || !effectiveNodeId) {
       toast.error("请填写 Bot 名称并选择执行节点");
       return;
@@ -181,8 +191,8 @@ export function CreateBotDialog({
         ? activeCatalogEntry.defaultModel
         : activeCatalogEntry?.models[0]?.id) ||
       FALLBACK_DEFAULT_MODEL_BY_PROVIDER[resolvedProvider] ||
-      "default";
-    const resolvedHomeDir = homeDir.trim() || selectedNode?.allowedRoots?.[0] || suggestedHomeDir;
+      (resolvedProvider === "pi-acp" ? "default" : "claude-sonnet-4-5");
+    const resolvedHomeDir = homeDir.trim() || suggestedHomeDir;
 
     setSubmitting(true);
     try {
@@ -214,14 +224,20 @@ export function CreateBotDialog({
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && submitting) return;
+        onOpenChange(next);
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content className="radix-content">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <Dialog.Title style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>新建 Bot 角色</Dialog.Title>
             <Dialog.Close asChild>
-              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭" disabled={submitting}>
                 <X size={15} />
               </button>
             </Dialog.Close>
@@ -233,6 +249,8 @@ export function CreateBotDialog({
                 className="ui-input"
                 placeholder="例如：架构师 / 前端助手 / QA 巡检"
                 value={name}
+                {...botIme.compositionProps}
+                onKeyDown={(e) => botIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setName(e.target.value)}
                 required
               />
@@ -246,6 +264,8 @@ export function CreateBotDialog({
                 className="ui-input"
                 placeholder="供多 Bot 委派发现的简短说明，例如：专注代码审阅与架构把关"
                 value={description}
+                {...botIme.compositionProps}
+                onKeyDown={(e) => botIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setDescription(e.target.value)}
               />
             </div>
@@ -254,6 +274,7 @@ export function CreateBotDialog({
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>默认执行节点</label>
                 <select className="ui-select" value={effectiveNodeId} onChange={(e) => setNodeId(e.target.value)}>
+                  {nodes.length === 0 && <option value="">暂无可用节点</option>}
                   {nodes.map((n) => (
                     <option key={n.id} value={n.id}>
                       {formatNodeDisplay(n)}
@@ -287,7 +308,12 @@ export function CreateBotDialog({
                   data-testid="create-bot-model-input"
                   list="create-bot-model-suggestions"
                   value={model}
-                  onChange={(e) => setModel(e.target.value)}
+                  {...botIme.compositionProps}
+                  onKeyDown={(e) => botIme.blockPostCompositionFormEnter(e)}
+                  onChange={(e) => {
+                    userEditedModelRef.current = true;
+                    setModel(e.target.value);
+                  }}
                   placeholder={
                     (activeCatalogEntry?.defaultModel && activeCatalogEntry.defaultModel !== "default"
                       ? activeCatalogEntry.defaultModel
@@ -382,6 +408,8 @@ export function CreateBotDialog({
               <input
                 className="ui-input mono"
                 value={homeDir}
+                {...botIme.compositionProps}
+                onKeyDown={(e) => botIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setHomeDir(e.target.value)}
                 placeholder={suggestedHomeDir}
               />
@@ -392,11 +420,15 @@ export function CreateBotDialog({
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
               <Dialog.Close asChild>
-                <button type="button" className="ui-btn ui-btn-sm">
+                <button type="button" className="ui-btn ui-btn-sm" disabled={submitting}>
                   取消
                 </button>
               </Dialog.Close>
-              <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm" disabled={submitting}>
+              <button
+                type="submit"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                disabled={submitting || !effectiveNodeId}
+              >
                 {submitting ? "创建中..." : "创建 Bot"}
               </button>
             </div>
@@ -433,6 +465,11 @@ export function CreateProjectDialog({
 
   const [scanningRepos, setScanningRepos] = useState(false);
   const [discoveredRepos, setDiscoveredRepos] = useState<GitRepoCandidate[] | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const scanSeqRef = useRef(0);
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const projectIme = useImeCompositionGuard();
 
   const effectiveNodeId = nodeId || nodes[0]?.id || "";
   const selectedNode = useMemo(
@@ -440,23 +477,37 @@ export function CreateProjectDialog({
     [nodes, effectiveNodeId],
   );
 
-  // Reset form state cleanly on close (P1-13)
+  // Reset form state cleanly on close & abort any in-flight repo scan (P1-13)
   useEffect(() => {
     if (!open) {
+      scanAbortRef.current?.abort();
+      scanAbortRef.current = null;
+      scanSeqRef.current += 1;
       setName("");
-      setNodeId(nodes[0]?.id ?? "");
+      setNodeId(nodesRef.current[0]?.id ?? "");
       setRepoPath("");
       setDefaultBranch("main");
       setDefaultBotId("");
       setDiscoveredRepos(null);
       setScanningRepos(false);
     }
-  }, [open, nodes]);
+  }, [open]);
 
-  // Clear discovered repo scan when switching target node
+  // Abort in-flight scan & clear discovered repo list when switching target node
   useEffect(() => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    scanSeqRef.current += 1;
+    setScanningRepos(false);
     setDiscoveredRepos(null);
   }, [effectiveNodeId]);
+
+  // Abort scan on unmount
+  useEffect(() => {
+    return () => {
+      scanAbortRef.current?.abort();
+    };
+  }, []);
 
   // Group Bots by their defaultNodeId, putting the currently selected project node first (P1-13)
   const groupedBots = useMemo(() => {
@@ -480,21 +531,33 @@ export function CreateProjectDialog({
 
   async function handleScanNodeRepos() {
     if (!effectiveNodeId) return;
+    scanAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    const seq = ++scanSeqRef.current;
     setScanningRepos(true);
     try {
       const res = await hubFetch<{ repos: GitRepoCandidate[] }>(
         hubUrl,
         `/api/v1/nodes/${encodeURIComponent(effectiveNodeId)}/git-repos`,
+        { signal: ctrl.signal },
       );
+      if (seq !== scanSeqRef.current || ctrl.signal.aborted) return;
       setDiscoveredRepos(res.repos ?? []);
       if ((res.repos ?? []).length === 0) {
         toast.info("在当前节点 allowedRoots 下未扫描到 Git 仓库");
       }
     } catch (err) {
+      if (seq !== scanSeqRef.current || ctrl.signal.aborted) return;
       toast.error(err instanceof Error ? err.message : "扫描节点 Git 仓库失败");
       setDiscoveredRepos([]);
     } finally {
-      setScanningRepos(false);
+      if (seq === scanSeqRef.current) {
+        setScanningRepos(false);
+        if (scanAbortRef.current === ctrl) {
+          scanAbortRef.current = null;
+        }
+      }
     }
   }
 
@@ -508,6 +571,7 @@ export function CreateProjectDialog({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting || projectIme.isRecentlyComposing()) return;
     if (!name.trim() || !effectiveNodeId || !repoPath.trim()) {
       toast.error("请填写项目名称、所属节点与 Git 仓库路径");
       return;
@@ -535,14 +599,20 @@ export function CreateProjectDialog({
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && submitting) return;
+        onOpenChange(next);
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content className="radix-content">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
             <Dialog.Title style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>添加 Git 项目仓库</Dialog.Title>
             <Dialog.Close asChild>
-              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭" disabled={submitting}>
                 <X size={15} />
               </button>
             </Dialog.Close>
@@ -562,6 +632,7 @@ export function CreateProjectDialog({
                 </button>
               </div>
               <select className="ui-select" value={effectiveNodeId} onChange={(e) => setNodeId(e.target.value)}>
+                {nodes.length === 0 && <option value="">暂无可用节点</option>}
                 {nodes.map((n) => (
                   <option key={n.id} value={n.id}>
                     {formatNodeDisplay(n)} ({n.status === "online" ? "在线" : "离线"})
@@ -643,6 +714,8 @@ export function CreateProjectDialog({
                 className="ui-input"
                 placeholder="例如：my-service / mobile-app"
                 value={name}
+                {...projectIme.compositionProps}
+                onKeyDown={(e) => projectIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setName(e.target.value)}
                 required
               />
@@ -656,6 +729,8 @@ export function CreateProjectDialog({
                 className="ui-input mono"
                 placeholder={selectedNode?.allowedRoots?.[0] ? `${selectedNode.allowedRoots[0]}/my-repo` : "/path/to/repo"}
                 value={repoPath}
+                {...projectIme.compositionProps}
+                onKeyDown={(e) => projectIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setRepoPath(e.target.value)}
                 required
               />
@@ -672,6 +747,8 @@ export function CreateProjectDialog({
                 <input
                   className="ui-input mono"
                   value={defaultBranch}
+                  {...projectIme.compositionProps}
+                  onKeyDown={(e) => projectIme.blockPostCompositionFormEnter(e)}
                   onChange={(e) => setDefaultBranch(e.target.value)}
                 />
               </div>
@@ -694,11 +771,15 @@ export function CreateProjectDialog({
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
               <Dialog.Close asChild>
-                <button type="button" className="ui-btn ui-btn-sm">
+                <button type="button" className="ui-btn ui-btn-sm" disabled={submitting}>
                   取消
                 </button>
               </Dialog.Close>
-              <button type="submit" className="ui-btn ui-btn-primary ui-btn-sm" disabled={submitting}>
+              <button
+                type="submit"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                disabled={submitting || !effectiveNodeId}
+              >
                 {submitting ? "校验并添加中..." : "添加项目"}
               </button>
             </div>
@@ -755,6 +836,7 @@ export function CreateWorkstreamDialog({
   );
   const [loadingBlueprints, setLoadingBlueprints] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const wsIme = useImeCompositionGuard();
 
   const briefBytes = useMemo(() => utf8ByteLength(briefMd), [briefMd]);
   const showCapacityHint = briefBytes > WORKSTREAM_BRIEF_MAX_BYTES * 0.75;
@@ -829,6 +911,7 @@ export function CreateWorkstreamDialog({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting || wsIme.isRecentlyComposing()) return;
     if (!title.trim()) {
       toast.error("请填写需求名称");
       return;
@@ -868,7 +951,13 @@ export function CreateWorkstreamDialog({
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && submitting) return;
+        onOpenChange(next);
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
@@ -890,7 +979,7 @@ export function CreateWorkstreamDialog({
               <span>新建需求 / 工作流</span>
             </Dialog.Title>
             <Dialog.Close asChild>
-              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+              <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭" disabled={submitting}>
                 <X size={15} />
               </button>
             </Dialog.Close>
@@ -910,6 +999,8 @@ export function CreateWorkstreamDialog({
                 className="ui-input"
                 placeholder="例如：多端同步重构 / API 性能优化 / 版本发布准备"
                 value={title}
+                {...wsIme.compositionProps}
+                onKeyDown={(e) => wsIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setTitle(e.target.value)}
                 required
               />
@@ -959,6 +1050,8 @@ export function CreateWorkstreamDialog({
                 className="ui-input"
                 placeholder="例如：release, backend, mobile"
                 value={tagsText}
+                {...wsIme.compositionProps}
+                onKeyDown={(e) => wsIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => setTagsText(e.target.value)}
               />
             </div>
@@ -995,7 +1088,7 @@ export function CreateWorkstreamDialog({
 
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
               <Dialog.Close asChild>
-                <button type="button" className="ui-btn ui-btn-sm">
+                <button type="button" className="ui-btn ui-btn-sm" disabled={submitting}>
                   取消
                 </button>
               </Dialog.Close>
