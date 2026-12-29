@@ -292,6 +292,34 @@ export function collectOutdatedCliItems(fleetCli: FleetCliVersionsResponse | nul
   return items;
 }
 
+function parseSemverTuple(raw: string | null | undefined): [number, number, number, string] | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^rust-v/i, "").replace(/^v(?=\d)/i, "");
+  const m = /\b(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?\b/.exec(cleaned);
+  if (!m) return null;
+  return [
+    Number.parseInt(m[1]!, 10),
+    Number.parseInt(m[2]!, 10),
+    Number.parseInt(m[3]!, 10),
+    m[4] ?? "",
+  ];
+}
+
+function compareSemverClient(a: string | null | undefined, b: string | null | undefined): number | null {
+  const pa = parseSemverTuple(a);
+  const pb = parseSemverTuple(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i]! !== pb[i]!) return (pa[i] as number) < (pb[i] as number) ? -1 : 1;
+  }
+  const preA = pa[3];
+  const preB = pb[3];
+  if (!preA && !preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  return preA < preB ? -1 : preA > preB ? 1 : 0;
+}
+
 export function applyCliUpdateSuccessToFleet(
   fleet: FleetCliVersionsResponse | null,
   nodeId: string,
@@ -311,10 +339,18 @@ export function applyCliUpdateSuccessToFleet(
         if (entry.status === "outdated") nodeOutdated += 1;
         return entry;
       }
+      const resolvedVersion = newVersion ?? entry.latestVersion ?? entry.installedVersion;
+      const semverCmp =
+        newVersion && entry.latestVersion
+          ? compareSemverClient(newVersion, entry.latestVersion)
+          : null;
+      const meetsLatest = semverCmp === null ? true : semverCmp >= 0;
+      const nextStatus = meetsLatest ? ("up_to_date" as const) : ("outdated" as const);
+      if (nextStatus === "outdated") nodeOutdated += 1;
       return {
         ...entry,
-        installedVersion: newVersion ?? entry.latestVersion ?? entry.installedVersion,
-        status: "up_to_date" as const,
+        installedVersion: resolvedVersion,
+        status: nextStatus,
       };
     });
     totalOutdated += nodeOutdated;
@@ -653,6 +689,7 @@ export function ProviderQuotaPopoverPanel({
           border: "1px solid var(--border-hairline)",
           display: "flex",
           flexDirection: "column",
+          flexShrink: 0,
           gap: isCompactEmpty ? 4 : 7,
         }}
       >
@@ -890,7 +927,15 @@ export function ProviderQuotaPopoverPanel({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", maxHeight: "min(76vh, 600px)" }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        flex: "1 1 auto",
+        minHeight: 0,
+        maxHeight: "min(76vh, 600px)",
+      }}
+    >
       {/* Top Mode Switcher Header */}
       <div
         style={{
@@ -966,6 +1011,7 @@ export function ProviderQuotaPopoverPanel({
 
       {/* Scrollable Body */}
       <div
+        data-testid="quota-popover-scroll-body"
         style={{
           padding: "10px 12px",
           overflowY: "auto",
@@ -989,6 +1035,8 @@ export function ProviderQuotaPopoverPanel({
                   borderColor: "var(--status-warn)",
                   padding: "5px 9px",
                   width: "100%",
+                  minHeight: 28,
+                  flexShrink: 0,
                   whiteSpace: "nowrap",
                 }}
                 onClick={() => onChangeTab("cli")}
@@ -1010,7 +1058,10 @@ export function ProviderQuotaPopoverPanel({
                   display: "flex",
                   alignItems: "center",
                   gap: 4,
+                  minHeight: 28,
+                  flexShrink: 0,
                   overflowX: "auto",
+                  overflowY: "hidden",
                   paddingBottom: 2,
                   scrollbarWidth: "none",
                 }}
@@ -1072,7 +1123,7 @@ export function ProviderQuotaPopoverPanel({
             )}
 
             {loadError ? (
-              <div style={{ fontSize: 12, color: "var(--status-danger)" }}>{loadError}</div>
+              <div style={{ fontSize: 12, color: "var(--status-danger)", flexShrink: 0 }}>{loadError}</div>
             ) : loading && !quota ? (
               <div
                 style={{
@@ -1082,21 +1133,22 @@ export function ProviderQuotaPopoverPanel({
                   fontSize: 12,
                   color: "var(--text-muted)",
                   padding: "8px 0",
+                  flexShrink: 0,
                 }}
               >
                 <Loader2 size={13} className="nous-spin" />
                 <span>正在读取账号安全配额快照...</span>
               </div>
             ) : hubReadings.length === 0 && selectedNodeReadings.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 0" }}>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 0", flexShrink: 0 }}>
                 暂无该节点配额数据，连接在线节点后自动显示。
               </div>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, flexShrink: 0 }}>
                 {hubReadings.length > 0 && (
                   <div
                     data-testid="quota-hub-shared-section"
-                    style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                    style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}
                   >
                     <div
                       style={{
@@ -1120,7 +1172,7 @@ export function ProviderQuotaPopoverPanel({
                 {selectedNodeReadings.length > 0 && (
                   <div
                     data-testid="quota-readings-list"
-                    style={{ display: "flex", flexDirection: "column", gap: 7 }}
+                    style={{ display: "flex", flexDirection: "column", gap: 7, flexShrink: 0 }}
                   >
                     {selectedNodeReadings.map(renderReadingCard)}
                   </div>
@@ -1131,7 +1183,7 @@ export function ProviderQuotaPopoverPanel({
         ) : (
           <div
             data-testid="quota-cli-tab-panel"
-            style={{ display: "flex", flexDirection: "column", gap: 10 }}
+            style={{ display: "flex", flexDirection: "column", gap: 10, flexShrink: 0 }}
           >
             {loading && !fleetCli ? (
               <div
@@ -1142,6 +1194,7 @@ export function ProviderQuotaPopoverPanel({
                   fontSize: 12,
                   color: "var(--text-muted)",
                   padding: "8px 0",
+                  flexShrink: 0,
                 }}
               >
                 <Loader2 size={13} className="nous-spin" />
@@ -1152,7 +1205,7 @@ export function ProviderQuotaPopoverPanel({
                 {/* Outdated CLIs Section */}
                 <div
                   data-testid="quota-cli-outdated-section"
-                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                  style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}
                 >
                   <div
                     style={{
@@ -1197,6 +1250,7 @@ export function ProviderQuotaPopoverPanel({
                         border: "1px solid var(--border-hairline)",
                         fontSize: 12,
                         color: "var(--status-ok)",
+                        flexShrink: 0,
                       }}
                     >
                       <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
@@ -1224,6 +1278,7 @@ export function ProviderQuotaPopoverPanel({
                             border: "1px solid var(--border-hairline)",
                             display: "flex",
                             flexDirection: "column",
+                            flexShrink: 0,
                             gap: 6,
                           }}
                         >
@@ -1433,6 +1488,7 @@ export function ProviderQuotaPopoverPanel({
                       paddingTop: 8,
                       display: "flex",
                       flexDirection: "column",
+                      flexShrink: 0,
                       gap: 6,
                     }}
                   >
@@ -1452,6 +1508,7 @@ export function ProviderQuotaPopoverPanel({
                         fontSize: 11.5,
                         color: "var(--text-secondary)",
                         fontWeight: 500,
+                        flexShrink: 0,
                       }}
                     >
                       <span>已最新 / 节点详情 ({totalUpToDateCount})</span>
@@ -1461,7 +1518,7 @@ export function ProviderQuotaPopoverPanel({
                     {upToDateExpanded && (
                       <div
                         data-testid="quota-cli-uptodate-list"
-                        style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                        style={{ display: "flex", flexDirection: "column", gap: 6, flexShrink: 0 }}
                       >
                         {upToDateByNode.map((group) => (
                           <div
@@ -1473,6 +1530,7 @@ export function ProviderQuotaPopoverPanel({
                               border: "1px solid var(--border-hairline)",
                               display: "flex",
                               flexDirection: "column",
+                              flexShrink: 0,
                               gap: 4,
                             }}
                           >
@@ -1764,8 +1822,8 @@ export function ProviderQuotaPopover({
         toast.success(
           `${entry.displayName} 更新完成：${res.previousVersion ?? "?"} → ${res.newVersion ?? entry.latestVersion ?? "最新"}`,
         );
-        // Best-effort background sync with Hub for authoritative status
-        void fetchFleetCliVersions(hubUrl)
+        // Authoritative refresh from Hub after update (bypasses stale caches)
+        void fetchFleetCliVersions(hubUrl, { refresh: true })
           .then((fresh) => setFleetCli(fresh))
           .catch(() => undefined);
         return true;
@@ -1773,6 +1831,9 @@ export function ProviderQuotaPopover({
       const errMsg = res.error || `${entry.displayName} 更新失败`;
       setUpdateErrors((prev) => ({ ...prev, [key]: errMsg }));
       toast.error(errMsg);
+      void fetchFleetCliVersions(hubUrl, { refresh: true })
+        .then((fresh) => setFleetCli(fresh))
+        .catch(() => undefined);
       return false;
     } catch (err) {
       if (err instanceof HubApiError && err.status === 409 && err.code === "PROVIDER_BUSY") {
@@ -1782,6 +1843,9 @@ export function ProviderQuotaPopover({
       const errMsg = err instanceof Error ? err.message : "CLI 更新失败";
       setUpdateErrors((prev) => ({ ...prev, [key]: errMsg }));
       toast.error(errMsg);
+      void fetchFleetCliVersions(hubUrl, { refresh: true })
+        .then((fresh) => setFleetCli(fresh))
+        .catch(() => undefined);
       return false;
     } finally {
       setUpdatingKeys((prev) => {

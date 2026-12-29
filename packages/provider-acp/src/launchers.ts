@@ -646,8 +646,8 @@ function normalizeCustomProvider(
 }
 
 /**
- * Discovers locally installed standard ACP providers (`agy-acp`, `codex-acp`, `claude-acp`,
- * `gemini-cli`, `opencode`, `pi-acp`) and merges them with explicit profile/custom providers
+ * Discovers locally installed first-class ACP providers (`agy-acp`, `codex-acp`, `claude-acp`,
+ * `pi-acp`) and merges them with explicit profile/custom providers
  * (custom providers override by `id`).
  */
 export function discoverInstalledAcpProviders(
@@ -689,28 +689,6 @@ export function discoverInstalledAcpProviders(
       "claude-acp",
       buildClaudeAcpLaunchConfig({
         executable: claudeBin,
-        acpPermissionPolicy: opts.acpPermissionPolicy,
-      }),
-    );
-  }
-
-  const geminiBin = lookup("gemini", opts.extraBinDirs);
-  if (geminiBin) {
-    byId.set(
-      "gemini-cli",
-      buildGeminiAcpLaunchConfig({
-        executable: geminiBin,
-        acpPermissionPolicy: opts.acpPermissionPolicy,
-      }),
-    );
-  }
-
-  const opencodeBin = lookup("opencode", opts.extraBinDirs);
-  if (opencodeBin) {
-    byId.set(
-      "opencode",
-      buildOpenCodeAcpLaunchConfig({
-        executable: opencodeBin,
         acpPermissionPolicy: opts.acpPermissionPolicy,
       }),
     );

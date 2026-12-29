@@ -435,8 +435,6 @@ export async function runDoctor(opts: {
     ["agy-acp", "agy", null, false, null],
     ["codex-acp", "codex-acp", "@agentclientprotocol/codex-acp", false, null],
     ["claude-acp", "claude-agent-acp", "@agentclientprotocol/claude-agent-acp", false, null],
-    ["gemini-cli", "gemini", null, false, "Optional Gemini CLI (`gemini --acp`) provider not installed"],
-    ["opencode", "opencode", null, false, "Optional OpenCode (`opencode acp`) provider not installed"],
     ["pi-acp", "nous-pi-acp", "@nous/provider-pi-acp", true, "Optional built-in Pi (ACP) provider not installed"],
   ] as const;
   const acpBins = acpSpecs.map(([label, binName, pkgKey, isOptionalPi, missingNote]) => ({

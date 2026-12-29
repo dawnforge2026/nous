@@ -486,6 +486,109 @@ describe("ProviderQuotaPopover helpers", () => {
     expect(updatedFleet?.nodes[0]?.outdatedCount).toBe(1);
     expect(updatedFleet?.nodes[0]?.entries.find((e) => e.id === "claude")?.status).toBe("up_to_date");
     expect(updatedFleet?.nodes[0]?.entries.find((e) => e.id === "claude")?.installedVersion).toBe("2.2.0");
+
+    // Optimistic helper MUST NOT mark an item up_to_date if newVersion is still older than latestVersion
+    const stillOutdatedFleet = applyCliUpdateSuccessToFleet(fleet, "node-mac", "claude", "2.1.0");
+    expect(stillOutdatedFleet?.totalOutdated).toBe(2);
+    expect(stillOutdatedFleet?.nodes[0]?.outdatedCount).toBe(2);
+    expect(stillOutdatedFleet?.nodes[0]?.entries.find((e) => e.id === "claude")?.status).toBe(
+      "outdated",
+    );
+  });
+
+  it("prevents flexbox vertical squashing on quota-outdated-cli-banner and quota-node-switcher when cards overflow", () => {
+    const fleetOutdated: FleetCliVersionsResponse = {
+      generatedAt: 1_700_000_000_000,
+      totalOutdated: 3,
+      nodes: [
+        {
+          nodeId: "node-alpha",
+          nodeName: "Alpha Box",
+          platform: "linux",
+          arch: "x64",
+          status: "ok",
+          checkedAt: 1_700_000_000_000,
+          cached: false,
+          outdatedCount: 3,
+          entries: [
+            {
+              id: "codex",
+              displayName: "Codex CLI",
+              category: "agent_cli",
+              installed: true,
+              installedVersion: "0.125.0",
+              latestVersion: "0.128.0",
+              status: "outdated",
+              installSource: "npm_global",
+              writable: true,
+              updatePlan: { runnable: true, command: "npm install --prefix ~/.nous/tools --no-save @openai/codex@latest" },
+              checkedAt: 1_700_000_000_000,
+            },
+          ],
+        },
+      ],
+    };
+    const quotaMulti: ProviderQuotaResponse = {
+      generatedAt: 1_700_000_000_000,
+      policy: {
+        claudeOAuthManualCheckEnabled: false,
+        backgroundRefreshMinIntervalMs: 15 * 60_000,
+        freshnessTtlMs: 5 * 60_000,
+      },
+      nodeStatuses: [
+        { nodeId: "node-alpha", nodeName: "Alpha Box", status: "ok" },
+        { nodeId: "node-beta", nodeName: "Beta Box", status: "ok" },
+      ],
+      readings: ["antigravity", "codex", "claude", "custom-a"].map((prov) => ({
+        nodeId: "node-alpha",
+        nodeName: "Alpha Box",
+        provider: prov,
+        displayName: prov.toUpperCase(),
+        status: "ok" as const,
+        source: "official_cli" as const,
+        windows: [{ id: "w5h", label: "5h", remainingPercent: 80, exhausted: false }],
+        buckets: [],
+        fetchedAt: 1_700_000_000_000,
+        stale: false,
+      })),
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ProviderQuotaPopoverPanel, {
+        activeTab: "quota",
+        onChangeTab: () => undefined,
+        quota: quotaMulti,
+        fleetCli: fleetOutdated,
+        selectedNodeId: "node-alpha",
+        onSelectNode: () => undefined,
+        loading: false,
+        refreshing: false,
+        loadError: null,
+        checkingClaudeNodeId: null,
+        updatingKeys: new Set<string>(),
+        updatingAll: false,
+        busyPrompts: {},
+        updateErrors: {},
+        copiedKey: null,
+        upToDateExpanded: false,
+        onToggleUpToDate: () => undefined,
+        onRefresh: () => undefined,
+        onManualClaudeCheck: () => undefined,
+        onUpdateCli: () => undefined,
+        onDismissBusyPrompt: () => undefined,
+        onUpdateAllClis: () => undefined,
+        onCopyCommand: () => undefined,
+      }),
+    );
+
+    const bannerTag = /<button[^>]*data-testid="quota-outdated-cli-banner"[^>]*>/.exec(html)?.[0] ?? "";
+    const switcherTag = /<div[^>]*data-testid="quota-node-switcher"[^>]*>/.exec(html)?.[0] ?? "";
+    const listTag = /<div[^>]*data-testid="quota-readings-list"[^>]*>/.exec(html)?.[0] ?? "";
+    expect(bannerTag).toContain("flex-shrink:0");
+    expect(switcherTag).toContain("flex-shrink:0");
+    expect(switcherTag).toContain("min-height:28px");
+    expect(switcherTag).toContain("overflow-y:hidden");
+    expect(listTag).toContain("flex-shrink:0");
   });
 
   it("formats custom source pills, monetary ranges, extraUsage, Hub shared section, and Settings CustomQuotaProvidersSection", () => {

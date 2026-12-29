@@ -184,7 +184,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
                 readOnlyRoots: [],
                 activeRuns: [],
                 capabilities: {
-                  acpProviders: ["agy-acp", "pi-acp", "claude-acp", "gemini-cli"],
+                  acpProviders: ["agy-acp", "pi-acp", "claude-acp", "codex-acp"],
                   providerModels: {
                     "pi-acp": [
                       {
@@ -331,7 +331,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       }),
     );
 
-    // Push live gemini-cli with explicit `supportsEffort: false` (no thought_level option)
+    // Push live codex-acp with explicit `supportsEffort: false` (verifying provider-level unsupported effort notice)
     nodeWs.send(
       JSON.stringify({
         jsonrpc: "2.0",
@@ -340,7 +340,7 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
         params: {
           nodeId: "node-e2e-anchor",
           snapshot: {
-            provider: "gemini-cli",
+            provider: "codex-acp",
             source: "live",
             availableCommands: [],
             availableModes: [],
@@ -348,8 +348,8 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
             extraConfigOptions: [],
             availableModels: [
               {
-                id: "gemini-2.5-pro",
-                label: "Gemini 2.5 Pro",
+                id: "gpt-5.4",
+                label: "GPT-5.4",
                 supportedEfforts: [],
                 supportsEffort: false,
               },
@@ -630,17 +630,13 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
       expect(await page.getByTestId("composer-effort-btn-max").count()).toBe(0);
       await page.getByTestId("composer-model-option-agy-acp:gemini-3-pro").waitFor({ state: "visible" });
       await page.getByTestId("composer-model-option-agy-acp:gemini-3-flash").waitFor({ state: "visible" });
-      expect(await page.getByTestId("composer-provider-group-codex-acp").count()).toBe(0);
 
-      // Uninstalled built-in providers expose subtle collapsed hint + `nous doctor --sync`
-      const uninstalledToggle = page.getByTestId("composer-uninstalled-providers-toggle");
-      await uninstalledToggle.waitFor({ state: "visible" });
-      await uninstalledToggle.click();
-      const uninstalledList = page.getByTestId("composer-uninstalled-providers-list");
-      await uninstalledList.waitFor({ state: "visible" });
-      const uninstalledText = (await uninstalledList.textContent()) ?? "";
-      expect(uninstalledText).toContain("Codex");
-      expect(uninstalledText).toContain("nous doctor --sync");
+      // Default catalog has ONLY the 4 first-class providers (NO gemini-cli or opencode tabs)
+      expect(await page.getByTestId("composer-provider-tab-gemini-cli").count()).toBe(0);
+      expect(await page.getByTestId("composer-provider-tab-opencode").count()).toBe(0);
+
+      // When all 4 first-class supported providers are installed on the node, NO uninstalled-CLI footer appears
+      expect(await page.getByTestId("composer-uninstalled-providers-toggle").count()).toBe(0);
 
       // Search filters across all available providers
       const searchInput = page.getByTestId("composer-model-search-input");
@@ -848,11 +844,11 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     await modelTrigger.click();
     await page.getByTestId("composer-model-effort-menu").waitFor({ state: "visible" });
 
-    // 8a. Gemini CLI tab: supportsEffort === false => muted notice, 0 effort buttons
-    await page.getByTestId("composer-provider-tab-gemini-cli").click();
-    const geminiNotice = page.getByTestId("composer-effort-unsupported");
-    await geminiNotice.waitFor({ state: "visible" });
-    expect((await geminiNotice.textContent()) ?? "").toContain("暂不支持调节推理深度");
+    // 8a. Codex tab with supportsEffort === false => muted notice, 0 effort buttons
+    await page.getByTestId("composer-provider-tab-codex-acp").click();
+    const codexNotice = page.getByTestId("composer-effort-unsupported");
+    await codexNotice.waitFor({ state: "visible" });
+    expect((await codexNotice.textContent()) ?? "").toContain("暂不支持调节推理深度");
     expect(await page.getByTestId("composer-effort-bar").count()).toBe(0);
 
     // 8b. Claude tab: shows real `max` level & switching to Opus with `max` -> then Sonnet clamps `max -> high`
@@ -915,9 +911,185 @@ describe("@nous/web real-browser Playwright E2E: SideChat Selection Scroll Ancho
     expect(await page.getByTestId("sidechat-effort-xhigh").count()).toBe(0);
     await page.getByTestId("sidechat-provider-tab-claude-acp").click();
     await page.getByTestId("sidechat-effort-max").waitFor({ state: "visible" });
-    await page.getByTestId("sidechat-provider-tab-gemini-cli").click();
+    await page.getByTestId("sidechat-provider-tab-codex-acp").click();
     await page.getByTestId("sidechat-effort-unsupported").waitFor({ state: "visible" });
     expect(await page.getByTestId("sidechat-effort-bar").count()).toBe(0);
+    await page.keyboard.press("Escape");
+
+    // 9. Verify ProviderQuotaPopover outdated-CLI banner + node switcher remain unclipped when 5+ quota cards overflow vertically
+    const fulfillCrossOriginJson = async (
+      route: { request: () => { method: () => string; headers: () => Record<string, string> }; fulfill: (opts: Record<string, unknown>) => Promise<void> },
+      payload: unknown,
+    ) => {
+      const origin = route.request().headers()["origin"] ?? crossOriginWebUrl;
+      const corsHeaders = {
+        "access-control-allow-origin": origin,
+        "access-control-allow-credentials": "true",
+        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-headers": "authorization, content-type",
+      };
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({ status: 204, headers: corsHeaders });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: corsHeaders,
+        body: JSON.stringify(payload),
+      });
+    };
+    await page.route("**/api/v1/providers/quota*", async (route) => {
+      await fulfillCrossOriginJson(route, {
+        generatedAt: Date.now(),
+        policy: {
+          claudeOAuthManualCheckEnabled: false,
+          backgroundRefreshMinIntervalMs: 15 * 60_000,
+          freshnessTtlMs: 5 * 60_000,
+        },
+        nodeStatuses: [
+          { nodeId: "node-alpha", nodeName: "Alpha Workstation", status: "ok" },
+          { nodeId: "node-beta", nodeName: "Beta Mac Studio", status: "ok" },
+        ],
+        readings: [
+          ...["antigravity", "codex", "claude", "custom-pool-1", "custom-pool-2"].map((prov, idx) => ({
+            nodeId: "node-alpha",
+            nodeName: "Alpha Workstation",
+            provider: prov,
+            displayName: `Provider ${idx + 1} (${prov})`,
+            status: "ok",
+            source: "official_cli",
+            planType: "Pro",
+            windows: [
+              { id: `${prov}-5h`, label: "5 小时", remainingPercent: 85 - idx * 10, exhausted: false },
+              { id: `${prov}-7d`, label: "7 天", remainingPercent: 72 - idx * 5, exhausted: false },
+            ],
+            buckets: [],
+            fetchedAt: Date.now(),
+            stale: false,
+          })),
+          {
+            nodeId: "node-beta",
+            nodeName: "Beta Mac Studio",
+            provider: "codex",
+            displayName: "Codex (Beta)",
+            status: "ok",
+            source: "official_rpc",
+            windows: [{ id: "beta-5h", label: "5 小时", remainingPercent: 95, exhausted: false }],
+            buckets: [],
+            fetchedAt: Date.now(),
+            stale: false,
+          },
+        ],
+      });
+    });
+    await page.route("**/api/v1/fleet/cli-versions*", async (route) => {
+      await fulfillCrossOriginJson(route, {
+        generatedAt: Date.now(),
+        totalOutdated: 3,
+        nodes: [
+          {
+            nodeId: "node-alpha",
+            nodeName: "Alpha Workstation",
+            platform: "linux",
+            arch: "x64",
+            status: "ok",
+            checkedAt: Date.now(),
+            cached: false,
+            outdatedCount: 3,
+            entries: [
+              {
+                id: "codex",
+                displayName: "Codex CLI",
+                category: "agent_cli",
+                installed: true,
+                installedVersion: "0.125.0",
+                latestVersion: "0.128.0",
+                status: "outdated",
+                installSource: "npm_global",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --no-save @openai/codex@latest",
+                  execArgs: [],
+                },
+                checkedAt: Date.now(),
+              },
+              {
+                id: "codex-acp",
+                displayName: "Codex ACP",
+                category: "acp_adapter",
+                installed: true,
+                installedVersion: "0.10.0",
+                latestVersion: "0.11.0",
+                status: "outdated",
+                installSource: "acp_package",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --no-save @agentclientprotocol/codex-acp@latest",
+                  execArgs: [],
+                },
+                checkedAt: Date.now(),
+              },
+              {
+                id: "claude-agent-acp",
+                displayName: "Claude Agent ACP",
+                category: "acp_adapter",
+                installed: true,
+                installedVersion: "0.21.0",
+                latestVersion: "0.22.0",
+                status: "outdated",
+                installSource: "acp_package",
+                writable: true,
+                updatePlan: {
+                  runnable: true,
+                  command: "npm install --prefix /home/dev/.nous/tools --no-save @agentclientprotocol/claude-agent-acp@latest",
+                  execArgs: [],
+                },
+                checkedAt: Date.now(),
+              },
+            ],
+          },
+        ],
+      });
+    });
+
+    await page.getByTestId("quota-popover-trigger").click();
+    await page.getByTestId("quota-popover-content").waitFor({ state: "visible" });
+    await page.getByTestId("quota-outdated-cli-banner").waitFor({ state: "visible" });
+    await page.getByTestId("quota-node-switcher").waitFor({ state: "visible" });
+
+    const quotaLayout = await page.evaluate(() => {
+      const scrollBody = document.querySelector<HTMLElement>('[data-testid="quota-popover-scroll-body"]')!;
+      const banner = document.querySelector<HTMLElement>('[data-testid="quota-outdated-cli-banner"]')!;
+      const switcher = document.querySelector<HTMLElement>('[data-testid="quota-node-switcher"]')!;
+      const bRect = banner.getBoundingClientRect();
+      const sRect = switcher.getBoundingClientRect();
+      return {
+        bannerY: bRect.y,
+        bannerHeight: bRect.height,
+        switcherY: sRect.y,
+        switcherHeight: sRect.height,
+        bodyOverflows: scrollBody.scrollHeight > scrollBody.clientHeight,
+      };
+    });
+    expect(quotaLayout.bodyOverflows).toBe(true);
+    expect(quotaLayout.bannerHeight).toBeGreaterThanOrEqual(26);
+    expect(quotaLayout.switcherHeight).toBeGreaterThanOrEqual(26);
+    expect(quotaLayout.switcherY).toBeGreaterThanOrEqual(quotaLayout.bannerY + quotaLayout.bannerHeight - 0.5);
+
+    // Node tabs remain clickable and switch readings cleanly
+    await page.getByTestId("quota-node-tab-node-beta").click();
+    await page.getByTestId("quota-reading-node-beta-codex").waitFor({ state: "visible" });
+
+    // Switching to CLI tab via outdated banner renders unclipped CLI rows
+    await page.getByTestId("quota-outdated-cli-banner").click();
+    await page.getByTestId("quota-cli-tab-panel").waitFor({ state: "visible" });
+    const cliRowHeight = await page
+      .getByTestId("quota-cli-outdated-row-node-alpha-codex")
+      .evaluate((el) => el.getBoundingClientRect().height);
+    expect(cliRowHeight).toBeGreaterThanOrEqual(40);
     await page.keyboard.press("Escape");
 
     expect(pageErrors).toEqual([]);

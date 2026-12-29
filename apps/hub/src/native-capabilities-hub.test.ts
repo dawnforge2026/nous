@@ -543,6 +543,19 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
       "content-type": "application/json",
     };
 
+    // Verify default catalog before any custom provider is advertised contains ONLY the 4 first-class providers
+    const defaultCatalogRes = await fetch(`${hub.baseUrl}/api/v1/providers/models`, { headers });
+    expect(defaultCatalogRes.status).toBe(200);
+    const defaultCatalog = (await defaultCatalogRes.json()) as {
+      providers: Array<{ id: string }>;
+    };
+    expect(defaultCatalog.providers.map((p) => p.id).sort()).toEqual([
+      "agy-acp",
+      "claude-acp",
+      "codex-acp",
+      "pi-acp",
+    ]);
+
     // Push live agy-acp capabilities with real discovered models & per-model efforts
     node.sendNotification("session.native_meta", {
       nodeId: "node-live-models",
@@ -577,7 +590,7 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
         updatedAt: Date.now(),
       },
     });
-    // Push live claude-acp (with `max` on Opus, unsupported on Haiku) & gemini-cli (supportsEffort: false)
+    // Push live claude-acp (with `max` on Opus, unsupported on Haiku) & codex-acp (supportsEffort: false)
     node.sendNotification("session.native_meta", {
       nodeId: "node-live-models",
       snapshot: {
@@ -610,14 +623,14 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
     node.sendNotification("session.native_meta", {
       nodeId: "node-live-models",
       snapshot: {
-        provider: "gemini-cli",
+        provider: "codex-acp",
         source: "live",
         availableCommands: [],
         availableModes: [],
         currentModeId: null,
         extraConfigOptions: [],
         availableModels: [
-          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", supportedEfforts: [], supportsEffort: false },
+          { id: "gpt-5.4", label: "GPT-5.4", supportedEfforts: [], supportsEffort: false },
         ],
         supportsEffort: false,
         supportsCompact: false,
@@ -667,10 +680,12 @@ describe("Hub REST & WS: Native ACP Capabilities, Modes, L0 Guard, Tier 4 Slash 
       supportsEffort: false,
     });
     expect(catalog.providers.some((p) => p.id === "claude-code-acp")).toBe(false);
-    // 4. gemini-cli explicitly propagates supportsEffort: false and omits fake availableEfforts
-    const geminiEntry = catalog.providers.find((p) => p.id === "gemini-cli");
-    expect(geminiEntry?.supportsEffort).toBe(false);
-    expect(geminiEntry?.availableEfforts).toBeUndefined();
+    expect(catalog.providers.some((p) => p.id === "gemini-cli")).toBe(false);
+    expect(catalog.providers.some((p) => p.id === "opencode")).toBe(false);
+    // 4. codex-acp explicitly propagates supportsEffort: false and omits fake availableEfforts
+    const codexEntry = catalog.providers.find((p) => p.id === "codex-acp");
+    expect(codexEntry?.supportsEffort).toBe(false);
+    expect(codexEntry?.availableEfforts).toBeUndefined();
 
     // 4. Cross-provider switch clears stale agy-acp session snapshot so native-capabilities reflects pi-acp
     const swRes = await fetch(`${hub.baseUrl}/api/v1/sessions/${sess.id}/switch-model`, {

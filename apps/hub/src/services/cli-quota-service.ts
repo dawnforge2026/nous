@@ -547,6 +547,7 @@ export class HubCliQuotaService {
   private readonly jitter: () => number;
   private readonly releaseCache = new Map<string, ReleaseLookupResult>();
   private readonly releaseInFlight = new Map<string, Promise<ReleaseLookupResult>>();
+  private readonly nodeCliVersionsCache = new Map<string, NodeCliVersionsReport>();
   private readonly cliUpdateInFlight = new Set<string>();
   private readonly quotaCache = new Map<string, QuotaCacheRecord>();
   private readonly quotaInFlight = new Map<string, Promise<void>>();
@@ -1251,7 +1252,7 @@ export class HubCliQuotaService {
         { priority: "control", timeoutMs: 25_000 },
       );
       const parsed = NodeCliVersionsReportSchema.parse(raw);
-      return await this.enrichNodeCliReport(
+      const enriched = await this.enrichNodeCliReport(
         {
           ...parsed,
           nodeId: node.id,
@@ -1259,6 +1260,8 @@ export class HubCliQuotaService {
         },
         opts.bypassReleaseCache,
       );
+      this.nodeCliVersionsCache.set(node.id, enriched);
+      return enriched;
     } catch (err) {
       if (err instanceof NodeNotConnectedError) {
         return {
@@ -1390,6 +1393,9 @@ export class HubCliQuotaService {
     }
 
     this.cliUpdateInFlight.add(lockKey);
+    const prevCachedEntry = this.nodeCliVersionsCache
+      .get(nodeId)
+      ?.entries.find((e) => e.id === cliKey);
     try {
       const raw = await this.ctx.nodeBridge.callNodeRpc<unknown>(
         nodeId,
@@ -1398,9 +1404,54 @@ export class HubCliQuotaService {
         { priority: "control", timeoutMs: 190_000 },
       );
       const parsed = CliUpdateResultSchema.parse(raw);
+
+      // Invalidate & refresh Hub's cached node CLI snapshot immediately so subsequent
+      // GET /api/v1/fleet/cli-versions reflects the real post-update state.
+      this.nodeCliVersionsCache.delete(nodeId);
+      const postReport = await this.probeSingleNodeCliVersions(node, {
+        force: true,
+        bypassReleaseCache: false,
+      });
+      const postEntry =
+        postReport.status === "ok"
+          ? postReport.entries.find((e) => e.id === cliKey)
+          : undefined;
+
+      const effectiveNewVersion = parsed.newVersion ?? postEntry?.installedVersion ?? null;
+      const knownLatest = postEntry?.latestVersion ?? prevCachedEntry?.latestVersion ?? null;
+      const knownPath =
+        postEntry?.binaryPath ??
+        postEntry?.realPath ??
+        prevCachedEntry?.binaryPath ??
+        prevCachedEntry?.realPath ??
+        null;
+
+      const versionUnchanged =
+        Boolean(parsed.previousVersion && effectiveNewVersion) &&
+        (compareSemverSafe(parsed.previousVersion, effectiveNewVersion) === 0 ||
+          parsed.previousVersion!.trim() === effectiveNewVersion!.trim());
+      const stillStrictlyOutdated =
+        Boolean(effectiveNewVersion && knownLatest) &&
+        (compareSemverSafe(effectiveNewVersion, knownLatest) ?? 0) < 0;
+
+      if (parsed.ok && versionUnchanged && stillStrictlyOutdated) {
+        const pathPart = knownPath ? ` at ${knownPath}` : "";
+        return {
+          ...parsed,
+          nodeId,
+          newVersion: effectiveNewVersion,
+          ok: false,
+          verified: false,
+          stdout: redactSecrets(parsed.stdout),
+          stderr: redactSecrets(parsed.stderr),
+          error: `Update command succeeded, but probed binary${pathPart} is still v${effectiveNewVersion} (expected v${knownLatest}).`,
+        };
+      }
+
       return {
         ...parsed,
         nodeId,
+        newVersion: effectiveNewVersion,
         stdout: redactSecrets(parsed.stdout),
         stderr: redactSecrets(parsed.stderr),
         error: parsed.error ? redactSecrets(parsed.error) : null,

@@ -153,6 +153,14 @@ describe("@nous/node-runtimes", () => {
     expect(report.checks.find((c) => c.name === "node")?.status).toBe("ok");
     expect(report.checks.find((c) => c.name === "git")?.status).toBe("ok");
     expect(report.capabilities.acpProviders.length).toBeGreaterThanOrEqual(2);
+    // Doctor checks only the 4 first-class ACP providers (no gemini-cli / opencode defaults)
+    const checkNames = report.checks.map((c) => c.name);
+    expect(checkNames).toContain("agy-acp");
+    expect(checkNames).toContain("codex-acp");
+    expect(checkNames).toContain("claude-acp");
+    expect(checkNames).toContain("pi-acp");
+    expect(checkNames).not.toContain("gemini-cli");
+    expect(checkNames).not.toContain("opencode");
   }, 15_000);
 
   it("detects standard Windows Chrome and Edge paths even when absent from PATH", () => {

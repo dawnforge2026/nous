@@ -700,16 +700,6 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         availableOnNodes: [],
       },
       {
-        id: "gemini-cli",
-        label: "Gemini CLI (ACP)",
-        defaultModel: "gemini-2.5-pro",
-        models: [
-          { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", contextWindowTokens: 1_000_000 },
-          { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", contextWindowTokens: 1_000_000 },
-        ],
-        availableOnNodes: [],
-      },
-      {
         id: "agy-acp",
         label: "Antigravity (ACP)",
         defaultModel: "gemini-2.5-pro",
@@ -725,16 +715,6 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
         label: "Pi (ACP)",
         defaultModel: "default",
         models: [],
-        availableOnNodes: [],
-      },
-      {
-        id: "opencode",
-        label: "OpenCode (ACP)",
-        defaultModel: "claude-sonnet-4-6",
-        models: [
-          { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", contextWindowTokens: 200_000 },
-          { id: "gpt-5.4", label: "GPT-5.4", contextWindowTokens: 272_000 },
-        ],
         availableOnNodes: [],
       },
     ];
@@ -856,7 +836,7 @@ export class TurnLifecycleService implements TurnLifecycleServiceFacade {
       }
     }
 
-    // Merge live ACP `configOptions` discovered models & efforts (e.g. from agy-acp / claude-acp / codex-acp / gemini-cli / pi-acp)
+    // Merge live ACP `configOptions` discovered models & efforts (e.g. from agy-acp / claude-acp / codex-acp / pi-acp)
     // replacing stale hardcoded fallback placeholders whenever live models are reported.
     const liveSnapshots = this.ctx.services.nativeCapabilities?.listLiveProviderSnapshots?.() ?? [];
     for (const item of liveSnapshots) {

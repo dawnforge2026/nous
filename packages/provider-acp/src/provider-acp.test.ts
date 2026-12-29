@@ -191,7 +191,27 @@ describe("@nous/provider-acp", () => {
     expect(opencode.sandboxAllowWriteDirs?.length).toBeGreaterThanOrEqual(1);
     expect(() => buildOpenCodeAcpLaunchConfig({ executable: "npx" })).toThrow(/Refusing to launch ACP provider/);
 
-    // Auto-discovery + custom override (including gemini-cli and opencode)
+    // Auto-discovery only discovers the 4 first-class providers (agy-acp, codex-acp, claude-acp, pi-acp)
+    // and does NOT auto-discover gemini or opencode even when present on PATH; explicit customProviders still work.
+    const discoveredNoCustom = discoverInstalledAcpProviders({
+      appDataDir: "nous-discovered-agy",
+      lookupExecutable: (name) => {
+        if (name === "agy") return "/opt/bin/agy";
+        if (name === "codex-acp") return "/opt/bin/codex-acp";
+        if (name === "claude-agent-acp") return "/opt/bin/claude-agent-acp";
+        if (name === "nous-pi-acp") return "/opt/bin/nous-pi-acp";
+        if (name === "gemini") return "/opt/bin/gemini";
+        if (name === "opencode") return "/opt/bin/opencode";
+        return null;
+      },
+    });
+    expect(discoveredNoCustom.map((p) => p.id)).toEqual([
+      "agy-acp",
+      "codex-acp",
+      "claude-acp",
+      "pi-acp",
+    ]);
+
     const discovered = discoverInstalledAcpProviders({
       appDataDir: "nous-discovered-agy",
       lookupExecutable: (name) => {
@@ -209,16 +229,13 @@ describe("@nous/provider-acp", () => {
     expect(discovered.map((p) => p.id)).toEqual([
       "agy-acp",
       "codex-acp",
-      "gemini-cli",
-      "opencode",
       "custom-acp",
+      "gemini-cli",
     ]);
     const discoveredGemini = discovered.find((p) => p.id === "gemini-cli")!;
     expect(discoveredGemini.command).toBe("/custom/bin/gemini");
     expect(discoveredGemini.args).toEqual(["--acp", "--custom"]);
-    const discoveredOpenCode = discovered.find((p) => p.id === "opencode")!;
-    expect(discoveredOpenCode.command).toBe("/opt/bin/opencode");
-    expect(discoveredOpenCode.args).toEqual(["acp"]);
+    expect(discovered.find((p) => p.id === "opencode")).toBeUndefined();
 
     // Setup RPC timeout & cold-start retry propagation across all builders + normalizeCustomProvider
     expect(agy.setupRpcTimeoutMs).toBeUndefined();

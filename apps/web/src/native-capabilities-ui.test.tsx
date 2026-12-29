@@ -768,6 +768,59 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
     const enrichedGroups = buildComposerModelGroups({
       providerCatalog: [
         {
+          id: "agy-acp",
+          label: "Antigravity (ACP)",
+          defaultModel: "gemini-2.5-pro",
+          models: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }],
+          availableOnNodes: ["node-1"],
+        },
+        {
+          id: "codex-acp",
+          label: "OpenAI Codex (ACP)",
+          defaultModel: "gpt-5.4",
+          models: [{ id: "gpt-5.4", label: "GPT-5.4" }],
+          availableOnNodes: ["node-1"],
+        },
+        {
+          id: "pi-acp",
+          label: "Pi (ACP)",
+          defaultModel: "custom/pi-sonnet",
+          models: [{ id: "custom/pi-sonnet", label: "Pi Sonnet" }],
+          availableOnNodes: ["node-1"],
+        },
+        {
+          id: "claude-acp",
+          label: "Claude Code (ACP)",
+          defaultModel: "claude-opus-4-6",
+          models: [
+            {
+              id: "claude-opus-4-6",
+              label: "Claude Opus 4.6",
+              supportedEfforts: ["low", "medium", "high", "max"],
+              supportsEffort: true,
+            },
+          ],
+          availableOnNodes: ["node-1"],
+          availableEfforts: ["low", "medium", "high", "max"],
+          supportsEffort: true,
+        },
+      ],
+      sessionProvider: "agy-acp",
+      sessionModel: "gemini-2.5-pro",
+      sessionNodeId: "node-1",
+    });
+    // When all 4 first-class providers are installed on the node, uninstalledProviders MUST be empty
+    expect(enrichedGroups.uninstalledProviders).toEqual([]);
+    expect(enrichedGroups.byProvider.find((p) => p.providerId === "claude-acp")?.availableEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+      "max",
+    ]);
+
+    const noEffortGroups = buildComposerModelGroups({
+      providerCatalog: [
+        {
           id: "gemini-cli",
           label: "Gemini CLI (ACP)",
           defaultModel: "gemini-2.5-pro",
@@ -798,8 +851,8 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
       sessionModel: "gemini-2.5-pro",
       sessionNodeId: "node-1",
     });
-    expect(enrichedGroups.byProvider[0]?.supportsEffort).toBe(false);
-    expect(enrichedGroups.byProvider[1]?.availableEfforts).toEqual(["low", "medium", "high", "max"]);
+    expect(noEffortGroups.byProvider[0]?.supportsEffort).toBe(false);
+    expect(noEffortGroups.byProvider[1]?.availableEfforts).toEqual(["low", "medium", "high", "max"]);
 
     // When active model/provider has supportsEffort === false, trigger omits the effort segment cleanly
     const noEffortComposerHtml = renderToStaticMarkup(
@@ -827,7 +880,7 @@ describe("PR 2 Web ACP Native Slash Picker, Mode Capsule, Extra ConfigOptions & 
         slashActiveIdx: 0,
         setSlashActiveIdx: () => undefined,
         executeSlashCommand: () => false,
-        modelGroups: enrichedGroups,
+        modelGroups: noEffortGroups,
         customModelInput: "",
         setCustomModelInput: () => undefined,
         onSwitchModel: async () => undefined,
