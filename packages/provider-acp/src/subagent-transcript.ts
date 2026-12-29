@@ -21,6 +21,7 @@ const INITIAL_PROMPT_READ_BYTES = 16 * 1024;
 
 const SAFE_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SAFE_SUBAGENT_SLUG_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface AgyLaunchConfigLike {
   id?: string;
@@ -64,6 +65,51 @@ function isAgyLaunchConfig(config: AgyLaunchConfigLike): boolean {
   return false;
 }
 
+function resolveAgyBrainDir(config: AgyLaunchConfigLike): string | undefined {
+  if (!isAgyLaunchConfig(config)) return undefined;
+  const args = config.args ?? [];
+  const geminiDirRaw = readCliFlagValue(args, "--gemini-dir");
+  const appDataDirRaw = readCliFlagValue(args, "--app-data-dir");
+  const geminiDir = geminiDirRaw ? resolve(geminiDirRaw) : resolve(homedir(), ".gemini");
+  const appDataDir = appDataDirRaw || "antigravity-cli";
+  const appDataRoot = isAbsolute(appDataDir) ? resolve(appDataDir) : resolve(geminiDir, appDataDir);
+  return resolve(appDataRoot, "brain");
+}
+
+/**
+ * Deterministically derives an AGY session's local `.system_generated/tasks` directory
+ * (`<appDataRoot>/brain/<sessionId>/.system_generated/tasks`) using the same root resolution as
+ * `deriveAgySubagentLogUri`. Returns `undefined` for non-AGY launch configs or invalid/traversal
+ * `sessionId` values.
+ */
+export function deriveAgySessionTasksDir(
+  config: AgyLaunchConfigLike,
+  sessionId: string,
+): string | undefined {
+  const brainDir = resolveAgyBrainDir(config);
+  if (!brainDir) return undefined;
+  if (typeof sessionId !== "string") return undefined;
+  const cleanId = sessionId.trim();
+  if (
+    !cleanId ||
+    cleanId.includes("/") ||
+    cleanId.includes("\\") ||
+    cleanId.includes("..") ||
+    cleanId.includes("\0") ||
+    (!SAFE_UUID_RE.test(cleanId) && !SAFE_SESSION_ID_RE.test(cleanId))
+  ) {
+    return undefined;
+  }
+
+  const tasksDir = resolve(brainDir, cleanId, ".system_generated", "tasks");
+  const rel = relative(brainDir, tasksDir);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return undefined;
+  }
+
+  return tasksDir;
+}
+
 /**
  * Deterministically derives an AGY subagent's local `transcript.jsonl` `file://` URI from
  * the launcher's `--gemini-dir` and `--app-data-dir` arguments when `agy acp` omits
@@ -74,7 +120,8 @@ export function deriveAgySubagentLogUri(
   config: AgyLaunchConfigLike,
   subagentId: string,
 ): string | undefined {
-  if (!isAgyLaunchConfig(config)) return undefined;
+  const brainDir = resolveAgyBrainDir(config);
+  if (!brainDir) return undefined;
   const cleanId = subagentId.trim();
   if (
     !cleanId ||
@@ -87,13 +134,6 @@ export function deriveAgySubagentLogUri(
     return undefined;
   }
 
-  const args = config.args ?? [];
-  const geminiDirRaw = readCliFlagValue(args, "--gemini-dir");
-  const appDataDirRaw = readCliFlagValue(args, "--app-data-dir");
-  const geminiDir = geminiDirRaw ? resolve(geminiDirRaw) : resolve(homedir(), ".gemini");
-  const appDataDir = appDataDirRaw || "antigravity-cli";
-  const appDataRoot = isAbsolute(appDataDir) ? resolve(appDataDir) : resolve(geminiDir, appDataDir);
-  const brainDir = resolve(appDataRoot, "brain");
   const transcriptPath = resolve(brainDir, cleanId, ".system_generated", "logs", "transcript.jsonl");
 
   const rel = relative(brainDir, transcriptPath);

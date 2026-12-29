@@ -3387,6 +3387,60 @@ describe("@nous/protocol schemas", () => {
     }
   });
 
+  it("validates ProfileProviderConfigSchema turnInactivityTimeoutMs and backgroundTaskHeartbeatMaxMs bounds", () => {
+    const base = {
+      id: "agy-acp",
+      command: "/usr/local/bin/agy",
+    };
+
+    // Omitted optional fields stay undefined (adapter falls back to 300_000ms / 1_800_000ms)
+    const defaults = ProfileProviderConfigSchema.parse(base);
+    expect(defaults.turnInactivityTimeoutMs).toBeUndefined();
+    expect(defaults.backgroundTaskHeartbeatMaxMs).toBeUndefined();
+
+    // Valid values accepted (0 explicitly disables; positive integers configure ms)
+    expect(
+      ProfileProviderConfigSchema.parse({
+        ...base,
+        turnInactivityTimeoutMs: 0,
+        backgroundTaskHeartbeatMaxMs: 0,
+      }),
+    ).toMatchObject({
+      turnInactivityTimeoutMs: 0,
+      backgroundTaskHeartbeatMaxMs: 0,
+    });
+    expect(
+      ProfileProviderConfigSchema.parse({
+        ...base,
+        turnInactivityTimeoutMs: 600_000,
+        backgroundTaskHeartbeatMaxMs: 1_800_000,
+      }),
+    ).toMatchObject({
+      turnInactivityTimeoutMs: 600_000,
+      backgroundTaskHeartbeatMaxMs: 1_800_000,
+    });
+
+    // Invalid turnInactivityTimeoutMs rejected (negative, float, non-number, non-finite)
+    for (const badTimeout of [-1, -5_000, 1.5, "300000", Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        ProfileProviderConfigSchema.safeParse({
+          ...base,
+          turnInactivityTimeoutMs: badTimeout,
+        }).success,
+      ).toBe(false);
+    }
+
+    // Invalid backgroundTaskHeartbeatMaxMs rejected (negative, float, non-number, non-finite)
+    for (const badCeiling of [-1, -100, 2.5, "1800000", Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        ProfileProviderConfigSchema.safeParse({
+          ...base,
+          backgroundTaskHeartbeatMaxMs: badCeiling,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
   it("validates CanonicalTurnEventSchema error variant with optional bounded partialText", () => {
     const baseError = {
       type: "error" as const,

@@ -1,8 +1,8 @@
 import * as acp from "@agentclientprotocol/sdk";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import {
   killProcessTree,
@@ -74,6 +74,7 @@ import {
   sanitizeErrorPartialText,
 } from "./error-classifier.js";
 import {
+  deriveAgySessionTasksDir,
   deriveAgySubagentLogUri,
   readSubagentInitialPromptFromTranscript,
   SubagentTranscriptReader,
@@ -108,6 +109,10 @@ export interface AcpServerLaunchConfig {
   setupRpcColdStartRetries?: number;
   /** Resettable inactivity watchdog timeout during `session/prompt` (default 300_000 ms; paused while L2 approvals are pending; <=0 disables). */
   turnInactivityTimeoutMs?: number;
+  /** Bounded hard ceiling (ms) for extending `turnInactivityTimeoutMs` via local AGY background task-log activity heartbeats (default 1_800_000 ms / 30 min; <=0 disables). */
+  backgroundTaskHeartbeatMaxMs?: number;
+  /** Optional polling interval (ms) for local AGY background task-log activity probe while a non-daemon background command is open (default 10_000 ms). */
+  backgroundTaskHeartbeatProbeMs?: number;
   /** Idle timeout before a warm pooled ACP child process is evicted (default 5 min). */
   idleTimeoutMs?: number;
   /** Maximum simultaneous warm processes per adapter (default 8). */
@@ -273,6 +278,7 @@ interface ActiveTurnContext {
   unlinkedPendingSpawns: Array<{ callId: string; meta: PendingSubagentSpawnMeta }>;
   transcriptReaders: Map<string, SubagentTranscriptReader>;
   transcriptPollTimer: ReturnType<typeof setInterval> | null;
+  bgHeartbeatTimer: ReturnType<typeof setInterval> | null;
   lastToolPlanSignatureByCallId: Map<string, string>;
   hasNativePlan: boolean;
   usageUpdates: AcpUsageMetrics[];
@@ -287,6 +293,7 @@ interface ActiveTurnContext {
   genTimer: GenerationPhaseTimer;
   pendingApprovalCount: number;
   onActivity?: () => void;
+  onToolStateChanged?: () => void;
   onApprovalPauseChanged?: () => void;
 }
 
@@ -3031,7 +3038,93 @@ async function buildPromptContentBlocks(
 const DEFAULT_SETUP_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_SETUP_RPC_COLD_START_RETRIES = 1;
 const MAX_SETUP_RPC_COLD_START_RETRIES = 2;
-const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 300_000;
+export const DEFAULT_TURN_INACTIVITY_TIMEOUT_MS = 300_000;
+export const DEFAULT_BACKGROUND_TASK_HEARTBEAT_MAX_MS = 30 * 60 * 1_000;
+export const DEFAULT_BACKGROUND_TASK_HEARTBEAT_PROBE_MS = 10_000;
+const TASK_LOG_FILENAME_RE = /^task-[^/\\]+\.log$/i;
+const TASK_LOG_CLOCK_TOLERANCE_MS = 2_000;
+const MAX_TASK_LOG_FILES_SCANNED = 256;
+
+interface TaskLogSignature {
+  size: number;
+  mtimeMs: number;
+}
+
+function parseTaskLogSortKey(filename: string): number {
+  const m = /^task-(\d+)\.log$/i.exec(filename);
+  if (m?.[1]) {
+    const n = Number.parseInt(m[1], 10);
+    if (Number.isFinite(n)) return n;
+  }
+  return -1;
+}
+
+function scanActiveAgyTaskLogs(
+  tasksDir: string,
+  minMtimeMs: number,
+): Map<string, TaskLogSignature> | null {
+  let entries: string[];
+  try {
+    entries = readdirSync(tasksDir);
+  } catch {
+    return null;
+  }
+
+  const matching = entries.filter((name) => TASK_LOG_FILENAME_RE.test(name));
+  if (matching.length === 0) {
+    return new Map();
+  }
+
+  if (matching.length > MAX_TASK_LOG_FILES_SCANNED) {
+    matching.sort((a, b) => {
+      const na = parseTaskLogSortKey(a);
+      const nb = parseTaskLogSortKey(b);
+      if (na !== nb) return nb - na;
+      return b.localeCompare(a);
+    });
+  }
+
+  const limit = Math.min(matching.length, MAX_TASK_LOG_FILES_SCANNED);
+  const active = new Map<string, TaskLogSignature>();
+  for (let i = 0; i < limit; i++) {
+    const filename = matching[i]!;
+    try {
+      const st = statSync(join(tasksDir, filename));
+      if (!st.isFile()) continue;
+      if (st.mtimeMs < minMtimeMs) continue;
+      active.set(filename, { size: st.size, mtimeMs: st.mtimeMs });
+    } catch {
+      // Ignore vanished or inaccessible task log files
+    }
+  }
+  return active;
+}
+
+function collectOpenBlockingBackgroundCommands(
+  turnCtx: ActiveTurnContext,
+): BlockingBackgroundCommandInfo[] {
+  const openBgCommands: BlockingBackgroundCommandInfo[] = [];
+  for (const [callId, startedAt] of turnCtx.toolStartTimes.entries()) {
+    if (turnCtx.closedToolCallIds.has(callId)) continue;
+    if (turnCtx.openClientScheduleTimers.has(callId)) continue;
+    const meta = turnCtx.toolNamesByCallId.get(callId);
+    if (!meta) continue;
+    const detectedBg = detectBlockingBackgroundCommandToolCall({
+      name: meta.name,
+      title: meta.title,
+      toolCategory: meta.toolCategory,
+      rawInput: meta.rawInput,
+    });
+    if (detectedBg) {
+      openBgCommands.push({
+        callId,
+        ...detectedBg,
+        startedAt,
+      });
+    }
+  }
+  return openBgCommands;
+}
 
 class AcpSetupTimeoutError extends Error {
   public readonly isSetupTimeout = true;
@@ -3046,6 +3139,8 @@ export class AcpProviderAdapter {
   private readonly setupRpcTimeoutMs: number;
   private readonly setupRpcColdStartRetries: number;
   private readonly turnInactivityTimeoutMs: number;
+  private readonly backgroundTaskHeartbeatMaxMs: number;
+  private readonly backgroundTaskHeartbeatProbeMs: number;
   private readonly idleTimeoutMs: number;
   private readonly maxWarmProcesses: number;
   private readonly pool = new Map<string, WarmProcessEntry>();
@@ -3084,6 +3179,18 @@ export class AcpProviderAdapter {
         : DEFAULT_SETUP_RPC_COLD_START_RETRIES;
     this.turnInactivityTimeoutMs =
       config.turnInactivityTimeoutMs ?? DEFAULT_TURN_INACTIVITY_TIMEOUT_MS;
+    const rawHeartbeatMaxMs = config.backgroundTaskHeartbeatMaxMs;
+    this.backgroundTaskHeartbeatMaxMs =
+      rawHeartbeatMaxMs === undefined
+        ? DEFAULT_BACKGROUND_TASK_HEARTBEAT_MAX_MS
+        : typeof rawHeartbeatMaxMs === "number" && Number.isFinite(rawHeartbeatMaxMs) && rawHeartbeatMaxMs > 0
+          ? Math.trunc(rawHeartbeatMaxMs)
+          : 0;
+    const rawHeartbeatProbeMs = config.backgroundTaskHeartbeatProbeMs;
+    this.backgroundTaskHeartbeatProbeMs =
+      typeof rawHeartbeatProbeMs === "number" && Number.isFinite(rawHeartbeatProbeMs) && rawHeartbeatProbeMs > 0
+        ? Math.max(10, Math.trunc(rawHeartbeatProbeMs))
+        : DEFAULT_BACKGROUND_TASK_HEARTBEAT_PROBE_MS;
     this.idleTimeoutMs = config.idleTimeoutMs ?? 300_000;
     this.maxWarmProcesses = config.maxWarmProcesses ?? 8;
   }
@@ -4190,6 +4297,7 @@ export class AcpProviderAdapter {
         unlinkedPendingSpawns: [],
         transcriptReaders: new Map(),
         transcriptPollTimer: null,
+        bgHeartbeatTimer: null,
         lastToolPlanSignatureByCallId: new Map(),
         hasNativePlan: false,
         usageUpdates: [],
@@ -4230,58 +4338,65 @@ export class AcpProviderAdapter {
       let inactivityTimer: NodeJS.Timeout | null = null;
       let inactivityTimedOut = false;
       let inactivityReject: ((err: Error) => void) | null = null;
+      let currentInactivityDeadline = 0;
+      let lastRealActivityAt = Date.now();
+      let bgHeartbeatCeilingReached = false;
+      const bgTaskLogSignatures = new Map<string, TaskLogSignature>();
+      const bgTasksDir =
+        this.turnInactivityTimeoutMs > 0 && this.backgroundTaskHeartbeatMaxMs > 0
+          ? deriveAgySessionTasksDir(this.config, sessionId)
+          : undefined;
+
       const inactivityPromise = new Promise<never>((_, reject) => {
         inactivityReject = reject;
       });
       inactivityPromise.catch(() => undefined);
+
+      const stopBgHeartbeatProbe = () => {
+        if (turnCtx.bgHeartbeatTimer) {
+          clearInterval(turnCtx.bgHeartbeatTimer);
+          turnCtx.bgHeartbeatTimer = null;
+        }
+        bgTaskLogSignatures.clear();
+      };
 
       const clearInactivityTimer = () => {
         if (inactivityTimer) {
           clearTimeout(inactivityTimer);
           inactivityTimer = null;
         }
+        currentInactivityDeadline = 0;
+        stopBgHeartbeatProbe();
       };
 
-      const armInactivityTimer = () => {
-        clearInactivityTimer();
+      const armInactivityTimerWithDelay = (delayMs: number) => {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
         if (
           this.turnInactivityTimeoutMs <= 0 ||
           inactivityTimedOut ||
           opts.signal?.aborted ||
           turnCtx.pendingApprovalCount > 0
         ) {
+          currentInactivityDeadline = 0;
           return;
         }
+        const safeDelayMs = Math.max(1, Math.trunc(delayMs));
+        currentInactivityDeadline = Date.now() + safeDelayMs;
         inactivityTimer = setTimeout(() => {
           if (turnCtx.pendingApprovalCount > 0 || opts.signal?.aborted || inactivityTimedOut) {
             return;
           }
           inactivityTimedOut = true;
           turnFailedTransport = true;
+          stopBgHeartbeatProbe();
           void activeEntry.conn.agent
             .notify(acp.methods.agent.session.cancel, { sessionId })
             .catch(() => undefined);
           const openTimers = [...turnCtx.openClientScheduleTimers.values()];
-          const openBgCommands: BlockingBackgroundCommandInfo[] = [];
-          for (const [callId, startedAt] of turnCtx.toolStartTimes.entries()) {
-            if (turnCtx.closedToolCallIds.has(callId)) continue;
-            if (turnCtx.openClientScheduleTimers.has(callId)) continue;
-            const meta = turnCtx.toolNamesByCallId.get(callId);
-            if (!meta) continue;
-            const detectedBg = detectBlockingBackgroundCommandToolCall({
-              name: meta.name,
-              title: meta.title,
-              toolCategory: meta.toolCategory,
-              rawInput: meta.rawInput,
-            });
-            if (detectedBg) {
-              openBgCommands.push({
-                callId,
-                ...detectedBg,
-                startedAt,
-              });
-            }
-          }
+          const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
           const streamedPartialText = sanitizeErrorPartialText(turnCtx.textChunks.join(""));
           const streamedNote =
             streamedPartialText !== undefined
@@ -4315,8 +4430,11 @@ export class AcpProviderAdapter {
               .join(", ");
             const extraCount =
               openBgCommands.length > 2 ? ` (+${openBgCommands.length - 2} more)` : "";
+            const ceilingNote = bgHeartbeatCeilingReached
+              ? ` (background task-log heartbeat ceiling ${this.backgroundTaskHeartbeatMaxMs}ms reached)`
+              : "";
             timeoutMsg +=
-              ` — blocked by unresolved non-daemon background command [${cmdSummary}${extraCount}].${streamedNote}` +
+              ` — blocked by unresolved non-daemon background command [${cmdSummary}${extraCount}]${ceilingNote}.${streamedNote}` +
               ` Non-daemon background commands keep the ACP turn open until timeout; use \`IsDaemon: true\` / external daemon for long-running processes or Hub MCP \`nous_schedule_wakeup\` for delayed wakeups.`;
           }
           const timeoutErr = new Error(timeoutMsg);
@@ -4336,18 +4454,124 @@ export class AcpProviderAdapter {
               streamedPartialText,
             ),
           );
-        }, this.turnInactivityTimeoutMs);
+        }, safeDelayMs);
         inactivityTimer.unref?.();
       };
 
+      const armInactivityTimer = () => {
+        armInactivityTimerWithDelay(this.turnInactivityTimeoutMs);
+      };
+
+      const probeBgTaskLogs = (isBaseline: boolean) => {
+        if (
+          !bgTasksDir ||
+          this.turnInactivityTimeoutMs <= 0 ||
+          this.backgroundTaskHeartbeatMaxMs <= 0 ||
+          inactivityTimedOut ||
+          opts.signal?.aborted ||
+          turnCtx.pendingApprovalCount > 0
+        ) {
+          stopBgHeartbeatProbe();
+          return;
+        }
+        const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
+        if (openBgCommands.length === 0) {
+          stopBgHeartbeatProbe();
+          return;
+        }
+        let earliestStartMs = openBgCommands[0]!.startedAt;
+        for (let i = 1; i < openBgCommands.length; i++) {
+          if (openBgCommands[i]!.startedAt < earliestStartMs) {
+            earliestStartMs = openBgCommands[i]!.startedAt;
+          }
+        }
+        const minMtimeMs = earliestStartMs - TASK_LOG_CLOCK_TOLERANCE_MS;
+        const scanned = scanActiveAgyTaskLogs(bgTasksDir, minMtimeMs);
+        if (!scanned) {
+          return;
+        }
+
+        let sawProgress = false;
+        if (!isBaseline) {
+          for (const [filename, sig] of scanned.entries()) {
+            const prev = bgTaskLogSignatures.get(filename);
+            if (prev) {
+              if (sig.size > prev.size || sig.mtimeMs > prev.mtimeMs) {
+                sawProgress = true;
+                break;
+              }
+            } else if (sig.size > 0 || sig.mtimeMs >= earliestStartMs) {
+              sawProgress = true;
+              break;
+            }
+          }
+        }
+
+        bgTaskLogSignatures.clear();
+        for (const [filename, sig] of scanned.entries()) {
+          bgTaskLogSignatures.set(filename, sig);
+        }
+
+        if (!sawProgress) {
+          return;
+        }
+
+        const now = Date.now();
+        const ceilingDeadline = lastRealActivityAt + this.backgroundTaskHeartbeatMaxMs;
+        const desiredDeadline = Math.min(now + this.turnInactivityTimeoutMs, ceilingDeadline);
+        if (desiredDeadline > currentInactivityDeadline) {
+          armInactivityTimerWithDelay(desiredDeadline - now);
+        }
+        if (currentInactivityDeadline >= ceilingDeadline) {
+          bgHeartbeatCeilingReached = true;
+          stopBgHeartbeatProbe();
+        }
+      };
+
+      const syncBgHeartbeatProbe = () => {
+        if (
+          !bgTasksDir ||
+          this.turnInactivityTimeoutMs <= 0 ||
+          this.backgroundTaskHeartbeatMaxMs <= 0 ||
+          inactivityTimedOut ||
+          opts.signal?.aborted ||
+          turnCtx.pendingApprovalCount > 0 ||
+          bgHeartbeatCeilingReached
+        ) {
+          stopBgHeartbeatProbe();
+          return;
+        }
+        const openBgCommands = collectOpenBlockingBackgroundCommands(turnCtx);
+        if (openBgCommands.length === 0) {
+          stopBgHeartbeatProbe();
+          return;
+        }
+        if (!turnCtx.bgHeartbeatTimer) {
+          probeBgTaskLogs(true);
+          turnCtx.bgHeartbeatTimer = setInterval(() => {
+            probeBgTaskLogs(false);
+          }, this.backgroundTaskHeartbeatProbeMs);
+          turnCtx.bgHeartbeatTimer.unref?.();
+        }
+      };
+
       turnCtx.onActivity = () => {
+        lastRealActivityAt = Date.now();
+        bgHeartbeatCeilingReached = false;
         armInactivityTimer();
+        syncBgHeartbeatProbe();
+      };
+      turnCtx.onToolStateChanged = () => {
+        syncBgHeartbeatProbe();
       };
       turnCtx.onApprovalPauseChanged = () => {
         if (turnCtx.pendingApprovalCount > 0) {
           clearInactivityTimer();
         } else {
+          lastRealActivityAt = Date.now();
+          bgHeartbeatCeilingReached = false;
           armInactivityTimer();
+          syncBgHeartbeatProbe();
         }
       };
 
@@ -4380,6 +4604,8 @@ export class AcpProviderAdapter {
           activeEntry.supportsImagePrompt,
         );
         const roundUsages: AcpUsageMetrics[] = [];
+        lastRealActivityAt = Date.now();
+        bgHeartbeatCeilingReached = false;
         armInactivityTimer();
         const firstPromptReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
           sessionId,
@@ -4418,6 +4644,8 @@ export class AcpProviderAdapter {
             mode: "prompt_followup",
             consumedAt: Date.now(),
           });
+          lastRealActivityAt = Date.now();
+          bgHeartbeatCeilingReached = false;
           armInactivityTimer();
           const steerPromptReq = activeEntry.conn.agent.request(acp.methods.agent.session.prompt, {
             sessionId,
@@ -5067,6 +5295,7 @@ export class AcpProviderAdapter {
           turn.toolStartTimes.delete(toolCallId);
           turn.toolNamesByCallId.delete(toolCallId);
           turn.toolSubagentMetaByCallId.delete(toolCallId);
+          turn.onToolStateChanged?.();
 
           const durationMs = immediateZeroDuration ? 0 : Math.max(0, now - started);
           const extractedOutput = extractToolCallUpdateOutput({ rawOutput, content });
@@ -5638,6 +5867,8 @@ export class AcpProviderAdapter {
                 trackedChildMeta: turn.toolSubagentMetaByCallId.get(u.toolCallId),
                 immediateZeroDuration: true,
               });
+            } else {
+              turn.onToolStateChanged?.();
             }
             break;
           }
@@ -5760,6 +5991,8 @@ export class AcpProviderAdapter {
                 trackedChildMeta,
                 immediateZeroDuration: false,
               });
+            } else {
+              turn.onToolStateChanged?.();
             }
             break;
           }
