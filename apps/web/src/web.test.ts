@@ -1871,6 +1871,7 @@ describe("@nous/web cockpit utilities", () => {
       "file_edit",
       "file_read",
       "mcp",
+      "mobile",
       "other",
       "shell",
       "subagent",
@@ -1878,6 +1879,10 @@ describe("@nous/web cockpit utilities", () => {
     expect(OBSERVATORY_CATEGORY_META.computer).toEqual({
       code: "computer",
       label: "桌面操控",
+    });
+    expect(OBSERVATORY_CATEGORY_META.mobile).toEqual({
+      code: "mobile",
+      label: "移动设备操控",
     });
 
     // Desktop CUA (Part D) UI fallback classification maps nous_computer_* / desktop_cua_* / computer.* -> "computer"
