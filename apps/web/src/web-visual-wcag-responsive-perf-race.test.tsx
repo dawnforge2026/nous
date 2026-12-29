@@ -400,22 +400,28 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
       cacheDir: profilerCacheDir,
       define: { "process.env.NODE_ENV": '"development"' },
       optimizeDeps: {
-        force: true,
+        holdUntilCrawlEnd: true,
         esbuildOptions: {
           define: { "process.env.NODE_ENV": '"development"' },
         },
       },
       server: { port: 0, host: "127.0.0.1", strictPort: false },
-      logLevel: "silent",
+      logLevel: "error",
       plugins: [
         {
           name: "nous-profiler-test-harness",
           enforce: "pre" as const,
           configureServer(server) {
-            server.middlewares.use((req, res, next) => {
+            server.middlewares.use(async (req, res, next) => {
               if (req.url === "/__profiler-harness.html") {
-                res.setHeader("Content-Type", "text/html; charset=utf-8");
-                res.end(`<!doctype html><html><body><div id="root"></div><script type="module" src="/__profiler-harness.tsx"></script></body></html>`);
+                try {
+                  const rawHtml = `<!doctype html><html><body><div id="root"></div><script type="module" src="/__profiler-harness.tsx"></script></body></html>`;
+                  const html = await server.transformIndexHtml(req.url, rawHtml);
+                  res.setHeader("Content-Type", "text/html; charset=utf-8");
+                  res.end(html);
+                } catch (err) {
+                  next(err);
+                }
                 return;
               }
               next();
@@ -579,23 +585,42 @@ describe("@nous/web Visual Design, WCAG Contrast, Windows Titlebar, Responsive, 
     });
     await viteServer.listen();
     cleanups.push(() => viteServer.close());
+    // Pre-transform the virtual harness entry so Vite completes dependency pre-bundling
+    // before Chromium fetches `/__profiler-harness.tsx` (prevents 504 Outdated Optimize Dep on CI).
+    await viteServer.transformRequest("/__profiler-harness.tsx");
     const addr = viteServer.httpServer?.address();
     const port = typeof addr === "object" && addr ? addr.port : 5173;
 
     const page = await browser.newPage();
     cleanups.push(() => page.close());
     const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    const badResponses: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(String(err)));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("response", (res) => {
+      if (res.status() >= 400 && !res.url().endsWith("/favicon.ico")) {
+        badResponses.push(`${res.status()} ${res.url()}`);
+      }
+    });
 
     await page.goto(`http://127.0.0.1:${port}/__profiler-harness.html`, {
       waitUntil: "domcontentloaded",
       timeout: 30_000,
     });
-    await page.waitForFunction(
-      () => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true,
-      null,
-      { timeout: 60_000 },
-    );
+    try {
+      await page.waitForFunction(
+        () => (window as unknown as { __harnessReady?: boolean }).__harnessReady === true,
+        null,
+        { timeout: 60_000 },
+      );
+    } catch (err) {
+      throw new Error(
+        `Profiler harness did not become ready: ${err instanceof Error ? err.message : String(err)} | pageErrors=${JSON.stringify(pageErrors)} | consoleErrors=${JSON.stringify(consoleErrors)} | badResponses=${JSON.stringify(badResponses)}`,
+      );
+    }
     expect(pageErrors).toEqual([]);
     await page.waitForSelector('[data-testid="single-live-stopwatch"]', { timeout: 20_000 });
     // Wait for initial async effects (events/rollover fetch) to settle
