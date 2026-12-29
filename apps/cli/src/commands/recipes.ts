@@ -23,29 +23,52 @@ export function parseRecipeInputArgs(rawPairs: readonly string[]): Record<string
   return inputs;
 }
 
-function formatRecipeSummaryHuman(recipe: WorkflowRecipeRecord): string {
+export function formatRecipeSummaryHuman(recipe: WorkflowRecipeRecord): string {
   const sourceTag = recipe.builtin
     ? "builtin"
     : recipe.overridesBuiltin
       ? "custom (overrides builtin)"
       : "custom";
   const stages = recipe.stages
-    .map((s) => `${s.id}${s.approvalGate ? " [gate]" : ""}`)
+    .map((s) => {
+      const kindTag = s.kind && s.kind !== "bot" ? `[${s.kind}]` : "";
+      const gateTag = s.approvalGate ? " [gate]" : "";
+      const loopTag = s.loopBack ? ` [loop->${s.loopBack.targetStageId}<=x${s.loopBack.maxIterations}]` : "";
+      return `${s.id}${kindTag}${gateTag}${loopTag}`;
+    })
     .join(" -> ");
   return `${recipe.slug} (${recipe.name}) [${sourceTag}] · ${recipe.stages.length} stage(s): ${stages}`;
 }
 
-function formatWorkflowRunHuman(run: WorkflowRun): string {
+export function formatWorkflowRunHuman(run: WorkflowRun): string {
+  const meta = [
+    `status=${run.status}`,
+    `origin=${run.origin}`,
+    `workstream=${run.workstreamId}`,
+    ...(run.sharedWorktreePath ? [`worktree=${run.sharedWorktreePath}`] : []),
+  ];
   const lines = [
-    `Run ${run.id}: ${run.recipeName} (${run.recipeSlug}) [status=${run.status}, origin=${run.origin}, workstream=${run.workstreamId}]`,
-    ...run.stages.map(
-      (st) =>
-        `  [${st.stageIndex + 1}] ${st.stageId} (${st.stageName}) · ${st.status}${
-          st.approvalGate ? " [gate]" : ""
-        }${st.sessionId ? ` · session=${st.sessionId}` : ""}${
-          st.decisionId ? ` · decision=${st.decisionId}` : ""
-        }`,
-    ),
+    `Run ${run.id}: ${run.recipeName} (${run.recipeSlug}) [${meta.join(", ")}]`,
+    ...run.stages.flatMap((st) => {
+      const kindLabel = st.kind ?? "bot";
+      const iterTag =
+        typeof st.iterationCount === "number" && st.iterationCount > 0
+          ? ` · iter=${st.iterationCount}`
+          : "";
+      const mainLine = `  [${st.stageIndex + 1}] ${st.stageId} (${st.stageName}) <${kindLabel}> · ${st.status}${iterTag}${
+        st.approvalGate ? " [gate]" : ""
+      }${st.sessionId ? ` · session=${st.sessionId}` : ""}${
+        st.decisionId ? ` · decision=${st.decisionId}` : ""
+      }`;
+      const extraLines: string[] = [];
+      if (st.outputs && Object.keys(st.outputs).length > 0) {
+        const serialized = JSON.stringify(st.outputs);
+        extraLines.push(
+          `      outputs: ${serialized.length > 240 ? `${serialized.slice(0, 237)}...` : serialized}`,
+        );
+      }
+      return [mainLine, ...extraLines];
+    }),
   ];
   if (run.errorText) {
     lines.push(`  error: ${run.errorText}`);
@@ -138,6 +161,8 @@ export function registerRecipeCommands(ctx: CliContext): void {
     .option("--input <key=val>", "Repeatable typed recipe input (key=value)", collectRepeatableOption, [])
     .option("--workstream <id>", "Bind run to an existing Workstream ID")
     .option("--title <title>", "Optional Workstream title when creating a new Workstream")
+    .option("--worktree-path <path>", "Optional shared Git worktree path for run stages")
+    .option("--worktree-id <id>", "Optional shared Git worktree ID for run stages")
     .action(async (slug: string, opts) => {
       const g = program.opts<{ json: boolean }>();
       const inputs = parseRecipeInputArgs(Array.isArray(opts.input) ? opts.input : []);
@@ -147,6 +172,8 @@ export function registerRecipeCommands(ctx: CliContext): void {
           inputs,
           ...(opts.workstream ? { workstreamId: String(opts.workstream).trim() } : {}),
           ...(opts.title ? { title: String(opts.title).trim() } : {}),
+          ...(opts.worktreePath ? { sharedWorktreePath: String(opts.worktreePath).trim() } : {}),
+          ...(opts.worktreeId ? { sharedWorktreeId: String(opts.worktreeId).trim() } : {}),
           origin: "cli",
         }),
       })) as { run: WorkflowRun };

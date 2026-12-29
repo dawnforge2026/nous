@@ -26,8 +26,9 @@ import { applyMigrationV35 } from "./migrations/v35-hot-composite-indexes.js";
 import { applyMigrationV36 } from "./migrations/v36-session-queue.js";
 import { applyMigrationV37 } from "./migrations/v37-tags-and-bookmarks.js";
 import { applyMigrationV38 } from "./migrations/v38-workflow-runs.js";
+import { applyMigrationV39 } from "./migrations/v39-workflow-v2.js";
 
-export const SCHEMA_VERSION = 38;
+export const SCHEMA_VERSION = 39;
 
 export const CORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -925,6 +926,8 @@ export class CoreDatabase {
     applyMigrationV37(this.db);
     // Idempotent v38 migration: workflow_runs, workflow_stage_runs, and workflow_hook_cooldowns
     applyMigrationV38(this.db);
+    // Idempotent v39 migration: Workflow Engine v2 polymorphic stage kinds, outputs, shared worktree, parent wakeup & loopBack iteration_count
+    applyMigrationV39(this.db);
 
     this.db
       .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)")

@@ -107,6 +107,12 @@ export function registerRecipeRoutes(app: Hono, ctx: HubContext): void {
         workstreamId: parsed.workstreamId,
         title: parsed.title,
         origin: parsed.origin ?? "manual",
+        ...(parsed.sharedWorktreeId ? { sharedWorktreeId: parsed.sharedWorktreeId } : {}),
+        ...(parsed.sharedWorktreePath ? { sharedWorktreePath: parsed.sharedWorktreePath } : {}),
+        ...(parsed.parentSessionId ? { parentSessionId: parsed.parentSessionId } : {}),
+        ...(parsed.wakeParentOnComplete !== undefined
+          ? { wakeParentOnComplete: parsed.wakeParentOnComplete }
+          : {}),
       });
       return c.json({ run }, 201);
     } catch (err) {
