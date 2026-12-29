@@ -54,6 +54,7 @@
 		A12700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift */; };
 		A12700022C00000100000001 /* PromptTemplatePickerSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */; };
 		A12700032C00000100000001 /* MemoryCardsSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22700032C00000100000001 /* MemoryCardsSheetView.swift */; };
+		A12800012C00000100000001 /* SelectableTextSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22800012C00000100000001 /* SelectableTextSheetView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -117,6 +118,7 @@
 		A22700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ObservatoryAnomaliesSheetView.swift; sourceTree = "<group>"; };
 		A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptTemplatePickerSheetView.swift; sourceTree = "<group>"; };
 		A22700032C00000100000001 /* MemoryCardsSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryCardsSheetView.swift; sourceTree = "<group>"; };
+		A22800012C00000100000001 /* SelectableTextSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SelectableTextSheetView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -213,6 +215,7 @@
 				A22700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift */,
 				A22700022C00000100000001 /* PromptTemplatePickerSheetView.swift */,
 				A22700032C00000100000001 /* MemoryCardsSheetView.swift */,
+				A22800012C00000100000001 /* SelectableTextSheetView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -391,6 +394,7 @@
 				A12700012C00000100000001 /* ObservatoryAnomaliesSheetView.swift in Sources */,
 				A12700022C00000100000001 /* PromptTemplatePickerSheetView.swift in Sources */,
 				A12700032C00000100000001 /* MemoryCardsSheetView.swift in Sources */,
+				A12800012C00000100000001 /* SelectableTextSheetView.swift in Sources */,
 				A10000102C00000100000001 /* NousTheme.swift in Sources */,
 				A10000112C00000100000001 /* L10n.swift in Sources */,
 				A10000122C00000100000001 /* PrismFacetMark.swift in Sources */,

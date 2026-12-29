@@ -351,6 +351,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         promptTemplates: [PromptTemplateDetail] = [],
         memoryCards: [MemoryCardDetail] = [],
         memoryQuotas: MemoryQuotasSnapshot? = nil,
+        nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:],
         selectedTab: CockpitTab = .sessions,
         selectedSessionId: String? = nil,
         selectedWorkstreamId: String? = nil,
@@ -373,6 +374,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         self.showcasePromptTemplates = promptTemplates
         self.showcaseMemoryCards = memoryCards
         self.showcaseMemoryQuotas = memoryQuotas
+        self.nativeCapabilitiesBySessionId = nativeCapabilitiesBySessionId
         self.observatoryRange = .h24
         self.observatoryOverview = observatoryByRange[.h24] ?? observatoryByRange.values.first
         self.anomalies = anomalies

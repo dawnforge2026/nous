@@ -876,21 +876,48 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(composerInput, timeout: 6), "Jump to Session should navigate into the linked conversation")
     }
 
-    // MARK: - 15. Prompt Templates Picker with {{variable}} Fill-In & Composer Insertion
+    // MARK: - 15. Unified `/` Slash Hub: Plan Mode, Native Commands, Prompt Templates ({{variable}} Fill-In) & CLI Skills
 
     func testPromptTemplatePickerVariableFillInAndComposerInsert() {
         let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
 
-        let templatesButton = app.buttons["conversation-templates-button"]
-        XCTAssertTrue(ensureExists(templatesButton, timeout: 8), "Prompt templates trigger button should appear in composer toolbar")
-        templatesButton.tap()
+        // Verify standalone template & plan buttons were removed from composerBar and unified into `/`
+        XCTAssertFalse(
+            app.buttons["conversation-templates-button"].exists,
+            "Standalone templates button should be removed from composer bar"
+        )
+        XCTAssertFalse(
+            app.buttons["conversation-composer-plan-toggle"].exists,
+            "Standalone Plan pill should be removed from composer bar"
+        )
 
-        let sheet = app.descendants(matching: .any)["prompt-templates-sheet"]
-        XCTAssertTrue(ensureExists(sheet, timeout: 5), "PromptTemplatePickerSheetView should present")
+        let slashButton = app.buttons["conversation-slash-button"]
+        XCTAssertTrue(ensureExists(slashButton, timeout: 8), "Unified / Slash Hub button should appear in composer row 2")
+        slashButton.tap()
 
-        // Filter by Review category
+        let sheet = app.descendants(matching: .any)["native-slash-commands-sheet"]
+        XCTAssertTrue(ensureExists(sheet, timeout: 5), "Unified Slash Hub sheet should present")
+
+        // Verify Plan Mode & Native Commands sections appear
+        XCTAssertTrue(ensureExists(app.buttons["slash-hub-plan-toggle"], timeout: 4), "/plan toggle row should appear in Slash Hub")
+        XCTAssertTrue(ensureExists(app.buttons["native-slash-row-compact"], timeout: 3), "Native command /compact should appear")
+
+        // Verify CLI Skills section appears when scrolling down
+        let slashList = app.collectionViews["slash-hub-list"].exists
+            ? app.collectionViews["slash-hub-list"]
+            : (app.tables["slash-hub-list"].exists ? app.tables["slash-hub-list"] : sheet)
+        let skillRow = app.buttons["native-slash-row-audit-security"]
+        for _ in 0..<4 where !skillRow.exists {
+            slashList.swipeUp()
+        }
+        XCTAssertTrue(ensureExists(skillRow, timeout: 4), "CLI Skills section should surface /audit-security")
+
+        // Scroll back to Prompt Templates and filter by Review category
         let reviewCategory = app.buttons["prompt-templates-category-review"]
-        XCTAssertTrue(ensureExists(reviewCategory, timeout: 4), "Review category pill should exist")
+        for _ in 0..<4 where !reviewCategory.isHittable {
+            slashList.swipeDown()
+        }
+        XCTAssertTrue(ensureExists(reviewCategory, timeout: 4), "Review category pill should exist in Slash Hub")
         reviewCategory.tap()
 
         let reviewRow = app.buttons["prompt-template-row-code-review"]
@@ -914,7 +941,7 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(insertButton.isEnabled, "Insert button should be enabled when required variables are populated")
         insertButton.tap()
 
-        XCTAssertTrue(sheet.waitForNonExistence(timeout: 4), "Template sheet should dismiss on Insert")
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 4), "Slash Hub sheet should dismiss on Insert")
 
         // Confirm rendered prompt is inserted into composer draft without sending
         let composer = app.descendants(matching: .any)["conversation-composer-input"]
@@ -922,6 +949,155 @@ final class NousAppUITests: XCTestCase {
         let draftValue = (composer.value as? String) ?? ""
         XCTAssertTrue(draftValue.contains("Review branch feat/ios-ops"), "Inserted prompt should populate composer draft, got: \(draftValue)")
         XCTAssertTrue(draftValue.contains("Dark Mode"), "Inserted prompt should preserve filled variable text, got: \(draftValue)")
+    }
+
+    // MARK: - 17. Spacious 2-Row Composer, Running Voice Button, Plan Mode Banner & Inline `/` Suggestions
+
+    func testSpaciousTwoRowComposerPlanToggleAndRunningVoice() {
+        let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
+
+        let composerInput = app.descendants(matching: .any)["conversation-composer-input"]
+        XCTAssertTrue(ensureExists(composerInput, timeout: 8), "Composer TextField should render")
+
+        // Row 1 TextField must span nearly the full card width (>= 300pt on 393pt iPhone)
+        XCTAssertGreaterThanOrEqual(
+            composerInput.frame.width,
+            300,
+            "2-row composer TextField must span full card width, got \(composerInput.frame.width)pt"
+        )
+
+        // Row 2 Left: only [+] and [/]
+        let attachBtn = app.descendants(matching: .any)["conversation-attach-button"]
+        let slashBtn = app.buttons["conversation-slash-button"]
+        XCTAssertTrue(ensureExists(attachBtn, timeout: 3), "Attach [+] button should exist in Row 2 left")
+        XCTAssertTrue(ensureExists(slashBtn, timeout: 3), "Unified [/] button should exist in Row 2 left")
+        XCTAssertGreaterThan(slashBtn.frame.minY, composerInput.frame.minY + 10, "Row 2 actions must sit below Row 1 TextField")
+
+        // Row 2 Right while session is running with empty draft: BOTH [Stop] AND [Voice Mic] must be visible!
+        let stopBtn = app.buttons["conversation-cancel-button"]
+        let voiceBtn = app.descendants(matching: .any)["conversation-voice-hold-button"]
+        XCTAssertTrue(ensureExists(stopBtn, timeout: 3), "Stop button must be visible while session is running")
+        XCTAssertTrue(ensureExists(voiceBtn, timeout: 3), "Voice hold-to-speak mic must remain usable beside Stop while running with empty draft")
+
+        // Toggle Plan Mode via `/` Slash Hub -> verify plan banner appears with 1-click Exit Plan
+        slashBtn.tap()
+        let planRow = app.buttons["slash-hub-plan-toggle"]
+        XCTAssertTrue(ensureExists(planRow, timeout: 4), "/plan toggle should appear in Slash Hub")
+        planRow.tap()
+
+        let planBanner = app.descendants(matching: .any)["conversation-plan-mode-banner"]
+        XCTAssertTrue(ensureExists(planBanner, timeout: 4), "Plan mode banner should appear above composer when active")
+
+        let exitPlanBtn = app.buttons["conversation-exit-plan-button"]
+        XCTAssertTrue(ensureExists(exitPlanBtn, timeout: 3), "1-click Exit Plan button should appear in banner")
+        exitPlanBtn.tap()
+        XCTAssertTrue(planBanner.waitForNonExistence(timeout: 4), "Tapping Exit Plan should dismiss Plan mode banner")
+
+        // Typing `/` surfaces inline suggestions including `/plan` and matching prompt templates
+        composerInput.tap()
+        composerInput.typeText("/plan")
+        let inlinePlan = app.buttons["conversation-inline-slash-plan"]
+        XCTAssertTrue(ensureExists(inlinePlan, timeout: 4), "Typing /plan should surface inline /plan suggestion")
+        inlinePlan.tap()
+        XCTAssertTrue(ensureExists(planBanner, timeout: 4), "Tapping inline /plan should activate Plan mode banner")
+    }
+
+    // MARK: - 18. Long Multi-Turn Markdown Conversation: Initial Bottom Position & Scroll-to-Bottom Zero Blank Screen
+
+    func testLongConversationInitialBottomAndScrollToBottomNoBlankScreen() {
+        let app = launchShowcase(route: "conversationLong", theme: "dark", locale: "en")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Long conversation scroll view should load")
+
+        // 1. Entering a long multi-turn conversation must deterministically land at the latest bottom turn
+        let finalMarker = app.staticTexts.containing(
+            NSPredicate(format: "label CONTAINS %@", "Final bottom message settled cleanly")
+        ).firstMatch
+        XCTAssertTrue(
+            ensureExists(finalMarker, timeout: 6),
+            "Entering a long conversation should land cleanly at the latest bottom message"
+        )
+
+        // 2. Scroll far up across multiple screens so the floating Scroll-to-Bottom pill appears
+        let scrollBottomBtn = app.buttons["conversation-scroll-bottom-button"]
+        for _ in 0..<8 {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+            start.press(forDuration: 0.02, thenDragTo: end)
+        }
+        XCTAssertTrue(
+            ensureExists(scrollBottomBtn, timeout: 5),
+            "Scrolling far up in a long conversation must reveal the floating Scroll-to-Bottom button"
+        )
+
+        // 3. Tap ↓ -> must smoothly land on the last message with ALL content rendered (ZERO blank/black screen)
+        scrollBottomBtn.tap()
+        XCTAssertTrue(
+            ensureExists(finalMarker, timeout: 5),
+            "Tapping Scroll-to-Bottom must render the latest bottom message with zero blank/black screen"
+        )
+        XCTAssertTrue(
+            finalMarker.isHittable || app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'assistant-action-select-'")).firstMatch.exists,
+            "Latest bottom message & footer controls must be visibly rendered in viewport after tapping ↓"
+        )
+    }
+
+    // MARK: - 19. Native Partial Text Selection Sheet (`UITextView`) & Compact Message Footer Action Row
+
+    func testMessageFooterActionsAndSelectableTextSheet() {
+        let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
+
+        let scrollView = app.descendants(matching: .any)["conversation-scroll-view"]
+        XCTAssertTrue(ensureExists(scrollView, timeout: 8), "Conversation scroll view should load")
+
+        let copyBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'assistant-action-copy-'")).firstMatch
+        for _ in 0..<4 where !copyBtn.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(copyBtn, timeout: 5), "Compact Copy action button should appear below assistant reply")
+        copyBtn.tap()
+
+        // More (...) menu button should exist beside Copy & Select Text
+        let moreBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'assistant-action-more-'")).firstMatch
+        XCTAssertTrue(ensureExists(moreBtn, timeout: 3), "Compact More (...) menu button should appear below assistant reply")
+
+        // Tap Select Text -> opens UITextView-backed SelectableTextSheetView
+        let selectBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'assistant-action-select-'")).firstMatch
+        XCTAssertTrue(ensureExists(selectBtn, timeout: 3), "Compact Select Text button should appear below assistant reply")
+        selectBtn.tap()
+
+        let selectableSheet = app.descendants(matching: .any)["selectable-text-sheet"]
+        XCTAssertTrue(ensureExists(selectableSheet, timeout: 5), "SelectableTextSheetView should present")
+
+        let textView = app.textViews["selectable-text-view"]
+        XCTAssertTrue(ensureExists(textView, timeout: 4), "Native UITextView should render inside SelectableTextSheetView")
+
+        let modePicker = app.segmentedControls["selectable-text-mode-picker"]
+        XCTAssertTrue(ensureExists(modePicker, timeout: 3), "Readable / Markdown segmented switcher should appear")
+        modePicker.buttons.element(boundBy: 1).tap()
+        let rawText = (textView.value as? String) ?? ""
+        XCTAssertTrue(rawText.contains("## Reliability Audit"), "Markdown mode should display raw Markdown source, got: \(rawText.prefix(80))")
+
+        modePicker.buttons.element(boundBy: 0).tap()
+        let readableText = (textView.value as? String) ?? ""
+        XCTAssertFalse(readableText.contains("## Reliability Audit"), "Readable mode should strip raw Markdown heading syntax")
+        XCTAssertTrue(readableText.contains("Reliability Audit"), "Readable mode should preserve readable text")
+
+        // Copy All button works
+        let copyAllBtn = app.buttons["selectable-text-copy-all-button"]
+        XCTAssertTrue(ensureExists(copyAllBtn, timeout: 3), "Copy All toolbar button should exist")
+        copyAllBtn.tap()
+
+        // Quote to Composer inserts into composer and dismisses sheet
+        let quoteBtn = app.buttons["selectable-text-quote-button"]
+        XCTAssertTrue(ensureExists(quoteBtn, timeout: 3), "Quote to Composer toolbar button should exist")
+        quoteBtn.tap()
+        XCTAssertTrue(selectableSheet.waitForNonExistence(timeout: 4), "Quote to Composer should dismiss SelectableTextSheetView")
+
+        let composerInput = app.descendants(matching: .any)["conversation-composer-input"]
+        let draft = (composerInput.value as? String) ?? ""
+        XCTAssertTrue(draft.contains("> "), "Quote to Composer should insert blockquoted text into composer, got: \(draft.prefix(80))")
     }
 
     // MARK: - 16. L4 Memory Cards Browser, Markdown Detail, Quick Capture & Confirmed Delete

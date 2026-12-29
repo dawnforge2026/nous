@@ -305,9 +305,12 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
     /// Filters native commands for the `/` bottom sheet:
     /// - Strictly hides `action == .blocked` and `action == .nousRemap` (unless searched).
     /// - Tier 1 (`workflow`) & Tier 2 (`info`) always show in `primary`.
-    /// - Tier 3 (`skill`) is hidden when `query` is empty, and surfaces in `skills` when searching.
+    /// - Tier 3 (`skill`) is hidden when `query` is empty unless `includeSkillsWhenEmpty` is true.
     /// - Matches `name`, `description`, and `semanticTags` (e.g. "review" -> "code-review", "quota" -> "status").
-    public func filteredCommands(query: String) -> (primary: [ProviderSlashCommand], skills: [ProviderSlashCommand]) {
+    public func filteredCommands(
+        query: String,
+        includeSkillsWhenEmpty: Bool = false
+    ) -> (primary: [ProviderSlashCommand], skills: [ProviderSlashCommand]) {
         let q = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -335,7 +338,7 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
                 continue
             }
             if cmd.tier == .skill {
-                if !q.isEmpty && matches(cmd) {
+                if (!q.isEmpty || includeSkillsWhenEmpty) && matches(cmd) {
                     skills.append(cmd)
                 }
                 continue
@@ -345,6 +348,22 @@ public struct ProviderNativeCapabilitiesSnapshot: Codable, Sendable, Equatable {
             }
         }
         return (primary, skills)
+    }
+
+    public func filteredCommands(query: String) -> (primary: [ProviderSlashCommand], skills: [ProviderSlashCommand]) {
+        filteredCommands(query: query, includeSkillsWhenEmpty: false)
+    }
+
+    /// Returns true if the given command duplicates the dedicated `/plan` mode toggle entry.
+    public static func isPlanToggleCommand(_ cmd: ProviderSlashCommand) -> Bool {
+        let lower = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "plan" && cmd.action == .modeToggle {
+            return true
+        }
+        if cmd.action == .modeToggle && cmd.semanticTags.contains(where: { $0.lowercased() == "plan" }) {
+            return true
+        }
+        return false
     }
 
     public func merged(with incoming: ProviderNativeCapabilitiesSnapshot) -> ProviderNativeCapabilitiesSnapshot {
