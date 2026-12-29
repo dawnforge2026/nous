@@ -399,6 +399,10 @@ export interface ConversationComposerProps {
   onTriggerCompact?: () => void | Promise<void>;
   onSendImmediateCommand?: (rawCommand: string) => void | Promise<void>;
   onOpenRenameTitle?: () => void;
+  /** Incrementing nonce to programmatically open the model/effort selector (e.g. direct-typed `/model` or `/effort`). */
+  modelMenuOpenNonce?: number;
+  /** True when rendered in a secondary Split View pane so DOM IDs remain globally unique. */
+  isSecondaryPane?: boolean;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
@@ -474,6 +478,8 @@ export function ConversationComposer({
   onTriggerCompact,
   onSendImmediateCommand,
   onOpenRenameTitle,
+  modelMenuOpenNonce = 0,
+  isSecondaryPane = false,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
@@ -484,6 +490,13 @@ export function ConversationComposer({
   const [localActiveNativeCommand, setLocalActiveNativeCommand] =
     useState<ProviderSlashCommand | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState<boolean>(false);
+  const lastModelMenuNonceRef = useRef<number>(modelMenuOpenNonce);
+  useEffect(() => {
+    if (modelMenuOpenNonce !== lastModelMenuNonceRef.current) {
+      lastModelMenuNonceRef.current = modelMenuOpenNonce;
+      setModelMenuOpen(true);
+    }
+  }, [modelMenuOpenNonce]);
   const resolvedActiveNativeCommand =
     activeNativeCommand !== undefined ? activeNativeCommand : localActiveNativeCommand;
   const setResolvedActiveNativeCommand = (cmd: ProviderSlashCommand | null) => {
@@ -1564,7 +1577,8 @@ export function ConversationComposer({
           {/* Uncontrolled textarea keeps native macOS WKWebView Cmd+Z undo stack intact (P1-02) */}
           <textarea
             ref={textareaRef}
-            id="turn-prompt-input"
+            id={isSecondaryPane ? `turn-prompt-input-${session.id}` : "turn-prompt-input"}
+            data-composer-session-id={session.id}
             rows={1}
             defaultValue=""
             disabled={isViewingOlderSegment}
@@ -2232,7 +2246,8 @@ export function ConversationComposer({
               )}
 
               <button
-                id="send-turn-btn"
+                id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
+                data-composer-session-id={session.id}
                 type="button"
                 data-send-shortcut={activeSendShortcut}
                 className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"

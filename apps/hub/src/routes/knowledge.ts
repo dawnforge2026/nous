@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { z } from "zod";
 import { GuardrailError } from "@nous/core-engine";
 import { assertNoSecrets, KnowledgeGuardError, TrajectoryDistillError } from "@nous/knowledge";
 import {
@@ -10,12 +11,18 @@ import {
   PromptTemplateUpsertInputSchema,
   SkillDraftSourceKindSchema,
   TrajectoryDistillInputSchema,
-  type DraftApprovalScope,
   type SkillDraft,
   type SkillDraftSourceKind,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
 import { getAnomalyService } from "../services/anomaly-service.js";
+import { parseJsonObjectBody } from "../utils/http-helpers.js";
+
+const ReviewDraftBodySchema = z.object({
+  approve: z.boolean(),
+  scope: DraftApprovalScopeSchema.optional(),
+  removeInvariantIds: z.array(z.string().min(1)).optional(),
+});
 
 function handleKnowledgeError(err: unknown) {
   if (err instanceof KnowledgeGuardError) {
@@ -484,8 +491,9 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
   for (const draftPath of ["/api/v1/drafts", "/api/v1/knowledge/drafts"] as const) {
     app.post(draftPath, async (c) => {
       try {
-        const raw = (await c.req.json()) as Record<string, unknown>;
-        const draft = createDraftFromBody(raw);
+        const parsedObj = await parseJsonObjectBody(c);
+        if (!parsedObj.ok) return parsedObj.response;
+        const draft = createDraftFromBody(parsedObj.value);
         return c.json({ draft }, 201);
       } catch (err) {
         if (err instanceof KnowledgeGuardError || err instanceof GuardrailError) {
@@ -501,32 +509,25 @@ export function registerKnowledgeRoutes(app: Hono, ctx: HubContext): void {
 
   app.post("/api/v1/drafts/:id/review", async (c) => {
     const draftId = c.req.param("id");
-    let body: {
-      approve: boolean;
-      scope?: unknown;
-      removeInvariantIds?: string[];
-    };
-    try {
-      body = (await c.req.json()) as typeof body;
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
-      }
-      throw err;
-    }
-    let scope: DraftApprovalScope | undefined;
-    if (body.scope !== undefined) {
-      const parsedScope = DraftApprovalScopeSchema.safeParse(body.scope);
-      if (!parsedScope.success) {
-        return c.json({ error: "VALIDATION_ERROR", message: parsedScope.error.message }, 400);
-      }
-      scope = parsedScope.data;
+    const parsedObj = await parseJsonObjectBody(c);
+    if (!parsedObj.ok) return parsedObj.response;
+    const validated = ReviewDraftBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
     }
     const res = await ctx.services.knowledge.reviewAndApplySkillDraft({
       draftId,
-      approve: Boolean(body.approve),
-      scope,
-      removeInvariantIds: body.removeInvariantIds,
+      approve: validated.data.approve,
+      scope: validated.data.scope,
+      removeInvariantIds: validated.data.removeInvariantIds,
     });
     if (res.status === "not_found") return c.json(res, 404);
     if (res.status === "validation_failed") return c.json(res, 400);

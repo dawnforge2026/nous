@@ -23,7 +23,7 @@
   user-select: none;
   -webkit-user-select: none;
   position: relative;
-  z-index: 60;
+  z-index: var(--z-titlebar, 100);
 }
 
 .nous-win-titlebar-drag {
@@ -125,7 +125,7 @@
 
 .nous-win-ctx-menu {
   position: fixed;
-  z-index: 120;
+  z-index: calc(var(--z-titlebar, 100) + 20);
   min-width: 196px;
   padding: 5px;
   border-radius: 10px;
@@ -186,14 +186,25 @@
   pointer-events: none;
 }
 
-/* Keep fixed-position drawers & progress strip cleanly below the 34px Windows custom titlebar */
+/* Keep fixed-position drawers, overlays, modals & progress strip cleanly below the 34px Windows custom titlebar */
 html[data-custom-titlebar="true"] .nous-inspector-backdrop,
 html[data-custom-titlebar="true"] .nous-inspector-overlay,
 html[data-custom-titlebar="true"] .nous-mobile-drawer-backdrop,
 html[data-custom-titlebar="true"] [data-testid="needs-you-drawer-backdrop"],
 html[data-custom-titlebar="true"] [data-testid="needs-you-drawer"],
-html[data-custom-titlebar="true"] .nous-hub-switch-bar {
+html[data-custom-titlebar="true"] .nous-hub-switch-bar,
+html[data-custom-titlebar="true"] .radix-overlay,
+html[data-custom-titlebar="true"] .cmdk-overlay {
   top: var(--custom-titlebar-height) !important;
+}
+
+html[data-custom-titlebar="true"] .radix-content {
+  top: calc(50% + var(--custom-titlebar-height) / 2) !important;
+  max-height: calc(100vh - var(--custom-titlebar-height) - 32px) !important;
+}
+
+html[data-custom-titlebar="true"] .cmdk-overlay {
+  padding-top: max(16px, calc(11vh - var(--custom-titlebar-height)));
 }
 
 /* ── macOS Native Sidebar Vibrancy (Tauri v2 Effect::Sidebar) ────────────── */

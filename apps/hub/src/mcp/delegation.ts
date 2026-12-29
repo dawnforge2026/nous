@@ -204,6 +204,7 @@ export function registerDelegationMcpTools(ctx: HubContext): void {
                 createWorktree: { type: "boolean" },
                 branch: { type: "string" },
                 baseRef: { type: "string" },
+                worktreeId: { type: "string" },
                 worktreePath: { type: "string" },
                 provider: { type: "string" },
                 model: { type: "string" },

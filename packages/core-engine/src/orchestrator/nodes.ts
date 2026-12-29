@@ -515,6 +515,21 @@ export class NodeService {
               .run(now, job.id);
           }
         } else {
+          // Pre-dispatch retryable turns have `jobs.state = 'queued'` and a pending `node.run_turn`
+          // outbox effect — never retire them as `interrupted_unknown` on node reconnect.
+          if (job.state === "queued") {
+            const hasPendingRunOutbox = this.ctx.coreDb.db
+              .prepare(
+                `SELECT 1 FROM outbox_effects
+                 WHERE run_id = ? AND effect_type = 'node.run_turn' AND status = 'pending'
+                 LIMIT 1`,
+              )
+              .get(job.run_id);
+            if (hasPendingRunOutbox) {
+              continue;
+            }
+          }
+
           retiredRunIds.push(job.run_id);
           retiredRuns.push({
             sessionId: job.session_id,
@@ -532,10 +547,17 @@ export class NodeService {
             .run("Retired on node reconnect reconciliation", now, job.run_id);
           this.ctx.coreDb.db
             .prepare(
-              `UPDATE sessions SET status = 'interrupted_unknown', updated_at = ?
+              `UPDATE sessions SET status = 'interrupted_unknown', generation = generation + 1, updated_at = ?
                WHERE id = ? AND generation = ? AND status IN ('running', 'awaiting_approval')`,
             )
             .run(now, job.session_id, job.generation);
+          this.ctx.coreDb.db
+            .prepare(
+              `UPDATE approval_requests
+               SET status = 'superseded', resolved_at = COALESCE(resolved_at, ?)
+               WHERE session_id = ? AND status = 'pending'`,
+            )
+            .run(now, job.session_id);
           this.ctx.clearLiveStepState(job.session_id);
 
           const refreshedSess = this.deps.getSession(job.session_id);
@@ -544,7 +566,7 @@ export class NodeService {
               this.ctx.appendEventInTx(
                 job.session_id,
                 refreshedSess.turnCount,
-                job.generation,
+                refreshedSess.generation,
                 "job_state",
                 { runId: job.run_id, state: "interrupted_unknown", reason: "node_reconcile_missing" },
                 now,

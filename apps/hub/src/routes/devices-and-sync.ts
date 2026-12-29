@@ -15,14 +15,24 @@ import {
   type PairingQrRelayInfo,
   type SyncEntityType,
 } from "@nous/protocol";
+import { timingSafeTokenEqual } from "../auth.js";
 import type { ControlAuthResult, HubContext } from "../context.js";
 import {
   INTERNAL_RELAY_DEVICE_HEADER,
   INTERNAL_RELAY_PEER_HEADER,
   INTERNAL_RELAY_SECRET_HEADER,
 } from "../services/relay-tunnel.js";
+import {
+  getRequestClientIp,
+  parseJsonObjectBody,
+  sha256Utf8,
+  SlidingWindowRateLimiter,
+} from "../utils/http-helpers.js";
 import { assertSafeOutboundUrl } from "../utils/outbound-url.js";
 import { buildInboxPayload, trimSessionForMobile, trimWorkstreamForMobile } from "./health-bootstrap.js";
+
+const MAX_ACTIVE_PAIRING_TICKETS = 32;
+const MAX_PAIRING_TICKET_FAILED_ATTEMPTS = 3;
 
 interface ActivePairingTicket {
   ticket: string;
@@ -30,6 +40,7 @@ interface ActivePairingTicket {
   scopes: ClientDeviceScope[];
   hubName: string;
   createdAt: number;
+  failedAttempts: number;
 }
 
 const INBOX_TRIGGER_ENTITY_TYPES = new Set<SyncEntityType>([
@@ -157,7 +168,16 @@ function isAdminAuth(auth: ControlAuthResult): boolean {
  * - `GET /api/v1/sync/delta` (monotonic delta sync with pruning reset detection)
  */
 export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
+  // Keyed by SHA-256 digest of the ticket to avoid timing leaks on raw-secret map lookups.
   const pairingTickets = new Map<string, ActivePairingTicket>();
+  const pairFailureLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxAttempts: 15,
+  });
+  const pairTotalLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxAttempts: 60,
+  });
 
   function pruneExpiredTickets(now = Date.now()): void {
     for (const [k, v] of pairingTickets.entries()) {
@@ -180,12 +200,19 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       );
     }
 
-    const rawBody = await c.req.json().catch(() => ({}));
-    const parsed = CreatePairingTicketInputSchema.parse(rawBody ?? {});
+    const parsedBody = await parseJsonObjectBody(c, { allowEmpty: true });
+    if (!parsedBody.ok) return parsedBody.response;
+    const parsed = CreatePairingTicketInputSchema.parse(parsedBody.value);
     const now = Date.now();
     pruneExpiredTickets(now);
+    while (pairingTickets.size >= MAX_ACTIVE_PAIRING_TICKETS) {
+      const oldestKey = pairingTickets.keys().next().value;
+      if (oldestKey === undefined) break;
+      pairingTickets.delete(oldestKey);
+    }
 
     const ticket = randomBytes(32).toString("hex");
+    const ticketKey = sha256Utf8(ticket);
     const expiresAt = now + parsed.ttlSec * 1000;
     const hubName = resolveFriendlyHubName(ctx, parsed.hubName);
 
@@ -220,12 +247,13 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       exp: expiresAt,
     };
 
-    pairingTickets.set(ticket, {
+    pairingTickets.set(ticketKey, {
       ticket,
       expiresAt,
       scopes: parsed.scopes,
       hubName,
       createdAt: now,
+      failedAttempts: 0,
     });
 
     return c.json(
@@ -240,22 +268,56 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
 
   // 2. Pre-auth device pairing (strictly authenticated by single-use ticket + Ed25519 signature)
   app.post("/api/v1/devices/pair", async (c) => {
-    const rawBody = await c.req.json().catch(() => null);
-    if (!rawBody || typeof rawBody !== "object") {
-      return c.json({ error: "VALIDATION_ERROR", message: "JSON body required" }, 400);
+    const clientIp = getRequestClientIp(c);
+    const failCheck = pairFailureLimiter.check(clientIp);
+    const totalCheck = pairTotalLimiter.check(clientIp);
+    if (!failCheck.allowed || !totalCheck.allowed) {
+      const retryAfter = Math.max(failCheck.retryAfterSec, totalCheck.retryAfterSec, 1);
+      c.header("Retry-After", String(retryAfter));
+      return c.json(
+        {
+          error: "RATE_LIMITED",
+          message: "Too many device pairing attempts; please retry later",
+        },
+        429,
+      );
     }
-    const input = PairDeviceInputSchema.parse(rawBody);
-    const now = Date.now();
+    pairTotalLimiter.record(clientIp);
 
-    const entry = pairingTickets.get(input.ticket);
-    if (!entry) {
+    const parsedBody = await parseJsonObjectBody(c);
+    if (!parsedBody.ok) {
+      pairFailureLimiter.record(clientIp);
+      return parsedBody.response;
+    }
+    const parsedInput = PairDeviceInputSchema.safeParse(parsedBody.value);
+    if (!parsedInput.success) {
+      pairFailureLimiter.record(clientIp);
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: parsedInput.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const input = parsedInput.data;
+    const now = Date.now();
+    pruneExpiredTickets(now);
+
+    const ticketKey = sha256Utf8(input.ticket);
+    const entry = pairingTickets.get(ticketKey);
+    if (!entry || !timingSafeTokenEqual(input.ticket, entry.ticket)) {
+      pairFailureLimiter.record(clientIp);
       return c.json(
         { error: "INVALID_OR_EXPIRED_TICKET", message: "Pairing ticket is unknown or already used" },
         401,
       );
     }
     if (entry.expiresAt <= now) {
-      pairingTickets.delete(input.ticket);
+      pairingTickets.delete(ticketKey);
+      pairFailureLimiter.record(clientIp);
       return c.json(
         { error: "PAIRING_TICKET_EXPIRED", message: "Pairing ticket has expired" },
         401,
@@ -270,6 +332,11 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
       signatureB64: input.signatureB64,
     });
     if (!verified.ok) {
+      entry.failedAttempts += 1;
+      if (entry.failedAttempts >= MAX_PAIRING_TICKET_FAILED_ATTEMPTS) {
+        pairingTickets.delete(ticketKey);
+      }
+      pairFailureLimiter.record(clientIp);
       return c.json(
         {
           error: verified.reason,
@@ -280,7 +347,8 @@ export function registerDevicesAndSyncRoutes(app: Hono, ctx: HubContext): void {
     }
 
     // Atomically consume & invalidate single-use ticket synchronously before persistence
-    if (!pairingTickets.delete(input.ticket)) {
+    if (!pairingTickets.delete(ticketKey)) {
+      pairFailureLimiter.record(clientIp);
       return c.json(
         { error: "INVALID_OR_EXPIRED_TICKET", message: "Pairing ticket was already consumed" },
         401,

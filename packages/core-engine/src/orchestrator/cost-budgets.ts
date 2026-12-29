@@ -288,13 +288,16 @@ export class CostBudgetService {
       }
     }
 
-    // Fallback for sessions with persisted token totals but no usage events inside the window
+    // Fallback strictly for legacy sessions created inside this window that have persisted token totals
+    // but ZERO historical usage events (prevents multi-day lifetime totals from falsely blowing daily budgets).
     const sessConds = [
+      "created_at >= ?",
       "updated_at >= ?",
       "updated_at < ?",
       "(total_input_tokens > 0 OR total_output_tokens > 0)",
+      "NOT EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = sessions.id AND e.kind = 'usage' AND e.superseded = 0)",
     ];
-    const sessArgs: Array<string | number> = [windowStartAt, windowEndAt];
+    const sessArgs: Array<string | number> = [windowStartAt, windowStartAt, windowEndAt];
     if (params.scopeType === "bot" && params.scopeId) {
       sessConds.push("bot_id = ?");
       sessArgs.push(params.scopeId);

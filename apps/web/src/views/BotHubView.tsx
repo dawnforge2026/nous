@@ -40,7 +40,6 @@ import {
 } from "lucide-react";
 import "../styles/views-v2.css";
 import {
-  fetchProviderHealth,
   formatByteSize,
   formatCompactNumber,
   formatNodeDisplay,
@@ -99,6 +98,24 @@ function BotKnowledgeSkeleton() {
 export type BotHubSubTab = "chats" | "knowledge" | "cron" | "settings";
 
 export const DEFAULT_TOKEN_BUDGET_PER_ROOT = 10_000_000;
+
+/**
+ * Pure guard determining whether incoming `bot` prop updates should reset the Settings form.
+ * Preserves unsaved edits across background `bots` refreshes and MCP server edits unless:
+ * - the active Bot changed (`syncedBotId !== nextBotId`),
+ * - the form is clean (`!isConfigDirty`), or
+ * - the user just saved Settings (`justSaved === true`).
+ */
+export function shouldSyncBotConfigForm(params: {
+  syncedBotId: string | null;
+  nextBotId: string;
+  isConfigDirty: boolean;
+  justSaved: boolean;
+}): boolean {
+  if (params.syncedBotId !== params.nextBotId) return true;
+  if (params.justSaved) return true;
+  return !params.isConfigDirty;
+}
 
 /**
  * Safely parses `tokenBudgetPerRoot` preserving `0` (= unlimited) and rejecting negative/invalid numbers.
@@ -369,6 +386,13 @@ export function BotHubView({
 
   const knowledgeDirtyRef = useRef(false);
   const configDirtyRef = useRef(false);
+  const syncedBotIdRef = useRef<string>(bot.id);
+  const justSavedRef = useRef(false);
+  const providerHealthAbortRef = useRef<AbortController | null>(null);
+  const providerHealthSeqRef = useRef(0);
+  const promptContextAbortRef = useRef<AbortController | null>(null);
+  const promptContextSeqRef = useRef(0);
+  const busySessionChainIdsRef = useRef<Set<string>>(new Set());
   const confirmingRef = useRef(false);
   const descTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const onKnowledgeDirtyChangeRef = useRef(onKnowledgeDirtyChange);
@@ -378,6 +402,7 @@ export function BotHubView({
 
   const [subTab, setSubTab] = useState<BotHubSubTab>(initialTab);
   const [creatingSession, setCreatingSession] = useState(false);
+  const [busySessionChainIds, setBusySessionChainIds] = useState<Set<string>>(() => new Set());
   const [showArchived, setShowArchived] = useState(false);
   const [chatSearchQuery, setChatSearchQuery] = useState("");
   const [knowledgeDirty, setKnowledgeDirty] = useState(false);
@@ -554,16 +579,29 @@ export function BotHubView({
   }, [hubUrl]);
 
   const loadProviderHealth = useCallback(async () => {
+    providerHealthAbortRef.current?.abort();
+    const ac = new AbortController();
+    providerHealthAbortRef.current = ac;
+    const seq = ++providerHealthSeqRef.current;
+    const targetNodeId = defaultNodeId || bot.defaultNodeId;
     setLoadingProviderHealth(true);
     try {
-      const res = await fetchProviderHealth(hubUrl, {
-        nodeId: defaultNodeId || bot.defaultNodeId,
-      });
+      const qs = new URLSearchParams();
+      if (targetNodeId) qs.set("nodeId", targetNodeId);
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      const res = await hubFetch<{ providers: ProviderHealthEntry[] }>(
+        hubUrl,
+        `/api/v1/providers/health${suffix}`,
+        { signal: ac.signal },
+      );
+      if (ac.signal.aborted || seq !== providerHealthSeqRef.current) return;
       setProviderHealthEntries(res.providers ?? []);
     } catch {
-      // ignore transient health fetch error
+      // ignore transient or aborted health fetch error
     } finally {
-      setLoadingProviderHealth(false);
+      if (!ac.signal.aborted && seq === providerHealthSeqRef.current) {
+        setLoadingProviderHealth(false);
+      }
     }
   }, [hubUrl, defaultNodeId, bot.defaultNodeId]);
 
@@ -571,7 +609,27 @@ export function BotHubView({
     if (subTab === "settings") {
       void loadProviderHealth();
     }
+    return () => {
+      providerHealthAbortRef.current?.abort();
+      providerHealthAbortRef.current = null;
+      providerHealthSeqRef.current += 1;
+    };
   }, [subTab, loadProviderHealth]);
+
+  // Reset compiled prompt preview & cancel in-flight preview fetches when switching Bots
+  useEffect(() => {
+    promptContextAbortRef.current?.abort();
+    promptContextAbortRef.current = null;
+    promptContextSeqRef.current += 1;
+    setPromptContext(null);
+    setPromptPreviewError(null);
+    setPromptPreviewLoading(false);
+    return () => {
+      promptContextAbortRef.current?.abort();
+      promptContextAbortRef.current = null;
+      promptContextSeqRef.current += 1;
+    };
+  }, [bot.id]);
 
   // Fetch available skills from knowledge tree & compiled context for Config multi-select pickers
   useEffect(() => {
@@ -618,7 +676,18 @@ export function BotHubView({
   }, [hubUrl, bot.id, bot.updatedAt]);
 
   useEffect(() => {
-    resetConfigFormFromBot(bot);
+    if (
+      shouldSyncBotConfigForm({
+        syncedBotId: syncedBotIdRef.current,
+        nextBotId: bot.id,
+        isConfigDirty: configDirtyRef.current,
+        justSaved: justSavedRef.current,
+      })
+    ) {
+      resetConfigFormFromBot(bot);
+      syncedBotIdRef.current = bot.id;
+      justSavedRef.current = false;
+    }
   }, [bot, resetConfigFormFromBot]);
 
   // Auto-size 2-line description textarea cleanly when value changes
@@ -883,20 +952,29 @@ export function BotHubView({
     [tokenBudgetPerRoot],
   );
 
-  // Compiled System Prompt preview fetcher
+  // Compiled System Prompt preview fetcher (AbortController + seq-fenced)
   const loadCompiledPromptContext = useCallback(async () => {
+    promptContextAbortRef.current?.abort();
+    const ac = new AbortController();
+    promptContextAbortRef.current = ac;
+    const seq = ++promptContextSeqRef.current;
     setPromptPreviewLoading(true);
     setPromptPreviewError(null);
     try {
       const res = await hubFetch<CompiledKnowledgeContextResponse>(
         hubUrl,
         `/api/v1/knowledge/context?botId=${encodeURIComponent(bot.id)}`,
+        { signal: ac.signal },
       );
+      if (ac.signal.aborted || seq !== promptContextSeqRef.current) return;
       setPromptContext(res);
     } catch (err) {
+      if (ac.signal.aborted || seq !== promptContextSeqRef.current) return;
       setPromptPreviewError(err instanceof Error ? err.message : "加载编译后 System Prompt 失败");
     } finally {
-      setPromptPreviewLoading(false);
+      if (!ac.signal.aborted && seq === promptContextSeqRef.current) {
+        setPromptPreviewLoading(false);
+      }
     }
   }, [hubUrl, bot.id]);
 
@@ -988,18 +1066,36 @@ export function BotHubView({
     }
   }
 
-  async function handleTogglePinSession(e: React.MouseEvent, sess: SessionSummary) {
-    e.stopPropagation();
+  async function runWithSessionChainLock(chainKey: string, task: () => Promise<void>) {
+    if (busySessionChainIdsRef.current.has(chainKey)) return;
+    busySessionChainIdsRef.current.add(chainKey);
+    setBusySessionChainIds(new Set(busySessionChainIdsRef.current));
     try {
-      await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ pinned: !sess.pinned }),
-      });
-      toast.success(sess.pinned ? "已取消置顶" : "已置顶会话");
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "操作失败");
+      await task();
+    } finally {
+      busySessionChainIdsRef.current.delete(chainKey);
+      setBusySessionChainIds(new Set(busySessionChainIdsRef.current));
     }
+  }
+
+  async function handleTogglePinSession(
+    e: React.MouseEvent,
+    chain: FoldedSessionChain<SessionSummary>,
+  ) {
+    e.stopPropagation();
+    const sess = chain.latest;
+    await runWithSessionChainLock(chain.rootId, async () => {
+      try {
+        await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(sess.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ pinned: !sess.pinned }),
+        });
+        toast.success(sess.pinned ? "已取消置顶" : "已置顶会话");
+        onRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "操作失败");
+      }
+    });
   }
 
   async function handleToggleArchiveSession(
@@ -1007,37 +1103,39 @@ export function BotHubView({
     chain: FoldedSessionChain<SessionSummary>,
   ) {
     e.stopPropagation();
-    const sess = chain.latest;
-    const nextArchived = !sess.archived;
-    const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chain.allIds;
-    const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
-    try {
-      const results = await Promise.allSettled(
-        targetIds.map((id) =>
-          hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({ archived: nextArchived }),
-          }),
-        ),
-      );
-      const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-      if (failures.length === targetIds.length) {
-        throw failures[0]!.reason;
-      }
-      if (failures.length > 0) {
-        toast.warning(
-          nextArchived
-            ? `已归档 ${targetIds.length - failures.length}/${targetIds.length} 段会话`
-            : `已恢复 ${targetIds.length - failures.length}/${targetIds.length} 段会话`,
+    await runWithSessionChainLock(chain.rootId, async () => {
+      const sess = chain.latest;
+      const nextArchived = !sess.archived;
+      const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chain.allIds;
+      const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
+      try {
+        const results = await Promise.allSettled(
+          targetIds.map((id) =>
+            hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ archived: nextArchived }),
+            }),
+          ),
         );
-      } else {
-        const suffix = targetIds.length > 1 ? `（共 ${targetIds.length} 段滚新历史）` : "";
-        toast.success(nextArchived ? `已归档会话${suffix}` : `已恢复会话${suffix}`);
+        const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (failures.length === targetIds.length) {
+          throw failures[0]!.reason;
+        }
+        if (failures.length > 0) {
+          toast.warning(
+            nextArchived
+              ? `已归档 ${targetIds.length - failures.length}/${targetIds.length} 段会话`
+              : `已恢复 ${targetIds.length - failures.length}/${targetIds.length} 段会话`,
+          );
+        } else {
+          const suffix = targetIds.length > 1 ? `（共 ${targetIds.length} 段滚新历史）` : "";
+          toast.success(nextArchived ? `已归档会话${suffix}` : `已恢复会话${suffix}`);
+        }
+        onRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "归档操作失败");
       }
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "归档操作失败");
-    }
+    });
   }
 
   async function handleDeleteSession(
@@ -1045,51 +1143,53 @@ export function BotHubView({
     chain: FoldedSessionChain<SessionSummary>,
   ) {
     e.stopPropagation();
-    const sess = chain.latest;
-    const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chain.allIds;
-    const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
-    const ok = await confirm({
-      title:
-        targetIds.length > 1
-          ? `永久删除该会话（含 ${targetIds.length} 段滚新历史）？`
-          : "永久删除该会话？",
-      description:
-        targetIds.length > 1
-          ? "将从 Hub 数据库级联删除该滚新链的全部历史分段及其消息记录（不会删除代码仓库文件）。此操作不可撤销。"
-          : "将从 Hub 数据库删除此会话及其消息历史（不会删除代码仓库文件）。此操作不可撤销。",
-      detail: `${getSessionDisplayTitle(sess, bot.name)} (${sess.id})`,
-      confirmLabel: "确认删除",
-      variant: "danger",
-    });
-    if (!ok) return;
-    try {
-      // Delete tail-to-root so successor pointers clear cleanly without resurrecting prior segments
-      let deletedCount = 0;
-      let lastError: unknown = null;
-      for (const id of [...targetIds].reverse()) {
-        try {
-          await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
-            method: "DELETE",
-          });
-          deletedCount += 1;
-        } catch (err) {
-          lastError = err;
+    await runWithSessionChainLock(chain.rootId, async () => {
+      const sess = chain.latest;
+      const rawIds = fullChainIdsBySessionId.get(sess.id) ?? chain.allIds;
+      const targetIds = [...new Set(rawIds.length > 0 ? rawIds : [sess.id])];
+      const ok = await confirm({
+        title:
+          targetIds.length > 1
+            ? `永久删除该会话（含 ${targetIds.length} 段滚新历史）？`
+            : "永久删除该会话？",
+        description:
+          targetIds.length > 1
+            ? "将从 Hub 数据库级联删除该滚新链的全部历史分段及其消息记录（不会删除代码仓库文件）。此操作不可撤销。"
+            : "将从 Hub 数据库删除此会话及其消息历史（不会删除代码仓库文件）。此操作不可撤销。",
+        detail: `${getSessionDisplayTitle(sess, bot.name)} (${sess.id})`,
+        confirmLabel: "确认删除",
+        variant: "danger",
+      });
+      if (!ok) return;
+      try {
+        // Delete tail-to-root so successor pointers clear cleanly without resurrecting prior segments
+        let deletedCount = 0;
+        let lastError: unknown = null;
+        for (const id of [...targetIds].reverse()) {
+          try {
+            await hubFetch(hubUrl, `/api/v1/sessions/${encodeURIComponent(id)}`, {
+              method: "DELETE",
+            });
+            deletedCount += 1;
+          } catch (err) {
+            lastError = err;
+          }
         }
+        if (deletedCount === 0 && lastError) {
+          throw lastError;
+        }
+        if (deletedCount < targetIds.length) {
+          toast.warning(`已删除 ${deletedCount}/${targetIds.length} 段会话`);
+        } else {
+          toast.success(
+            targetIds.length > 1 ? `已删除会话（共 ${targetIds.length} 段滚新历史）` : "已删除会话",
+          );
+        }
+        onRefresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "删除会话失败");
       }
-      if (deletedCount === 0 && lastError) {
-        throw lastError;
-      }
-      if (deletedCount < targetIds.length) {
-        toast.warning(`已删除 ${deletedCount}/${targetIds.length} 段会话`);
-      } else {
-        toast.success(
-          targetIds.length > 1 ? `已删除会话（共 ${targetIds.length} 段滚新历史）` : "已删除会话",
-        );
-      }
-      onRefresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除会话失败");
-    }
+    });
   }
 
   function addEnabledSkill(rawSkill: string) {
@@ -1242,6 +1342,7 @@ export function BotHubView({
           failoverPolicy: nextFailoverPolicy,
         }),
       });
+      justSavedRef.current = true;
       toast.success(`已更新 ${name.trim() || bot.name} 的配置`);
       onRefresh();
     } catch (err) {
@@ -1734,15 +1835,6 @@ export function BotHubView({
                 return (
                   <div
                     key={sess.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onOpenSession(sess.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onOpenSession(sess.id);
-                      }
-                    }}
                     style={{
                       width: "100%",
                       border: "1px solid var(--border-hairline)",
@@ -1754,12 +1846,25 @@ export function BotHubView({
                       alignItems: "center",
                       justifyContent: "space-between",
                       gap: 12,
-                      cursor: "pointer",
-                      textAlign: "left",
                       color: "var(--text-primary)",
                     }}
                   >
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenSession(sess.id)}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        margin: 0,
+                        minWidth: 0,
+                        flex: 1,
+                        cursor: "pointer",
+                        textAlign: "left",
+                        color: "inherit",
+                        fontFamily: "inherit",
+                      }}
+                    >
                       <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                         <span className={`status-dot ${statusInfo.dotClass}`} title={statusInfo.label} />
                         {sess.pinned && <Pin size={12} color="var(--accent-primary)" style={{ flexShrink: 0 }} />}
@@ -1818,13 +1923,14 @@ export function BotHubView({
                         {formatCompactNumber(sess.totalInputTokens + sess.totalOutputTokens)} tokens ·{" "}
                         <span className="mono">{sess.model}</span> · {formatRelativeTime(sess.updatedAt)}
                       </div>
-                    </div>
+                    </button>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                       <button
                         type="button"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
-                        onClick={(e) => void handleTogglePinSession(e, sess)}
+                        disabled={busySessionChainIds.has(chain.rootId)}
+                        onClick={(e) => void handleTogglePinSession(e, chain)}
                         title={sess.pinned ? "取消置顶" : "置顶会话"}
                         aria-label={sess.pinned ? "取消置顶" : "置顶会话"}
                       >
@@ -1833,6 +1939,7 @@ export function BotHubView({
                       <button
                         type="button"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
+                        disabled={busySessionChainIds.has(chain.rootId)}
                         onClick={(e) => void handleToggleArchiveSession(e, chain)}
                         title={sess.archived ? "恢复归档会话" : "归档会话"}
                         aria-label={sess.archived ? "恢复归档会话" : "归档会话"}
@@ -1842,6 +1949,7 @@ export function BotHubView({
                       <button
                         type="button"
                         className="ui-btn ui-btn-danger-ghost ui-btn-xs"
+                        disabled={busySessionChainIds.has(chain.rootId)}
                         onClick={(e) => void handleDeleteSession(e, chain)}
                         title="删除会话"
                         aria-label="删除会话"
@@ -3095,7 +3203,7 @@ export function BotHubView({
             </section>
 
             {/* Card 5.5: External MCP Server Manager & Safe Probe */}
-            <BotMcpServersCard hubUrl={hubUrl} bot={bot} onRefresh={onRefresh} />
+            <BotMcpServersCard key={bot.id} hubUrl={hubUrl} bot={bot} onRefresh={onRefresh} />
 
             {/* Card 6: Provider Auto-Failover & Live Circuit Health (v0.9.0 Wave 2A) */}
             <section
@@ -3219,6 +3327,7 @@ export function BotHubView({
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             disabled={idx === 0}
                             title="上移优先级"
+                            aria-label="上移优先级"
                             onClick={() =>
                               setFallbackProvidersList((prev) => {
                                 if (idx === 0) return prev;
@@ -3237,6 +3346,7 @@ export function BotHubView({
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             disabled={idx === fallbackProvidersList.length - 1}
                             title="下移优先级"
+                            aria-label="下移优先级"
                             onClick={() =>
                               setFallbackProvidersList((prev) => {
                                 if (idx >= prev.length - 1) return prev;
@@ -3254,6 +3364,7 @@ export function BotHubView({
                             type="button"
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             title="移除备用 Provider"
+                            aria-label="移除备用 Provider"
                             onClick={() =>
                               setFallbackProvidersList((prev) => prev.filter((_, i) => i !== idx))
                             }
@@ -3267,7 +3378,7 @@ export function BotHubView({
                 )}
 
                 {/* Add new fallback provider row */}
-                <div style={{ display: "grid", gridTemplateColumns: "minmax(140px, 1fr) minmax(160px, 1.2fr) 100px auto", gap: 6 }}>
+                <div className="nous-form-grid-fallback">
                   <select
                     className="ui-select mono"
                     value={newFallbackProvider}

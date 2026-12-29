@@ -1,5 +1,5 @@
-import { Command } from "commander";
 import {
+  CliError,
   parseBoundedIntOption,
   printOut,
   type CliContext,
@@ -34,7 +34,7 @@ export function registerSidechatCommands(ctx: CliContext): void {
     .option("--title <title>", "Optional explicit title")
     .option("--provider <provider>", "Optional independent provider override")
     .option("--model <model>", "Optional independent model override")
-    .option("--effort <effort>", "Optional effort override (low|medium|high|xhigh)")
+    .option("--effort <effort>", "Optional effort override (low|medium|high|xhigh|max)")
     .option("--can-run", "Enable command execution (capped at L1 / parent permission)", false)
     .action(async (parentSessionId: string, opts) => {
       const g = program.opts<{ json: boolean }>();
@@ -85,7 +85,7 @@ export function registerSidechatCommands(ctx: CliContext): void {
     .option("--title <title>", "Optional explicit title when creating a new sidechat")
     .option("--provider <provider>", "Optional independent provider override")
     .option("--model <model>", "Optional independent model override")
-    .option("--effort <effort>", "Optional effort override (low|medium|high|xhigh)")
+    .option("--effort <effort>", "Optional effort override (low|medium|high|xhigh|max)")
     .option("--can-run", "Enable command execution (capped at L1 / parent permission)", false)
     .option("--wait", "Wait for the sidechat turn to finish and print the final reply", false)
     .option("--wait-timeout-ms <ms>", "Max wait time in milliseconds when --wait is set", "120000")
@@ -150,6 +150,7 @@ export function registerSidechatCommands(ctx: CliContext): void {
       const deadline = Date.now() + waitTimeoutMs;
       let finalText = "";
       let status = "running";
+      let terminalKind: "assistant_final" | "error" | "cancelled" | "idle" | null = null;
       while (Date.now() < deadline) {
         await sleep(350);
         const detail = (await hubApi(
@@ -163,23 +164,46 @@ export function registerSidechatCommands(ctx: CliContext): void {
         const targetTurn = Number(turnReceipt.turnIndex ?? 1);
         const finalEv = [...events]
           .reverse()
-          .find(
-            (e) =>
-              (e.kind === "assistant_final" || e.kind === "error") &&
-              Number(e.turnIndex ?? 0) >= targetTurn,
-          );
+          .find((e) => {
+            if (Number(e.turnIndex ?? 0) < targetTurn) return false;
+            if (e.kind === "assistant_final" || e.kind === "error" || e.kind === "cancelled") {
+              return true;
+            }
+            if (e.kind === "job_state" && e.payload?.state === "cancelled") {
+              return true;
+            }
+            return false;
+          });
         if (finalEv) {
+          terminalKind =
+            finalEv.kind === "assistant_final"
+              ? "assistant_final"
+              : finalEv.kind === "error"
+                ? "error"
+                : "cancelled";
           finalText =
             typeof finalEv.payload?.finalText === "string"
               ? finalEv.payload.finalText
               : typeof finalEv.payload?.message === "string"
                 ? finalEv.payload.message
-                : "";
+                : typeof finalEv.payload?.error === "string"
+                  ? finalEv.payload.error
+                  : typeof finalEv.payload?.reason === "string"
+                    ? finalEv.payload.reason
+                    : "";
           break;
         }
         if (status === "idle" || status === "closed") {
+          terminalKind = "idle";
           break;
         }
+      }
+
+      if (terminalKind === null) {
+        throw new CliError(
+          `Timed out waiting for sidechat "${sidechatId}" turn completion after ${waitTimeoutMs}ms`,
+          { code: "SIDECHAT_WAIT_TIMEOUT", exitCode: 1 },
+        );
       }
 
       printOut(
@@ -187,10 +211,16 @@ export function registerSidechatCommands(ctx: CliContext): void {
           sidechatId,
           parentSessionId,
           status,
+          ...(terminalKind !== "assistant_final" && terminalKind !== "idle"
+            ? { terminalKind }
+            : {}),
           turn: turnReceipt,
           finalText,
         },
         g.json,
       );
+      if (terminalKind === "error" || terminalKind === "cancelled") {
+        process.exitCode = 1;
+      }
     });
 }
