@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
+import { withGitRepoLock } from "./git-repo-lock.js";
 import {
   KNOWLEDGE_COMMIT_SHA_REGEX,
   SKILL_SLUG_REGEX,
@@ -654,6 +655,10 @@ export class KnowledgeRegistry {
   }
 
   public async init(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
+    return withGitRepoLock(this.rootDir, () => this.initUnlocked(opts));
+  }
+
+  private async initUnlocked(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
     mkdirSync(this.rootDir, { recursive: true });
     for (const sub of ["global", "global/skills", "skills", "packs", "bots"]) {
       const subAbs = join(this.rootDir, sub);
@@ -1417,6 +1422,13 @@ export class KnowledgeRegistry {
     draft: SkillDraft,
     opts: { removeInvariantIds?: string[]; targetBotSlug?: string } = {},
   ): Promise<ApplyDraftResult> {
+    return withGitRepoLock(this.rootDir, () => this.applyApprovedDraftUnlocked(draft, opts));
+  }
+
+  private async applyApprovedDraftUnlocked(
+    draft: SkillDraft,
+    opts: { removeInvariantIds?: string[]; targetBotSlug?: string } = {},
+  ): Promise<ApplyDraftResult> {
     assertNoSecrets(draft.contentMd);
 
     let relativePath: string;
@@ -1682,6 +1694,13 @@ export class KnowledgeRegistry {
    * `git revert --abort` and throws `KnowledgeGuardError("REVERT_CONFLICT", ...)`.
    */
   public async revertCommit(
+    sha: string,
+    opts: { authorName?: string } = {},
+  ): Promise<KnowledgeRevertResult> {
+    return withGitRepoLock(this.rootDir, () => this.revertCommitUnlocked(sha, opts));
+  }
+
+  private async revertCommitUnlocked(
     sha: string,
     opts: { authorName?: string } = {},
   ): Promise<KnowledgeRevertResult> {
@@ -2037,6 +2056,14 @@ export class KnowledgeRegistry {
     invariantId: string;
     date?: string;
   }): Promise<KnowledgeVerifyInvariantResult> {
+    return withGitRepoLock(this.rootDir, () => this.refreshInvariantVerifiedAtUnlocked(opts));
+  }
+
+  private async refreshInvariantVerifiedAtUnlocked(opts: {
+    scope: string;
+    invariantId: string;
+    date?: string;
+  }): Promise<KnowledgeVerifyInvariantResult> {
     const rawScope = opts.scope.trim();
     const invariantId = opts.invariantId.trim();
     if (!invariantId) {
@@ -2116,7 +2143,7 @@ export class KnowledgeRegistry {
 
     writeFileSync(absPath, updatedContent, "utf-8");
     if (!this.hasManagedGitDir()) {
-      await this.init();
+      await this.initUnlocked();
     }
 
     await this.runKnowledgeGit(["add", "--", relPath]);
@@ -2644,6 +2671,14 @@ export class KnowledgeRegistry {
     content: string,
     opts?: { target?: BotKnowledgeTarget; commitMessage?: string; confirmGlobal?: boolean },
   ): Promise<KnowledgeFileWriteResult> {
+    return withGitRepoLock(this.rootDir, () => this.writeKnowledgeFileUnlocked(rawPath, content, opts));
+  }
+
+  private async writeKnowledgeFileUnlocked(
+    rawPath: string,
+    content: string,
+    opts?: { target?: BotKnowledgeTarget; commitMessage?: string; confirmGlobal?: boolean },
+  ): Promise<KnowledgeFileWriteResult> {
     if (rawPath.trim().replaceAll("\\", "/").replace(/^\/+/, "").startsWith("external/")) {
       throw new KnowledgeGuardError(
         "EXTERNAL_SKILL_READ_ONLY",
@@ -2673,7 +2708,7 @@ export class KnowledgeRegistry {
     writeFileSync(resolved.absPath, normalizedContent, "utf-8");
 
     if (!this.hasManagedGitDir()) {
-      await this.init();
+      await this.initUnlocked();
     }
 
     await this.runKnowledgeGit(["add", "--", resolved.relPath]);
@@ -2696,6 +2731,13 @@ export class KnowledgeRegistry {
   }
 
   public async deleteKnowledgeFile(
+    rawPath: string,
+    opts?: { target?: BotKnowledgeTarget; confirmGlobal?: boolean },
+  ): Promise<{ path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, () => this.deleteKnowledgeFileUnlocked(rawPath, opts));
+  }
+
+  private async deleteKnowledgeFileUnlocked(
     rawPath: string,
     opts?: { target?: BotKnowledgeTarget; confirmGlobal?: boolean },
   ): Promise<{ path: string; commitOid: string; deleted: true }> {
@@ -2889,6 +2931,18 @@ export class KnowledgeRegistry {
     commitOid: string;
     changed: boolean;
   }> {
+    return withGitRepoLock(this.rootDir, () => this.upsertPromptTemplateUnlocked(input, opts));
+  }
+
+  private async upsertPromptTemplateUnlocked(
+    input: PromptTemplateUpsertInput,
+    opts?: { target?: BotKnowledgeTarget },
+  ): Promise<{
+    template: PromptTemplate;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
     const safeSlug = assertValidTemplateSlug(input.name);
     const scope: PromptTemplateScope = input.scope === "bot" ? "bot" : "global";
 
@@ -2931,7 +2985,7 @@ export class KnowledgeRegistry {
     writeFileSync(absPath, markdown, "utf-8");
 
     if (!this.hasManagedGitDir()) {
-      await this.init();
+      await this.initUnlocked();
     }
 
     await this.runKnowledgeGit(["add", "--", relPath]);
@@ -2958,6 +3012,13 @@ export class KnowledgeRegistry {
    * Deletes a custom Git-backed prompt template. Refuses deleting pure built-in templates.
    */
   public async deletePromptTemplate(
+    slug: string,
+    opts?: { scope?: PromptTemplateScope; target?: BotKnowledgeTarget },
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, () => this.deletePromptTemplateUnlocked(slug, opts));
+  }
+
+  private async deletePromptTemplateUnlocked(
     slug: string,
     opts?: { scope?: PromptTemplateScope; target?: BotKnowledgeTarget },
   ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {

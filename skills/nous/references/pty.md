@@ -18,6 +18,11 @@ nous pty write --node <nodeId> --name dev-server --text "rs" --json
 
 # Terminate a background terminal cleanly
 nous pty kill --node <nodeId> --name dev-server --json
+
+# Inspect and respond to herdr-core terminal attention items (waiting input / approval / errored)
+nous pty attention [--node <nodeId>] [--status open|replied|dismissed|resolved|all] [--limit 100] --json
+nous pty attention-reply <id> --text "y" [--no-newline] --json
+nous pty attention-dismiss <id> --json
 ```
 
 ## Notes

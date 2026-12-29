@@ -1,4 +1,5 @@
 export * from "./secret-guard.js";
+export * from "./git-repo-lock.js";
 export * from "./invariants.js";
 export * from "./skills-loader.js";
 export * from "./search.js";

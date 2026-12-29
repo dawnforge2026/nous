@@ -192,6 +192,7 @@ import {
   isLoopbackBindHost,
   isWildcardBindHost,
   MAX_ARTIFACT_UPLOAD_BYTES,
+  parseSafeRequestHost,
 } from "./utils/http-helpers.js";
 import { hasGitPathSegment, isUnderRemoteRoot, normalizeRemotePath } from "./utils/path-git.js";
 import {
@@ -361,6 +362,7 @@ export class HubServer {
   private readonly requestedPort: number;
   private channelRoutes: ChannelRouteRule[];
   private readonly channelDefaultBots: Map<string, string>;
+  private runtimeDefaultBotId?: string;
   private readonly defaultUseSandbox: boolean;
   private readonly allowInsecureDesktopCuaTransport: boolean;
   private readonly staleInflightTurnTtlMs: number;
@@ -656,13 +658,17 @@ export class HubServer {
       this.hooks,
     );
 
+    this.runtimeDefaultBotId = opts.defaultBotId?.trim() || undefined;
     this.channels = new ChannelGateway(
       createChannelGatewayHost({
         getCtx: () => this.ctx,
         getChannelRoutes: () => this.channelRoutes,
         channelDefaultBots: this.channelDefaultBots,
       }),
-      { nonOwnerMode: opts.nonOwnerMode ?? "ignore" },
+      {
+        nonOwnerMode: opts.nonOwnerMode ?? "ignore",
+        defaultBotId: this.runtimeDefaultBotId ?? null,
+      },
     );
 
     this.cron = new HubCronScheduler(
@@ -732,6 +738,9 @@ export class HubServer {
           this.browserStream.handleStreamClosed(nodeId, params),
         closeBrowserViewersForNode: (nodeId, reason) =>
           this.browserStream.closeBrowserViewersForNode(nodeId, reason),
+        onNodeDisconnected: (nodeId, reason) => {
+          this.ptyProxy.closeForNode(nodeId, reason);
+        },
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
         wakeAffectedBatchParents: (affected) => services.delegation.wakeAffectedBatchParents(affected),
@@ -834,6 +843,7 @@ export class HubServer {
     this.ptyProxy = new PtyWsProxy(this.nodeBridge);
 
     // Shared HubContext passed to services, routes, and MCP registrars
+    const self = this;
     this.ctx = {
       coreDb: this.coreDb,
       eventBus: this.eventBus,
@@ -866,7 +876,13 @@ export class HubServer {
       cloudPortAllowed: this.cloudPortAllowed,
       profileLogsDir,
       hubVersion,
-      defaultBotId: opts.defaultBotId,
+      get defaultBotId() {
+        return self.runtimeDefaultBotId;
+      },
+      setDefaultBotId: (botId) => {
+        this.runtimeDefaultBotId = botId && botId.trim().length > 0 ? botId.trim() : undefined;
+        this.channels.setDefaultBotId(this.runtimeDefaultBotId ?? null);
+      },
       defaultCwd: opts.defaultCwd,
       defaultUseSandbox: this.defaultUseSandbox,
       hasContinuityBriefGenerator: typeof opts.generateContinuityBrief === "function",
@@ -889,7 +905,8 @@ export class HubServer {
         return `http://${dialHost}:${this.boundPort}`;
       },
       resolveRequestBaseUrl: (headers) => this.resolveRequestBaseUrl(headers),
-      isOriginAllowed: (origin, requestHost) => this.isOriginAllowed(origin, requestHost),
+      isOriginAllowed: (origin, requestHost, requestScheme) =>
+        this.isOriginAllowed(origin, requestHost, requestScheme),
       isControlRequestAuthorized: (headers, queryToken) =>
         this.isControlRequestAuthorized(headers, queryToken),
       resolveControlAuth: (headers, queryToken) =>
@@ -1009,6 +1026,13 @@ export class HubServer {
       jitter: opts.cliQuotaJitter,
       initialPolicy: opts.providerQuotaPolicy,
       backgroundRefreshIntervalMs: opts.quotaBackgroundRefreshIntervalMs,
+      allowedTokenDirs: opts.customQuotaAllowedTokenDirs,
+      hubInternalPaths: [
+        ...(opts.dbPath && opts.dbPath !== ":memory:" ? [resolve(opts.dbPath)] : []),
+        resolve(resolvedArtifactDir),
+        resolve(resolvedKnowledgeDir),
+        ...(opts.keysDir ? [resolve(opts.keysDir)] : []),
+      ],
     });
     services.nativeCapabilities = new HubNativeCapabilitiesService(this.ctx);
     services.recipeRunner = new RecipeRunnerService(this.ctx);
@@ -1140,10 +1164,12 @@ export class HubServer {
       return this.configuredPublicBaseUrl;
     }
     if (isWildcardBindHost(this.host) && headers?.host?.trim()) {
-      const rawHost = headers.host.trim();
-      const rawProto = headers.xForwardedProto?.split(",")[0]?.trim().toLowerCase();
-      const proto = rawProto === "https" ? "https" : "http";
-      return `${proto}://${rawHost}`;
+      const safeHost = parseSafeRequestHost(headers.host);
+      if (safeHost) {
+        const rawProto = headers.xForwardedProto?.split(",")[0]?.trim().toLowerCase();
+        const proto = rawProto === "https" ? "https" : "http";
+        return `${proto}://${safeHost}`;
+      }
     }
     return this.baseUrl;
   }
@@ -1194,7 +1220,11 @@ export class HubServer {
     this.channelRoutes.push(rule);
   }
 
-  public isOriginAllowed(origin: string, requestHost?: string): boolean {
+  public isOriginAllowed(
+    origin: string,
+    requestHost?: string,
+    requestScheme?: "http:" | "https:",
+  ): boolean {
     const norm = origin.trim().replace(/\/$/, "").toLowerCase();
     if (!norm) return false;
     if (this.extraAllowedOrigins.has(norm)) return true;
@@ -1202,8 +1232,12 @@ export class HubServer {
     if (requestHost?.trim()) {
       try {
         const parsed = new URL(norm);
+        const schemeOk = requestScheme
+          ? parsed.protocol === requestScheme
+          : parsed.protocol === "http:" || parsed.protocol === "https:";
         if (
           (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          schemeOk &&
           parsed.host.toLowerCase() === requestHost.trim().toLowerCase()
         ) {
           return true;
@@ -1223,10 +1257,11 @@ export class HubServer {
       "https://nous-app.localhost",
     ]);
     if (port > 0) {
-      defaults.add(`http://127.0.0.1:${port}`);
-      defaults.add(`http://localhost:${port}`);
+      const loopbackScheme = requestScheme ?? "http:";
+      defaults.add(`${loopbackScheme}//127.0.0.1:${port}`);
+      defaults.add(`${loopbackScheme}//localhost:${port}`);
       if (!isWildcardBindHost(this.host)) {
-        defaults.add(`http://${this.host.toLowerCase()}:${port}`);
+        defaults.add(`${loopbackScheme}//${this.host.toLowerCase()}:${port}`);
       }
     }
     return defaults.has(norm);
@@ -1374,7 +1409,8 @@ export class HubServer {
     attachWsUpgradeRouter(this.server, this.wss, {
       nodeWss: this.nodeWss,
       getBoundPort: () => this.boundPort,
-      isOriginAllowed: (origin, reqHost) => this.isOriginAllowed(origin, reqHost),
+      isOriginAllowed: (origin, reqHost, reqScheme) =>
+        this.isOriginAllowed(origin, reqHost, reqScheme),
       isControlRequestAuthorized: (headers, queryToken) =>
         this.isControlRequestAuthorized(headers, queryToken),
       resolveControlAuth: (headers, queryToken) =>

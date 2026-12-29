@@ -243,16 +243,19 @@ export function SubagentDetailDrawer({
     };
   }, [canFetchRemote, onlyErrors, loadRemoteEvents]);
 
-  // Escape key closes drawer
+  // Escape key closes drawer (capture phase + stopPropagation so underlying RightInspector stays open)
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [onClose]);
 
   const effectiveLane = useMemo(
@@ -521,6 +524,7 @@ export function SubagentDetailDrawer({
         className="nous-subagent-drawer"
         data-testid="subagent-detail-drawer"
         data-subagent-id={effectiveLane.subagentId}
+        data-state="open"
         role="dialog"
         aria-modal="true"
         aria-label={`子代理详情：${cleanRole}`}

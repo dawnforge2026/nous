@@ -95,7 +95,11 @@ const SECRET_PATTERNS: SecretPattern[] = [
   },
   {
     label: "Nous API token",
-    regex: /\bnous_(?:enroll_|dev_)?[a-f0-9]{16,}\b/i,
+    regex: /\bnous_(?:enroll_|dev_|hk_)?[a-f0-9]{16,}\b/i,
+  },
+  {
+    label: "External callback token",
+    regex: /\bextcb_[a-f0-9]{16,}\b/i,
   },
   {
     label: "API key (sk-)",
@@ -163,7 +167,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
   {
     label: "Explicit secret assignment",
     regex:
-      /(?<!\b(?:const|let|var)\s+)\b((?:[A-Z0-9_]*_)?(?:app_secret|bot_token|api[_-]?key|auth_token|access_token|refresh_token|private_key|client_secret|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()([A-Za-z0-9_\-.+/@!$%^&*:=]{8,})(["']?)/i,
+      /(?<!\b(?:const|let|var)\s+)\b((?:[A-Z0-9_]*_)?(?:app_secret|bot_token|api[_-]?key|auth_token|access_token|refresh_token|private_key|client_secret|(?:callback|access|auth|api|bearer|webhook|refresh|bot)token|(?:signing|webhook|client|app|api)secret|(?:api|private|signing)key|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(?!\[REDACTED(?:_[A-Z0-9]+)?\])(?![^\s"'`]*\.\.\.)(?!<)(?!\$\{)(?!\$[A-Z_])(?![A-Za-z_][A-Za-z0-9_.]*\()([A-Za-z0-9_\-.+/@!$%^&*:=]{8,})(["']?)/i,
     replacement: "$1[REDACTED_SECRET]$3",
   },
 ];
@@ -276,6 +280,9 @@ function redactSensitiveHeaderValue(key: string, val: string): string {
   return "[REDACTED_SECRET]";
 }
 
+const SENSITIVE_OBJECT_KEY_RE =
+  /^(?:(?:callback|access|auth|api|bearer|webhook|refresh|bot)token|(?:signing|webhook|client|app|api)secret|(?:api|private|signing)key|(?:[a-z0-9_]*_)?(?:app_secret|bot_token|api_?key|auth_token|access_token|refresh_token|private_key|client_secret|signing_secret|callback_token|webhook_token|password|passwd))$/i;
+
 function redactUnknownInner(
   value: unknown,
   depth: number,
@@ -318,6 +325,10 @@ function redactUnknownInner(
           out[k] = v.map((item) => redactSensitiveHeaderValue(k, item));
           continue;
         }
+      }
+      if (SENSITIVE_OBJECT_KEY_RE.test(k) && typeof v === "string" && !isPlaceholderOrRedacted(v)) {
+        out[k] = "[REDACTED_SECRET]";
+        continue;
       }
       out[k] = redactUnknownInner(v, depth + 1, maxDepth, ancestors);
     }

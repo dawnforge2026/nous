@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
-import { parseDelayDurationSeconds, printOut, type CliContext } from "../cli-helpers.js";
-import { normalizeRemotePathInput } from "../profiles.js";
+import {
+  parseBoundedIntOption,
+  parseDelayDurationSeconds,
+  printOut,
+  type CliContext,
+} from "../cli-helpers.js";
+import { normalizeRemotePathInput } from "../profile-lite.js";
 
 export function registerCronOpsCommands(ctx: CliContext): void {
   const { program, hubApi } = ctx;
@@ -119,7 +124,9 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       const qs = new URLSearchParams();
       qs.set("expr", String(opts.expr));
       if (opts.timezone) qs.set("timezone", String(opts.timezone));
-      if (opts.count) qs.set("count", String(opts.count));
+      if (opts.count !== undefined) {
+        qs.set("count", String(parseBoundedIntOption(opts.count, "--count", 1, 20)));
+      }
       printOut(await hubApi(`/api/v1/cron/preview?${qs.toString()}`), g.json);
     });
   cronCmd
@@ -129,7 +136,9 @@ export function registerCronOpsCommands(ctx: CliContext): void {
     .action(async (id: string, opts) => {
       const g = program.opts<{ hub: string; json: boolean }>();
       const qs = new URLSearchParams();
-      if (opts.limit) qs.set("limit", String(opts.limit));
+      if (opts.limit !== undefined) {
+        qs.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 100)));
+      }
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       printOut(await hubApi(`/api/v1/cron/${encodeURIComponent(id)}/runs${suffix}`), g.json);
     });
@@ -300,9 +309,7 @@ export function registerCronOpsCommands(ctx: CliContext): void {
         payload.enabled = true;
       }
       if (opts.timeoutMs !== undefined) {
-        const parsedMs = Number.parseInt(String(opts.timeoutMs), 10);
-        if (!Number.isFinite(parsedMs)) throw new Error("--timeout-ms must be an integer");
-        payload.timeoutMs = parsedMs;
+        payload.timeoutMs = parseBoundedIntOption(opts.timeoutMs, "--timeout-ms", 1_000, 60_000);
       }
 
       if (payload.kind === "http_json") {
@@ -451,7 +458,9 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       printOut(
         await hubApi("/api/v1/observatory/compact", {
           method: "POST",
-          body: JSON.stringify({ olderThanDays: Number(opts.days) }),
+          body: JSON.stringify({
+            olderThanDays: parseBoundedIntOption(opts.days, "--days", 0, 36_500),
+          }),
         }),
         g.json,
       );
@@ -473,7 +482,9 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       const parentOpts = obsCmd.opts<{ bot?: string }>();
       const botId = opts.bot ?? parentOpts.bot;
       const windowHours =
-        opts.windowHours !== undefined ? Number(opts.windowHours) : undefined;
+        opts.windowHours !== undefined
+          ? parseBoundedIntOption(opts.windowHours, "--window-hours", 1, 8760)
+          : undefined;
 
       let scanReceipt: Record<string, unknown> | undefined;
       if (opts.scan) {
@@ -509,7 +520,9 @@ export function registerCronOpsCommands(ctx: CliContext): void {
       if (windowHours !== undefined && Number.isFinite(windowHours)) {
         qs.set("windowHours", String(windowHours));
       }
-      if (opts.limit !== undefined) qs.set("limit", String(Number(opts.limit)));
+      if (opts.limit !== undefined) {
+        qs.set("limit", String(parseBoundedIntOption(opts.limit, "--limit", 1, 500)));
+      }
       const suffix = qs.toString() ? `?${qs.toString()}` : "";
       const listRes = (await hubApi(`/api/v1/observatory/anomalies${suffix}`)) as Record<
         string,

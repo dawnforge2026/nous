@@ -482,15 +482,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                 return (
                   <div
                     key={ws.id}
-                    role="button"
-                    tabIndex={0}
                     onClick={() => onOpenWorkstream(ws.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        onOpenWorkstream(ws.id);
-                      }
-                    }}
                     style={{
                       border: `1px solid ${metrics.pendingApprovalCount > 0 ? "var(--status-warn)" : "var(--border-hairline)"}`,
                       borderRadius: "var(--radius-md, 10px)",
@@ -507,7 +499,28 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                   >
                     {/* Title + Status/Phase + Pending Approval */}
                     <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenWorkstream(ws.id);
+                        }}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          margin: 0,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          minWidth: 0,
+                          flex: 1,
+                          cursor: "pointer",
+                          textAlign: "left",
+                          color: "inherit",
+                          fontFamily: "inherit",
+                        }}
+                      >
                         {isArchived ? (
                           <Archive size={14} color="var(--text-muted)" style={{ flexShrink: 0 }} />
                         ) : (
@@ -526,7 +539,7 @@ export const WorkstreamListView = memo(function WorkstreamListView({
                         >
                           {ws.title}
                         </strong>
-                      </div>
+                      </button>
                       <span
                         className={`ui-badge ${isArchived ? "" : workstreamPhaseBadgeClass(phase)}`}
                         style={{ flexShrink: 0 }}

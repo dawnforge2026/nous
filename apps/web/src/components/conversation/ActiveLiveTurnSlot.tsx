@@ -1,0 +1,491 @@
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
+import { formatDurationHuman, type ConversationTurn } from "../../lib/chat-stream.js";
+import type { ActiveLinkContext } from "../../lib/link-policy.js";
+import { useSessionLiveStream } from "../../lib/live-stream-store.js";
+import {
+  formatGenerationRate,
+  type LiveStreamRateSnapshot,
+} from "../../lib/stream-rate.js";
+import { MarkdownRenderer } from "../MarkdownRenderer.js";
+import { ThinkingBlock } from "./ToolTimelineGroup.js";
+import {
+  mergeLiveThinkingSnapshot,
+  resolveRetainedLiveBuffers,
+  type RetainedLiveSnapshot,
+} from "./useConversationStream.js";
+
+/**
+ * Isolated 250ms live running stopwatch hook scoped strictly to the streaming turn leaf.
+ * Keeps `ConversationStage`, `ConversationHeader`, `ConversationComposer`, and historical turns
+ * completely immune to 4Hz timer ticks.
+ */
+export function useLiveStopwatch(
+  isRunning: boolean,
+  anchoredTurnStartMs: number | null,
+  explicitElapsedMs?: number,
+): number {
+  const hasExplicit = typeof explicitElapsedMs === "number" && explicitElapsedMs > 0;
+  const [elapsedMs, setElapsedMs] = useState<number>(() => {
+    if (hasExplicit) return explicitElapsedMs!;
+    if (!isRunning || anchoredTurnStartMs === null) return 0;
+    return Math.max(0, Date.now() - anchoredTurnStartMs);
+  });
+
+  useEffect(() => {
+    if (hasExplicit) {
+      setElapsedMs(explicitElapsedMs!);
+      return;
+    }
+    if (!isRunning || anchoredTurnStartMs === null) {
+      setElapsedMs(0);
+      return;
+    }
+    setElapsedMs(Math.max(0, Date.now() - anchoredTurnStartMs));
+    const timer = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - anchoredTurnStartMs));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [hasExplicit, explicitElapsedMs, isRunning, anchoredTurnStartMs]);
+
+  return hasExplicit ? explicitElapsedMs! : elapsedMs;
+}
+
+export interface ActiveLiveLeafParams {
+  sessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  lastTurn: ConversationTurn | null;
+  hasOptimisticMsg: boolean;
+  replayedLiveThinking?: string;
+  liveTextOverride?: string;
+  liveThinkingOverride?: string;
+  liveStreamRateOverride?: LiveStreamRateSnapshot | null;
+  onLiveStreamFrame?: () => void;
+}
+
+/**
+ * Leaf-scoped subscription to 60fps `liveText` / `liveThinking` / `liveStreamRate` deltas,
+ * preserving anti-white-flash retained buffers across transient WS-clear / durable-hydration handoffs.
+ */
+export function useActiveLiveLeaf({
+  sessionId,
+  useLiveStore,
+  isRunning,
+  lastTurn,
+  hasOptimisticMsg,
+  replayedLiveThinking = "",
+  liveTextOverride,
+  liveThinkingOverride,
+  liveStreamRateOverride,
+  onLiveStreamFrame,
+}: ActiveLiveLeafParams): {
+  effectiveLiveText: string;
+  effectiveLiveThinking: string;
+  effectiveLiveStreamRate: LiveStreamRateSnapshot | null;
+} {
+  const storeLive = useSessionLiveStream(useLiveStore ? sessionId : null);
+  const liveText = useLiveStore ? storeLive.liveText : (liveTextOverride ?? "");
+  const liveThinking = useLiveStore ? storeLive.liveThinking : (liveThinkingOverride ?? "");
+  const liveStreamRate = useLiveStore
+    ? storeLive.liveStreamRate
+    : (liveStreamRateOverride ?? null);
+
+  const isLastTurnSettled = Boolean(
+    lastTurn && (lastTurn.assistantFinal || lastTurn.error || lastTurn.cancelled),
+  );
+  const currentLastTurnIdx = lastTurn ? lastTurn.turnIndex : null;
+
+  const rawLiveThinking = useMemo(
+    () => (isRunning ? mergeLiveThinkingSnapshot(replayedLiveThinking, liveThinking) : liveThinking),
+    [isRunning, replayedLiveThinking, liveThinking],
+  );
+
+  const retainedRef = useRef<RetainedLiveSnapshot | null>(null);
+  const [retainedState, setRetainedState] = useState<RetainedLiveSnapshot | null>(null);
+
+  const prevRetained = retainedRef.current;
+  const prevMatchesTurn = Boolean(
+    prevRetained &&
+      prevRetained.sessionId === sessionId &&
+      !hasOptimisticMsg &&
+      !isLastTurnSettled &&
+      !(
+        prevRetained.turnIndex !== null &&
+        currentLastTurnIdx !== null &&
+        currentLastTurnIdx !== prevRetained.turnIndex
+      ),
+  );
+  if (!prevMatchesTurn && prevRetained !== null) {
+    retainedRef.current = null;
+  }
+  if (!isLastTurnSettled && !hasOptimisticMsg && (liveText || rawLiveThinking)) {
+    const base = retainedRef.current;
+    const sameBase = Boolean(base && base.sessionId === sessionId);
+    retainedRef.current = {
+      sessionId,
+      turnIndex: currentLastTurnIdx,
+      text: liveText || (sameBase ? base!.text : ""),
+      thinking: rawLiveThinking || (sameBase ? base!.thinking : ""),
+    };
+  }
+
+  const effectiveRetainedSnapshot = retainedRef.current ?? retainedState;
+  const {
+    effectiveLiveText,
+    effectiveLiveThinking,
+    shouldClearRetained,
+  } = useMemo(
+    () =>
+      resolveRetainedLiveBuffers({
+        activeStreamSessionId: sessionId,
+        lastTurn,
+        hasOptimisticMsg,
+        liveText,
+        liveThinking: rawLiveThinking,
+        retained: effectiveRetainedSnapshot,
+      }),
+    [sessionId, lastTurn, hasOptimisticMsg, liveText, rawLiveThinking, effectiveRetainedSnapshot],
+  );
+
+  useEffect(() => {
+    const snap = retainedRef.current;
+    if (snap && !isLastTurnSettled && !hasOptimisticMsg) {
+      setRetainedState((prev) => {
+        if (
+          prev &&
+          prev.sessionId === snap.sessionId &&
+          prev.turnIndex === snap.turnIndex &&
+          prev.text === snap.text &&
+          prev.thinking === snap.thinking
+        ) {
+          return prev;
+        }
+        return snap;
+      });
+      return;
+    }
+    if (shouldClearRetained && retainedState !== null) {
+      retainedRef.current = null;
+      setRetainedState(null);
+    }
+  }, [
+    sessionId,
+    isLastTurnSettled,
+    currentLastTurnIdx,
+    liveText,
+    rawLiveThinking,
+    hasOptimisticMsg,
+    shouldClearRetained,
+    retainedState,
+  ]);
+
+  useEffect(() => {
+    if (!retainedState || isRunning || liveText || rawLiveThinking) return;
+    const timer = window.setTimeout(() => {
+      retainedRef.current = null;
+      setRetainedState(null);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
+  }, [retainedState, isRunning, liveText, rawLiveThinking]);
+
+  // Keep bottom-pinned scroll container following new streaming lines without re-rendering parents
+  useEffect(() => {
+    if (!onLiveStreamFrame) return;
+    if (effectiveLiveText || effectiveLiveThinking) {
+      onLiveStreamFrame();
+    }
+  }, [effectiveLiveText, effectiveLiveThinking, onLiveStreamFrame]);
+
+  return {
+    effectiveLiveText,
+    effectiveLiveThinking,
+    effectiveLiveStreamRate: liveStreamRate,
+  };
+}
+
+export interface ActiveLiveStopwatchProps {
+  sessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  anchoredTurnStartMs: number | null;
+  explicitElapsedMs?: number;
+  liveStreamRateOverride?: LiveStreamRateSnapshot | null;
+}
+
+export const ActiveLiveStopwatch = memo(function ActiveLiveStopwatch({
+  sessionId,
+  useLiveStore,
+  isRunning,
+  anchoredTurnStartMs,
+  explicitElapsedMs,
+  liveStreamRateOverride = null,
+}: ActiveLiveStopwatchProps) {
+  const storeLive = useSessionLiveStream(useLiveStore ? sessionId : null);
+  const liveStreamRate = useLiveStore ? storeLive.liveStreamRate : liveStreamRateOverride;
+  const elapsedMs = useLiveStopwatch(isRunning, anchoredTurnStartMs, explicitElapsedMs);
+
+  return (
+    <span
+      data-testid="single-live-stopwatch"
+      className="mono"
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 5,
+        fontSize: 11,
+        color: "var(--accent-primary)",
+        fontVariantNumeric: "tabular-nums",
+      }}
+    >
+      <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
+      <span>{elapsedMs > 0 ? formatDurationHuman(elapsedMs) : "执行中…"}</span>
+      {liveStreamRate?.active &&
+        typeof liveStreamRate.tokensPerSec === "number" &&
+        liveStreamRate.tokensPerSec > 0 && (
+          <span
+            data-testid="live-stream-rate"
+            style={{
+              color: "var(--text-muted)",
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            · {formatGenerationRate(liveStreamRate.tokensPerSec, { approximate: true })}
+          </span>
+        )}
+    </span>
+  );
+});
+
+export interface ActiveLiveThinkingSlotProps {
+  sessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  turn: ConversationTurn;
+  replayedLiveThinking?: string;
+  liveThinkingOverride?: string;
+  onLiveStreamFrame?: () => void;
+}
+
+export const ActiveLiveThinkingSlot = memo(function ActiveLiveThinkingSlot({
+  sessionId,
+  useLiveStore,
+  isRunning,
+  turn,
+  replayedLiveThinking = "",
+  liveThinkingOverride,
+  onLiveStreamFrame,
+}: ActiveLiveThinkingSlotProps) {
+  const { effectiveLiveThinking } = useActiveLiveLeaf({
+    sessionId,
+    useLiveStore,
+    isRunning,
+    lastTurn: turn,
+    hasOptimisticMsg: false,
+    replayedLiveThinking,
+    liveThinkingOverride,
+    onLiveStreamFrame,
+  });
+
+  const isThinkingLive = Boolean(effectiveLiveThinking);
+  const activeThinkingText = isThinkingLive ? effectiveLiveThinking : (turn.thinkingText ?? "");
+  if (!activeThinkingText) return null;
+
+  return (
+    <ThinkingBlock
+      key="turn-thinking"
+      text={activeThinkingText}
+      durationMs={turn.thinkingDurationMs}
+      live={isThinkingLive}
+    />
+  );
+});
+
+export interface ActiveLiveBodySlotProps {
+  sessionId: string;
+  segmentSessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  turn: ConversationTurn;
+  botName: string;
+  hasChronologicalBlocks: boolean;
+  theme: "light" | "dark";
+  onOpenFile: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
+  replayedLiveThinking?: string;
+  liveTextOverride?: string;
+  liveThinkingOverride?: string;
+  onLiveStreamFrame?: () => void;
+}
+
+export const ActiveLiveBodySlot = memo(function ActiveLiveBodySlot({
+  sessionId,
+  segmentSessionId,
+  useLiveStore,
+  isRunning,
+  turn,
+  botName,
+  hasChronologicalBlocks,
+  theme,
+  onOpenFile,
+  linkContext,
+  replayedLiveThinking = "",
+  liveTextOverride,
+  liveThinkingOverride,
+  onLiveStreamFrame,
+}: ActiveLiveBodySlotProps) {
+  const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({
+    sessionId,
+    useLiveStore,
+    isRunning,
+    lastTurn: turn,
+    hasOptimisticMsg: false,
+    replayedLiveThinking,
+    liveTextOverride,
+    liveThinkingOverride,
+    onLiveStreamFrame,
+  });
+
+  if (effectiveLiveText) {
+    return (
+      <div key="turn-assistant-body" className="nous-assistant-body">
+        <MarkdownRenderer
+          content={effectiveLiveText}
+          eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
+          streaming={true}
+          theme={theme}
+          onFileClick={onOpenFile}
+          linkContext={linkContext}
+        />
+      </div>
+    );
+  }
+
+  if (!effectiveLiveThinking && !hasChronologicalBlocks) {
+    return (
+      <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+        {botName} 正在处理任务…
+      </div>
+    );
+  }
+
+  return null;
+});
+
+export interface ActiveLiveTurnSlotProps {
+  sessionId: string;
+  useLiveStore: boolean;
+  isRunning: boolean;
+  hasOptimisticMsg: boolean;
+  botName: string;
+  theme: "light" | "dark";
+  anchoredTurnStartMs: number | null;
+  explicitElapsedMs?: number;
+  replayedLiveThinking?: string;
+  liveTextOverride?: string;
+  liveThinkingOverride?: string;
+  liveStreamRateOverride?: LiveStreamRateSnapshot | null;
+  onOpenFile: (filePath: string) => void;
+  linkContext?: ActiveLinkContext;
+  onLiveStreamFrame?: () => void;
+}
+
+/**
+ * Standalone leaf streaming shell mounted ONLY when the active live turn has not yet
+ * persisted into `turns`. Subscribes to `useSessionLiveStream` + 250ms stopwatch internally
+ * so 60fps streaming deltas reconcile only this leaf node.
+ */
+export const ActiveLiveTurnSlot = memo(function ActiveLiveTurnSlot({
+  sessionId,
+  useLiveStore,
+  isRunning,
+  hasOptimisticMsg,
+  botName,
+  theme,
+  anchoredTurnStartMs,
+  explicitElapsedMs,
+  replayedLiveThinking = "",
+  liveTextOverride,
+  liveThinkingOverride,
+  liveStreamRateOverride = null,
+  onOpenFile,
+  linkContext,
+  onLiveStreamFrame,
+}: ActiveLiveTurnSlotProps) {
+  const { effectiveLiveText, effectiveLiveThinking } = useActiveLiveLeaf({
+    sessionId,
+    useLiveStore,
+    isRunning,
+    lastTurn: null,
+    hasOptimisticMsg,
+    replayedLiveThinking,
+    liveTextOverride,
+    liveThinkingOverride,
+    liveStreamRateOverride,
+    onLiveStreamFrame,
+  });
+
+  return (
+    <div
+      data-testid="assistant-turn-shell"
+      data-streaming="true"
+      style={{ display: "flex", flexDirection: "column", gap: 9 }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 7,
+          fontSize: 12,
+          color: "var(--text-muted)",
+        }}
+      >
+        <span
+          style={{
+            width: 20,
+            height: 20,
+            borderRadius: 6,
+            background: "var(--accent-soft)",
+            color: "var(--accent-primary)",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            fontSize: 11,
+            fontWeight: 700,
+            flexShrink: 0,
+          }}
+        >
+          {botName.slice(0, 1).toUpperCase()}
+        </span>
+        <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>{botName}</span>
+        <ActiveLiveStopwatch
+          sessionId={sessionId}
+          useLiveStore={useLiveStore}
+          isRunning={isRunning}
+          anchoredTurnStartMs={anchoredTurnStartMs}
+          explicitElapsedMs={explicitElapsedMs}
+          liveStreamRateOverride={liveStreamRateOverride}
+        />
+      </div>
+      {effectiveLiveThinking && <ThinkingBlock text={effectiveLiveThinking} live={true} />}
+      {effectiveLiveText ? (
+        <div className="nous-assistant-body">
+          <MarkdownRenderer
+            content={effectiveLiveText}
+            eventId={`live_${sessionId}`}
+            streaming={true}
+            theme={theme}
+            onFileClick={onOpenFile}
+            linkContext={linkContext}
+          />
+        </div>
+      ) : (
+        !effectiveLiveThinking && (
+          <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
+            {botName} 正在处理任务…
+          </div>
+        )
+      )}
+    </div>
+  );
+});

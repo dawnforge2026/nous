@@ -1,5 +1,5 @@
 import * as lark from "@larksuiteoapi/node-sdk";
-import type { ArtifactBridge, ChannelAdapter } from "@nous/channel-sdk";
+import type { ArtifactBridge, ChannelAdapter, NonOwnerPolicyMode } from "@nous/channel-sdk";
 import type {
   ChannelCapabilities,
   InboundAttachment,
@@ -31,10 +31,14 @@ export interface FeishuRawCardActionEvent {
   actionValue: Record<string, unknown>;
 }
 
+export type FeishuCardActionOutcome = "accepted" | "blocked" | "duplicate" | "failed";
+
 export interface FeishuTransport {
   start(handlers: {
     onMessage: (evt: FeishuRawMessageEvent) => Promise<void>;
     onCardAction: (evt: FeishuRawCardActionEvent) => Promise<void>;
+    /** Optional structured callback handler returning outcome for Card 2.0 toast rendering. */
+    onCardActionWithOutcome?: (evt: FeishuRawCardActionEvent) => Promise<FeishuCardActionOutcome>;
   }): Promise<void>;
   stop(): Promise<void>;
   sendInteractiveCard(params: {
@@ -88,6 +92,20 @@ export interface FeishuChannelOptions {
    * Defaults to `600_000` (10 minutes).
    */
   patchStateTtlMs?: number;
+  /**
+   * Controls pre-auth attachment download behavior for non-owner senders.
+   * When `"ignore"` (default), remote media/files from non-owners are never downloaded or uploaded.
+   */
+  nonOwnerMode?: NonOwnerPolicyMode;
+  /**
+   * Optional pre-download authorization hook. When provided, overrides `nonOwnerMode` for deciding
+   * whether inbound attachments should be downloaded before dispatching the envelope.
+   */
+  shouldDownloadAttachment?: (ctx: {
+    senderId: string;
+    isOwner: boolean;
+    chatId: string;
+  }) => boolean;
 }
 
 export const FEISHU_CAPABILITIES: ChannelCapabilities = {
@@ -102,7 +120,12 @@ export const FEISHU_CAPABILITIES: ChannelCapabilities = {
 
 const MAX_MERGE_FORWARD_DEPTH = 4;
 const MAX_THREAD_REPLY_TARGETS = 5_000;
+const MAX_RECENT_MERGED_MESSAGE_IDS = 2_000;
 const CARD_ACTION_CALLBACK_BUDGET_MS = 1_500;
+const LARK_RATE_LIMIT_CODE = 99991400;
+const DEFAULT_LARK_RATE_LIMIT_RETRIES = 3;
+const DEFAULT_LARK_RATE_LIMIT_BASE_DELAY_MS = 500;
+const MAX_LARK_RATE_LIMIT_DELAY_MS = 30_000;
 export const MAX_POST_EMBEDDED_IMAGES = 10;
 export const MAX_INBOUND_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_INBOUND_FILE_BYTES = 50 * 1024 * 1024;
@@ -242,12 +265,104 @@ function isSilentNoReplyMarkdown(markdown: string): boolean {
   return trimmed === "NO_REPLY" || trimmed === "`NO_REPLY`";
 }
 
+function parseRetryAfterHeaderMs(rawHeader: unknown): number | null {
+  if (typeof rawHeader === "number" && Number.isFinite(rawHeader) && rawHeader >= 0) {
+    return Math.min(MAX_LARK_RATE_LIMIT_DELAY_MS, Math.ceil(rawHeader * 1000));
+  }
+  if (typeof rawHeader === "string") {
+    const trimmed = rawHeader.trim();
+    if (!trimmed) return null;
+    const asNumber = Number(trimmed);
+    if (Number.isFinite(asNumber) && asNumber >= 0) {
+      return Math.min(MAX_LARK_RATE_LIMIT_DELAY_MS, Math.ceil(asNumber * 1000));
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      return Math.min(MAX_LARK_RATE_LIMIT_DELAY_MS, Math.max(0, parsedDate - Date.now()));
+    }
+  }
+  return null;
+}
+
+function extractHeaderCaseInsensitive(
+  headers: unknown,
+  targetName: string,
+): unknown {
+  if (!headers || typeof headers !== "object") return undefined;
+  const lower = targetName.toLowerCase();
+  if ("get" in headers && typeof (headers as { get?: unknown }).get === "function") {
+    return (headers as { get: (k: string) => unknown }).get(lower);
+  }
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+function getLarkRateLimitDelayMs(
+  errOrRes: unknown,
+  attempt: number,
+  baseDelayMs: number,
+): number | null {
+  if (!errOrRes || typeof errOrRes !== "object") return null;
+  const rec = errOrRes as Record<string, unknown>;
+  const resp =
+    rec.response && typeof rec.response === "object"
+      ? (rec.response as Record<string, unknown>)
+      : undefined;
+  const respData =
+    resp?.data && typeof resp.data === "object"
+      ? (resp.data as Record<string, unknown>)
+      : undefined;
+
+  const isRateLimited =
+    rec.code === LARK_RATE_LIMIT_CODE ||
+    rec.status === 429 ||
+    resp?.status === 429 ||
+    respData?.code === LARK_RATE_LIMIT_CODE ||
+    (errOrRes instanceof Error && /\b429\b|99991400|rate.?limit/i.test(errOrRes.message));
+
+  if (!isRateLimited) return null;
+
+  const retryAfterRaw =
+    extractHeaderCaseInsensitive(resp?.headers, "retry-after") ??
+    extractHeaderCaseInsensitive(rec.headers, "retry-after") ??
+    rec.retryAfter;
+  const retryAfterMs = parseRetryAfterHeaderMs(retryAfterRaw);
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
+  }
+  return Math.min(MAX_LARK_RATE_LIMIT_DELAY_MS, baseDelayMs * 2 ** attempt);
+}
+
+function isFeishuCardActionOutcome(val: unknown): val is FeishuCardActionOutcome {
+  return val === "accepted" || val === "blocked" || val === "duplicate" || val === "failed";
+}
+
+function toastForCardActionOutcome(outcome: FeishuCardActionOutcome): {
+  type: "info" | "warning" | "error";
+  content: string;
+} {
+  switch (outcome) {
+    case "blocked":
+      return { type: "warning", content: "Unauthorized" };
+    case "duplicate":
+      return { type: "info", content: "Action already processed" };
+    case "failed":
+      return { type: "error", content: "Action failed" };
+    case "accepted":
+    default:
+      return { type: "info", content: "Action received" };
+  }
+}
+
 /**
  * Creates a production Feishu transport using official `@larksuiteoapi/node-sdk`:
  * - Outbound-only `WSClient` long connection (zero public IP / zero inbound webhook ports)
  * - Card 2.0 sending/patching (`reply_in_thread`, never passing `omt_...` to `im.message.reply`),
  *   outbound image upload (`im.image.create`), Card 2.0 callback `toast` ack, resource download,
- *   quoted/merge-forward message lookup, strict SDK `code !== 0` checking, and 2-minute message recall.
+ *   quoted/merge-forward message lookup, bounded 429/`99991400` retry with `Retry-After` backoff,
+ *   strict SDK `code !== 0` checking, and 2-minute message recall.
  */
 export function createLarkSdkTransport(opts: {
   appId: string;
@@ -256,6 +371,12 @@ export function createLarkSdkTransport(opts: {
   client?: LarkSdkClientLike;
   /** Optional WSClient factory (for testing registered event dispatcher handlers offline). */
   wsClientFactory?: () => LarkWsClientLike;
+  /** Maximum retries on HTTP 429 or Lark rate-limit code 99991400 (default 3). */
+  maxRateLimitRetries?: number;
+  /** Base exponential backoff delay (ms) when Retry-After header is absent (default 500ms). */
+  rateLimitBaseDelayMs?: number;
+  /** Optional custom sleep function for deterministic offline tests. */
+  sleepImpl?: (ms: number) => Promise<void>;
 }): FeishuTransport {
   const client: LarkSdkClientLike =
     opts.client ??
@@ -263,7 +384,37 @@ export function createLarkSdkTransport(opts: {
       appId: opts.appId,
       appSecret: opts.appSecret,
     }) as unknown as LarkSdkClientLike);
+  const maxRateLimitRetries = Math.max(0, Math.trunc(opts.maxRateLimitRetries ?? DEFAULT_LARK_RATE_LIMIT_RETRIES));
+  const rateLimitBaseDelayMs = Math.max(1, opts.rateLimitBaseDelayMs ?? DEFAULT_LARK_RATE_LIMIT_BASE_DELAY_MS);
+  const sleepImpl =
+    opts.sleepImpl ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        t.unref?.();
+      }));
   let wsClient: LarkWsClientLike | null = null;
+
+  const withRateLimitRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const res = await fn();
+        const delayMs = getLarkRateLimitDelayMs(res, attempt, rateLimitBaseDelayMs);
+        if (delayMs !== null && attempt < maxRateLimitRetries) {
+          await sleepImpl(delayMs);
+          continue;
+        }
+        return res;
+      } catch (err) {
+        const delayMs = getLarkRateLimitDelayMs(err, attempt, rateLimitBaseDelayMs);
+        if (delayMs !== null && attempt < maxRateLimitRetries) {
+          await sleepImpl(delayMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
 
   return {
     async start(handlers) {
@@ -288,22 +439,36 @@ export function createLarkSdkTransport(opts: {
           const operator = (data.operator ?? {}) as Record<string, unknown>;
           const action = (data.action ?? {}) as Record<string, unknown>;
           const context = (data.context ?? {}) as Record<string, unknown>;
+          const actionValue = (action.value ?? {}) as Record<string, unknown>;
+          const embeddedThreadKey =
+            typeof actionValue.threadKey === "string" && actionValue.threadKey.trim()
+              ? actionValue.threadKey.trim()
+              : undefined;
           const payload: FeishuRawCardActionEvent = {
             callbackId: String(data.token ?? `cb_${Date.now()}`),
             chatId: String(context.open_chat_id ?? ""),
             messageId: context.open_message_id ? String(context.open_message_id) : undefined,
+            threadId: context.open_thread_id
+              ? String(context.open_thread_id)
+              : embeddedThreadKey,
             operatorOpenId: String(operator.open_id ?? "unknown"),
-            actionValue: (action.value ?? {}) as Record<string, unknown>,
+            actionValue,
           };
 
-          // Feishu Card 2.0 requires a valid callback payload within 3s; bound await and always return a toast.
-          let failed = false;
+          // Feishu Card 2.0 requires a valid callback payload within 3s; bound await and always return an accurate toast.
+          let outcome: FeishuCardActionOutcome = "accepted";
           let budgetTimer: NodeJS.Timeout | undefined;
-          const actionPromise = Promise.resolve()
-            .then(() => handlers.onCardAction(payload))
-            .catch(() => {
-              failed = true;
-            });
+          const cardHandler = handlers.onCardActionWithOutcome ?? handlers.onCardAction;
+          const actionPromise = (async () => {
+            try {
+              const res = await cardHandler(payload);
+              if (isFeishuCardActionOutcome(res)) {
+                outcome = res;
+              }
+            } catch {
+              outcome = "failed";
+            }
+          })();
           try {
             await Promise.race([
               actionPromise,
@@ -317,9 +482,7 @@ export function createLarkSdkTransport(opts: {
           }
 
           return {
-            toast: failed
-              ? { type: "error", content: "Action failed" }
-              : { type: "info", content: "Action received" },
+            toast: toastForCardActionOutcome(outcome),
           };
         },
       });
@@ -342,36 +505,42 @@ export function createLarkSdkTransport(opts: {
     async sendInteractiveCard({ chatId, replyToMessageId, replyInThread, cardJson }) {
       const validReplyId = isFeishuLarkMessageId(replyToMessageId) ? replyToMessageId : undefined;
       if (validReplyId) {
-        const res = await client.im.message.reply({
-          path: { message_id: validReplyId },
-          data: {
-            msg_type: "interactive",
-            content: cardJson,
-            ...(replyInThread ? { reply_in_thread: true } : {}),
-          },
-        });
+        const res = await withRateLimitRetry(() =>
+          client.im.message.reply({
+            path: { message_id: validReplyId },
+            data: {
+              msg_type: "interactive",
+              content: cardJson,
+              ...(replyInThread ? { reply_in_thread: true } : {}),
+            },
+          }),
+        );
         assertLarkApiOk("im.message.reply", res);
         return { messageId: String(res.data?.message_id ?? `lark_${Date.now()}`) };
       }
-      const res = await client.im.message.create({
-        params: { receive_id_type: "chat_id" },
-        data: {
-          receive_id: chatId,
-          msg_type: "interactive",
-          content: cardJson,
-        },
-      });
+      const res = await withRateLimitRetry(() =>
+        client.im.message.create({
+          params: { receive_id_type: "chat_id" },
+          data: {
+            receive_id: chatId,
+            msg_type: "interactive",
+            content: cardJson,
+          },
+        }),
+      );
       assertLarkApiOk("im.message.create", res);
       return { messageId: String(res.data?.message_id ?? `lark_${Date.now()}`) };
     },
 
     async sendImageBuffer({ chatId, replyToMessageId, replyInThread, data }) {
-      const uploaded = await client.im.image.create({
-        data: {
-          image_type: "message",
-          image: data,
-        },
-      });
+      const uploaded = await withRateLimitRetry(() =>
+        client.im.image.create({
+          data: {
+            image_type: "message",
+            image: data,
+          },
+        }),
+      );
       assertLarkApiOk("im.image.create", uploaded);
       const imageKey =
         (typeof uploaded?.image_key === "string" && uploaded.image_key) ||
@@ -384,39 +553,47 @@ export function createLarkSdkTransport(opts: {
       const content = JSON.stringify({ image_key: imageKey });
       const validReplyId = isFeishuLarkMessageId(replyToMessageId) ? replyToMessageId : undefined;
       if (validReplyId) {
-        const res = await client.im.message.reply({
-          path: { message_id: validReplyId },
-          data: {
-            msg_type: "image",
-            content,
-            ...(replyInThread ? { reply_in_thread: true } : {}),
-          },
-        });
+        const res = await withRateLimitRetry(() =>
+          client.im.message.reply({
+            path: { message_id: validReplyId },
+            data: {
+              msg_type: "image",
+              content,
+              ...(replyInThread ? { reply_in_thread: true } : {}),
+            },
+          }),
+        );
         assertLarkApiOk("im.message.reply(image)", res);
         return { messageId: String(res.data?.message_id ?? `lark_img_${Date.now()}`) };
       }
-      const res = await client.im.message.create({
-        params: { receive_id_type: "chat_id" },
-        data: {
-          receive_id: chatId,
-          msg_type: "image",
-          content,
-        },
-      });
+      const res = await withRateLimitRetry(() =>
+        client.im.message.create({
+          params: { receive_id_type: "chat_id" },
+          data: {
+            receive_id: chatId,
+            msg_type: "image",
+            content,
+          },
+        }),
+      );
       assertLarkApiOk("im.message.create(image)", res);
       return { messageId: String(res.data?.message_id ?? `lark_img_${Date.now()}`) };
     },
 
     async patchInteractiveCard({ messageId, cardJson }) {
-      const res = await client.im.message.patch({
-        path: { message_id: messageId },
-        data: { content: cardJson },
-      });
+      const res = await withRateLimitRetry(() =>
+        client.im.message.patch({
+          path: { message_id: messageId },
+          data: { content: cardJson },
+        }),
+      );
       assertLarkApiOk("im.message.patch", res);
     },
 
     async deleteMessage(messageId) {
-      const res = await client.im.message.delete({ path: { message_id: messageId } });
+      const res = await withRateLimitRetry(() =>
+        client.im.message.delete({ path: { message_id: messageId } }),
+      );
       assertLarkApiOk("im.message.delete", res);
     },
 
@@ -425,10 +602,12 @@ export function createLarkSdkTransport(opts: {
         1,
         Math.trunc(maxBytes ?? (type === "image" ? MAX_INBOUND_IMAGE_BYTES : MAX_INBOUND_FILE_BYTES)),
       );
-      const res = await client.im.messageResource.get({
-        path: { message_id: messageId, file_key: fileKey },
-        params: { type },
-      });
+      const res = await withRateLimitRetry(() =>
+        client.im.messageResource.get({
+          path: { message_id: messageId, file_key: fileKey },
+          params: { type },
+        }),
+      );
       const stream = res.getReadableStream() as AsyncIterable<Buffer | Uint8Array> & {
         destroy?: () => void;
       };
@@ -453,9 +632,11 @@ export function createLarkSdkTransport(opts: {
     },
 
     async getMessageText(messageId) {
-      const res = await client.im.message.get({
-        path: { message_id: messageId },
-      });
+      const res = await withRateLimitRetry(() =>
+        client.im.message.get({
+          path: { message_id: messageId },
+        }),
+      );
       assertLarkApiOk("im.message.get", res);
       const items = (res.data?.items ?? []) as Array<Record<string, unknown>>;
       const first = items[0];
@@ -468,9 +649,11 @@ export function createLarkSdkTransport(opts: {
     },
 
     async listMergeForwardMessages(messageId) {
-      const res = await client.im.message.get({
-        path: { message_id: messageId },
-      });
+      const res = await withRateLimitRetry(() =>
+        client.im.message.get({
+          path: { message_id: messageId },
+        }),
+      );
       assertLarkApiOk("im.message.get(merge_forward)", res);
       const items = (res.data?.items ?? []) as Array<Record<string, unknown>>;
       // First item in Feishu's response is the container merge_forward message itself
@@ -496,6 +679,8 @@ export function createLarkSdkTransport(opts: {
 interface PendingMediaEntry {
   envelope: InboundEnvelope;
   timer: NodeJS.Timeout;
+  seenMessageIds: Set<string>;
+  sourceMessageIds: string[];
 }
 
 interface StreamingPatchState {
@@ -504,6 +689,7 @@ interface StreamingPatchState {
   timer: NodeJS.Timeout | null;
   cleanupTimer: NodeJS.Timeout | null;
   inFlight: Promise<void> | null;
+  version: number;
 }
 
 interface ThreadReplyTarget {
@@ -530,10 +716,17 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private readonly mediaDebounceMs: number;
   private readonly patchThrottleMs: number;
   private readonly patchStateTtlMs: number;
+  private readonly nonOwnerMode: NonOwnerPolicyMode;
+  private readonly shouldDownloadAttachment?: (ctx: {
+    senderId: string;
+    isOwner: boolean;
+    chatId: string;
+  }) => boolean;
   private readonly pendingMedia = new Map<string, PendingMediaEntry>();
+  private readonly recentMergedMessageIds = new Set<string>();
   private readonly streamingPatches = new Map<string, StreamingPatchState>();
   private readonly threadReplyTargets = new Map<string, ThreadReplyTarget>();
-  private onInbound?: (env: InboundEnvelope) => Promise<void>;
+  private onInbound?: (env: InboundEnvelope) => Promise<unknown>;
 
   constructor(opts: FeishuChannelOptions) {
     this.id = opts.id ?? "feishu";
@@ -542,6 +735,8 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     this.mediaDebounceMs = opts.mediaDebounceMs ?? (opts.transport ? 0 : 600);
     this.patchThrottleMs = opts.patchThrottleMs ?? 800;
     this.patchStateTtlMs = opts.patchStateTtlMs ?? 10 * 60_000;
+    this.nonOwnerMode = opts.nonOwnerMode ?? "ignore";
+    this.shouldDownloadAttachment = opts.shouldDownloadAttachment;
 
     if (opts.transport) {
       this.transport = opts.transport;
@@ -560,11 +755,14 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     return this.streamingPatches.size;
   }
 
-  public async start(onInbound: (env: InboundEnvelope) => Promise<void>): Promise<void> {
+  public async start(onInbound: (env: InboundEnvelope) => Promise<unknown>): Promise<void> {
     this.onInbound = onInbound;
     await this.transport.start({
       onMessage: (evt) => this.handleRawMessage(evt),
-      onCardAction: (evt) => this.handleRawCardAction(evt),
+      onCardAction: async (evt) => {
+        await this.handleRawCardAction(evt);
+      },
+      onCardActionWithOutcome: (evt) => this.handleRawCardAction(evt),
     });
   }
 
@@ -580,8 +778,26 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     this.pendingMedia.clear();
     for (const [, entry] of entries) {
       clearTimeout(entry.timer);
+      if (entry.sourceMessageIds.length > 1) {
+        this.rememberMergedMessageIds(entry.sourceMessageIds);
+      }
       if (this.onInbound) {
         await this.onInbound(entry.envelope);
+      }
+    }
+  }
+
+  private rememberMergedMessageIds(ids: readonly string[]): void {
+    for (const id of ids) {
+      if (!id) continue;
+      if (this.recentMergedMessageIds.has(id)) {
+        this.recentMergedMessageIds.delete(id);
+      }
+      this.recentMergedMessageIds.add(id);
+      while (this.recentMergedMessageIds.size > MAX_RECENT_MERGED_MESSAGE_IDS) {
+        const oldest = this.recentMergedMessageIds.values().next().value;
+        if (oldest === undefined) break;
+        this.recentMergedMessageIds.delete(oldest);
       }
     }
   }
@@ -672,22 +888,31 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         timer: null,
         cleanupTimer: null,
         inFlight: null,
+        version: 0,
       };
       this.streamingPatches.set(messageId, state);
     }
 
     if (isTerminal || this.patchThrottleMs <= 0) {
+      state.version += 1;
       if (state.timer) {
         clearTimeout(state.timer);
         state.timer = null;
       }
       state.pendingCardJson = null;
+      while (state.inFlight) {
+        await state.inFlight.catch(() => undefined);
+      }
+      if (this.streamingPatches.get(messageId) !== state) {
+        this.streamingPatches.set(messageId, state);
+      }
       await this.dispatchCardPatch(messageId, cardJson, state, isTerminal);
       return;
     }
 
     const elapsed = Date.now() - state.lastPatchAt;
-    if (elapsed >= this.patchThrottleMs && !state.timer) {
+    if (elapsed >= this.patchThrottleMs && !state.timer && !state.inFlight) {
+      state.version += 1;
       await this.dispatchCardPatch(messageId, cardJson, state, false);
       return;
     }
@@ -696,6 +921,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     state.pendingCardJson = cardJson;
     if (!state.timer) {
       const waitMs = Math.max(1, this.patchThrottleMs - elapsed);
+      const scheduledVersion = state.version;
       state.timer = setTimeout(() => {
         const st = this.streamingPatches.get(messageId);
         if (!st) return;
@@ -703,7 +929,13 @@ export class FeishuChannelAdapter implements ChannelAdapter {
         if (st.pendingCardJson !== null) {
           const latest = st.pendingCardJson;
           st.pendingCardJson = null;
-          void this.dispatchCardPatch(messageId, latest, st, false).catch(() => undefined);
+          void (async () => {
+            while (st.inFlight) {
+              await st.inFlight.catch(() => undefined);
+            }
+            if (st.version !== scheduledVersion) return;
+            await this.dispatchCardPatch(messageId, latest, st, false);
+          })().catch(() => undefined);
         }
       }, waitMs);
       state.timer.unref?.();
@@ -912,6 +1144,22 @@ export class FeishuChannelAdapter implements ChannelAdapter {
   private async handleRawMessage(evt: FeishuRawMessageEvent): Promise<void> {
     if (!this.onInbound) return;
 
+    const threadKey = evt.threadId ?? evt.rootId ?? evt.parentId;
+    const debounceKey = `${evt.chatId}::${evt.senderOpenId}::${threadKey ?? ""}`;
+    if (this.mediaDebounceMs > 0) {
+      if (this.recentMergedMessageIds.has(evt.messageId)) {
+        return;
+      }
+      if (this.pendingMedia.get(debounceKey)?.seenMessageIds.has(evt.messageId)) {
+        return;
+      }
+    }
+
+    const isOwner = this.ownerSet.has(evt.senderOpenId);
+    const allowMediaDownload = this.shouldDownloadAttachment
+      ? this.shouldDownloadAttachment({ senderId: evt.senderOpenId, isOwner, chatId: evt.chatId })
+      : isOwner || this.nonOwnerMode !== "ignore";
+
     let parsed: Record<string, unknown> = {};
     try {
       parsed = JSON.parse(evt.contentJson) as Record<string, unknown>;
@@ -926,7 +1174,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       text = String(parsed.text ?? "").trim();
     } else if (evt.messageType === "image" && typeof parsed.image_key === "string") {
       text = "[image]";
-      if (this.transport.downloadResource && this.artifactBridge) {
+      if (allowMediaDownload && this.transport.downloadResource && this.artifactBridge) {
         try {
           const resource = await this.transport.downloadResource({
             messageId: evt.messageId,
@@ -958,7 +1206,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     } else if (evt.messageType === "file" && typeof parsed.file_key === "string") {
       const filename = typeof parsed.file_name === "string" ? parsed.file_name : parsed.file_key;
       text = `[file: ${filename}]`;
-      if (this.transport.downloadResource && this.artifactBridge) {
+      if (allowMediaDownload && this.transport.downloadResource && this.artifactBridge) {
         try {
           const resource = await this.transport.downloadResource({
             messageId: evt.messageId,
@@ -990,7 +1238,12 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       }
     } else if (evt.messageType === "post") {
       const extracted = extractPostContent(parsed);
-      if (extracted.imageKeys.length > 0 && this.transport.downloadResource && this.artifactBridge) {
+      if (
+        allowMediaDownload &&
+        extracted.imageKeys.length > 0 &&
+        this.transport.downloadResource &&
+        this.artifactBridge
+      ) {
         for (const imageKey of extracted.imageKeys) {
           try {
             const resource = await this.transport.downloadResource({
@@ -1038,7 +1291,6 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       }
     }
 
-    const threadKey = evt.threadId ?? evt.rootId ?? evt.parentId;
     const replyTargetMessageId = evt.rootId ?? evt.parentId ?? evt.messageId;
     const replyInThread = Boolean(evt.threadId || evt.rootId);
     this.rememberThreadReplyTarget(
@@ -1061,7 +1313,7 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       sender: {
         id: evt.senderOpenId,
         name: evt.senderName ?? evt.senderOpenId,
-        isOwner: this.ownerSet.has(evt.senderOpenId),
+        isOwner,
       },
       text,
       attachments,
@@ -1071,18 +1323,37 @@ export class FeishuChannelAdapter implements ChannelAdapter {
 
     // Short-window image+text micro-debounce to prevent orphan image double-triggers
     if (this.mediaDebounceMs > 0) {
-      const debounceKey = `${evt.chatId}::${evt.senderOpenId}::${threadKey ?? ""}`;
       const existing = this.pendingMedia.get(debounceKey);
 
       if (evt.messageType === "image") {
         if (existing) {
+          if (existing.seenMessageIds.has(evt.messageId)) {
+            return;
+          }
           clearTimeout(existing.timer);
+          existing.seenMessageIds.add(evt.messageId);
+          existing.sourceMessageIds.push(evt.messageId);
           existing.envelope.attachments.push(...attachments);
-          existing.envelope.idempotencyKey = `${existing.envelope.idempotencyKey}+${evt.messageId}`;
+          existing.envelope.idempotencyKey = existing.sourceMessageIds.join("+");
+          existing.envelope.channelMeta = {
+            ...(existing.envelope.channelMeta ?? {}),
+            sourceMessageIds: [...existing.sourceMessageIds],
+          };
           existing.timer = this.scheduleMediaFlush(debounceKey);
         } else {
+          const seenMessageIds = new Set<string>([evt.messageId]);
+          const sourceMessageIds = [evt.messageId];
+          envelope.channelMeta = {
+            ...(envelope.channelMeta ?? {}),
+            sourceMessageIds: [...sourceMessageIds],
+          };
           const timer = this.scheduleMediaFlush(debounceKey);
-          this.pendingMedia.set(debounceKey, { envelope, timer });
+          this.pendingMedia.set(debounceKey, {
+            envelope,
+            timer,
+            seenMessageIds,
+            sourceMessageIds,
+          });
         }
         return;
       }
@@ -1090,8 +1361,17 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       if (existing && (evt.messageType === "text" || evt.messageType === "post")) {
         clearTimeout(existing.timer);
         this.pendingMedia.delete(debounceKey);
+        const mergedSourceIds = [...existing.sourceMessageIds];
+        if (!existing.seenMessageIds.has(evt.messageId)) {
+          mergedSourceIds.push(evt.messageId);
+        }
+        this.rememberMergedMessageIds(mergedSourceIds);
         envelope.attachments = [...existing.envelope.attachments, ...envelope.attachments];
-        envelope.idempotencyKey = `${existing.envelope.idempotencyKey}+${evt.messageId}`;
+        envelope.idempotencyKey = mergedSourceIds.join("+");
+        envelope.channelMeta = {
+          ...(envelope.channelMeta ?? {}),
+          sourceMessageIds: mergedSourceIds,
+        };
       }
     }
 
@@ -1103,6 +1383,9 @@ export class FeishuChannelAdapter implements ChannelAdapter {
       const pending = this.pendingMedia.get(debounceKey);
       if (!pending) return;
       this.pendingMedia.delete(debounceKey);
+      if (pending.sourceMessageIds.length > 1) {
+        this.rememberMergedMessageIds(pending.sourceMessageIds);
+      }
       if (this.onInbound) {
         void this.onInbound(pending.envelope).catch(() => undefined);
       }
@@ -1111,38 +1394,67 @@ export class FeishuChannelAdapter implements ChannelAdapter {
     return timer;
   }
 
-  private async handleRawCardAction(evt: FeishuRawCardActionEvent): Promise<void> {
-    if (!this.onInbound) return;
+  private async handleRawCardAction(evt: FeishuRawCardActionEvent): Promise<FeishuCardActionOutcome> {
+    if (!this.onInbound) return "failed";
+    const isOwner = this.ownerSet.has(evt.operatorOpenId);
     const actionId =
       typeof evt.actionValue.actionId === "string" ? evt.actionValue.actionId : "card_action";
-    if (evt.threadId && evt.messageId) {
-      this.rememberThreadReplyTarget(evt.chatId, evt.threadId, evt.messageId, true);
+    const embeddedThreadKey =
+      typeof evt.actionValue.threadKey === "string" && evt.actionValue.threadKey.trim()
+        ? evt.actionValue.threadKey.trim()
+        : undefined;
+    const resolvedThreadKey = evt.threadId ?? embeddedThreadKey ?? evt.messageId;
+
+    if (
+      resolvedThreadKey &&
+      evt.messageId &&
+      !this.threadReplyTargets.has(`${evt.chatId}::${resolvedThreadKey}`)
+    ) {
+      this.rememberThreadReplyTarget(evt.chatId, resolvedThreadKey, evt.messageId, true);
     }
 
     const cardChannelMeta =
-      evt.threadId && evt.messageId && !evt.messageId.startsWith("omt_")
+      resolvedThreadKey && evt.messageId && !evt.messageId.startsWith("omt_")
         ? { replyMessageId: evt.messageId, replyInThread: true }
         : undefined;
 
-    await this.onInbound({
-      channelId: this.id,
-      idempotencyKey: evt.callbackId,
-      conversationKey: evt.chatId,
-      threadKey: evt.threadId ?? evt.messageId,
-      sender: {
-        id: evt.operatorOpenId,
-        name: evt.operatorName ?? evt.operatorOpenId,
-        isOwner: this.ownerSet.has(evt.operatorOpenId),
-      },
-      text: "",
-      attachments: [],
-      actionCallback: {
-        actionId,
-        payload: evt.actionValue,
-      },
-      ...(cardChannelMeta ? { channelMeta: cardChannelMeta } : {}),
-      timestamp: Date.now(),
-    });
+    try {
+      const result = await this.onInbound({
+        channelId: this.id,
+        idempotencyKey: evt.callbackId,
+        conversationKey: evt.chatId,
+        threadKey: resolvedThreadKey,
+        sender: {
+          id: evt.operatorOpenId,
+          name: evt.operatorName ?? evt.operatorOpenId,
+          isOwner,
+        },
+        text: "",
+        attachments: [],
+        actionCallback: {
+          actionId,
+          payload: evt.actionValue,
+        },
+        ...(cardChannelMeta ? { channelMeta: cardChannelMeta } : {}),
+        timestamp: Date.now(),
+      });
+
+      if (result && typeof result === "object" && "status" in result) {
+        const status = (result as { status?: unknown }).status;
+        if (status === "non_owner_action_blocked" || status === "non_owner_ignored") {
+          return "blocked";
+        }
+        if (status === "duplicate_ignored") {
+          return "duplicate";
+        }
+        if (status === "action_handled" || status === "turn_submitted") {
+          return "accepted";
+        }
+      }
+      return isOwner ? "accepted" : "blocked";
+    } catch {
+      return "failed";
+    }
   }
 }
 

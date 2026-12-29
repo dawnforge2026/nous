@@ -66,6 +66,7 @@ import type {
   SessionBroadcastResponse,
   SessionContextMode,
   SessionForkResponse,
+  SessionQueueState,
   SessionRaceDiffsResponse,
   SessionRaceFollowupResponse,
   SessionRaceRecord,
@@ -338,6 +339,8 @@ export interface HubServerOptions {
   providerQuotaPolicy?: Partial<ProviderQuotaPolicy>;
   /** Background refresh interval for safe native CLI quota adapters (0 disables; minimum 15m when enabled). */
   quotaBackgroundRefreshIntervalMs?: number;
+  /** Optional additional canonicalized directories permitted for custom quota provider auth.tokenFilePath. */
+  customQuotaAllowedTokenDirs?: string[];
 }
 
 export interface WorkstreamClosureReport {
@@ -806,6 +809,16 @@ export interface OutboxAndEventsServiceFacade {
   shouldDeferOneShotWakeup(job: CronJob, nowMs: number): boolean;
   drainDeferredWakeupsIfIdle(sessionId: string): Promise<void>;
   drainPendingSteerRecoveriesIfIdle(sessionId: string): Promise<boolean>;
+  broadcastSessionQueueUpdated(sessionId: string, queue?: SessionQueueState): void;
+  pauseSessionQueueOnAbnormalExit(sessionId: string, reason: string): SessionQueueState | null;
+  drainSessionQueueIfIdle(
+    sessionId: string,
+    opts?: { cwd?: string; callerId?: string },
+  ): Promise<{
+    dispatched: boolean;
+    receipt?: ReturnType<CoreOrchestrator["submitTurn"]>;
+    queue?: SessionQueueState;
+  }>;
   executeCronJob(
     job: CronJob,
     now: Date,
@@ -1065,6 +1078,7 @@ export interface HubContext {
   readonly profileLogsDir?: string;
   readonly hubVersion: string;
   readonly defaultBotId?: string;
+  setDefaultBotId(botId: string | null): void;
   readonly defaultCwd?: string;
   readonly defaultUseSandbox: boolean;
   readonly hasContinuityBriefGenerator: boolean;
@@ -1085,7 +1099,11 @@ export interface HubContext {
   getWsNodeUrl(): string;
   getLocalHealthBaseUrl(): string;
   resolveRequestBaseUrl(headers?: { host?: string; xForwardedProto?: string }): string;
-  isOriginAllowed(origin: string, requestHost?: string): boolean;
+  isOriginAllowed(
+    origin: string,
+    requestHost?: string,
+    requestScheme?: "http:" | "https:",
+  ): boolean;
   isControlRequestAuthorized(
     headers: ControlAuthHeaders,
     queryToken?: string | null,

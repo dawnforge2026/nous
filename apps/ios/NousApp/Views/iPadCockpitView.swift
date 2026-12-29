@@ -57,15 +57,66 @@ struct iPadCockpitView: View {
                 .navigationSplitViewColumnWidth(min: 320, ideal: 368, max: 440)
         } detail: {
             detailColumn
+                .toolbar {
+                    if columnVisibility != .all {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button {
+                                Haptics.light()
+                                onOpenHubSwitcher()
+                            } label: {
+                                ConnectionBadgeCapsule(
+                                    hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
+                                    status: store.connectionStatus,
+                                    pendingCount: store.snapshot.inbox.actionableCount,
+                                    inNativeToolbar: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("ipad-collapsed-hub-switcher")
+
+                            Button {
+                                Haptics.light()
+                                onOpenVoice(nil)
+                            } label: {
+                                Image(systemName: "mic")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NousTheme.accent)
+                            }
+                            .accessibilityLabel(L10n.t("Voice Dispatch", "语音派单"))
+                            .accessibilityIdentifier("ipad-collapsed-voice-button")
+                        }
+                    }
+                }
         }
         .navigationSplitViewStyle(.balanced)
         .tint(NousTheme.accent)
+        .background {
+            // Core iPad hardware keyboard shortcuts (⌘N New Session, ⌘K Switch Hub)
+            Group {
+                Button("") {
+                    Haptics.light()
+                    showNewSessionSheet = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("") {
+                    Haptics.light()
+                    onOpenHubSwitcher()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
         .sheet(isPresented: $showNewSessionSheet) {
             NewSessionSheetView(store: store)
         }
         .onChange(of: store.selectedSessionId) { _, nextSessionId in
             if nextSessionId != nil {
                 store.selectedWorkstreamId = nil
+            } else {
+                store.pendingHighlightTurnIndex = nil
             }
         }
     }
@@ -98,7 +149,8 @@ struct iPadCockpitView: View {
                             ConnectionBadgeCapsule(
                                 hubName: store.activeHub?.cleanDisplayName ?? L10n.t("Pair Hub", "配对 Hub"),
                                 status: store.connectionStatus,
-                                pendingCount: store.snapshot.inbox.actionableCount
+                                pendingCount: store.snapshot.inbox.actionableCount,
+                                inNativeToolbar: false
                             )
                             Spacer(minLength: 0)
                         }
@@ -175,6 +227,7 @@ struct iPadCockpitView: View {
                         let bot = store.snapshot.bots.first(where: { $0.id == session.botId })
                         Button {
                             Haptics.selection()
+                            store.pendingHighlightTurnIndex = nil
                             store.selectedWorkstreamId = nil
                             Task { await store.openSession(session.id) }
                         } label: {
@@ -309,6 +362,7 @@ struct iPadCockpitView: View {
             NeedsYouView(
                 store: store,
                 onSelectSession: { sessionId in
+                    store.pendingHighlightTurnIndex = nil
                     store.selectedWorkstreamId = nil
                     Task { await store.openSession(sessionId) }
                 }
@@ -325,6 +379,7 @@ struct iPadCockpitView: View {
                 onOpenSettings: onOpenSettings,
                 onVoiceForBot: onOpenVoice,
                 onSelectSession: { sessionId in
+                    store.pendingHighlightTurnIndex = nil
                     store.selectedWorkstreamId = nil
                     Task { await store.openSession(sessionId) }
                 },
@@ -357,9 +412,10 @@ struct iPadCockpitView: View {
                 store: store,
                 sessionId: sessionId,
                 startAtTop: startConversationAtTop,
+                highlightTurnIndex: store.pendingHighlightTurnIndex,
                 showInlineOfflineBanner: false
             )
-            .id(sessionId)
+            .id("\(sessionId)-\(store.pendingHighlightTurnIndex ?? -1)")
         } else {
             emptyDetailView
         }
@@ -385,8 +441,8 @@ struct iPadCockpitView: View {
                     .frame(maxWidth: 380)
                 }
 
-                // Compact Live Metrics Strip
-                HStack(spacing: 10) {
+                // Compact Live Metrics Strip (adapts cleanly to Split View / Slide Over widths)
+                FlowPillLayout(spacing: 10) {
                     metricPill(
                         icon: "exclamationmark.shield",
                         tint: store.snapshot.inbox.actionableCount > 0 ? NousTheme.warn : NousTheme.ok,
@@ -409,6 +465,7 @@ struct iPadCockpitView: View {
                         )
                     )
                 }
+                .frame(maxWidth: 420)
 
                 HStack(spacing: 12) {
                     if let latest = store.snapshot.sessions.first(where: { !$0.archived }) {

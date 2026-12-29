@@ -16,6 +16,7 @@ const MAX_INSPECTOR_PANE_STATES = 20;
 
 const VALID_INSPECTOR_TABS = new Set<InspectorTab>([
   "sidechat",
+  "deliverables",
   "diff",
   "child",
   "schedule",
@@ -335,6 +336,7 @@ export interface InspectorSessionPaneState {
   visitedDiff?: boolean;
   visitedFiles?: boolean;
   visitedSidechat?: boolean;
+  visitedDeliverables?: boolean;
   openFilePath?: string | null;
   filesTreeCollapsed?: boolean;
   filesExpandedDirs?: Record<string, boolean>;

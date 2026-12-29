@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, X } from "lucide-react";
-import { fetchLatestUpdate } from "../lib/api.js";
+import { ArrowUpCircle, ExternalLink, Loader2, RefreshCw, ServerCog, X } from "lucide-react";
+import {
+  extractActiveSessionsConflict,
+  fetchLatestUpdate,
+  triggerHubUpgrade,
+} from "../lib/api.js";
+import { dispatchHubDrainChanged } from "./HubDrainRibbon.js";
 import { macDragRegionProps } from "../lib/platform.js";
 import {
   checkDesktopUpdate,
@@ -192,6 +197,8 @@ export function UpdateBanner({
   const [localBinaryInfo, setLocalBinaryInfo] = useState<LocalBinaryUpdateStatus | null>(null);
   const [localBinaryDismissed, setLocalBinaryDismissed] = useState(false);
   const [localBinaryRelaunching, setLocalBinaryRelaunching] = useState(false);
+  const [confirmingHubUpgrade, setConfirmingHubUpgrade] = useState(false);
+  const [hubUpgradeBusy, setHubUpgradeBusy] = useState(false);
 
   const inFlightRef = useRef(false);
   const checkEpochRef = useRef(0);
@@ -510,6 +517,36 @@ export function UpdateBanner({
     }
   }
 
+  async function handleDrainAndUpgradeHub() {
+    if (!hubUrl || !updateInfo || hubUpgradeBusy) return;
+    const tag = updateInfo.version.startsWith("v") ? updateInfo.version : `v${updateInfo.version}`;
+    setHubUpgradeBusy(true);
+    try {
+      const receipt = await triggerHubUpgrade(hubUrl, {
+        fromRelease: tag,
+        target: "all",
+        detached: true,
+        drainWaitMs: 30_000,
+      });
+      setConfirmingHubUpgrade(false);
+      dispatchHubDrainChanged();
+      toast.success(`已发起 Hub 排空安全升级至 ${tag} (${receipt.operationId})`);
+    } catch (err) {
+      const conflict = extractActiveSessionsConflict(err);
+      if (conflict) {
+        toast.warning(
+          `当前有 ${conflict.activeSessions.length} 个运行中会话，请前往「设置 -> Hub 与连接」查看排空进度或处理阻塞会话。`,
+        );
+        dispatchHubDrainChanged();
+      } else {
+        toast.error(`触发 Hub 升级失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+      setConfirmingHubUpgrade(false);
+    } finally {
+      setHubUpgradeBusy(false);
+    }
+  }
+
   const bannerMode = resolveUpdateBannerMode({
     phase,
     updateInfo,
@@ -624,6 +661,42 @@ export function UpdateBanner({
               稍后
             </button>
           </>
+        )}
+
+        {bannerMode === "remote_available" && hubUrl && updateInfo && (
+          confirmingHubUpgrade ? (
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                data-testid="update-banner-hub-upgrade-confirm-btn"
+                className="ui-btn ui-btn-primary ui-btn-xs"
+                disabled={hubUpgradeBusy}
+                onClick={() => void handleDrainAndUpgradeHub()}
+              >
+                {hubUpgradeBusy ? <Loader2 size={12} className="animate-spin" /> : <ServerCog size={12} />}
+                <span>确认升级 Hub v{updateInfo.version}</span>
+              </button>
+              <button
+                type="button"
+                className="ui-btn ui-btn-xs"
+                disabled={hubUpgradeBusy}
+                onClick={() => setConfirmingHubUpgrade(false)}
+              >
+                取消
+              </button>
+            </span>
+          ) : (
+            <button
+              type="button"
+              data-testid="update-banner-hub-upgrade-btn"
+              className="ui-btn ui-btn-xs"
+              disabled={hubUpgradeBusy}
+              onClick={() => setConfirmingHubUpgrade(true)}
+            >
+              <ServerCog size={12} />
+              <span>排空并安全升级 Hub</span>
+            </button>
+          )
         )}
 
         {bannerMode === "remote_available" && updateInfo?.canNativeInstall && (

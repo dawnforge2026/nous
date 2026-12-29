@@ -26,7 +26,10 @@ import {
   FolderKanban,
   GitBranch,
   ImageOff,
+  ListPlus,
   Loader2,
+  Mic,
+  MicOff,
   OctagonX,
   Paperclip,
   Play,
@@ -107,6 +110,11 @@ import {
   usePromptTemplates,
   type SlashPickerEntry,
 } from "./PromptTemplatePicker.js";
+import {
+  getVoiceDictationErrorMessage,
+  insertVoiceTextAtCursor,
+  useVoiceDictation,
+} from "./useVoiceDictation.js";
 
 export const SEND_SHORTCUT_CHANGED_EVENT = "nous:send-shortcut-changed";
 
@@ -399,6 +407,13 @@ export interface ConversationComposerProps {
   onTriggerCompact?: () => void | Promise<void>;
   onSendImmediateCommand?: (rawCommand: string) => void | Promise<void>;
   onOpenRenameTitle?: () => void;
+  /** Active mode while `isRunning` is true: `"queue"` stages follow-up turns vs `"steer"` interrupts live. */
+  busySendMode?: "queue" | "steer";
+  onChangeBusySendMode?: (mode: "queue" | "steer") => void;
+  /** Incrementing nonce to programmatically open the model/effort selector (e.g. direct-typed `/model` or `/effort`). */
+  modelMenuOpenNonce?: number;
+  /** True when rendered in a secondary Split View pane so DOM IDs remain globally unique. */
+  isSecondaryPane?: boolean;
   onCancel: () => Promise<void>;
   onSendOrSteer: () => Promise<void>;
 }
@@ -474,9 +489,15 @@ export function ConversationComposer({
   onTriggerCompact,
   onSendImmediateCommand,
   onOpenRenameTitle,
+  busySendMode,
+  onChangeBusySendMode,
+  modelMenuOpenNonce = 0,
+  isSecondaryPane = false,
   onCancel,
   onSendOrSteer,
 }: ConversationComposerProps) {
+  const effectiveBusySendMode: "queue" | "steer" =
+    busySendMode ?? (onChangeBusySendMode ? "queue" : "steer");
   const composerIme = useImeCompositionGuard();
   const [localSendShortcut, setLocalSendShortcut] = useState<ComposerSendShortcut>(() =>
     loadComposerSendShortcut(),
@@ -484,6 +505,13 @@ export function ConversationComposer({
   const [localActiveNativeCommand, setLocalActiveNativeCommand] =
     useState<ProviderSlashCommand | null>(null);
   const [modelMenuOpen, setModelMenuOpen] = useState<boolean>(false);
+  const lastModelMenuNonceRef = useRef<number>(modelMenuOpenNonce);
+  useEffect(() => {
+    if (modelMenuOpenNonce !== lastModelMenuNonceRef.current) {
+      lastModelMenuNonceRef.current = modelMenuOpenNonce;
+      setModelMenuOpen(true);
+    }
+  }, [modelMenuOpenNonce]);
   const resolvedActiveNativeCommand =
     activeNativeCommand !== undefined ? activeNativeCommand : localActiveNativeCommand;
   const setResolvedActiveNativeCommand = (cmd: ProviderSlashCommand | null) => {
@@ -542,6 +570,51 @@ export function ConversationComposer({
   activeSendShortcutRef.current = activeSendShortcut;
   const promptRef = useRef<string>(prompt);
   promptRef.current = prompt;
+
+  const voice = useVoiceDictation({
+    sessionId: session.id,
+    isImeComposing: composerIme.isRecentlyComposing,
+    onFinalTranscript: (recognizedText) => {
+      if (isViewingOlderSegment || !recognizedText.trim()) return;
+      const el = textareaRef.current;
+      const current = el?.value ?? promptRef.current;
+      const selStart = el?.selectionStart ?? current.length;
+      const selEnd = el?.selectionEnd ?? selStart;
+      const { value: nextValue, caret } = insertVoiceTextAtCursor(
+        current,
+        recognizedText,
+        selStart,
+        selEnd,
+      );
+      setPromptProgrammatically(nextValue);
+      setCaretPos(caret);
+      window.requestAnimationFrame(() => {
+        syncTextareaHeight();
+        const targetEl = textareaRef.current;
+        if (!targetEl) return;
+        targetEl.focus();
+        try {
+          targetEl.setSelectionRange(caret, caret);
+        } catch {
+          // ignore selection errors on detached elements
+        }
+      });
+    },
+  });
+
+  // Global Alt+V push-to-talk toggle while viewing a writable session
+  useEffect(() => {
+    if (typeof window === "undefined" || isViewingOlderSegment) return;
+    const onAltV = (e: KeyboardEvent) => {
+      if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== "v" && e.code !== "KeyV") return;
+      if (composerIme.isImeEnterOrComposing(e)) return;
+      e.preventDefault();
+      voice.toggle();
+    };
+    window.addEventListener("keydown", onAltV);
+    return () => window.removeEventListener("keydown", onAltV);
+  }, [isViewingOlderSegment, composerIme, voice]);
 
   // Listen for `"nous:insert-composer-ref"` drafts (e.g. Diff Studio commit/PR prep) — NEVER auto-sends
   useEffect(() => {
@@ -1535,6 +1608,101 @@ export function ConversationComposer({
             </div>
           )}
 
+          {/* Voice Dictation Live Interim Pill or Calm Error Notice (never auto-submits) */}
+          {(voice.isListening || voice.interimTranscript) && (
+            <div
+              data-testid="composer-voice-interim-pill"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "5px 9px",
+                marginBottom: 6,
+                borderRadius: "var(--radius-sm)",
+                background: "color-mix(in srgb, var(--accent-primary) 10%, var(--bg-subtle))",
+                border: "1px solid color-mix(in srgb, var(--accent-primary) 30%, var(--border-hairline))",
+                fontSize: 12,
+                color: "var(--text-primary)",
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                <span
+                  className="status-dot running"
+                  style={{ width: 7, height: 7, flexShrink: 0 }}
+                  aria-hidden="true"
+                />
+                <span
+                  style={{
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    color: voice.interimTranscript ? "var(--text-primary)" : "var(--text-muted)",
+                  }}
+                >
+                  {voice.interimTranscript || "正在聆听语音（识别结果将插入光标处，不会自动发送）…"}
+                </span>
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  data-testid="composer-voice-lang-btn"
+                  className="ui-btn ui-btn-ghost ui-btn-xs mono"
+                  style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
+                  onClick={voice.toggleLang}
+                  title="切换听写语言（中文 / English）"
+                  aria-label="切换听写语言"
+                >
+                  {voice.lang === "zh-CN" ? "中" : "EN"}
+                </button>
+                <button
+                  type="button"
+                  data-testid="composer-voice-stop-btn"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
+                  onClick={voice.stop}
+                >
+                  停止
+                </button>
+              </span>
+            </div>
+          )}
+
+          {!voice.isListening && voice.error && (
+            <div
+              data-testid="composer-voice-error-pill"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                padding: "4px 9px",
+                marginBottom: 6,
+                borderRadius: "var(--radius-sm)",
+                background: "var(--bg-subtle)",
+                border: "1px solid var(--border-hairline)",
+                fontSize: 11.5,
+                color: "var(--text-muted)",
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                <MicOff size={12} style={{ flexShrink: 0 }} />
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {getVoiceDictationErrorMessage(voice.error)}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="nous-icon-btn"
+                style={{ width: 18, height: 18, minWidth: 18, minHeight: 18 }}
+                onClick={voice.clearError}
+                aria-label="关闭语音提示"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+
           {/* Highlighted Removable Native Command Prefix Chip + Uncontrolled Textarea */}
           <div style={{ display: "flex", alignItems: "flex-start", gap: 7, minWidth: 0 }}>
             {resolvedActiveNativeCommand && (
@@ -1564,7 +1732,8 @@ export function ConversationComposer({
           {/* Uncontrolled textarea keeps native macOS WKWebView Cmd+Z undo stack intact (P1-02) */}
           <textarea
             ref={textareaRef}
-            id="turn-prompt-input"
+            id={isSecondaryPane ? `turn-prompt-input-${session.id}` : "turn-prompt-input"}
+            data-composer-session-id={session.id}
             rows={1}
             defaultValue=""
             disabled={isViewingOlderSegment}
@@ -1713,7 +1882,9 @@ export function ConversationComposer({
                     : session.status === "awaiting_approval"
                       ? "等待高危操作审批中 · 可在上方审批、点击停止或输入实时纠偏..."
                       : isRunning
-                        ? `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 可直接中途插话纠偏 (Live Steer)...`
+                        ? effectiveBusySendMode === "queue"
+                          ? `任务运行中 · 输入后续指令按 ${shortcutLabels.sendComboLabel} 加入待发队列，本轮完成后自动执行...`
+                          : `任务运行中 · 输入内容按 ${shortcutLabels.sendComboLabel} 可直接中途插话纠偏 (Live Steer)...`
                         : `输入指令、/ 唤起原生指令或 ${pasteShortcutLabel} 粘贴截图（${shortcutLabels.hintText}）...`
             }
             style={{
@@ -1798,6 +1969,54 @@ export function ConversationComposer({
                 }}
               >
                 <Bookmark size={12.5} />
+              </button>
+
+              {/* Group 1a-3: Push-to-Talk Voice Dictation Mic Button (Alt+V) */}
+              <button
+                type="button"
+                data-testid="composer-voice-btn"
+                data-listening={voice.isListening ? "true" : "false"}
+                data-supported={voice.isSupported ? "true" : "false"}
+                className="ui-btn ui-btn-ghost ui-btn-xs nous-touch-target"
+                disabled={isViewingOlderSegment}
+                onClick={() => voice.toggle()}
+                title={
+                  !voice.isSupported
+                    ? "当前浏览器不支持 Web Speech 语音听写（建议使用 Chrome / Edge / Safari）"
+                    : voice.error === "permission-denied"
+                      ? "麦克风权限被拒绝，请在浏览器设置中允许麦克风访问后重试"
+                      : voice.isListening
+                        ? `停止语音听写 (${voice.lang === "zh-CN" ? "中文" : "English"} · Alt+V)`
+                        : `语音听写 (${voice.lang === "zh-CN" ? "中文" : "English"} · Alt+V)`
+                }
+                aria-label={
+                  !voice.isSupported
+                    ? "语音听写（当前浏览器不支持）"
+                    : voice.isListening
+                      ? "停止语音听写"
+                      : "开始语音听写"
+                }
+                aria-pressed={voice.isListening}
+                style={{
+                  flexShrink: 0,
+                  width: 26,
+                  height: 26,
+                  padding: 0,
+                  borderRadius: 999,
+                  border: voice.isListening
+                    ? "1px solid var(--accent-primary)"
+                    : "1px solid var(--border-hairline)",
+                  background: voice.isListening
+                    ? "color-mix(in srgb, var(--accent-primary) 14%, transparent)"
+                    : undefined,
+                  color: voice.isListening
+                    ? "var(--accent-primary)"
+                    : !voice.isSupported
+                      ? "var(--text-faint)"
+                      : undefined,
+                }}
+              >
+                {voice.isListening ? <Mic size={13} /> : voice.isSupported ? <Mic size={13} /> : <MicOff size={12.5} />}
               </button>
 
               {/* Group 1b: Merged `Model · Effort` Compact Pill (strictly masked during unrevealed Blind Mode) */}
@@ -2218,6 +2437,41 @@ export function ConversationComposer({
               className="nous-composer-actions"
               style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, whiteSpace: "nowrap" }}
             >
+              {isRunning && !isRollbackEdit && onChangeBusySendMode && (
+                <div
+                  className="nous-busy-mode-toggle"
+                  data-testid="composer-busy-mode-toggle"
+                  data-mode={effectiveBusySendMode}
+                  role="group"
+                  aria-label="运行中发送模式"
+                >
+                  <button
+                    type="button"
+                    className="nous-busy-mode-btn"
+                    data-testid="composer-busy-mode-queue"
+                    data-active={effectiveBusySendMode === "queue" ? "true" : "false"}
+                    aria-pressed={effectiveBusySendMode === "queue"}
+                    title="排队发送：不打断当前推理，本轮正常完成后自动按序发送下一条"
+                    onClick={() => onChangeBusySendMode("queue")}
+                  >
+                    <ListPlus size={12} />
+                    <span>排队发送</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="nous-busy-mode-btn"
+                    data-testid="composer-busy-mode-steer"
+                    data-active={effectiveBusySendMode === "steer" ? "true" : "false"}
+                    aria-pressed={effectiveBusySendMode === "steer"}
+                    title="插话纠偏：立即注入当前运行中的轮次，调整执行方向"
+                    onClick={() => onChangeBusySendMode("steer")}
+                  >
+                    <Zap size={12} />
+                    <span>插话纠偏</span>
+                  </button>
+                </div>
+              )}
+
               {isRunning && (
                 <button
                   type="button"
@@ -2232,9 +2486,11 @@ export function ConversationComposer({
               )}
 
               <button
-                id="send-turn-btn"
+                id={isSecondaryPane ? `send-turn-btn-${session.id}` : "send-turn-btn"}
+                data-composer-session-id={session.id}
                 type="button"
                 data-send-shortcut={activeSendShortcut}
+                data-busy-mode={isRunning ? effectiveBusySendMode : "idle"}
                 className="ui-btn ui-btn-primary ui-btn-sm nous-touch-target nous-composer-send-btn"
                 disabled={
                   isViewingOlderSegment ||
@@ -2247,7 +2503,9 @@ export function ConversationComposer({
                   isRollbackEdit
                     ? `回退并重发 (${shortcutLabels.sendComboLabel})`
                     : isRunning
-                      ? `插话纠偏 (${shortcutLabels.sendComboLabel})`
+                      ? effectiveBusySendMode === "queue"
+                        ? `加入待发队列 (${shortcutLabels.sendComboLabel}) · 当前轮次正常完成后自动按序发送`
+                        : `插话纠偏 (${shortcutLabels.sendComboLabel}) · 立即注入当前运行轮次`
                       : `发送 (${shortcutLabels.sendComboLabel} · ${shortcutLabels.newlineComboLabel} 换行)`
                 }
                 style={{ whiteSpace: "nowrap" }}
@@ -2255,11 +2513,23 @@ export function ConversationComposer({
                 {isRollbackEdit ? (
                   <RotateCcw size={13} />
                 ) : isRunning ? (
-                  <Zap size={13} />
+                  effectiveBusySendMode === "queue" ? (
+                    <ListPlus size={13.5} />
+                  ) : (
+                    <Zap size={13} />
+                  )
                 ) : (
                   <ArrowUp size={14} />
                 )}
-                <span>{isRollbackEdit ? "回退并重发" : isRunning ? "插话纠偏" : "发送"}</span>
+                <span>
+                  {isRollbackEdit
+                    ? "回退并重发"
+                    : isRunning
+                      ? effectiveBusySendMode === "queue"
+                        ? "排队发送"
+                        : "插话纠偏"
+                      : "发送"}
+                </span>
               </button>
             </div>
           </div>

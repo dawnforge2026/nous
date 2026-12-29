@@ -48,7 +48,7 @@ const CONSOLIDATOR_TOP_MATCHING_CARDS = 5;
 const CONSOLIDATOR_DEEP_TURN_TOOL_CALL_THRESHOLD = 6;
 const CONSOLIDATOR_PROMOTION_CANDIDATE_MIN_HITS = 3;
 const CONSOLIDATOR_SUMMARY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-const DAILY_GC_CHECK_INTERVAL_MS = 60_000;
+const DAILY_GC_CHECK_INTERVAL_MS = 25_000;
 const FALLBACK_DAILY_GC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_REASON_PREFIX = "[update]";
 
@@ -278,6 +278,10 @@ export class MemoryConsolidatorService {
   private readonly gcTickMs: number;
   private readonly nowFn: () => Date;
   private readonly inFlightSessions = new Set<string>();
+  private readonly pendingRolloverConsolidations = new Map<
+    string,
+    { continuityBrief?: string }
+  >();
   private gcTimer: NodeJS.Timeout | null = null;
   private lastGcMinuteBucket = -1;
   private gcInFlight = false;
@@ -459,7 +463,11 @@ export class MemoryConsolidatorService {
       return false;
     }
     if (this.inFlightSessions.has(params.sessionId)) {
-      return false;
+      // Queue rollover consolidation behind an in-flight post-turn consolidation instead of dropping it
+      this.pendingRolloverConsolidations.set(params.sessionId, {
+        ...(params.continuityBrief !== undefined ? { continuityBrief: params.continuityBrief } : {}),
+      });
+      return true;
     }
     setImmediate(() => {
       void this.consolidateSession({
@@ -803,7 +811,14 @@ export class MemoryConsolidatorService {
     const candidateInvId = invIdMatch?.[1]?.toLowerCase() ?? null;
 
     for (const draft of existingDrafts) {
-      if (draft.status !== "proposed" && draft.status !== "rejected") continue;
+      if (
+        draft.status !== "proposed" &&
+        draft.status !== "approved" &&
+        draft.status !== "applied" &&
+        draft.status !== "rejected"
+      ) {
+        continue;
+      }
       if (draft.kind !== targetKind) continue;
 
       if (
@@ -829,7 +844,13 @@ export class MemoryConsolidatorService {
         suggestedSkillName: normalizedCandidateTitle || undefined,
       },
       [],
-      existingDrafts.filter((d) => d.status === "proposed" || d.status === "rejected"),
+      existingDrafts.filter(
+        (d) =>
+          d.status === "proposed" ||
+          d.status === "approved" ||
+          d.status === "applied" ||
+          d.status === "rejected",
+      ),
     );
     return match?.kind === "pending_draft";
   }
@@ -1228,6 +1249,19 @@ export class MemoryConsolidatorService {
       };
     } finally {
       this.inFlightSessions.delete(session.id);
+      const queuedRollover = this.pendingRolloverConsolidations.get(session.id);
+      if (queuedRollover) {
+        this.pendingRolloverConsolidations.delete(session.id);
+        setImmediate(() => {
+          void this.consolidateSession({
+            sessionId: session.id,
+            triggerReason: "rollover_or_deep_turn",
+            ...(queuedRollover.continuityBrief !== undefined
+              ? { continuityBrief: queuedRollover.continuityBrief }
+              : {}),
+          }).catch(() => undefined);
+        });
+      }
     }
   }
 
@@ -1466,7 +1500,6 @@ export class MemoryConsolidatorService {
     const expectedInvId = `inv-${normalizeTitleSlug(card.key)}`;
 
     for (const draft of existingDrafts) {
-      if (draft.status === "rejected") continue;
       if (draft.sourceKind !== "memory_promote") continue;
       const draftSlug = normalizeTitleSlug(draft.title);
       if (

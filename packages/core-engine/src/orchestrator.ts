@@ -13,6 +13,7 @@ import type {
   BrowserProfileMeta,
   BrowserProfileMetaUpsert,
   BrowserTakeoverRecord,
+  BulkSessionsResult,
   CanonicalTurnEvent,
   ChildReportMeta,
   ClientDeviceRecord,
@@ -58,11 +59,13 @@ import type {
   ProjectRecord,
   ProjectUpdateInput,
   ProviderHealthEntry,
+  QueuedTurnItem,
   RelayPeerRecord,
   RollbackSkipReason,
   RolloverChainResponse,
   SessionArchivePreview,
   SessionContextMode,
+  SessionQueueState,
   SessionRaceRecord,
   SessionRaceStatus,
   SessionWorktreeRecord,
@@ -76,6 +79,7 @@ import type {
   TaskTraceResponse,
   TerminalAttentionRecord,
   TerminalStatusEntry,
+  TurnBookmark,
   UpsertDevicePushChannelInput,
   WorkstreamCreateInput,
   WorkstreamDoc,
@@ -102,6 +106,13 @@ import {
   type ListApprovalGrantsFilter,
   type UpsertApprovalGrantParams,
 } from "./orchestrator/approval-grants.js";
+import {
+  BookmarksTagsService,
+  type BulkOperateSessionsParams,
+  type DeleteTurnBookmarkParams,
+  type ListTurnBookmarksOptions,
+  type UpsertTurnBookmarkParams,
+} from "./orchestrator/bookmarks-tags.js";
 import { BotProjectService } from "./orchestrator/bots-projects.js";
 import { BrowserTakeoverService } from "./orchestrator/browser-takeovers.js";
 import {
@@ -182,6 +193,11 @@ import {
   type SessionDerivedStateSignals,
 } from "./orchestrator/session-derived-state.js";
 import { SessionForkService } from "./orchestrator/session-fork.js";
+import {
+  SessionQueueService,
+  type EnqueueTurnParams,
+  type UpdateQueuedTurnParams,
+} from "./orchestrator/session-queue.js";
 import {
   SessionRaceService,
   generateRandomizedBlindAliases,
@@ -328,6 +344,10 @@ export {
   type UpsertSessionWorktreeResult,
 } from "./orchestrator/session-worktrees.js";
 export {
+  type EnqueueTurnParams,
+  type UpdateQueuedTurnParams,
+} from "./orchestrator/session-queue.js";
+export {
   generateRandomizedBlindAliases,
   type CreateRaceLaneInput,
   type CreateRaceParams,
@@ -425,6 +445,7 @@ export class CoreOrchestrator {
   private readonly turns: TurnService;
   private readonly sessionControl: SessionControlService;
   private readonly sessionFork: SessionForkService;
+  private readonly sessionQueue: SessionQueueService;
   private readonly sessionRaces: SessionRaceService;
   private readonly sessionWorktrees: SessionWorktreeService;
   private readonly historySearch: HistorySearchService;
@@ -442,6 +463,7 @@ export class CoreOrchestrator {
   private readonly mobileDevicesSync: MobileDevicesSyncService;
   private readonly costBudgets: CostBudgetService;
   private readonly memoryStats: MemoryStatsService;
+  private readonly bookmarksTags: BookmarksTagsService;
   private readonly workflowRuns: WorkflowRunService;
   private readonly sessionLifecycleListeners = new Set<(evt: SessionLifecycleEvent) => void>();
 
@@ -563,6 +585,9 @@ export class CoreOrchestrator {
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
       isReadOnlyOrNonOwnerSession: (sessionId) => this.sessions.isReadOnlyOrNonOwnerSession(sessionId),
     });
+    this.sessionQueue = new SessionQueueService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+    });
     this.sessionRaces = new SessionRaceService(this.ctx, {
       getBot: (botId) => this.botsProjects.getBot(botId),
       getSession: (sessionId) => this.sessions.getSession(sessionId),
@@ -611,6 +636,13 @@ export class CoreOrchestrator {
       getWorkstream: (id) => this.workstreams.getWorkstream(id),
     });
     this.memoryStats = new MemoryStatsService(this.ctx);
+    this.bookmarksTags = new BookmarksTagsService(this.ctx, {
+      getSession: (sessionId) => this.sessions.getSession(sessionId),
+      updateSession: (sessionId, patch) => this.updateSession(sessionId, patch),
+      deleteSession: (sessionId) => this.deleteSession(sessionId),
+      cancelPendingWakeupsForSessions: (sessionIds) =>
+        this.channelsCronDrafts.cancelPendingWakeupsForSessions(sessionIds),
+    });
     this.workflowRuns = new WorkflowRunService(this.ctx);
     this.backfillAutoSessionTitles();
   }
@@ -1061,6 +1093,7 @@ export class CoreOrchestrator {
       baseRef?: string | null;
       currentModeId?: string | null;
       extraConfigOptions?: Record<string, string> | null;
+      tags?: string[];
     },
   ): SessionRecord | null {
     const prev = patch.archived === true ? this.sessions.getSession(sessionId) : null;
@@ -1123,6 +1156,22 @@ export class CoreOrchestrator {
       }
     }
     return res;
+  }
+
+  public listTurnBookmarks(opts?: ListTurnBookmarksOptions): TurnBookmark[] {
+    return this.bookmarksTags.listTurnBookmarks(opts);
+  }
+
+  public upsertTurnBookmark(params: UpsertTurnBookmarkParams): TurnBookmark {
+    return this.bookmarksTags.upsertTurnBookmark(params);
+  }
+
+  public deleteTurnBookmark(params: DeleteTurnBookmarkParams): { deleted: boolean } {
+    return this.bookmarksTags.deleteTurnBookmark(params);
+  }
+
+  public bulkOperateSessions(params: BulkOperateSessionsParams): BulkSessionsResult {
+    return this.bookmarksTags.bulkOperateSessions(params);
   }
 
   public backfillAutoSessionTitles(): number { return this.sessions.backfillAutoSessionTitles(); }
@@ -1316,6 +1365,10 @@ export class CoreOrchestrator {
     nodeSeq?: number;
   }): { accepted: boolean; reason?: string } {
     return this.turns.ingestTurnEvent(params);
+  }
+
+  public getActiveJobRunId(sessionId: string): string | null {
+    return this.turns.getActiveJobRunId(sessionId);
   }
 
   public recordApprovalRequest(req: ApprovalRequest): boolean {
@@ -1561,6 +1614,14 @@ export class CoreOrchestrator {
     return this.historySearch.countSessionEventsBefore(sessionId, beforeSeq, opts);
   }
 
+  public countSessionEventsAfter(
+    sessionId: string,
+    afterSeq: number,
+    opts?: { includeSuperseded?: boolean; excludeSubagentDetails?: boolean },
+  ): number {
+    return this.historySearch.countSessionEventsAfter(sessionId, afterSeq, opts);
+  }
+
   public listSubagentSummaries(
     sessionId: string,
     opts?: { turnIndices?: number[]; turnIndex?: number },
@@ -1633,6 +1694,14 @@ export class CoreOrchestrator {
 
   public listChannelBindingsByChannel(channelId: string): ChannelBindingRecord[] {
     return this.channelsCronDrafts.listChannelBindingsByChannel(channelId);
+  }
+
+  public listAllChannelBindings(): ChannelBindingRecord[] {
+    return this.channelsCronDrafts.listAllChannelBindings();
+  }
+
+  public deleteChannelBinding(channelId: string, externalKey: string): boolean {
+    return this.channelsCronDrafts.deleteChannelBinding(channelId, externalKey);
   }
 
   public enqueueChannelOutbound(
@@ -2540,21 +2609,25 @@ export class CoreOrchestrator {
     outboxMaxAgeMs?: number;
     receiptsMaxAgeMs?: number;
     hookRunsMaxAgeMs?: number;
+    anomaliesMaxAgeMs?: number;
   }): {
     prunedOutbox: number;
     prunedReceipts: number;
     prunedHookRuns: number;
     prunedSyncChangelog: number;
+    prunedAnomalies: number;
   } {
     const now = opts?.now ?? Date.now();
     const outboxCutoff = now - (opts?.outboxMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
     const receiptsCutoff = now - (opts?.receiptsMaxAgeMs ?? 7 * 24 * 60 * 60 * 1000);
     const hookRunsCutoff = now - (opts?.hookRunsMaxAgeMs ?? 30 * 24 * 60 * 60 * 1000);
+    const anomaliesCutoff = now - (opts?.anomaliesMaxAgeMs ?? 30 * 24 * 60 * 60 * 1000);
 
     let prunedOutbox = 0;
     let prunedReceipts = 0;
     let prunedHookRuns = 0;
     let prunedSyncChangelog = 0;
+    let prunedAnomalies = 0;
 
     this.ctx.coreDb.transaction(() => {
       prunedOutbox = Number(
@@ -2576,6 +2649,14 @@ export class CoreOrchestrator {
           .run(hookRunsCutoff).changes ?? 0,
       );
       prunedSyncChangelog = this.ctx.pruneSyncChangelogInTx({ now });
+      prunedAnomalies = Number(
+        this.ctx.coreDb.db
+          .prepare(
+            `DELETE FROM agent_anomalies
+             WHERE status IN ('resolved', 'dismissed') AND COALESCE(resolved_at, last_seen_at) < ?`,
+          )
+          .run(anomaliesCutoff).changes ?? 0,
+      );
     });
 
     if (this.ctx.coreDb.dbPath !== ":memory:") {
@@ -2591,6 +2672,7 @@ export class CoreOrchestrator {
       prunedReceipts,
       prunedHookRuns,
       prunedSyncChangelog,
+      prunedAnomalies,
     };
   }
 
@@ -2719,7 +2801,74 @@ export class CoreOrchestrator {
     return this.sessionRaces.deleteRace(raceId);
   }
 
-  // ---------- Workflow Recipes & Runs (v35) ----------
+  // ---------- Session Follow-Up Prompt Queue (v36) ----------
+
+  public listSessionQueue(sessionId: string): SessionQueueState {
+    return this.sessionQueue.listSessionQueue(sessionId);
+  }
+
+  public enqueueTurn(
+    sessionId: string,
+    params: EnqueueTurnParams,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } {
+    return this.sessionQueue.enqueueTurn(sessionId, params);
+  }
+
+  public updateQueuedTurn(
+    sessionId: string,
+    itemId: string,
+    patch: UpdateQueuedTurnParams,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } {
+    return this.sessionQueue.updateQueuedTurn(sessionId, itemId, patch);
+  }
+
+  public removeQueuedTurn(
+    sessionId: string,
+    itemId: string,
+  ): { removed: boolean; queue: SessionQueueState } {
+    return this.sessionQueue.removeQueuedTurn(sessionId, itemId);
+  }
+
+  public clearSessionQueue(
+    sessionId: string,
+  ): { clearedCount: number; queue: SessionQueueState } {
+    return this.sessionQueue.clearSessionQueue(sessionId);
+  }
+
+  public pauseSessionQueue(sessionId: string, reason: string): SessionQueueState {
+    return this.sessionQueue.pauseSessionQueue(sessionId, reason);
+  }
+
+  public pauseSessionQueueIfNonEmpty(sessionId: string, reason: string): SessionQueueState | null {
+    return this.sessionQueue.pauseSessionQueueIfNonEmpty(sessionId, reason);
+  }
+
+  public resumeSessionQueue(sessionId: string): SessionQueueState {
+    return this.sessionQueue.resumeSessionQueue(sessionId);
+  }
+
+  public dequeueNextTurnForDispatch(
+    sessionId: string,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } | null {
+    return this.sessionQueue.dequeueNextTurnForDispatch(sessionId);
+  }
+
+  public requeueTurnAtFront(
+    sessionId: string,
+    itemId: string,
+    opts?: { pauseReason?: string },
+  ): SessionQueueState | null {
+    return this.sessionQueue.requeueTurnAtFront(sessionId, itemId, opts);
+  }
+
+  public promoteQueuedTurnToSteer(
+    sessionId: string,
+    itemId: string,
+  ): { item: QueuedTurnItem; queue: SessionQueueState } {
+    return this.sessionQueue.promoteQueuedTurnToSteer(sessionId, itemId);
+  }
+
+  // ---------- Workflow Recipes & Runs (v38) ----------
 
   public createWorkflowRun(params: CreateWorkflowRunParams): WorkflowRun {
     return this.workflowRuns.createWorkflowRun(params);

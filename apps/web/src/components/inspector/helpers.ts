@@ -11,7 +11,16 @@ import type {
 import { describeToolCall, parseChildReport } from "../../lib/chat-stream.js";
 import type { DiffReviewDispatchMode } from "../../lib/diff-review.js";
 
-export type InspectorTab = "sidechat" | "diff" | "child" | "schedule" | "terminal" | "files" | "web" | "info";
+export type InspectorTab =
+  | "sidechat"
+  | "deliverables"
+  | "diff"
+  | "child"
+  | "schedule"
+  | "terminal"
+  | "files"
+  | "web"
+  | "info";
 export type InspectorDiffMode = "working_tree" | "staged" | "vs_base" | "commits" | "checkpoint";
 
 export interface TraceAbortRecoveryInput {

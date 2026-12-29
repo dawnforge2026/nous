@@ -104,7 +104,14 @@ export class ArtifactStore {
   public readBytes(artifactId: string): { meta: StoredArtifact; data: Buffer } | null {
     const meta = this.getMeta(artifactId);
     if (!meta) return null;
-    return { meta, data: readFileSync(meta.storagePath) };
+    try {
+      return { meta, data: readFileSync(meta.storagePath) };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return null;
+      }
+      throw err;
+    }
   }
 
   public signToken(artifactId: string, ttlMs = DEFAULT_ARTIFACT_TOKEN_TTL_MS): string {
@@ -115,10 +122,12 @@ export class ArtifactStore {
   }
 
   public verifyToken(artifactId: string, token: string): boolean {
-    const [expStr, sig] = token.split(".");
-    if (!expStr || !sig) return false;
+    const parts = token.split(".");
+    if (parts.length !== 2) return false;
+    const [expStr, sig] = parts;
+    if (!expStr || !sig || !/^\d+$/.test(expStr)) return false;
     const exp = Number(expStr);
-    if (!Number.isFinite(exp) || exp < Date.now()) return false;
+    if (!Number.isSafeInteger(exp) || exp < Date.now()) return false;
     const expected = createHmac("sha256", this.hmacSecret)
       .update(`${artifactId}.${exp}`)
       .digest("hex");

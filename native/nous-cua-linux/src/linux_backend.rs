@@ -1,6 +1,10 @@
 #![cfg(target_os = "linux")]
 
 use crate::cache::{AtspiNodeRef, CachedNode, MAX_NODES_PER_WINDOW};
+use crate::imaging::{
+    compute_root_crop_rect, physical_rect_to_logical, translate_annotations_for_crop,
+    translate_rects_for_crop,
+};
 use crate::linux_env::{
     discover_at_spi_socket_fallback, discover_dbus_session_address, discover_display,
     discover_xauthority, format_x11_window_id, has_atspi_interface, map_atspi_role,
@@ -191,6 +195,40 @@ fn connect_atspi_bus(env: &DiscoveredLinuxEnv) -> Option<DbusConnection> {
         .method_timeout(DBUS_METHOD_TIMEOUT)
         .build()
         .ok()
+}
+
+fn is_dbus_connection_alive(conn: &DbusConnection) -> bool {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus.Peer"),
+        "Ping",
+        &(),
+    )
+    .is_ok()
+}
+
+fn is_x11_transport_error(err: &HelperError) -> bool {
+    if err.error_code == Some(DesktopCuaErrorCode::NoActiveDisplay) {
+        return true;
+    }
+    let msg = err.message.as_str();
+    msg.starts_with("X11 ")
+        || msg.starts_with("XTest ")
+        || msg.contains("Broken pipe")
+        || msg.contains("Connection reset")
+        || msg.contains("connection closed")
+}
+
+/// Reaps a spawned detached GUI process on a lightweight helper thread so exited child processes
+/// never accumulate as `<defunct>` zombies in the helper's process table.
+fn reap_child_in_background(mut child: std::process::Child) {
+    let pid = child.id();
+    let _ = thread::Builder::new()
+        .name(format!("nous-cua-reap-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 /// Checks GNOME / freedesktop / Cinnamon / MATE / Unity screensaver lock state over session D-Bus.
@@ -428,6 +466,14 @@ impl X11State {
             u32::from(screen.width_in_pixels),
             u32::from(screen.height_in_pixels),
         )
+    }
+
+    fn is_alive(&self) -> bool {
+        self.conn
+            .get_input_focus()
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some()
     }
 
     fn dpi_scale(&self) -> f64 {
@@ -2525,13 +2571,44 @@ impl LinuxDesktopCuaDriver {
     }
 
     fn ensure_session_dbus(&mut self) -> Option<&DbusConnection> {
+        if let Some(ref conn) = self.session_dbus {
+            if !is_dbus_connection_alive(conn) {
+                self.session_dbus = None;
+            }
+        }
         if self.session_dbus.is_none() {
+            self.refresh_env();
             self.session_dbus = connect_session_dbus(self.env.dbus_session_bus_address.as_deref());
         }
         self.session_dbus.as_ref()
     }
 
+    fn invalidate_x11(&mut self) {
+        self.x11 = None;
+    }
+
+    fn invalidate_atspi(&mut self) {
+        self.atspi_dbus = None;
+        self.env.at_spi_bus = None;
+    }
+
+    fn check_x11_err<T>(&mut self, res: Result<T, HelperError>) -> Result<T, HelperError> {
+        if let Err(ref err) = res {
+            let dead = is_x11_transport_error(err)
+                || self.x11.as_ref().map(|x| !x.is_alive()).unwrap_or(false);
+            if dead {
+                self.invalidate_x11();
+            }
+        }
+        res
+    }
+
     fn ensure_x11(&mut self) -> Result<&X11State, HelperError> {
+        if let Some(ref x11) = self.x11 {
+            if !x11.is_alive() {
+                self.x11 = None;
+            }
+        }
         if self.x11.is_none() {
             self.refresh_env();
             let state = X11State::connect(self.env.display.as_deref())?;
@@ -2541,6 +2618,11 @@ impl LinuxDesktopCuaDriver {
     }
 
     fn ensure_atspi(&mut self) -> Option<&DbusConnection> {
+        if let Some(ref conn) = self.atspi_dbus {
+            if !is_dbus_connection_alive(conn) {
+                self.invalidate_atspi();
+            }
+        }
         if self.atspi_dbus.is_none() {
             if self.env.at_spi_bus.is_none() {
                 self.refresh_env();
@@ -2676,8 +2758,8 @@ impl LinuxDesktopCuaDriver {
             vec!["Control".to_string(), "v".to_string()]
         };
 
-        let x11 = self.ensure_x11()?;
-        x11.send_key_combo(&paste_keys)?;
+        let send_res = self.ensure_x11()?.send_key_combo(&paste_keys);
+        self.check_x11_err(send_res)?;
 
         // Wait for target application to fetch our CLIPBOARD selection after Ctrl+V + settle.
         holder.wait_for_serve_after(before_paste, Duration::from_millis(450));
@@ -2725,6 +2807,7 @@ impl LinuxDesktopCuaDriver {
             HelperError::rpc(-32603, format!("Failed to spawn '{}': {e}", resolved.program))
         })?;
         let spawned_pid = child.id();
+        reap_child_in_background(child);
 
         // Briefly poll up to 1.5s for a new window owned by spawned_pid or matching app.
         let mut discovered_window_id: Option<String> = None;
@@ -2963,6 +3046,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                         precomputed_diff: None,
                     });
                 }
+            } else if !is_dbus_connection_alive(&atspi_conn) {
+                self.invalidate_atspi();
             }
         }
 
@@ -2993,6 +3078,9 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
 
         let (role_id, role_name) = atspi_get_role(&conn, &atspi_ref.bus_name, &atspi_ref.object_path);
         if role_id == 0 && role_name.is_empty() {
+            if !is_dbus_connection_alive(&conn) {
+                self.invalidate_atspi();
+            }
             return Err(HelperError::cua(
                 DesktopCuaErrorCode::StaleElementRef,
                 format!("Element reference {} is no longer reachable via AT-SPI2.", cached.ref_id),
@@ -3041,25 +3129,28 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
 
         if params.full_screen {
             let (root_w, root_h, dpi_scale, image, redaction_rects) = {
-                let x11 = self.ensure_x11()?;
-                let (rw, rh) = x11.root_size();
-                if rw == 0 || rh == 0 {
-                    return Err(HelperError::cua(
-                        DesktopCuaErrorCode::NoActiveDisplay,
-                        "X11 root screen has empty dimensions.",
-                    ));
-                }
-                let dpi = x11.dpi_scale();
-                let img = x11.capture_drawable_rgba(
-                    x11.root,
-                    0,
-                    0,
-                    rw.min(u32::from(u16::MAX)) as u16,
-                    rh.min(u32::from(u16::MAX)) as u16,
-                )?;
-                let redactions =
-                    Self::collect_overlapping_denylisted_rects(x11, None, (0, 0, rw, rh), dpi);
-                (rw, rh, dpi, img, redactions)
+                let res = (|| -> Result<_, HelperError> {
+                    let x11 = self.ensure_x11()?;
+                    let (rw, rh) = x11.root_size();
+                    if rw == 0 || rh == 0 {
+                        return Err(HelperError::cua(
+                            DesktopCuaErrorCode::NoActiveDisplay,
+                            "X11 root screen has empty dimensions.",
+                        ));
+                    }
+                    let dpi = x11.dpi_scale();
+                    let img = x11.capture_drawable_rgba(
+                        x11.root,
+                        0,
+                        0,
+                        rw.min(u32::from(u16::MAX)) as u16,
+                        rh.min(u32::from(u16::MAX)) as u16,
+                    )?;
+                    let redactions =
+                        Self::collect_overlapping_denylisted_rects(x11, None, (0, 0, rw, rh), dpi);
+                    Ok((rw, rh, dpi, img, redactions))
+                })();
+                self.check_x11_err(res)?
             };
 
             let logical = DesktopCuaRect::new(
@@ -3087,76 +3178,99 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         })?;
         let (xid, _) = self.parse_and_verify_window(&win_info.window_id)?;
 
-        let (win_phys, image, backend_name, mut redaction_rects) = {
-            let x11 = self.ensure_x11()?;
-            let (wx, wy, ww, wh) = x11.window_physical_rect(xid).ok_or_else(|| {
-                HelperError::cua(
-                    DesktopCuaErrorCode::WindowNotFound,
-                    "Failed to query window geometry for screenshot.",
-                )
-                .with_window_id(&win_info.window_id)
-            })?;
-            if ww == 0 || wh == 0 {
-                return Err(HelperError::cua(
-                    DesktopCuaErrorCode::WindowMinimized,
-                    "Target window has zero capture dimensions.",
-                )
-                .with_window_id(&win_info.window_id));
-            }
-            let (root_w, root_h) = x11.root_size();
-            let fully_on_screen = wx >= 0
-                && wy >= 0
-                && i64::from(wx) + i64::from(ww) <= i64::from(root_w)
-                && i64::from(wy) + i64::from(wh) <= i64::from(root_h);
-
-            let (img, backend) = if fully_on_screen {
-                match x11.capture_drawable_rgba(
-                    xid,
-                    0,
-                    0,
-                    ww.min(u32::from(u16::MAX)) as u16,
-                    wh.min(u32::from(u16::MAX)) as u16,
-                ) {
-                    Ok(direct) => (direct, "X11.GetImage.Window"),
-                    Err(_) => {
-                        let clamped = x11.capture_drawable_rgba(
-                            x11.root,
-                            wx.clamp(0, i32::from(i16::MAX)) as i16,
-                            wy.clamp(0, i32::from(i16::MAX)) as i16,
-                            ww.min(root_w.saturating_sub(wx.max(0) as u32))
-                                .min(u32::from(u16::MAX)) as u16,
-                            wh.min(root_h.saturating_sub(wy.max(0) as u32))
-                                .min(u32::from(u16::MAX)) as u16,
-                        )?;
-                        (clamped, "X11.GetImage.RootCrop")
-                    }
-                }
-            } else {
-                let cx0 = wx.max(0);
-                let cy0 = wy.max(0);
-                let cx1 = (i64::from(wx) + i64::from(ww)).min(i64::from(root_w));
-                let cy1 = (i64::from(wy) + i64::from(wh)).min(i64::from(root_h));
-                if cx1 <= i64::from(cx0) || cy1 <= i64::from(cy0) {
+        let (win_phys, captured_phys, image, backend_name, mut redaction_rects) = {
+            let capture_res = (|| -> Result<_, HelperError> {
+                let x11 = self.ensure_x11()?;
+                let (wx, wy, ww, wh) = x11.window_physical_rect(xid).ok_or_else(|| {
+                    HelperError::cua(
+                        DesktopCuaErrorCode::WindowNotFound,
+                        "Failed to query window geometry for screenshot.",
+                    )
+                    .with_window_id(&win_info.window_id)
+                })?;
+                if ww == 0 || wh == 0 {
                     return Err(HelperError::cua(
                         DesktopCuaErrorCode::WindowMinimized,
-                        "Target window is completely off-screen.",
+                        "Target window has zero capture dimensions.",
                     )
                     .with_window_id(&win_info.window_id));
                 }
-                let cw = (cx1 - i64::from(cx0)) as u16;
-                let ch = (cy1 - i64::from(cy0)) as u16;
-                let cropped = x11.capture_drawable_rgba(x11.root, cx0 as i16, cy0 as i16, cw, ch)?;
-                (cropped, "X11.GetImage.RootCrop")
-            };
+                let (root_w, root_h) = x11.root_size();
+                let fully_on_screen = wx >= 0
+                    && wy >= 0
+                    && i64::from(wx) + i64::from(ww) <= i64::from(root_w)
+                    && i64::from(wy) + i64::from(wh) <= i64::from(root_h);
 
-            let overlaps = Self::collect_overlapping_denylisted_rects(
-                x11,
-                Some(xid),
-                (wx, wy, ww, wh),
-                win_info.dpi_scale,
-            );
-            ((wx, wy, ww, wh), img, backend, overlaps)
+                let (img, cap_phys, backend) = if fully_on_screen {
+                    let cap_w = ww.min(u32::from(u16::MAX)) as u16;
+                    let cap_h = wh.min(u32::from(u16::MAX)) as u16;
+                    match x11.capture_drawable_rgba(xid, 0, 0, cap_w, cap_h) {
+                        Ok(direct) => (
+                            direct,
+                            (wx, wy, u32::from(cap_w), u32::from(cap_h)),
+                            "X11.GetImage.Window",
+                        ),
+                        Err(_) => {
+                            let (cx0, cy0, cw, ch) =
+                                compute_root_crop_rect((wx, wy, ww, wh), (root_w, root_h))
+                                    .ok_or_else(|| {
+                                        HelperError::cua(
+                                            DesktopCuaErrorCode::WindowMinimized,
+                                            "Target window is completely off-screen.",
+                                        )
+                                        .with_window_id(&win_info.window_id)
+                                    })?;
+                            let clamped = x11.capture_drawable_rgba(
+                                x11.root,
+                                cx0 as i16,
+                                cy0 as i16,
+                                cw as u16,
+                                ch as u16,
+                            )?;
+                            (clamped, (cx0, cy0, cw, ch), "X11.GetImage.RootCrop")
+                        }
+                    }
+                } else {
+                    let (cx0, cy0, cw, ch) =
+                        compute_root_crop_rect((wx, wy, ww, wh), (root_w, root_h)).ok_or_else(
+                            || {
+                                HelperError::cua(
+                                    DesktopCuaErrorCode::WindowMinimized,
+                                    "Target window is completely off-screen.",
+                                )
+                                .with_window_id(&win_info.window_id)
+                            },
+                        )?;
+                    let cropped = x11.capture_drawable_rgba(
+                        x11.root,
+                        cx0 as i16,
+                        cy0 as i16,
+                        cw as u16,
+                        ch as u16,
+                    )?;
+                    (cropped, (cx0, cy0, cw, ch), "X11.GetImage.RootCrop")
+                };
+
+                let overlaps = Self::collect_overlapping_denylisted_rects(
+                    x11,
+                    Some(xid),
+                    cap_phys,
+                    win_info.dpi_scale,
+                );
+                Ok(((wx, wy, ww, wh), cap_phys, img, backend, overlaps))
+            })();
+            self.check_x11_err(capture_res)?
         };
+
+        let scale = if win_info.dpi_scale > 0.0 {
+            win_info.dpi_scale
+        } else {
+            1.0
+        };
+        let translated_cached_pw =
+            translate_rects_for_crop(cached_password_rects, win_phys, captured_phys, scale);
+        let translated_annotations =
+            translate_annotations_for_crop(cached_annotations, win_phys, captured_phys, scale);
 
         // Gather live AT-SPI2 password rects (even on cold screenshots without prior snapshot).
         if let Some(atspi_conn) = self.ensure_atspi().cloned() {
@@ -3168,36 +3282,29 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                     &atspi_conn,
                     &fb,
                     &fp,
-                    win_phys,
-                    win_info.dpi_scale,
+                    captured_phys,
+                    scale,
                     0,
                     &mut budget,
                     deadline,
                     &mut pw_rects,
                 );
                 if pw_rects.is_empty() {
-                    redaction_rects.extend_from_slice(cached_password_rects);
+                    redaction_rects.extend(translated_cached_pw);
                 } else {
                     redaction_rects.extend(pw_rects);
                 }
             } else {
-                redaction_rects.extend_from_slice(cached_password_rects);
+                if !is_dbus_connection_alive(&atspi_conn) {
+                    self.invalidate_atspi();
+                }
+                redaction_rects.extend(translated_cached_pw);
             }
         } else {
-            redaction_rects.extend_from_slice(cached_password_rects);
+            redaction_rects.extend(translated_cached_pw);
         }
 
-        let scale = if win_info.dpi_scale > 0.0 {
-            win_info.dpi_scale
-        } else {
-            1.0
-        };
-        let logical = DesktopCuaRect::new(
-            f64::from(win_phys.0) / scale,
-            f64::from(win_phys.1) / scale,
-            f64::from(win_phys.2) / scale,
-            f64::from(win_phys.3) / scale,
-        );
+        let logical = physical_rect_to_logical(captured_phys, scale);
 
         Ok(ScreenshotCapture::Raw(RawScreenshotCapture {
             screenshot_id: None,
@@ -3207,7 +3314,7 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
             window_bounds_logical: logical,
             dpi_scale: scale,
             redaction_rects,
-            annotations: cached_annotations.to_vec(),
+            annotations: translated_annotations,
             border_shown: Some(false),
             capture_backend: Some(backend_name.to_string()),
         }))
@@ -3239,8 +3346,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
 
         // 2. Window API operations (`focus`, `move_resize`).
         if params.action == DesktopCuaActionName::Focus {
-            let x11 = self.ensure_x11()?;
-            x11.focus_window(xid, &win_info.window_id)?;
+            let focus_res = self.ensure_x11()?.focus_window(xid, &win_info.window_id);
+            self.check_x11_err(focus_res)?;
             return Ok(DesktopCuaActionResult {
                 ok: true,
                 action: DesktopCuaActionName::Focus,
@@ -3264,8 +3371,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
             let py = (bounds.y * scale).round() as i32;
             let pw = (bounds.width * scale).round().max(1.0) as u32;
             let ph = (bounds.height * scale).round().max(1.0) as u32;
-            let x11 = self.ensure_x11()?;
-            x11.move_resize_window(xid, px, py, pw, ph)?;
+            let mr_res = self.ensure_x11()?.move_resize_window(xid, px, py, pw, ph);
+            self.check_x11_err(mr_res)?;
             return Ok(DesktopCuaActionResult {
                 ok: true,
                 action: DesktopCuaActionName::MoveResize,
@@ -3370,7 +3477,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                 )
                 .with_window_id(&win_info.window_id));
             }
-            self.ensure_x11()?.focus_window(xid, &win_info.window_id)?;
+            let focus_res = self.ensure_x11()?.focus_window(xid, &win_info.window_id);
+            self.check_x11_err(focus_res)?;
             focus_changed = true;
             thread::sleep(Duration::from_millis(30));
         }
@@ -3416,7 +3524,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
             | DesktopCuaActionName::RightClick
             | DesktopCuaActionName::Move => {
                 let (px, py) = resolve_phys(resolved_point);
-                self.ensure_x11()?.warp_and_click(px, py, params.action)?;
+                let res = self.ensure_x11()?.warp_and_click(px, py, params.action);
+                self.check_x11_err(res)?;
             }
             DesktopCuaActionName::Drag => {
                 let (x1, y1) = resolve_phys(resolved_point);
@@ -3438,7 +3547,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                         "drag requires toPoint (or bounds destination)",
                     ));
                 };
-                self.ensure_x11()?.drag_pointer(x1, y1, x2, y2)?;
+                let res = self.ensure_x11()?.drag_pointer(x1, y1, x2, y2);
+                self.check_x11_err(res)?;
             }
             DesktopCuaActionName::Scroll => {
                 let (px, py) = resolve_phys(resolved_point);
@@ -3446,13 +3556,16 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                     .direction
                     .unwrap_or(DesktopCuaScrollDirection::Down);
                 let amount = params.amount.unwrap_or(3).min(20_000);
-                self.ensure_x11()?.scroll_at(px, py, direction, amount)?;
+                let res = self.ensure_x11()?.scroll_at(px, py, direction, amount);
+                self.check_x11_err(res)?;
             }
             DesktopCuaActionName::TypeText | DesktopCuaActionName::SetValue => {
                 if target.is_some() || resolved_point.is_some() {
                     let (px, py) = resolve_phys(resolved_point);
-                    self.ensure_x11()?
-                        .warp_and_click(px, py, DesktopCuaActionName::Click)?;
+                    let click_res = self
+                        .ensure_x11()?
+                        .warp_and_click(px, py, DesktopCuaActionName::Click);
+                    self.check_x11_err(click_res)?;
                     thread::sleep(Duration::from_millis(30));
                 }
 
@@ -3477,13 +3590,17 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                             )
                             .with_window_id(&win_info.window_id));
                         }
+                    } else if !is_dbus_connection_alive(&atspi_conn) {
+                        self.invalidate_atspi();
                     }
                 }
 
                 if params.action == DesktopCuaActionName::SetValue {
                     // Fallback for set_value when EditableText is unavailable: select all before typing/pasting.
-                    self.ensure_x11()?
-                        .send_key_combo(&["Control".to_string(), "a".to_string()])?;
+                    let sel_res = self
+                        .ensure_x11()?
+                        .send_key_combo(&["Control".to_string(), "a".to_string()]);
+                    self.check_x11_err(sel_res)?;
                     thread::sleep(Duration::from_millis(20));
                 }
 
@@ -3498,9 +3615,10 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                     // ASCII keystrokes into Pinyin/Kana candidates and UTF-8/multiline work identically.
                     // Fall back to direct XTest ASCII typing only if CLIPBOARD ownership fails.
                     if let Err(clip_err) = self.paste_utf8_via_clipboard(text, is_terminal) {
-                        match self.ensure_x11()?.try_type_ascii_direct(text) {
+                        let direct = self.ensure_x11()?.try_type_ascii_direct(text);
+                        match direct {
                             Some(Ok(())) => {}
-                            Some(Err(e)) => return Err(e),
+                            Some(Err(e)) => return self.check_x11_err(Err(e)),
                             None => return Err(clip_err),
                         }
                     }
@@ -3516,7 +3634,8 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
                         "press_key keys array must not be empty",
                     ));
                 }
-                self.ensure_x11()?.send_key_combo(keys)?;
+                let res = self.ensure_x11()?.send_key_combo(keys);
+                self.check_x11_err(res)?;
             }
             DesktopCuaActionName::Focus
             | DesktopCuaActionName::MoveResize
@@ -3540,5 +3659,98 @@ impl DesktopCuaDriver for LinuxDesktopCuaDriver {
         self.x11 = None;
         self.atspi_dbus = None;
         self.session_dbus = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_and_dbus_reconnect_reset_clears_cached_handles_on_transport_errors() {
+        assert!(is_x11_transport_error(&HelperError::rpc(
+            -32603,
+            "X11 GetImage send failed: Broken pipe"
+        )));
+        assert!(is_x11_transport_error(&HelperError::rpc(
+            -32603,
+            "XTest button press failed: connection closed"
+        )));
+        assert!(is_x11_transport_error(&HelperError::cua(
+            DesktopCuaErrorCode::NoActiveDisplay,
+            "No display"
+        )));
+        assert!(!is_x11_transport_error(&HelperError::cua(
+            DesktopCuaErrorCode::WindowNotFound,
+            "Window missing"
+        )));
+
+        let mut driver = LinuxDesktopCuaDriver {
+            env: DiscoveredLinuxEnv {
+                display: Some(":99".to_string()),
+                xauthority: None,
+                dbus_session_bus_address: None,
+                at_spi_bus: Some("unix:path=/tmp/stale-atspi.sock".to_string()),
+                xdg_runtime_dir: None,
+            },
+            x11: None,
+            session_dbus: None,
+            atspi_dbus: None,
+            restored_clipboard: None,
+        };
+
+        // Transport error resets X11 state without panicking.
+        let err: Result<(), HelperError> = Err(HelperError::rpc(
+            -32603,
+            "X11 flush failed: Broken pipe",
+        ));
+        assert!(driver.check_x11_err(err).is_err());
+        assert!(driver.x11.is_none());
+
+        // Invalidating AT-SPI clears both cached connection and stale bus address so next
+        // ensure_atspi() refreshes discovery cleanly.
+        driver.invalidate_atspi();
+        assert!(driver.atspi_dbus.is_none());
+        assert!(driver.env.at_spi_bus.is_none());
+    }
+
+    #[test]
+    fn reap_child_in_background_leaves_zero_zombies() {
+        let child = Command::new("/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /bin/true");
+        let pid = child.id();
+
+        reap_child_in_background(child);
+
+        let proc_stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        while Instant::now() < deadline {
+            match fs::read_to_string(&proc_stat_path) {
+                Err(_) => {
+                    reaped = true;
+                    break;
+                }
+                Ok(content) => {
+                    // If the PID were ever recycled immediately, verify it is not a zombie ('Z').
+                    if let Some(after_comm) = content.rfind(") ") {
+                        let state = content[after_comm + 2..].chars().next().unwrap_or('?');
+                        if state != 'Z' {
+                            thread::sleep(Duration::from_millis(10));
+                        } else {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            reaped,
+            "spawned child pid {pid} remained unreaped (<defunct> zombie) in /proc/{pid}/stat"
+        );
     }
 }

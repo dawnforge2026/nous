@@ -4,8 +4,30 @@ import type {
   OutboundResponse,
 } from "@nous/protocol";
 
+export interface ChannelAdapterHealthSnapshot {
+  platform?: string;
+  connected: boolean;
+  lastInboundAt?: number | null;
+  lastOutboundAt?: number | null;
+  lastError?: string | null;
+  configuredAuth?: boolean;
+}
+
+export interface ChannelTestMessageParams {
+  targetChatId?: string;
+  text?: string;
+}
+
+export interface ChannelTestMessageResult {
+  ok: boolean;
+  externalMessageId?: string;
+  targetChatId?: string;
+  message?: string;
+}
+
 export interface ChannelAdapter {
   readonly id: string;
+  readonly platform?: string;
   readonly capabilities: ChannelCapabilities;
   start(onInbound: (env: InboundEnvelope) => Promise<void>): Promise<void>;
   stop(): Promise<void>;
@@ -13,6 +35,10 @@ export interface ChannelAdapter {
   recall?(externalMessageId: string): Promise<void>;
   /** Optional startup hook allowing adapters to restore persisted opaque `channel_bindings.meta` entries across Hub restarts. */
   hydrateBindings?(bindings: Array<{ externalKey: string; meta: Record<string, unknown> }>): void;
+  /** Optional non-secret runtime health snapshot for management console observability. */
+  getHealthSnapshot?(): ChannelAdapterHealthSnapshot;
+  /** Optional owner-only connectivity ping test hook. */
+  sendTestMessage?(params: ChannelTestMessageParams): Promise<ChannelTestMessageResult>;
 }
 
 export interface ArtifactUploadResult {

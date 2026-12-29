@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
-  applyMigrationV35,
+  applyMigrationV38,
   CoreDatabase,
   CoreEventBus,
   CoreOrchestrator,
   SCHEMA_VERSION,
 } from "./index.js";
 
-describe("CoreEngine v35 workflow_runs & hook cooldown store", () => {
-  it("applies migration v35 idempotently and manages workflow runs, stages, cooldowns, and hook_recipe origin detection", () => {
+describe("CoreEngine v38 workflow_runs & hook cooldown store", () => {
+  it("applies migration v38 idempotently and manages workflow runs, stages, cooldowns, and hook_recipe origin detection", () => {
     const coreDb = new CoreDatabase(":memory:");
-    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(35);
-    applyMigrationV35(coreDb.db);
-    applyMigrationV35(coreDb.db);
+    expect(SCHEMA_VERSION).toBeGreaterThanOrEqual(38);
+    applyMigrationV38(coreDb.db);
+    applyMigrationV38(coreDb.db);
 
     const eventBus = new CoreEventBus();
     const orch = new CoreOrchestrator(coreDb, eventBus);

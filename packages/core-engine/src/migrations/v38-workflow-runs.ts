@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /**
- * Standalone, 100% idempotent SQLite migration v35:
+ * Standalone, 100% idempotent SQLite migration v38:
  * - Creates `workflow_runs`, `workflow_stage_runs`, and `workflow_hook_cooldowns`
  *   tables + indexes for executable multi-step Workflow Recipes and event-driven
  *   `run_recipe` observer hook cooldown/loop-breaker tracking.
  */
-export function applyMigrationV35(db: DatabaseSync): void {
+export function applyMigrationV38(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS workflow_runs (
       id                   TEXT PRIMARY KEY,
