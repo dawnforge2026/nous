@@ -123,6 +123,26 @@ export class ChannelCronDraftService {
     }));
   }
 
+  public listAllChannelBindings(): ChannelBindingRecord[] {
+    const rows = this.ctx.coreDb.db
+      .prepare("SELECT * FROM channel_bindings ORDER BY updated_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      channelId: String(row.channel_id),
+      externalKey: String(row.external_key),
+      sessionId: String(row.session_id),
+      meta: JSON.parse(String(row.meta_json)),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  public deleteChannelBinding(channelId: string, externalKey: string): boolean {
+    const info = this.ctx.coreDb.db
+      .prepare("DELETE FROM channel_bindings WHERE channel_id = ? AND external_key = ?")
+      .run(channelId, externalKey);
+    return Number(info.changes) > 0;
+  }
+
   public enqueueChannelOutbound(
     sessionId: string,
     channelId: string,

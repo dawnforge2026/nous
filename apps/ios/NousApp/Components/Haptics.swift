@@ -15,36 +15,42 @@ enum Haptics {
 
     static func light() {
         #if canImport(UIKit)
+        lightImpact.prepare()
         lightImpact.impactOccurred()
         #endif
     }
 
     static func medium() {
         #if canImport(UIKit)
+        mediumImpact.prepare()
         mediumImpact.impactOccurred()
         #endif
     }
 
     static func selection() {
         #if canImport(UIKit)
+        selectionGenerator.prepare()
         selectionGenerator.selectionChanged()
         #endif
     }
 
     static func success() {
         #if canImport(UIKit)
+        notificationGenerator.prepare()
         notificationGenerator.notificationOccurred(.success)
         #endif
     }
 
     static func warning() {
         #if canImport(UIKit)
+        notificationGenerator.prepare()
         notificationGenerator.notificationOccurred(.warning)
         #endif
     }
 
     static func error() {
         #if canImport(UIKit)
+        notificationGenerator.prepare()
         notificationGenerator.notificationOccurred(.error)
         #endif
     }

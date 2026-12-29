@@ -361,28 +361,35 @@ struct InAppAlertBannerView: View {
     @State private var dragOffsetY: CGFloat = 0
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(accentColor.opacity(0.14))
-                    .frame(width: 34, height: 34)
-                Image(systemName: iconName)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(accentColor)
-            }
+        HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(accentColor.opacity(0.14))
+                        .frame(width: 34, height: 34)
+                    Image(systemName: iconName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(alert.title)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(NousTheme.inkPrimary)
-                    .lineLimit(1)
-                Text(alert.body)
-                    .font(.caption2)
-                    .foregroundStyle(NousTheme.inkSecondary)
-                    .lineLimit(2)
-            }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(alert.title)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(NousTheme.inkPrimary)
+                        .lineLimit(1)
+                    Text(alert.body)
+                        .font(.caption2)
+                        .foregroundStyle(NousTheme.inkSecondary)
+                        .lineLimit(2)
+                }
 
-            Spacer(minLength: 4)
+                Spacer(minLength: 4)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                Haptics.medium()
+                onOpen()
+            }
 
             Button {
                 Haptics.medium()
@@ -392,8 +399,10 @@ struct InAppAlertBannerView: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 7)
                     .background(buttonFillColor, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(CalmPressButtonStyle())
             .accessibilityIdentifier("in-app-alert-open-button")
@@ -405,26 +414,22 @@ struct InAppAlertBannerView: View {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(NousTheme.inkTertiary)
-                    .frame(width: 28, height: 28)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.t("Dismiss alert", "关闭提醒"))
             .accessibilityIdentifier("in-app-alert-dismiss-button")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(accentColor.opacity(0.32), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.14), radius: 12, y: 6)
-        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .onTapGesture {
-            Haptics.medium()
-            onOpen()
-        }
         .offset(y: min(0, dragOffsetY))
         .gesture(
             DragGesture(minimumDistance: 8)

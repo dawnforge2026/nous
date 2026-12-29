@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   ArrowDown,
@@ -655,7 +655,7 @@ export interface SessionActionDockProps {
  * Surfaces pending Decisions, 4-tier L2 Approvals, Browser Takeovers, and Knowledge Drafts for the
  * current session, its rollover chain, and delegated child sessions so the owner can resolve them in place.
  */
-export function SessionActionDock({
+export const SessionActionDock = memo(function SessionActionDock({
   hubUrl,
   theme = "light",
   session,
@@ -1443,4 +1443,4 @@ export function SessionActionDock({
       />
     </section>
   );
-}
+});

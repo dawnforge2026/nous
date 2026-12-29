@@ -9,6 +9,7 @@ export interface SessionLiveStreamSnapshot {
   readonly liveStepUsage: LiveStepUsage | null;
   readonly liveStreamRate: LiveStreamRateSnapshot | null;
   readonly liveDurableEvents: readonly DurableEventRecord[] | undefined;
+  readonly durableEventTick: number;
 }
 
 export const EMPTY_SESSION_LIVE_SNAPSHOT: SessionLiveStreamSnapshot = Object.freeze({
@@ -17,6 +18,21 @@ export const EMPTY_SESSION_LIVE_SNAPSHOT: SessionLiveStreamSnapshot = Object.fre
   liveStepUsage: null,
   liveStreamRate: null,
   liveDurableEvents: undefined,
+  durableEventTick: 0,
+});
+
+export interface SessionStreamMetaSnapshot {
+  readonly hasLiveContent: boolean;
+  readonly liveStepUsage: LiveStepUsage | null;
+  readonly liveDurableEvents: readonly DurableEventRecord[] | undefined;
+  readonly durableEventTick: number;
+}
+
+export const EMPTY_SESSION_STREAM_META: SessionStreamMetaSnapshot = Object.freeze({
+  hasLiveContent: false,
+  liveStepUsage: null,
+  liveDurableEvents: undefined,
+  durableEventTick: 0,
 });
 
 export const EMPTY_STEP_USAGE_MAP: Readonly<Record<string, LiveStepUsage>> = Object.freeze({});
@@ -64,8 +80,11 @@ export class LiveStreamStore {
   private readonly stepUsageBySession = new Map<string, LiveStepUsage>();
   private readonly streamRateBySession = new Map<string, LiveStreamRateSnapshot>();
   private readonly durableEventsBySession = new Map<string, DurableEventRecord[]>();
+  private readonly durableEventTickBySession = new Map<string, number>();
   private readonly snapshotCache = new Map<string, SessionLiveStreamSnapshot>();
+  private readonly metaSnapshotCache = new Map<string, SessionStreamMetaSnapshot>();
   private readonly sessionListeners = new Map<string, Set<() => void>>();
+  private readonly metaListeners = new Map<string, Set<() => void>>();
   private readonly stepUsageListeners = new Set<(changedIds: ReadonlySet<string>) => void>();
   private stepUsageMapCache: Record<string, LiveStepUsage> =
     EMPTY_STEP_USAGE_MAP as Record<string, LiveStepUsage>;
@@ -76,13 +95,15 @@ export class LiveStreamStore {
     const liveStepUsage = this.stepUsageBySession.get(sid) ?? null;
     const liveStreamRate = this.streamRateBySession.get(sid) ?? null;
     const liveDurableEvents = this.durableEventsBySession.get(sid);
+    const durableEventTick = this.durableEventTickBySession.get(sid) ?? 0;
 
     if (
       !liveText &&
       !liveThinking &&
       !liveStepUsage &&
       !liveStreamRate &&
-      (!liveDurableEvents || liveDurableEvents.length === 0)
+      (!liveDurableEvents || liveDurableEvents.length === 0) &&
+      durableEventTick === 0
     ) {
       this.snapshotCache.delete(sid);
     } else {
@@ -94,6 +115,7 @@ export class LiveStreamStore {
           liveStepUsage,
           liveStreamRate,
           liveDurableEvents,
+          durableEventTick,
         }),
       );
     }
@@ -102,6 +124,42 @@ export class LiveStreamStore {
     if (listeners && listeners.size > 0) {
       for (const listener of [...listeners]) {
         listener();
+      }
+    }
+
+    // Notify low-frequency meta subscribers ONLY when boolean live activity, step usage,
+    // hydrated durable events, or durable event ticks actually change (0 notifications during 60fps text/thinking deltas).
+    const hasLiveContent = Boolean(liveText || liveThinking);
+    const prevMeta = this.metaSnapshotCache.get(sid) ?? EMPTY_SESSION_STREAM_META;
+    if (
+      prevMeta.hasLiveContent !== hasLiveContent ||
+      prevMeta.liveStepUsage !== liveStepUsage ||
+      prevMeta.liveDurableEvents !== liveDurableEvents ||
+      prevMeta.durableEventTick !== durableEventTick
+    ) {
+      if (
+        !hasLiveContent &&
+        !liveStepUsage &&
+        (!liveDurableEvents || liveDurableEvents.length === 0) &&
+        durableEventTick === 0
+      ) {
+        this.metaSnapshotCache.delete(sid);
+      } else {
+        this.metaSnapshotCache.set(
+          sid,
+          Object.freeze({
+            hasLiveContent,
+            liveStepUsage,
+            liveDurableEvents,
+            durableEventTick,
+          }),
+        );
+      }
+      const mListeners = this.metaListeners.get(sid);
+      if (mListeners && mListeners.size > 0) {
+        for (const listener of [...mListeners]) {
+          listener();
+        }
       }
     }
   }
@@ -142,6 +200,28 @@ export class LiveStreamStore {
       curr.delete(listener);
       if (curr.size === 0) {
         this.sessionListeners.delete(sessionId);
+      }
+    };
+  }
+
+  getSessionMetaSnapshot(sessionId: string | null | undefined): SessionStreamMetaSnapshot {
+    if (!sessionId) return EMPTY_SESSION_STREAM_META;
+    return this.metaSnapshotCache.get(sessionId) ?? EMPTY_SESSION_STREAM_META;
+  }
+
+  subscribeSessionMeta(sessionId: string, listener: () => void): () => void {
+    let set = this.metaListeners.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.metaListeners.set(sessionId, set);
+    }
+    set.add(listener);
+    return () => {
+      const curr = this.metaListeners.get(sessionId);
+      if (!curr) return;
+      curr.delete(listener);
+      if (curr.size === 0) {
+        this.metaListeners.delete(sessionId);
       }
     };
   }
@@ -261,6 +341,29 @@ export class LiveStreamStore {
     this.rebuildSessionSnapshot(sessionId);
   }
 
+  bumpDurableEventTick(sessionId: string): void {
+    if (!sessionId) return;
+    this.durableEventTickBySession.set(
+      sessionId,
+      (this.durableEventTickBySession.get(sessionId) ?? 0) + 1,
+    );
+    this.rebuildSessionSnapshot(sessionId);
+  }
+
+  bumpDurableEventTicks(sessionIds: Iterable<string>): void {
+    const unique = new Set<string>();
+    for (const sid of sessionIds) {
+      if (sid) unique.add(sid);
+    }
+    for (const sid of unique) {
+      this.durableEventTickBySession.set(
+        sid,
+        (this.durableEventTickBySession.get(sid) ?? 0) + 1,
+      );
+      this.rebuildSessionSnapshot(sid);
+    }
+  }
+
   pruneForSessions(nextSessions: readonly SessionSummary[]): void {
     const activeIds = new Set<string>();
     const knownIds = new Set<string>();
@@ -305,6 +408,12 @@ export class LiveStreamStore {
         touched.add(sid);
       }
     }
+    for (const sid of [...this.durableEventTickBySession.keys()]) {
+      if (!knownIds.has(sid)) {
+        this.durableEventTickBySession.delete(sid);
+        touched.add(sid);
+      }
+    }
 
     if (changedStepUsage.size > 0) {
       this.rebuildStepUsageMap(changedStepUsage);
@@ -321,6 +430,7 @@ export class LiveStreamStore {
       ...this.stepUsageBySession.keys(),
       ...this.streamRateBySession.keys(),
       ...this.durableEventsBySession.keys(),
+      ...this.durableEventTickBySession.keys(),
       ...this.snapshotCache.keys(),
     ]);
     const changedStepUsage = new Set<string>(this.stepUsageBySession.keys());
@@ -330,7 +440,9 @@ export class LiveStreamStore {
     this.stepUsageBySession.clear();
     this.streamRateBySession.clear();
     this.durableEventsBySession.clear();
+    this.durableEventTickBySession.clear();
     this.snapshotCache.clear();
+    this.metaSnapshotCache.clear();
 
     if (changedStepUsage.size > 0) {
       this.rebuildStepUsageMap(changedStepUsage);
@@ -339,6 +451,12 @@ export class LiveStreamStore {
       const listeners = this.sessionListeners.get(sid);
       if (listeners && listeners.size > 0) {
         for (const listener of [...listeners]) {
+          listener();
+        }
+      }
+      const mListeners = this.metaListeners.get(sid);
+      if (mListeners && mListeners.size > 0) {
+        for (const listener of [...mListeners]) {
           listener();
         }
       }
@@ -379,6 +497,35 @@ export function useSessionLiveStream(
     sessionId ? subscribe : NOOP_SUBSCRIBE,
     getSnapshot,
     () => EMPTY_SESSION_LIVE_SNAPSHOT,
+  );
+}
+
+/**
+ * Low-frequency metadata selector for `ConversationStage` / `useConversationStream`:
+ * re-renders ONLY when `hasLiveContent` flips (`false <-> true`), `liveStepUsage` updates,
+ * or hydrated terminal `liveDurableEvents` arrive — stays at 0 re-renders during 60fps token deltas.
+ */
+export function useSessionStreamMeta(
+  sessionId: string | null | undefined,
+  store: LiveStreamStore = liveStreamStore,
+): SessionStreamMetaSnapshot {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!sessionId) return () => undefined;
+      return store.subscribeSessionMeta(sessionId, onStoreChange);
+    },
+    [sessionId, store],
+  );
+
+  const getSnapshot = useCallback(
+    () => store.getSessionMetaSnapshot(sessionId),
+    [sessionId, store],
+  );
+
+  return useSyncExternalStore(
+    sessionId ? subscribe : NOOP_SUBSCRIBE,
+    getSnapshot,
+    () => EMPTY_SESSION_STREAM_META,
   );
 }
 

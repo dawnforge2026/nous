@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { toast } from "sonner";
 import {
@@ -256,6 +256,23 @@ export function BotMcpServersCard({
   );
   const [revealedKeys, setRevealedKeys] = useState<Record<string, boolean>>({});
 
+  const activeBotIdRef = useRef(bot.id);
+  const prevBotIdRef = useRef(bot.id);
+  activeBotIdRef.current = bot.id;
+
+  // Reset modal, draft, and probe caches whenever the active Bot switches (even if unkeyed)
+  useEffect(() => {
+    if (prevBotIdRef.current === bot.id) return;
+    prevBotIdRef.current = bot.id;
+    setModalOpen(false);
+    setEditingOriginalName(null);
+    setDraft(createEmptyDraft());
+    setSaving(false);
+    setProbingNames({});
+    setProbeResults({});
+    setRevealedKeys({});
+  }, [bot.id]);
+
   const validationError = validateMcpEditorDraft(draft, servers, editingOriginalName);
 
   function openAddModal() {
@@ -280,9 +297,11 @@ export function BotMcpServersCard({
   }
 
   async function handleProbeExisting(serverName: string) {
+    const capturedBotId = bot.id;
     setProbingNames((prev) => ({ ...prev, [serverName]: true }));
     try {
-      const res = await probeBotMcpServer(hubUrl, bot.id, { serverName });
+      const res = await probeBotMcpServer(hubUrl, capturedBotId, { serverName });
+      if (activeBotIdRef.current !== capturedBotId) return;
       setProbeResults((prev) => ({ ...prev, [serverName]: res }));
       if (res.ok) {
         toast.success(`MCP 服务 "${serverName}" 探测通过 (${res.latencyMs}ms)`);
@@ -290,6 +309,7 @@ export function BotMcpServersCard({
         toast.warning(`MCP 服务 "${serverName}" 探测未通过：${res.message}`);
       }
     } catch (err) {
+      if (activeBotIdRef.current !== capturedBotId) return;
       const msg = err instanceof Error ? err.message : "探测失败";
       setProbeResults((prev) => ({
         ...prev,
@@ -303,7 +323,9 @@ export function BotMcpServersCard({
       }));
       toast.error(msg);
     } finally {
-      setProbingNames((prev) => ({ ...prev, [serverName]: false }));
+      if (activeBotIdRef.current === capturedBotId) {
+        setProbingNames((prev) => ({ ...prev, [serverName]: false }));
+      }
     }
   }
 
@@ -704,7 +726,7 @@ export function BotMcpServersCard({
                     const sensitive = isSensitiveFieldName(entry.name) || entry.value === MASKED_SECRET_PLACEHOLDER;
                     const revealed = Boolean(revealedKeys[rowKey]);
                     return (
-                      <div key={rowKey} style={{ display: "grid", gridTemplateColumns: "1fr 1.3fr auto auto", gap: 6 }}>
+                      <div key={rowKey} className="nous-form-grid-kv">
                         <input
                           className="ui-input mono"
                           placeholder="Header 名称 (如 Authorization)"
@@ -728,6 +750,7 @@ export function BotMcpServersCard({
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             style={{ height: 32 }}
                             title={revealed ? "隐藏" : "显示"}
+                            aria-label={revealed ? "隐藏请求头值" : "显示请求头值"}
                             onClick={() =>
                               setRevealedKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
                             }
@@ -753,7 +776,7 @@ export function BotMcpServersCard({
               </>
             ) : (
               <>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr", gap: 10 }}>
+                <div className="nous-form-grid-2">
                   <div>
                     <label
                       htmlFor="bot-mcp-command-input"
@@ -806,7 +829,7 @@ export function BotMcpServersCard({
                     const rowKey = `env-${idx}`;
                     const revealed = Boolean(revealedKeys[rowKey]);
                     return (
-                      <div key={rowKey} style={{ display: "grid", gridTemplateColumns: "1fr 1.3fr auto auto", gap: 6 }}>
+                      <div key={rowKey} className="nous-form-grid-kv">
                         <input
                           className="ui-input mono"
                           placeholder="变量名 (如 API_KEY)"
@@ -829,6 +852,7 @@ export function BotMcpServersCard({
                           className="ui-btn ui-btn-ghost ui-btn-xs"
                           style={{ height: 32 }}
                           title={revealed ? "隐藏" : "显示"}
+                          aria-label={revealed ? "隐藏环境变量值" : "显示环境变量值"}
                           onClick={() =>
                             setRevealedKeys((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
                           }

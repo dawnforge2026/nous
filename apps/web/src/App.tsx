@@ -32,7 +32,9 @@ import { isTauriDesktop, shouldSuppressPrimaryDesktopEffects } from "./lib/tauri
 import { readSavedSidebarHidden, saveSidebarHidden } from "./lib/ui-prefs.js";
 import { ConfirmProvider } from "./components/ConfirmDialog.js";
 import { ConnectHubScreen } from "./components/ConnectHubScreen.js";
+import { FindInPageBar } from "./components/FindInPageBar.js";
 import { RightInspector } from "./components/RightInspector.js";
+import { SpotlightHudView } from "./views/SpotlightHudView.js";
 import { CenterStage } from "./components/layout/CenterStage.js";
 import { CockpitModals } from "./components/layout/CockpitModals.js";
 import { CockpitSidebar, CollapsedSidebarRail } from "./components/layout/CockpitSidebar.js";
@@ -190,6 +192,7 @@ function AppShell() {
   });
 
   useCockpitShortcuts({
+    disabled: nav.route.kind === "spotlight",
     isMobileViewport,
     inspectorOpen: nav.inspectorOpen,
     cmdkOpen,
@@ -215,7 +218,7 @@ function AppShell() {
     workstreamDirtyRef: nav.workstreamDirtyRef,
   });
 
-  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
+  useAppShellEvents({ inspectorOpen: nav.inspectorOpen, inspectorTab: nav.inspectorTab, inspectedSessionId: cockpit.inspectedSession?.id ?? nav.inspectedSessionId, openInspector: nav.openInspector, closeInspectorPanel: nav.closeInspectorPanel, routeRef: nav.routeRef, navigateGuardedRef: nav.navigateGuardedRef, activeSessionNodeId: cockpit.activeSession?.nodeId, setNeedsYouDrawerOpen });
 
   const isMacOverlay = Boolean(conn.desktopInfo?.overlayTitlebar);
   const isMacFullscreen = useMacFullscreen(isMacOverlay, conn.desktopInfo?.isFullscreen);
@@ -223,17 +226,27 @@ function AppShell() {
   const hasMacVibrancy = Boolean(conn.desktopInfo?.macVibrancy);
   const toastTopOffset = computeToastTopOffset(hasCustomTitlebar);
 
+  // Dedicated chromeless Spotlight Quick-Dispatch HUD route (`#/spotlight`)
+  if (nav.route.kind === "spotlight" && conn.connState !== "auth_required" && conn.connState !== "connection_error") {
+    return (
+      <>
+        <Toaster position="top-right" offset={{ top: 12, right: 12 }} theme={resolvedTheme} richColors />
+        <SpotlightHudView
+          hubUrl={conn.hubUrl} booting={conn.connState === "booting"} theme={resolvedTheme}
+          bots={conn.bots} nodes={conn.nodes} inbox={conn.inbox}
+          onRefreshInbox={() => void conn.refreshInbox()} onRefreshSessions={() => void conn.refreshSessions()}
+        />
+      </>
+    );
+  }
+
   // Booting splash
   if (conn.connState === "booting") {
     return (
       <DesktopChromeFrame customTitlebar={hasCustomTitlebar} macVibrancy={hasMacVibrancy} opaqueBackground>
         <div
           {...macDragRegionProps(isMacOverlay)}
-          style={{
-            flex: 1, minHeight: 0, width: "100%", display: "flex", alignItems: "center",
-            justifyContent: "center", gap: 10, background: "var(--bg-canvas)",
-            color: "var(--text-muted)", fontSize: 13.5,
-          }}
+          style={{ flex: 1, minHeight: 0, width: "100%", display: "flex", alignItems: "center", justifyContent: "center", gap: 10, background: "var(--bg-canvas)", color: "var(--text-muted)", fontSize: 13.5 }}
         >
           <RefreshCw size={16} className="animate-spin" color="var(--accent-primary)" />
           <span>正在连接 Nous Hub ({conn.hubUrl})...</span>
@@ -249,22 +262,12 @@ function AppShell() {
         <Toaster position="top-right" offset={{ top: toastTopOffset, right: 16 }} theme={resolvedTheme} richColors />
         <div style={{ flex: 1, minHeight: 0, width: "100%", overflow: "auto" }}>
           <ConnectHubScreen
-            hubUrl={conn.hubUrl}
-            mode={conn.connState}
-            errorDetail={conn.connError}
-            connecting={conn.connecting}
-            theme={resolvedTheme}
-            isDesktop={isTauriDesktop()}
-            isMacOverlay={isMacOverlay}
-            isFirstTimeSetup={conn.isFirstTimeSetup}
-            localProfiles={conn.localProfiles}
-            savedHubs={conn.savedHubs}
-            onToggleTheme={toggleLightDarkTheme}
-            onChangeHubUrl={(u) => { savePersistedHubUrl(u); conn.setHubUrl(u); }}
-            onSubmitAuth={conn.handleSubmitAuth}
-            onRetryConnection={conn.handleRetryConnection}
-            onConnectLocalProfile={conn.handleConnectLocalProfile}
-            onConnectSavedHub={conn.handleConnectSavedHub}
+            hubUrl={conn.hubUrl} mode={conn.connState} errorDetail={conn.connError} connecting={conn.connecting}
+            theme={resolvedTheme} isDesktop={isTauriDesktop()} isMacOverlay={isMacOverlay}
+            isFirstTimeSetup={conn.isFirstTimeSetup} localProfiles={conn.localProfiles} savedHubs={conn.savedHubs}
+            onToggleTheme={toggleLightDarkTheme} onChangeHubUrl={(u) => { savePersistedHubUrl(u); conn.setHubUrl(u); }}
+            onSubmitAuth={conn.handleSubmitAuth} onRetryConnection={conn.handleRetryConnection}
+            onConnectLocalProfile={conn.handleConnectLocalProfile} onConnectSavedHub={conn.handleConnectSavedHub}
             onRemoveSavedHub={(id) => conn.setSavedHubs(removeSavedHub(id))}
           />
         </div>
@@ -338,6 +341,7 @@ function AppShell() {
       onConnectLocalProfile={conn.handleConnectLocalProfile}
       onConnectSavedHub={conn.handleConnectSavedHub}
       onDisconnect={conn.handleDisconnect}
+      onRefreshSessions={conn.refreshSessions}
     />
   );
 
@@ -407,6 +411,7 @@ function AppShell() {
         setCreateWorkstreamOpen(true);
       }}
       onOpenInspector={nav.openInspector}
+      onToggleInspector={cockpit.toggleInspectorSmart}
       onOpenInspectorFile={nav.handleOpenInspectorFile}
       onOpenSessionWithTrace={(sessionId) => {
         void nav
@@ -665,6 +670,7 @@ function AppShell() {
         hubUrl={conn.hubUrl} inbox={conn.inbox} bots={conn.bots} nodes={conn.nodes} theme={resolvedTheme}
         onOpenSession={(sid) => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "session", sessionId: sid }, { highlightTurnIndex: null }); }}
         onOpenBrowserTakeover={(params) => { setNeedsYouDrawerOpen(false); nav.navigateAndCloseDrawer({ kind: "browser", ...params }); }}
+        onOpenTerminal={(target) => { setNeedsYouDrawerOpen(false); nav.openInspector("info", { nodeId: target.nodeId, terminalName: target.terminalName, worktreePath: target.cwd ?? undefined }); }}
         onOpenNodes={() => { setNeedsYouDrawerOpen(false); void nav.navigateGuarded({ kind: "nodes" }); }}
         onRefresh={() => { void conn.refreshInbox(); void conn.refreshSessions(); }}
       />
@@ -685,6 +691,8 @@ function AppShell() {
         onRefreshBots={conn.refreshBots} onRefreshProjects={conn.refreshProjects}
         onRefreshSessions={conn.refreshSessions} onRefreshWorkstreams={conn.refreshWorkstreams}
       />
+
+      <FindInPageBar routeKind={nav.route.kind} />
     </DesktopChromeFrame>
   );
 }

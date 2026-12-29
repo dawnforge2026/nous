@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { z } from "zod";
 import { GuardrailError } from "@nous/core-engine";
 import {
   AgentAnomalyKindSchema,
@@ -19,7 +20,11 @@ import {
 import type { HubContext } from "../context.js";
 import { getAnomalyService } from "../services/anomaly-service.js";
 import { federationHttpRequest } from "../services/federation.js";
-import { parseObservatoryQuery } from "../utils/http-helpers.js";
+import { parseJsonObjectBody, parseObservatoryQuery } from "../utils/http-helpers.js";
+
+const ObservatoryCompactBodySchema = z.object({
+  olderThanDays: z.number().finite().min(1).max(3650).default(30),
+});
 
 export const REMOTE_TRACE_TIMEOUT_MS = 1_500;
 export const REMOTE_TRACE_CACHE_TTL_MS = 15_000;
@@ -507,8 +512,21 @@ export function registerObservatoryRoutes(app: Hono, ctx: HubContext): void {
   });
 
   app.post("/api/v1/observatory/compact", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { olderThanDays?: number };
-    const days = typeof body.olderThanDays === "number" ? body.olderThanDays : 30;
+    const parsedObj = await parseJsonObjectBody(c, { allowEmpty: true });
+    if (!parsedObj.ok) return parsedObj.response;
+    const validated = ObservatoryCompactBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const days = validated.data.olderThanDays;
     const compacted = ctx.orchestrator.compactColdToolResults(days * 24 * 60 * 60 * 1000);
     return c.json({ compacted, olderThanDays: days });
   });

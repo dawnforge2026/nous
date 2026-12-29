@@ -16,6 +16,7 @@ const MAX_INSPECTOR_PANE_STATES = 20;
 
 const VALID_INSPECTOR_TABS = new Set<InspectorTab>([
   "sidechat",
+  "deliverables",
   "diff",
   "child",
   "schedule",
@@ -27,6 +28,7 @@ const VALID_INSPECTOR_TABS = new Set<InspectorTab>([
 const VALID_WORKSTREAM_SUBTABS = new Set<WorkstreamSubTab>([
   "brief",
   "sessions",
+  "recipes",
   "trace",
   "worktrees",
   "archive",
@@ -334,6 +336,7 @@ export interface InspectorSessionPaneState {
   visitedDiff?: boolean;
   visitedFiles?: boolean;
   visitedSidechat?: boolean;
+  visitedDeliverables?: boolean;
   openFilePath?: string | null;
   filesTreeCollapsed?: boolean;
   filesExpandedDirs?: Record<string, boolean>;

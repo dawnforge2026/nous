@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { runGit } from "@nous/git-workspace";
+import { withGitRepoLock } from "./git-repo-lock.js";
 import {
   KNOWLEDGE_COMMIT_SHA_REGEX,
   SKILL_SLUG_REGEX,
@@ -50,6 +51,8 @@ import {
   type PromptTemplateUpsertInput,
   type SkillDraft,
   type SkillIndexEntry,
+  type WorkflowRecipeInput,
+  type WorkflowRecipeRecord,
 } from "@nous/protocol";
 import {
   extractInvariantGuards,
@@ -86,6 +89,14 @@ import {
   parsePromptTemplateMarkdown,
   serializePromptTemplateMarkdown,
 } from "./templates.js";
+import {
+  assertValidRecipeSlug,
+  BUILTIN_WORKFLOW_RECIPES,
+  getBuiltinWorkflowRecipe,
+  isBuiltinWorkflowRecipeSlug,
+  parseWorkflowRecipeJson,
+  serializeWorkflowRecipeJson,
+} from "./recipes.js";
 import {
   MemoryStore,
   toProjectSlug,
@@ -644,6 +655,10 @@ export class KnowledgeRegistry {
   }
 
   public async init(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
+    return withGitRepoLock(this.rootDir, () => this.initUnlocked(opts));
+  }
+
+  private async initUnlocked(opts: { soulMd?: string; invariantsMd?: string } = {}): Promise<void> {
     mkdirSync(this.rootDir, { recursive: true });
     for (const sub of ["global", "global/skills", "skills", "packs", "bots"]) {
       const subAbs = join(this.rootDir, sub);
@@ -1407,6 +1422,13 @@ export class KnowledgeRegistry {
     draft: SkillDraft,
     opts: { removeInvariantIds?: string[]; targetBotSlug?: string } = {},
   ): Promise<ApplyDraftResult> {
+    return withGitRepoLock(this.rootDir, () => this.applyApprovedDraftUnlocked(draft, opts));
+  }
+
+  private async applyApprovedDraftUnlocked(
+    draft: SkillDraft,
+    opts: { removeInvariantIds?: string[]; targetBotSlug?: string } = {},
+  ): Promise<ApplyDraftResult> {
     assertNoSecrets(draft.contentMd);
 
     let relativePath: string;
@@ -1672,6 +1694,13 @@ export class KnowledgeRegistry {
    * `git revert --abort` and throws `KnowledgeGuardError("REVERT_CONFLICT", ...)`.
    */
   public async revertCommit(
+    sha: string,
+    opts: { authorName?: string } = {},
+  ): Promise<KnowledgeRevertResult> {
+    return withGitRepoLock(this.rootDir, () => this.revertCommitUnlocked(sha, opts));
+  }
+
+  private async revertCommitUnlocked(
     sha: string,
     opts: { authorName?: string } = {},
   ): Promise<KnowledgeRevertResult> {
@@ -2027,6 +2056,14 @@ export class KnowledgeRegistry {
     invariantId: string;
     date?: string;
   }): Promise<KnowledgeVerifyInvariantResult> {
+    return withGitRepoLock(this.rootDir, () => this.refreshInvariantVerifiedAtUnlocked(opts));
+  }
+
+  private async refreshInvariantVerifiedAtUnlocked(opts: {
+    scope: string;
+    invariantId: string;
+    date?: string;
+  }): Promise<KnowledgeVerifyInvariantResult> {
     const rawScope = opts.scope.trim();
     const invariantId = opts.invariantId.trim();
     if (!invariantId) {
@@ -2106,7 +2143,7 @@ export class KnowledgeRegistry {
 
     writeFileSync(absPath, updatedContent, "utf-8");
     if (!this.hasManagedGitDir()) {
-      await this.init();
+      await this.initUnlocked();
     }
 
     await this.runKnowledgeGit(["add", "--", relPath]);
@@ -2634,6 +2671,14 @@ export class KnowledgeRegistry {
     content: string,
     opts?: { target?: BotKnowledgeTarget; commitMessage?: string; confirmGlobal?: boolean },
   ): Promise<KnowledgeFileWriteResult> {
+    return withGitRepoLock(this.rootDir, () => this.writeKnowledgeFileUnlocked(rawPath, content, opts));
+  }
+
+  private async writeKnowledgeFileUnlocked(
+    rawPath: string,
+    content: string,
+    opts?: { target?: BotKnowledgeTarget; commitMessage?: string; confirmGlobal?: boolean },
+  ): Promise<KnowledgeFileWriteResult> {
     if (rawPath.trim().replaceAll("\\", "/").replace(/^\/+/, "").startsWith("external/")) {
       throw new KnowledgeGuardError(
         "EXTERNAL_SKILL_READ_ONLY",
@@ -2663,7 +2708,7 @@ export class KnowledgeRegistry {
     writeFileSync(resolved.absPath, normalizedContent, "utf-8");
 
     if (!this.hasManagedGitDir()) {
-      await this.init();
+      await this.initUnlocked();
     }
 
     await this.runKnowledgeGit(["add", "--", resolved.relPath]);
@@ -2686,6 +2731,13 @@ export class KnowledgeRegistry {
   }
 
   public async deleteKnowledgeFile(
+    rawPath: string,
+    opts?: { target?: BotKnowledgeTarget; confirmGlobal?: boolean },
+  ): Promise<{ path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, () => this.deleteKnowledgeFileUnlocked(rawPath, opts));
+  }
+
+  private async deleteKnowledgeFileUnlocked(
     rawPath: string,
     opts?: { target?: BotKnowledgeTarget; confirmGlobal?: boolean },
   ): Promise<{ path: string; commitOid: string; deleted: true }> {
@@ -2879,6 +2931,18 @@ export class KnowledgeRegistry {
     commitOid: string;
     changed: boolean;
   }> {
+    return withGitRepoLock(this.rootDir, () => this.upsertPromptTemplateUnlocked(input, opts));
+  }
+
+  private async upsertPromptTemplateUnlocked(
+    input: PromptTemplateUpsertInput,
+    opts?: { target?: BotKnowledgeTarget },
+  ): Promise<{
+    template: PromptTemplate;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
     const safeSlug = assertValidTemplateSlug(input.name);
     const scope: PromptTemplateScope = input.scope === "bot" ? "bot" : "global";
 
@@ -2921,7 +2985,7 @@ export class KnowledgeRegistry {
     writeFileSync(absPath, markdown, "utf-8");
 
     if (!this.hasManagedGitDir()) {
-      await this.init();
+      await this.initUnlocked();
     }
 
     await this.runKnowledgeGit(["add", "--", relPath]);
@@ -2948,6 +3012,13 @@ export class KnowledgeRegistry {
    * Deletes a custom Git-backed prompt template. Refuses deleting pure built-in templates.
    */
   public async deletePromptTemplate(
+    slug: string,
+    opts?: { scope?: PromptTemplateScope; target?: BotKnowledgeTarget },
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    return withGitRepoLock(this.rootDir, () => this.deletePromptTemplateUnlocked(slug, opts));
+  }
+
+  private async deletePromptTemplateUnlocked(
     slug: string,
     opts?: { scope?: PromptTemplateScope; target?: BotKnowledgeTarget },
   ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
@@ -2997,6 +3068,169 @@ export class KnowledgeRegistry {
           "commit",
           "-m",
           `knowledge(template): delete ${relPath}`,
+          "--",
+          relPath,
+        ]);
+      }
+      const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+      return { slug: safeSlug, path: relPath, commitOid, deleted: true };
+    }
+
+    return { slug: safeSlug, path: relPath, commitOid: "0000000", deleted: true };
+  }
+
+  // ---------- Git-Versioned Workflow Recipes (`recipes/<slug>.json`) ----------
+
+  /**
+   * Lists merged workflow recipes: custom Git-backed recipes under `recipes/<slug>.json`
+   * override built-in starter recipes of the same slug; non-overridden built-ins carry `builtin: true`.
+   */
+  public listRecipes(): WorkflowRecipeRecord[] {
+    const bySlug = new Map<string, WorkflowRecipeRecord>();
+    for (const b of BUILTIN_WORKFLOW_RECIPES) {
+      const cloned = getBuiltinWorkflowRecipe(b.slug);
+      if (cloned) bySlug.set(b.slug, cloned);
+    }
+
+    const recipesDir = join(this.rootDir, "recipes");
+    const dirStat = safeLstat(recipesDir);
+    if (dirStat && dirStat.isDirectory()) {
+      for (const entry of readdirSync(recipesDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+        const slugFromFile = entry.name.slice(0, -5);
+        const relPath = `recipes/${entry.name}`;
+        const absPath = join(recipesDir, entry.name);
+        try {
+          this.assertRealPathContained(absPath, relPath);
+          const raw = readFileSync(absPath, "utf-8");
+          const parsed = parseWorkflowRecipeJson(raw, {
+            fallbackSlug: slugFromFile,
+            builtin: false,
+            overridesBuiltin: isBuiltinWorkflowRecipeSlug(slugFromFile),
+            path: relPath,
+          });
+          bySlug.set(parsed.slug, {
+            ...parsed,
+            builtin: false,
+            ...(isBuiltinWorkflowRecipeSlug(parsed.slug) ? { overridesBuiltin: true } : {}),
+          });
+        } catch {
+          // Skip malformed or uncontained recipe files without breaking list
+        }
+      }
+    }
+
+    return [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+  }
+
+  public getRecipe(slug: string): WorkflowRecipeRecord | null {
+    const safeSlug = assertValidRecipeSlug(slug);
+    const relPath = `recipes/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "recipes", `${safeSlug}.json`);
+    const fileStat = safeLstat(absPath);
+    if (fileStat && fileStat.isFile()) {
+      this.assertRealPathContained(absPath, relPath);
+      return parseWorkflowRecipeJson(readFileSync(absPath, "utf-8"), {
+        fallbackSlug: safeSlug,
+        builtin: false,
+        overridesBuiltin: isBuiltinWorkflowRecipeSlug(safeSlug),
+        path: relPath,
+      });
+    }
+    return getBuiltinWorkflowRecipe(safeSlug);
+  }
+
+  /**
+   * Validates schema + DAG acyclicity + `assertNoSecrets(...)`, writes `recipes/<slug>.json`,
+   * and commits cleanly to the Knowledge Git repository.
+   */
+  public async saveRecipe(
+    input: WorkflowRecipeInput,
+    opts?: { commitMessage?: string },
+  ): Promise<{
+    recipe: WorkflowRecipeRecord;
+    path: string;
+    commitOid: string;
+    changed: boolean;
+  }> {
+    const safeSlug = assertValidRecipeSlug(input.slug);
+    const relPath = `recipes/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "recipes", `${safeSlug}.json`);
+
+    this.assertRealPathContained(absPath, relPath);
+    if (opts?.commitMessage) {
+      assertNoSecrets(opts.commitMessage);
+    }
+
+    const serialized = serializeWorkflowRecipeJson({
+      ...input,
+      slug: safeSlug,
+    });
+    assertNoSecrets(serialized);
+
+    mkdirSync(dirname(absPath), { recursive: true });
+    this.assertRealPathContained(absPath, relPath);
+    writeFileSync(absPath, serialized, "utf-8");
+
+    if (!this.hasManagedGitDir()) {
+      await this.init();
+    }
+
+    await this.runKnowledgeGit(["add", "--", relPath]);
+    const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])).stdout.trim();
+    const changed = status.length > 0;
+    if (changed) {
+      const msg = opts?.commitMessage?.trim() || `knowledge(recipe): save ${relPath}`;
+      await this.runKnowledgeGit(["commit", "-m", msg, "--", relPath]);
+    }
+
+    const commitOid = (await this.runKnowledgeGit(["rev-parse", "HEAD"])).stdout.trim();
+    const recipe = parseWorkflowRecipeJson(serialized, {
+      fallbackSlug: safeSlug,
+      builtin: false,
+      overridesBuiltin: isBuiltinWorkflowRecipeSlug(safeSlug),
+      path: relPath,
+    });
+
+    return { recipe, path: relPath, commitOid, changed };
+  }
+
+  /**
+   * Deletes a custom Git-backed workflow recipe under `recipes/<slug>.json`.
+   * Refuses deleting pure built-in recipes.
+   */
+  public async deleteRecipe(
+    slug: string,
+  ): Promise<{ slug: string; path: string; commitOid: string; deleted: true }> {
+    const safeSlug = assertValidRecipeSlug(slug);
+    const relPath = `recipes/${safeSlug}.json`;
+    const absPath = join(this.rootDir, "recipes", `${safeSlug}.json`);
+
+    this.assertRealPathContained(absPath, relPath);
+    const fileStat = safeLstat(absPath);
+    if (!fileStat || !fileStat.isFile()) {
+      if (isBuiltinWorkflowRecipeSlug(safeSlug)) {
+        throw new KnowledgeGuardError(
+          "BUILTIN_RECIPE_READ_ONLY",
+          `Built-in workflow recipe "${safeSlug}" is read-only and cannot be deleted.`,
+        );
+      }
+      throw new KnowledgeGuardError(
+        "RECIPE_NOT_FOUND",
+        `Workflow recipe "${safeSlug}" not found.`,
+      );
+    }
+
+    rmSync(absPath, { force: true });
+
+    if (this.hasManagedGitDir()) {
+      await this.runKnowledgeGit(["add", "-A", "--", relPath]);
+      const status = (await this.runKnowledgeGit(["status", "--porcelain", "--", relPath])).stdout.trim();
+      if (status) {
+        await this.runKnowledgeGit([
+          "commit",
+          "-m",
+          `knowledge(recipe): delete ${relPath}`,
           "--",
           relPath,
         ]);

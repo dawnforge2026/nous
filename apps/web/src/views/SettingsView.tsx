@@ -14,12 +14,14 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Minus,
   Monitor,
   Moon,
   Palette,
   Plus,
   Power,
   QrCode,
+  Radio,
   RefreshCw,
   RotateCcw,
   Save,
@@ -28,11 +30,13 @@ import {
   Shield,
   SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Sun,
   Trash2,
   Wifi,
   Wrench,
   X,
+  ZoomIn,
 } from "lucide-react";
 import "../styles/views-v2.css";
 import {
@@ -50,6 +54,7 @@ import {
   revokeClientDevice,
   revokeRelayPeer,
   updateProviderQuotaPolicy,
+  type BotSummary,
   type ClientDeviceRecord,
   type HubHookRecord,
   type HubHookRunRecord,
@@ -74,14 +79,27 @@ import {
   macDragRegionProps,
 } from "../lib/platform.js";
 import {
+  collectDesktopDiagnostics,
   getAutostartEnabled,
   getConfiguredUpdaterEndpoint,
+  getDesktopGlobalShortcut,
   getWebBundleStatus,
+  loadUiZoomFactor,
   resetWebBundleToBuiltin,
   setAutostartEnabled,
   setConfiguredUpdaterEndpoint,
+  setDesktopGlobalShortcut,
+  setDesktopWebviewZoom,
   setWebBundleFollowHub,
+  stepUiZoomFactor,
+  subscribeDesktopZoomChanged,
   syncHubWebBundle,
+  toggleDesktopSpotlightHud,
+  UI_ZOOM_DEFAULT,
+  UI_ZOOM_MAX,
+  UI_ZOOM_MIN,
+  UI_ZOOM_STEP,
+  type GlobalShortcutStatus,
   type LocalProfileSummary,
   type WebBundleStatus,
 } from "../lib/tauri-bridge.js";
@@ -89,10 +107,13 @@ import { useConfirm } from "../components/ConfirmDialog.js";
 import { dispatchOpenTemplateManager } from "../lib/prompt-templates.js";
 import { FederationDashboardPanel } from "../components/FederationDashboardPanel.js";
 import { CustomQuotaProvidersSection } from "../components/CustomQuotaProvidersSection.js";
+import { HubMaintenancePanel } from "../components/HubMaintenancePanel.js";
+import { ImChannelsConsoleCard } from "../components/ImChannelsConsoleCard.js";
 import { LifecycleHooksStudio } from "../components/LifecycleHooksStudio.js";
 import { LinkAndPreviewPrefsCard } from "../components/LinkAndPreviewPrefsCard.js";
 import { MacOsCuaPermissionPanel } from "../components/MacOsCuaPermissionPanel.js";
 import { QrCodeSvg } from "../components/QrCodeSvg.js";
+import { SecurityGovernancePanel } from "../components/SecurityGovernancePanel.js";
 import { WEB_APP_VERSION } from "../components/UpdateBanner.js";
 
 const LazyBotKnowledgeEditor = lazy(() =>
@@ -114,7 +135,7 @@ import {
   type UiDensityPreference,
 } from "../hooks/useThemeAndViewport.js";
 
-export type SettingsSectionId = "appearance" | "hub" | "nodes" | "invariants" | "advanced";
+export type SettingsSectionId = "appearance" | "hub" | "channels" | "nodes" | "invariants" | "advanced";
 export { loadUiDensity, saveUiDensity, UI_DENSITY_STORAGE_KEY, type UiDensityPreference };
 
 export const MOBILE_PAIRING_POLL_INTERVAL_MS = 2_000;
@@ -151,6 +172,71 @@ export function detectNewlyPairedDevice(
   return null;
 }
 
+const SPOTLIGHT_SHORTCUT_PRESETS: readonly string[] = [
+  "CmdOrCtrl+Shift+Space",
+  "Alt+Space",
+];
+
+/**
+ * Formats a DOM keyboard event into a canonical Tauri global shortcut accelerator string
+ * (e.g. `"CmdOrCtrl+Shift+Space"`, `"Alt+K"`), returning `null` if no modifier or valid key is pressed.
+ */
+export function formatKeyboardEventToShortcutSpec(e: {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}): string | null {
+  const mods: string[] = [];
+  if (e.metaKey || e.ctrlKey) mods.push("CmdOrCtrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (mods.length === 0) return null;
+
+  const rawKey = e.key;
+  if (
+    rawKey === "Control" ||
+    rawKey === "Meta" ||
+    rawKey === "Alt" ||
+    rawKey === "Shift" ||
+    rawKey === "Dead" ||
+    rawKey === "Process"
+  ) {
+    return null;
+  }
+
+  let mainKey: string | null = null;
+  if (e.code === "Space" || rawKey === " ") {
+    mainKey = "Space";
+  } else if (e.code && /^Key([A-Z])$/.test(e.code)) {
+    mainKey = e.code.slice(3);
+  } else if (e.code && /^Digit([0-9])$/.test(e.code)) {
+    mainKey = e.code.slice(5);
+  } else if (/^[a-zA-Z]$/.test(rawKey)) {
+    mainKey = rawKey.toUpperCase();
+  } else if (/^[0-9]$/.test(rawKey)) {
+    mainKey = rawKey;
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(rawKey)) {
+    mainKey = rawKey.toUpperCase();
+  }
+
+  if (!mainKey) return null;
+  return `${mods.join("+")}+${mainKey}`;
+}
+
+export function formatGlobalShortcutLabel(spec: string | null, mac = isMacOS()): string {
+  if (!spec) return "已禁用";
+  if (!mac) return spec.replace(/CmdOrCtrl/g, "Ctrl");
+  return spec
+    .replace(/CmdOrCtrl/g, "⌘")
+    .replace(/Shift/g, "⇧")
+    .replace(/Alt/g, "⌥")
+    .replace(/Ctrl/g, "⌃")
+    .replace(/\+/g, "");
+}
+
 export interface SettingsViewProps {
   hubUrl: string;
   activeProfile: string;
@@ -164,6 +250,7 @@ export interface SettingsViewProps {
   localProfiles: LocalProfileSummary[];
   savedHubs: SavedHubBookmark[];
   nodes?: NodeSummary[];
+  bots?: BotSummary[];
   onRefreshNodes?: () => void;
   onChangeThemePreference: (pref: ThemePreference) => void;
   onUpdateHubUrl?: (url: string) => void | boolean | Promise<void | boolean>;
@@ -193,6 +280,7 @@ export const SETTINGS_NAV_SECTIONS: ReadonlyArray<{
 }> = [
   { id: "appearance", label: "外观与交互", icon: Palette },
   { id: "hub", label: "Hub 与连接", icon: Server },
+  { id: "channels", label: "通道桥接 (IM Channels)", icon: Radio },
   { id: "nodes", label: "节点与桌面权限", icon: SlidersHorizontal },
   { id: "invariants", label: "全局硬约束 (INVARIANTS.md)", icon: Shield },
   { id: "advanced", label: "高级与开发者", icon: Wrench },
@@ -209,6 +297,7 @@ export function SettingsView({
   localProfiles,
   savedHubs,
   nodes = [],
+  bots = [],
   onRefreshNodes,
   onChangeThemePreference,
   onUpdateHubUrl,
@@ -249,6 +338,8 @@ export function SettingsView({
     loadComposerSendShortcut(),
   );
   const [uiDensity, setUiDensity] = useState<UiDensityPreference>(() => loadUiDensity());
+  const [uiZoomFactor, setUiZoomFactor] = useState<number>(() => loadUiZoomFactor());
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
 
   const [urlDraft, setUrlDraft] = useState(hubUrl);
   const [probingHubUrl, setProbingHubUrl] = useState(false);
@@ -266,6 +357,15 @@ export function SettingsView({
 
   const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
+
+  // Desktop Global Spotlight HUD Shortcut state
+  const [globalShortcutStatus, setGlobalShortcutStatus] = useState<GlobalShortcutStatus>({
+    shortcut: null,
+    active: false,
+    error: null,
+  });
+  const [globalShortcutBusy, setGlobalShortcutBusy] = useState(false);
+  const [recordingGlobalShortcut, setRecordingGlobalShortcut] = useState(false);
 
   // Desktop Web-Bundle hot-reload state (only shown inside Tauri desktop shell)
   const [bundleStatus, setBundleStatus] = useState<WebBundleStatus | null>(
@@ -311,9 +411,84 @@ export function SettingsView({
   const clientDevicesRef = useRef<ClientDeviceRecord[]>(clientDevices);
   clientDevicesRef.current = clientDevices;
 
+  // Cross-Hub isolation & per-section AbortController + monotonic sequence fencing
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+  const hooksCtrlRef = useRef<AbortController | null>(null);
+  const hooksSeqRef = useRef(0);
+  const relayCtrlRef = useRef<AbortController | null>(null);
+  const relaySeqRef = useRef(0);
+  const devicesCtrlRef = useRef<AbortController | null>(null);
+  const devicesSeqRef = useRef(0);
+  const quotaPolicyCtrlRef = useRef<AbortController | null>(null);
+  const quotaPolicySeqRef = useRef(0);
+  const pairingTicketSeqRef = useRef(0);
+
   useEffect(() => {
     setUrlDraft(hubUrl);
   }, [hubUrl]);
+
+  // Immediately wipe all Hub-scoped state & abort in-flight requests when switching Hub URLs
+  // (prevents Layer-4 E2EE relay leaks and cross-Hub mobile pairing QR / baseline toast bugs).
+  useEffect(() => {
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+
+    hooksCtrlRef.current?.abort();
+    hooksCtrlRef.current = null;
+    hooksSeqRef.current += 1;
+
+    relayCtrlRef.current?.abort();
+    relayCtrlRef.current = null;
+    relaySeqRef.current += 1;
+
+    devicesCtrlRef.current?.abort();
+    devicesCtrlRef.current = null;
+    devicesSeqRef.current += 1;
+
+    quotaPolicyCtrlRef.current?.abort();
+    quotaPolicyCtrlRef.current = null;
+    quotaPolicySeqRef.current += 1;
+
+    pairingTicketSeqRef.current += 1;
+
+    setPairingTicket(null);
+    setPairingSecondsLeft(0);
+    setPairingUriCopied(false);
+    setPairingTicketBusy(false);
+    pairingBaselineDeviceIdsRef.current = new Set();
+
+    setClientDevices([]);
+    setDevicesLoading(false);
+    setDeviceRevokingId(null);
+
+    setHooksList([]);
+    setHookRuns([]);
+    setHooksLoading(false);
+
+    setRelayStatus(null);
+    setRelayPeers([]);
+    setRelayLoading(false);
+    setRelayRevokingId(null);
+    setShowPairPeerForm(false);
+    setPairLabelDraft("");
+    setPairKeyDraft("");
+
+    setClaudeOAuthManualCheckEnabled(false);
+    setQuotaPolicyLoading(false);
+    setQuotaPolicySaving(false);
+  }, [hubUrl]);
+
+  // Abort any in-flight manual or section fetches on unmount
+  useEffect(() => {
+    return () => {
+      hooksCtrlRef.current?.abort();
+      relayCtrlRef.current?.abort();
+      devicesCtrlRef.current?.abort();
+      quotaPolicyCtrlRef.current?.abort();
+    };
+  }, []);
 
   // Apply persisted UI density on mount & keep send-shortcut synced with composer pill
   useEffect(() => {
@@ -324,6 +499,9 @@ export function SettingsView({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const unsubZoom = subscribeDesktopZoomChanged((factor) => {
+      setUiZoomFactor(factor);
+    });
     const onShortcutChanged = (evt: Event) => {
       const detail = (evt as CustomEvent<ComposerSendShortcut>).detail;
       if (detail === "enter" || detail === "mod_enter") {
@@ -333,7 +511,10 @@ export function SettingsView({
       }
     };
     window.addEventListener("nous:send-shortcut-changed", onShortcutChanged);
-    return () => window.removeEventListener("nous:send-shortcut-changed", onShortcutChanged);
+    return () => {
+      unsubZoom();
+      window.removeEventListener("nous:send-shortcut-changed", onShortcutChanged);
+    };
   }, []);
 
   useEffect(() => {
@@ -352,6 +533,13 @@ export function SettingsView({
       .catch(() => {
         if (!cancelled) setAutostart(false);
       });
+    void getDesktopGlobalShortcut()
+      .then((status) => {
+        if (!cancelled && status) {
+          setGlobalShortcutStatus(status);
+        }
+      })
+      .catch(() => undefined);
     void getWebBundleStatus()
       .then((status) => {
         if (!cancelled && status) {
@@ -365,66 +553,119 @@ export function SettingsView({
     };
   }, [isDesktop, onWebBundleStatusChange]);
 
-  async function refreshHooksAndAudit(signal?: AbortSignal) {
-    if (!hubUrl) return;
+  async function refreshHooksAndAudit(externalSignal?: AbortSignal) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    hooksCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    hooksCtrlRef.current = ctrl;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ctrl.abort();
+        return;
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const seq = ++hooksSeqRef.current;
     setHooksLoading(true);
     try {
       const [hooksRes, runsRes] = await Promise.all([
-        fetchHubHooks(hubUrl, signal),
-        fetchHubHookRuns(hubUrl, { limit: 50, signal }),
+        fetchHubHooks(targetHubUrl, ctrl.signal),
+        fetchHubHookRuns(targetHubUrl, { limit: 50, signal: ctrl.signal }),
       ]);
-      if (signal?.aborted) return;
+      if (ctrl.signal.aborted || seq !== hooksSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       setHooksList(hooksRes.hooks ?? []);
       setHookRuns(runsRes.runs ?? []);
     } catch {
       // Ignore transient fetch errors during hub switch
     } finally {
-      if (!signal?.aborted) setHooksLoading(false);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (!ctrl.signal.aborted && seq === hooksSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setHooksLoading(false);
+      }
     }
   }
 
-  async function refreshRelayState(signal?: AbortSignal) {
-    if (!hubUrl) return;
+  async function refreshRelayState(externalSignal?: AbortSignal) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    relayCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    relayCtrlRef.current = ctrl;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ctrl.abort();
+        return;
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const seq = ++relaySeqRef.current;
     setRelayLoading(true);
     try {
-      const status = await fetchRelayStatus(hubUrl, signal);
-      if (signal?.aborted) return;
+      const status = await fetchRelayStatus(targetHubUrl, ctrl.signal);
+      if (ctrl.signal.aborted || seq !== relaySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       setRelayStatus(status);
       if (status.allowed === true) {
-        const peersRes = await fetchRelayPeers(hubUrl, signal);
-        if (!signal?.aborted) {
+        const peersRes = await fetchRelayPeers(targetHubUrl, ctrl.signal);
+        if (!ctrl.signal.aborted && seq === relaySeqRef.current && hubUrlRef.current === targetHubUrl) {
           setRelayPeers(peersRes.peers ?? []);
         }
       } else {
         setRelayPeers([]);
       }
     } catch {
-      if (!signal?.aborted) {
+      if (!ctrl.signal.aborted && seq === relaySeqRef.current && hubUrlRef.current === targetHubUrl) {
         setRelayStatus(null);
         setRelayPeers([]);
       }
     } finally {
-      if (!signal?.aborted) setRelayLoading(false);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (!ctrl.signal.aborted && seq === relaySeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setRelayLoading(false);
+      }
     }
   }
 
-  async function refreshClientDevices(signal?: AbortSignal) {
-    if (!hubUrl) return;
+  async function refreshClientDevices(externalSignal?: AbortSignal) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    devicesCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    devicesCtrlRef.current = ctrl;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        ctrl.abort();
+        return;
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const seq = ++devicesSeqRef.current;
     setDevicesLoading(true);
     try {
-      const res = await fetchClientDevices(hubUrl, signal);
-      if (!signal?.aborted) {
+      const res = await fetchClientDevices(targetHubUrl, ctrl.signal);
+      if (!ctrl.signal.aborted && seq === devicesSeqRef.current && hubUrlRef.current === targetHubUrl) {
         setClientDevices(res.devices ?? []);
       }
     } catch {
       // Ignore transient fetch errors during hub switch
     } finally {
-      if (!signal?.aborted) setDevicesLoading(false);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+      if (!ctrl.signal.aborted && seq === devicesSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setDevicesLoading(false);
+      }
     }
   }
 
   useEffect(() => {
-    if (!hubUrl) return;
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
     const policy = shouldFetchSettingsSectionData(activeSection);
     if (!policy.fetchClientDevices && !policy.fetchHooksAndRelay) {
       return;
@@ -436,10 +677,19 @@ export function SettingsView({
     if (policy.fetchHooksAndRelay) {
       void refreshHooksAndAudit(ctrl.signal);
       void refreshRelayState(ctrl.signal);
+      quotaPolicyCtrlRef.current?.abort();
+      const quotaCtrl = new AbortController();
+      quotaPolicyCtrlRef.current = quotaCtrl;
+      const quotaSeq = ++quotaPolicySeqRef.current;
+      ctrl.signal.addEventListener("abort", () => quotaCtrl.abort(), { once: true });
       setQuotaPolicyLoading(true);
-      void fetchProviderQuotaPolicy(hubUrl, ctrl.signal)
+      void fetchProviderQuotaPolicy(targetHubUrl, quotaCtrl.signal)
         .then((res) => {
-          if (!ctrl.signal.aborted) {
+          if (
+            !quotaCtrl.signal.aborted &&
+            quotaSeq === quotaPolicySeqRef.current &&
+            hubUrlRef.current === targetHubUrl
+          ) {
             setClaudeOAuthManualCheckEnabled(Boolean(res.policy.claudeOAuthManualCheckEnabled));
           }
         })
@@ -447,7 +697,13 @@ export function SettingsView({
           // Non-blocking fallback
         })
         .finally(() => {
-          if (!ctrl.signal.aborted) setQuotaPolicyLoading(false);
+          if (
+            !quotaCtrl.signal.aborted &&
+            quotaSeq === quotaPolicySeqRef.current &&
+            hubUrlRef.current === targetHubUrl
+          ) {
+            setQuotaPolicyLoading(false);
+          }
         });
     }
     return () => {
@@ -473,19 +729,20 @@ export function SettingsView({
 
   // Poll paired devices every 2s while an unexpired pairing QR is visible; auto-close on match!
   useEffect(() => {
-    if (!hubUrl || !pairingTicket || pairingSecondsLeft <= 0 || activeSection !== "hub") {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl || !pairingTicket || pairingSecondsLeft <= 0 || activeSection !== "hub") {
       return;
     }
     let cancelled = false;
     let activeCtrl: AbortController | null = null;
     const poll = async () => {
-      if (cancelled || Date.now() >= pairingTicket.expiresAt) return;
+      if (cancelled || Date.now() >= pairingTicket.expiresAt || hubUrlRef.current !== targetHubUrl) return;
       activeCtrl?.abort();
       const ctrl = new AbortController();
       activeCtrl = ctrl;
       try {
-        const res = await fetchClientDevices(hubUrl, ctrl.signal);
-        if (cancelled || ctrl.signal.aborted) return;
+        const res = await fetchClientDevices(targetHubUrl, ctrl.signal);
+        if (cancelled || ctrl.signal.aborted || hubUrlRef.current !== targetHubUrl) return;
         const nextList = res.devices ?? [];
         setClientDevices(nextList);
         const newlyPaired = detectNewlyPairedDevice(pairingBaselineDeviceIdsRef.current, nextList);
@@ -508,21 +765,28 @@ export function SettingsView({
   }, [hubUrl, pairingTicket, pairingSecondsLeft > 0, activeSection]);
 
   async function handleGeneratePairingTicket() {
-    if (!hubUrl) return;
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    const seq = ++pairingTicketSeqRef.current;
     setPairingTicketBusy(true);
     setPairingUriCopied(false);
     try {
-      pairingBaselineDeviceIdsRef.current = new Set(
+      const baseline = new Set(
         clientDevicesRef.current.filter((d) => d.status === "active").map((d) => d.deviceId),
       );
-      const ticketRes = await createDevicePairingTicket(hubUrl, {
+      const ticketRes = await createDevicePairingTicket(targetHubUrl, {
         ttlSec: 60,
       });
+      if (seq !== pairingTicketSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
+      pairingBaselineDeviceIdsRef.current = baseline;
       setPairingTicket(ticketRes);
     } catch (err) {
+      if (seq !== pairingTicketSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "生成移动端配对二维码失败");
     } finally {
-      setPairingTicketBusy(false);
+      if (seq === pairingTicketSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setPairingTicketBusy(false);
+      }
     }
   }
 
@@ -538,6 +802,7 @@ export function SettingsView({
   }
 
   async function handleRevokeClientDevice(device: ClientDeviceRecord) {
+    const targetHubUrl = hubUrl;
     const ok = await confirm({
       title: `吊销移动端设备「${device.label}」？`,
       description:
@@ -546,16 +811,20 @@ export function SettingsView({
       confirmLabel: "确认吊销设备",
       variant: "danger",
     });
-    if (!ok) return;
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
     setDeviceRevokingId(device.deviceId);
     try {
-      await revokeClientDevice(hubUrl, device.deviceId);
+      await revokeClientDevice(targetHubUrl, device.deviceId);
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已吊销设备「${device.label}」`);
       await Promise.all([refreshClientDevices(), refreshRelayState()]);
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "吊销移动端设备失败");
     } finally {
-      setDeviceRevokingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setDeviceRevokingId(null);
+      }
     }
   }
 
@@ -573,6 +842,48 @@ export function SettingsView({
     setUiDensity(next);
     saveUiDensity(next);
     toast.success(next === "compact" ? "界面密度已切换为紧凑模式" : "界面密度已切换为舒适模式");
+  }
+
+  async function handleChangeUiZoom(nextFactor: number) {
+    const applied = await setDesktopWebviewZoom(nextFactor);
+    setUiZoomFactor(applied);
+  }
+
+  async function handleCopyDesktopDiagnostics() {
+    if (diagnosticsBusy) return;
+    setDiagnosticsBusy(true);
+    try {
+      const nativeSnap = await collectDesktopDiagnostics();
+      let safeHubHost: string | null = null;
+      try {
+        const parsed = new URL(hubUrl);
+        safeHubHost = `${parsed.protocol}//${parsed.host}`;
+      } catch {
+        safeHubHost = null;
+      }
+      const payload = nativeSnap ?? {
+        kind: "web_fallback",
+        appVersion: WEB_APP_VERSION,
+        activeProfile,
+        hubHost: safeHubHost,
+        isDesktop,
+        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : null,
+        uiDensity,
+        uiZoomFactor,
+        webBundleSource: bundleStatus?.source ?? "builtin",
+        onlineNodesCount: nodes.filter((n) => n.status === "online").length,
+        totalNodesCount: nodes.length,
+        capturedAt: new Date().toISOString(),
+      };
+      const ok = await copyTextToClipboard(JSON.stringify(payload, null, 2));
+      if (ok) {
+        toast.success("已复制脱敏桌面诊断快照 (JSON) 到剪贴板");
+      } else {
+        toast.error("复制到剪贴板失败，请检查系统剪贴板权限");
+      }
+    } finally {
+      setDiagnosticsBusy(false);
+    }
   }
 
   async function handleSelectSection(next: SettingsSectionId) {
@@ -599,6 +910,7 @@ export function SettingsView({
 
   async function handlePairRelayPeer(e: React.FormEvent) {
     e.preventDefault();
+    const targetHubUrl = hubUrl;
     const label = pairLabelDraft.trim();
     const publicKeyPem = pairKeyDraft.trim();
     if (!label || !publicKeyPem) {
@@ -607,20 +919,25 @@ export function SettingsView({
     }
     setPairingPeer(true);
     try {
-      const res = await pairRelayPeer(hubUrl, { label, publicKeyPem });
+      const res = await pairRelayPeer(targetHubUrl, { label, publicKeyPem });
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已配对远端设备 "${res.peer.label}" (${res.fingerprint.slice(0, 12)}…)`);
       setPairLabelDraft("");
       setPairKeyDraft("");
       setShowPairPeerForm(false);
       await refreshRelayState();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "配对远端设备失败");
     } finally {
-      setPairingPeer(false);
+      if (hubUrlRef.current === targetHubUrl) {
+        setPairingPeer(false);
+      }
     }
   }
 
   async function handleRevokeRelayPeer(peer: RelayPeerRecord) {
+    const targetHubUrl = hubUrl;
     const ok = await confirm({
       title: `吊销远端设备「${peer.label}」？`,
       description: "吊销后将立即断开其加密隧道并拒绝后续重连。",
@@ -628,16 +945,20 @@ export function SettingsView({
       confirmLabel: "确认吊销 (Revoke)",
       variant: "danger",
     });
-    if (!ok) return;
+    if (!ok || hubUrlRef.current !== targetHubUrl) return;
     setRelayRevokingId(peer.peerId);
     try {
-      await revokeRelayPeer(hubUrl, peer.peerId);
+      await revokeRelayPeer(targetHubUrl, peer.peerId);
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.success(`已吊销设备 "${peer.label}"`);
       await refreshRelayState();
     } catch (err) {
+      if (hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "吊销设备失败");
     } finally {
-      setRelayRevokingId(null);
+      if (hubUrlRef.current === targetHubUrl) {
+        setRelayRevokingId(null);
+      }
     }
   }
 
@@ -757,6 +1078,66 @@ export function SettingsView({
       }
     } finally {
       setAutostartBusy(false);
+    }
+  }
+
+  async function handleApplyGlobalShortcut(nextShortcut: string | null) {
+    setRecordingGlobalShortcut(false);
+    if (!isDesktop) {
+      setGlobalShortcutStatus({
+        shortcut: nextShortcut,
+        active: false,
+        error: null,
+      });
+      toast.info("全局系统级快捷键仅在 Nous 桌面端生效，可点击下方按钮预览 Spotlight HUD");
+      return;
+    }
+    setGlobalShortcutBusy(true);
+    try {
+      const res = await setDesktopGlobalShortcut(nextShortcut);
+      if (res) {
+        setGlobalShortcutStatus(res);
+        if (res.error) {
+          toast.error(res.error);
+        } else if (res.shortcut) {
+          toast.success(`已启用全局快捷键 ${formatGlobalShortcutLabel(res.shortcut)}`);
+        } else {
+          toast.success("已禁用全局 Spotlight 快捷键");
+        }
+      }
+    } finally {
+      setGlobalShortcutBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!recordingGlobalShortcut) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        setRecordingGlobalShortcut(false);
+        return;
+      }
+      const spec = formatKeyboardEventToShortcutSpec(e);
+      if (spec) {
+        void handleApplyGlobalShortcut(spec);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingGlobalShortcut, isDesktop]);
+
+  async function handlePreviewSpotlightHud() {
+    if (isDesktop) {
+      const opened = await toggleDesktopSpotlightHud();
+      if (!opened) {
+        toast.info("已切换 Spotlight 悬浮派单窗口");
+      }
+      return;
+    }
+    if (typeof window !== "undefined") {
+      window.location.hash = "#/spotlight";
     }
   }
 
@@ -1046,6 +1427,58 @@ export function SettingsView({
                   </div>
                 </div>
 
+                {/* UI Zoom Control (0.75..=1.75, Cmd/Ctrl + = / - / 0) */}
+                <div className="v2-settings-row" data-testid="settings-zoom-row">
+                  <div>
+                    <div className="v2-settings-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <ZoomIn size={14} color="var(--accent-primary)" />
+                      <span>界面缩放比例</span>
+                    </div>
+                    <div className="v2-settings-row-desc">
+                      支持 75% – 175% 缩放（快捷键 <code className="mono">{runningOnMac ? "⌘" : "Ctrl"}+=</code> / <code className="mono">-</code> / <code className="mono">0</code>），自动持久化保存。
+                    </div>
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      data-testid="settings-zoom-out-btn"
+                      className="ui-btn ui-btn-xs"
+                      aria-label="缩小界面"
+                      disabled={uiZoomFactor <= UI_ZOOM_MIN + 0.001}
+                      onClick={() => void handleChangeUiZoom(stepUiZoomFactor(uiZoomFactor, -UI_ZOOM_STEP))}
+                    >
+                      <Minus size={12} />
+                    </button>
+                    <span
+                      data-testid="settings-zoom-value"
+                      className="ui-badge mono"
+                      style={{ minWidth: 52, justifyContent: "center" }}
+                    >
+                      {Math.round(uiZoomFactor * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="settings-zoom-in-btn"
+                      className="ui-btn ui-btn-xs"
+                      aria-label="放大界面"
+                      disabled={uiZoomFactor >= UI_ZOOM_MAX - 0.001}
+                      onClick={() => void handleChangeUiZoom(stepUiZoomFactor(uiZoomFactor, UI_ZOOM_STEP))}
+                    >
+                      <Plus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="settings-zoom-reset-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      disabled={Math.abs(uiZoomFactor - UI_ZOOM_DEFAULT) < 0.001}
+                      onClick={() => void handleChangeUiZoom(UI_ZOOM_DEFAULT)}
+                    >
+                      <RotateCcw size={11} />
+                      <span>重置</span>
+                    </button>
+                  </div>
+                </div>
+
                 {/* Desktop Autostart */}
                 {isDesktop && (
                   <div className="v2-settings-row">
@@ -1074,6 +1507,127 @@ export function SettingsView({
                         <span aria-hidden="true" className="v2-settings-toggle-knob" />
                       </button>
                     </div>
+                  </div>
+                )}
+              </section>
+
+              {/* Global Spotlight Quick-Dispatch HUD Card */}
+              <section className="v2-settings-card" data-testid="settings-spotlight-card">
+                <div className="v2-settings-row">
+                  <div style={{ flex: "1 1 260px" }}>
+                    <div
+                      className="v2-settings-row-title"
+                      style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                    >
+                      <Sparkles size={14} color="var(--accent-primary)" />
+                      <span>全局快捷派单 (Spotlight HUD)</span>
+                      <span
+                        data-testid="settings-spotlight-status-badge"
+                        className={`ui-badge ${
+                          globalShortcutStatus.error
+                            ? "ui-badge-danger"
+                            : globalShortcutStatus.active
+                              ? "ui-badge-ok"
+                              : ""
+                        }`}
+                        style={{ fontSize: 11 }}
+                      >
+                        {globalShortcutStatus.error
+                          ? "快捷键冲突"
+                          : globalShortcutStatus.active && globalShortcutStatus.shortcut
+                            ? `已激活 · ${formatGlobalShortcutLabel(globalShortcutStatus.shortcut)}`
+                            : globalShortcutStatus.shortcut
+                              ? formatGlobalShortcutLabel(globalShortcutStatus.shortcut)
+                              : "未启用"}
+                      </span>
+                    </div>
+                    <div className="v2-settings-row-desc">
+                      在任意桌面应用中一键唤出悬浮输入栏，支持 @bot 极速派单、/template 模板与 Soft L2 一键放行（高危 Hard L2 仍需主窗口审查）。
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      data-testid="settings-spotlight-preview-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-sm"
+                      onClick={() => void handlePreviewSpotlightHud()}
+                    >
+                      <Sparkles size={13} />
+                      <span>{isDesktop ? "唤出测试" : "预览 Spotlight HUD"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div className="nous-segmented" role="radiogroup" aria-label="全局 Spotlight 快捷键">
+                    {SPOTLIGHT_SHORTCUT_PRESETS.map((preset) => {
+                      const selected = globalShortcutStatus.shortcut === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          data-active={selected}
+                          data-testid={`settings-spotlight-preset-${preset}`}
+                          className="nous-segmented-item"
+                          disabled={globalShortcutBusy}
+                          onClick={() => void handleApplyGlobalShortcut(preset)}
+                        >
+                          {formatGlobalShortcutLabel(preset)}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!globalShortcutStatus.shortcut}
+                      data-active={!globalShortcutStatus.shortcut}
+                      data-testid="settings-spotlight-disable-btn"
+                      className="nous-segmented-item"
+                      disabled={globalShortcutBusy}
+                      onClick={() => void handleApplyGlobalShortcut(null)}
+                    >
+                      禁用
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="settings-spotlight-record-btn"
+                    className={`ui-btn ui-btn-sm ${recordingGlobalShortcut ? "ui-btn-primary" : "ui-btn-ghost"}`}
+                    disabled={globalShortcutBusy}
+                    onClick={() => setRecordingGlobalShortcut((v) => !v)}
+                  >
+                    <Keyboard size={13} />
+                    <span>{recordingGlobalShortcut ? "请按下组合键… (Esc 取消)" : "录制自定义快捷键"}</span>
+                  </button>
+                </div>
+
+                {globalShortcutStatus.error && (
+                  <div
+                    data-testid="settings-spotlight-conflict"
+                    role="alert"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "8px 12px",
+                      borderRadius: "var(--radius-sm)",
+                      border: "1px solid var(--status-danger)",
+                      background: "var(--status-danger-bg)",
+                      color: "var(--status-danger)",
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>{globalShortcutStatus.error}</span>
+                  </div>
+                )}
+
+                {!isDesktop && (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    当前为浏览器模式；系统级全局热键仅在 Nous 桌面客户端生效，你仍可点击「预览 Spotlight HUD」直接体验界面。
                   </div>
                 )}
               </section>
@@ -1186,12 +1740,7 @@ export function SettingsView({
                   {addingBookmark && (
                     <form
                       onSubmit={handleAddBookmark}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "minmax(140px, 1fr) minmax(200px, 1.5fr) auto",
-                        gap: 8,
-                        alignItems: "center",
-                      }}
+                      className="nous-form-grid-bookmark"
                     >
                       <input
                         className="ui-input"
@@ -1538,11 +2087,33 @@ export function SettingsView({
                 )}
               </section>
 
+              {/* Hub Maintenance & Live Drain Mode Deck */}
+              <HubMaintenancePanel hubUrl={hubUrl} onOpenSession={onOpenSession} />
+
               {/* Cross-Hub Federation Observability Dashboard */}
               <FederationDashboardPanel
                 hubUrl={hubUrl}
                 onOpenSession={onOpenSession}
                 variant="settings"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Section 2B: 通道桥接 (IM Channels) */}
+        {activeSection === "channels" && (
+          <div className="v2-settings-content" data-testid="settings-section-channels">
+            <div className="v2-settings-stack">
+              <div>
+                <h2 style={{ margin: 0, fontSize: 16, fontWeight: 650 }}>通道桥接 (IM Channels)</h2>
+                <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-muted)" }}>
+                  管理飞书、Telegram、Webhook 等 IM 通道的实时连接状态、非主人安全策略与外部会话绑定。
+                </p>
+              </div>
+              <ImChannelsConsoleCard
+                hubUrl={hubUrl}
+                bots={bots}
+                onOpenSession={onOpenSession}
               />
             </div>
           </div>
@@ -1573,6 +2144,26 @@ export function SettingsView({
                       <span>刷新节点</span>
                     </button>
                   )}
+                </div>
+
+                {/* Redacted Desktop Diagnostics Export (secret-free JSON snapshot) */}
+                <div className="v2-settings-row" data-testid="settings-desktop-diagnostics-row">
+                  <div>
+                    <div className="v2-settings-row-title">桌面诊断快照（已脱敏）</div>
+                    <div className="v2-settings-row-desc">
+                      一键复制不含任何 Token、密钥或凭据路径的系统版本、热载前端与显示器诊断 JSON，便于排查问题。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="copy-desktop-diagnostics-btn"
+                    className="ui-btn ui-btn-xs"
+                    disabled={diagnosticsBusy}
+                    onClick={() => void handleCopyDesktopDiagnostics()}
+                  >
+                    {diagnosticsBusy ? <Loader2 size={12} className="animate-spin" /> : <Copy size={12} />}
+                    <span>复制桌面诊断快照</span>
+                  </button>
                 </div>
               </section>
 
@@ -1708,12 +2299,17 @@ export function SettingsView({
                     className="v2-settings-toggle"
                     data-checked={claudeOAuthManualCheckEnabled ? "true" : "false"}
                     onClick={async () => {
+                      const targetHubUrl = hubUrl;
                       const nextValue = !claudeOAuthManualCheckEnabled;
+                      const seq = ++quotaPolicySeqRef.current;
                       setQuotaPolicySaving(true);
                       try {
-                        const res = await updateProviderQuotaPolicy(hubUrl, {
+                        const res = await updateProviderQuotaPolicy(targetHubUrl, {
                           claudeOAuthManualCheckEnabled: nextValue,
                         });
+                        if (seq !== quotaPolicySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+                          return;
+                        }
                         setClaudeOAuthManualCheckEnabled(Boolean(res.policy.claudeOAuthManualCheckEnabled));
                         toast.success(
                           nextValue
@@ -1721,9 +2317,14 @@ export function SettingsView({
                             : "已关闭 Claude 手动 OAuth 配额查询，恢复纯被动会话模式",
                         );
                       } catch (err) {
+                        if (seq !== quotaPolicySeqRef.current || hubUrlRef.current !== targetHubUrl) {
+                          return;
+                        }
                         toast.error(err instanceof Error ? err.message : "保存配额安全策略失败");
                       } finally {
-                        setQuotaPolicySaving(false);
+                        if (seq === quotaPolicySeqRef.current && hubUrlRef.current === targetHubUrl) {
+                          setQuotaPolicySaving(false);
+                        }
                       }
                     }}
                   >
@@ -1878,6 +2479,9 @@ export function SettingsView({
                   </div>
                 </section>
               )}
+
+              {/* L2 Security Center: Global Active Approval Grants Manager & Live Policy Simulator */}
+              <SecurityGovernancePanel hubUrl={hubUrl} bots={bots} />
 
               {/* Hub Lifecycle Hooks Studio (Create/Edit/Delete + Dry-Run Tester + Filterable Audit Explorer) */}
               <LifecycleHooksStudio

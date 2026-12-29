@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import type { Hono } from "hono";
+import { z } from "zod";
 import { GuardrailError, type SessionRecord } from "@nous/core-engine";
 import type { ControlAuthResult, HubContext } from "../context.js";
 import {
@@ -12,10 +13,15 @@ import {
   INLINE_SAFE_ARTIFACT_MIMES,
   INLINE_SAFE_VIDEO_ARTIFACT_MIMES,
   normalizeMimeBase,
+  parseJsonObjectBody,
   parseSingleByteRange,
   sanitizeDownloadFilename,
   STATIC_MIME,
 } from "../utils/http-helpers.js";
+
+const ArtifactRefreshUrlsBodySchema = z.object({
+  artifactIds: z.array(z.string()).optional(),
+});
 import {
   compareSemver,
   HUB_VERSION,
@@ -367,9 +373,18 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
       xForwardedProto: c.req.header("x-forwarded-proto"),
     });
     const relativeDownloadPath = `/api/v1/artifacts/${encodeURIComponent(meta.id)}?token=${encodeURIComponent(token)}`;
+    const publicArtifact = {
+      id: meta.id,
+      sessionId: meta.sessionId,
+      mimeType: meta.mimeType,
+      byteSize: meta.byteSize,
+      sha256: meta.sha256,
+      expiresAt: meta.expiresAt,
+      createdAt: meta.createdAt,
+    };
     return c.json(
       {
-        artifact: meta,
+        artifact: publicArtifact,
         token,
         relativeDownloadPath,
         downloadUrl: `${reqBaseUrl}${relativeDownloadPath}`,
@@ -402,8 +417,21 @@ export function registerHealthBootstrapRoutes(app: Hono, ctx: HubContext): void 
 
   // Protected batch artifact fresh signed URL endpoint (bounded to 50 IDs)
   app.post("/api/v1/artifacts/refresh-urls", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as { artifactIds?: unknown };
-    const rawIds = Array.isArray(body.artifactIds) ? body.artifactIds : [];
+    const parsedObj = await parseJsonObjectBody(c, { allowEmpty: true });
+    if (!parsedObj.ok) return parsedObj.response;
+    const validated = ArtifactRefreshUrlsBodySchema.safeParse(parsedObj.value);
+    if (!validated.success) {
+      return c.json(
+        {
+          error: "VALIDATION_ERROR",
+          message: validated.error.issues
+            .map((i) => `${i.path.join(".") || "body"}: ${i.message}`)
+            .join("; "),
+        },
+        400,
+      );
+    }
+    const rawIds = validated.data.artifactIds ?? [];
     const reqBaseUrl = ctx.resolveRequestBaseUrl({
       host: c.req.header("host"),
       xForwardedProto: c.req.header("x-forwarded-proto"),
