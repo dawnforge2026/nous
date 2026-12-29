@@ -725,6 +725,9 @@ export class HubServer {
           this.browserStream.handleStreamClosed(nodeId, params),
         closeBrowserViewersForNode: (nodeId, reason) =>
           this.browserStream.closeBrowserViewersForNode(nodeId, reason),
+        onNodeDisconnected: (nodeId, reason) => {
+          this.ptyProxy.closeForNode(nodeId, reason);
+        },
         onPtyOutput: (nodeId, name, data) => this.ptyProxy.deliverOutput(nodeId, name, data),
         onPtyExit: (nodeId, name, exitCode) => this.ptyProxy.deliverExit(nodeId, name, exitCode),
         wakeAffectedBatchParents: (affected) => services.delegation.wakeAffectedBatchParents(affected),

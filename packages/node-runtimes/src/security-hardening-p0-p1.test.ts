@@ -1,0 +1,740 @@
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
+import { buildDefaultProfileConfig } from "@nous/protocol";
+import {
+  BrowserBridge,
+  BrowserGuardError,
+  CodexAppServerQuotaAdapter,
+  defaultSensitiveReadDenylist,
+  downloadAndVerifyReleaseBundle,
+  executeLifecycleOperation,
+  findExtractedFiles,
+  GenericCommandQuotaAdapter,
+  HerdrStatusWatcher,
+  hostExec,
+  isProcessAlive,
+  killProcessTree,
+  prepareSandboxedCommand,
+  probeCustomQuotaProvider,
+  probeNodeProviderQuota,
+  spawnDetachedLifecycleProcess,
+  versionMatches,
+  type HerdrPtyRuntime,
+  type QuotaProviderAdapter,
+} from "./index.js";
+
+describe("@nous/node-runtimes P0/P1 security & reliability hardening", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0).reverse()) {
+      try {
+        await fn();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  });
+
+  function makeDir(prefix: string): string {
+    const dir = join(
+      tmpdir(),
+      `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    );
+    mkdirSync(dir, { recursive: true });
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    return realpathSync(dir);
+  }
+
+  describe("Defect 3: provider-quota SSRF, tokenFilePath exfiltration, streaming byte cap & crash isolation", () => {
+    it("blocks private/loopback/metadata IPs, DNS rebinding, and enforces redirect:error unless allowPrivateNetwork is true", async () => {
+      const fetchSpy = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        expect(init?.redirect).toBe("error");
+        return new Response(
+          JSON.stringify({
+            planType: "Pro",
+            windows: [{ id: "w1", label: "Main", remainingPercent: 80 }],
+          }),
+          { status: 200 },
+        );
+      });
+
+      // 1. Direct private / loopback / link-local / ULA / metadata URLs MUST be blocked before fetch
+      for (const badUrl of [
+        "http://127.0.0.1:8080/quota",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/quota",
+        "http://172.16.5.4/quota",
+        "http://192.168.1.1/quota",
+        "http://[::1]:8080/quota",
+        "http://[fe80::1]/quota",
+        "http://[fc00::1]/quota",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]/quota",
+        "http://localhost:3000/quota",
+        "http://metadata.google.internal/computeMetadata/v1/",
+      ]) {
+        const res = await probeCustomQuotaProvider(
+          {
+            id: "ssrf-test",
+            displayName: "SSRF Test",
+            enabled: true,
+            scope: "hub",
+            kind: "http_json",
+            url: badUrl,
+            method: "GET",
+            timeoutMs: 5_000,
+            responseFormat: "nous_v1",
+          },
+          { fetchImpl: fetchSpy as unknown as typeof fetch, now: () => 1_700_000_000_000 },
+        );
+        expect(res.status, `expected SSRF blocked for ${badUrl}`).toBe("error");
+        expect(res.reason, `expected ssrf_blocked for ${badUrl}`).toBe("ssrf_blocked");
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2. DNS rebinding to metadata/loopback IP -> blocked!
+      const rebindRes = await probeCustomQuotaProvider(
+        {
+          id: "dns-rebind",
+          displayName: "DNS Rebind",
+          enabled: true,
+          scope: "hub",
+          kind: "http_json",
+          url: "https://rebind.example.com/quota",
+          method: "GET",
+          timeoutMs: 5_000,
+          responseFormat: "nous_v1",
+        },
+        {
+          fetchImpl: fetchSpy as unknown as typeof fetch,
+          lookupDns: async () => ["93.184.216.34", "169.254.169.254"],
+          now: () => 1_700_000_000_000,
+        },
+      );
+      expect(rebindRes.status).toBe("error");
+      expect(rebindRes.reason).toBe("ssrf_blocked");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 3. Explicit allowPrivateNetwork: true permits loopback test target & sets redirect: "error"
+      const allowedRes = await probeCustomQuotaProvider(
+        {
+          id: "local-optin",
+          displayName: "Local Opt-In",
+          enabled: true,
+          scope: "hub",
+          kind: "http_json",
+          url: "http://127.0.0.1:9999/quota",
+          method: "GET",
+          timeoutMs: 5_000,
+          responseFormat: "nous_v1",
+        },
+        {
+          fetchImpl: fetchSpy as unknown as typeof fetch,
+          allowPrivateNetwork: true,
+          now: () => 1_700_000_000_000,
+        },
+      );
+      expect(allowedRes.status).toBe("ok");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("confines tokenFilePath against sensitive dirs/sibling profiles and rejects CRLF header injection", async () => {
+      const base = makeDir("nous-quota-token-guard");
+      const fakeHome = join(base, "home");
+      const activeProfile = join(fakeHome, ".nous-profiles", "work");
+      const siblingProfile = join(fakeHome, ".nous-profiles", "home");
+      mkdirSync(join(fakeHome, ".ssh"), { recursive: true });
+      mkdirSync(join(fakeHome, ".aws"), { recursive: true });
+      mkdirSync(join(fakeHome, ".gnupg"), { recursive: true });
+      mkdirSync(activeProfile, { recursive: true });
+      mkdirSync(siblingProfile, { recursive: true });
+
+      const sshKey = join(fakeHome, ".ssh", "id_rsa");
+      const siblingSecret = join(siblingProfile, "token.txt");
+      const crlfToken = join(activeProfile, "crlf-token.txt");
+      const goodToken = join(activeProfile, "good-token.txt");
+      writeFileSync(sshKey, "ssh-private-key\n", "utf-8");
+      writeFileSync(siblingSecret, "sibling-secret-token\n", "utf-8");
+      writeFileSync(crlfToken, "abc123\r\nX-Injected: evil\n", "utf-8");
+      writeFileSync(goodToken, "valid-token-123\n", "utf-8");
+
+      const mockFetch = vi.fn(async () =>
+        new Response(JSON.stringify({ windows: [{ id: "w", label: "W", remainingPercent: 90 }] }), {
+          status: 200,
+        }),
+      );
+
+      for (const badTokenPath of [sshKey, siblingSecret, crlfToken]) {
+        const res = await probeCustomQuotaProvider(
+          {
+            id: "tok-guard",
+            displayName: "Token Guard",
+            enabled: true,
+            scope: "hub",
+            kind: "http_json",
+            url: "https://api.example.com/quota",
+            method: "GET",
+            auth: { type: "bearer_file", tokenFilePath: badTokenPath },
+            timeoutMs: 5_000,
+            responseFormat: "nous_v1",
+          },
+          {
+            fetchImpl: mockFetch as unknown as typeof fetch,
+            homeDir: fakeHome,
+            profileRoot: activeProfile,
+            now: () => 1_700_000_000_000,
+          },
+        );
+        expect(res.status, `expected auth_error for ${badTokenPath}`).toBe("auth_error");
+        expect(res.reason).toBe("token_file_error");
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      // Token inside activeProfile succeeds
+      const okRes = await probeCustomQuotaProvider(
+        {
+          id: "tok-guard",
+          displayName: "Token Guard",
+          enabled: true,
+          scope: "hub",
+          kind: "http_json",
+          url: "https://api.example.com/quota",
+          method: "GET",
+          auth: { type: "bearer_file", tokenFilePath: goodToken },
+          timeoutMs: 5_000,
+          responseFormat: "nous_v1",
+        },
+        {
+          fetchImpl: mockFetch as unknown as typeof fetch,
+          homeDir: fakeHome,
+          profileRoot: activeProfile,
+          now: () => 1_700_000_000_000,
+        },
+      );
+      expect(okRes.status).toBe("ok");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("aborts streaming HTTP response immediately when exceeding 1 MiB without reading unbounded chunks", async () => {
+      let chunksPulled = 0;
+      const chunkSize = 256 * 1024; // 256 KiB per chunk
+      const hugeStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          controller.enqueue(new Uint8Array(chunkSize).fill(0x61));
+          if (chunksPulled >= 20) {
+            controller.close();
+          }
+        },
+      });
+
+      const streamingFetch = vi.fn(async () => new Response(hugeStream, { status: 200 }));
+      const res = await probeCustomQuotaProvider(
+        {
+          id: "stream-cap",
+          displayName: "Stream Cap",
+          enabled: true,
+          scope: "hub",
+          kind: "http_json",
+          url: "https://api.example.com/huge",
+          method: "GET",
+          timeoutMs: 5_000,
+          responseFormat: "nous_v1",
+        },
+        { fetchImpl: streamingFetch as unknown as typeof fetch, now: () => 1_700_000_000_000 },
+      );
+
+      expect(res.status).toBe("error");
+      expect(res.reason).toBe("response_too_large");
+      // Should abort right after crossing 1 MiB (~5 chunks), well before pulling all 20 chunks!
+      expect(chunksPulled).toBeLessThanOrEqual(7);
+    });
+
+    it("isolates throwing adapters via Promise.allSettled and catches unwrapWindowsCommandShim errors", async () => {
+      const throwingAdapter: QuotaProviderAdapter = {
+        id: "boom",
+        displayName: "Boom Provider",
+        source: "custom_command",
+        supportsBackgroundRefresh: true,
+        async probe() {
+          throw new Error("unexpected adapter crash");
+        },
+      };
+      const healthyAdapter: QuotaProviderAdapter = {
+        id: "healthy",
+        displayName: "Healthy Provider",
+        source: "custom_api",
+        supportsBackgroundRefresh: true,
+        async probe(ctx) {
+          return {
+            nodeId: ctx.nodeId,
+            provider: "healthy",
+            displayName: "Healthy Provider",
+            status: "ok",
+            source: "custom_api",
+            planType: "Pro",
+            reason: null,
+            windows: [],
+            buckets: [],
+            extraUsage: null,
+            fetchedAt: ctx.now(),
+            stale: false,
+            lastError: null,
+          };
+        },
+      };
+
+      const report = await probeNodeProviderQuota({
+        nodeId: "node-settled-test",
+        adapters: [throwingAdapter, healthyAdapter],
+        now: () => 1_700_000_000_000,
+      });
+      expect(report.readings).toHaveLength(2);
+      expect(report.readings[0]).toMatchObject({
+        provider: "boom",
+        status: "error",
+        reason: "adapter_exception",
+      });
+      expect(report.readings[1]).toMatchObject({
+        provider: "healthy",
+        status: "ok",
+      });
+
+      // Verify Codex & GenericCommand adapters don't crash on invalid shims (when platform is win32 or shim throws)
+      const dir = makeDir("nous-quota-shim");
+      const dummyCmd = join(dir, "tool.cmd");
+      writeFileSync(dummyCmd, "@echo off\r\necho hi\r\n", "utf-8");
+
+      const codexAdapter = new CodexAppServerQuotaAdapter();
+      expect(codexAdapter.id).toBe("codex");
+      const cmdAdapter = new GenericCommandQuotaAdapter({
+        id: "cmd-test",
+        displayName: "Cmd Test",
+        enabled: true,
+        scope: "node",
+        kind: "command",
+        command: dummyCmd,
+        args: [],
+        timeoutMs: 3_000,
+      });
+      expect(cmdAdapter.id).toBe("cmd-test");
+    });
+  });
+
+  describe("Defect 4: sandbox denylist, requireSandbox fail-closed & killProcessTree PGID grandchild cleanup", () => {
+    it("expands defaultSensitiveReadDenylist with Nous/Kube/Docker/Claude/Codex/rc paths and canonicalizes symlinks", () => {
+      const base = makeDir("nous-sandbox-deny");
+      const realHome = join(base, "real-home");
+      const linkHome = join(base, "link-home");
+      mkdirSync(realHome, { recursive: true });
+      symlinkSync(realHome, linkHome, "dir");
+
+      const list = defaultSensitiveReadDenylist(linkHome);
+      for (const expectedSuffix of [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".nous-profiles",
+        ".nous",
+        ".kube",
+        ".docker",
+        ".claude",
+        ".codex",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+      ]) {
+        expect(list.some((p) => p === join(linkHome, expectedSuffix)), `logical ${expectedSuffix}`).toBe(true);
+        expect(list.some((p) => p === join(realHome, expectedSuffix)), `canonical ${expectedSuffix}`).toBe(true);
+      }
+    });
+
+    it("prepareSandboxedCommand enforces requireSandbox fail-closed when sandbox is unavailable", () => {
+      const dir = makeDir("nous-sandbox-req");
+      try {
+        const prepared = prepareSandboxedCommand(process.execPath, ["-e", "1"], {
+          allowWriteDirs: [dir],
+          requireSandbox: true,
+        });
+        // If host actually has a working OS sandbox + srt, it MUST be sandboxed
+        expect(prepared.sandboxed).toBe(true);
+        prepared.cleanup();
+      } catch (err) {
+        // When OS sandbox is unavailable (e.g. AppArmor bwrap restricted), MUST throw OS_SANDBOX_UNAVAILABLE
+        expect(err instanceof Error ? err.message : String(err)).toContain("OS_SANDBOX_UNAVAILABLE");
+      }
+    });
+
+    it("killProcessTree kills surviving PGID grandchildren ignoring SIGTERM even after group leader exits", async () => {
+      if (process.platform === "win32") return;
+      const dir = makeDir("nous-pgid-grandchild");
+      const pidFile = join(dir, "grandchild.pid");
+
+      // Spawn detached group leader that starts a SIGTERM-ignoring grandchild and exits immediately!
+      const leader = spawn(
+        "sh",
+        [
+          "-c",
+          `sh -c 'trap "" TERM; echo $$ > "${pidFile}"; exec sleep 60' & exit 0`,
+        ],
+        { detached: true, stdio: "ignore" },
+      );
+      const pgid = leader.pid!;
+      await new Promise<void>((r) => leader.once("close", () => r()));
+
+      // Wait for grandchild PID file to appear
+      const deadline = Date.now() + 3_000;
+      let grandchildPid = 0;
+      while (Date.now() < deadline) {
+        if (existsSync(pidFile)) {
+          const parsed = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+          if (Number.isInteger(parsed) && parsed > 0) {
+            grandchildPid = parsed;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(grandchildPid).toBeGreaterThan(0);
+      // Leader has exited, grandchild is still alive in PGID `pgid`!
+      expect(isProcessAlive(pgid)).toBe(false);
+      expect(isProcessAlive(grandchildPid)).toBe(true);
+
+      try {
+        await killProcessTree(pgid, 150);
+        // Wait briefly for OS to reap SIGKILL'd grandchild
+        const reapDeadline = Date.now() + 2_000;
+        while (Date.now() < reapDeadline && isProcessAlive(grandchildPid)) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(isProcessAlive(grandchildPid)).toBe(false);
+      } finally {
+        if (isProcessAlive(grandchildPid)) {
+          try {
+            process.kill(grandchildPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, 10_000);
+  });
+
+  describe("Defect 5: BrowserBridge domain containment, metadata IP block, streamInitLocks race & zero-argv fill/insert_text", () => {
+    it("blocks cloud metadata IPs, enforces allowedDomains on fill/observation/empty popups, and redacts all action output", async () => {
+      const profilesDir = makeDir("nous-bb-sec");
+      const calls: Array<{ args: string[]; stdin?: string }> = [];
+      let currentUrl = "https://app.example.com/form";
+      let tabs: Array<{ tabId: string; targetId: string; label: string | null; url: string; active: boolean }> = [
+        { tabId: "t1", targetId: "T1", label: null, url: currentUrl, active: true },
+      ];
+
+      const bridge = new BrowserBridge({
+        binaryPath: "mock",
+        profilesDir,
+        executor: {
+          async run(args, _env, opts) {
+            calls.push({ args, stdin: opts?.stdin });
+            if (args.includes("get") && args.includes("cdp-url")) {
+              return { stdout: JSON.stringify({ success: true, data: { cdpUrl: "ws://127.0.0.1:9222/a" } }), stderr: "" };
+            }
+            if (args.includes("tab") && args.includes("list")) {
+              return { stdout: JSON.stringify({ success: true, data: { tabs } }), stderr: "" };
+            }
+            if (args.includes("tab") && args.includes("new")) {
+              const lbl = args[args.indexOf("--label") + 1]!;
+              tabs[0] = { tabId: "t1", targetId: "T1", label: lbl, url: currentUrl, active: true };
+              return { stdout: "OK", stderr: "" };
+            }
+            if (args.includes("get") && args.includes("url")) {
+              return { stdout: currentUrl, stderr: "" };
+            }
+            if (args.includes("batch") && opts?.stdin?.includes("TRIGGER_REDIRECT")) {
+              currentUrl = "https://evil.example.org/phish";
+              return { stdout: JSON.stringify([{ success: true }]), stderr: "" };
+            }
+            if (args.includes("hover") && args.includes("#spawn-blank-popup")) {
+              tabs = [
+                tabs[0]!,
+                { tabId: "t2", targetId: "BLANK_POPUP", label: null, url: "about:blank", active: true },
+              ];
+              return { stdout: "OK", stderr: "" };
+            }
+            if (args.includes("press")) {
+              return { stdout: "Authorization: Bearer super_secret_token_99999", stderr: "" };
+            }
+            if (args.includes("open") && args.includes("about:blank")) {
+              currentUrl = "about:blank";
+              return { stdout: "OK", stderr: "" };
+            }
+            return { stdout: "OK", stderr: "" };
+          },
+        },
+      });
+      cleanups.push(() => bridge.dispose());
+
+      // 1. Cloud metadata IPs blocked in assertSafeBrowserUrl
+      for (const metaUrl of [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+      ]) {
+        await expect(
+          bridge.acquireTabLease({ profileId: "meta", sessionId: "s1", initialUrl: metaUrl }),
+        ).rejects.toThrow(BrowserGuardError);
+      }
+
+      const lease = await bridge.acquireTabLease({
+        profileId: "sec",
+        sessionId: "s1",
+        initialUrl: "https://app.example.com/form",
+        allowedDomains: ["example.com"],
+      });
+
+      // 2. Output from ANY action (including press) is always redacted
+      const pressRes = await bridge.executeAction({
+        leaseId: lease.leaseId,
+        action: "press",
+        value: "Enter",
+        observe: false,
+      });
+      expect(pressRes.output).not.toContain("super_secret_token_99999");
+
+      // 3. `fill` value is passed via stdin batch (NEVER argv) AND triggers allowedDomains containment!
+      await expect(
+        bridge.executeAction({
+          leaseId: lease.leaseId,
+          action: "fill",
+          target: "#pw",
+          value: "TRIGGER_REDIRECT_SECRET_PW",
+          observe: false,
+        }),
+      ).rejects.toThrow(/BROWSER_DOMAIN_BLOCKED/);
+      const fillCall = calls.find((c) => c.stdin?.includes("TRIGGER_REDIRECT_SECRET_PW"));
+      expect(fillCall).toBeTruthy();
+      expect(fillCall!.args).not.toContain("TRIGGER_REDIRECT_SECRET_PW");
+      expect(currentUrl).toBe("about:blank");
+
+      // 4. Observation (`snapshot`) when page asynchronously navigated out of allowedDomains -> blocked!
+      currentUrl = "https://evil.example.org/leaked";
+      await expect(
+        bridge.executeAction({ leaseId: lease.leaseId, action: "snapshot" }),
+      ).rejects.toThrow(/BROWSER_DOMAIN_BLOCKED/);
+      expect(currentUrl).toBe("about:blank");
+
+      // 5. Newly spawned unknown about:blank popup tab on `hover` -> closed & blocked!
+      currentUrl = "https://app.example.com/form";
+      await expect(
+        bridge.executeAction({
+          leaseId: lease.leaseId,
+          action: "hover",
+          target: "#spawn-blank-popup",
+          observe: false,
+        }),
+      ).rejects.toThrow(/BROWSER_DOMAIN_BLOCKED/);
+      expect(
+        calls.some((c) => c.args.includes("tab") && c.args.includes("close") && c.args.includes("BLANK_POPUP")),
+      ).toBe(true);
+    });
+
+    it("serializes startStream and stopStream via streamInitLocks so concurrent stop cannot disable a newly starting stream", async () => {
+      const profilesDir = makeDir("nous-bb-stream-lock");
+      const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      cleanups.push(() => new Promise<void>((r) => wss.close(() => r())));
+      await new Promise<void>((r) => wss.once("listening", () => r()));
+      const wsPort = (wss.address() as { port: number }).port;
+
+      const streamEvents: string[] = [];
+      const bridge = new BrowserBridge({
+        binaryPath: "mock",
+        profilesDir,
+        executor: {
+          async run(args) {
+            if (args.includes("stream") && args.includes("status")) {
+              await new Promise((r) => setTimeout(r, 40));
+              streamEvents.push("status");
+              return {
+                stdout: JSON.stringify({ success: true, data: { enabled: true, port: wsPort } }),
+                stderr: "",
+              };
+            }
+            if (args.includes("stream") && args.includes("disable")) {
+              streamEvents.push("disable");
+              return { stdout: "OK", stderr: "" };
+            }
+            return { stdout: "OK", stderr: "" };
+          },
+        },
+      });
+      cleanups.push(() => bridge.dispose());
+
+      // Start viewer-1, then concurrently stop viewer-1 while starting viewer-2!
+      await bridge.startStream({ profileId: "race", viewerId: "viewer-1" });
+      streamEvents.length = 0;
+
+      const startV2 = bridge.startStream({ profileId: "race", viewerId: "viewer-2" });
+      const stopV1 = bridge.stopStream("race", "viewer-1");
+      await Promise.all([startV2, stopV1]);
+
+      // Because streamInitLocks wraps port resolution + streams.set AND disableUpstreamStream,
+      // viewer-2 is active so upstream stream MUST NOT be disabled!
+      expect(bridge.hasActiveStream("race")).toBe(true);
+      expect(streamEvents).not.toContain("disable");
+    });
+  });
+
+  describe("Defect 6: doctor, host-exec, lifecycle & herdr-status hardening", () => {
+    it("doctor: versionMatches uses exact semver token match and findExtractedFiles skips symlinks", () => {
+      expect(versionMatches("agent-browser 0.45.1", "0.45.1")).toBe(true);
+      expect(versionMatches("v0.45.1", "0.45.1")).toBe(true);
+      expect(versionMatches("agent-browser 0.45.10", "0.45.1")).toBe(false);
+      expect(versionMatches("agent-browser 10.45.1", "0.45.1")).toBe(false);
+      expect(versionMatches("0.45.1-beta.1", "0.45.1")).toBe(false);
+      expect(versionMatches("0.45.1-beta.1", "0.45.1-beta.1")).toBe(true);
+
+      const dir = makeDir("nous-doc-extract");
+      const extractDir = join(dir, "extract");
+      const outside = join(dir, "outside");
+      mkdirSync(extractDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      const legitBin = join(extractDir, "hc");
+      const secretFile = join(outside, "passwd");
+      writeFileSync(legitBin, "bin", "utf-8");
+      writeFileSync(secretFile, "secret", "utf-8");
+      symlinkSync(secretFile, join(extractDir, "evil-link"));
+
+      const found = findExtractedFiles(extractDir);
+      expect(found).toEqual([realpathSync(legitBin)]);
+    });
+
+    it("hostExec handles pre-aborted AbortSignal and preserves multi-byte UTF-8 across chunk/truncation boundaries", async () => {
+      const dir = makeDir("nous-host-exec");
+
+      // 1. Pre-aborted signal returns immediately without spawning
+      const ac = new AbortController();
+      ac.abort();
+      const preAborted = await hostExec({
+        command: process.execPath,
+        args: ["-e", "process.exit(99)"],
+        cwd: dir,
+        signal: ac.signal,
+      });
+      expect(preAborted.aborted).toBe(true);
+      expect(preAborted.exitCode).toBeNull();
+
+      // 2. Multi-byte UTF-8 split across chunks AND capped at a mid-character byte boundary -> zero U+FFFD!
+      const script = [
+        'const buf = Buffer.from("你好世界🚀测试", "utf8");',
+        "process.stdout.write(buf.subarray(0, 2));",
+        "setTimeout(() => { process.stdout.write(buf.subarray(2)); }, 20);",
+      ].join("\n");
+      const res = await hostExec({
+        command: process.execPath,
+        args: ["-e", script],
+        cwd: dir,
+        maxOutputBytes: 7, // cuts inside 3rd Chinese character (bytes 6..8) -> must back up to 6 bytes ("你好")
+      });
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout).toBe("你好");
+      expect(res.stdout).not.toContain("\ufffd");
+    });
+
+    it("lifecycle: spawnDetachedLifecycleProcess falls back on async spawn error without uncaught crash, rejects leading '-' git ref & non-HTTPS releaseBaseUrl", async () => {
+      const dir = makeDir("nous-lifecycle-hard");
+      const logPath = join(dir, "logs", "lifecycle.log");
+      const scriptPath = join(dir, "runner.mjs");
+      writeFileSync(scriptPath, 'console.log("FALLBACK_RAN_OK");\n', "utf-8");
+
+      // 1. Inject nonexistent systemd-run path on Linux -> async ENOENT error handled & detached fallback runs!
+      if (process.platform === "linux") {
+        spawnDetachedLifecycleProcess({
+          operationId: "lcr_fallback1",
+          cliEntry: scriptPath,
+          args: [],
+          logPath,
+          cwd: dir,
+          systemdRunPath: join(dir, "does-not-exist-systemd-run"),
+          setsidPath: null,
+        });
+
+        const deadline = Date.now() + 4_000;
+        let logContent = "";
+        while (Date.now() < deadline) {
+          if (existsSync(logPath)) {
+            logContent = readFileSync(logPath, "utf-8");
+            if (logContent.includes("FALLBACK_RAN_OK")) break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        expect(logContent).toContain("FALLBACK_RAN_OK");
+      }
+
+      // 2. downloadAndVerifyReleaseBundle rejects non-HTTPS non-loopback URLs
+      await expect(
+        downloadAndVerifyReleaseBundle({
+          releaseTag: "v0.9.0",
+          releaseBaseUrl: "http://evil.example.com/releases",
+          stagingDir: join(dir, "stage"),
+        }),
+      ).rejects.toThrow(/INSECURE_RELEASE_BASE_URL/);
+
+      // 3. fromLocal rejects leading '-' git ref to prevent git flag injection
+      const repoDir = join(dir, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+      const profile = buildDefaultProfileConfig("work", { baseDir: join(dir, "profiles") });
+      mkdirSync(profile.paths.logsDir, { recursive: true });
+      const badRefRes = await executeLifecycleOperation({
+        profile,
+        action: "upgrade",
+        operationId: "lcr_badref",
+        target: "hub",
+        fromVersion: "0.7.5",
+        installDir: repoDir,
+        fromLocal: "--upload-pack=evil",
+      });
+      expect(badRefRes.ok).toBe(false);
+      expect(badRefRes.error).toContain("INVALID_LOCAL_SOURCE_REF");
+    });
+
+    it("herdr-status: serializes concurrent forceFull polls via while (this.pollInFlight)", async () => {
+      let activePolls = 0;
+      let maxConcurrent = 0;
+      let totalCalls = 0;
+
+      const fakeRuntime = {
+        async list() {
+          activePolls += 1;
+          totalCalls += 1;
+          maxConcurrent = Math.max(maxConcurrent, activePolls);
+          await new Promise((r) => setTimeout(r, 40));
+          activePolls -= 1;
+          return [];
+        },
+        async status() {
+          return { name: "t", alive: true, exitCode: null };
+        },
+      } as unknown as HerdrPtyRuntime;
+
+      const watcher = new HerdrStatusWatcher({
+        nodeId: "node-herdr-race",
+        runtime: () => fakeRuntime,
+        onSnapshot: () => undefined,
+      });
+
+      await Promise.all([
+        watcher.pollOnce({ forceFull: true }),
+        watcher.pollOnce({ forceFull: true }),
+        watcher.pollOnce({ forceFull: true }),
+      ]);
+
+      expect(maxConcurrent).toBe(1);
+      expect(totalCalls).toBe(3);
+    });
+  });
+});

@@ -5,7 +5,9 @@ import {
   createGrammyTransport,
   decodeCompactTelegramCallback,
   encodeCompactTelegramCallback,
+  MAX_TELEGRAM_TEXT_LENGTH,
   TelegramChannelAdapter,
+  type TelegramButtonSpec,
   type TelegramRawMessage,
   type TelegramTransport,
 } from "./index.js";
@@ -237,6 +239,273 @@ describe("@nous/channel-telegram P1 ergonomics & resilience", () => {
       senderName: "Alice",
       text: "quoted parent",
     });
+
+    await transport.stop();
+  });
+
+  it("redacts botToken from downloadFile network errors and enforces streaming byte cap", async () => {
+    const secretToken = "9988776655:AAH_SUPER_SECRET_BOT_TOKEN_XYZ";
+    const fakeBot = {
+      on: vi.fn(),
+      start: vi.fn(async () => undefined),
+      stop: vi.fn(async () => undefined),
+      api: {
+        getFile: vi.fn(async () => ({ file_path: "photos/file_0.jpg" })),
+        sendMessage: vi.fn(),
+        editMessageText: vi.fn(),
+        deleteMessage: vi.fn(),
+        sendPhoto: vi.fn(),
+        sendDocument: vi.fn(),
+      },
+    };
+
+    // 1. Network error containing full URL in both message and cause -> token MUST be redacted everywhere
+    const failingTransport = createGrammyTransport(secretToken, {
+      bot: fakeBot as never,
+      fetchImpl: (async (url: string | URL | Request) => {
+        const inner = new Error(`ECONNRESET fetching ${String(url)}`);
+        throw new Error(`fetch failed for ${String(url)}`, { cause: inner });
+      }) as typeof fetch,
+    });
+
+    let caughtErr: Error | undefined;
+    try {
+      await failingTransport.downloadFile!("file_1");
+    } catch (err) {
+      caughtErr = err as Error;
+    }
+    expect(caughtErr).toBeDefined();
+    expect(caughtErr?.message).not.toContain(secretToken);
+    expect(caughtErr?.message).toContain("bot[REDACTED]");
+    const causeMsg =
+      caughtErr?.cause instanceof Error ? caughtErr.cause.message : String(caughtErr?.cause ?? "");
+    expect(causeMsg).not.toContain(secretToken);
+    expect(causeMsg).toContain("bot[REDACTED]");
+
+    // 2. Streaming download exceeding byte cap aborts early and rejects
+    let chunksEmitted = 0;
+    const cappedTransport = createGrammyTransport(secretToken, {
+      bot: fakeBot as never,
+      maxDownloadBytes: 1024,
+      fetchImpl: (async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            chunksEmitted += 1;
+            if (chunksEmitted > 20) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(512));
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }) as typeof fetch,
+    });
+
+    await expect(cappedTransport.downloadFile!("file_huge")).rejects.toThrow(
+      /exceeds maximum size cap of 1024 bytes/,
+    );
+    expect(chunksEmitted).toBeLessThanOrEqual(4);
+  });
+
+  it("skips non-owner media downloads in ignore mode, splits >4096 fallbackLines cleanly, and evicts streamingEdits after TTL", async () => {
+    let onMessageCb: ((evt: TelegramRawMessage) => Promise<void>) | undefined;
+    let downloadCalls = 0;
+    let uploadCalls = 0;
+    const sentMessages: Array<{ text: string; buttons?: TelegramButtonSpec[][] }> = [];
+
+    const transport: TelegramTransport = {
+      async start(h) {
+        onMessageCb = h.onMessage;
+      },
+      async stop() {},
+      async sendMessage(p) {
+        sentMessages.push({ text: p.text, buttons: p.buttons });
+        return { messageId: `${p.chatId}:${sentMessages.length}` };
+      },
+      async editMessage() {},
+      async deleteMessage() {},
+      async downloadFile() {
+        downloadCalls += 1;
+        return { data: Buffer.from("img-bytes"), mimeType: "image/jpeg" };
+      },
+    };
+
+    const artifactBridge: ArtifactBridge = {
+      async upload({ data, mimeType }) {
+        uploadCalls += 1;
+        return { artifactId: `art_${uploadCalls}`, mimeType, byteSize: data.byteLength };
+      },
+      async download() {
+        return { data: Buffer.alloc(0), mimeType: "image/png" };
+      },
+    };
+
+    const adapter = new TelegramChannelAdapter({
+      ownerUserIds: ["100"],
+      nonOwnerMode: "ignore",
+      transport,
+      artifactBridge,
+      editThrottleMs: 100,
+      editStateTtlMs: 60,
+    });
+    const received: InboundEnvelope[] = [];
+    await adapter.start(async (env) => {
+      received.push(env);
+    });
+
+    // 1. Non-owner attachment in ignore mode -> ZERO downloads and ZERO uploads
+    await onMessageCb!({
+      messageId: "tg_100_guest",
+      chatId: "100",
+      fromUserId: "999",
+      fromName: "guest",
+      text: "[image]",
+      fileId: "file_guest_dos",
+      fileKind: "image",
+    });
+    expect(downloadCalls).toBe(0);
+    expect(uploadCalls).toBe(0);
+    expect(received[0]?.attachments).toEqual([]);
+
+    // 2. Overflow >4096 chars when fallbackLines are appended splits cleanly into <=4096 messages
+    await adapter.send({
+      conversationKey: "100",
+      markdown: "A".repeat(3900),
+      actions: [
+        {
+          id: "open_local_1",
+          label: "Local Dashboard 1",
+          style: "primary",
+          url: `http://localhost:4096/#/browser?token=none&pad=${"x".repeat(250)}`,
+          payload: {},
+        },
+        {
+          id: "approve_1",
+          label: "Confirm",
+          style: "primary",
+          payload: { kind: "approval", approvalId: "a1", sessionId: "s1", decision: "allow_once" },
+        },
+      ],
+    });
+    expect(sentMessages.length).toBeGreaterThan(1);
+    for (const msg of sentMessages) {
+      expect(msg.text.length).toBeLessThanOrEqual(MAX_TELEGRAM_TEXT_LENGTH);
+    }
+    // Buttons attached strictly to the final overflow message
+    expect(sentMessages[0]?.buttons).toBeUndefined();
+    expect(sentMessages.at(-1)?.buttons).toBeDefined();
+
+    // 3. streamingEdits evicts after idle TTL even if terminal isFinal never arrives
+    await adapter.send({
+      conversationKey: "100",
+      editMessageId: "100:55",
+      markdown: "partial chunk",
+      isFinal: false,
+    });
+    expect(adapter.trackedStreamingEditCount).toBe(1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(adapter.trackedStreamingEditCount).toBe(0);
+
+    await adapter.stop();
+  });
+
+  it("prevents duplicate handler registration across start->stop->start, retries 429 retry_after, and resets polling restartAttempt after healthy period", async () => {
+    const messageListeners: Array<(ctx: unknown) => Promise<void>> = [];
+    const sleeps: number[] = [];
+    let sendAttempts = 0;
+    let startRejectNext = false;
+    let startResolve: (() => void) | null = null;
+    const pollingErrors: Array<{ attempt: number; backoffMs: number }> = [];
+
+    const fakeBot = {
+      on(event: string, fn: (ctx: unknown) => Promise<void>) {
+        if (event === "message") messageListeners.push(fn);
+      },
+      start: vi.fn(async () => {
+        if (startRejectNext) {
+          startRejectNext = false;
+          throw new Error("Transient polling error");
+        }
+        await new Promise<void>((resolve) => {
+          startResolve = resolve;
+        });
+      }),
+      stop: vi.fn(async () => {
+        startResolve?.();
+        startResolve = null;
+      }),
+      api: {
+        sendMessage: vi.fn(async () => {
+          sendAttempts += 1;
+          if (sendAttempts === 1) {
+            throw Object.assign(new Error("Too Many Requests: retry after 2"), {
+              error_code: 429,
+              parameters: { retry_after: 2 },
+            });
+          }
+          return { message_id: 77 };
+        }),
+        editMessageText: vi.fn(),
+        deleteMessage: vi.fn(),
+        sendPhoto: vi.fn(),
+        sendDocument: vi.fn(),
+        getFile: vi.fn(),
+      },
+    };
+
+    const transport = createGrammyTransport("123456:TEST_TOKEN", {
+      bot: fakeBot as never,
+      restartBackoffBaseMs: 20,
+      healthyResetMs: 40,
+      sleepImpl: async (ms) => {
+        sleeps.push(ms);
+      },
+      onPollingError: (_err, attempt, backoffMs) => {
+        pollingErrors.push({ attempt, backoffMs });
+      },
+    });
+
+    const received: TelegramRawMessage[] = [];
+    const handlers = {
+      onMessage: async (m: TelegramRawMessage) => {
+        received.push(m);
+      },
+      onCallback: async () => undefined,
+    };
+
+    // 1. start -> stop -> start registers message listener only ONCE
+    await transport.start(handlers);
+    await transport.stop();
+    await transport.start(handlers);
+    expect(messageListeners).toHaveLength(1);
+
+    // Firing the listener delivers the message exactly ONCE
+    for (const listener of messageListeners) {
+      await listener({
+        message: {
+          message_id: 9,
+          chat: { id: 100 },
+          from: { id: 100, username: "owner" },
+          text: "hello once",
+          date: 1735344000,
+        },
+      });
+    }
+    expect(received).toHaveLength(1);
+
+    // 2. 429 parameters.retry_after triggers bounded retry with exact retry_after ms
+    const sent = await transport.sendMessage({ chatId: "100", text: "ping" });
+    expect(sent.messageId).toBe("100:77");
+    expect(sendAttempts).toBe(2);
+    expect(sleeps).toEqual([2000]);
+
+    // 3. Healthy polling past healthyResetMs resets restartAttempt to 0
+    await transport.stop();
+    startRejectNext = true;
+    await transport.start(handlers);
+    await new Promise((r) => setTimeout(r, 90)); // crash #1 (attempt 1) -> restarts -> healthy >40ms -> reset!
+    expect(pollingErrors).toEqual([{ attempt: 1, backoffMs: 20 }]);
 
     await transport.stop();
   });

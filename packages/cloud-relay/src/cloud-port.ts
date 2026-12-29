@@ -144,6 +144,10 @@ export interface E2eeRelayCloudPortOptions {
   reconnectIntervalMs?: number;
   /** Periodic relay `{ type: "ping" }` keepalive interval in ms (default 60_000; 0 disables). */
   keepaliveIntervalMs?: number;
+  /** Registration handshake timeout in ms (default 15_000). */
+  handshakeTimeoutMs?: number;
+  /** Terminate and reconnect after this many consecutive missed pongs (default 2). */
+  maxMissedPongs?: number;
   /** Live lookup by peerId OR SHA-256 fingerprint (must reflect revocations immediately). */
   resolvePeer: (peerIdOrFingerprint: string) => RelayPeerRecord | null;
   listPeers: () => RelayPeerRecord[];
@@ -159,6 +163,8 @@ interface ActivePeerTunnel {
 }
 
 const DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS = 60_000;
+const DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_MISSED_PONGS = 2;
 const MAX_SEEN_HANDSHAKE_NONCES = 2048;
 
 /**
@@ -180,6 +186,8 @@ export class E2eeRelayCloudPort implements CloudPort {
   private readonly roomId: string;
   private readonly reconnectIntervalMs: number;
   private readonly keepaliveIntervalMs: number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly maxMissedPongs: number;
   private readonly resolvePeer: E2eeRelayCloudPortOptions["resolvePeer"];
   private readonly listPeers: E2eeRelayCloudPortOptions["listPeers"];
   private readonly onPeerSeen?: E2eeRelayCloudPortOptions["onPeerSeen"];
@@ -191,6 +199,7 @@ export class E2eeRelayCloudPort implements CloudPort {
   private stopped = true;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private missedPongs = 0;
 
   private readonly tunnelsByPeerId = new Map<string, ActivePeerTunnel>();
   private readonly peerIdByFingerprint = new Map<string, string>();
@@ -215,6 +224,11 @@ export class E2eeRelayCloudPort implements CloudPort {
       opts.keepaliveIntervalMs !== undefined
         ? Math.max(0, Math.trunc(opts.keepaliveIntervalMs))
         : DEFAULT_RELAY_KEEPALIVE_INTERVAL_MS;
+    this.handshakeTimeoutMs = Math.max(
+      100,
+      Math.trunc(opts.handshakeTimeoutMs ?? DEFAULT_RELAY_HANDSHAKE_TIMEOUT_MS),
+    );
+    this.maxMissedPongs = Math.max(1, Math.trunc(opts.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS));
     this.resolvePeer = opts.resolvePeer;
     this.listPeers = opts.listPeers;
     this.onPeerSeen = opts.onPeerSeen;
@@ -363,20 +377,32 @@ export class E2eeRelayCloudPort implements CloudPort {
 
   private startKeepalive(ws: WebSocket): void {
     this.stopKeepalive();
+    this.missedPongs = 0;
     if (this.keepaliveIntervalMs <= 0) return;
     this.keepaliveTimer = setInterval(() => {
-      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.missedPongs >= this.maxMissedPongs) {
+        this.lastError = "RELAY_KEEPALIVE_TIMEOUT";
+        this.stopKeepalive();
         try {
-          ws.send(JSON.stringify({ type: "ping" }));
+          ws.terminate();
         } catch {
-          // Best-effort keepalive
+          // Best-effort terminate on half-open socket
         }
+        return;
+      }
+      this.missedPongs += 1;
+      try {
+        ws.send(JSON.stringify({ type: "ping" }));
+      } catch {
+        // Best-effort keepalive
       }
     }, this.keepaliveIntervalMs);
     this.keepaliveTimer.unref?.();
   }
 
   private stopKeepalive(): void {
+    this.missedPongs = 0;
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
@@ -436,18 +462,40 @@ export class E2eeRelayCloudPort implements CloudPort {
       this.ws = ws;
       let settled = false;
 
+      const handshakeTimer = setTimeout(() => {
+        if (!settled) {
+          this.state = "error";
+          this.lastError = "RELAY_HANDSHAKE_TIMEOUT";
+          try {
+            ws.terminate();
+          } catch {
+            // Best effort
+          }
+          finishErr(new Error("RELAY_HANDSHAKE_TIMEOUT"));
+        }
+      }, this.handshakeTimeoutMs);
+      handshakeTimer.unref?.();
+
       const finishOk = () => {
         if (!settled) {
           settled = true;
+          clearTimeout(handshakeTimer);
           resolveReady();
         }
       };
       const finishErr = (err: Error) => {
         if (!settled) {
           settled = true;
+          clearTimeout(handshakeTimer);
           rejectReady(err);
         }
       };
+
+      ws.on("pong", () => {
+        if (this.ws === ws) {
+          this.missedPongs = 0;
+        }
+      });
 
       // Attach message listener immediately to never miss server's immediate `challenge` frame
       ws.on("message", (raw) => {
@@ -480,6 +528,7 @@ export class E2eeRelayCloudPort implements CloudPort {
         }
 
         if (msg.type === "pong") {
+          this.missedPongs = 0;
           return;
         }
 
@@ -756,6 +805,8 @@ interface PendingHttpRequest {
   status: number;
   headers: Record<string, string>;
   chunked: boolean;
+  expectedTotalBytes?: number;
+  expectedTotalChunks?: number;
   chunks: Map<number, Buffer>;
   timer: NodeJS.Timeout;
   resolve: (res: RelayTunnelHttpResponse) => void;
@@ -807,9 +858,11 @@ export class E2eeRelayPeerClient {
   private readonly roomId: string;
   private readonly handshakeTimeoutMs: number;
   private readonly keepaliveIntervalMs: number;
+  private readonly maxMissedPongs = DEFAULT_MAX_MISSED_PONGS;
 
   private ws: WebSocket | null = null;
   private keepaliveTimer: NodeJS.Timeout | null = null;
+  private missedPongs = 0;
   private cipher: E2eeSessionCipher | null = null;
   private pendingHandshake: LocalHandshakeState | null = null;
   private readonly messageHandlers = new Set<(envelope: CloudPortEnvelope) => void>();
@@ -842,20 +895,32 @@ export class E2eeRelayPeerClient {
 
   private startKeepalive(ws: WebSocket): void {
     this.stopKeepalive();
+    this.missedPongs = 0;
     if (this.keepaliveIntervalMs <= 0) return;
     this.keepaliveTimer = setInterval(() => {
-      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.missedPongs >= this.maxMissedPongs) {
+        this.stopKeepalive();
+        this.failAllPendingRequests("RELAY_KEEPALIVE_TIMEOUT");
         try {
-          ws.send(JSON.stringify({ type: "ping" }));
+          ws.terminate();
         } catch {
-          // Best-effort keepalive
+          // Best-effort terminate on half-open socket
         }
+        return;
+      }
+      this.missedPongs += 1;
+      try {
+        ws.send(JSON.stringify({ type: "ping" }));
+      } catch {
+        // Best-effort keepalive
       }
     }, this.keepaliveIntervalMs);
     this.keepaliveTimer.unref?.();
   }
 
   private stopKeepalive(): void {
+    this.missedPongs = 0;
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
@@ -955,6 +1020,7 @@ export class E2eeRelayPeerClient {
         }
 
         if (msg.type === "pong") {
+          this.missedPongs = 0;
           return;
         }
 
@@ -978,7 +1044,12 @@ export class E2eeRelayPeerClient {
         }
 
         if (msg.type === "undeliverable") {
-          finishErr(new Error(`RELAY_UNDELIVERABLE:${String(msg.reason ?? "UNKNOWN")}`));
+          const reason = `RELAY_UNDELIVERABLE:${String(msg.reason ?? "UNKNOWN")}`;
+          if (!settled) {
+            finishErr(new Error(reason));
+          } else {
+            this.failAllPendingRequests(reason);
+          }
           return;
         }
 
@@ -1455,11 +1526,31 @@ export class E2eeRelayPeerClient {
           typeof payload.bodyB64 === "string"
             ? Buffer.from(payload.bodyB64, "base64")
             : Buffer.alloc(0);
+        if (
+          typeof payload.totalBytes === "number" &&
+          Number.isFinite(payload.totalBytes) &&
+          body.byteLength !== Math.trunc(payload.totalBytes)
+        ) {
+          pending.reject(
+            new Error(
+              `RELAY_INCOMPLETE_RESPONSE: expected ${Math.trunc(payload.totalBytes)} bytes, received ${body.byteLength}`,
+            ),
+          );
+          return;
+        }
         pending.resolve(this.makeHttpResponse(status, headers, body));
       } else {
         pending.status = status;
         pending.headers = headers;
         pending.chunked = true;
+        pending.expectedTotalBytes =
+          typeof payload.totalBytes === "number" && Number.isFinite(payload.totalBytes)
+            ? Math.trunc(payload.totalBytes)
+            : undefined;
+        pending.expectedTotalChunks =
+          typeof payload.totalChunks === "number" && Number.isFinite(payload.totalChunks)
+            ? Math.trunc(payload.totalChunks)
+            : undefined;
       }
       return;
     }
@@ -1476,10 +1567,42 @@ export class E2eeRelayPeerClient {
       if (payload.final === true) {
         clearTimeout(pending.timer);
         this.pendingHttp.delete(id);
-        const ordered = [...pending.chunks.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([, buf]) => buf);
+        const expectedChunks = pending.expectedTotalChunks ?? seq + 1;
+        if (
+          !Number.isInteger(expectedChunks) ||
+          expectedChunks <= 0 ||
+          pending.chunks.size !== expectedChunks
+        ) {
+          pending.reject(
+            new Error(
+              `RELAY_INCOMPLETE_RESPONSE: expected ${expectedChunks} chunks, received ${pending.chunks.size}`,
+            ),
+          );
+          return;
+        }
+        const ordered: Buffer[] = [];
+        for (let i = 0; i < expectedChunks; i += 1) {
+          const part = pending.chunks.get(i);
+          if (!part) {
+            pending.reject(
+              new Error(`RELAY_INCOMPLETE_RESPONSE: missing chunk index ${i} of ${expectedChunks}`),
+            );
+            return;
+          }
+          ordered.push(part);
+        }
         const body = Buffer.concat(ordered);
+        if (
+          pending.expectedTotalBytes !== undefined &&
+          body.byteLength !== pending.expectedTotalBytes
+        ) {
+          pending.reject(
+            new Error(
+              `RELAY_INCOMPLETE_RESPONSE: expected ${pending.expectedTotalBytes} bytes, received ${body.byteLength}`,
+            ),
+          );
+          return;
+        }
         pending.resolve(this.makeHttpResponse(pending.status, pending.headers, body));
       }
       return;

@@ -42,6 +42,43 @@ const McpJsonRpcBodySchema = z.union([
   z.array(McpJsonRpcItemSchema).min(1),
 ]);
 
+export const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+async function readBodyWithByteLimit(req: Request, maxBytes: number): Promise<Buffer | null> {
+  const declaredLength = req.headers.get("content-length");
+  if (declaredLength !== null) {
+    const parsed = Number(declaredLength);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      await req.body?.cancel().catch(() => undefined);
+      return null;
+    }
+  }
+
+  if (!req.body) {
+    return Buffer.alloc(0);
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
 function mergeVaryOrigin(existing: string | null): string {
   if (!existing || !existing.trim()) return "Origin";
   const parts = existing
@@ -330,14 +367,20 @@ export function registerMiddlewareAndPreAuthRoutes(app: Hono, ctx: HubContext): 
     return c.json({ ok: true });
   });
 
-  // Webhook channel ingress (authenticates via per-webhook HMAC signature)
+  // Webhook channel ingress (authenticates via per-webhook HMAC signature; strict 1 MiB streaming cap)
   app.post("/api/v1/webhooks/:channelId", async (c) => {
     const channelId = c.req.param("channelId");
     const adapter = ctx.channels.getAdapter(channelId);
     if (!adapter || !(adapter instanceof WebhookChannelAdapter)) {
       return c.json({ error: "WEBHOOK_CHANNEL_NOT_FOUND" }, 404);
     }
-    const rawBody = Buffer.from(await c.req.arrayBuffer());
+    const rawBody = await readBodyWithByteLimit(c.req.raw, MAX_WEBHOOK_BODY_BYTES);
+    if (rawBody === null) {
+      return c.json(
+        { error: "PAYLOAD_TOO_LARGE", message: "Webhook payload exceeds 1 MiB limit" },
+        413,
+      );
+    }
     const headers: Record<string, string | undefined> = {};
     c.req.raw.headers.forEach((v, k) => {
       headers[k.toLowerCase()] = v;
