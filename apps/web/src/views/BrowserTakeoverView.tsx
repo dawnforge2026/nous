@@ -509,15 +509,49 @@ export function BrowserTakeoverView({
     return null;
   }, [activeTab, selectedProfile]);
 
-  const stopStream = useCallback(() => {
-    const prev = wsRef.current;
-    wsRef.current = null;
-    if (prev) {
-      prev.close();
+  const closedManuallyRef = useRef(false);
+  const lastStreamOptsRef = useRef<{
+    nodeId: string;
+    profileId: string;
+    mode: BrowserStreamMode;
+    leaseId?: string | null;
+    takeoverId?: string | null;
+  } | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
     }
-    setStreaming(false);
-    setConnecting(false);
   }, []);
+
+  const stopStream = useCallback(
+    (opts?: { preserveLastOpts?: boolean }) => {
+      closedManuallyRef.current = true;
+      clearReconnectTimer();
+      const prev = wsRef.current;
+      wsRef.current = null;
+      if (prev) {
+        prev.close();
+      }
+      if (!opts?.preserveLastOpts) {
+        lastStreamOptsRef.current = null;
+        reconnectAttemptRef.current = 0;
+      }
+      setStreaming(false);
+      setConnecting(false);
+    },
+    [clearReconnectTimer],
+  );
+
+  // Blur hidden IME trap immediately whenever leaving interactive streaming so Cmd/Ctrl+K and keyboard focus never get trapped
+  useEffect(() => {
+    if ((!streaming || streamMode !== "interactive") && document.activeElement === imeInputRef.current) {
+      imeInputRef.current?.blur();
+    }
+  }, [streaming, streamMode]);
 
   const releaseOwnedLeaseIfNeeded = useCallback((useKeepalive: boolean) => {
     const active = activeLeaseRef.current;
@@ -538,9 +572,12 @@ export function BrowserTakeoverView({
     }
   }, []);
 
-  // Unmount cleanup: ALWAYS close WS, and release ONLY human_ad_hoc leases with keepalive: true
+  // Unmount cleanup: ALWAYS close WS, cancel pending reconnects, and release ONLY human_ad_hoc leases with keepalive: true
   useEffect(() => {
     return () => {
+      closedManuallyRef.current = true;
+      clearReconnectTimer();
+      lastStreamOptsRef.current = null;
       const prev = wsRef.current;
       wsRef.current = null;
       prev?.close();
@@ -550,7 +587,7 @@ export function BrowserTakeoverView({
         releaseLeaseKeepalive(active);
       }
     };
-  }, []);
+  }, [clearReconnectTimer]);
 
   const focusCanvasImeTrap = useCallback(() => {
     if (isComposingRef.current) return;
@@ -580,17 +617,31 @@ export function BrowserTakeoverView({
   );
 
   const startStream = useCallback(
-    (opts: {
-      nodeId: string;
-      profileId: string;
-      mode: BrowserStreamMode;
-      leaseId?: string | null;
-      takeoverId?: string | null;
-    }) => {
+    (
+      opts: {
+        nodeId: string;
+        profileId: string;
+        mode: BrowserStreamMode;
+        leaseId?: string | null;
+        takeoverId?: string | null;
+      },
+      internal?: { isAutoReconnect?: boolean },
+    ) => {
       const cleanProfile = opts.profileId.trim();
       if (!opts.nodeId || !cleanProfile) return;
 
-      stopStream();
+      stopStream({ preserveLastOpts: true });
+      closedManuallyRef.current = false;
+      lastStreamOptsRef.current = {
+        nodeId: opts.nodeId,
+        profileId: cleanProfile,
+        mode: opts.mode,
+        leaseId: opts.leaseId ?? null,
+        takeoverId: opts.takeoverId ?? null,
+      };
+      if (!internal?.isAutoReconnect) {
+        reconnectAttemptRef.current = 0;
+      }
       setConnecting(true);
       setStreamMode(opts.mode);
       streamModeRef.current = opts.mode;
@@ -613,8 +664,14 @@ export function BrowserTakeoverView({
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
+        reconnectAttemptRef.current = 0;
         setStreaming(true);
         setConnecting(false);
+        setStatusMsg((prev) =>
+          prev && (prev.includes("意外断开") || prev.includes("正在重连") || prev.includes("重连当前画面"))
+            ? null
+            : prev,
+        );
         fpsCounterRef.current = { count: 0, windowStart: Date.now() };
       };
 
@@ -699,6 +756,8 @@ export function BrowserTakeoverView({
         }
 
         if (msg.type === "stream_closed") {
+          closedManuallyRef.current = true;
+          clearReconnectTimer();
           setStreaming(false);
           setConnecting(false);
           setStatusMsg(msg.reason ? `远程画面已关闭（${msg.reason}）` : "远程画面流已关闭");
@@ -772,9 +831,29 @@ export function BrowserTakeoverView({
         if (wsRef.current !== ws) return;
         setStreaming(false);
         setConnecting(false);
+        if (!closedManuallyRef.current && lastStreamOptsRef.current) {
+          const attempt = reconnectAttemptRef.current;
+          const maxAttempts = 4;
+          if (attempt < maxAttempts) {
+            const delayMs = Math.min(8000, 1000 * 2 ** attempt);
+            reconnectAttemptRef.current = attempt + 1;
+            setStatusMsg(
+              `远程画面连接意外断开，正在自动重连当前会话 (${attempt + 1}/${maxAttempts})...`,
+            );
+            clearReconnectTimer();
+            reconnectTimerRef.current = window.setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (!closedManuallyRef.current && lastStreamOptsRef.current) {
+                startStream(lastStreamOptsRef.current, { isAutoReconnect: true });
+              }
+            }, delayMs);
+          } else {
+            setStatusMsg("远程画面连接已断开，请点击「重连当前画面」恢复（不会关闭已有标签页）。");
+          }
+        }
       };
     },
-    [hubUrl, stopStream],
+    [hubUrl, stopStream, clearReconnectTimer],
   );
 
   // Focus & claim a specific pending takeover card (used both by rail click and route deep-link)
@@ -866,7 +945,6 @@ export function BrowserTakeoverView({
   useEffect(() => {
     const sig = formatRouteSig(routeParams);
     if (!sig.replace(/\|/g, "") || sig === lastAppliedRouteSigRef.current) return;
-    lastAppliedRouteSigRef.current = sig;
 
     const targetNodeId = routeParams?.nodeId ?? nodeId;
     const targetProfileId = routeParams?.profileId ?? profileId;
@@ -876,6 +954,7 @@ export function BrowserTakeoverView({
       routeParams?.mode ?? (targetTakeoverId ? "interactive" : "spectate");
 
     if (targetTakeoverId && targetNodeId && targetProfileId) {
+      lastAppliedRouteSigRef.current = sig;
       const known =
         openTakeovers.find((t) => t.id === targetTakeoverId) ??
         pendingTakeovers.find((t) => t.id === targetTakeoverId);
@@ -895,6 +974,19 @@ export function BrowserTakeoverView({
     }
 
     if (targetNodeId && targetProfileId) {
+      const targetNode = nodeById.get(targetNodeId);
+      if (!targetNode) {
+        // Cold deep-link before nodes hydrate: sync target state but do NOT commit lastAppliedRouteSigRef
+        // so once `nodes` arrives this effect re-runs and starts the stream cleanly.
+        userSelectedNodeRef.current = true;
+        setNodeId(targetNodeId);
+        setProfileId(targetProfileId);
+        setLeaseId(targetLeaseId);
+        setActiveTakeoverId(null);
+        setStreamMode(targetMode);
+        return;
+      }
+      lastAppliedRouteSigRef.current = sig;
       userSelectedNodeRef.current = true;
       stopStream();
       releaseOwnedLeaseIfNeeded(true);
@@ -912,8 +1004,7 @@ export function BrowserTakeoverView({
           ownership: resolveInboundDeepLinkLeaseOwnership(targetMode),
         };
       }
-      const targetNode = nodeById.get(targetNodeId);
-      if (targetNode?.status === "online" && targetNode.capabilities?.agentBrowser) {
+      if (targetNode.status === "online" && targetNode.capabilities?.agentBrowser) {
         startStream({
           nodeId: targetNodeId,
           profileId: targetProfileId,
@@ -1736,6 +1827,20 @@ export function BrowserTakeoverView({
   }
 
   function handleHiddenImeKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    // Local WCAG 2.1.2 escape chord: Shift+Escape releases keyboard capture from remote canvas
+    // without disconnecting or destroying the active browser session.
+    if (e.key === "Escape" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.blur();
+      const targetEl =
+        document.getElementById("browser-url-input") ??
+        document.getElementById("browser-paste-input");
+      targetEl?.focus();
+      setStatusMsg("已退出远程画布键盘捕获（点击画面可重新进入交互输入）");
+      return;
+    }
+
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (streamModeRef.current === "spectate") return;
@@ -2868,20 +2973,54 @@ export function BrowserTakeoverView({
                   />
 
                   {!streaming ? (
-                    <button
-                      id="browser-takeover-start-btn"
-                      type="button"
-                      className="ui-btn ui-btn-primary ui-btn-sm"
-                      disabled={!canStartTakeover}
-                      onClick={() => void handleOpenProfile(profileId, { initialUrl: urlInput })}
-                    >
-                      {connecting ? (
-                        <Loader2 size={13} className="animate-spin" />
-                      ) : (
-                        <MonitorPlay size={13} />
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {(leaseId || activeTakeoverId || activeLeaseRef.current) && (
+                        <button
+                          id="browser-takeover-reconnect-btn"
+                          data-testid="browser-takeover-reconnect-btn"
+                          type="button"
+                          className="ui-btn ui-btn-primary ui-btn-sm"
+                          disabled={!canStartTakeover}
+                          onClick={() => {
+                            const activeLease = leaseId ?? activeLeaseRef.current?.leaseId ?? null;
+                            setStatusMsg("正在重连当前浏览器画面...");
+                            startStream({
+                              nodeId,
+                              profileId,
+                              mode: streamMode,
+                              leaseId: activeLease,
+                              takeoverId: activeTakeoverId,
+                            });
+                          }}
+                          title="复用现有租约与标签页重新连接画面流，不关闭登录/MFA 页面"
+                        >
+                          {connecting ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <RotateCw size={13} />
+                          )}
+                          <span>{connecting ? "正在重连..." : "重连当前画面"}</span>
+                        </button>
                       )}
-                      <span>{connecting ? "正在打开..." : "打开页面并开始接管"}</span>
-                    </button>
+                      <button
+                        id="browser-takeover-start-btn"
+                        type="button"
+                        className={`ui-btn ${
+                          leaseId || activeTakeoverId || activeLeaseRef.current
+                            ? "ui-btn-ghost"
+                            : "ui-btn-primary"
+                        } ui-btn-sm`}
+                        disabled={!canStartTakeover}
+                        onClick={() => void handleOpenProfile(profileId, { initialUrl: urlInput })}
+                      >
+                        {connecting ? (
+                          <Loader2 size={13} className="animate-spin" />
+                        ) : (
+                          <MonitorPlay size={13} />
+                        )}
+                        <span>{connecting ? "正在打开..." : "打开页面并开始接管"}</span>
+                      </button>
+                    </div>
                   ) : (
                     <button
                       id="browser-takeover-stop-btn"
@@ -2923,7 +3062,11 @@ export function BrowserTakeoverView({
                 >
                   <input
                     ref={imeInputRef}
-                    data-browser-takeover-input="true"
+                    data-browser-takeover-input={
+                      streaming && streamMode === "interactive" ? "true" : undefined
+                    }
+                    tabIndex={-1}
+                    disabled={!streaming || streamMode !== "interactive"}
                     type="text"
                     autoComplete="off"
                     autoCorrect="off"

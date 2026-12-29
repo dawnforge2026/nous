@@ -17,6 +17,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import type { SavedHubBookmark } from "../lib/api.js";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import {
   classifyHubNetwork,
   credentialStoreName,
@@ -125,6 +126,7 @@ export function ConnectHubScreen({
   const [rememberCredential, setRememberCredential] = useState(isDesktop);
   const [localError, setLocalError] = useState<string | null>(null);
   const userEditedLabelRef = useRef(false);
+  const connectIme = useImeCompositionGuard();
 
   // Sync urlDraft whenever parent hubUrl changes (P2-10)
   useEffect(() => {
@@ -132,20 +134,17 @@ export function ConnectHubScreen({
     userEditedLabelRef.current = false;
   }, [hubUrl]);
 
-  // Auto-fill saved Hub label whenever URL matches an existing saved bookmark (PR-A-P0-6)
+  // Auto-fill or clear saved Hub label whenever URL matches/leaves an existing saved bookmark (PR-A-P0-6)
   useEffect(() => {
     if (userEditedLabelRef.current) return;
     const matched = findBookmarkByUrl(urlDraft);
-    if (matched) {
-      setLabelDraft(matched.name);
-    } else if (!labelDraft.trim()) {
-      setLabelDraft("");
-    }
+    setLabelDraft(matched ? matched.name : "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlDraft, savedHubs]);
 
   const networkKind = classifyHubNetwork(urlDraft);
-  const requiresTokenNow = mode === "auth_required" && !tokenDraft.trim();
+  const sameHubAsCurrent = normalizeHubUrlKey(urlDraft) === normalizeHubUrlKey(hubUrl);
+  const requiresTokenNow = mode === "auth_required" && sameHubAsCurrent && !tokenDraft.trim();
   const displayErrorDetail = useMemo(
     () => localizeConnectError(errorDetail, mode),
     [errorDetail, mode],
@@ -153,12 +152,13 @@ export function ConnectHubScreen({
 
   async function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const cleanUrl = urlDraft.trim().replace(/\/$/, "");
+    if (connecting || connectIme.isRecentlyComposing()) return;
+    const cleanUrl = urlDraft.trim().replace(/\/+$/, "");
     if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
       setLocalError("Hub 地址需以 http:// 或 https:// 开头");
       return;
     }
-    if (mode === "auth_required" && !tokenDraft.trim()) {
+    if (requiresTokenNow) {
       setLocalError("当前 Hub 需要 API Token，请输入后再连接");
       return;
     }
@@ -459,6 +459,8 @@ export function ConnectHubScreen({
               id="connect-hub-url"
               className="ui-input mono"
               value={urlDraft}
+              {...connectIme.compositionProps}
+              onKeyDown={(e) => connectIme.blockPostCompositionFormEnter(e)}
               onChange={(e) => {
                 userEditedLabelRef.current = false;
                 setUrlDraft(e.target.value);
@@ -529,6 +531,8 @@ export function ConnectHubScreen({
                   className="ui-input mono"
                   style={{ paddingRight: 36 }}
                   value={tokenDraft}
+                  {...connectIme.compositionProps}
+                  onKeyDown={(e) => connectIme.blockPostCompositionFormEnter(e)}
                   onChange={(e) => setTokenDraft(e.target.value)}
                   placeholder="粘贴 credentials.env 中的 NOUS_API_TOKEN..."
                   autoComplete="off"
@@ -563,6 +567,8 @@ export function ConnectHubScreen({
                 id="connect-hub-label"
                 className="ui-input"
                 value={labelDraft}
+                {...connectIme.compositionProps}
+                onKeyDown={(e) => connectIme.blockPostCompositionFormEnter(e)}
                 onChange={(e) => {
                   userEditedLabelRef.current = true;
                   setLabelDraft(e.target.value);

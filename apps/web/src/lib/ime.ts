@@ -307,6 +307,7 @@ export function useImeCompositionGuard(guardMs: number = IME_POST_COMPOSITION_EN
 
   return {
     compositionProps,
+    isComposingRef: composingRef,
     isImeEnterOrComposing,
     isRecentlyComposing,
     blockPostCompositionFormEnter,
