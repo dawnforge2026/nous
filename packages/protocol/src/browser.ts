@@ -82,6 +82,8 @@ export const BrowserStateSummarySchema = z.object({
   refsInvalidated: z.boolean().optional(),
   paused: z.boolean().optional(),
   opsExecuted: z.number().int().nonnegative().optional(),
+  hotChannelOps: z.number().int().nonnegative().optional(),
+  cliFallbackOps: z.number().int().nonnegative().optional(),
   durationMs: z.number().int().nonnegative().optional(),
 });
 export type BrowserStateSummary = z.infer<typeof BrowserStateSummarySchema>;
@@ -246,6 +248,10 @@ export const BrowserTakeoverRecordSchema = z.object({
   createdAt: z.number().int().positive(),
   updatedAt: z.number().int().positive(),
   expiresAt: z.number().int().positive().nullable().optional(),
+  parentSessionId: z.string().min(1).nullable().optional(),
+  rootSessionId: z.string().min(1).nullable().optional(),
+  workstreamId: z.string().min(1).nullable().optional(),
+  delegatedFromBotName: z.string().min(1).nullable().optional(),
 });
 export type BrowserTakeoverRecord = z.infer<typeof BrowserTakeoverRecordSchema>;
 

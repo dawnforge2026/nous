@@ -33,6 +33,15 @@ import {
   type BrowserTabOwner,
 } from "@nous/protocol";
 import {
+  assertLoopbackCdpUrl,
+  BrowserCdpHotChannelPool,
+  CdpFallbackError,
+  CdpNonLoopbackError,
+  isHotEligibleCssSelector,
+  type CdpBrowserConnection,
+} from "./browser-cdp-hot-channel.js";
+import { BrowserConcurrencyGate } from "./browser-concurrency-gate.js";
+import {
   DEFAULT_BROWSER_SCRIPT_MAX_OPS,
   DEFAULT_BROWSER_SCRIPT_TIMEOUT_MS,
   MAX_BROWSER_SCRIPT_TIMEOUT_MS,
@@ -137,6 +146,18 @@ export interface BrowserBridgeOptions {
   executor?: BrowserCliExecutor;
   /** Optional custom stream WebSocket factory (for offline tests). */
   createStreamSocket?: (url: string) => WebSocket;
+  /**
+   * Enable or disable the loopback CDP WebSocket hot channel.
+   * Defaults to `true` for real `agent-browser` executions (or when `createCdpSocket` is passed),
+   * and `false` for custom mock `executor` test harnesses unless explicitly enabled.
+   */
+  enableCdpHotChannel?: boolean;
+  /** Optional custom CDP WebSocket factory (for offline CDP hot-channel tests). */
+  createCdpSocket?: (url: string) => WebSocket;
+  /** Optional idle timeout for pooled CDP hot-channel WebSocket connections. */
+  cdpIdleTimeoutMs?: number;
+  /** Optional observability hook invoked whenever a CLI subprocess / executor call is launched. */
+  onCliSpawn?: (args: string[]) => void;
 }
 
 export interface BrowserScreenshotPayload {
@@ -214,6 +235,7 @@ interface InternalLease extends BrowserTabLease {
   sessionName: string;
   owner: BrowserTabOwner;
   lastUsedAt: number;
+  inSubframe?: boolean;
 }
 
 interface ActiveStream {
@@ -414,27 +436,10 @@ function buildControlledExtractExpression(spec: BrowserExtractSpec): string {
   })()`;
 }
 
-function sanitizeExtractedRows(
-  rawStdout: string,
+function sanitizeExtractedRowValues(
+  rawRows: unknown,
   spec: BrowserExtractSpec,
 ): Array<Record<string, string | null>> {
-  const parsed = tryParseJson(rawStdout);
-  let rawRows: unknown = null;
-  if (Array.isArray(parsed)) {
-    rawRows = parsed;
-  } else if (parsed && typeof parsed === "object") {
-    const obj = parsed as { data?: unknown; result?: unknown };
-    if (Array.isArray(obj.result)) {
-      rawRows = obj.result;
-    } else if (Array.isArray(obj.data)) {
-      rawRows = obj.data;
-    } else if (obj.data && typeof obj.data === "object") {
-      const inner = obj.data as { result?: unknown };
-      if (Array.isArray(inner.result)) {
-        rawRows = inner.result;
-      }
-    }
-  }
   if (!Array.isArray(rawRows)) {
     return [];
   }
@@ -464,6 +469,30 @@ function sanitizeExtractedRows(
     out.push(row);
   }
   return out;
+}
+
+function sanitizeExtractedRows(
+  rawStdout: string,
+  spec: BrowserExtractSpec,
+): Array<Record<string, string | null>> {
+  const parsed = tryParseJson(rawStdout);
+  let rawRows: unknown = null;
+  if (Array.isArray(parsed)) {
+    rawRows = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const obj = parsed as { data?: unknown; result?: unknown };
+    if (Array.isArray(obj.result)) {
+      rawRows = obj.result;
+    } else if (Array.isArray(obj.data)) {
+      rawRows = obj.data;
+    } else if (obj.data && typeof obj.data === "object") {
+      const inner = obj.data as { result?: unknown };
+      if (Array.isArray(inner.result)) {
+        rawRows = inner.result;
+      }
+    }
+  }
+  return sanitizeExtractedRowValues(rawRows, spec);
 }
 
 const SENSITIVE_QUERY_PARAM_RE =
@@ -790,13 +819,18 @@ export class BrowserBridge {
   private readonly executor: BrowserCliExecutor;
   private readonly isCustomExecutor: boolean;
   private readonly createStreamSocket: (url: string) => WebSocket;
+  private readonly cdpHotChannelEnabled: boolean;
+  private readonly cdpPool: BrowserCdpHotChannelPool;
+  private readonly onCliSpawn?: (args: string[]) => void;
 
   private readonly leases = new Map<string, InternalLease>();
   private readonly deadLeases = new Set<string>();
   private readonly profileLeases = new Map<string, Set<string>>();
   private readonly touchedProfiles = new Set<string>();
   private readonly profileTabCounters = new Map<string, number>();
-  private readonly profileLocks = new Map<string, Promise<void>>();
+  private readonly profileGate = new BrowserConcurrencyGate();
+  private readonly leaseExecutionLocks = new Map<string, Promise<void>>();
+  private readonly sessionCdpUrls = new Map<string, string>();
   private readonly streamInitLocks = new Map<string, Promise<void>>();
   private readonly insertTextQueues = new Map<string, Promise<void>>();
   private readonly streams = new Map<string, ActiveStream>();
@@ -820,6 +854,13 @@ export class BrowserBridge {
     this.instanceHash = createHash("sha256").update(this.profilesDir).digest("hex").slice(0, 8);
     this.createStreamSocket = opts.createStreamSocket ?? ((url) => new WebSocket(url));
     this.isCustomExecutor = Boolean(opts.executor);
+    this.cdpHotChannelEnabled =
+      opts.enableCdpHotChannel ?? (!this.isCustomExecutor || Boolean(opts.createCdpSocket));
+    this.cdpPool = new BrowserCdpHotChannelPool({
+      ...(opts.createCdpSocket ? { createWebSocket: opts.createCdpSocket } : {}),
+      ...(opts.cdpIdleTimeoutMs !== undefined ? { idleTimeoutMs: opts.cdpIdleTimeoutMs } : {}),
+    });
+    this.onCliSpawn = opts.onCliSpawn;
 
     if (opts.executor) {
       this.executor = opts.executor;
@@ -1063,6 +1104,9 @@ export class BrowserBridge {
     this.leases.delete(lease.leaseId);
     this.pausedLeases.delete(lease.leaseId);
     this.activeTabBySession.delete(lease.sessionName);
+    if (lease.targetId) {
+      this.cdpPool.invalidateTarget(lease.sessionName, lease.targetId);
+    }
     if (!lease.ephemeral) {
       const set = this.profileLeases.get(lease.profileId);
       set?.delete(lease.leaseId);
@@ -1091,7 +1135,10 @@ export class BrowserBridge {
       }
     }
     this.profileLeases.delete(profileKey);
-    this.activeTabBySession.delete(this.getSessionName(profileKey));
+    const sessionName = this.getSessionName(profileKey);
+    this.activeTabBySession.delete(sessionName);
+    this.sessionCdpUrls.delete(sessionName);
+    this.cdpPool.closeSession(sessionName, "profile_leases_evicted");
     return evicted;
   }
 
@@ -1269,6 +1316,17 @@ export class BrowserBridge {
     return undefined;
   }
 
+  private extractBatchCdpUrl(row: AgentBrowserBatchRow | undefined): string | null {
+    if (!row || row.success === false) return null;
+    if (typeof row.result === "string" && row.result.trim()) return row.result.trim();
+    if (row.result && typeof row.result === "object") {
+      const obj = row.result as { cdpUrl?: unknown; data?: { cdpUrl?: unknown } };
+      const cdpUrl = obj.data?.cdpUrl ?? obj.cdpUrl;
+      if (typeof cdpUrl === "string" && cdpUrl.trim()) return cdpUrl.trim();
+    }
+    return null;
+  }
+
   private async acquireTabLeaseInternal(
     req: Omit<BrowserLeaseRequest, "allowedDomains"> & { allowedDomains?: string[] },
   ): Promise<BrowserAcquireResult> {
@@ -1320,6 +1378,10 @@ export class BrowserBridge {
         cmds.push(["eval", "document.readyState"]);
         const tabsIdx = cmds.length;
         cmds.push(["tab", "list", "--json"]);
+        const cdpUrlIdx = this.cdpHotChannelEnabled ? cmds.length : -1;
+        if (this.cdpHotChannelEnabled) {
+          cmds.push(["get", "cdp-url", "--json"]);
+        }
         const snapIdx = includeInitialSnapshot ? cmds.length : -1;
         if (includeInitialSnapshot) {
           cmds.push(["snapshot", "-i"]);
@@ -1337,6 +1399,13 @@ export class BrowserBridge {
           throw new Error(rows[focusIdx].error || `agent-browser tab ${label} failed`);
         }
         this.activeTabBySession.set(sessionName, label);
+
+        if (cdpUrlIdx >= 0) {
+          const batchedCdpUrl = this.extractBatchCdpUrl(rows[cdpUrlIdx]);
+          if (batchedCdpUrl) {
+            this.sessionCdpUrls.set(sessionName, batchedCdpUrl);
+          }
+        }
 
         let currentUrl = this.extractBatchUrl(rows[urlIdx]);
         const readyState = this.extractBatchReadyState(rows[readyIdx]);
@@ -1754,528 +1823,584 @@ export class BrowserBridge {
 
     const lockKey = lease.ephemeral ? lease.leaseId : lease.profileId;
 
+    const assertLeaseAlive = (): void => {
+      if (controller.signal.aborted) {
+        throw makeAbortError(controller.signal.reason);
+      }
+      if (!this.leases.has(lease.leaseId)) {
+        if (this.deadLeases.has(lease.leaseId)) {
+          throw new BrowserGuardError(
+            "BROWSER_LEASE_GONE",
+            `Browser tab lease "${lease.leaseId}" is no longer valid (Chrome daemon exited or tab closed)`,
+          );
+        }
+        throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
+      }
+    };
+
     try {
-      return await this.withProfileLock(lockKey, async () => {
-        if (controller.signal.aborted) {
-          throw makeAbortError(controller.signal.reason);
+      return await this.withKeyedLock(this.leaseExecutionLocks, lease.leaseId, async () => {
+        // Sandboxed multi-step Code-Mode script action: acquires shared/exclusive profile gate per op
+        // so read-only hot ops on sibling tabs can overlap while same-lease ops serialize strictly.
+        if (params.action === "script") {
+          assertLeaseAlive();
+          lease.lastUsedAt = Date.now();
+          return this.executeScriptOnLease(lease, params, {
+            signal: controller.signal,
+            startedAt: actionStartedAt,
+            lockKey,
+          });
         }
-        // Re-check lease existence after acquiring lock in case it was released or evicted while waiting
-        if (!this.leases.has(lease.leaseId)) {
-          if (this.deadLeases.has(lease.leaseId)) {
-            throw new BrowserGuardError(
-              "BROWSER_LEASE_GONE",
-              `Browser tab lease "${lease.leaseId}" is no longer valid (Chrome daemon exited or tab closed)`,
-            );
+
+        // Fast-path Shared-Read CDP Hot Channel for tab-scoped read-only ops (allows concurrent
+        // same-profile reads across distinct leases with 0 CLI spawns and 0 tab switches).
+        if (this.isSharedHotReadAction(lease, params)) {
+          try {
+            return await this.withSharedProfileRead(lockKey, lease.leaseId, async () => {
+              assertLeaseAlive();
+              lease.lastUsedAt = Date.now();
+              return this.executeHotSharedReadAction(lease, params, {
+                signal: controller.signal,
+                startedAt: actionStartedAt,
+              });
+            });
+          } catch (err) {
+            if (!(err instanceof CdpFallbackError)) {
+              throw err;
+            }
+            // Fall through cleanly to exclusive CLI path when CDP attach/socket fails
           }
-          throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
         }
 
-        lease.lastUsedAt = Date.now();
-        const runOpts: BrowserCliRunOptions = { signal: controller.signal };
+        return await this.withProfileLock(lockKey, async () => {
+          assertLeaseAlive();
+          lease.lastUsedAt = Date.now();
+          const runOpts: BrowserCliRunOptions = { signal: controller.signal };
 
-        // Focus this lease's dedicated tab ONLY when switching away from another tab
-        // (or when focus state is unknown). Redundant `tab <label>` calls on an already-focused
-        // tab wipe agent-browser's `@eN` document ref map!
-        let refsInvalidated = false;
-        try {
-          refsInvalidated = await this.ensureLeaseTabFocused(lease, runOpts);
-        } catch (err) {
-          if (this.isDaemonOrTabGoneError(err)) {
-            if (!lease.ephemeral) {
-              const profileDir = join(this.profilesDir, lease.profileId);
-              const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
-              if (!alive) {
-                this.evictProfileLeases(lease.profileId, true);
+          // Exclusive CDP Hot Channel fast-path for non-observe interactive actions
+          if (this.isExclusiveHotInteractiveAction(lease, params, observe)) {
+            try {
+              return await this.executeHotExclusiveAction(lease, params, {
+                signal: controller.signal,
+                startedAt: actionStartedAt,
+              });
+            } catch (err) {
+              if (!(err instanceof CdpFallbackError)) {
+                throw err;
+              }
+              // Fall through cleanly to CLI path
+            }
+          }
+
+          // Focus this lease's dedicated tab ONLY when switching away from another tab
+          // (or when focus state is unknown). Redundant `tab <label>` calls on an already-focused
+          // tab wipe agent-browser's `@eN` document ref map!
+          let refsInvalidated = false;
+          try {
+            refsInvalidated = await this.ensureLeaseTabFocused(lease, runOpts);
+          } catch (err) {
+            if (this.isDaemonOrTabGoneError(err)) {
+              if (!lease.ephemeral) {
+                const profileDir = join(this.profilesDir, lease.profileId);
+                const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
+                if (!alive) {
+                  this.evictProfileLeases(lease.profileId, true);
+                } else {
+                  this.evictLease(lease, true);
+                }
               } else {
                 this.evictLease(lease, true);
               }
-            } else {
-              this.evictLease(lease, true);
+              throw new BrowserGuardError(
+                "BROWSER_LEASE_GONE",
+                `Browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
+              );
             }
-            throw new BrowserGuardError(
-              "BROWSER_LEASE_GONE",
-              `Browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-          throw err;
-        }
-
-        // Sandboxed multi-step Code-Mode script action
-        if (params.action === "script") {
-          return this.executeScriptOnLease(lease, params, {
-            signal: controller.signal,
-            refsInvalidated,
-            startedAt: actionStartedAt,
-          });
-        }
-
-        // Controlled read-only structured extraction action
-        if (params.action === "extract") {
-          if (!params.extract) {
-            throw new Error("browser.action extract requires `extract` spec with `selector`");
-          }
-          const spec = BrowserExtractSpecSchema.parse(params.extract);
-          const extracted = await this.executeExtractOnLease(lease, spec, runOpts);
-          let tabCount: number | undefined;
-          if (lease.allowedDomains.length > 0) {
-            const containment = await this.enforcePostActionDomainContainment(lease, null, runOpts);
-            tabCount = containment.tabCount;
-          }
-          const stateSummary: BrowserStateSummary = {
-            ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
-            ...(tabCount !== undefined ? { tabCount } : {}),
-            refsInvalidated,
-            paused: this.pausedLeases.has(lease.leaseId),
-            opsExecuted: 1,
-            durationMs: Math.max(0, Date.now() - actionStartedAt),
-          };
-          return {
-            leaseId: lease.leaseId,
-            action: "extract",
-            output: JSON.stringify(extracted),
-            extracted,
-            stateSummary,
-          };
-        }
-
-        const isNavOrInteractiveDomainCheck =
-          lease.allowedDomains.length > 0 && NAVIGATION_CAPABLE_ACTIONS.has(params.action);
-        const isObservationDomainCheck =
-          lease.allowedDomains.length > 0 && OBSERVATION_DOMAIN_CHECK_ACTIONS.has(params.action);
-        const needsDomainContainment = isNavOrInteractiveDomainCheck || isObservationDomainCheck;
-        const preActionTabs = isNavOrInteractiveDomainCheck
-          ? await this.tryListRawTabsForLease(lease, runOpts)
-          : null;
-
-        let args: string[];
-        let screenshotTmpPath: string | null = null;
-        let pendingUrlUpdate: string | null = null;
-
-        switch (params.action) {
-          // ---------- Navigation (5) ----------
-          case "open": {
-            if (!params.target) throw new Error("browser.action open requires `target` URL");
-            const safeUrl = assertSafeBrowserUrl("open target URL", params.target);
-            assertAllowedDomain(safeUrl, lease.allowedDomains);
-            args = observe ? ["--observe", "open", "--", safeUrl] : ["open", "--", safeUrl];
-            pendingUrlUpdate = safeUrl;
-            break;
-          }
-          case "back": {
-            args = observe ? ["--observe", "back"] : ["back"];
-            break;
-          }
-          case "forward": {
-            args = observe ? ["--observe", "forward"] : ["forward"];
-            break;
-          }
-          case "reload": {
-            args = observe ? ["--observe", "reload"] : ["reload"];
-            break;
-          }
-          case "get_url": {
-            args = ["get", "url"];
-            break;
+            throw err;
           }
 
-          // ---------- Observation (6) ----------
-          case "snapshot": {
-            args = ["snapshot", "-i"];
-            if (delta) args.push("--delta");
-            const scopeSelector = params.selector ?? params.target;
-            if (scopeSelector) {
-              const safeSelector = assertNonFlagArg("snapshot selector", scopeSelector);
-              args.push("-s", safeSelector);
+          // Controlled read-only structured extraction action (CLI fallback path)
+          if (params.action === "extract") {
+            if (!params.extract) {
+              throw new Error("browser.action extract requires `extract` spec with `selector`");
             }
-            break;
-          }
-          case "get_text": {
-            const target = params.target ?? params.selector;
-            if (!target) throw new Error("browser.action get_text requires `target` selector");
-            const safeTarget = assertNonFlagArg("get_text target", target);
-            // Verified live on agent-browser@0.45.1: `get text` does NOT accept `--`
-            args = ["get", "text", safeTarget];
-            break;
-          }
-          case "screenshot": {
-            screenshotTmpPath = join(tmpdir(), `nous-shot-${randomUUID()}.jpg`);
-            args = ["screenshot", "--screenshot-format", "jpeg", "--screenshot-quality", "75"];
-            if (params.fullPage) args.push("--full");
-            if (params.annotate) args.push("--annotate");
-            args.push("--json", "--", screenshotTmpPath);
-            break;
-          }
-          case "errors": {
-            args = ["errors"];
-            if (params.clear) args.push("--clear");
-            args.push("--json");
-            break;
-          }
-          case "console": {
-            args = ["console"];
-            if (params.clear) args.push("--clear");
-            args.push("--json");
-            break;
-          }
-          case "network": {
-            args = ["network", "requests"];
-            if (params.filter) {
-              const safeFilter = assertNonFlagArg("network filter", params.filter);
-              args.push("--filter", safeFilter);
+            const spec = BrowserExtractSpecSchema.parse(params.extract);
+            const extracted = await this.executeExtractOnLease(lease, spec, runOpts);
+            let tabCount: number | undefined;
+            if (lease.allowedDomains.length > 0) {
+              const containment = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+              tabCount = containment.tabCount;
             }
-            if (params.clear) args.push("--clear");
-            args.push("--json");
-            break;
+            const stateSummary: BrowserStateSummary = {
+              ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+              ...(tabCount !== undefined ? { tabCount } : {}),
+              refsInvalidated,
+              paused: this.pausedLeases.has(lease.leaseId),
+              opsExecuted: 1,
+              hotChannelOps: 0,
+              cliFallbackOps: 1,
+              durationMs: Math.max(0, Date.now() - actionStartedAt),
+            };
+            return {
+              leaseId: lease.leaseId,
+              action: "extract",
+              output: JSON.stringify(extracted),
+              extracted,
+              stateSummary,
+            };
           }
 
-          // ---------- Interaction (10) ----------
-          case "click": {
-            if (!params.target) throw new Error("browser.action click requires `target` ref/selector");
-            const safeTarget = assertNonFlagArg("click target", params.target);
-            args = observe ? ["--observe", "click", "--", safeTarget] : ["click", "--", safeTarget];
-            break;
-          }
-          case "dblclick": {
-            if (!params.target) throw new Error("browser.action dblclick requires `target` ref/selector");
-            const safeTarget = assertNonFlagArg("dblclick target", params.target);
-            args = observe
-              ? ["--observe", "dblclick", "--", safeTarget]
-              : ["dblclick", "--", safeTarget];
-            break;
-          }
-          case "hover": {
-            if (!params.target) throw new Error("browser.action hover requires `target` ref/selector");
-            const safeTarget = assertNonFlagArg("hover target", params.target);
-            args = observe ? ["--observe", "hover", "--", safeTarget] : ["hover", "--", safeTarget];
-            break;
-          }
-          case "fill": {
-            if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
-            const safeTarget = assertNonFlagArg("fill target", params.target);
-            // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`,
-            // keeping global `--observe` on the outer `batch` invocation (never inside a batch item).
-            const fillCmd = ["fill", safeTarget, "--", params.value ?? ""];
-            args = observe
-              ? ["--observe", "batch", "--json", "--omit-command"]
-              : ["batch", "--json", "--omit-command"];
-            runOpts.stdin = JSON.stringify([fillCmd]);
-            break;
-          }
-          case "insert_text": {
-            // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`
-            args = ["batch", "--json", "--omit-command"];
-            runOpts.stdin = JSON.stringify([["keyboard", "inserttext", "--", params.value ?? ""]]);
-            break;
-          }
-          case "press": {
-            const key = params.value ?? params.target;
-            if (!key) throw new Error("browser.action press requires `value` or `target` key name");
-            const safeKey = assertNonFlagArg("press key", key);
-            args = observe ? ["--observe", "press", "--", safeKey] : ["press", "--", safeKey];
-            break;
-          }
-          case "select": {
-            if (!params.target) throw new Error("browser.action select requires `target` selector");
-            if (params.value === undefined) {
-              throw new Error("browser.action select requires `value`");
+          const isNavOrInteractiveDomainCheck =
+            lease.allowedDomains.length > 0 && NAVIGATION_CAPABLE_ACTIONS.has(params.action);
+          const isObservationDomainCheck =
+            lease.allowedDomains.length > 0 && OBSERVATION_DOMAIN_CHECK_ACTIONS.has(params.action);
+          const needsDomainContainment = isNavOrInteractiveDomainCheck || isObservationDomainCheck;
+          const preActionTabs = isNavOrInteractiveDomainCheck
+            ? await this.tryListRawTabsForLease(lease, runOpts)
+            : null;
+
+          let args: string[];
+          let screenshotTmpPath: string | null = null;
+          let pendingUrlUpdate: string | null = null;
+          let pendingSubframeState: boolean | undefined = undefined;
+
+          switch (params.action) {
+            // ---------- Navigation (5) ----------
+            case "open": {
+              if (!params.target) throw new Error("browser.action open requires `target` URL");
+              const safeUrl = assertSafeBrowserUrl("open target URL", params.target);
+              assertAllowedDomain(safeUrl, lease.allowedDomains);
+              args = observe ? ["--observe", "open", "--", safeUrl] : ["open", "--", safeUrl];
+              pendingUrlUpdate = safeUrl;
+              pendingSubframeState = false;
+              break;
             }
-            const safeTarget = assertNonFlagArg("select target", params.target);
-            const by = params.by ?? "value";
-            // Verified live on agent-browser@0.45.1: `<selector>` MUST precede `--by`
-            args = observe
-              ? ["--observe", "select", safeTarget, "--by", by, "--", params.value]
-              : ["select", safeTarget, "--by", by, "--", params.value];
-            break;
-          }
-          case "scroll": {
-            if (params.direction) {
-              const amount = Math.max(1, Math.min(20_000, Math.trunc(params.amount ?? 500)));
-              args = observe
-                ? ["--observe", "scroll", params.direction, String(amount)]
-                : ["scroll", params.direction, String(amount)];
-              const scrollSel = params.selector ?? params.target;
-              if (scrollSel) {
-                const safeSel = assertNonFlagArg("scroll selector", scrollSel);
-                args.push("--selector", safeSel);
+            case "back": {
+              args = observe ? ["--observe", "back"] : ["back"];
+              pendingSubframeState = false;
+              break;
+            }
+            case "forward": {
+              args = observe ? ["--observe", "forward"] : ["forward"];
+              pendingSubframeState = false;
+              break;
+            }
+            case "reload": {
+              args = observe ? ["--observe", "reload"] : ["reload"];
+              pendingSubframeState = false;
+              break;
+            }
+            case "get_url": {
+              args = ["get", "url"];
+              break;
+            }
+
+            // ---------- Observation (6) ----------
+            case "snapshot": {
+              args = ["snapshot", "-i"];
+              if (delta) args.push("--delta");
+              const scopeSelector = params.selector ?? params.target;
+              if (scopeSelector) {
+                const safeSelector = assertNonFlagArg("snapshot selector", scopeSelector);
+                args.push("-s", safeSelector);
               }
-            } else {
+              break;
+            }
+            case "get_text": {
               const target = params.target ?? params.selector;
-              if (!target) {
+              if (!target) throw new Error("browser.action get_text requires `target` selector");
+              const safeTarget = assertNonFlagArg("get_text target", target);
+              // Verified live on agent-browser@0.45.1: `get text` does NOT accept `--`
+              args = ["get", "text", safeTarget];
+              break;
+            }
+            case "screenshot": {
+              screenshotTmpPath = join(tmpdir(), `nous-shot-${randomUUID()}.jpg`);
+              args = ["screenshot", "--screenshot-format", "jpeg", "--screenshot-quality", "75"];
+              if (params.fullPage) args.push("--full");
+              if (params.annotate) args.push("--annotate");
+              args.push("--json", "--", screenshotTmpPath);
+              break;
+            }
+            case "errors": {
+              args = ["errors"];
+              if (params.clear) args.push("--clear");
+              args.push("--json");
+              break;
+            }
+            case "console": {
+              args = ["console"];
+              if (params.clear) args.push("--clear");
+              args.push("--json");
+              break;
+            }
+            case "network": {
+              args = ["network", "requests"];
+              if (params.filter) {
+                const safeFilter = assertNonFlagArg("network filter", params.filter);
+                args.push("--filter", safeFilter);
+              }
+              if (params.clear) args.push("--clear");
+              args.push("--json");
+              break;
+            }
+
+            // ---------- Interaction (10) ----------
+            case "click": {
+              if (!params.target) throw new Error("browser.action click requires `target` ref/selector");
+              const safeTarget = assertNonFlagArg("click target", params.target);
+              args = observe ? ["--observe", "click", "--", safeTarget] : ["click", "--", safeTarget];
+              break;
+            }
+            case "dblclick": {
+              if (!params.target) throw new Error("browser.action dblclick requires `target` ref/selector");
+              const safeTarget = assertNonFlagArg("dblclick target", params.target);
+              args = observe
+                ? ["--observe", "dblclick", "--", safeTarget]
+                : ["dblclick", "--", safeTarget];
+              break;
+            }
+            case "hover": {
+              if (!params.target) throw new Error("browser.action hover requires `target` ref/selector");
+              const safeTarget = assertNonFlagArg("hover target", params.target);
+              args = observe ? ["--observe", "hover", "--", safeTarget] : ["hover", "--", safeTarget];
+              break;
+            }
+            case "fill": {
+              if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
+              const safeTarget = assertNonFlagArg("fill target", params.target);
+              // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`,
+              // keeping global `--observe` on the outer `batch` invocation (never inside a batch item).
+              const fillCmd = ["fill", safeTarget, "--", params.value ?? ""];
+              args = observe
+                ? ["--observe", "batch", "--json", "--omit-command"]
+                : ["batch", "--json", "--omit-command"];
+              runOpts.stdin = JSON.stringify([fillCmd]);
+              break;
+            }
+            case "insert_text": {
+              // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`
+              args = ["batch", "--json", "--omit-command"];
+              runOpts.stdin = JSON.stringify([["keyboard", "inserttext", "--", params.value ?? ""]]);
+              break;
+            }
+            case "press": {
+              const key = params.value ?? params.target;
+              if (!key) throw new Error("browser.action press requires `value` or `target` key name");
+              const safeKey = assertNonFlagArg("press key", key);
+              args = observe ? ["--observe", "press", "--", safeKey] : ["press", "--", safeKey];
+              break;
+            }
+            case "select": {
+              if (!params.target) throw new Error("browser.action select requires `target` selector");
+              if (params.value === undefined) {
+                throw new Error("browser.action select requires `value`");
+              }
+              const safeTarget = assertNonFlagArg("select target", params.target);
+              const by = params.by ?? "value";
+              // Verified live on agent-browser@0.45.1: `<selector>` MUST precede `--by`
+              args = observe
+                ? ["--observe", "select", safeTarget, "--by", by, "--", params.value]
+                : ["select", safeTarget, "--by", by, "--", params.value];
+              break;
+            }
+            case "scroll": {
+              if (params.direction) {
+                const amount = Math.max(1, Math.min(20_000, Math.trunc(params.amount ?? 500)));
+                args = observe
+                  ? ["--observe", "scroll", params.direction, String(amount)]
+                  : ["scroll", params.direction, String(amount)];
+                const scrollSel = params.selector ?? params.target;
+                if (scrollSel) {
+                  const safeSel = assertNonFlagArg("scroll selector", scrollSel);
+                  args.push("--selector", safeSel);
+                }
+              } else {
+                const target = params.target ?? params.selector;
+                if (!target) {
+                  throw new Error(
+                    "browser.action scroll requires either `direction` or `target`/`selector`",
+                  );
+                }
+                const safeTarget = assertNonFlagArg("scroll target", target);
+                args = observe
+                  ? ["--observe", "scrollintoview", "--", safeTarget]
+                  : ["scrollintoview", "--", safeTarget];
+              }
+              break;
+            }
+            case "upload": {
+              const target = params.target ?? params.selector;
+              if (!target) throw new Error("browser.action upload requires `target` file input selector");
+              if (!params.files || params.files.length === 0) {
+                throw new Error("browser.action upload requires non-empty `files` array");
+              }
+              if (params.files.length > 10) {
+                throw new Error("browser.action upload accepts at most 10 files");
+              }
+              const safeTarget = assertNonFlagArg("upload target", target);
+              const validatedFiles = params.files.map((f) => assertNonFlagArg("upload file", f));
+              // Verified live on agent-browser@0.45.1: `upload` does NOT accept `--`
+              args = ["upload", safeTarget, ...validatedFiles];
+              break;
+            }
+            case "wait": {
+              const timeoutMs = Math.max(1, Math.min(30_000, Math.trunc(params.timeoutMs ?? 10_000)));
+              runOpts.timeoutMs = Math.max(DEFAULT_CLI_TIMEOUT_MS, timeoutMs + 10_000);
+              const mode =
+                params.waitMode ??
+                (params.loadState
+                  ? "load"
+                  : params.target || params.selector
+                    ? "selector"
+                    : undefined);
+              if (!mode) {
                 throw new Error(
-                  "browser.action scroll requires either `direction` or `target`/`selector`",
+                  "browser.action wait requires `waitMode` (selector | text | url | load)",
                 );
               }
-              const safeTarget = assertNonFlagArg("scroll target", target);
-              args = observe
-                ? ["--observe", "scrollintoview", "--", safeTarget]
-                : ["scrollintoview", "--", safeTarget];
+              // Verified live on agent-browser@0.45.1: `--timeout` is a subcommand flag AFTER `wait`
+              // NEVER support `--fn` (blocks arbitrary JS evaluation)
+              switch (mode) {
+                case "selector": {
+                  const sel = params.target ?? params.selector;
+                  if (!sel) throw new Error("browser.action wait(selector) requires `target` or `selector`");
+                  const safeSel = assertNonFlagArg("wait selector", sel);
+                  args = ["wait", safeSel];
+                  if (params.waitState) args.push("--state", params.waitState);
+                  args.push("--timeout", String(timeoutMs));
+                  break;
+                }
+                case "text": {
+                  if (!params.value) throw new Error("browser.action wait(text) requires `value`");
+                  const safeText = assertNonFlagArg("wait text", params.value);
+                  args = ["wait", "--text", safeText, "--timeout", String(timeoutMs)];
+                  break;
+                }
+                case "url": {
+                  const pattern = params.value ?? params.target;
+                  if (!pattern) throw new Error("browser.action wait(url) requires `value` or `target` pattern");
+                  const safePattern = assertNonFlagArg("wait url pattern", pattern);
+                  args = ["wait", "--url", safePattern, "--timeout", String(timeoutMs)];
+                  break;
+                }
+                case "load": {
+                  const loadState = params.loadState ?? "load";
+                  args = ["wait", "--load", loadState, "--timeout", String(timeoutMs)];
+                  break;
+                }
+              }
+              break;
             }
-            break;
+
+            // ---------- Context (2) ----------
+            case "frame": {
+              const target = params.target ?? params.selector ?? "main";
+              if (target === "main") {
+                args = ["frame", "main"];
+                pendingSubframeState = false;
+              } else {
+                const safeTarget = assertNonFlagArg("frame target", target);
+                args = ["frame", safeTarget];
+                pendingSubframeState = true;
+              }
+              break;
+            }
+            case "dialog": {
+              const dialogAction = params.dialogAction ?? "status";
+              if (dialogAction === "status") {
+                args = ["dialog", "status", "--json"];
+              } else {
+                args = ["dialog", dialogAction];
+                if (dialogAction === "accept" && params.value !== undefined) {
+                  args.push(assertNonFlagArg("dialog prompt value", params.value));
+                }
+              }
+              break;
+            }
+
+            default: {
+              throw new Error(`Unsupported browser action: ${String(params.action)}`);
+            }
           }
-          case "upload": {
-            const target = params.target ?? params.selector;
-            if (!target) throw new Error("browser.action upload requires `target` file input selector");
-            if (!params.files || params.files.length === 0) {
-              throw new Error("browser.action upload requires non-empty `files` array");
-            }
-            if (params.files.length > 10) {
-              throw new Error("browser.action upload accepts at most 10 files");
-            }
-            const safeTarget = assertNonFlagArg("upload target", target);
-            const validatedFiles = params.files.map((f) => assertNonFlagArg("upload file", f));
-            // Verified live on agent-browser@0.45.1: `upload` does NOT accept `--`
-            args = ["upload", safeTarget, ...validatedFiles];
-            break;
-          }
-          case "wait": {
-            const timeoutMs = Math.max(1, Math.min(30_000, Math.trunc(params.timeoutMs ?? 10_000)));
-            runOpts.timeoutMs = Math.max(DEFAULT_CLI_TIMEOUT_MS, timeoutMs + 10_000);
-            const mode =
-              params.waitMode ??
-              (params.loadState
-                ? "load"
-                : params.target || params.selector
-                  ? "selector"
-                  : undefined);
-            if (!mode) {
+
+          try {
+            const { stdout } = await this.runForLease(lease, args, runOpts);
+            if (
+              (params.action === "fill" || params.action === "insert_text") &&
+              this.hasBatchFailure(stdout)
+            ) {
               throw new Error(
-                "browser.action wait requires `waitMode` (selector | text | url | load)",
+                params.action === "insert_text" ? "Browser text input failed" : "Browser fill action failed",
               );
             }
-            // Verified live on agent-browser@0.45.1: `--timeout` is a subcommand flag AFTER `wait`
-            // NEVER support `--fn` (blocks arbitrary JS evaluation)
-            switch (mode) {
-              case "selector": {
-                const sel = params.target ?? params.selector;
-                if (!sel) throw new Error("browser.action wait(selector) requires `target` or `selector`");
-                const safeSel = assertNonFlagArg("wait selector", sel);
-                args = ["wait", safeSel];
-                if (params.waitState) args.push("--state", params.waitState);
-                args.push("--timeout", String(timeoutMs));
-                break;
-              }
-              case "text": {
-                if (!params.value) throw new Error("browser.action wait(text) requires `value`");
-                const safeText = assertNonFlagArg("wait text", params.value);
-                args = ["wait", "--text", safeText, "--timeout", String(timeoutMs)];
-                break;
-              }
-              case "url": {
-                const pattern = params.value ?? params.target;
-                if (!pattern) throw new Error("browser.action wait(url) requires `value` or `target` pattern");
-                const safePattern = assertNonFlagArg("wait url pattern", pattern);
-                args = ["wait", "--url", safePattern, "--timeout", String(timeoutMs)];
-                break;
-              }
-              case "load": {
-                const loadState = params.loadState ?? "load";
-                args = ["wait", "--load", loadState, "--timeout", String(timeoutMs)];
-                break;
-              }
+            if (pendingUrlUpdate) {
+              lease.url = pendingUrlUpdate;
             }
-            break;
-          }
-
-          // ---------- Context (2) ----------
-          case "frame": {
-            const target = params.target ?? params.selector ?? "main";
-            if (target === "main") {
-              args = ["frame", "main"];
-            } else {
-              const safeTarget = assertNonFlagArg("frame target", target);
-              args = ["frame", safeTarget];
+            if (pendingSubframeState !== undefined) {
+              lease.inSubframe = pendingSubframeState;
             }
-            break;
-          }
-          case "dialog": {
-            const dialogAction = params.dialogAction ?? "status";
-            if (dialogAction === "status") {
-              args = ["dialog", "status", "--json"];
-            } else {
-              args = ["dialog", dialogAction];
-              if (dialogAction === "accept" && params.value !== undefined) {
-                args.push(assertNonFlagArg("dialog prompt value", params.value));
-              }
-            }
-            break;
-          }
 
-          default: {
-            throw new Error(`Unsupported browser action: ${String(params.action)}`);
-          }
-        }
-
-        try {
-          const { stdout } = await this.runForLease(lease, args, runOpts);
-          if (
-            (params.action === "fill" || params.action === "insert_text") &&
-            this.hasBatchFailure(stdout)
-          ) {
-            throw new Error(
-              params.action === "insert_text" ? "Browser text input failed" : "Browser fill action failed",
-            );
-          }
-          if (pendingUrlUpdate) {
-            lease.url = pendingUrlUpdate;
-          }
-
-          let containmentInfo: { newPopups: BrowserPopupDescriptor[]; tabCount?: number } | undefined;
-          if (needsDomainContainment) {
-            containmentInfo = await this.enforcePostActionDomainContainment(
-              lease,
-              preActionTabs,
-              runOpts,
-            );
-          }
-
-          const buildStateSummary = (extra?: Partial<BrowserStateSummary>): BrowserStateSummary => ({
-            ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
-            ...(containmentInfo?.tabCount !== undefined ? { tabCount: containmentInfo.tabCount } : {}),
-            ...(containmentInfo && containmentInfo.newPopups.length > 0
-              ? { newPopups: containmentInfo.newPopups }
-              : {}),
-            refsInvalidated,
-            paused: this.pausedLeases.has(lease.leaseId),
-            opsExecuted: 1,
-            durationMs: Math.max(0, Date.now() - actionStartedAt),
-            ...(extra ?? {}),
-          });
-
-          if (params.action === "screenshot" && screenshotTmpPath) {
-            const parsedShot = tryParseJson(stdout);
-            const unwrapped =
-              parsedShot && typeof parsedShot === "object"
-                ? ((parsedShot as { data?: { annotations?: unknown[] } }).data ??
-                    (parsedShot as { annotations?: unknown[] }))
-                : undefined;
-            const annotations = Array.isArray(unwrapped?.annotations)
-              ? unwrapped.annotations
-              : undefined;
-
-            if (!existsSync(screenshotTmpPath)) {
-              throw new Error(`Browser screenshot file was not written to ${screenshotTmpPath}`);
-            }
-            const buf = readFileSync(screenshotTmpPath);
-            if (buf.byteLength > MAX_SCREENSHOT_BYTES) {
-              throw new Error(
-                `Browser screenshot size (${buf.byteLength} bytes) exceeds 4 MiB limit`,
+            let containmentInfo: { newPopups: BrowserPopupDescriptor[]; tabCount?: number } | undefined;
+            if (needsDomainContainment) {
+              containmentInfo = await this.enforcePostActionDomainContainment(
+                lease,
+                preActionTabs,
+                runOpts,
               );
             }
-            const screenshot: BrowserScreenshotPayload = {
-              mimeType: "image/jpeg",
-              base64: buf.toString("base64"),
-              byteSize: buf.byteLength,
-              ...(annotations !== undefined ? { annotations } : {}),
-            };
-            const summaryOutput = JSON.stringify({
-              mimeType: screenshot.mimeType,
-              byteSize: screenshot.byteSize,
-              ...(annotations !== undefined ? { annotations } : {}),
+
+            const buildStateSummary = (extra?: Partial<BrowserStateSummary>): BrowserStateSummary => ({
+              ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+              ...(containmentInfo?.tabCount !== undefined ? { tabCount: containmentInfo.tabCount } : {}),
+              ...(containmentInfo && containmentInfo.newPopups.length > 0
+                ? { newPopups: containmentInfo.newPopups }
+                : {}),
+              refsInvalidated,
+              paused: this.pausedLeases.has(lease.leaseId),
+              opsExecuted: 1,
+              hotChannelOps: 0,
+              cliFallbackOps: 1,
+              durationMs: Math.max(0, Date.now() - actionStartedAt),
+              ...(extra ?? {}),
             });
-            return {
-              leaseId: lease.leaseId,
-              action: params.action,
-              output: summaryOutput,
-              screenshot,
-              stateSummary: buildStateSummary(),
-            };
-          }
 
-          if (params.action === "network") {
-            const limit = Math.max(1, Math.min(50, Math.trunc(params.limit ?? 20)));
-            const { projected, cleared } = this.projectNetworkRequests(stdout, limit);
-            return {
-              leaseId: lease.leaseId,
-              action: params.action,
-              output: JSON.stringify(
-                cleared ? { cleared: true, requests: projected } : { requests: projected },
-              ),
-              networkRequests: projected,
-              stateSummary: buildStateSummary(),
-            };
-          }
+            if (params.action === "screenshot" && screenshotTmpPath) {
+              const parsedShot = tryParseJson(stdout);
+              const unwrapped =
+                parsedShot && typeof parsedShot === "object"
+                  ? ((parsedShot as { data?: { annotations?: unknown[] } }).data ??
+                      (parsedShot as { annotations?: unknown[] }))
+                  : undefined;
+              const annotations = Array.isArray(unwrapped?.annotations)
+                ? unwrapped.annotations
+                : undefined;
 
-          if (params.action === "get_url") {
-            const rawUrl = stdout.trim();
-            if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
-              lease.url = rawUrl;
+              if (!existsSync(screenshotTmpPath)) {
+                throw new Error(`Browser screenshot file was not written to ${screenshotTmpPath}`);
+              }
+              const buf = readFileSync(screenshotTmpPath);
+              if (buf.byteLength > MAX_SCREENSHOT_BYTES) {
+                throw new Error(
+                  `Browser screenshot size (${buf.byteLength} bytes) exceeds 4 MiB limit`,
+                );
+              }
+              const screenshot: BrowserScreenshotPayload = {
+                mimeType: "image/jpeg",
+                base64: buf.toString("base64"),
+                byteSize: buf.byteLength,
+                ...(annotations !== undefined ? { annotations } : {}),
+              };
+              const summaryOutput = JSON.stringify({
+                mimeType: screenshot.mimeType,
+                byteSize: screenshot.byteSize,
+                ...(annotations !== undefined ? { annotations } : {}),
+              });
+              return {
+                leaseId: lease.leaseId,
+                action: params.action,
+                output: summaryOutput,
+                screenshot,
+                stateSummary: buildStateSummary(),
+              };
             }
+
+            if (params.action === "network") {
+              const limit = Math.max(1, Math.min(50, Math.trunc(params.limit ?? 20)));
+              const { projected, cleared } = this.projectNetworkRequests(stdout, limit);
+              return {
+                leaseId: lease.leaseId,
+                action: params.action,
+                output: JSON.stringify(
+                  cleared ? { cleared: true, requests: projected } : { requests: projected },
+                ),
+                networkRequests: projected,
+                stateSummary: buildStateSummary(),
+              };
+            }
+
+            if (params.action === "get_url") {
+              const rawUrl = stdout.trim();
+              if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+                lease.url = rawUrl;
+              }
+              return {
+                leaseId: lease.leaseId,
+                action: params.action,
+                output: redactBrowserUrl(rawUrl),
+                stateSummary: buildStateSummary({
+                  ...(rawUrl ? { currentUrl: redactBrowserUrl(rawUrl) } : {}),
+                }),
+              };
+            }
+
+            let dialogOpen: boolean | undefined;
+            if (params.action === "dialog" && (params.dialogAction ?? "status") === "status") {
+              const parsedDialog = tryParseJson(stdout);
+              if (parsedDialog && typeof parsedDialog === "object") {
+                const obj = parsedDialog as {
+                  open?: unknown;
+                  hasDialog?: unknown;
+                  data?: { open?: unknown; hasDialog?: unknown };
+                };
+                const flag = obj.data?.open ?? obj.data?.hasDialog ?? obj.open ?? obj.hasDialog;
+                if (typeof flag === "boolean") {
+                  dialogOpen = flag;
+                }
+              }
+            }
+
             return {
               leaseId: lease.leaseId,
               action: params.action,
-              output: redactBrowserUrl(rawUrl),
+              output: redactBrowserText(stdout),
               stateSummary: buildStateSummary({
-                ...(rawUrl ? { currentUrl: redactBrowserUrl(rawUrl) } : {}),
+                ...(dialogOpen !== undefined ? { dialogOpen } : {}),
               }),
             };
-          }
-
-          let dialogOpen: boolean | undefined;
-          if (params.action === "dialog" && (params.dialogAction ?? "status") === "status") {
-            const parsedDialog = tryParseJson(stdout);
-            if (parsedDialog && typeof parsedDialog === "object") {
-              const obj = parsedDialog as {
-                open?: unknown;
-                hasDialog?: unknown;
-                data?: { open?: unknown; hasDialog?: unknown };
-              };
-              const flag = obj.data?.open ?? obj.data?.hasDialog ?? obj.open ?? obj.hasDialog;
-              if (typeof flag === "boolean") {
-                dialogOpen = flag;
-              }
+          } catch (err) {
+            if (isSessionResetError(err)) {
+              this.activeTabBySession.delete(lease.sessionName);
             }
-          }
-
-          return {
-            leaseId: lease.leaseId,
-            action: params.action,
-            output: redactBrowserText(stdout),
-            stateSummary: buildStateSummary({
-              ...(dialogOpen !== undefined ? { dialogOpen } : {}),
-            }),
-          };
-        } catch (err) {
-          if (isSessionResetError(err)) {
-            this.activeTabBySession.delete(lease.sessionName);
-          }
-          if (this.isDaemonOrTabGoneError(err)) {
-            if (!lease.ephemeral) {
-              const profileDir = join(this.profilesDir, lease.profileId);
-              const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
-              if (!alive) {
-                this.evictProfileLeases(lease.profileId, true);
-                throw new BrowserGuardError(
-                  "BROWSER_LEASE_GONE",
-                  `Browser tab lease "${lease.leaseId}" is gone (Chrome daemon stopped): ${err instanceof Error ? err.message : String(err)}`,
-                );
-              }
-              if (/target.*not found|tab.*not found|no such tab/i.test(err instanceof Error ? err.message : String(err))) {
+            if (this.isDaemonOrTabGoneError(err)) {
+              if (!lease.ephemeral) {
+                const profileDir = join(this.profilesDir, lease.profileId);
+                const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
+                if (!alive) {
+                  this.evictProfileLeases(lease.profileId, true);
+                  throw new BrowserGuardError(
+                    "BROWSER_LEASE_GONE",
+                    `Browser tab lease "${lease.leaseId}" is gone (Chrome daemon stopped): ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                }
+                if (/target.*not found|tab.*not found|no such tab/i.test(err instanceof Error ? err.message : String(err))) {
+                  this.evictLease(lease, true);
+                  throw new BrowserGuardError(
+                    "BROWSER_LEASE_GONE",
+                    `Browser tab lease "${lease.leaseId}" tab was closed: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                }
+              } else {
                 this.evictLease(lease, true);
                 throw new BrowserGuardError(
                   "BROWSER_LEASE_GONE",
-                  `Browser tab lease "${lease.leaseId}" tab was closed: ${err instanceof Error ? err.message : String(err)}`,
+                  `Ephemeral browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
                 );
               }
-            } else {
-              this.evictLease(lease, true);
-              throw new BrowserGuardError(
-                "BROWSER_LEASE_GONE",
-                `Ephemeral browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
-              );
+            }
+            if (
+              (params.action === "insert_text" || params.action === "fill") &&
+              !(err instanceof BrowserGuardError)
+            ) {
+              throw sanitizeInsertTextError(err, params.value ?? "");
+            }
+            throw err;
+          } finally {
+            if (screenshotTmpPath) {
+              rmSync(screenshotTmpPath, { force: true });
             }
           }
-          if (
-            (params.action === "insert_text" || params.action === "fill") &&
-            !(err instanceof BrowserGuardError)
-          ) {
-            throw sanitizeInsertTextError(err, params.value ?? "");
-          }
-          throw err;
-        } finally {
-          if (screenshotTmpPath) {
-            rmSync(screenshotTmpPath, { force: true });
-          }
-        }
+        });
       });
     } finally {
       opts.signal?.removeEventListener("abort", onExternalAbort);
@@ -2302,8 +2427,13 @@ export class BrowserBridge {
       this.leases.delete(leaseId);
       this.pausedLeases.delete(leaseId);
       this.activeTabBySession.delete(lease.sessionName);
+      if (lease.targetId) {
+        this.cdpPool.invalidateTarget(lease.sessionName, lease.targetId);
+      }
 
       if (lease.ephemeral) {
+        this.sessionCdpUrls.delete(lease.sessionName);
+        this.cdpPool.closeSession(lease.sessionName, "ephemeral_lease_released");
         await this.runForEphemeral(lease.sessionName, lease.allowedDomains, ["close"]).catch(
           () => undefined,
         );
@@ -2321,6 +2451,8 @@ export class BrowserBridge {
       if (closeProfileIfLast && (!set || set.size === 0)) {
         this.profileLeases.delete(lease.profileId);
         this.activeTabBySession.delete(lease.sessionName);
+        this.sessionCdpUrls.delete(lease.sessionName);
+        this.cdpPool.closeSession(lease.sessionName, "profile_closed");
         await this.stopStream(lease.profileId);
         await this.runForProfile(lease.profileId, profileDir, ["close"]).catch(() => undefined);
       }
@@ -2383,6 +2515,9 @@ export class BrowserBridge {
       if (matchedLease) {
         this.leases.delete(matchedLease.leaseId);
         this.pausedLeases.delete(matchedLease.leaseId);
+        if (matchedLease.targetId) {
+          this.cdpPool.invalidateTarget(sessionName, matchedLease.targetId);
+        }
         const set = this.profileLeases.get(profileKey);
         set?.delete(matchedLease.leaseId);
         if (set && set.size === 0) {
@@ -2949,6 +3084,8 @@ export class BrowserBridge {
     this.profileLeases.clear();
     this.touchedProfiles.clear();
     this.activeTabBySession.clear();
+    this.sessionCdpUrls.clear();
+    this.cdpPool.dispose();
     for (const profileId of profileIds) {
       const profileDir = join(this.profilesDir, profileId);
       await this.runForProfile(profileId, profileDir, ["close"]).catch(() => undefined);
@@ -3515,22 +3652,31 @@ export class BrowserBridge {
       const parsed = tryParseJson(stdout);
       if (!parsed || typeof parsed !== "object") {
         this.activeTabBySession.delete(sessionName);
+        this.sessionCdpUrls.delete(sessionName);
+        this.cdpPool.closeSession(sessionName, "daemon_unknown");
         return "unknown";
       }
       const obj = parsed as { success?: boolean; data?: { cdpUrl?: unknown } | null; cdpUrl?: unknown };
       if (obj.success === false) {
         this.activeTabBySession.delete(sessionName);
+        this.sessionCdpUrls.delete(sessionName);
+        this.cdpPool.closeSession(sessionName, "daemon_stopped");
         return "stopped";
       }
       const cdpUrl = obj.data?.cdpUrl ?? obj.cdpUrl;
       const alive = typeof cdpUrl === "string" && cdpUrl.length > 0;
       if (!alive) {
         this.activeTabBySession.delete(sessionName);
+        this.sessionCdpUrls.delete(sessionName);
+        this.cdpPool.closeSession(sessionName, "daemon_stopped");
         return "stopped";
       }
+      this.sessionCdpUrls.set(sessionName, cdpUrl);
       return "running";
     } catch {
       this.activeTabBySession.delete(sessionName);
+      this.sessionCdpUrls.delete(sessionName);
+      this.cdpPool.closeSession(sessionName, "daemon_stopped");
       return "stopped";
     }
   }
@@ -3541,6 +3687,557 @@ export class BrowserBridge {
     runOpts?: BrowserCliRunOptions,
   ): Promise<boolean> {
     return (await this.probeDaemonState(profileKey, profileDir, runOpts)) === "running";
+  }
+
+  private async resolveHotTabHandle(
+    lease: InternalLease,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ conn: CdpBrowserConnection; sessionId: string; targetId: string }> {
+    if (!this.cdpHotChannelEnabled) {
+      throw new CdpFallbackError("CDP hot channel disabled");
+    }
+    if (lease.inSubframe) {
+      throw new CdpFallbackError("Lease is currently targeting a subframe");
+    }
+    if (!lease.targetId) {
+      throw new CdpFallbackError("Lease has no targetId for direct CDP attach");
+    }
+
+    let cdpUrl = this.sessionCdpUrls.get(lease.sessionName);
+    if (!cdpUrl) {
+      const { stdout } = await this.runForLease(lease, ["get", "cdp-url", "--json"], {
+        signal: opts.signal,
+        timeoutMs: Math.min(5_000, opts.timeoutMs ?? 5_000),
+      }).catch((err) => {
+        throw new CdpFallbackError(
+          `Failed to query CDP URL: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+      const parsed = tryParseJson(stdout);
+      const obj =
+        parsed && typeof parsed === "object"
+          ? (parsed as { success?: boolean; data?: { cdpUrl?: unknown } | null; cdpUrl?: unknown })
+          : null;
+      const candidate = obj?.data?.cdpUrl ?? obj?.cdpUrl;
+      if (typeof candidate !== "string" || !candidate.trim()) {
+        throw new CdpFallbackError("Daemon did not return a CDP URL");
+      }
+      cdpUrl = candidate.trim();
+      // Fail-closed loopback validation BEFORE caching or connecting!
+      assertLoopbackCdpUrl(cdpUrl);
+      this.sessionCdpUrls.set(lease.sessionName, cdpUrl);
+    } else {
+      assertLoopbackCdpUrl(cdpUrl);
+    }
+
+    const conn = await this.cdpPool.getOrConnect(lease.sessionName, cdpUrl, {
+      signal: opts.signal,
+    });
+    const sessionId = await conn.attachTarget(lease.targetId, {
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+    });
+    return { conn, sessionId, targetId: lease.targetId };
+  }
+
+  private isSharedHotReadAction(
+    lease: InternalLease,
+    params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
+  ): boolean {
+    if (!this.cdpHotChannelEnabled || lease.inSubframe || !lease.targetId) {
+      return false;
+    }
+    switch (params.action) {
+      case "extract":
+        return Boolean(params.extract);
+      case "get_url":
+        return true;
+      case "get_text":
+        return isHotEligibleCssSelector(params.target ?? params.selector);
+      case "wait": {
+        const mode =
+          params.waitMode ??
+          (params.loadState
+            ? "load"
+            : params.target || params.selector
+              ? "selector"
+              : undefined);
+        if (!mode) return false;
+        if (mode === "load") return params.loadState !== "networkidle";
+        if (mode === "selector") return isHotEligibleCssSelector(params.target ?? params.selector);
+        return mode === "text" || mode === "url";
+      }
+      default:
+        return false;
+    }
+  }
+
+  private isExclusiveHotInteractiveAction(
+    lease: InternalLease,
+    params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
+    observe: boolean,
+  ): boolean {
+    if (!this.cdpHotChannelEnabled || lease.inSubframe || !lease.targetId) {
+      return false;
+    }
+    if (observe && params.action !== "insert_text" && params.action !== "dialog") {
+      return false;
+    }
+    switch (params.action) {
+      case "open":
+      case "back":
+      case "forward":
+      case "reload":
+      case "insert_text":
+      case "press":
+      case "dialog":
+        return true;
+      case "click":
+      case "dblclick":
+      case "hover":
+      case "fill":
+      case "select":
+        return isHotEligibleCssSelector(params.target);
+      case "scroll": {
+        if (params.direction) {
+          const sel = params.selector ?? params.target;
+          return sel ? isHotEligibleCssSelector(sel) : true;
+        }
+        return isHotEligibleCssSelector(params.target ?? params.selector);
+      }
+      default:
+        return false;
+    }
+  }
+
+  private async enforceCdpPostActionDomainContainment(
+    lease: InternalLease,
+    conn: CdpBrowserConnection,
+    sessionId: string,
+    targetId: string,
+    prePageTargetIds: ReadonlySet<string> | null,
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ newPopups: BrowserPopupDescriptor[]; tabCount?: number }> {
+    const newPopups: BrowserPopupDescriptor[] = [];
+    let tabCount: number | undefined;
+
+    const currentUrl = (await this.cdpPool.getUrl(conn, sessionId, targetId, opts)).trim();
+    if (currentUrl && looksLikeBrowserUrl(currentUrl)) {
+      if (!isUrlAllowedByDomains(currentUrl, lease.allowedDomains)) {
+        await conn
+          .send("Page.navigate", { url: "about:blank" }, { sessionId, timeoutMs: 3_000 })
+          .catch(() => undefined);
+        lease.url = "about:blank";
+        throw new BrowserGuardError(
+          "BROWSER_DOMAIN_BLOCKED",
+          `Navigation to "${redactBrowserUrl(currentUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+        );
+      }
+      lease.url = currentUrl;
+    }
+
+    if (prePageTargetIds !== null) {
+      const knownLeaseTargetIds = new Set<string>(
+        [...this.leases.values()]
+          .filter((l) => l.sessionName === lease.sessionName && Boolean(l.targetId))
+          .map((l) => l.targetId!),
+      );
+      const postTargets = await this.cdpPool.getPageTargets(conn, opts);
+      tabCount = postTargets.length;
+      for (const tab of postTargets) {
+        if (prePageTargetIds.has(tab.targetId) || knownLeaseTargetIds.has(tab.targetId)) {
+          continue;
+        }
+        const tabUrl = tab.url.trim();
+        const isDisallowedOrOpaquePopup =
+          !tabUrl ||
+          tabUrl === "about:blank" ||
+          !isUrlAllowedByDomains(tabUrl, lease.allowedDomains);
+        if (isDisallowedOrOpaquePopup) {
+          await this.cdpPool.closeTarget(conn, tab.targetId, opts).catch(() => undefined);
+          throw new BrowserGuardError(
+            "BROWSER_DOMAIN_BLOCKED",
+            `Popup tab "${redactBrowserUrl(tabUrl || "about:blank")}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+          );
+        }
+        newPopups.push({
+          targetId: tab.targetId,
+          url: redactBrowserUrl(tabUrl),
+        });
+      }
+    }
+
+    return {
+      newPopups,
+      ...(tabCount !== undefined ? { tabCount } : {}),
+    };
+  }
+
+  private async executeHotSharedReadAction(
+    lease: InternalLease,
+    params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
+    ctx: { signal: AbortSignal; startedAt: number },
+  ): Promise<BrowserActionResult> {
+    const handle = await this.resolveHotTabHandle(lease, { signal: ctx.signal });
+    const cdpOpts = { signal: ctx.signal };
+
+    const buildHotSummary = (extra?: Partial<BrowserStateSummary>): BrowserStateSummary => ({
+      ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+      refsInvalidated: false,
+      paused: this.pausedLeases.has(lease.leaseId),
+      opsExecuted: 1,
+      hotChannelOps: 1,
+      cliFallbackOps: 0,
+      durationMs: Math.max(0, Date.now() - ctx.startedAt),
+      ...(extra ?? {}),
+    });
+
+    if (params.action === "extract") {
+      if (!params.extract) {
+        throw new Error("browser.action extract requires `extract` spec with `selector`");
+      }
+      const spec = BrowserExtractSpecSchema.parse(params.extract);
+      const expr = buildControlledExtractExpression(spec);
+      const rawRows = await this.cdpPool.evaluateValue<unknown>(
+        handle.conn,
+        handle.sessionId,
+        expr,
+        cdpOpts,
+      );
+      const extracted = sanitizeExtractedRowValues(rawRows, spec);
+      if (lease.allowedDomains.length > 0) {
+        await this.enforceCdpPostActionDomainContainment(
+          lease,
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          null,
+          cdpOpts,
+        );
+      }
+      return {
+        leaseId: lease.leaseId,
+        action: "extract",
+        output: JSON.stringify(extracted),
+        extracted,
+        stateSummary: buildHotSummary(),
+      };
+    }
+
+    if (params.action === "get_url") {
+      const rawUrl = (
+        await this.cdpPool.getUrl(handle.conn, handle.sessionId, handle.targetId, cdpOpts)
+      ).trim();
+      if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+        if (lease.allowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, lease.allowedDomains)) {
+          await handle.conn
+            .send("Page.navigate", { url: "about:blank" }, { sessionId: handle.sessionId, timeoutMs: 3_000 })
+            .catch(() => undefined);
+          lease.url = "about:blank";
+          throw new BrowserGuardError(
+            "BROWSER_DOMAIN_BLOCKED",
+            `Navigation to "${redactBrowserUrl(rawUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+          );
+        }
+        lease.url = rawUrl;
+      }
+      return {
+        leaseId: lease.leaseId,
+        action: "get_url",
+        output: redactBrowserUrl(rawUrl),
+        stateSummary: buildHotSummary({
+          ...(rawUrl ? { currentUrl: redactBrowserUrl(rawUrl) } : {}),
+        }),
+      };
+    }
+
+    if (params.action === "get_text") {
+      const target = params.target ?? params.selector;
+      if (!target) throw new Error("browser.action get_text requires `target` selector");
+      const safeTarget = assertNonFlagArg("get_text target", target);
+      const text = await this.cdpPool.getText(handle.conn, handle.sessionId, safeTarget, cdpOpts);
+      if (lease.allowedDomains.length > 0) {
+        await this.enforceCdpPostActionDomainContainment(
+          lease,
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          null,
+          cdpOpts,
+        );
+      }
+      return {
+        leaseId: lease.leaseId,
+        action: "get_text",
+        output: redactBrowserText(text),
+        stateSummary: buildHotSummary(),
+      };
+    }
+
+    if (params.action === "wait") {
+      const timeoutMs = Math.max(1, Math.min(30_000, Math.trunc(params.timeoutMs ?? 10_000)));
+      const mode =
+        params.waitMode ??
+        (params.loadState ? "load" : params.target || params.selector ? "selector" : undefined);
+      if (!mode) {
+        throw new Error("browser.action wait requires `waitMode` (selector | text | url | load)");
+      }
+      if (mode === "selector") {
+        const sel = params.target ?? params.selector;
+        if (!sel) throw new Error("browser.action wait(selector) requires `target` or `selector`");
+        const safeSel = assertNonFlagArg("wait selector", sel);
+        await this.cdpPool.waitFor(
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          { mode: "selector", selector: safeSel, state: params.waitState ?? "visible" },
+          timeoutMs,
+          cdpOpts,
+        );
+      } else if (mode === "text") {
+        if (!params.value) throw new Error("browser.action wait(text) requires `value`");
+        await this.cdpPool.waitFor(
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          { mode: "text", text: assertNonFlagArg("wait text", params.value) },
+          timeoutMs,
+          cdpOpts,
+        );
+      } else if (mode === "url") {
+        const pattern = params.value ?? params.target;
+        if (!pattern) throw new Error("browser.action wait(url) requires `value` or `target` pattern");
+        await this.cdpPool.waitFor(
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          { mode: "url", pattern: assertNonFlagArg("wait url pattern", pattern) },
+          timeoutMs,
+          cdpOpts,
+        );
+      } else if (mode === "load") {
+        const loadState = params.loadState ?? "load";
+        if (loadState === "networkidle") {
+          throw new CdpFallbackError("networkidle wait uses CLI");
+        }
+        await this.cdpPool.waitFor(
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          { mode: "load", loadState },
+          timeoutMs,
+          cdpOpts,
+        );
+      }
+      if (lease.allowedDomains.length > 0) {
+        await this.enforceCdpPostActionDomainContainment(
+          lease,
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          null,
+          cdpOpts,
+        );
+      }
+      return {
+        leaseId: lease.leaseId,
+        action: "wait",
+        output: "OK",
+        stateSummary: buildHotSummary(),
+      };
+    }
+
+    throw new CdpFallbackError(`Action ${params.action} is not a shared hot read action`);
+  }
+
+  private async executeHotExclusiveAction(
+    lease: InternalLease,
+    params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
+    ctx: { signal: AbortSignal; startedAt: number },
+  ): Promise<BrowserActionResult> {
+    const handle = await this.resolveHotTabHandle(lease, { signal: ctx.signal });
+    const cdpOpts = { signal: ctx.signal };
+    const needsDomainContainment = lease.allowedDomains.length > 0;
+    const preTargetIds = needsDomainContainment
+      ? new Set((await this.cdpPool.getPageTargets(handle.conn, cdpOpts)).map((t) => t.targetId))
+      : null;
+
+    let output = "OK";
+    let dialogOpen: boolean | undefined;
+
+    try {
+      switch (params.action) {
+        case "open": {
+          if (!params.target) throw new Error("browser.action open requires `target` URL");
+          const safeUrl = assertSafeBrowserUrl("open target URL", params.target);
+          assertAllowedDomain(safeUrl, lease.allowedDomains);
+          await this.cdpPool.navigate(handle.conn, handle.sessionId, safeUrl, cdpOpts);
+          lease.url = safeUrl;
+          lease.inSubframe = false;
+          output = redactBrowserUrl(safeUrl);
+          break;
+        }
+        case "back":
+          await this.cdpPool.navigateHistory(handle.conn, handle.sessionId, -1, cdpOpts);
+          lease.inSubframe = false;
+          break;
+        case "forward":
+          await this.cdpPool.navigateHistory(handle.conn, handle.sessionId, 1, cdpOpts);
+          lease.inSubframe = false;
+          break;
+        case "reload":
+          await this.cdpPool.reload(handle.conn, handle.sessionId, cdpOpts);
+          lease.inSubframe = false;
+          break;
+        case "click":
+        case "dblclick":
+        case "hover": {
+          if (!params.target) throw new Error(`browser.action ${params.action} requires \`target\``);
+          await this.cdpPool.pointerAction(
+            handle.conn,
+            handle.sessionId,
+            assertNonFlagArg(`${params.action} target`, params.target),
+            params.action,
+            cdpOpts,
+          );
+          break;
+        }
+        case "fill": {
+          if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
+          try {
+            await this.cdpPool.fill(
+              handle.conn,
+              handle.sessionId,
+              assertNonFlagArg("fill target", params.target),
+              params.value ?? "",
+              cdpOpts,
+            );
+          } catch (err) {
+            if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
+            throw sanitizeInsertTextError(err, params.value ?? "");
+          }
+          break;
+        }
+        case "insert_text": {
+          try {
+            await this.cdpPool.insertText(handle.conn, handle.sessionId, params.value ?? "", cdpOpts);
+          } catch (err) {
+            if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
+            throw sanitizeInsertTextError(err, params.value ?? "");
+          }
+          break;
+        }
+        case "press": {
+          const key = params.value ?? params.target;
+          if (!key) throw new Error("browser.action press requires `value` or `target` key name");
+          await this.cdpPool.press(
+            handle.conn,
+            handle.sessionId,
+            assertNonFlagArg("press key", key),
+            cdpOpts,
+          );
+          break;
+        }
+        case "select": {
+          if (!params.target) throw new Error("browser.action select requires `target` selector");
+          if (params.value === undefined) throw new Error("browser.action select requires `value`");
+          await this.cdpPool.select(
+            handle.conn,
+            handle.sessionId,
+            assertNonFlagArg("select target", params.target),
+            params.value,
+            params.by ?? "value",
+            cdpOpts,
+          );
+          break;
+        }
+        case "scroll": {
+          if (params.direction) {
+            const amount = Math.max(1, Math.min(20_000, Math.trunc(params.amount ?? 500)));
+            const sel = params.selector ?? params.target;
+            await this.cdpPool.scroll(
+              handle.conn,
+              handle.sessionId,
+              {
+                direction: params.direction,
+                amount,
+                ...(sel ? { selector: assertNonFlagArg("scroll selector", sel) } : {}),
+              },
+              cdpOpts,
+            );
+          } else {
+            const target = params.target ?? params.selector;
+            if (!target) {
+              throw new Error(
+                "browser.action scroll requires either `direction` or `target`/`selector`",
+              );
+            }
+            await this.cdpPool.scroll(
+              handle.conn,
+              handle.sessionId,
+              { target: assertNonFlagArg("scroll target", target) },
+              cdpOpts,
+            );
+          }
+          break;
+        }
+        case "dialog": {
+          const dialogAction = params.dialogAction ?? "status";
+          const res = await this.cdpPool.dialog(
+            handle.conn,
+            handle.sessionId,
+            dialogAction,
+            dialogAction === "accept" && params.value !== undefined
+              ? assertNonFlagArg("dialog prompt value", params.value)
+              : undefined,
+            cdpOpts,
+          );
+          dialogOpen = res.open;
+          output =
+            dialogAction === "status"
+              ? redactBrowserText(JSON.stringify({ open: res.open, dialog: res.dialog ?? null }))
+              : "OK";
+          break;
+        }
+        default:
+          throw new CdpFallbackError(`Action ${params.action} uses CLI`);
+      }
+
+      let containmentInfo: { newPopups: BrowserPopupDescriptor[]; tabCount?: number } | undefined;
+      if (needsDomainContainment) {
+        containmentInfo = await this.enforceCdpPostActionDomainContainment(
+          lease,
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          preTargetIds,
+          cdpOpts,
+        );
+      }
+
+      return {
+        leaseId: lease.leaseId,
+        action: params.action,
+        output,
+        stateSummary: {
+          ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
+          ...(containmentInfo?.tabCount !== undefined ? { tabCount: containmentInfo.tabCount } : {}),
+          ...(containmentInfo && containmentInfo.newPopups.length > 0
+            ? { newPopups: containmentInfo.newPopups }
+            : {}),
+          ...(dialogOpen !== undefined ? { dialogOpen } : {}),
+          refsInvalidated: false,
+          paused: this.pausedLeases.has(lease.leaseId),
+          opsExecuted: 1,
+          hotChannelOps: 1,
+          cliFallbackOps: 0,
+          durationMs: Math.max(0, Date.now() - ctx.startedAt),
+        },
+      };
+    } catch (err) {
+      if (err instanceof CdpNonLoopbackError) throw err;
+      throw err;
+    }
   }
 
   private async executeExtractOnLease(
@@ -3559,7 +4256,7 @@ export class BrowserBridge {
   private async executeScriptOnLease(
     lease: InternalLease,
     params: Omit<BrowserActionParams, "observe" | "delta"> & { observe?: boolean; delta?: boolean },
-    ctx: { signal: AbortSignal; refsInvalidated: boolean; startedAt: number },
+    ctx: { signal: AbortSignal; startedAt: number; lockKey: string },
   ): Promise<BrowserActionResult> {
     if (!params.script || params.script.trim().length === 0) {
       throw new Error("browser.action script requires non-empty `script`");
@@ -3571,6 +4268,10 @@ export class BrowserBridge {
     );
     const finalObserve: BrowserFinalObserve = params.finalObserve ?? "delta_snapshot";
 
+    let refsInvalidated = false;
+    let hotChannelOps = 0;
+    let cliFallbackOps = 0;
+
     const buildPausedResult = (takeoverId: string | undefined, opsExecuted: number): BrowserActionResult => ({
       leaseId: lease.leaseId,
       action: "script",
@@ -3579,9 +4280,11 @@ export class BrowserBridge {
       ...(takeoverId ? { takeoverId } : {}),
       stateSummary: {
         ...(lease.url ? { currentUrl: redactBrowserUrl(lease.url) } : {}),
-        refsInvalidated: ctx.refsInvalidated,
+        refsInvalidated,
         paused: true,
         opsExecuted,
+        hotChannelOps,
+        cliFallbackOps,
         durationMs: Math.max(0, Date.now() - ctx.startedAt),
       },
     });
@@ -3591,10 +4294,38 @@ export class BrowserBridge {
       return buildPausedResult(initialPause.takeoverId, 0);
     }
 
-    const preScriptTabs =
-      lease.allowedDomains.length > 0
-        ? await this.tryListRawTabsForLease(lease, { signal: ctx.signal })
-        : null;
+    let preScriptTargetIds: Set<string> | null = null;
+    let preScriptTabs: RawAgentBrowserTab[] | null = null;
+    if (lease.allowedDomains.length > 0) {
+      let capturedViaCdp = false;
+      if (this.cdpHotChannelEnabled && lease.targetId && !lease.inSubframe) {
+        try {
+          preScriptTargetIds = await this.withSharedProfileRead(
+            ctx.lockKey,
+            lease.leaseId,
+            async () => {
+              const handle = await this.resolveHotTabHandle(lease, { signal: ctx.signal });
+              const targets = await this.cdpPool.getPageTargets(handle.conn, {
+                signal: ctx.signal,
+              });
+              return new Set(targets.map((t) => t.targetId));
+            },
+          );
+          capturedViaCdp = true;
+        } catch (err) {
+          if (err instanceof CdpNonLoopbackError || (err instanceof Error && err.name === "AbortError")) {
+            throw err;
+          }
+          capturedViaCdp = false;
+        }
+      }
+      if (!capturedViaCdp) {
+        preScriptTabs = await this.withProfileLock(ctx.lockKey, async () =>
+          this.tryListRawTabsForLease(lease, { signal: ctx.signal }),
+        );
+      }
+    }
+
     const observedPopups: BrowserPopupDescriptor[] = [];
     const seenPopupKeys = new Set<string>();
     let latestDialogOpen: boolean | undefined;
@@ -3637,6 +4368,16 @@ export class BrowserBridge {
           this.executeScriptOpOnLease(lease, op, args, {
             signal: opCtx.signal,
             remainingMs: opCtx.remainingMs,
+            lockKey: ctx.lockKey,
+            onRefsInvalidated: () => {
+              refsInvalidated = true;
+            },
+            onHotOp: () => {
+              hotChannelOps += 1;
+            },
+            onCliFallbackOp: () => {
+              cliFallbackOps += 1;
+            },
             onContainment: (info) => {
               if (info.tabCount !== undefined) latestTabCount = info.tabCount;
               recordPopups(info.newPopups);
@@ -3659,13 +4400,47 @@ export class BrowserBridge {
       return buildPausedResult(runRes.takeoverId, runRes.opsExecuted);
     }
 
-    // Post-script domain containment verification
+    // Post-script domain containment verification (fast-path over CDP when available)
     if (lease.allowedDomains.length > 0) {
-      const postContainment = await this.enforcePostActionDomainContainment(lease, preScriptTabs, {
-        signal: ctx.signal,
-      });
-      if (postContainment.tabCount !== undefined) latestTabCount = postContainment.tabCount;
-      recordPopups(postContainment.newPopups);
+      let verifiedViaCdp = false;
+      if (this.cdpHotChannelEnabled && lease.targetId && !lease.inSubframe) {
+        try {
+          const postContainment = await this.withSharedProfileRead(
+            ctx.lockKey,
+            lease.leaseId,
+            async () => {
+              const handle = await this.resolveHotTabHandle(lease, { signal: ctx.signal });
+              return this.enforceCdpPostActionDomainContainment(
+                lease,
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                preScriptTargetIds,
+                { signal: ctx.signal },
+              );
+            },
+          );
+          if (postContainment.tabCount !== undefined) latestTabCount = postContainment.tabCount;
+          recordPopups(postContainment.newPopups);
+          verifiedViaCdp = true;
+        } catch (err) {
+          if (!(err instanceof CdpFallbackError)) {
+            throw err;
+          }
+        }
+      }
+      if (!verifiedViaCdp) {
+        const postContainment = await this.withProfileLock(ctx.lockKey, async () => {
+          if (await this.ensureLeaseTabFocusedOrEvict(lease, { signal: ctx.signal })) {
+            refsInvalidated = true;
+          }
+          return this.enforcePostActionDomainContainment(lease, preScriptTabs, {
+            signal: ctx.signal,
+          });
+        });
+        if (postContainment.tabCount !== undefined) latestTabCount = postContainment.tabCount;
+        recordPopups(postContainment.newPopups);
+      }
     }
 
     // Re-check pause before finalObserve
@@ -3676,19 +4451,52 @@ export class BrowserBridge {
 
     let output = "";
     const finalRunOpts: BrowserCliRunOptions = { signal: ctx.signal };
-    if (finalObserve === "delta_snapshot") {
-      const { stdout } = await this.runForLease(lease, ["snapshot", "-i", "--delta"], finalRunOpts);
-      output = redactBrowserText(stdout);
-    } else if (finalObserve === "snapshot") {
-      const { stdout } = await this.runForLease(lease, ["snapshot", "-i"], finalRunOpts);
-      output = redactBrowserText(stdout);
+    if (finalObserve === "delta_snapshot" || finalObserve === "snapshot") {
+      output = await this.withProfileLock(ctx.lockKey, async () => {
+        if (await this.ensureLeaseTabFocusedOrEvict(lease, finalRunOpts)) {
+          refsInvalidated = true;
+        }
+        const snapArgs =
+          finalObserve === "delta_snapshot" ? ["snapshot", "-i", "--delta"] : ["snapshot", "-i"];
+        const { stdout } = await this.runForLease(lease, snapArgs, finalRunOpts);
+        return redactBrowserText(stdout);
+      });
     } else if (finalObserve === "url") {
-      const { stdout } = await this.runForLease(lease, ["get", "url"], finalRunOpts);
-      const rawUrl = stdout.trim();
-      if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
-        lease.url = rawUrl;
+      let urlObservedViaCdp = false;
+      if (this.cdpHotChannelEnabled && lease.targetId && !lease.inSubframe) {
+        try {
+          output = await this.withSharedProfileRead(ctx.lockKey, lease.leaseId, async () => {
+            const handle = await this.resolveHotTabHandle(lease, { signal: ctx.signal });
+            const rawUrl = (
+              await this.cdpPool.getUrl(handle.conn, handle.sessionId, handle.targetId, {
+                signal: ctx.signal,
+              })
+            ).trim();
+            if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+              lease.url = rawUrl;
+            }
+            return redactBrowserUrl(rawUrl);
+          });
+          urlObservedViaCdp = true;
+        } catch (err) {
+          if (!(err instanceof CdpFallbackError)) {
+            throw err;
+          }
+        }
       }
-      output = redactBrowserUrl(rawUrl);
+      if (!urlObservedViaCdp) {
+        output = await this.withProfileLock(ctx.lockKey, async () => {
+          if (await this.ensureLeaseTabFocusedOrEvict(lease, finalRunOpts)) {
+            refsInvalidated = true;
+          }
+          const { stdout } = await this.runForLease(lease, ["get", "url"], finalRunOpts);
+          const rawUrl = stdout.trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            lease.url = rawUrl;
+          }
+          return redactBrowserUrl(rawUrl);
+        });
+      }
     }
 
     const postFinalPause = this.pausedLeases.get(lease.leaseId);
@@ -3701,9 +4509,11 @@ export class BrowserBridge {
       ...(latestTabCount !== undefined ? { tabCount: latestTabCount } : {}),
       ...(observedPopups.length > 0 ? { newPopups: observedPopups } : {}),
       ...(latestDialogOpen !== undefined ? { dialogOpen: latestDialogOpen } : {}),
-      refsInvalidated: ctx.refsInvalidated,
+      refsInvalidated,
       paused: false,
       opsExecuted: runRes.opsExecuted,
+      hotChannelOps,
+      cliFallbackOps,
       durationMs: Math.max(0, Date.now() - ctx.startedAt),
     };
 
@@ -3717,6 +4527,43 @@ export class BrowserBridge {
     };
   }
 
+  private async ensureLeaseTabFocusedOrEvict(
+    lease: InternalLease,
+    runOpts?: BrowserCliRunOptions,
+  ): Promise<boolean> {
+    if (!this.leases.has(lease.leaseId)) {
+      if (this.deadLeases.has(lease.leaseId)) {
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${lease.leaseId}" is no longer valid (Chrome daemon exited or tab closed)`,
+        );
+      }
+      throw new Error(`Unknown or released browser tab lease: ${lease.leaseId}`);
+    }
+    try {
+      return await this.ensureLeaseTabFocused(lease, runOpts);
+    } catch (err) {
+      if (this.isDaemonOrTabGoneError(err)) {
+        if (!lease.ephemeral) {
+          const profileDir = join(this.profilesDir, lease.profileId);
+          const alive = await this.probeDaemonRunning(lease.profileId, profileDir, runOpts);
+          if (!alive) {
+            this.evictProfileLeases(lease.profileId, true);
+          } else {
+            this.evictLease(lease, true);
+          }
+        } else {
+          this.evictLease(lease, true);
+        }
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${lease.leaseId}" is gone: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      throw err;
+    }
+  }
+
   private async executeScriptOpOnLease(
     lease: InternalLease,
     op: BrowserScriptOpName,
@@ -3724,199 +4571,142 @@ export class BrowserBridge {
     ctx: {
       signal: AbortSignal;
       remainingMs: number;
+      lockKey: string;
+      onRefsInvalidated: () => void;
+      onHotOp: () => void;
+      onCliFallbackOp: () => void;
       onContainment: (info: { newPopups: BrowserPopupDescriptor[]; tabCount?: number }) => void;
       onDialogOpen: (open: boolean) => void;
     },
   ): Promise<unknown> {
+    if (op === "sleep") {
+      return undefined;
+    }
+
+    const opTimeoutMs = Math.min(DEFAULT_CLI_TIMEOUT_MS, Math.max(1_000, ctx.remainingMs));
     const runOpts: BrowserCliRunOptions = {
       signal: ctx.signal,
-      timeoutMs: Math.min(DEFAULT_CLI_TIMEOUT_MS, Math.max(1_000, ctx.remainingMs)),
+      timeoutMs: opTimeoutMs,
+    };
+    const cdpOpts = {
+      signal: ctx.signal,
+      timeoutMs: opTimeoutMs,
     };
 
-    const runInteractiveWithContainment = async (
-      cliArgs: string[],
-      extraOpts?: BrowserCliRunOptions,
-    ): Promise<string> => {
-      const preTabs =
-        lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
-      const { stdout } = await this.runForLease(lease, cliArgs, { ...runOpts, ...extraOpts });
-      if (lease.allowedDomains.length > 0) {
-        const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
-        ctx.onContainment(info);
-      }
-      return redactBrowserText(stdout);
-    };
+    const canAttemptCdp = this.cdpHotChannelEnabled && Boolean(lease.targetId) && !lease.inSubframe;
 
-    switch (op) {
-      case "open": {
-        const url = typeof args[0] === "string" ? args[0] : "";
-        if (!url) throw new Error("page.open(url) requires a non-empty URL string");
-        const safeUrl = assertSafeBrowserUrl("page.open URL", url);
-        assertAllowedDomain(safeUrl, lease.allowedDomains);
-        const preTabs =
-          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
-        await this.runForLease(lease, ["open", "--", safeUrl], runOpts);
-        lease.url = safeUrl;
-        if (lease.allowedDomains.length > 0) {
-          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
-          ctx.onContainment(info);
+    // ---------- 1. Tab-scoped Read-Only Hot Ops (Shared Profile Gate) ----------
+    if (canAttemptCdp) {
+      const trySharedHot = async <T>(
+        fn: (handle: { conn: CdpBrowserConnection; sessionId: string; targetId: string }) => Promise<T>,
+      ): Promise<{ ok: true; value: T } | { ok: false }> => {
+        try {
+          const value = await this.withSharedProfileRead(ctx.lockKey, lease.leaseId, async () => {
+            if (!this.leases.has(lease.leaseId)) {
+              throw new BrowserGuardError(
+                "BROWSER_LEASE_GONE",
+                `Browser tab lease "${lease.leaseId}" is no longer valid`,
+              );
+            }
+            const handle = await this.resolveHotTabHandle(lease, cdpOpts);
+            return fn(handle);
+          });
+          ctx.onHotOp();
+          return { ok: true, value };
+        } catch (err) {
+          if (err instanceof CdpFallbackError) {
+            return { ok: false };
+          }
+          throw err;
         }
-        return redactBrowserUrl(lease.url ?? safeUrl);
-      }
-      case "back":
-        return runInteractiveWithContainment(["back"]);
-      case "forward":
-        return runInteractiveWithContainment(["forward"]);
-      case "reload":
-        return runInteractiveWithContainment(["reload"]);
-      case "url": {
-        const { stdout } = await this.runForLease(lease, ["get", "url"], runOpts);
-        const rawUrl = stdout.trim();
-        if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
-          if (lease.allowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, lease.allowedDomains)) {
-            await this.runForLease(lease, ["open", "--", "about:blank"], runOpts).catch(() => undefined);
-            lease.url = "about:blank";
-            throw new BrowserGuardError(
-              "BROWSER_DOMAIN_BLOCKED",
-              `Navigation to "${redactBrowserUrl(rawUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+      };
+
+      if (op === "url") {
+        const res = await trySharedHot(async (handle) => {
+          const rawUrl = (
+            await this.cdpPool.getUrl(handle.conn, handle.sessionId, handle.targetId, cdpOpts)
+          ).trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            if (lease.allowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, lease.allowedDomains)) {
+              await handle.conn
+                .send("Page.navigate", { url: "about:blank" }, { sessionId: handle.sessionId, timeoutMs: 3_000 })
+                .catch(() => undefined);
+              lease.url = "about:blank";
+              throw new BrowserGuardError(
+                "BROWSER_DOMAIN_BLOCKED",
+                `Navigation to "${redactBrowserUrl(rawUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+              );
+            }
+            lease.url = rawUrl;
+          }
+          return redactBrowserUrl(rawUrl);
+        });
+        if (res.ok) return res.value;
+      } else if (op === "extract") {
+        const spec = BrowserExtractSpecSchema.parse(args[0]);
+        const res = await trySharedHot(async (handle) => {
+          const expr = buildControlledExtractExpression(spec);
+          const rawRows = await this.cdpPool.evaluateValue<unknown>(
+            handle.conn,
+            handle.sessionId,
+            expr,
+            cdpOpts,
+          );
+          const rows = sanitizeExtractedRowValues(rawRows, spec);
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforceCdpPostActionDomainContainment(
+              lease,
+              handle.conn,
+              handle.sessionId,
+              handle.targetId,
+              null,
+              cdpOpts,
             );
+            ctx.onContainment(info);
           }
-          lease.url = rawUrl;
-        }
-        return redactBrowserUrl(rawUrl);
-      }
-      case "click": {
+          return rows;
+        });
+        if (res.ok) return res.value;
+      } else if (op === "text") {
         const target = typeof args[0] === "string" ? args[0] : "";
-        if (!target) throw new Error("page.click(target) requires target ref/selector");
-        return runInteractiveWithContainment(["click", "--", assertNonFlagArg("click target", target)]);
-      }
-      case "dblclick": {
-        const target = typeof args[0] === "string" ? args[0] : "";
-        if (!target) throw new Error("page.dblclick(target) requires target ref/selector");
-        return runInteractiveWithContainment([
-          "dblclick",
-          "--",
-          assertNonFlagArg("dblclick target", target),
-        ]);
-      }
-      case "hover": {
-        const target = typeof args[0] === "string" ? args[0] : "";
-        if (!target) throw new Error("page.hover(target) requires target ref/selector");
-        return runInteractiveWithContainment(["hover", "--", assertNonFlagArg("hover target", target)]);
-      }
-      case "fill": {
-        const target = typeof args[0] === "string" ? args[0] : "";
-        const value = args[1] === undefined || args[1] === null ? "" : String(args[1]);
-        if (!target) throw new Error("page.fill(target, value) requires target ref/selector");
-        const safeTarget = assertNonFlagArg("fill target", target);
-        const preTabs =
-          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
-        try {
-          const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
-            ...runOpts,
-            stdin: JSON.stringify([["fill", safeTarget, "--", value]]),
+        if (!target) throw new Error("page.text(target) requires target selector/ref");
+        if (isHotEligibleCssSelector(target)) {
+          const safeTarget = assertNonFlagArg("get_text target", target);
+          const res = await trySharedHot(async (handle) => {
+            const text = await this.cdpPool.getText(handle.conn, handle.sessionId, safeTarget, cdpOpts);
+            if (lease.allowedDomains.length > 0) {
+              const info = await this.enforceCdpPostActionDomainContainment(
+                lease,
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                null,
+                cdpOpts,
+              );
+              ctx.onContainment(info);
+            }
+            return redactBrowserText(text);
           });
-          if (this.hasBatchFailure(stdout)) {
-            throw new Error("Browser fill action failed");
-          }
-        } catch (err) {
-          if (err instanceof BrowserGuardError) throw err;
-          throw sanitizeInsertTextError(err, value);
+          if (res.ok) return res.value;
         }
-        if (lease.allowedDomains.length > 0) {
-          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
-          ctx.onContainment(info);
+      } else if (op === "exists") {
+        const selector = typeof args[0] === "string" ? args[0].trim() : "";
+        if (!selector) throw new Error("page.exists(selector, timeoutMs?) requires a selector");
+        if (isHotEligibleCssSelector(selector)) {
+          const safeSel = assertNonFlagArg("exists selector", selector);
+          const requestedTimeout =
+            typeof args[1] === "number" && Number.isFinite(args[1])
+              ? Math.max(1, Math.min(10_000, Math.trunc(args[1])))
+              : 400;
+          const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
+          const res = await trySharedHot(async (handle) =>
+            this.cdpPool.exists(handle.conn, handle.sessionId, safeSel, effectiveTimeout, {
+              signal: ctx.signal,
+            }),
+          );
+          if (res.ok) return res.value;
         }
-        return true;
-      }
-      case "insertText": {
-        const value = args[0] === undefined || args[0] === null ? "" : String(args[0]);
-        const preTabs =
-          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
-        try {
-          const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
-            ...runOpts,
-            stdin: JSON.stringify([["keyboard", "inserttext", "--", value]]),
-          });
-          if (this.hasBatchFailure(stdout)) {
-            throw new Error("Browser text input failed");
-          }
-        } catch (err) {
-          if (err instanceof BrowserGuardError) throw err;
-          throw sanitizeInsertTextError(err, value);
-        }
-        if (lease.allowedDomains.length > 0) {
-          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
-          ctx.onContainment(info);
-        }
-        return true;
-      }
-      case "press": {
-        const key = typeof args[0] === "string" ? args[0] : "";
-        if (!key) throw new Error("page.press(key) requires a key name");
-        return runInteractiveWithContainment(["press", "--", assertNonFlagArg("press key", key)]);
-      }
-      case "select": {
-        const target = typeof args[0] === "string" ? args[0] : "";
-        const value = args[1] === undefined || args[1] === null ? undefined : String(args[1]);
-        const opts =
-          args[2] && typeof args[2] === "object" ? (args[2] as { by?: unknown }) : undefined;
-        if (!target || value === undefined) {
-          throw new Error("page.select(target, value, opts?) requires target and value");
-        }
-        const safeTarget = assertNonFlagArg("select target", target);
-        const by = opts?.by === "label" ? "label" : "value";
-        return runInteractiveWithContainment(["select", safeTarget, "--by", by, "--", value]);
-      }
-      case "scroll": {
-        const opts =
-          args[0] && typeof args[0] === "object"
-            ? (args[0] as {
-                direction?: unknown;
-                amount?: unknown;
-                selector?: unknown;
-                target?: unknown;
-              })
-            : undefined;
-        if (!opts) throw new Error("page.scroll(opts) requires an options object");
-        const dir =
-          opts.direction === "up" ||
-          opts.direction === "down" ||
-          opts.direction === "left" ||
-          opts.direction === "right"
-            ? opts.direction
-            : undefined;
-        if (dir) {
-          const rawAmt = typeof opts.amount === "number" && Number.isFinite(opts.amount) ? opts.amount : 500;
-          const amount = Math.max(1, Math.min(20_000, Math.trunc(rawAmt)));
-          const cliArgs = ["scroll", dir, String(amount)];
-          const sel =
-            typeof opts.selector === "string"
-              ? opts.selector
-              : typeof opts.target === "string"
-                ? opts.target
-                : undefined;
-          if (sel) {
-            cliArgs.push("--selector", assertNonFlagArg("scroll selector", sel));
-          }
-          return runInteractiveWithContainment(cliArgs);
-        }
-        const target =
-          typeof opts.target === "string"
-            ? opts.target
-            : typeof opts.selector === "string"
-              ? opts.selector
-              : "";
-        if (!target) {
-          throw new Error("page.scroll(opts) requires either direction or target/selector");
-        }
-        return runInteractiveWithContainment([
-          "scrollintoview",
-          "--",
-          assertNonFlagArg("scroll target", target),
-        ]);
-      }
-      case "waitFor": {
+      } else if (op === "waitFor") {
         const opts =
           args[0] && typeof args[0] === "object"
             ? (args[0] as {
@@ -3938,154 +4728,716 @@ export class BrowserBridge {
             ? Math.max(1, Math.min(30_000, Math.trunc(opts.timeoutMs)))
             : 10_000;
         const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
-        let cliArgs: string[];
+
+        let waitSpec:
+          | { mode: "selector"; selector: string; state: "visible" | "hidden" | "attached" | "detached" }
+          | { mode: "text"; text: string }
+          | { mode: "url"; pattern: string }
+          | { mode: "load"; loadState: "domcontentloaded" | "load" }
+          | null = null;
+
         if (typeof opts.selector === "string" && opts.selector.trim()) {
-          cliArgs = ["wait", assertNonFlagArg("wait selector", opts.selector)];
-          if (
-            opts.state === "visible" ||
-            opts.state === "hidden" ||
-            opts.state === "attached" ||
-            opts.state === "detached"
-          ) {
-            cliArgs.push("--state", opts.state);
+          if (isHotEligibleCssSelector(opts.selector)) {
+            const state =
+              opts.state === "visible" ||
+              opts.state === "hidden" ||
+              opts.state === "attached" ||
+              opts.state === "detached"
+                ? opts.state
+                : "visible";
+            waitSpec = {
+              mode: "selector",
+              selector: assertNonFlagArg("wait selector", opts.selector),
+              state,
+            };
           }
-          cliArgs.push("--timeout", String(effectiveTimeout));
         } else if (typeof opts.text === "string" && opts.text.trim()) {
-          cliArgs = [
-            "wait",
-            "--text",
-            assertNonFlagArg("wait text", opts.text),
-            "--timeout",
-            String(effectiveTimeout),
-          ];
+          waitSpec = { mode: "text", text: assertNonFlagArg("wait text", opts.text) };
         } else if (typeof opts.url === "string" && opts.url.trim()) {
-          cliArgs = [
-            "wait",
-            "--url",
-            assertNonFlagArg("wait url pattern", opts.url),
-            "--timeout",
-            String(effectiveTimeout),
-          ];
-        } else if (
-          opts.load === "domcontentloaded" ||
-          opts.load === "load" ||
-          opts.load === "networkidle"
-        ) {
-          cliArgs = ["wait", "--load", opts.load, "--timeout", String(effectiveTimeout)];
-        } else {
-          throw new Error("page.waitFor(opts) requires one of selector, text, url, or load");
+          waitSpec = { mode: "url", pattern: assertNonFlagArg("wait url pattern", opts.url) };
+        } else if (opts.load === "domcontentloaded" || opts.load === "load") {
+          waitSpec = { mode: "load", loadState: opts.load };
         }
-        return runInteractiveWithContainment(cliArgs, {
-          timeoutMs: Math.max(DEFAULT_CLI_TIMEOUT_MS, effectiveTimeout + 5_000),
-        });
+
+        if (waitSpec) {
+          const specRef = waitSpec;
+          const res = await trySharedHot(async (handle) => {
+            await this.cdpPool.waitFor(
+              handle.conn,
+              handle.sessionId,
+              handle.targetId,
+              specRef,
+              effectiveTimeout,
+              { signal: ctx.signal },
+            );
+            if (lease.allowedDomains.length > 0) {
+              const info = await this.enforceCdpPostActionDomainContainment(
+                lease,
+                handle.conn,
+                handle.sessionId,
+                handle.targetId,
+                null,
+                cdpOpts,
+              );
+              ctx.onContainment(info);
+            }
+            return "OK";
+          });
+          if (res.ok) return res.value;
+        }
       }
-      case "exists": {
-        const selector = typeof args[0] === "string" ? args[0].trim() : "";
-        if (!selector) throw new Error("page.exists(selector, timeoutMs?) requires a selector");
-        const safeSel = assertNonFlagArg("exists selector", selector);
-        const requestedTimeout =
-          typeof args[1] === "number" && Number.isFinite(args[1])
-            ? Math.max(1, Math.min(10_000, Math.trunc(args[1])))
-            : 400;
-        const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
+    }
+
+    // ---------- 2. Exclusive Profile Gate (Hot Interactive Ops OR CLI Fallback) ----------
+    return this.withProfileLock(ctx.lockKey, async () => {
+      if (!this.leases.has(lease.leaseId)) {
+        throw new BrowserGuardError(
+          "BROWSER_LEASE_GONE",
+          `Browser tab lease "${lease.leaseId}" is no longer valid`,
+        );
+      }
+
+      if (canAttemptCdp) {
         try {
-          await this.runForLease(
-            lease,
-            ["wait", safeSel, "--state", "visible", "--timeout", String(effectiveTimeout)],
-            {
-              signal: ctx.signal,
-              timeoutMs: Math.max(5_000, effectiveTimeout + 3_000),
-            },
-          );
-          return true;
+          const hotResult = await this.tryExecuteScriptInteractiveOpViaCdp(lease, op, args, {
+            signal: ctx.signal,
+            timeoutMs: opTimeoutMs,
+            onContainment: ctx.onContainment,
+            onDialogOpen: ctx.onDialogOpen,
+          });
+          if (hotResult.handled) {
+            ctx.onHotOp();
+            return hotResult.value;
+          }
         } catch (err) {
-          if (
-            err instanceof BrowserGuardError ||
-            (err instanceof Error && err.name === "AbortError") ||
-            this.pausedLeases.has(lease.leaseId) ||
-            this.isDaemonOrTabGoneError(err)
-          ) {
+          if (!(err instanceof CdpFallbackError)) {
             throw err;
           }
-          return false;
+          // Fall through to CLI path cleanly
         }
       }
-      case "frame": {
-        const target = typeof args[0] === "string" && args[0].trim() ? args[0].trim() : "main";
-        const cliArgs =
-          target === "main" ? ["frame", "main"] : ["frame", assertNonFlagArg("frame target", target)];
-        return runInteractiveWithContainment(cliArgs);
+
+      // CLI Fallback Path (focuses tab on demand and counts cliFallbackOps)
+      if (await this.ensureLeaseTabFocusedOrEvict(lease, runOpts)) {
+        ctx.onRefsInvalidated();
+      }
+      ctx.onCliFallbackOp();
+
+      const runInteractiveWithContainment = async (
+        cliArgs: string[],
+        extraOpts?: BrowserCliRunOptions,
+      ): Promise<string> => {
+        const preTabs =
+          lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+        const { stdout } = await this.runForLease(lease, cliArgs, { ...runOpts, ...extraOpts });
+        if (lease.allowedDomains.length > 0) {
+          const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+          ctx.onContainment(info);
+        }
+        return redactBrowserText(stdout);
+      };
+
+      switch (op) {
+        case "open": {
+          const url = typeof args[0] === "string" ? args[0] : "";
+          if (!url) throw new Error("page.open(url) requires a non-empty URL string");
+          const safeUrl = assertSafeBrowserUrl("page.open URL", url);
+          assertAllowedDomain(safeUrl, lease.allowedDomains);
+          const preTabs =
+            lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+          await this.runForLease(lease, ["open", "--", safeUrl], runOpts);
+          lease.url = safeUrl;
+          lease.inSubframe = false;
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+            ctx.onContainment(info);
+          }
+          return redactBrowserUrl(lease.url ?? safeUrl);
+        }
+        case "back":
+          lease.inSubframe = false;
+          return runInteractiveWithContainment(["back"]);
+        case "forward":
+          lease.inSubframe = false;
+          return runInteractiveWithContainment(["forward"]);
+        case "reload":
+          lease.inSubframe = false;
+          return runInteractiveWithContainment(["reload"]);
+        case "url": {
+          const { stdout } = await this.runForLease(lease, ["get", "url"], runOpts);
+          const rawUrl = stdout.trim();
+          if (rawUrl && looksLikeBrowserUrl(rawUrl)) {
+            if (lease.allowedDomains.length > 0 && !isUrlAllowedByDomains(rawUrl, lease.allowedDomains)) {
+              await this.runForLease(lease, ["open", "--", "about:blank"], runOpts).catch(() => undefined);
+              lease.url = "about:blank";
+              throw new BrowserGuardError(
+                "BROWSER_DOMAIN_BLOCKED",
+                `Navigation to "${redactBrowserUrl(rawUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+              );
+            }
+            lease.url = rawUrl;
+          }
+          return redactBrowserUrl(rawUrl);
+        }
+        case "click": {
+          const target = typeof args[0] === "string" ? args[0] : "";
+          if (!target) throw new Error("page.click(target) requires target ref/selector");
+          return runInteractiveWithContainment(["click", "--", assertNonFlagArg("click target", target)]);
+        }
+        case "dblclick": {
+          const target = typeof args[0] === "string" ? args[0] : "";
+          if (!target) throw new Error("page.dblclick(target) requires target ref/selector");
+          return runInteractiveWithContainment([
+            "dblclick",
+            "--",
+            assertNonFlagArg("dblclick target", target),
+          ]);
+        }
+        case "hover": {
+          const target = typeof args[0] === "string" ? args[0] : "";
+          if (!target) throw new Error("page.hover(target) requires target ref/selector");
+          return runInteractiveWithContainment(["hover", "--", assertNonFlagArg("hover target", target)]);
+        }
+        case "fill": {
+          const target = typeof args[0] === "string" ? args[0] : "";
+          const value = args[1] === undefined || args[1] === null ? "" : String(args[1]);
+          if (!target) throw new Error("page.fill(target, value) requires target ref/selector");
+          const safeTarget = assertNonFlagArg("fill target", target);
+          const preTabs =
+            lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+          try {
+            const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
+              ...runOpts,
+              stdin: JSON.stringify([["fill", safeTarget, "--", value]]),
+            });
+            if (this.hasBatchFailure(stdout)) {
+              throw new Error("Browser fill action failed");
+            }
+          } catch (err) {
+            if (err instanceof BrowserGuardError) throw err;
+            throw sanitizeInsertTextError(err, value);
+          }
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+            ctx.onContainment(info);
+          }
+          return true;
+        }
+        case "insertText": {
+          const value = args[0] === undefined || args[0] === null ? "" : String(args[0]);
+          const preTabs =
+            lease.allowedDomains.length > 0 ? await this.tryListRawTabsForLease(lease, runOpts) : null;
+          try {
+            const { stdout } = await this.runForLease(lease, ["batch", "--json", "--omit-command"], {
+              ...runOpts,
+              stdin: JSON.stringify([["keyboard", "inserttext", "--", value]]),
+            });
+            if (this.hasBatchFailure(stdout)) {
+              throw new Error("Browser text input failed");
+            }
+          } catch (err) {
+            if (err instanceof BrowserGuardError) throw err;
+            throw sanitizeInsertTextError(err, value);
+          }
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforcePostActionDomainContainment(lease, preTabs, runOpts);
+            ctx.onContainment(info);
+          }
+          return true;
+        }
+        case "press": {
+          const key = typeof args[0] === "string" ? args[0] : "";
+          if (!key) throw new Error("page.press(key) requires a key name");
+          return runInteractiveWithContainment(["press", "--", assertNonFlagArg("press key", key)]);
+        }
+        case "select": {
+          const target = typeof args[0] === "string" ? args[0] : "";
+          const value = args[1] === undefined || args[1] === null ? undefined : String(args[1]);
+          const opts =
+            args[2] && typeof args[2] === "object" ? (args[2] as { by?: unknown }) : undefined;
+          if (!target || value === undefined) {
+            throw new Error("page.select(target, value, opts?) requires target and value");
+          }
+          const safeTarget = assertNonFlagArg("select target", target);
+          const by = opts?.by === "label" ? "label" : "value";
+          return runInteractiveWithContainment(["select", safeTarget, "--by", by, "--", value]);
+        }
+        case "scroll": {
+          const opts =
+            args[0] && typeof args[0] === "object"
+              ? (args[0] as {
+                  direction?: unknown;
+                  amount?: unknown;
+                  selector?: unknown;
+                  target?: unknown;
+                })
+              : undefined;
+          if (!opts) throw new Error("page.scroll(opts) requires an options object");
+          const dir =
+            opts.direction === "up" ||
+            opts.direction === "down" ||
+            opts.direction === "left" ||
+            opts.direction === "right"
+              ? opts.direction
+              : undefined;
+          if (dir) {
+            const rawAmt = typeof opts.amount === "number" && Number.isFinite(opts.amount) ? opts.amount : 500;
+            const amount = Math.max(1, Math.min(20_000, Math.trunc(rawAmt)));
+            const cliArgs = ["scroll", dir, String(amount)];
+            const sel =
+              typeof opts.selector === "string"
+                ? opts.selector
+                : typeof opts.target === "string"
+                  ? opts.target
+                  : undefined;
+            if (sel) {
+              cliArgs.push("--selector", assertNonFlagArg("scroll selector", sel));
+            }
+            return runInteractiveWithContainment(cliArgs);
+          }
+          const target =
+            typeof opts.target === "string"
+              ? opts.target
+              : typeof opts.selector === "string"
+                ? opts.selector
+                : "";
+          if (!target) {
+            throw new Error("page.scroll(opts) requires either direction or target/selector");
+          }
+          return runInteractiveWithContainment([
+            "scrollintoview",
+            "--",
+            assertNonFlagArg("scroll target", target),
+          ]);
+        }
+        case "waitFor": {
+          const opts =
+            args[0] && typeof args[0] === "object"
+              ? (args[0] as {
+                  selector?: unknown;
+                  text?: unknown;
+                  url?: unknown;
+                  load?: unknown;
+                  state?: unknown;
+                  timeoutMs?: unknown;
+                  fn?: unknown;
+                })
+              : undefined;
+          if (!opts) throw new Error("page.waitFor(opts) requires an options object");
+          if (opts.fn !== undefined) {
+            throw new Error("BROWSER_SCRIPT_OP_FORBIDDEN: page.waitFor does not allow arbitrary fn evaluation");
+          }
+          const requestedTimeout =
+            typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs)
+              ? Math.max(1, Math.min(30_000, Math.trunc(opts.timeoutMs)))
+              : 10_000;
+          const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
+          let cliArgs: string[];
+          if (typeof opts.selector === "string" && opts.selector.trim()) {
+            cliArgs = ["wait", assertNonFlagArg("wait selector", opts.selector)];
+            if (
+              opts.state === "visible" ||
+              opts.state === "hidden" ||
+              opts.state === "attached" ||
+              opts.state === "detached"
+            ) {
+              cliArgs.push("--state", opts.state);
+            }
+            cliArgs.push("--timeout", String(effectiveTimeout));
+          } else if (typeof opts.text === "string" && opts.text.trim()) {
+            cliArgs = [
+              "wait",
+              "--text",
+              assertNonFlagArg("wait text", opts.text),
+              "--timeout",
+              String(effectiveTimeout),
+            ];
+          } else if (typeof opts.url === "string" && opts.url.trim()) {
+            cliArgs = [
+              "wait",
+              "--url",
+              assertNonFlagArg("wait url pattern", opts.url),
+              "--timeout",
+              String(effectiveTimeout),
+            ];
+          } else if (
+            opts.load === "domcontentloaded" ||
+            opts.load === "load" ||
+            opts.load === "networkidle"
+          ) {
+            cliArgs = ["wait", "--load", opts.load, "--timeout", String(effectiveTimeout)];
+          } else {
+            throw new Error("page.waitFor(opts) requires one of selector, text, url, or load");
+          }
+          return runInteractiveWithContainment(cliArgs, {
+            timeoutMs: Math.max(DEFAULT_CLI_TIMEOUT_MS, effectiveTimeout + 5_000),
+          });
+        }
+        case "exists": {
+          const selector = typeof args[0] === "string" ? args[0].trim() : "";
+          if (!selector) throw new Error("page.exists(selector, timeoutMs?) requires a selector");
+          const safeSel = assertNonFlagArg("exists selector", selector);
+          const requestedTimeout =
+            typeof args[1] === "number" && Number.isFinite(args[1])
+              ? Math.max(1, Math.min(10_000, Math.trunc(args[1])))
+              : 400;
+          const effectiveTimeout = Math.max(1, Math.min(requestedTimeout, ctx.remainingMs));
+          try {
+            await this.runForLease(
+              lease,
+              ["wait", safeSel, "--state", "visible", "--timeout", String(effectiveTimeout)],
+              {
+                signal: ctx.signal,
+                timeoutMs: Math.max(5_000, effectiveTimeout + 3_000),
+              },
+            );
+            return true;
+          } catch (err) {
+            if (
+              err instanceof BrowserGuardError ||
+              (err instanceof Error && err.name === "AbortError") ||
+              this.pausedLeases.has(lease.leaseId) ||
+              this.isDaemonOrTabGoneError(err)
+            ) {
+              throw err;
+            }
+            return false;
+          }
+        }
+        case "frame": {
+          const target = typeof args[0] === "string" && args[0].trim() ? args[0].trim() : "main";
+          const cliArgs =
+            target === "main" ? ["frame", "main"] : ["frame", assertNonFlagArg("frame target", target)];
+          const out = await runInteractiveWithContainment(cliArgs);
+          lease.inSubframe = target !== "main";
+          return out;
+        }
+        case "dialog": {
+          const dialogAction =
+            args[0] === "accept" || args[0] === "dismiss" || args[0] === "status"
+              ? args[0]
+              : "status";
+          if (dialogAction === "status") {
+            const { stdout } = await this.runForLease(lease, ["dialog", "status", "--json"], runOpts);
+            const parsed = tryParseJson(stdout);
+            if (parsed && typeof parsed === "object") {
+              const obj = parsed as {
+                open?: unknown;
+                hasDialog?: unknown;
+                data?: { open?: unknown; hasDialog?: unknown };
+              };
+              const flag = obj.data?.open ?? obj.data?.hasDialog ?? obj.open ?? obj.hasDialog;
+              if (typeof flag === "boolean") {
+                ctx.onDialogOpen(flag);
+              }
+            }
+            return redactBrowserText(stdout);
+          }
+          const cliArgs = ["dialog", dialogAction];
+          if (dialogAction === "accept" && args[1] !== undefined && args[1] !== null) {
+            cliArgs.push(assertNonFlagArg("dialog prompt value", String(args[1])));
+          }
+          return runInteractiveWithContainment(cliArgs);
+        }
+        case "snapshot": {
+          const opts =
+            args[0] && typeof args[0] === "object"
+              ? (args[0] as { delta?: unknown; selector?: unknown })
+              : undefined;
+          const cliArgs = ["snapshot", "-i"];
+          if (opts?.delta === true) cliArgs.push("--delta");
+          if (typeof opts?.selector === "string" && opts.selector.trim()) {
+            cliArgs.push("-s", assertNonFlagArg("snapshot selector", opts.selector));
+          }
+          const { stdout } = await this.runForLease(lease, cliArgs, runOpts);
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+            ctx.onContainment(info);
+          }
+          return redactBrowserText(stdout);
+        }
+        case "text": {
+          const target = typeof args[0] === "string" ? args[0] : "";
+          if (!target) throw new Error("page.text(target) requires target selector/ref");
+          const { stdout } = await this.runForLease(
+            lease,
+            ["get", "text", assertNonFlagArg("get_text target", target)],
+            runOpts,
+          );
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+            ctx.onContainment(info);
+          }
+          return redactBrowserText(stdout);
+        }
+        case "extract": {
+          const rawSpec = args[0];
+          const spec = BrowserExtractSpecSchema.parse(rawSpec);
+          const rows = await this.executeExtractOnLease(lease, spec, runOpts);
+          if (lease.allowedDomains.length > 0) {
+            const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
+            ctx.onContainment(info);
+          }
+          return rows;
+        }
+      }
+    });
+  }
+
+  private async tryExecuteScriptInteractiveOpViaCdp(
+    lease: InternalLease,
+    op: BrowserScriptOpName,
+    args: unknown[],
+    ctx: {
+      signal: AbortSignal;
+      timeoutMs: number;
+      onContainment: (info: { newPopups: BrowserPopupDescriptor[]; tabCount?: number }) => void;
+      onDialogOpen: (open: boolean) => void;
+    },
+  ): Promise<{ handled: true; value: unknown } | { handled: false }> {
+    const cdpOpts = { signal: ctx.signal, timeoutMs: ctx.timeoutMs };
+
+    const isEligible = (() => {
+      switch (op) {
+        case "open":
+        case "back":
+        case "forward":
+        case "reload":
+        case "insertText":
+        case "press":
+        case "dialog":
+          return true;
+        case "click":
+        case "dblclick":
+        case "hover":
+        case "fill":
+        case "select":
+          return typeof args[0] === "string" && isHotEligibleCssSelector(args[0]);
+        case "scroll": {
+          const opts =
+            args[0] && typeof args[0] === "object"
+              ? (args[0] as { direction?: unknown; selector?: unknown; target?: unknown })
+              : undefined;
+          if (!opts) return false;
+          if (opts.direction) {
+            const sel =
+              typeof opts.selector === "string"
+                ? opts.selector
+                : typeof opts.target === "string"
+                  ? opts.target
+                  : undefined;
+            return sel ? isHotEligibleCssSelector(sel) : true;
+          }
+          const target =
+            typeof opts.target === "string"
+              ? opts.target
+              : typeof opts.selector === "string"
+                ? opts.selector
+                : "";
+          return isHotEligibleCssSelector(target);
+        }
+        default:
+          return false;
+      }
+    })();
+
+    if (!isEligible) {
+      return { handled: false };
+    }
+
+    // Validate scheme & domain BEFORE touching CDP for `open`
+    let safeOpenUrl: string | undefined;
+    if (op === "open") {
+      const url = typeof args[0] === "string" ? args[0] : "";
+      if (!url) throw new Error("page.open(url) requires a non-empty URL string");
+      safeOpenUrl = assertSafeBrowserUrl("page.open URL", url);
+      assertAllowedDomain(safeOpenUrl, lease.allowedDomains);
+    }
+
+    const handle = await this.resolveHotTabHandle(lease, cdpOpts);
+    const needsContainment = lease.allowedDomains.length > 0;
+    const preTargetIds = needsContainment
+      ? new Set((await this.cdpPool.getPageTargets(handle.conn, cdpOpts)).map((t) => t.targetId))
+      : null;
+
+    const finishWithContainment = async <T>(value: T): Promise<{ handled: true; value: T }> => {
+      if (needsContainment) {
+        const info = await this.enforceCdpPostActionDomainContainment(
+          lease,
+          handle.conn,
+          handle.sessionId,
+          handle.targetId,
+          preTargetIds,
+          cdpOpts,
+        );
+        ctx.onContainment(info);
+      }
+      return { handled: true, value };
+    };
+
+    switch (op) {
+      case "open": {
+        await this.cdpPool.navigate(handle.conn, handle.sessionId, safeOpenUrl!, cdpOpts);
+        lease.url = safeOpenUrl!;
+        lease.inSubframe = false;
+        const result = await finishWithContainment(redactBrowserUrl(lease.url));
+        return { handled: true, value: redactBrowserUrl(lease.url ?? result.value) };
+      }
+      case "back":
+        await this.cdpPool.navigateHistory(handle.conn, handle.sessionId, -1, cdpOpts);
+        lease.inSubframe = false;
+        return finishWithContainment("OK");
+      case "forward":
+        await this.cdpPool.navigateHistory(handle.conn, handle.sessionId, 1, cdpOpts);
+        lease.inSubframe = false;
+        return finishWithContainment("OK");
+      case "reload":
+        await this.cdpPool.reload(handle.conn, handle.sessionId, cdpOpts);
+        lease.inSubframe = false;
+        return finishWithContainment("OK");
+      case "click":
+      case "dblclick":
+      case "hover": {
+        const target = String(args[0] ?? "");
+        await this.cdpPool.pointerAction(
+          handle.conn,
+          handle.sessionId,
+          assertNonFlagArg(`${op} target`, target),
+          op,
+          cdpOpts,
+        );
+        return finishWithContainment("OK");
+      }
+      case "fill": {
+        const target = String(args[0] ?? "");
+        const value = args[1] === undefined || args[1] === null ? "" : String(args[1]);
+        try {
+          await this.cdpPool.fill(
+            handle.conn,
+            handle.sessionId,
+            assertNonFlagArg("fill target", target),
+            value,
+            cdpOpts,
+          );
+        } catch (err) {
+          if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
+          throw sanitizeInsertTextError(err, value);
+        }
+        return finishWithContainment(true);
+      }
+      case "insertText": {
+        const value = args[0] === undefined || args[0] === null ? "" : String(args[0]);
+        try {
+          await this.cdpPool.insertText(handle.conn, handle.sessionId, value, cdpOpts);
+        } catch (err) {
+          if (err instanceof CdpFallbackError || err instanceof BrowserGuardError) throw err;
+          throw sanitizeInsertTextError(err, value);
+        }
+        return finishWithContainment(true);
+      }
+      case "press": {
+        const key = typeof args[0] === "string" ? args[0] : "";
+        if (!key) throw new Error("page.press(key) requires a key name");
+        await this.cdpPool.press(
+          handle.conn,
+          handle.sessionId,
+          assertNonFlagArg("press key", key),
+          cdpOpts,
+        );
+        return finishWithContainment("OK");
+      }
+      case "select": {
+        const target = String(args[0] ?? "");
+        const value = args[1] === undefined || args[1] === null ? undefined : String(args[1]);
+        const opts =
+          args[2] && typeof args[2] === "object" ? (args[2] as { by?: unknown }) : undefined;
+        if (!target || value === undefined) {
+          throw new Error("page.select(target, value, opts?) requires target and value");
+        }
+        await this.cdpPool.select(
+          handle.conn,
+          handle.sessionId,
+          assertNonFlagArg("select target", target),
+          value,
+          opts?.by === "label" ? "label" : "value",
+          cdpOpts,
+        );
+        return finishWithContainment("OK");
+      }
+      case "scroll": {
+        const opts = args[0] as {
+          direction?: unknown;
+          amount?: unknown;
+          selector?: unknown;
+          target?: unknown;
+        };
+        const dir =
+          opts.direction === "up" ||
+          opts.direction === "down" ||
+          opts.direction === "left" ||
+          opts.direction === "right"
+            ? opts.direction
+            : undefined;
+        if (dir) {
+          const rawAmt = typeof opts.amount === "number" && Number.isFinite(opts.amount) ? opts.amount : 500;
+          const amount = Math.max(1, Math.min(20_000, Math.trunc(rawAmt)));
+          const sel =
+            typeof opts.selector === "string"
+              ? opts.selector
+              : typeof opts.target === "string"
+                ? opts.target
+                : undefined;
+          await this.cdpPool.scroll(
+            handle.conn,
+            handle.sessionId,
+            {
+              direction: dir,
+              amount,
+              ...(sel ? { selector: assertNonFlagArg("scroll selector", sel) } : {}),
+            },
+            cdpOpts,
+          );
+        } else {
+          const target =
+            typeof opts.target === "string"
+              ? opts.target
+              : typeof opts.selector === "string"
+                ? opts.selector
+                : "";
+          await this.cdpPool.scroll(
+            handle.conn,
+            handle.sessionId,
+            { target: assertNonFlagArg("scroll target", target) },
+            cdpOpts,
+          );
+        }
+        return finishWithContainment("OK");
       }
       case "dialog": {
         const dialogAction =
           args[0] === "accept" || args[0] === "dismiss" || args[0] === "status"
             ? args[0]
             : "status";
-        if (dialogAction === "status") {
-          const { stdout } = await this.runForLease(lease, ["dialog", "status", "--json"], runOpts);
-          const parsed = tryParseJson(stdout);
-          if (parsed && typeof parsed === "object") {
-            const obj = parsed as {
-              open?: unknown;
-              hasDialog?: unknown;
-              data?: { open?: unknown; hasDialog?: unknown };
-            };
-            const flag = obj.data?.open ?? obj.data?.hasDialog ?? obj.open ?? obj.hasDialog;
-            if (typeof flag === "boolean") {
-              ctx.onDialogOpen(flag);
-            }
-          }
-          return redactBrowserText(stdout);
-        }
-        const cliArgs = ["dialog", dialogAction];
-        if (dialogAction === "accept" && args[1] !== undefined && args[1] !== null) {
-          cliArgs.push(assertNonFlagArg("dialog prompt value", String(args[1])));
-        }
-        return runInteractiveWithContainment(cliArgs);
-      }
-      case "snapshot": {
-        const opts =
-          args[0] && typeof args[0] === "object"
-            ? (args[0] as { delta?: unknown; selector?: unknown })
-            : undefined;
-        const cliArgs = ["snapshot", "-i"];
-        if (opts?.delta === true) cliArgs.push("--delta");
-        if (typeof opts?.selector === "string" && opts.selector.trim()) {
-          cliArgs.push("-s", assertNonFlagArg("snapshot selector", opts.selector));
-        }
-        const { stdout } = await this.runForLease(lease, cliArgs, runOpts);
-        if (lease.allowedDomains.length > 0) {
-          const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
-          ctx.onContainment(info);
-        }
-        return redactBrowserText(stdout);
-      }
-      case "text": {
-        const target = typeof args[0] === "string" ? args[0] : "";
-        if (!target) throw new Error("page.text(target) requires target selector/ref");
-        const { stdout } = await this.runForLease(
-          lease,
-          ["get", "text", assertNonFlagArg("get_text target", target)],
-          runOpts,
+        const res = await this.cdpPool.dialog(
+          handle.conn,
+          handle.sessionId,
+          dialogAction,
+          dialogAction === "accept" && args[1] !== undefined && args[1] !== null
+            ? assertNonFlagArg("dialog prompt value", String(args[1]))
+            : undefined,
+          cdpOpts,
         );
-        if (lease.allowedDomains.length > 0) {
-          const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
-          ctx.onContainment(info);
+        if (dialogAction === "status") {
+          ctx.onDialogOpen(res.open);
+          return {
+            handled: true,
+            value: redactBrowserText(JSON.stringify({ open: res.open, dialog: res.dialog ?? null })),
+          };
         }
-        return redactBrowserText(stdout);
+        return finishWithContainment("OK");
       }
-      case "extract": {
-        const rawSpec = args[0];
-        const spec = BrowserExtractSpecSchema.parse(rawSpec);
-        const rows = await this.executeExtractOnLease(lease, spec, runOpts);
-        if (lease.allowedDomains.length > 0) {
-          const info = await this.enforcePostActionDomainContainment(lease, null, runOpts);
-          ctx.onContainment(info);
-        }
-        return rows;
-      }
-      case "sleep":
-        return undefined;
+      default:
+        return { handled: false };
     }
   }
 
@@ -4368,19 +5720,21 @@ export class BrowserBridge {
     const isReadOnlyProbe = args[0] === "get" && args[1] === "cdp-url";
     if (isClose) {
       this.activeTabBySession.delete(sessionName);
+      this.sessionCdpUrls.delete(sessionName);
+      this.cdpPool.closeSession(sessionName, "profile_cli_close");
       this.touchedProfiles.delete(profileKey);
     } else if (!isReadOnlyProbe) {
       this.touchedProfiles.add(profileKey);
     }
+    const fullArgs = ["--session", sessionName, "--profile", profileDir, ...args];
+    this.onCliSpawn?.(fullArgs);
     try {
-      return await this.executor.run(
-        ["--session", sessionName, "--profile", profileDir, ...args],
-        env,
-        runOpts,
-      );
+      return await this.executor.run(fullArgs, env, runOpts);
     } catch (err) {
       if (isSessionResetError(err)) {
         this.activeTabBySession.delete(sessionName);
+        this.sessionCdpUrls.delete(sessionName);
+        this.cdpPool.closeSession(sessionName, "session_reset");
       }
       throw err;
     }
@@ -4394,16 +5748,22 @@ export class BrowserBridge {
   ): Promise<{ stdout: string; stderr: string }> {
     if (args[0] === "close") {
       this.activeTabBySession.delete(sessionName);
+      this.sessionCdpUrls.delete(sessionName);
+      this.cdpPool.closeSession(sessionName, "ephemeral_cli_close");
     }
     const prefix = ["--session", sessionName];
     if (allowedDomains.length > 0) {
       prefix.push("--allowed-domains", allowedDomains.join(","));
     }
+    const fullArgs = [...prefix, ...args];
+    this.onCliSpawn?.(fullArgs);
     try {
-      return await this.executor.run([...prefix, ...args], undefined, runOpts);
+      return await this.executor.run(fullArgs, undefined, runOpts);
     } catch (err) {
       if (isSessionResetError(err)) {
         this.activeTabBySession.delete(sessionName);
+        this.sessionCdpUrls.delete(sessionName);
+        this.cdpPool.closeSession(sessionName, "session_reset");
       }
       throw err;
     }
@@ -4422,21 +5782,14 @@ export class BrowserBridge {
   }
 
   private async withProfileLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.profileLocks.get(lockKey) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    const tail = prev.then(() => next);
-    this.profileLocks.set(lockKey, tail);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.profileLocks.get(lockKey) === tail) {
-        this.profileLocks.delete(lockKey);
-      }
-    }
+    return this.profileGate.runExclusive(lockKey, fn);
+  }
+
+  private async withSharedProfileRead<T>(
+    lockKey: string,
+    leaseId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return this.profileGate.runShared(lockKey, leaseId, fn);
   }
 }
