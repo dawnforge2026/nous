@@ -33,6 +33,8 @@ struct FleetView: View {
     @State private var runningCronJobId: String? = nil
     @State private var cronFeedbackMessage: String? = nil
     @State private var cronFeedbackTask: Task<Void, Never>? = nil
+    @State private var showObservatorySheet = false
+    @State private var showMemoryCardsSheet = false
     @State private var quotaGlance = FleetQuotaGlanceSnapshot()
     @State private var isRefreshingQuota = false
 
@@ -57,6 +59,22 @@ struct FleetView: View {
 
     var body: some View {
         List {
+            // 0. Observatory & Knowledge Quick Access
+            Section {
+                FleetObservatorySummaryCard(store: store) {
+                    showObservatorySheet = true
+                }
+                .listRowBackground(NousTheme.cardBackground)
+
+                FleetMemoryCardsRow(store: store) {
+                    showMemoryCardsSheet = true
+                }
+                .listRowBackground(NousTheme.cardBackground)
+            } header: {
+                Text(L10n.t("AgentOps & Knowledge", "运维观测与知识库"))
+                    .font(.caption.weight(.semibold))
+            }
+
             // 1. Bots Section
             Section {
                 if store.snapshot.bots.isEmpty {
@@ -334,6 +352,31 @@ struct FleetView: View {
         }
         .sheet(item: $inspectedNode) { node in
             NodeDetailSheet(store: store, node: node)
+        }
+        .sheet(isPresented: $showObservatorySheet) {
+            ObservatoryAnomaliesSheetView(
+                store: store,
+                onJumpToSession: { sid in
+                    if let onSelectSession {
+                        onSelectSession(sid)
+                    } else {
+                        store.selectedTab = .sessions
+                        store.selectedSessionId = sid
+                        Task { await store.openSession(sid) }
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showMemoryCardsSheet) {
+            MemoryCardsSheetView(store: store)
+        }
+        .task {
+            if !store.isShowcaseMode {
+                async let obsTask: ObservatoryOverview? = store.fetchObservatoryOverview(range: store.observatoryRange)
+                async let anomTask: [AgentAnomalyRecord] = store.fetchAnomalies(status: "open")
+                async let memTask: [MemoryCardSummary] = store.fetchMemoryCards()
+                _ = await (obsTask, anomTask, memTask)
+            }
         }
         .alert(
             L10n.t("Delete Scheduled Task?", "删除定时任务？"),

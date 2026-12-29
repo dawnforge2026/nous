@@ -805,4 +805,202 @@ final class NousAppUITests: XCTestCase {
             "Revoking an L2 approval grant should remove it from the active list"
         )
     }
+
+    // MARK: - 14. Observatory & Anomaly Triage Sheet (Range, Scan, Filters, Triage, Jump to Session)
+
+    func testObservatoryAndAnomalyTriageFlow() {
+        let app = launchShowcase(route: "fleet", theme: "light", locale: "en")
+
+        let observatoryCard = app.buttons["fleet-observatory-card"]
+        XCTAssertTrue(ensureExists(observatoryCard, timeout: 8), "Observatory & Anomalies card should appear in FleetView")
+        observatoryCard.tap()
+
+        let sheet = app.descendants(matching: .any)["observatory-anomalies-sheet"]
+        XCTAssertTrue(ensureExists(sheet, timeout: 5), "ObservatoryAnomaliesSheetView should present")
+
+        let costKpi = app.descendants(matching: .any)["observatory-kpi-cost"]
+        XCTAssertTrue(ensureExists(costKpi, timeout: 4), "Est. Cost KPI card should render")
+        XCTAssertTrue(costKpi.label.contains("$1.48"), "24h cost KPI should show $1.48, got: \(costKpi.label)")
+
+        // Switch range from 24h to 7d and confirm KPI updates
+        let rangePicker = app.segmentedControls["observatory-range-picker"]
+        XCTAssertTrue(rangePicker.exists, "24h / 7d range switcher should exist")
+        rangePicker.buttons["7d"].tap()
+        XCTAssertTrue(costKpi.label.contains("$9.82"), "7d cost KPI should update to $9.82, got: \(costKpi.label)")
+
+        // Tap Scan Now and confirm scan banner appears
+        let scanButton = app.buttons["observatory-scan-button"]
+        XCTAssertTrue(scanButton.exists, "Scan Now button should appear")
+        scanButton.tap()
+        let scanBanner = app.descendants(matching: .any)["observatory-scan-banner"]
+        XCTAssertTrue(ensureExists(scanBanner, timeout: 4), "Scan result banner should appear after Scan Now")
+
+        // Filter to Critical and acknowledge warning anomaly after resetting severity filter
+        let criticalFilter = app.buttons["observatory-severity-filter-critical"]
+        XCTAssertTrue(criticalFilter.exists, "Critical severity filter should appear")
+        criticalFilter.tap()
+        let criticalCard = app.descendants(matching: .any)["observatory-anomaly-card-anom_tool_loop_01"]
+        XCTAssertTrue(ensureExists(criticalCard, timeout: 4), "Critical anomaly card should be visible")
+        XCTAssertFalse(app.descendants(matching: .any)["observatory-anomaly-card-anom_cache_drop_02"].exists, "Warning anomaly should be filtered out under Critical filter")
+
+        let allSeverityFilter = app.buttons["observatory-severity-filter-all"]
+        allSeverityFilter.tap()
+        let warningCard = app.descendants(matching: .any)["observatory-anomaly-card-anom_cache_drop_02"]
+        for _ in 0..<2 where !warningCard.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(warningCard, timeout: 4), "Warning anomaly should reappear under All severity")
+
+        // 1-tap Acknowledge on warning anomaly (moves out of Open filter)
+        let ackWarningBtn = app.buttons["observatory-ack-anom_cache_drop_02"]
+        XCTAssertTrue(ensureExists(ackWarningBtn, timeout: 3), "Ack button should appear on open anomaly")
+        ackWarningBtn.tap()
+        XCTAssertTrue(warningCard.waitForNonExistence(timeout: 3), "Acknowledged anomaly should leave Open filter")
+
+        // Verify it appears under Acknowledged filter and can be Resolved
+        let ackFilter = app.buttons["observatory-status-filter-acknowledged"]
+        ackFilter.tap()
+        XCTAssertTrue(ensureExists(warningCard, timeout: 4), "Acknowledged anomaly should appear under Ack filter")
+        let resolveWarningBtn = app.buttons["observatory-resolve-anom_cache_drop_02"]
+        XCTAssertTrue(ensureExists(resolveWarningBtn, timeout: 3), "Resolve button should appear on acknowledged anomaly")
+        resolveWarningBtn.tap()
+        XCTAssertTrue(warningCard.waitForNonExistence(timeout: 3), "Resolved anomaly should leave Ack filter")
+
+        // Return to Open filter and Jump to Session from critical anomaly
+        app.buttons["observatory-status-filter-open"].tap()
+        let jumpBtn = app.buttons["observatory-jump-session-anom_tool_loop_01"]
+        XCTAssertTrue(ensureExists(jumpBtn, timeout: 4), "Jump to Session button should appear on critical anomaly")
+        jumpBtn.tap()
+
+        let composerInput = app.descendants(matching: .any)["conversation-composer-input"]
+        XCTAssertTrue(ensureExists(composerInput, timeout: 6), "Jump to Session should navigate into the linked conversation")
+    }
+
+    // MARK: - 15. Prompt Templates Picker with {{variable}} Fill-In & Composer Insertion
+
+    func testPromptTemplatePickerVariableFillInAndComposerInsert() {
+        let app = launchShowcase(route: "conversation", theme: "light", locale: "en")
+
+        let templatesButton = app.buttons["conversation-templates-button"]
+        XCTAssertTrue(ensureExists(templatesButton, timeout: 8), "Prompt templates trigger button should appear in composer toolbar")
+        templatesButton.tap()
+
+        let sheet = app.descendants(matching: .any)["prompt-templates-sheet"]
+        XCTAssertTrue(ensureExists(sheet, timeout: 5), "PromptTemplatePickerSheetView should present")
+
+        // Filter by Review category
+        let reviewCategory = app.buttons["prompt-templates-category-review"]
+        XCTAssertTrue(ensureExists(reviewCategory, timeout: 4), "Review category pill should exist")
+        reviewCategory.tap()
+
+        let reviewRow = app.buttons["prompt-template-row-code-review"]
+        XCTAssertTrue(ensureExists(reviewRow, timeout: 4), "Structured Code Review template should appear under Review category")
+        XCTAssertFalse(app.buttons["prompt-template-row-incident-triage"].exists, "Ops template should be filtered out under Review")
+
+        reviewRow.tap()
+
+        // Verify {{variable}} form & live preview update
+        let focusField = app.textFields["prompt-template-var-focus"]
+        XCTAssertTrue(ensureExists(focusField, timeout: 4), "Variable fill-in field for {{focus}} should appear")
+        focusField.tap()
+        focusField.typeText(" & Dark Mode")
+
+        let preview = app.staticTexts["prompt-template-preview"]
+        XCTAssertTrue(ensureExists(preview, timeout: 4), "Live rendered preview should appear")
+        XCTAssertTrue(preview.label.contains("feat/ios-ops"), "Preview should include default branch value, got: \(preview.label)")
+        XCTAssertTrue(preview.label.contains("Dark Mode"), "Preview should live-update with typed variable value, got: \(preview.label)")
+
+        let insertButton = app.buttons["prompt-template-insert-button"]
+        XCTAssertTrue(insertButton.isEnabled, "Insert button should be enabled when required variables are populated")
+        insertButton.tap()
+
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 4), "Template sheet should dismiss on Insert")
+
+        // Confirm rendered prompt is inserted into composer draft without sending
+        let composer = app.descendants(matching: .any)["conversation-composer-input"]
+        XCTAssertTrue(ensureExists(composer, timeout: 4), "Composer input should remain visible")
+        let draftValue = (composer.value as? String) ?? ""
+        XCTAssertTrue(draftValue.contains("Review branch feat/ios-ops"), "Inserted prompt should populate composer draft, got: \(draftValue)")
+        XCTAssertTrue(draftValue.contains("Dark Mode"), "Inserted prompt should preserve filled variable text, got: \(draftValue)")
+    }
+
+    // MARK: - 16. L4 Memory Cards Browser, Markdown Detail, Quick Capture & Confirmed Delete
+
+    func testMemoryCardsBrowserCaptureAndConfirmedDelete() {
+        let app = launchShowcase(route: "fleet", theme: "dark", locale: "en")
+
+        let memoryRow = app.buttons["fleet-memory-cards-row"]
+        XCTAssertTrue(ensureExists(memoryRow, timeout: 8), "L4 Memory Cards entry row should appear in FleetView")
+        memoryRow.tap()
+
+        let sheet = app.descendants(matching: .any)["memory-cards-sheet"]
+        XCTAssertTrue(ensureExists(sheet, timeout: 5), "MemoryCardsSheetView should present")
+
+        // Filter by Bot scope
+        let botScope = app.buttons["memory-scope-bot"]
+        XCTAssertTrue(ensureExists(botScope, timeout: 4), "Bot scope filter pill should exist")
+        botScope.tap()
+
+        let botCardRow = app.buttons["memory-card-row-ios.transport-pipeline"]
+        XCTAssertTrue(ensureExists(botCardRow, timeout: 4), "Bot-scoped memory card should appear under Bot filter")
+        XCTAssertFalse(app.buttons["memory-card-row-code.style-conventions"].exists, "Global card should be hidden under Bot filter")
+
+        // Reset to All and search by keyword
+        app.buttons["memory-scope-all"].tap()
+        let searchField = app.textFields["memory-cards-search-field"]
+        XCTAssertTrue(ensureExists(searchField, timeout: 3), "Keyword search field should exist")
+        searchField.tap()
+        searchField.typeText("headless")
+
+        let projectCardRow = app.buttons["memory-card-row-sim.headless-verify"]
+        XCTAssertTrue(ensureExists(projectCardRow, timeout: 4), "Keyword search should match project card sim.headless-verify")
+
+        // Open card detail & verify Markdown viewer + confirmed Delete
+        projectCardRow.tap()
+        let detailView = app.descendants(matching: .any)["memory-card-detail-view"]
+        XCTAssertTrue(ensureExists(detailView, timeout: 4), "Memory card detail view should push")
+
+        let deleteButton = app.buttons["memory-card-delete-button"]
+        XCTAssertTrue(ensureExists(deleteButton, timeout: 4), "Delete button should appear in detail toolbar")
+        deleteButton.tap()
+
+        let confirmDelete = app.alerts.firstMatch.buttons["Delete"].firstMatch
+        XCTAssertTrue(ensureExists(confirmDelete, timeout: 4), "Destructive delete must be gated behind SwiftUI confirmation alert")
+        confirmDelete.tap()
+
+        // Clear search & verify deleted card is gone
+        XCTAssertTrue(ensureExists(searchField, timeout: 4), "Should return to memory cards list after deletion")
+        app.buttons["Clear search"].tap()
+        XCTAssertFalse(app.buttons["memory-card-row-sim.headless-verify"].exists, "Deleted card should no longer appear in list")
+
+        // Create a new card via + button with validation
+        let addButton = app.buttons["memory-cards-add-button"]
+        XCTAssertTrue(addButton.exists, "Add Memory Card + button should appear")
+        addButton.tap()
+
+        let editorSheet = app.descendants(matching: .any)["memory-card-editor-sheet"]
+        XCTAssertTrue(ensureExists(editorSheet, timeout: 4), "New Memory Card editor sheet should present")
+
+        let saveButton = app.buttons["memory-editor-save-button"]
+        XCTAssertFalse(saveButton.isEnabled, "Save button must remain disabled when key & summary are empty")
+
+        let keyField = app.textFields["memory-editor-key-field"]
+        keyField.tap()
+        keyField.typeText("qa.dark-mode")
+
+        let summaryField = app.textFields["memory-editor-summary-field"]
+        summaryField.tap()
+        summaryField.typeText("Verify Dark Mode card contrast")
+
+        let contentField = app.textViews["memory-editor-content-field"]
+        contentField.tap()
+        contentField.typeText("Check all sheets in Light and Dark mode.")
+
+        XCTAssertTrue(saveButton.isEnabled, "Save button should enable once key, summary & content are valid")
+        saveButton.tap()
+
+        XCTAssertTrue(editorSheet.waitForNonExistence(timeout: 4), "Editor sheet should dismiss after saving")
+        let createdRow = app.buttons["memory-card-row-qa.dark-mode"]
+        XCTAssertTrue(ensureExists(createdRow, timeout: 4), "Newly created memory card should appear in list")
+    }
 }
