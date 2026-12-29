@@ -134,7 +134,7 @@ nous bots delete <botId> --json
 nous session list --active --json
 nous session get --session <sessionId> --json
 nous session rollover-chain <sessionId> --json
-nous session export --session <sessionId> [--format markdown|jsonl|trace_bundle] [--chain|--no-chain] [--out <file>]
+nous session export <sessionId> [--format markdown|jsonl|trace_bundle|html_report] [--chain|--no-chain] [--out <file>] --json
 nous session events --session <sessionId> [--tail 300] [--before-seq <n>] --json
 nous session update --session <sessionId> --title "Release readiness review" --pin --json
 nous session update --session <sessionId> --workstream <workstreamId|clear> [--include-subtree] --stage review --context-mode minimal --json

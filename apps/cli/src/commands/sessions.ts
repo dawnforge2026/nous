@@ -876,9 +876,11 @@ export function registerSessionCommands(ctx: CliContext): void {
     });
   sessCmd
     .command("export [sessionId]")
-    .description("Export a secret-redacted session transcript (Markdown, JSONL, or Trace JSON bundle)")
+    .description(
+      "Export a secret-redacted session transcript (Markdown, JSONL, Trace JSON bundle, or interactive HTML replay)",
+    )
     .option("--session <sessionId>", "Session ID to export (alternative to positional <sessionId>)")
-    .option("--format <format>", "Export format: markdown|jsonl|trace_bundle", "markdown")
+    .option("--format <format>", "Export format: markdown|jsonl|trace_bundle|html_report", "markdown")
     .option("--chain", "Include the full ordered rollover chain (default true)", true)
     .option("--no-chain", "Export only the single specified session without rollover chain")
     .option("--out <file>", "Write exported output to a local file instead of stdout")

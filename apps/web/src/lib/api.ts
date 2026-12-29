@@ -5815,7 +5815,7 @@ export async function deleteCostBudget(
   );
 }
 
-export type SessionExportFormat = "markdown" | "jsonl" | "trace_bundle";
+export type SessionExportFormat = "markdown" | "jsonl" | "trace_bundle" | "html_report";
 
 export function buildSessionExportUrl(
   hubUrl: string,
@@ -5847,7 +5847,14 @@ export async function exportSessionToDownload(
     throw new Error(errText || `导出会话失败 (HTTP ${res.status})`);
   }
   const blob = await res.blob();
-  const ext = format === "jsonl" ? "jsonl" : format === "trace_bundle" ? "json" : "md";
+  const ext =
+    format === "jsonl"
+      ? "jsonl"
+      : format === "trace_bundle"
+        ? "json"
+        : format === "html_report"
+          ? "html"
+          : "md";
   const disp = res.headers.get("content-disposition") ?? "";
   const match = /filename="([^"]+)"/i.exec(disp);
   const filename = match?.[1] ?? `nous-session-${sessionId}.${ext}`;

@@ -28,6 +28,9 @@ export function useRightInspectorPanePrefs(
   const [visitedSidechat, setVisitedSidechat] = useState(
     () => effectiveActiveTab === "sidechat" || Boolean(initialSaved?.visitedSidechat),
   );
+  const [visitedDeliverables, setVisitedDeliverables] = useState(
+    () => effectiveActiveTab === "deliverables" || Boolean(initialSaved?.visitedDeliverables),
+  );
 
   const effectiveActiveTabRef = useRef<InspectorTab>(effectiveActiveTab);
   effectiveActiveTabRef.current = effectiveActiveTab;
@@ -46,12 +49,14 @@ export function useRightInspectorPanePrefs(
     setVisitedDiff(curTab === "diff" || Boolean(saved?.visitedDiff));
     setVisitedFiles(curTab === "files" || Boolean(saved?.visitedFiles));
     setVisitedSidechat(curTab === "sidechat" || Boolean(saved?.visitedSidechat));
+    setVisitedDeliverables(curTab === "deliverables" || Boolean(saved?.visitedDeliverables));
     setHydratedSessionId(sessionId);
   }, [sessionId, hydratedSessionId]);
 
   useEffect(() => {
     if (effectiveActiveTab === "diff") setVisitedDiff(true);
     if (effectiveActiveTab === "sidechat") setVisitedSidechat(true);
+    if (effectiveActiveTab === "deliverables") setVisitedDeliverables(true);
     if (effectiveActiveTab === "files" || effectiveActiveTab === "web") {
       setLastPreviewSubTab(effectiveActiveTab);
       if (effectiveActiveTab === "files") setVisitedFiles(true);
@@ -65,8 +70,9 @@ export function useRightInspectorPanePrefs(
       visitedDiff,
       visitedFiles,
       visitedSidechat,
+      visitedDeliverables,
     });
-  }, [sessionId, hydratedSessionId, lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat]);
+  }, [sessionId, hydratedSessionId, lastPreviewSubTab, visitedDiff, visitedFiles, visitedSidechat, visitedDeliverables]);
 
   return {
     lastPreviewSubTab,
@@ -74,5 +80,6 @@ export function useRightInspectorPanePrefs(
     visitedDiff,
     visitedFiles,
     visitedSidechat,
+    visitedDeliverables,
   };
 }

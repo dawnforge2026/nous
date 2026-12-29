@@ -1,17 +1,7 @@
 import { memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Clock,
-  FolderOpen,
-  GitCompare,
-  Globe,
-  Info,
-  Maximize2,
-  MessagesSquare,
-  Minimize2,
-  RefreshCw,
-  Sparkles,
-  X,
+  AlertTriangle, Clock, FolderOpen, GitCompare, Globe, Info,
+  Maximize2, MessagesSquare, Minimize2, Package, RefreshCw, Sparkles, X,
 } from "lucide-react";
 import "../styles/views-v2.css";
 import "../styles/split-view-v2.css";
@@ -29,6 +19,7 @@ import {
   type TraceAbortRecoveryInput,
   type TraceAbortRecoveryResult,
 } from "./inspector/helpers.js";
+import { useSessionDeliverables } from "./inspector/deliverables-extractor.js";
 import { InspectorInfoPane } from "./inspector/InspectorInfoPane.js";
 import { InspectorSchedulePane } from "./inspector/InspectorSchedulePane.js";
 import { InspectorWebPreviewPane } from "./inspector/InspectorWebPreviewPane.js";
@@ -36,6 +27,7 @@ import {
   InspectorLazySkeleton,
   InspectorSplitPanePill,
   LazyInspectorCollaborationPanel,
+  LazyInspectorDeliverablesPane,
   LazyInspectorDiffPane,
   LazyInspectorFilesPane,
   LazyInspectorSidechatPane,
@@ -55,7 +47,7 @@ export {
   type TraceAbortRecoveryResult,
 };
 
-type PrimaryInspectorTab = "sidechat" | "diff" | "child" | "preview" | "schedule";
+type PrimaryInspectorTab = "sidechat" | "deliverables" | "diff" | "child" | "preview" | "schedule";
 
 function normalizeInspectorTab(tab: InspectorTab): Exclude<InspectorTab, "terminal"> {
   return tab === "terminal" ? "info" : tab;
@@ -136,8 +128,10 @@ function RightInspectorInner({
     visitedDiff,
     visitedFiles,
     visitedSidechat,
+    visitedDeliverables,
   } = useRightInspectorPanePrefs(currentSessionId, normalizedPropTab, effectiveActiveTab);
   const sidechatMeta = useSidechatTabSummary(currentSessionId);
+  const deliverablesCount = useSessionDeliverables(currentSessionId, hubUrl).length;
 
   const handleSelectTab = useCallback(
     (nextTab: InspectorTab) => {
@@ -240,15 +234,11 @@ function RightInspectorInner({
       : 0;
 
   const primaryTabs: Array<{
-    id: PrimaryInspectorTab;
-    label: string;
-    icon: typeof GitCompare;
-    active: boolean;
-    badgeCount?: number;
-    hasDot?: boolean;
-    onClick: () => void;
+    id: PrimaryInspectorTab; label: string; icon: typeof GitCompare;
+    active: boolean; badgeCount?: number; hasDot?: boolean; onClick: () => void;
   }> = [
     { id: "sidechat", label: "旁聊", icon: MessagesSquare, active: effectiveActiveTab === "sidechat", badgeCount: sidechatMeta.openCount > 0 ? sidechatMeta.openCount : undefined, hasDot: sidechatMeta.streamingCount > 0, onClick: () => handleSelectTab("sidechat") },
+    { id: "deliverables", label: "产物", icon: Package, active: effectiveActiveTab === "deliverables", badgeCount: deliverablesCount > 0 ? deliverablesCount : undefined, onClick: () => handleSelectTab("deliverables") },
     { id: "diff", label: "变更", icon: GitCompare, active: effectiveActiveTab === "diff", onClick: () => handleSelectTab("diff") },
     { id: "child", label: "协作", icon: Sparkles, active: effectiveActiveTab === "child", badgeCount: compactCollabCount > 0 ? compactCollabCount : undefined, onClick: () => handleSelectTab("child") },
     { id: "preview", label: "预览", icon: effectiveActiveTab === "web" ? Globe : FolderOpen, active: isPreviewActive, onClick: () => handleSelectTab(lastPreviewSubTab) },
@@ -337,6 +327,15 @@ function RightInspectorInner({
               active={activeTab === "sidechat"} hubUrl={hubUrl} theme={theme} session={session}
               bot={bot} node={resolvedNode} bots={_bots} linkContext={inspectorLinkContext}
               onOpenFile={handleOpenFileFromMarkdown} onOpenWebPreview={handleOpenWebPreview} onRefresh={onRefresh}
+            />
+          </Suspense>
+        )}
+
+        {(visitedDeliverables || activeTab === "deliverables") && (
+          <Suspense fallback={<InspectorLazySkeleton />}>
+            <LazyInspectorDeliverablesPane
+              active={activeTab === "deliverables"} hubUrl={hubUrl} theme={theme} session={session}
+              workstreams={workstreams} onOpenFile={handleOpenFileFromMarkdown} onRefresh={onRefresh}
             />
           </Suspense>
         )}

@@ -9,6 +9,9 @@ import {
   type TokenQuadrant,
 } from "@nous/protocol";
 import type { HubContext } from "../context.js";
+import { renderSessionHtmlReport } from "./session-export-html.js";
+
+export { HTML_REPORT_CSP, escapeHtml, renderMarkdownToSafeHtml, renderSessionHtmlReport } from "./session-export-html.js";
 
 export interface ExportedSessionMetadata {
   sessionId: string;
@@ -56,9 +59,25 @@ function sanitizeFilenameSegment(raw: string): string {
   return cleaned.slice(0, 80) || "session";
 }
 
+const EXTCB_TOKEN_RE = /\bextcb_[A-Za-z0-9_-]{8,}\b/gi;
+
 function redactTextSafe(value: string | null | undefined): string {
   if (!value) return "";
-  return redactContinuitySecrets(redactSecrets(value));
+  return redactContinuitySecrets(redactSecrets(value)).replace(EXTCB_TOKEN_RE, "[REDACTED_SECRET]");
+}
+
+function redactPayloadDeep(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === "string") return redactTextSafe(value);
+  if (Array.isArray(value)) return value.map((item) => redactPayloadDeep(item, depth + 1));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactPayloadDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
 }
 
 function formatUsdLabel(usd: number | null): string {
@@ -67,7 +86,7 @@ function formatUsdLabel(usd: number | null): string {
 }
 
 /**
- * Generates a secret-redacted session export (`markdown`, `jsonl`, or `trace_bundle`)
+ * Generates a secret-redacted session export (`markdown`, `jsonl`, `trace_bundle`, or `html_report`)
  * for either a single session or its full ordered rollover generation chain.
  */
 export function buildSessionExport(
@@ -188,7 +207,7 @@ export function buildSessionExport(
 
     const rawEvents = ctx.orchestrator.listSessionEvents(s.id, { limit: 50_000 });
     for (const ev of rawEvents) {
-      const redactedPayload = redactUnknownPayload(ev.payload);
+      const redactedPayload = redactPayloadDeep(redactUnknownPayload(ev.payload));
       const rawDuration =
         redactedPayload &&
         typeof redactedPayload === "object" &&
@@ -253,6 +272,27 @@ export function buildSessionExport(
       contentType: "application/x-ndjson; charset=utf-8",
       filename: `nous-session-${safeId}.jsonl`,
       body: lines.length > 0 ? `${lines.join("\n")}\n` : "",
+    };
+  }
+
+  if (format === "html_report") {
+    const primaryMeta = sessionsMeta[sessionsMeta.length - 1] ?? sessionsMeta[0]!;
+    const slugSource = primaryMeta.title
+      ? sanitizeFilenameSegment(primaryMeta.title)
+      : safeId;
+    const htmlSlug = slugSource && slugSource !== "session" ? slugSource : safeId;
+    return {
+      format,
+      contentType: "text/html; charset=utf-8",
+      filename: `${htmlSlug}-replay.html`,
+      body: renderSessionHtmlReport({
+        sessions: sessionsMeta,
+        events: allEvents,
+        tokenSummary,
+        estimatedCostUsd,
+        exportedAt,
+        redactText: redactTextSafe,
+      }),
     };
   }
 
