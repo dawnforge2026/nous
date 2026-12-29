@@ -74,8 +74,25 @@ async function verifyWorkflowsYamlAndStructure() {
     "ci.yml push to main must default to fast Linux-only gate",
   );
 
-  // Bounded concurrency across all 3 verify jobs, and no redundant typecheck on macOS/Windows
-  for (const jobId of ["verify-ubuntu", "verify-macos", "verify-windows"]) {
+  // Bounded concurrency across Ubuntu shards and cross-OS verify jobs, with pnpm typecheck once on Linux
+  for (const jobId of ["verify-ubuntu-packages", "verify-ubuntu-apps"]) {
+    const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
+    const testStep = steps.find(
+      (s) =>
+        typeof s.run === "string" &&
+        s.run.includes("pnpm -r ") &&
+        s.run.includes("--workspace-concurrency=2 --if-present test --maxWorkers=2"),
+    );
+    assert(testStep, `ci.yml job '${jobId}' must have a bounded 2-way shard test step`);
+    const hasTypecheck = steps.some((s) => typeof s.run === "string" && s.run.includes("pnpm typecheck"));
+    if (jobId === "verify-ubuntu-packages") {
+      assert(hasTypecheck, "ci.yml verify-ubuntu-packages must run pnpm typecheck");
+    } else {
+      assert(!hasTypecheck, `ci.yml ${jobId} must not run redundant pnpm typecheck`);
+    }
+  }
+
+  for (const jobId of ["verify-macos", "verify-windows"]) {
     const steps = ciDoc.jobs?.[jobId]?.steps ?? [];
     const testStep = steps.find((s) => typeof s.run === "string" && s.run.includes("test"));
     assert(testStep, `ci.yml job '${jobId}' must have a test step`);
@@ -84,17 +101,19 @@ async function verifyWorkflowsYamlAndStructure() {
       `ci.yml job '${jobId}' must bound workspace concurrency & vitest workers`,
     );
     const hasTypecheck = steps.some((s) => typeof s.run === "string" && s.run.includes("pnpm typecheck"));
-    if (jobId === "verify-ubuntu") {
-      assert(hasTypecheck, "ci.yml verify-ubuntu must run pnpm typecheck");
-    } else {
-      assert(!hasTypecheck, `ci.yml ${jobId} must not run redundant pnpm typecheck`);
-    }
+    assert(!hasTypecheck, `ci.yml ${jobId} must not run redundant pnpm typecheck`);
   }
 
   // ci-gate validation
   const ciGateJob = ciDoc.jobs?.["ci-gate"];
   assert(ciGateJob, "ci.yml must define ci-gate job");
   assertEqual(ciGateJob.if, "always()", "ci-gate must run with if: always()");
+  assert(
+    Array.isArray(ciGateJob.needs) &&
+      ciGateJob.needs.includes("verify-ubuntu-packages") &&
+      ciGateJob.needs.includes("verify-ubuntu-apps"),
+    "ci-gate must depend on both verify-ubuntu-packages and verify-ubuntu-apps",
+  );
   const ciGateRun = ciGateJob.steps?.[0]?.run ?? "";
   assert(ciGateRun.includes('MACOS_RESULT}" != "skipped"'), "ci-gate must allow skipped verify-macos when not requested");
   assert(ciGateRun.includes('WINDOWS_RESULT}" != "skipped"'), "ci-gate must allow skipped verify-windows when not requested");

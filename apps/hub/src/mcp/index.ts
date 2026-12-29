@@ -12,22 +12,55 @@ import { registerRecipeMcpTools } from "./recipes.js";
 import { registerWorkstreamMcpTools } from "./workstream.js";
 import { registerWorktreeMcpTools } from "./worktree.js";
 
+export type HubMcpRegistrar = (ctx: HubContext) => void;
+
+export interface HubMcpRegistrarEntry {
+  readonly id: string;
+  readonly group: string;
+  readonly register: HubMcpRegistrar;
+}
+
 /**
- * Registers all built-in credential-isolated Hub MCP tools in fixed canonical order.
+ * Declarative canonical registry of built-in credential-isolated Hub MCP tool registrars.
+ * Order is intentionally pinned to preserve deterministic KV-cache MCP tool ordering.
  * (`ControlledToolGateway.listToolsForSession` additionally enforces frozen `toolGroups`
  * and deterministic ASCII sorting.)
  */
+export const MCP_REGISTRARS: readonly HubMcpRegistrarEntry[] = [
+  // Core knowledge & bounded memory
+  { id: "knowledge-core", group: "core", register: registerKnowledgeCoreMcpTools },
+  { id: "memory", group: "core", register: registerMemoryMcpTools },
+
+  // Delegation, multi-lane races & workflow recipes
+  { id: "delegation", group: "delegation", register: registerDelegationMcpTools },
+  { id: "race", group: "delegation", register: registerRaceMcpTools },
+  { id: "recipes", group: "delegation", register: registerRecipeMcpTools },
+
+  // Workstreams & git worktrees
+  { id: "workstream", group: "workstream", register: registerWorkstreamMcpTools },
+  { id: "worktree", group: "git", register: registerWorktreeMcpTools },
+
+  // Channels, scheduling & decisions
+  {
+    id: "channel-schedule-decision",
+    group: "channel-schedule-decision",
+    register: registerChannelScheduleDecisionMcpTools,
+  },
+
+  // CUA (browser, desktop, mobile)
+  { id: "browser-cua", group: "browser", register: registerBrowserCuaMcpTools },
+  { id: "desktop-cua", group: "computer", register: registerDesktopCuaMcpTools },
+  { id: "mobile-cua", group: "mobile", register: registerMobileCuaMcpTools },
+
+  // Lifecycle opt-in
+  { id: "lifecycle", group: "lifecycle", register: registerLifecycleMcpTools },
+];
+
+/**
+ * Registers all built-in credential-isolated Hub MCP tools in fixed canonical order.
+ */
 export function registerAllBuiltinMcpTools(ctx: HubContext): void {
-  registerKnowledgeCoreMcpTools(ctx); // core (5)
-  registerMemoryMcpTools(ctx); // core (4)
-  registerDelegationMcpTools(ctx); // delegation (6)
-  registerRaceMcpTools(ctx); // delegation / multi-lane race (4)
-  registerRecipeMcpTools(ctx); // delegation / workflow recipes v2 (4)
-  registerWorkstreamMcpTools(ctx); // workstream (8)
-  registerWorktreeMcpTools(ctx); // git (3)
-  registerChannelScheduleDecisionMcpTools(ctx); // channel (1) + scheduling (3) + decisions (1) = 5
-  registerBrowserCuaMcpTools(ctx); // browser (6)
-  registerDesktopCuaMcpTools(ctx); // computer (14)
-  registerMobileCuaMcpTools(ctx); // mobile (6)
-  registerLifecycleMcpTools(ctx); // lifecycle opt-in (1)
+  for (const entry of MCP_REGISTRARS) {
+    entry.register(ctx);
+  }
 }
