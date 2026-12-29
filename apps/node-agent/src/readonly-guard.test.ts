@@ -531,4 +531,132 @@ describe("Wave A1: Profile readOnlyRoots Write Protection Guard", () => {
       });
     }
   });
+
+  it("allows strictly read-only find -exec / -execdir subcommands under readOnlyRoots while hard-denying mutating, dynamic, unterminated, and wrapper-bypass variants", () => {
+    const base = makeDir("nous-ro-find-exec");
+    const roRepo = join(base, "ro-repo");
+    const scratch = join(base, "scratch");
+    mkdirSync(roRepo, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    const readOnlyRoots = [roRepo];
+
+    const allowedCases: Array<{ cwd: string; command: string }> = [
+      // Core strictly read-only find -exec / -execdir forms
+      { cwd: scratch, command: `find ${roRepo} -name "*path*" -exec head -n 60 {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec cat {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec grep -n "pattern" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec rg -n "pattern" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -maxdepth 2 -exec stat {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -maxdepth 2 -exec stat {} ';'` },
+      { cwd: scratch, command: `find ${roRepo} -maxdepth 2 -exec stat {} ";"` },
+      { cwd: roRepo, command: `find . -type f -exec wc -l {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -execdir head -n 20 {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec /usr/bin/head -n 10 {} +` },
+      // Conditionally read-only sed / awk / sort inside find -exec
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sed -n '1,20p' {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec awk '{print $1}' {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sort -u {} +` },
+      // Safe env assignment wrapper inside find -exec
+      { cwd: scratch, command: `find ${roRepo} -type f -exec env LC_ALL=C grep -n "TODO" {} +` },
+      // Predicate values that look like special tokens must not break clause parsing
+      { cwd: scratch, command: `find ${roRepo} -name "*+*" -exec head -n 60 {} +` },
+      { cwd: scratch, command: `find ${roRepo} -name "-exec" -print` },
+      { cwd: scratch, command: `find ${roRepo} -name "-delete" -print` },
+      // Literal `+` argument inside `-exec ... \;` and `-exec ... {} +`
+      { cwd: scratch, command: `find ${roRepo} -type f -exec grep -F "+" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec echo "+" {} \\;` },
+      // Multiple strictly read-only -exec clauses & compound shell commands
+      { cwd: scratch, command: `find ${roRepo} -name "*.ts" -exec head -n 20 {} + -exec stat {} \\;` },
+      {
+        cwd: scratch,
+        command: `cat ${join(roRepo, "a.js")} 2>/dev/null || find ${roRepo} -name "*.js" -exec head -n 60 {} +`,
+      },
+      // Safe xargs with read-only target & safe env var assignment
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs head -n 60` },
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs env LC_ALL=C grep -n TODO` },
+    ];
+
+    for (const tc of allowedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "auto_l1",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict.action, `expected read-only find -exec allowed: ${tc.command}`).toBe("allow");
+    }
+
+    const blockedCases: Array<{ cwd: string; command: string }> = [
+      // Direct mutating commands in -exec / -execdir
+      { cwd: scratch, command: `find ${roRepo} -type f -exec rm -f {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec mv {} {}.bak \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec cp {} /tmp/x \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec chmod +x {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -execdir rm {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -execdir mv {} {}.bak \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec tee ${join(roRepo, "out.txt")} {} \\;` },
+      // Relative path / cwd / env var targeting readOnlyRoots
+      { cwd: roRepo, command: "find . -type f -exec rm {} +" },
+      { cwd: scratch, command: `cd ${roRepo} && find . -type f -exec chmod 600 {} +` },
+      { cwd: scratch, command: `TARGET=${roRepo}; find "$TARGET" -type f -exec rm {} +` },
+      // Interpreters & shells
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sh -c 'rm -f "$1"' _ {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec bash -c 'cat "$1"' _ {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec python3 -c "print(1)" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec node -e "console.log(1)" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec perl -pe '' {} +` },
+      // Conditionally read-only commands in mutating mode
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sed -i 's/a/b/g' {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sed -e 'w ${join(roRepo, "out")}' {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec awk '{print $1 > "/tmp/x"}' {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec awk 'BEGIN{system("id")}' {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sort -o ${join(roRepo, "s.txt")} {} +` },
+      // Dynamic / placeholder verbs & unknown binaries
+      { cwd: scratch, command: `find ${roRepo} -type f -exec {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec "$CMD" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec $(echo head) {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec ./custom-tool {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec fd -x rm {} +` },
+      // Security hardening on wrappers (sudo / doas / env -S / env --split-string) for BOTH find -exec & xargs
+      { cwd: scratch, command: `find ${roRepo} -type f -exec sudo head -n 10 {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec doas cat {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec env -S "sh -c 'rm -rf ${roRepo}'" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec env --split-string="head" {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs sudo head -n 10` },
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs doas cat` },
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs env -S "sh -c 'rm -rf ${roRepo}'"` },
+      { cwd: scratch, command: `find ${roRepo} -type f | xargs env --split-string="head"` },
+      // Unconditionally blocked find actions
+      { cwd: scratch, command: `find ${roRepo} -type f -delete` },
+      { cwd: scratch, command: `find -L ${roRepo} -type f -delete` },
+      { cwd: scratch, command: `find ${roRepo} -type f -fprint ${join(roRepo, "list.txt")}` },
+      { cwd: scratch, command: `find ${roRepo} -type f -fprint0 ${join(roRepo, "list0.txt")}` },
+      { cwd: scratch, command: `find ${roRepo} -type f -fprintf ${join(roRepo, "fmt.txt")} "%p\\n"` },
+      { cwd: scratch, command: `find ${roRepo} -type f -fls ${join(roRepo, "ls.txt")}` },
+      { cwd: scratch, command: `find ${roRepo} -type f -ok head -n 5 {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -okdir head -n 5 {} \\;` },
+      // Unterminated / empty / mixed dual -exec clauses
+      { cwd: scratch, command: `find ${roRepo} -type f -exec head -n 10 {}` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec head -n 10 {} + -exec rm {} \\;` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec rm {} \\; -exec head -n 10 {} +` },
+      { cwd: scratch, command: `find ${roRepo} -type f -exec echo {} + -execdir chmod +x {} \\;` },
+    ];
+
+    for (const tc of blockedCases) {
+      const verdict = evaluateAcpPermissionRequest({
+        permissionLevel: "L1",
+        policy: "bypass",
+        cwd: tc.cwd,
+        readOnlyRoots,
+        req: { title: "Run shell", kind: "execute", rawInput: { command: tc.command } },
+      });
+      expect(verdict, `expected find -exec/xargs variant blocked: ${tc.command}`).toMatchObject({
+        action: "reject",
+        decision: "reject",
+        reason: "readonly_root_write_denied",
+      });
+    }
+  });
 });

@@ -499,7 +499,7 @@ rl.on("line", async (line) => {
     expect(String(approvalRequests[0]?.summary ?? "")).toContain("global-protected-cfg");
   }, 30_000);
 
-  it("P0-B: performs bounded max-1 same-turn auto-recovery on empty-final policy rejection, aggregates usage, preserves policyRejections, and skips recovery on non-empty/aborted turns", async () => {
+  it("P0-B: performs bounded max-2 same-turn auto-recovery for distinct policy rejections, breaks immediately on duplicates, respects maxPolicyRecoveriesPerTurn & AbortSignal, and aggregates usage", async () => {
     const base = makeDir("nous-policy-recovery");
     const roDir = join(base, "readonly-repo");
     const workDir = join(base, "writable-work");
@@ -566,9 +566,12 @@ rl.on("line", async (line) => {
     promptCountBySession.set(sid, count);
 
     if (text.includes("MODE_RECOVER_OK")) modeBySession.set(sid, "recover_ok");
-    else if (text.includes("MODE_DOUBLE_REJECT")) modeBySession.set(sid, "double_reject");
+    else if (text.includes("MODE_TWO_DISTINCT_RECOVER")) modeBySession.set(sid, "two_distinct_recover");
+    else if (text.includes("MODE_DUPLICATE_REJECT")) modeBySession.set(sid, "duplicate_reject");
+    else if (text.includes("MODE_THREE_DISTINCT_CAP")) modeBySession.set(sid, "three_distinct_cap");
     else if (text.includes("MODE_NONEMPTY")) modeBySession.set(sid, "nonempty");
     else if (text.includes("MODE_ABORT_WAIT")) modeBySession.set(sid, "abort_wait");
+    else if (text.includes("MODE_ABORT_MID_RECOVERY")) modeBySession.set(sid, "abort_mid_recovery");
 
     const mode = modeBySession.get(sid);
 
@@ -587,7 +590,6 @@ rl.on("line", async (line) => {
         });
       }
       if (mode === "abort_wait") {
-        // Wait briefly so session.cancel aborts before returning empty finalText
         await new Promise((r) => setTimeout(r, 250));
       }
       send({
@@ -602,51 +604,145 @@ rl.on("line", async (line) => {
       return;
     }
 
-    // Recovery attempt (#2)
-    if (mode === "recover_ok") {
-      const hasRecoveryTag = text.includes("[SYSTEM_POLICY_RECOVERY]") && text.includes("readonly_root_write_denied");
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: hasRecoveryTag ? "Recovered safely without writing to readonly root (prompts=" + count + ")" : "MISSING_TAG" },
+    // Recovery attempt #1 (prompt count === 2)
+    if (count === 2) {
+      if (mode === "recover_ok") {
+        const hasRecoveryTag = text.includes("[SYSTEM_POLICY_RECOVERY]") && text.includes("readonly_root_write_denied");
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: hasRecoveryTag ? "Recovered safely without writing to readonly root (prompts=" + count + ")" : "MISSING_TAG" },
+            },
           },
-        },
-      });
-      send({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          stopReason: "end_turn",
-          usage: { inputTokens: 150, cachedTokens: 50, outputTokens: 40 },
-          _meta: { costUsd: 0.025 },
-        },
-      });
-      return;
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 150, cachedTokens: 50, outputTokens: 40 },
+            _meta: { costUsd: 0.025 },
+          },
+        });
+        return;
+      }
+
+      if (mode === "two_distinct_recover" || mode === "three_distinct_cap") {
+        await askPermission(sid, {
+          toolCallId: "tc-second-" + sid,
+          title: "Second distinct blocked write",
+          kind: "execute",
+          rawInput: { command: "echo hi2 > " + ${JSON.stringify(join(roDir, "blocked2.txt"))} },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 80, cachedTokens: 10, outputTokens: 5 },
+          },
+        });
+        return;
+      }
+
+      if (mode === "duplicate_reject") {
+        // Retry the EXACT SAME blocked command as attempt 1 (whitespace normalized duplicate)
+        await askPermission(sid, {
+          toolCallId: "tc-dup-" + sid,
+          title: "Write blocked file",
+          kind: "execute",
+          rawInput: { command: "echo hi > " + ${JSON.stringify(join(roDir, "blocked1.txt"))} },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 60, cachedTokens: 5, outputTokens: 4 },
+          },
+        });
+        return;
+      }
+
+      if (mode === "abort_mid_recovery") {
+        // Stall during recovery #1 so session.cancel aborts mid-recovery
+        await new Promise((r) => setTimeout(r, 350));
+        await askPermission(sid, {
+          toolCallId: "tc-mid-abort-" + sid,
+          title: "Second distinct blocked write",
+          kind: "execute",
+          rawInput: { command: "echo hi2 > " + ${JSON.stringify(join(roDir, "blocked2.txt"))} },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "cancelled",
+            usage: { inputTokens: 50, cachedTokens: 0, outputTokens: 0 },
+          },
+        });
+        return;
+      }
     }
 
-    if (mode === "double_reject") {
-      await askPermission(sid, {
-        toolCallId: "tc-second-" + sid,
-        title: "Second blocked write",
-        kind: "execute",
-        rawInput: { command: "echo hi2 > " + ${JSON.stringify(join(roDir, "blocked2.txt"))} },
-      });
-      send({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          stopReason: "end_turn",
-          usage: { inputTokens: 80, cachedTokens: 10, outputTokens: 5 },
-        },
-      });
-      return;
+    // Recovery attempt #2 (prompt count === 3)
+    if (count === 3) {
+      if (mode === "two_distinct_recover") {
+        const hasNewAndPrior =
+          text.includes("[SYSTEM_POLICY_RECOVERY]") &&
+          text.includes("blocked2.txt") &&
+          text.includes("blocked1.txt");
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: hasNewAndPrior
+                  ? "Recovered after 2 distinct rejections (prompts=" + count + ")"
+                  : "MISSING_CONTEXT:" + text.slice(0, 80),
+              },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 120, cachedTokens: 30, outputTokens: 25 },
+          },
+        });
+        return;
+      }
+
+      if (mode === "three_distinct_cap") {
+        await askPermission(sid, {
+          toolCallId: "tc-third-" + sid,
+          title: "Third distinct blocked write",
+          kind: "execute",
+          rawInput: { command: "echo hi3 > " + ${JSON.stringify(join(roDir, "blocked3.txt"))} },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 70, cachedTokens: 15, outputTokens: 8 },
+          },
+        });
+        return;
+      }
     }
 
-    // Any unexpected extra prompt would echo its count
+    // Any unexpected extra prompt would echo its count so tests fail loudly if loop did not break!
     send({
       jsonrpc: "2.0",
       method: "session/update",
@@ -738,7 +834,7 @@ rl.on("line", async (line) => {
         )
         .map((f) => (f.params as { event: Record<string, unknown> }).event);
 
-    // Case 1: Empty-final policy rejection triggers exactly 1 recovery continuation -> single done with recovered text + preserved policyRejections + aggregated usage
+    // Case 1: Single policy rejection triggers 1 recovery -> recovered text + preserved policyRejection + aggregated usage
     await callRpc("session.run_turn", {
       runId: "run-rec-ok",
       sessionId: "sess-rec-ok",
@@ -768,29 +864,97 @@ rl.on("line", async (line) => {
       "readonly_root_write_denied",
     );
 
-    // Case 2: Second rejection during recovery does NOT loop (max 1 recovery!) and preserves both rejections on single empty done
+    // Case 2: Two DISTINCT policy rejections in one turn recover on attempt 2 (3 executions total),
+    // accumulating usage across all 3 executions and preserving both distinct policyRejections.
     await callRpc("session.run_turn", {
-      runId: "run-rec-double",
-      sessionId: "sess-rec-double",
+      runId: "run-rec-two-distinct",
+      sessionId: "sess-rec-two-distinct",
       generation: 1,
       provider: "mock-rec",
       model: "mock-model",
       cwd: workDir,
-      userPrompt: "MODE_DOUBLE_REJECT",
+      userPrompt: "MODE_TWO_DISTINCT_RECOVER",
       permissionLevel: "L1",
       acpPermissionPolicy: "bypass",
     });
-    await waitForTerminal("run-rec-double");
-    const doubleEvents = eventsForRun("run-rec-double");
-    const doubleDones = doubleEvents.filter((e) => e.type === "done");
-    expect(doubleDones).toHaveLength(1);
-    expect(doubleDones[0]?.finalText).toBe("");
-    const doubleRejections = (doubleDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? [];
-    expect(doubleRejections).toHaveLength(2);
-    expect(doubleRejections[0]?.matchedPath).toContain("blocked1.txt");
-    expect(doubleRejections[1]?.matchedPath).toContain("blocked2.txt");
+    await waitForTerminal("run-rec-two-distinct");
+    const twoEvents = eventsForRun("run-rec-two-distinct");
+    const twoDones = twoEvents.filter((e) => e.type === "done");
+    const twoUsages = twoEvents.filter((e) => e.type === "usage");
+    expect(twoDones).toHaveLength(1);
+    expect(twoUsages).toHaveLength(1);
+    expect(twoUsages[0]).toMatchObject({
+      inputTokens: 300, // 100 + 80 + 120
+      cachedTokens: 60, // 20 + 10 + 30
+      outputTokens: 40, // 10 + 5 + 25
+    });
+    expect(twoDones[0]?.finalText).toBe("Recovered after 2 distinct rejections (prompts=3)");
+    const twoRejections = (twoDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? [];
+    expect(twoRejections).toHaveLength(2);
+    expect(twoRejections[0]?.matchedPath).toContain("blocked1.txt");
+    expect(twoRejections[1]?.matchedPath).toContain("blocked2.txt");
 
-    // Case 3: Non-empty initial finalText skips recovery completely
+    // Case 3: Duplicate/repeated policy rejection on recovery attempt 1 breaks IMMEDIATELY
+    // (does NOT spend the 2nd recovery slot -> would hit UNEXPECTED_PROMPT_3 if it looped!)
+    await callRpc("session.run_turn", {
+      runId: "run-rec-dup",
+      sessionId: "sess-rec-dup",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_DUPLICATE_REJECT",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await waitForTerminal("run-rec-dup");
+    const dupEvents = eventsForRun("run-rec-dup");
+    const dupDones = dupEvents.filter((e) => e.type === "done");
+    const dupUsages = dupEvents.filter((e) => e.type === "usage");
+    expect(dupDones).toHaveLength(1);
+    expect(dupUsages).toHaveLength(1);
+    expect(dupUsages[0]).toMatchObject({
+      inputTokens: 160, // 100 + 60 (no 3rd execution)
+      cachedTokens: 25, // 20 + 5
+      outputTokens: 14, // 10 + 4
+    });
+    expect(dupDones[0]?.finalText).toBe("");
+    const dupRejections = (dupDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? [];
+    expect(dupRejections).toHaveLength(1);
+    expect(dupRejections[0]?.matchedPath).toContain("blocked1.txt");
+
+    // Case 4: Three DISTINCT policy rejections stop after maxPolicyRecoveriesPerTurn (2 recoveries max)
+    // and emit empty done + all 3 rejections without looping (would hit UNEXPECTED_PROMPT_4 if it looped!)
+    await callRpc("session.run_turn", {
+      runId: "run-rec-three-cap",
+      sessionId: "sess-rec-three-cap",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_THREE_DISTINCT_CAP",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await waitForTerminal("run-rec-three-cap");
+    const threeEvents = eventsForRun("run-rec-three-cap");
+    const threeDones = threeEvents.filter((e) => e.type === "done");
+    const threeUsages = threeEvents.filter((e) => e.type === "usage");
+    expect(threeDones).toHaveLength(1);
+    expect(threeUsages).toHaveLength(1);
+    expect(threeUsages[0]).toMatchObject({
+      inputTokens: 250, // 100 + 80 + 70
+      cachedTokens: 45, // 20 + 10 + 15
+      outputTokens: 23, // 10 + 5 + 8
+    });
+    expect(threeDones[0]?.finalText).toBe("");
+    const threeRejections = (threeDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? [];
+    expect(threeRejections).toHaveLength(3);
+    expect(threeRejections[0]?.matchedPath).toContain("blocked1.txt");
+    expect(threeRejections[1]?.matchedPath).toContain("blocked2.txt");
+    expect(threeRejections[2]?.matchedPath).toContain("blocked3.txt");
+
+    // Case 5: Non-empty initial finalText skips recovery completely
     await callRpc("session.run_turn", {
       runId: "run-rec-nonempty",
       sessionId: "sess-rec-nonempty",
@@ -807,7 +971,7 @@ rl.on("line", async (line) => {
     expect(nonEmptyDones).toHaveLength(1);
     expect(nonEmptyDones[0]?.finalText).toBe("Already explained cleanly");
 
-    // Case 4: User abort skips recovery completely
+    // Case 6: User abort during initial run skips recovery completely
     await callRpc("session.run_turn", {
       runId: "run-rec-abort",
       sessionId: "sess-rec-abort",
@@ -833,6 +997,133 @@ rl.on("line", async (line) => {
     if (abortDone) {
       expect(abortDone.finalText).toBe("");
     }
+
+    // Case 7: AbortSignal mid-recovery aborts cleanly without starting recovery #2
+    await callRpc("session.run_turn", {
+      runId: "run-rec-mid-abort",
+      sessionId: "sess-rec-mid-abort",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_ABORT_MID_RECOVERY",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    await callRpc("session.cancel", {
+      sessionId: "sess-rec-mid-abort",
+      runId: "run-rec-mid-abort",
+      newGeneration: 2,
+      reason: "user_cancel",
+    });
+    await waitForTerminal("run-rec-mid-abort");
+    const midAbortEvents = eventsForRun("run-rec-mid-abort");
+    const midTerminals = midAbortEvents.filter((e) => e.type === "done" || e.type === "error");
+    expect(midTerminals).toHaveLength(1);
+    const midDone = midAbortEvents.find((e) => e.type === "done");
+    if (midDone) {
+      expect(midDone.finalText).toBe("");
+    }
+
+    // Case 8: maxPolicyRecoveriesPerTurn: 0 disables same-turn recovery cleanly
+    const keyDirZero = join(base, "keys-zero");
+    const wssZero = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    cleanups.push(() => new Promise<void>((r) => wssZero.close(() => r())));
+    await new Promise<void>((r) => wssZero.once("listening", () => r()));
+    const portZero = (wssZero.address() as { port: number }).port;
+
+    let zeroWs: WebSocket | null = null;
+    const zeroFrames: Array<Record<string, unknown>> = [];
+    const zeroPending = new Map<string, (res: Record<string, unknown>) => void>();
+    let zeroSeq = 1;
+    wssZero.on("connection", (ws) => {
+      zeroWs = ws;
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf-8")) as Record<string, unknown>;
+        zeroFrames.push(msg);
+        if (typeof msg.id === "string" && zeroPending.has(msg.id)) {
+          const resolve = zeroPending.get(msg.id)!;
+          zeroPending.delete(msg.id);
+          resolve(msg);
+          return;
+        }
+        if (msg.method === "node.register") {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+        }
+      });
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          priority: "control",
+          method: "node.challenge",
+          params: { nonce: "nonce-recovery-zero" },
+        }),
+      );
+    });
+    const callZeroRpc = (method: string, params: unknown): Promise<Record<string, unknown>> =>
+      new Promise((resolve) => {
+        const id = `zero-rpc-${zeroSeq++}`;
+        zeroPending.set(id, resolve);
+        zeroWs!.send(JSON.stringify({ jsonrpc: "2.0", id, priority: "normal", method, params }));
+      });
+
+    const agentZero = new NodeAgent({
+      nodeId: "node-policy-recovery-zero",
+      hubWsUrl: `ws://127.0.0.1:${portZero}`,
+      keyDir: keyDirZero,
+      allowedRoots: [base],
+      readOnlyRoots: [roDir],
+      maxPolicyRecoveriesPerTurn: 0,
+      heartbeatIntervalMs: 60_000,
+      providers: [{ id: "mock-rec", command: process.execPath, args: [mockAcpPath] }],
+    });
+    cleanups.push(() => agentZero.stop());
+    await agentZero.start();
+
+    await callZeroRpc("session.run_turn", {
+      runId: "run-rec-zero",
+      sessionId: "sess-rec-zero",
+      generation: 1,
+      provider: "mock-rec",
+      model: "mock-model",
+      cwd: workDir,
+      userPrompt: "MODE_RECOVER_OK",
+      permissionLevel: "L1",
+      acpPermissionPolicy: "bypass",
+    });
+    const zeroDeadline = Date.now() + 12_000;
+    while (Date.now() < zeroDeadline) {
+      if (
+        zeroFrames.some(
+          (f) =>
+            f.method === "session.event" &&
+            (f.params as { runId?: string; event?: { type?: string } })?.runId === "run-rec-zero" &&
+            (f.params as { event?: { type?: string } })?.event?.type === "done",
+        )
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const zeroEvents = zeroFrames
+      .filter(
+        (f) =>
+          f.method === "session.event" &&
+          (f.params as { runId?: string })?.runId === "run-rec-zero",
+      )
+      .map((f) => (f.params as { event: Record<string, unknown> }).event);
+    const zeroDones = zeroEvents.filter((e) => e.type === "done");
+    const zeroUsages = zeroEvents.filter((e) => e.type === "usage");
+    expect(zeroDones).toHaveLength(1);
+    expect(zeroUsages).toHaveLength(1);
+    expect(zeroUsages[0]).toMatchObject({
+      inputTokens: 100, // Initial attempt ONLY (no recovery run)
+      cachedTokens: 20,
+      outputTokens: 10,
+    });
+    expect(zeroDones[0]?.finalText).toBe("");
+    expect((zeroDones[0]?.policyRejections as PolicyRejectionRecord[]) ?? []).toHaveLength(1);
   }, 30_000);
 
   it("suppresses CLI --bypass-permissions when readOnlyRoots or invariantGuards are active while auto-allowing non-blocked calls under policy=bypass", async () => {

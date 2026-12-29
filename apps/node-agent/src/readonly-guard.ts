@@ -1059,10 +1059,127 @@ function unwrapBalancedSubshell(segment: string): string | null {
 }
 
 /**
- * Extracts the invoked command + args after `xargs` flags.
+ * Strips ONLY strictly safe leading `env` wrappers (static `VAR=val` assignments without command
+ * substitution, `-i`/`--ignore-environment`, `-0`/`--null`, `-u`/`--unset`) when evaluating a
+ * target command invoked via `xargs` or `find -exec`/`-execdir`.
+ * Never strips privilege-escalation (`sudo`, `doas`), split-string (`env -S`/`--split-string`),
+ * chdir (`env -C`/`--chdir`), or output-capable wrappers.
+ * Returns `null` on unsafe/dynamic tokens so callers fail closed.
+ */
+function unwrapSafeReadOnlyTargetTokens(tokens: readonly string[]): string[] | null {
+  let i = 0;
+  while (i < tokens.length) {
+    const raw = tokens[i]!;
+    if (!raw || raw.includes(CMDSUB_PLACEHOLDER) || raw.includes("$") || raw.includes("{}")) {
+      return null;
+    }
+    const base = normalizeCommandBasename(raw);
+    if (base !== "env") {
+      break;
+    }
+    i++;
+    let sawDoubleDash = false;
+    while (i < tokens.length) {
+      const arg = tokens[i]!;
+      if (arg === "--") {
+        sawDoubleDash = true;
+        i++;
+        break;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+        if (arg.includes(CMDSUB_PLACEHOLDER)) return null;
+        i++;
+        continue;
+      }
+      if (arg === "-i" || arg === "--ignore-environment" || arg === "-0" || arg === "--null") {
+        i++;
+        continue;
+      }
+      if (arg === "-u" || arg === "--unset") {
+        const next = tokens[i + 1];
+        if (!next || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(next)) return null;
+        i += 2;
+        continue;
+      }
+      if (arg.startsWith("--unset=")) {
+        const varName = arg.slice("--unset=".length);
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) return null;
+        i++;
+        continue;
+      }
+      if (arg.startsWith("-")) {
+        // Reject `-S`, `--split-string`, `-C`, `--chdir`, `-P`, or any unknown `env` flag (fail-closed)
+        return null;
+      }
+      break;
+    }
+    if (sawDoubleDash) {
+      break;
+    }
+  }
+  return tokens.slice(i);
+}
+
+/**
+ * Shared fail-closed strict read-only target command classifier for `xargs` and `find -exec`/`-execdir`.
+ * Rejects privilege-escalation wrappers (`sudo`/`doas`), `env -S`/`--split-string`, interpreters,
+ * dynamic/placeholder verbs (`{}`, `$CMD`, `CMDSUB_PLACEHOLDER`), mutating commands, and unknown binaries.
+ */
+function isStrictlyReadOnlyTargetCommand(tokens: readonly string[]): boolean {
+  const rest = unwrapSafeReadOnlyTargetTokens(tokens);
+  if (!rest || rest.length === 0) return false;
+  const rawVerb = rest[0]!;
+  if (
+    !rawVerb ||
+    rawVerb.includes("{}") ||
+    rawVerb.includes("$") ||
+    rawVerb.includes(CMDSUB_PLACEHOLDER)
+  ) {
+    return false;
+  }
+  const verb = normalizeCommandBasename(rawVerb);
+  const targetArgs = rest.slice(1);
+  if (STRICT_READ_ONLY_SHELL_VERBS.has(verb)) {
+    if (
+      (verb === "fd" || verb === "fdfind") &&
+      targetArgs.some(
+        (a) =>
+          a === "-x" ||
+          a === "-X" ||
+          a === "--exec" ||
+          a === "--exec-batch" ||
+          a.startsWith("--exec=") ||
+          a.startsWith("--exec-batch="),
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (verb === "sed") {
+    const hasInPlace = targetArgs.some(
+      (a) =>
+        a === "-i" ||
+        a === "--in-place" ||
+        a.startsWith("--in-place=") ||
+        /^-[a-zA-Z]*i/.test(a),
+    );
+    return !hasInPlace && !extractSedWriteTargets(targetArgs).hasWrite;
+  }
+  if (verb === "awk" || verb === "gawk" || verb === "mawk") {
+    return isAwkReadOnly(targetArgs);
+  }
+  if (verb === "sort") {
+    return extractSortOutputTargets(targetArgs).length === 0;
+  }
+  return false;
+}
+
+/**
+ * Extracts the raw invoked command + args after `xargs` flags.
  * Returns `null` if `xargs` invokes no explicit command (POSIX default is `echo`, strictly read-only).
  */
-function extractXargsTargetCommand(args: readonly string[]): { verb: string; targetArgs: string[] } | null {
+function extractXargsTargetTokens(args: readonly string[]): string[] | null {
   const valueFlags = new Set([
     "-a",
     "--arg-file",
@@ -1097,32 +1214,148 @@ function extractXargsTargetCommand(args: readonly string[]): { verb: string; tar
     }
     i++;
   }
-  const rest = stripLeadingEnvAndWrappers(args.slice(i));
+  const rest = args.slice(i);
   if (rest.length === 0) return null;
-  return { verb: normalizeCommandBasename(rest[0]!), targetArgs: rest.slice(1) };
+  return rest;
 }
 
 function isXargsInvocationStrictlyReadOnly(args: readonly string[]): boolean {
-  const target = extractXargsTargetCommand(args);
-  if (!target) return true; // bare `xargs` defaults to `echo`
-  if (STRICT_READ_ONLY_SHELL_VERBS.has(target.verb)) return true;
-  if (target.verb === "sed") {
-    const hasInPlace = target.targetArgs.some(
-      (a) =>
-        a === "-i" ||
-        a === "--in-place" ||
-        a.startsWith("--in-place=") ||
-        /^-[a-zA-Z]*i/.test(a),
-    );
-    return !hasInPlace && !extractSedWriteTargets(target.targetArgs).hasWrite;
+  const targetTokens = extractXargsTargetTokens(args);
+  if (!targetTokens) return true; // bare `xargs` defaults to `echo`
+  return isStrictlyReadOnlyTargetCommand(targetTokens);
+}
+
+/**
+ * POSIX/GNU/BSD `find` primary predicates that unconditionally consume 1 value argument.
+ * Keeping this strictly to guaranteed 1-arg predicates avoids pattern values breaking clause
+ * boundary parsing while ensuring real `-exec`/`-execdir`/`-delete` actions can never be skipped.
+ */
+const FIND_SINGLE_ARG_PREDICATES = new Set([
+  "-name",
+  "-iname",
+  "-lname",
+  "-ilname",
+  "-path",
+  "-ipath",
+  "-wholename",
+  "-iwholename",
+  "-regex",
+  "-iregex",
+  "-regextype",
+  "-type",
+  "-xtype",
+  "-maxdepth",
+  "-mindepth",
+  "-fstype",
+  "-files0-from",
+  "-size",
+  "-atime",
+  "-amin",
+  "-ctime",
+  "-cmin",
+  "-mtime",
+  "-mmin",
+  "-bmin",
+  "-btime",
+  "-Bmin",
+  "-Btime",
+  "-anewer",
+  "-cnewer",
+  "-newer",
+  "-Bnewer",
+  "-used",
+  "-links",
+  "-inum",
+  "-samefile",
+  "-perm",
+  "-user",
+  "-uid",
+  "-group",
+  "-gid",
+  "-context",
+  "-flags",
+  "-printf",
+]);
+
+const FIND_UNCONDITIONAL_BLOCKED_ACTIONS = new Set([
+  "-ok",
+  "-okdir",
+  "-fls",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+]);
+
+interface FindInvocationAnalysis {
+  hasDelete: boolean;
+  hasBlockedAction: boolean;
+  hasUnsafeExec: boolean;
+}
+
+/**
+ * Parses `find` arguments fail-closed:
+ * - `-delete` and `-ok`/`-okdir`/`-fls`/`-fprint`/`-fprint0`/`-fprintf` are unconditionally blocked.
+ * - Every `-exec` / `-execdir` clause MUST have an explicit terminator (`;` or `{} +`) AND its
+ *   invoked target command MUST satisfy `isStrictlyReadOnlyTargetCommand`.
+ */
+function analyzeFindInvocation(args: readonly string[]): FindInvocationAnalysis {
+  let hasDelete = false;
+  let hasBlockedAction = false;
+  let hasUnsafeExec = false;
+
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i]!;
+    if (a === "-delete") {
+      hasDelete = true;
+      i++;
+      continue;
+    }
+    if (FIND_UNCONDITIONAL_BLOCKED_ACTIONS.has(a)) {
+      hasBlockedAction = true;
+      i++;
+      continue;
+    }
+    if (a === "-exec" || a === "-execdir") {
+      const clauseTokens: string[] = [];
+      let terminated = false;
+      i++;
+      while (i < args.length) {
+        const tok = args[i]!;
+        if (tok === ";") {
+          terminated = true;
+          i++;
+          break;
+        }
+        if (
+          tok === "+" &&
+          clauseTokens.length > 0 &&
+          clauseTokens[clauseTokens.length - 1] === "{}"
+        ) {
+          terminated = true;
+          i++;
+          break;
+        }
+        clauseTokens.push(tok);
+        i++;
+      }
+      if (
+        !terminated ||
+        clauseTokens.length === 0 ||
+        !isStrictlyReadOnlyTargetCommand(clauseTokens)
+      ) {
+        hasUnsafeExec = true;
+      }
+      continue;
+    }
+    if (FIND_SINGLE_ARG_PREDICATES.has(a) || /^-newer[aBcm][aBcmt]$/.test(a)) {
+      i += 2;
+      continue;
+    }
+    i++;
   }
-  if (target.verb === "awk" || target.verb === "gawk" || target.verb === "mawk") {
-    return isAwkReadOnly(target.targetArgs);
-  }
-  if (target.verb === "sort") {
-    return extractSortOutputTargets(target.targetArgs).length === 0;
-  }
-  return false;
+
+  return { hasDelete, hasBlockedAction, hasUnsafeExec };
 }
 
 const READ_ONLY_GIT_SUBCMDS = new Set([
@@ -1353,7 +1586,7 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
     break;
   }
   const rest = tokens.slice(i);
-  while (rest.length > 0 && (rest[rest.length - 1] === "}" || rest[rest.length - 1] === ";")) {
+  while (rest.length > 0 && rest[rest.length - 1] === "}") {
     rest.pop();
   }
   return rest;
@@ -2475,10 +2708,12 @@ function collectMutatingShellPathCandidatesInner(
 
     // 8. Conditionally read-only commands (`find`, `sed`, `awk`, `sort`)
     if (verb === "find") {
-      if (args.includes("-delete")) {
+      const findAnalysis = analyzeFindInvocation(args);
+      if (findAnalysis.hasDelete) {
         hadNonReadOnly = true;
         const searchRoots: string[] = [];
         for (const a of args) {
+          if (a === "-H" || a === "-L" || a === "-P") continue;
           if (a.startsWith("-") || a === "(" || a === "!") break;
           searchRoots.push(a);
         }
@@ -2487,21 +2722,8 @@ function collectMutatingShellPathCandidatesInner(
         } else {
           for (const r of searchRoots) pushTarget(r, substitutions);
         }
-        continue;
       }
-      const hasFindMutOrExec = args.some((a) =>
-        [
-          "-exec",
-          "-execdir",
-          "-ok",
-          "-okdir",
-          "-fls",
-          "-fprint",
-          "-fprint0",
-          "-fprintf",
-        ].includes(a),
-      );
-      if (hasFindMutOrExec) {
+      if (findAnalysis.hasBlockedAction || findAnalysis.hasUnsafeExec) {
         hadNonReadOnly = true;
         if (effectiveCwd) out.push(effectiveCwd);
         extractOpaquePathCandidatesFromText(seg, effectiveCwd, envVars, out);

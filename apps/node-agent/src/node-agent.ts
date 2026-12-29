@@ -242,6 +242,8 @@ export interface NodeAgentOptions {
   probeProvidersOnStartup?: boolean;
   /** Per-provider timeout in ms for background native capabilities probing (default 12_000). */
   providerProbeTimeoutMs?: number;
+  /** Max same-turn `[SYSTEM_POLICY_RECOVERY]` attempts for distinct policy rejections (default 2, clamped to 0..3). */
+  maxPolicyRecoveriesPerTurn?: number;
 }
 
 const DEFAULT_APPROVAL_TIMEOUT_MS = 310_000;
@@ -553,6 +555,7 @@ export class NodeAgent {
   private readonly reconnectBaseDelayMs: number;
   private readonly approvalTimeoutMs: number;
   private readonly offlineBufferTtlMs: number;
+  private readonly maxPolicyRecoveriesPerTurn: number;
 
   private ws: WebSocket | null = null;
   private registerTimer: NodeJS.Timeout | null = null;
@@ -598,6 +601,11 @@ export class NodeAgent {
     this.reconnectBaseDelayMs = opts.reconnectBaseDelayMs ?? 200;
     this.approvalTimeoutMs = Math.max(50, opts.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS);
     this.offlineBufferTtlMs = Math.max(1_000, opts.offlineBufferTtlMs ?? DEFAULT_OFFLINE_BUFFER_TTL_MS);
+    const rawMaxPolicyRecoveries = opts.maxPolicyRecoveriesPerTurn;
+    this.maxPolicyRecoveriesPerTurn =
+      typeof rawMaxPolicyRecoveries === "number" && Number.isFinite(rawMaxPolicyRecoveries)
+        ? Math.max(0, Math.min(3, Math.trunc(rawMaxPolicyRecoveries)))
+        : 2;
     this.cliVersionsOptions = opts.cliVersionsOptions;
     this.cliUpdateOptions = opts.cliUpdateOptions;
     this.providerQuotaOptions = opts.providerQuotaOptions;
@@ -1844,6 +1852,32 @@ export class NodeAgent {
             );
           };
 
+          const normalizePolicyRejectionFingerprint = (rej: PolicyRejectionRecord): string => {
+            const norm = (value: string | undefined) =>
+              (value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+            return [
+              norm(rej.reason),
+              norm(rej.toolName),
+              norm(rej.matchedPath),
+              norm(rej.summary),
+            ].join("\0");
+          };
+
+          const deduplicatePolicyRejections = (
+            items: readonly PolicyRejectionRecord[],
+          ): PolicyRejectionRecord[] => {
+            const seen = new Set<string>();
+            const deduped: PolicyRejectionRecord[] = [];
+            for (const item of items) {
+              const fp = normalizePolicyRejectionFingerprint(item);
+              if (seen.has(fp)) continue;
+              seen.add(fp);
+              deduped.push(item);
+              if (deduped.length >= 10) break;
+            }
+            return deduped;
+          };
+
           const buildFinalDoneEvent = (
             doneEvent: Extract<CanonicalTurnEvent, { type: "done" }>,
             fallbackNativeSessionRef?: string,
@@ -1851,8 +1885,13 @@ export class NodeAgent {
             const finalized = thinkingTimer.finalize();
             const mergedRejections =
               policyRejections.length > 0
-                ? [...(doneEvent.policyRejections ?? []), ...policyRejections].slice(0, 10)
-                : doneEvent.policyRejections;
+                ? deduplicatePolicyRejections([
+                    ...(doneEvent.policyRejections ?? []),
+                    ...policyRejections,
+                  ])
+                : doneEvent.policyRejections
+                  ? deduplicatePolicyRejections(doneEvent.policyRejections)
+                  : undefined;
             const resolvedNativeRef = doneEvent.nativeSessionRef ?? fallbackNativeSessionRef;
             return {
               ...doneEvent,
@@ -1922,22 +1961,32 @@ export class NodeAgent {
           };
 
           const buildPolicyRejectionRecoveryPrompt = (
-            rejections: readonly PolicyRejectionRecord[],
+            latestRejections: readonly PolicyRejectionRecord[],
+            priorRejections: readonly PolicyRejectionRecord[] = [],
           ): string => {
+            const formatRejectionLine = (rej: PolicyRejectionRecord): string => {
+              const parts = [`reason=${rej.reason}`];
+              if (rej.toolName) parts.push(`tool=${rej.toolName}`);
+              if (rej.summary) parts.push(`summary=${redactPolicySnippet(rej.summary)}`);
+              if (rej.matchedPath) parts.push(`path=${redactPolicySnippet(rej.matchedPath)}`);
+              return `- ${parts.join(" | ")}`;
+            };
             const lines = [
               "[SYSTEM_POLICY_RECOVERY]",
               "Your previous tool call was blocked by a local safety policy and the turn ended early without a response.",
               "Blocked action(s):",
             ];
-            for (const rej of rejections.slice(0, 5)) {
-              const parts = [`reason=${rej.reason}`];
-              if (rej.toolName) parts.push(`tool=${rej.toolName}`);
-              if (rej.summary) parts.push(`summary=${redactPolicySnippet(rej.summary)}`);
-              if (rej.matchedPath) parts.push(`path=${redactPolicySnippet(rej.matchedPath)}`);
-              lines.push(`- ${parts.join(" | ")}`);
+            for (const rej of latestRejections.slice(0, 5)) {
+              lines.push(formatRejectionLine(rej));
+            }
+            if (priorRejections.length > 0) {
+              lines.push("Previously blocked action(s) in this turn (do NOT retry these either):");
+              for (const rej of priorRejections.slice(0, 5)) {
+                lines.push(formatRejectionLine(rej));
+              }
             }
             lines.push(
-              "Do NOT retry the blocked operation. Either complete the user's request using allowed read-only/alternative approaches, or clearly explain the policy limitation and next steps to the user.",
+              "Do NOT retry any blocked operation. Either complete the user's request using allowed read-only/alternative approaches, or clearly explain the policy limitation and next steps to the user.",
               "[/SYSTEM_POLICY_RECOVERY]",
             );
             return lines.join("\n");
@@ -1974,7 +2023,7 @@ export class NodeAgent {
               return verdict.decision;
             }
             if (verdict.action === "reject") {
-              if (policyRejections.length < 10) {
+              if (policyRejections.length < 32) {
                 const rawSummary =
                   verdict.reason === "invariant_guard_denied" && verdict.detail
                     ? verdict.detail
@@ -2078,7 +2127,7 @@ export class NodeAgent {
           if (parsed.nativeSessionRef) {
             this.nativeRefToSessionId.set(parsed.nativeSessionRef, parsed.sessionId);
           }
-          let initialUsageEvent: UsageEvent | null = null;
+          let accumulatedUsage: UsageEvent | null = null;
           let heldDoneEvent: DoneEvent | null = null;
 
           runState.completion = (async () => {
@@ -2117,13 +2166,14 @@ export class NodeAgent {
                 } else if (event.type === "thinking_delta" && event.text) {
                   thinkingTimer.onThinkingDelta(event.text);
                 } else if (event.type === "usage") {
-                  initialUsageEvent = event;
+                  accumulatedUsage = mergeUsageEvents(accumulatedUsage, event);
                   return;
                 } else if (event.type === "done") {
                   if (event.nativeSessionRef) {
                     this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
                   }
                   const shouldAttemptRecovery =
+                    this.maxPolicyRecoveriesPerTurn > 0 &&
                     !abort.signal.aborted &&
                     event.finalText.trim().length === 0 &&
                     policyRejections.length > 0 &&
@@ -2133,9 +2183,9 @@ export class NodeAgent {
                     heldDoneEvent = event;
                     return;
                   }
-                  if (initialUsageEvent) {
-                    forwardTurnEvent(initialUsageEvent);
-                    initialUsageEvent = null;
+                  if (accumulatedUsage) {
+                    forwardTurnEvent(accumulatedUsage);
+                    accumulatedUsage = null;
                   }
                   forwardTurnEvent(buildFinalDoneEvent(event));
                   return;
@@ -2145,72 +2195,140 @@ export class NodeAgent {
               onApprovalRequest: handleApprovalRequest,
             });
 
-            // Bounded max-1 non-recursive same-turn recovery when an ACP provider aborts early
-            // with empty finalText after a hard policy rejection.
-            if (heldDoneEvent && !abort.signal.aborted) {
-              const initialDone: DoneEvent = heldDoneEvent;
+            // Bounded same-turn recovery (up to `maxPolicyRecoveriesPerTurn`, default 2) strictly for
+            // distinct policy rejections; terminates immediately on repeated/duplicate blocked actions.
+            if (heldDoneEvent) {
+              let latestDone: DoneEvent = heldDoneEvent;
               heldDoneEvent = null;
-              let recoveryUsageEvent: UsageEvent | null = null;
-              let recoveryDoneEvent: DoneEvent | null = null;
-              const recoveryPrompt = buildPolicyRejectionRecoveryPrompt(policyRejections);
+              let fallbackNativeSessionRef: string | undefined = latestDone.nativeSessionRef;
+              let latestAttemptRejections: PolicyRejectionRecord[] = [...policyRejections];
+              const seenRejectionFingerprints = new Set<string>(
+                latestAttemptRejections.map((r) => normalizePolicyRejectionFingerprint(r)),
+              );
+              let recoveryAttempts = 0;
 
-              try {
-                await adapter.runTurn({
-                  runId: parsed.runId,
-                  cwd: parsed.cwd,
-                  prompt: recoveryPrompt,
-                  model: parsed.model,
-                  effort: parsed.effort,
-                  nativeSessionRef: initialDone.nativeSessionRef,
-                  permissionLevel: parsed.permissionLevel,
-                  acpPermissionPolicy: effectiveAcpPolicy,
-                  suppressCliBypass,
-                  ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
-                    ? { additionalReadDirs: parsed.additionalReadDirs }
-                    : {}),
-                  sandbox: sandboxSpec,
-                  mcpServers: mergedMcpServers,
-                  signal: abort.signal,
-                  onEvent: (event) => {
-                    if (event.type === "tool_start") {
-                      thinkingTimer.closeSegment();
-                      if (isToolCallMutating({ name: event.name, toolCategory: event.toolCategory })) {
-                        mutatingToolCallIds.add(event.callId);
-                      }
-                    } else if (event.type === "text_delta") {
-                      thinkingTimer.closeSegment();
-                    } else if (event.type === "thinking_delta" && event.text) {
-                      thinkingTimer.onThinkingDelta(event.text);
-                    } else if (event.type === "usage") {
-                      recoveryUsageEvent = event;
-                      return;
-                    } else if (event.type === "done") {
-                      recoveryDoneEvent = event;
-                      return;
-                    }
-                    forwardTurnEvent(event);
-                  },
-                  onApprovalRequest: handleApprovalRequest,
-                });
-              } catch (recoveryErr) {
-                if (abort.signal.aborted) {
-                  throw recoveryErr;
+              while (
+                !abort.signal.aborted &&
+                recoveryAttempts < this.maxPolicyRecoveriesPerTurn &&
+                latestDone.finalText.trim().length === 0 &&
+                latestAttemptRejections.length > 0
+              ) {
+                const nextNativeSessionRef =
+                  latestDone.nativeSessionRef?.trim() || fallbackNativeSessionRef?.trim() || "";
+                if (!nextNativeSessionRef) {
+                  break;
                 }
-                // Non-abort recovery failure: gracefully fall back to emitting the held initial empty done + rejections
+
+                recoveryAttempts += 1;
+                const priorRejections = deduplicatePolicyRejections(
+                  policyRejections.slice(
+                    0,
+                    Math.max(0, policyRejections.length - latestAttemptRejections.length),
+                  ),
+                );
+                const rejectionStartIdx = policyRejections.length;
+                let recoveryUsageEvent: UsageEvent | null = null;
+                let recoveryDoneEvent: DoneEvent | null = null;
+                const recoveryPrompt = buildPolicyRejectionRecoveryPrompt(
+                  deduplicatePolicyRejections(latestAttemptRejections),
+                  priorRejections,
+                );
+
+                try {
+                  await adapter.runTurn({
+                    runId: parsed.runId,
+                    cwd: parsed.cwd,
+                    prompt: recoveryPrompt,
+                    model: parsed.model,
+                    effort: parsed.effort,
+                    nativeSessionRef: nextNativeSessionRef,
+                    permissionLevel: parsed.permissionLevel,
+                    acpPermissionPolicy: effectiveAcpPolicy,
+                    suppressCliBypass,
+                    ...(parsed.additionalReadDirs && parsed.additionalReadDirs.length > 0
+                      ? { additionalReadDirs: parsed.additionalReadDirs }
+                      : {}),
+                    sandbox: sandboxSpec,
+                    mcpServers: mergedMcpServers,
+                    signal: abort.signal,
+                    onEvent: (event) => {
+                      if (event.type === "native_meta" && event.nativeSessionRef) {
+                        this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                      } else if (event.type === "tool_start") {
+                        thinkingTimer.closeSegment();
+                        if (
+                          isToolCallMutating({
+                            name: event.name,
+                            toolCategory: event.toolCategory,
+                          })
+                        ) {
+                          mutatingToolCallIds.add(event.callId);
+                        }
+                      } else if (event.type === "text_delta") {
+                        thinkingTimer.closeSegment();
+                      } else if (event.type === "thinking_delta" && event.text) {
+                        thinkingTimer.onThinkingDelta(event.text);
+                      } else if (event.type === "usage") {
+                        recoveryUsageEvent = mergeUsageEvents(recoveryUsageEvent, event);
+                        return;
+                      } else if (event.type === "done") {
+                        if (event.nativeSessionRef) {
+                          this.nativeRefToSessionId.set(event.nativeSessionRef, parsed.sessionId);
+                        }
+                        recoveryDoneEvent = event;
+                        return;
+                      }
+                      forwardTurnEvent(event);
+                    },
+                    onApprovalRequest: handleApprovalRequest,
+                  });
+                } catch (recoveryErr) {
+                  if (abort.signal.aborted) {
+                    throw recoveryErr;
+                  }
+                  // Non-abort recovery failure: merge any partial usage and fall back to last held done
+                  accumulatedUsage = mergeUsageEvents(accumulatedUsage, recoveryUsageEvent);
+                  break;
+                }
+
+                accumulatedUsage = mergeUsageEvents(accumulatedUsage, recoveryUsageEvent);
+                if (recoveryDoneEvent) {
+                  latestDone = recoveryDoneEvent;
+                  if (latestDone.nativeSessionRef?.trim()) {
+                    fallbackNativeSessionRef = latestDone.nativeSessionRef;
+                  }
+                } else {
+                  break;
+                }
+
+                if (abort.signal.aborted || latestDone.finalText.trim().length > 0) {
+                  break;
+                }
+
+                const newRejections = policyRejections.slice(rejectionStartIdx);
+                if (newRejections.length === 0) {
+                  break;
+                }
+
+                // Duplicate/loop circuit breaker: stop immediately if any repeated blocked action occurs
+                const hasDuplicateRejection = newRejections.some((rej) =>
+                  seenRejectionFingerprints.has(normalizePolicyRejectionFingerprint(rej)),
+                );
+                if (hasDuplicateRejection) {
+                  break;
+                }
+
+                for (const rej of newRejections) {
+                  seenRejectionFingerprints.add(normalizePolicyRejectionFingerprint(rej));
+                }
+                latestAttemptRejections = newRejections;
               }
 
-              const mergedUsage = mergeUsageEvents(initialUsageEvent, recoveryUsageEvent);
-              if (mergedUsage) {
-                forwardTurnEvent(mergedUsage);
+              if (accumulatedUsage) {
+                forwardTurnEvent(accumulatedUsage);
+                accumulatedUsage = null;
               }
-              const finalDone = recoveryDoneEvent ?? initialDone;
-              forwardTurnEvent(buildFinalDoneEvent(finalDone, initialDone.nativeSessionRef));
-            } else if (heldDoneEvent) {
-              // Aborted right after initial done was held: flush held usage + done cleanly
-              if (initialUsageEvent) {
-                forwardTurnEvent(initialUsageEvent);
-              }
-              forwardTurnEvent(buildFinalDoneEvent(heldDoneEvent));
+              forwardTurnEvent(buildFinalDoneEvent(latestDone, fallbackNativeSessionRef));
             }
           })()
             .catch((err) => {
