@@ -1,13 +1,15 @@
 import type { Hono } from "hono";
 import { GuardrailError } from "@nous/core-engine";
-import { redactSecrets } from "@nous/knowledge";
+import { redactSecrets, redactUnknownPayload } from "@nous/knowledge";
 import {
   EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
   ExternalDelegationCallbackInputSchema,
   ExternalDelegationCreateInputSchema,
   ExternalDelegationStatusSchema,
   ExternalDelegationUpdateInputSchema,
+  FederationDelegateBatchInputSchema,
   FederationDelegateInputSchema,
+  isExternalDelegationTerminalStatus,
   type ExternalDelegationRecord,
   type ExternalDelegationStatus,
   type SanitizedExternalDelegation,
@@ -66,6 +68,70 @@ export function broadcastExternalDelegationUpdated(
       },
       createdAt: Date.now(),
     },
+  });
+}
+
+/**
+ * Emits the `"federation_completed"` observer lifecycle hook with redacted structured metadata.
+ * Callers must invoke this ONLY on the first transition of an external delegation into a
+ * terminal status (`completed` | `failed` | `cancelled`).
+ */
+export function emitFederationCompletedHook(
+  ctx: HubContext,
+  record: ExternalDelegationRecord,
+  opts?: {
+    peerId?: string | null;
+    changedAreas?: readonly string[];
+    mergeSha?: string | null;
+  },
+): void {
+  const activeParent = ctx.orchestrator.resolveActiveExternalDelegationParent(
+    record.parentSessionId,
+  );
+  const parentSess = activeParent ?? ctx.orchestrator.getSession(record.parentSessionId);
+  const peerId =
+    opts?.peerId !== undefined
+      ? opts.peerId
+      : ctx.services.federation.resolvePeerIdForExternalDelegation({
+          remoteHubUrl: record.remoteHubUrl,
+          targetHubLabel: record.targetHubLabel,
+          targetProfile: record.targetProfile,
+        });
+  const sanitizedChangedAreas = Array.isArray(opts?.changedAreas)
+    ? opts.changedAreas
+        .map((area) => redactSecrets(String(area)).trim())
+        .filter(Boolean)
+        .slice(0, 32)
+    : [];
+  const sanitizedMergeSha =
+    typeof opts?.mergeSha === "string" && opts.mergeSha.trim().length > 0
+      ? redactSecrets(opts.mergeSha.trim()).slice(0, 64)
+      : null;
+
+  const payload = redactUnknownPayload({
+    externalDelegationId: record.id,
+    peerId: peerId ?? null,
+    targetProfile: record.targetProfile ? redactSecrets(record.targetProfile) : null,
+    targetBotName: redactSecrets(record.targetBotName),
+    remoteSessionId: record.remoteSessionId,
+    status: record.status,
+    branchName: record.branchName ? redactSecrets(record.branchName) : null,
+    prUrl: record.prUrl ?? null,
+    mergeSha: sanitizedMergeSha,
+    changedAreas: sanitizedChangedAreas,
+    title: redactSecrets(record.title),
+    summary:
+      typeof record.summary === "string"
+        ? redactSecrets(record.summary).slice(0, EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS)
+        : null,
+    workstreamId: record.workstreamId ?? null,
+    parentSessionId: record.parentSessionId,
+  }) as Record<string, unknown>;
+
+  ctx.hooks.emitObserverEvent("federation_completed", {
+    sessionId: parentSess?.id ?? record.parentSessionId,
+    botId: parentSess?.botId,
+    payload,
   });
 }
 
@@ -248,6 +314,9 @@ export function registerFederationCallbackRoute(app: Hono, ctx: HubContext): voi
       const rawBody = await c.req.json();
       const input = ExternalDelegationCallbackInputSchema.parse(rawBody ?? {});
 
+      const before = ctx.orchestrator.getExternalDelegation(id);
+      const wasTerminalBefore = isExternalDelegationTerminalStatus(before?.status);
+
       const result = ctx.orchestrator.updateExternalDelegation(id, {
         ...(input.status !== undefined ? { status: input.status } : {}),
         ...(input.stepCount !== undefined ? { stepCount: input.stepCount } : {}),
@@ -269,6 +338,13 @@ export function registerFederationCallbackRoute(app: Hono, ctx: HubContext): voi
       }
 
       broadcastExternalDelegationUpdated(ctx, result.record, "callback");
+
+      if (!wasTerminalBefore && isExternalDelegationTerminalStatus(result.record.status)) {
+        emitFederationCompletedHook(ctx, result.record, {
+          changedAreas: input.changedAreas,
+          mergeSha: input.mergeSha ?? null,
+        });
+      }
 
       let wakeup: ExternalDelegationWakeupOutcome = {
         woke: false,
@@ -467,6 +543,42 @@ export function registerFederationRoutes(app: Hono, ctx: HubContext): void {
     }
   });
 
+  app.post("/api/v1/sessions/:id/federation/delegate-batch", async (c) => {
+    try {
+      const sessionId = c.req.param("id");
+      const rawBody = await c.req.json();
+      const input = FederationDelegateBatchInputSchema.parse(rawBody ?? {});
+      const result = await ctx.services.federation.delegateBatchToPeer({
+        callerSessionId: sessionId,
+        input,
+        requestHeaders: {
+          host: c.req.header("host"),
+          xForwardedProto: c.req.header("x-forwarded-proto"),
+        },
+      });
+      return c.json(result, 201);
+    } catch (err) {
+      if (err instanceof GuardrailError) {
+        const status = err.code.endsWith("_NOT_FOUND")
+          ? 404
+          : err.code === "FORBIDDEN_BY_L0_POLICY" ||
+              err.code === "FEDERATION_CALLER_NOT_ALLOWED" ||
+              err.code === "FEDERATION_TARGET_BOT_NOT_ALLOWED"
+            ? 403
+            : err.code === "DLP_BLOCKED"
+              ? 422
+              : err.code === "FEDERATION_DISPATCH_FAILED"
+                ? 502
+                : 400;
+        return c.json({ error: err.code, message: err.message }, status);
+      }
+      if ((err instanceof Error && err.name === "ZodError") || err instanceof SyntaxError) {
+        return c.json({ error: "VALIDATION_ERROR", message: err.message }, 400);
+      }
+      throw err;
+    }
+  });
+
   app.post("/api/v1/sessions/:id/external-delegations", async (c) => {
     try {
       const sessionId = c.req.param("id");
@@ -533,6 +645,9 @@ export function registerFederationRoutes(app: Hono, ctx: HubContext): void {
       const rawBody = await c.req.json();
       const input = ExternalDelegationUpdateInputSchema.parse(rawBody ?? {});
 
+      const before = ctx.orchestrator.getExternalDelegation(id);
+      const wasTerminalBefore = isExternalDelegationTerminalStatus(before?.status);
+
       const result = ctx.orchestrator.updateExternalDelegation(id, {
         ...input,
         ...(input.title !== undefined ? { title: redactSecrets(input.title) } : {}),
@@ -553,6 +668,10 @@ export function registerFederationRoutes(app: Hono, ctx: HubContext): void {
       }
 
       broadcastExternalDelegationUpdated(ctx, result.record, "updated");
+
+      if (!wasTerminalBefore && isExternalDelegationTerminalStatus(result.record.status)) {
+        emitFederationCompletedHook(ctx, result.record);
+      }
 
       let wakeup: ExternalDelegationWakeupOutcome = {
         woke: false,

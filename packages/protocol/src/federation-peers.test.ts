@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   assertProfilesPhysicallyIsolated,
   buildDefaultProfileConfig,
+  ExternalDelegationCallbackInputSchema,
+  FederationDelegateBatchInputSchema,
   FederationPeerConfigSchema,
   FederationPeerDlpConfigSchema,
   isUrlMatchingProfileHub,
@@ -162,5 +164,76 @@ describe("@nous/protocol: FederationPeer schemas & unidirectional isolation chec
         (v) => v.includes("bidirectional federation cycle") && v.includes("intranet_only"),
       ),
     ).toBe(true);
+  });
+
+  it("validates FederationDelegateBatchInputSchema bounds/defaults and ExternalDelegationCallbackInputSchema merge metadata", () => {
+    const batch = FederationDelegateBatchInputSchema.parse({
+      peerId: "oss-maintainer",
+      tasks: [
+        { targetBot: "MaintainerBot", prompt: "Implement feature A", title: "Track A" },
+        { targetBot: "MaintainerBot", prompt: "Implement feature B", branchName: "feat/b" },
+      ],
+    });
+    expect(batch.wakePolicy).toBe("wait_all");
+    expect(batch.wakeParentOnComplete).toBe(true);
+    expect(batch.tasks).toHaveLength(2);
+
+    // Empty tasks or >8 tasks rejected
+    expect(
+      FederationDelegateBatchInputSchema.safeParse({
+        peerId: "oss-maintainer",
+        tasks: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      FederationDelegateBatchInputSchema.safeParse({
+        peerId: "oss-maintainer",
+        tasks: Array.from({ length: 9 }, (_, i) => ({
+          targetBot: "MaintainerBot",
+          prompt: `Task ${i}`,
+        })),
+      }).success,
+    ).toBe(false);
+
+    // Task missing targetBot without race rejected
+    expect(
+      FederationDelegateBatchInputSchema.safeParse({
+        peerId: "oss-maintainer",
+        tasks: [{ prompt: "Missing targetBot" }],
+      }).success,
+    ).toBe(false);
+
+    // Callback with changedAreas & mergeSha accepted
+    const cb = ExternalDelegationCallbackInputSchema.parse({
+      status: "completed",
+      summary: "Merged PR #42",
+      prUrl: "https://github.com/example/repo/pull/42",
+      changedAreas: ["apps/hub", "packages/protocol"],
+      mergeSha: "abc1234def5678",
+    });
+    expect(cb.changedAreas).toEqual(["apps/hub", "packages/protocol"]);
+    expect(cb.mergeSha).toBe("abc1234def5678");
+
+    // >32 changedAreas rejected
+    expect(
+      ExternalDelegationCallbackInputSchema.safeParse({
+        status: "completed",
+        changedAreas: Array.from({ length: 33 }, (_, i) => `area-${i}`),
+      }).success,
+    ).toBe(false);
+
+    // Unsafe/overlong mergeSha rejected
+    expect(
+      ExternalDelegationCallbackInputSchema.safeParse({
+        status: "completed",
+        mergeSha: "abc123; rm -rf /",
+      }).success,
+    ).toBe(false);
+    expect(
+      ExternalDelegationCallbackInputSchema.safeParse({
+        status: "completed",
+        mergeSha: "a".repeat(65),
+      }).success,
+    ).toBe(false);
   });
 });

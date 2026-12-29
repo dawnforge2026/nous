@@ -414,6 +414,7 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       if (!existing) {
         return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
       }
+      const wasAlreadyArchived = existing.status === "archived";
       if (existing.status === "archived") {
         return c.json(
           { error: "WORKSTREAM_ARCHIVED", message: `Workstream "${existing.title}" is archived` },
@@ -803,6 +804,7 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       if (!existing) {
         return c.json({ error: "WORKSTREAM_NOT_FOUND", message: `Unknown workstream: ${id}` }, 404);
       }
+      const wasAlreadyArchived = existing.status === "archived";
       const parsed = WorkstreamArchiveInputSchema.parse(await c.req.json().catch(() => ({})));
       if (parsed.closureSummary !== undefined) {
         assertNoSecrets(parsed.closureSummary);
@@ -980,6 +982,11 @@ export function registerProjectsAndWorkstreamsRoutes(app: Hono, ctx: HubContext)
       ctx.broadcastWorkstreamUpdate(id, "archived", {
         archivedSessionIds: archived.archivedSessionIds,
       });
+      if (!wasAlreadyArchived) {
+        ctx.services.workstream.emitWorkstreamArchivedHook({
+          workstream: archived.workstream,
+        });
+      }
 
       return c.json({
         workstream: archived.workstream,

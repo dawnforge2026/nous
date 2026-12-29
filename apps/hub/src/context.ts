@@ -30,6 +30,8 @@ import type {
   DraftApprovalScope,
   EffortLevel,
   ExternalDelegationRecord,
+  ExternalDelegationWakePolicy,
+  FederationDelegateBatchInputRaw,
   FederationDelegateInputRaw,
   FederationPeerConfigInput,
   FederationPeerSummary,
@@ -521,6 +523,12 @@ export interface WorkstreamServiceFacade {
     fallbackReason: string | null;
     note?: string;
   }>;
+  emitWorkstreamArchivedHook(params: {
+    workstream: WorkstreamRecord;
+    sessionId?: string;
+    botId?: string;
+    activeWorktreeCount?: number;
+  }): void;
 }
 
 export interface BrowserServiceFacade {
@@ -977,6 +985,23 @@ export interface FederationDelegateResult {
   delegation: ExternalDelegationRecord;
 }
 
+export interface FederationDelegateBatchTaskError {
+  index: number;
+  targetBot?: string;
+  title: string;
+  code: string;
+  message: string;
+}
+
+export interface FederationDelegateBatchResult {
+  toolCategory: "delegate";
+  peerId: string;
+  batchKey: string;
+  wakePolicy: ExternalDelegationWakePolicy;
+  delegations: FederationDelegateResult[];
+  errors: FederationDelegateBatchTaskError[];
+}
+
 export interface FederationLivenessReconcileSummary {
   checked: number;
   reconciledIds: string[];
@@ -988,11 +1013,21 @@ export interface FederationLivenessReconcileSummary {
 export interface FederationServiceFacade {
   readonly progressCallbackIntervalMs: number;
   listSanitizedPeers(): FederationPeerSummary[];
+  resolvePeerIdForExternalDelegation(info: {
+    remoteHubUrl?: string | null;
+    targetHubLabel?: string | null;
+    targetProfile?: string | null;
+  }): string | null;
   delegateToPeer(params: {
     callerSessionId: string;
     input: FederationDelegateInputRaw;
     requestHeaders?: { host?: string; xForwardedProto?: string };
   }): Promise<FederationDelegateResult>;
+  delegateBatchToPeer(params: {
+    callerSessionId: string;
+    input: FederationDelegateBatchInputRaw;
+    requestHeaders?: { host?: string; xForwardedProto?: string };
+  }): Promise<FederationDelegateBatchResult>;
   deliverCompletionCallback(
     payload: import("@nous/core-engine").FederationNotifyCallbackOutboxPayload,
   ): Promise<void>;

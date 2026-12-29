@@ -598,6 +598,11 @@ export function registerWorkstreamMcpTools(ctx: HubContext): void {
       ctx.broadcastWorkstreamUpdate(ws.id, "archived", {
         archivedSessionIds: archived.archivedSessionIds,
       });
+      ctx.services.workstream.emitWorkstreamArchivedHook({
+        workstream: archived.workstream,
+        sessionId: caller.id,
+        botId: caller.botId,
+      });
       return {
         workstream: archived.workstream,
         archivedSessionIds: archived.archivedSessionIds,

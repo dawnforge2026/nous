@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -10,20 +11,27 @@ import {
   type FederationNotifyCallbackOutboxPayload,
   type OutboxRetryableError,
   type RetiredRunSummary,
+  type SessionRecord,
 } from "@nous/core-engine";
 import { redactSecrets } from "@nous/knowledge";
 import {
   EXTERNAL_DELEGATION_SUMMARY_MAX_CHARS,
   EXTERNAL_DELEGATION_TITLE_MAX_CHARS,
+  FederationDelegateBatchInputSchema,
   FederationDelegateInputSchema,
   FederationPeerConfigSchema,
+  isExternalDelegationTerminalStatus,
   isSafeFederationHttpUrl,
   type ExternalDelegationStatus,
+  type FederationDelegateBatchInputRaw,
+  type FederationDelegateInput,
   type FederationDelegateInputRaw,
   type FederationPeerConfig,
   type FederationPeerSummary,
 } from "@nous/protocol";
 import type {
+  FederationDelegateBatchResult,
+  FederationDelegateBatchTaskError,
   FederationDelegateResult,
   FederationLivenessReconcileSummary,
   FederationServiceFacade,
@@ -34,12 +42,21 @@ import {
   broadcastExternalDelegationUpdated,
   buildExternalDelegationCallbackUrl,
   dispatchExternalDelegationWakeup,
+  emitFederationCompletedHook,
 } from "../routes/federation.js";
 
 const DEFAULT_FEDERATION_HTTP_TIMEOUT_MS = 15_000;
 export const DEFAULT_FEDERATION_LIVENESS_INTERVAL_MS = 60_000;
 export const DEFAULT_FEDERATION_STALE_THRESHOLD_MS = 10 * 60_000;
 const MAX_REMOTE_ROLLOVER_HOPS = 5;
+const BATCH_DISPATCH_CONCURRENCY = 4;
+
+interface RemoteBotInfo {
+  id: string;
+  name: string;
+  slug?: string;
+  homeDir?: string;
+}
 
 export interface FederationHttpResponse {
   ok: boolean;
@@ -560,6 +577,14 @@ export class FederationService implements FederationServiceFacade {
     return out;
   }
 
+  public resolvePeerIdForExternalDelegation(info: {
+    remoteHubUrl?: string | null;
+    targetHubLabel?: string | null;
+    targetProfile?: string | null;
+  }): string | null {
+    return this.findPeerForExternalDelegation(info)?.config.id ?? null;
+  }
+
   private resolvePeerToken(peer: FederationPeerConfig): string | null {
     const explicit = this.explicitTokensByPeerId.get(peer.id);
     if (explicit && explicit.trim().length > 0) {
@@ -638,16 +663,13 @@ export class FederationService implements FederationServiceFacade {
     return (rawText ? JSON.parse(rawText) : {}) as T;
   }
 
-  public async delegateToPeer(params: {
-    callerSessionId: string;
-    input: FederationDelegateInputRaw;
-    requestHeaders?: { host?: string; xForwardedProto?: string };
-  }): Promise<FederationDelegateResult> {
-    const input = FederationDelegateInputSchema.parse(params.input);
-
-    const callerSess = this.ctx.orchestrator.getSession(params.callerSessionId);
+  private validateCallerAndPeer(
+    callerSessionId: string,
+    peerId: string,
+  ): { callerSess: SessionRecord; peerEntry: CompiledPeerEntry } {
+    const callerSess = this.ctx.orchestrator.getSession(callerSessionId);
     if (!callerSess) {
-      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${params.callerSessionId}`);
+      throw new GuardrailError("SESSION_NOT_FOUND", `Unknown session: ${callerSessionId}`);
     }
 
     // Hard L0 ceiling: L0 read-only sessions may NEVER delegate across Hubs
@@ -659,11 +681,11 @@ export class FederationService implements FederationServiceFacade {
       );
     }
 
-    const peerEntry = this.peersById.get(input.peerId);
+    const peerEntry = this.peersById.get(peerId);
     if (!peerEntry) {
       throw new GuardrailError(
         "FEDERATION_PEER_NOT_FOUND",
-        `FEDERATION_PEER_NOT_FOUND: Unknown federation peer "${input.peerId}"`,
+        `FEDERATION_PEER_NOT_FOUND: Unknown federation peer "${peerId}"`,
       );
     }
     const peer = peerEntry.config;
@@ -684,10 +706,17 @@ export class FederationService implements FederationServiceFacade {
       );
     }
 
-    // Pre-check target bot allowlist BEFORE making any network call
-    const requestedTargetBots: string[] = input.race
-      ? input.race.targets.map((t) => t.botId)
-      : [input.targetBot ?? ""];
+    return { callerSess, peerEntry };
+  }
+
+  private preValidateOutboundTask(
+    peerEntry: CompiledPeerEntry,
+    task: Pick<FederationDelegateInput, "targetBot" | "prompt" | "title" | "summary" | "branchName" | "race">,
+  ): { rawTitle: string } {
+    const peer = peerEntry.config;
+    const requestedTargetBots: string[] = task.race
+      ? task.race.targets.map((t) => t.botId)
+      : [task.targetBot ?? ""];
     for (const candidateBot of requestedTargetBots) {
       if (
         peer.allowedBots.length > 0 &&
@@ -700,38 +729,26 @@ export class FederationService implements FederationServiceFacade {
       }
     }
 
-    // Prepare title & enforce Outbound DLP Gate BEFORE resolving network / sending any bytes
-    const rawTitle = input.title?.trim() || deriveDefaultDelegationTitle(input.prompt);
-    const raceLabelsJoined = input.race
-      ? input.race.targets
+    const rawTitle = task.title?.trim() || deriveDefaultDelegationTitle(task.prompt);
+    const raceLabelsJoined = task.race
+      ? task.race.targets
           .map((t) => t.label?.trim() || "")
           .filter(Boolean)
           .join("\n")
       : null;
     scanFederationOutboundDlp(peerEntry, {
       title: rawTitle,
-      prompt: input.prompt,
-      summary: [input.summary ?? "", raceLabelsJoined ?? ""].filter(Boolean).join("\n") || null,
-      branchName: input.branchName ?? null,
+      prompt: task.prompt,
+      summary: [task.summary ?? "", raceLabelsJoined ?? ""].filter(Boolean).join("\n") || null,
+      branchName: task.branchName ?? null,
     });
+    return { rawTitle };
+  }
 
-    // Resolve peer API token strictly in memory
-    const peerToken = this.resolvePeerToken(peer);
-    if (!peerToken) {
-      throw new GuardrailError(
-        "FEDERATION_PEER_TOKEN_MISSING",
-        `FEDERATION_PEER_TOKEN_MISSING: Unable to resolve API token for federation peer "${peer.id}" (configure tokenEnv or tokenFile)`,
-      );
-    }
-
-    // 1. Resolve targetBot(s) on Peer Hub via GET /api/v1/bots (by ID, slug, or name)
-    interface RemoteBotInfo {
-      id: string;
-      name: string;
-      slug?: string;
-      homeDir?: string;
-    }
-    let remoteBots: RemoteBotInfo[];
+  private async fetchRemoteBots(
+    peer: FederationPeerConfig,
+    peerToken: string,
+  ): Promise<RemoteBotInfo[]> {
     try {
       const botsResp = await this.peerJsonRequest<{ bots?: RemoteBotInfo[] }>(
         peer,
@@ -739,7 +756,7 @@ export class FederationService implements FederationServiceFacade {
         "/api/v1/bots",
         { method: "GET" },
       );
-      remoteBots = Array.isArray(botsResp.bots) ? botsResp.bots : [];
+      return Array.isArray(botsResp.bots) ? botsResp.bots : [];
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new GuardrailError(
@@ -747,6 +764,19 @@ export class FederationService implements FederationServiceFacade {
         `Failed to query bots on federation peer "${peer.id}": ${redactSecrets(msg)}`,
       );
     }
+  }
+
+  private async dispatchSingleTaskToPeer(params: {
+    callerSess: SessionRecord;
+    peerEntry: CompiledPeerEntry;
+    peerToken: string;
+    remoteBots: RemoteBotInfo[];
+    input: FederationDelegateInput;
+    rawTitle: string;
+    requestHeaders?: { host?: string; xForwardedProto?: string };
+  }): Promise<FederationDelegateResult> {
+    const { callerSess, peerEntry, peerToken, remoteBots, input, rawTitle } = params;
+    const peer = peerEntry.config;
 
     const resolveRemoteBotOrThrow = (botRef: string): RemoteBotInfo => {
       const wanted = normalizeIdentifier(botRef);
@@ -1033,6 +1063,159 @@ export class FederationService implements FederationServiceFacade {
         `Failed to dispatch turn to peer "${peer.id}" (remoteSession=${remoteSessionId}): ${safeErrMsg}`,
       );
     }
+  }
+
+  public async delegateToPeer(params: {
+    callerSessionId: string;
+    input: FederationDelegateInputRaw;
+    requestHeaders?: { host?: string; xForwardedProto?: string };
+  }): Promise<FederationDelegateResult> {
+    const input = FederationDelegateInputSchema.parse(params.input);
+    const { callerSess, peerEntry } = this.validateCallerAndPeer(
+      params.callerSessionId,
+      input.peerId,
+    );
+    const peer = peerEntry.config;
+    const { rawTitle } = this.preValidateOutboundTask(peerEntry, input);
+
+    const peerToken = this.resolvePeerToken(peer);
+    if (!peerToken) {
+      throw new GuardrailError(
+        "FEDERATION_PEER_TOKEN_MISSING",
+        `FEDERATION_PEER_TOKEN_MISSING: Unable to resolve API token for federation peer "${peer.id}" (configure tokenEnv or tokenFile)`,
+      );
+    }
+
+    const remoteBots = await this.fetchRemoteBots(peer, peerToken);
+    return this.dispatchSingleTaskToPeer({
+      callerSess,
+      peerEntry,
+      peerToken,
+      remoteBots,
+      input,
+      rawTitle,
+      requestHeaders: params.requestHeaders,
+    });
+  }
+
+  /**
+   * Native batch cross-Hub delegation:
+   * 1. Pre-validates ALL tasks (caller/target allowlists + outbound DLP gate on EVERY task)
+   *    strictly fail-closed BEFORE issuing a single network call (zero partial leak).
+   * 2. Auto-generates a shared `batchKey` (`fedb_<random>`) when omitted.
+   * 3. Dispatches all tasks concurrently (bounded concurrency = 4) with shared `batchKey`
+   *    and `wakePolicy` (`wait_all` default) so the parent wakes once when the batch finishes.
+   */
+  public async delegateBatchToPeer(params: {
+    callerSessionId: string;
+    input: FederationDelegateBatchInputRaw;
+    requestHeaders?: { host?: string; xForwardedProto?: string };
+  }): Promise<FederationDelegateBatchResult> {
+    const input = FederationDelegateBatchInputSchema.parse(params.input);
+    const { callerSess, peerEntry } = this.validateCallerAndPeer(
+      params.callerSessionId,
+      input.peerId,
+    );
+    const peer = peerEntry.config;
+
+    // Phase 1: Fail-closed pre-validation of EVERY task before ANY network call
+    const preparedTasks: Array<{
+      index: number;
+      rawTitle: string;
+      task: (typeof input.tasks)[number];
+    }> = [];
+    for (let i = 0; i < input.tasks.length; i++) {
+      const task = input.tasks[i]!;
+      const { rawTitle } = this.preValidateOutboundTask(peerEntry, task);
+      preparedTasks.push({ index: i, rawTitle, task });
+    }
+
+    const peerToken = this.resolvePeerToken(peer);
+    if (!peerToken) {
+      throw new GuardrailError(
+        "FEDERATION_PEER_TOKEN_MISSING",
+        `FEDERATION_PEER_TOKEN_MISSING: Unable to resolve API token for federation peer "${peer.id}" (configure tokenEnv or tokenFile)`,
+      );
+    }
+
+    const batchKey =
+      input.batchKey?.trim() || `fedb_${randomBytes(6).toString("hex")}`;
+
+    // Phase 2: Fetch remote bot catalog once, then dispatch concurrently (bounded concurrency = 4)
+    const remoteBots = await this.fetchRemoteBots(peer, peerToken);
+
+    const delegationsByIndex = new Array<FederationDelegateResult | undefined>(
+      preparedTasks.length,
+    );
+    const errorsByIndex = new Array<FederationDelegateBatchTaskError | undefined>(
+      preparedTasks.length,
+    );
+
+    let cursor = 0;
+    const workerCount = Math.min(BATCH_DISPATCH_CONCURRENCY, preparedTasks.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < preparedTasks.length) {
+        const current = cursor;
+        cursor += 1;
+        const item = preparedTasks[current]!;
+        const singleInput: FederationDelegateInput = {
+          peerId: input.peerId,
+          targetBot: item.task.targetBot,
+          prompt: item.task.prompt,
+          title: item.task.title,
+          cwd: item.task.cwd,
+          remoteSessionId: item.task.remoteSessionId,
+          branchName: item.task.branchName,
+          workstreamId:
+            item.task.workstreamId !== undefined ? item.task.workstreamId : input.workstreamId,
+          batchKey,
+          wakePolicy: input.wakePolicy,
+          wakeParentOnComplete: input.wakeParentOnComplete,
+          summary: item.task.summary,
+          useSandbox: item.task.useSandbox,
+          race: item.task.race,
+        };
+        try {
+          const result = await this.dispatchSingleTaskToPeer({
+            callerSess,
+            peerEntry,
+            peerToken,
+            remoteBots,
+            input: singleInput,
+            rawTitle: item.rawTitle,
+            requestHeaders: params.requestHeaders,
+          });
+          delegationsByIndex[item.index] = result;
+        } catch (err) {
+          const code = err instanceof GuardrailError ? err.code : "FEDERATION_DISPATCH_FAILED";
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          errorsByIndex[item.index] = {
+            index: item.index,
+            ...(item.task.targetBot ? { targetBot: item.task.targetBot } : {}),
+            title: redactSecrets(item.rawTitle).slice(0, EXTERNAL_DELEGATION_TITLE_MAX_CHARS),
+            code,
+            message: redactSecrets(rawMsg),
+          };
+        }
+      }
+    });
+    await Promise.all(workers);
+
+    const delegations = delegationsByIndex.filter(
+      (item): item is FederationDelegateResult => item !== undefined,
+    );
+    const errors = errorsByIndex.filter(
+      (item): item is FederationDelegateBatchTaskError => item !== undefined,
+    );
+
+    return {
+      toolCategory: "delegate",
+      peerId: peer.id,
+      batchKey,
+      wakePolicy: input.wakePolicy,
+      delegations,
+      errors,
+    };
   }
 
   /**
@@ -1554,6 +1737,8 @@ export class FederationService implements FederationServiceFacade {
               : cancelledLanes === laneResults.length
                 ? "cancelled"
                 : "failed";
+          const beforeRace = this.ctx.orchestrator.getExternalDelegation(delegation.id);
+          const wasRaceTerminalBefore = isExternalDelegationTerminalStatus(beforeRace?.status);
           const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
             status: raceStatus,
             summary: `Reconciled federated race (${completedLanes} completed, ${failedLanes} failed, ${cancelledLanes} cancelled across ${laneResults.length} lanes)`,
@@ -1562,6 +1747,9 @@ export class FederationService implements FederationServiceFacade {
           if (!updated) continue;
           summary.reconciledIds.push(delegation.id);
           broadcastExternalDelegationUpdated(this.ctx, updated.record, "updated");
+          if (!wasRaceTerminalBefore && isExternalDelegationTerminalStatus(updated.record.status)) {
+            emitFederationCompletedHook(this.ctx, updated.record, { peerId: peer.id });
+          }
           if (updated.shouldWakeParent) {
             const wake = await dispatchExternalDelegationWakeup(
               this.ctx,
@@ -1739,6 +1927,8 @@ export class FederationService implements FederationServiceFacade {
 
         if (!synthesizedStatus) continue;
 
+        const beforeSingle = this.ctx.orchestrator.getExternalDelegation(delegation.id);
+        const wasSingleTerminalBefore = isExternalDelegationTerminalStatus(beforeSingle?.status);
         const updated = this.ctx.orchestrator.updateExternalDelegation(delegation.id, {
           status: synthesizedStatus,
           ...(stepCount !== undefined ? { stepCount } : {}),
@@ -1751,6 +1941,9 @@ export class FederationService implements FederationServiceFacade {
 
         summary.reconciledIds.push(delegation.id);
         broadcastExternalDelegationUpdated(this.ctx, updated.record, "updated");
+        if (!wasSingleTerminalBefore && isExternalDelegationTerminalStatus(updated.record.status)) {
+          emitFederationCompletedHook(this.ctx, updated.record, { peerId: peer.id });
+        }
 
         if (updated.shouldWakeParent) {
           const wake = await dispatchExternalDelegationWakeup(
