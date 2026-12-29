@@ -45,6 +45,9 @@
 		A10000262C00000100000001 /* mermaid.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000272C00000100000001 /* mermaid.min.js */; };
 		A10000272C00000100000001 /* SvgDiagramView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000282C00000100000001 /* SvgDiagramView.swift */; };
 		A10000282C00000100000001 /* InlineVisualCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000292C00000100000001 /* InlineVisualCardView.swift */; };
+		A10000292C00000100000001 /* SessionDiffSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002A2C00000100000001 /* SessionDiffSheetView.swift */; };
+		A100002A2C00000100000001 /* FleetQuotaSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002B2C00000100000001 /* FleetQuotaSectionView.swift */; };
+		A100002B2C00000100000001 /* SideChatSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200002C2C00000100000001 /* SideChatSheetView.swift */; };
 		A1000F012C00000100000001 /* RaceArenaSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F012C00000100000001 /* RaceArenaSheetView.swift */; };
 		A1000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */; };
 		A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */; };
@@ -102,6 +105,9 @@
 		A20000272C00000100000001 /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = mermaid.min.js; sourceTree = "<group>"; };
 		A20000282C00000100000001 /* SvgDiagramView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SvgDiagramView.swift; sourceTree = "<group>"; };
 		A20000292C00000100000001 /* InlineVisualCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineVisualCardView.swift; sourceTree = "<group>"; };
+		A200002A2C00000100000001 /* SessionDiffSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionDiffSheetView.swift; sourceTree = "<group>"; };
+		A200002B2C00000100000001 /* FleetQuotaSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FleetQuotaSectionView.swift; sourceTree = "<group>"; };
+		A200002C2C00000100000001 /* SideChatSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SideChatSheetView.swift; sourceTree = "<group>"; };
 		A2000F012C00000100000001 /* RaceArenaSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RaceArenaSheetView.swift; sourceTree = "<group>"; };
 		A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActiveApprovalGrantsSectionView.swift; sourceTree = "<group>"; };
 		A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubMaintenanceSectionView.swift; sourceTree = "<group>"; };
@@ -178,6 +184,8 @@
 				A20000232C00000100000001 /* SubagentOverviewCardView.swift */,
 				A20000242C00000100000001 /* SubagentDetailSheetView.swift */,
 				A200001A2C00000100000001 /* SessionInspectorSheetView.swift */,
+				A200002A2C00000100000001 /* SessionDiffSheetView.swift */,
+				A200002C2C00000100000001 /* SideChatSheetView.swift */,
 				A20000072C00000100000001 /* MarkdownContentView.swift */,
 				A20000262C00000100000001 /* MermaidDiagramView.swift */,
 				A20000282C00000100000001 /* SvgDiagramView.swift */,
@@ -187,6 +195,7 @@
 				A200001F2C00000100000001 /* SystemEventCardView.swift */,
 				A20000202C00000100000001 /* ChildReportCardView.swift */,
 				A20000082C00000100000001 /* FleetView.swift */,
+				A200002B2C00000100000001 /* FleetQuotaSectionView.swift */,
 				A200001B2C00000100000001 /* WorkstreamDetailView.swift */,
 				A200001C2C00000100000001 /* CronEditorSheetView.swift */,
 				A20000092C00000100000001 /* SettingsSheetView.swift */,
@@ -353,6 +362,8 @@
 				A10000222C00000100000001 /* SubagentOverviewCardView.swift in Sources */,
 				A10000232C00000100000001 /* SubagentDetailSheetView.swift in Sources */,
 				A10000192C00000100000001 /* SessionInspectorSheetView.swift in Sources */,
+				A10000292C00000100000001 /* SessionDiffSheetView.swift in Sources */,
+				A100002B2C00000100000001 /* SideChatSheetView.swift in Sources */,
 				A10000072C00000100000001 /* MarkdownContentView.swift in Sources */,
 				A10000252C00000100000001 /* MermaidDiagramView.swift in Sources */,
 				A10000272C00000100000001 /* SvgDiagramView.swift in Sources */,
@@ -362,6 +373,7 @@
 				A100001E2C00000100000001 /* SystemEventCardView.swift in Sources */,
 				A100001F2C00000100000001 /* ChildReportCardView.swift in Sources */,
 				A10000082C00000100000001 /* FleetView.swift in Sources */,
+				A100002A2C00000100000001 /* FleetQuotaSectionView.swift in Sources */,
 				A100001A2C00000100000001 /* WorkstreamDetailView.swift in Sources */,
 				A100001B2C00000100000001 /* CronEditorSheetView.swift in Sources */,
 				A10000092C00000100000001 /* SettingsSheetView.swift in Sources */,

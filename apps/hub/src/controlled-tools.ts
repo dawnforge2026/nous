@@ -502,6 +502,18 @@ export class ControlledToolGateway {
         const decision = await new Promise<ApprovalDecision>((resolve) => {
           const timer = setTimeout(() => {
             this.pendingApprovals.delete(approvalId!);
+            try {
+              this.orchestrator.resolveApproval({
+                approvalId: approvalId!,
+                sessionId,
+                decision: "reject",
+                resolvedBy: "system:timeout",
+                reason: "timeout",
+                dispatchToNode: false,
+              });
+            } catch {
+              // Session may already be closed/deleted
+            }
             resolve("reject");
           }, this.approvalTimeoutMs);
           timer.unref?.();
@@ -514,10 +526,12 @@ export class ControlledToolGateway {
           });
 
           const createdAt = Date.now();
+          const activeRunId =
+            this.orchestrator.getActiveJobRunId(sessionId) ?? `hub_tool_${approvalId!}`;
           this.orchestrator.recordApprovalRequest({
             approvalId: approvalId!,
             sessionId,
-            runId: `hub_tool_${approvalId!}`,
+            runId: activeRunId,
             generation: sess.generation,
             source: "hub_controlled_tool",
             level: "L2",

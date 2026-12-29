@@ -6,7 +6,6 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
   type TouchEvent as ReactTouchEvent,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
@@ -142,16 +141,36 @@ function MermaidDiagramLightboxModal({
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
-      } else if (viewMode === "diagram" && (e.key === "+" || e.key === "=")) {
+      } else if (
+        viewMode === "diagram" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.key === "+" || e.key === "=")
+      ) {
         e.preventDefault();
         setZoom((z) => clamp(Math.round((z + LIGHTBOX_ZOOM_STEP) * 100) / 100, LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM));
-      } else if (viewMode === "diagram" && e.key === "-") {
+      } else if (
+        viewMode === "diagram" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key === "-"
+      ) {
         e.preventDefault();
         setZoom((z) => clamp(Math.round((z - LIGHTBOX_ZOOM_STEP) * 100) / 100, LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM));
-      } else if (viewMode === "diagram" && e.key === "0") {
+      } else if (
+        viewMode === "diagram" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key === "0"
+      ) {
         e.preventDefault();
         applyFit();
       }
@@ -160,11 +179,18 @@ function MermaidDiagramLightboxModal({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [applyFit, onClose, viewMode]);
 
-  const handleWheel = useCallback((e: ReactWheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    setZoom((prev) => clamp(Math.round(prev * factor * 100) / 100, LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM));
-  }, []);
+  useEffect(() => {
+    if (viewMode !== "diagram") return;
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      setZoom((prev) => clamp(Math.round(prev * factor * 100) / 100, LIGHTBOX_MIN_ZOOM, LIGHTBOX_MAX_ZOOM));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [viewMode]);
 
   const handlePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -259,6 +285,7 @@ function MermaidDiagramLightboxModal({
       className="nous-mermaid-lightbox-backdrop"
       role="dialog"
       aria-modal="true"
+      data-state="open"
       aria-label={`${titleLabel} 全屏预览`}
       data-testid="mermaid-lightbox"
       data-theme={theme}
@@ -398,7 +425,6 @@ function MermaidDiagramLightboxModal({
             className="nous-mermaid-lightbox-stage"
             data-dragging={dragging ? "true" : "false"}
             data-allow-pinch-zoom="true"
-            onWheel={handleWheel}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}

@@ -30,6 +30,7 @@ private enum WorkstreamModalSheet: Identifiable {
 struct WorkstreamDetailView: View {
     @Bindable var store: MultiHubStore
     let workstreamId: String
+    var initialDocSlug: String? = nil
     var onSelectSession: ((String) -> Void)? = nil
 
     @State private var activeTab: WorkstreamDetailTab = .docs
@@ -231,9 +232,12 @@ struct WorkstreamDetailView: View {
             await loadWorkstreamDetail(forceReloadActiveDoc: true)
         }
         .task(id: workstreamId) {
-            selectedDocSlug = nil
+            selectedDocSlug = initialDocSlug
             loadedDocsBySlug = [:]
             await loadWorkstreamDetail()
+            if let slug = initialDocSlug, !slug.isEmpty {
+                await loadDocIfNeeded(slug: slug)
+            }
         }
         .sheet(item: $pendingSharePayload) { payload in
             ActivityShareSheet(payload: payload)
@@ -824,6 +828,7 @@ private struct WorkstreamNewSessionSheet: View {
     @State private var titleText: String = ""
     @State private var promptText: String = ""
     @State private var isCreating = false
+    @State private var createErrorMessage: String? = nil
 
     private var selectedBot: BotSummary? {
         store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
@@ -880,6 +885,20 @@ private struct WorkstreamNewSessionSheet: View {
                     )
                     .lineLimit(3...6)
                 }
+
+                if let createErrorMessage {
+                    Section {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(NousTheme.danger)
+                            Text(createErrorMessage)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityIdentifier("workstream-new-session-error")
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(L10n.t("New Workstream Session", "在工作流中新建会话"))
@@ -916,6 +935,7 @@ private struct WorkstreamNewSessionSheet: View {
         guard let bot = selectedBot, !isCreating else { return }
         Haptics.medium()
         isCreating = true
+        createErrorMessage = nil
         let cleanTitle = titleText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanPrompt = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
@@ -933,6 +953,13 @@ private struct WorkstreamNewSessionSheet: View {
                 if let createdId {
                     onCreated(createdId)
                 }
+            } else {
+                Haptics.error()
+                createErrorMessage = store.lastErrorMessage
+                    ?? L10n.t(
+                        "Failed to create session. Check Hub connection and try again.",
+                        "创建会话失败，请检查 Hub 连接后重试。"
+                    )
             }
         }
     }

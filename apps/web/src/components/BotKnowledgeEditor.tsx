@@ -46,6 +46,7 @@ import {
   type KnowledgeFileWriteResult,
   type KnowledgeTreeResponse,
 } from "../lib/api.js";
+import { useImeCompositionGuard } from "../lib/ime.js";
 import { formatShortcut } from "../lib/platform.js";
 import "../styles/views-v2.css";
 import { useConfirm } from "./ConfirmDialog.js";
@@ -391,6 +392,8 @@ export function BotKnowledgeEditor({
   const [newSkillName, setNewSkillName] = useState("");
   const [newSkillDesc, setNewSkillDesc] = useState("");
   const [creatingSkill, setCreatingSkill] = useState(false);
+  const [createSkillError, setCreateSkillError] = useState<string | null>(null);
+  const createSkillIme = useImeCompositionGuard();
 
   const isNarrow = containerWidth < 640;
   const canSplit = containerWidth >= 880;
@@ -400,6 +403,8 @@ export function BotKnowledgeEditor({
   const isReadOnly = Boolean(fileMeta && (!fileMeta.editable || fileMeta.scope === "external"));
   const isDirty = !loadingFile && Boolean(fileMeta) && !isReadOnly && content !== savedContent;
   const hasUnsavedChanges = isDirty || memoryDirty;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
   const selectedPathRef = useRef(selectedPath);
   selectedPathRef.current = selectedPath;
   const isEditingGlobalFile = fileMeta?.scope === "global";
@@ -466,7 +471,7 @@ export function BotKnowledgeEditor({
       lastPromptedBotIdRef.current = undefined;
       return;
     }
-    if (!isDirty) {
+    if (!hasUnsavedChanges) {
       lastPromptedBotIdRef.current = undefined;
       setActiveBotId(botId);
       setSelectedPath("");
@@ -479,7 +484,9 @@ export function BotKnowledgeEditor({
     const seq = ++botSwitchPromptSeqRef.current;
     void confirm({
       title: "放弃未保存的知识库修改？",
-      description: "当前知识文件仍有未提交的修改，切换 Bot 或编辑模式后这些编辑将被清空。",
+      description: memoryDirty
+        ? "当前现态记忆卡仍有未提交的修改，切换 Bot 或编辑模式后这些编辑将被清空。"
+        : "当前知识文件仍有未提交的修改，切换 Bot 或编辑模式后这些编辑将被清空。",
       detail: selectedPathRef.current || undefined,
       confirmLabel: "放弃修改并切换",
       cancelLabel: "留在当前页",
@@ -488,11 +495,31 @@ export function BotKnowledgeEditor({
       if (seq !== botSwitchPromptSeqRef.current) return;
       if (ok) {
         lastPromptedBotIdRef.current = undefined;
+        setMemoryDirty(false);
         setActiveBotId(botId);
         setSelectedPath("");
       }
     });
-  }, [botId, activeBotId, isDirty, confirm]);
+  }, [botId, activeBotId, hasUnsavedChanges, memoryDirty, confirm]);
+
+  const handleSwitchWorkspaceMode = useCallback(
+    async (nextMode: KnowledgeWorkspaceMode) => {
+      if (nextMode === workspaceMode) return;
+      if (workspaceMode === "memory" && memoryDirty) {
+        const ok = await confirm({
+          title: "放弃未保存的现态记忆修改？",
+          description: "现态记忆编辑器中仍有未提交的修改，切换工作区视图后这些编辑将被清空。",
+          confirmLabel: "放弃修改并切换",
+          cancelLabel: "留在当前页",
+          variant: "danger",
+        });
+        if (!ok) return;
+        setMemoryDirty(false);
+      }
+      setWorkspaceMode(nextMode);
+    },
+    [workspaceMode, memoryDirty, confirm],
+  );
 
   const canSave = Boolean(
     !saving &&
@@ -665,32 +692,35 @@ export function BotKnowledgeEditor({
         }),
       });
       // Update clean baseline & fileMeta IN PLACE without clearing `content` or calling `loadFile`
-      // so CodeMirror scroll position and cursor line stay 100% still (PR-C-5).
-      setSavedContent(savedText);
-      if (isEditingGlobalFile) {
-        setConfirmGlobalChecked(false);
+      // so CodeMirror scroll position and cursor line stay 100% still (PR-C-5),
+      // strictly guarded against stale async saves after file/bot switch.
+      if (seqAtSave === loadSeqRef.current && selectedPathRef.current === savedPath) {
+        setSavedContent(savedText);
+        if (isEditingGlobalFile) {
+          setConfirmGlobalChecked(false);
+        }
+        setFileMeta((prev) => {
+          if (!prev || prev.path !== savedPath) return prev;
+          const optimisticCommit: KnowledgeCommitSummary | null =
+            res.changed && res.commitOid
+              ? {
+                  oid: res.commitOid,
+                  shortOid: res.commitOid.slice(0, 7),
+                  subject: `Update ${savedPath}`,
+                  authoredAt: new Date().toISOString(),
+                }
+              : null;
+          const nextCommits =
+            optimisticCommit && !prev.commits.some((c) => c.oid === optimisticCommit.oid)
+              ? [optimisticCommit, ...prev.commits].slice(0, 8)
+              : prev.commits;
+          return {
+            ...prev,
+            exists: true,
+            commits: nextCommits,
+          };
+        });
       }
-      setFileMeta((prev) => {
-        if (!prev || prev.path !== savedPath) return prev;
-        const optimisticCommit: KnowledgeCommitSummary | null =
-          res.changed && res.commitOid
-            ? {
-                oid: res.commitOid,
-                shortOid: res.commitOid.slice(0, 7),
-                subject: `Update ${savedPath}`,
-                authoredAt: new Date().toISOString(),
-              }
-            : null;
-        const nextCommits =
-          optimisticCommit && !prev.commits.some((c) => c.oid === optimisticCommit.oid)
-            ? [optimisticCommit, ...prev.commits].slice(0, 8)
-            : prev.commits;
-        return {
-          ...prev,
-          exists: true,
-          commits: nextCommits,
-        };
-      });
       toast.success(
         res.changed
           ? `已保存并自动提交 Git (${res.commitOid.slice(0, 7)})，下一轮立即生效`
@@ -763,6 +793,20 @@ export function BotKnowledgeEditor({
 
   const trimmedSkillSlug = newSkillName.trim();
   const skillSlugValid = SKILL_SLUG_RE.test(trimmedSkillSlug);
+  const canResolveSkillPath = !activeBotId || Boolean(tree?.botSlug);
+  const targetSkillRel = useMemo(() => {
+    if (!trimmedSkillSlug || !canResolveSkillPath) return "";
+    return activeBotId && tree?.botSlug
+      ? `bots/${tree.botSlug}/skills/${trimmedSkillSlug}/SKILL.md`
+      : `global/skills/${trimmedSkillSlug}/SKILL.md`;
+  }, [trimmedSkillSlug, canResolveSkillPath, activeBotId, tree?.botSlug]);
+
+  const duplicateSkillExists = useMemo(() => {
+    if (!skillSlugValid || !targetSkillRel || !tree) return false;
+    const allKnown = [...(tree.files ?? []), ...(tree.globalFiles ?? [])];
+    return allKnown.some((f) => f.exists && f.path === targetSkillRel);
+  }, [skillSlugValid, targetSkillRel, tree]);
+
   const skillSlugError =
     trimmedSkillSlug.length > 0 && !skillSlugValid
       ? "名称必须以小写字母或数字开头，仅允许小写字母、数字、下划线(_)与连字符(-)，长度 1~64"
@@ -770,15 +814,23 @@ export function BotKnowledgeEditor({
 
   async function handleCreateSkill(e: React.FormEvent) {
     e.preventDefault();
+    if (creatingSkill || createSkillIme.isRecentlyComposing()) return;
     if (!skillSlugValid) {
       return;
     }
+    if (!canResolveSkillPath || !targetSkillRel) {
+      setCreateSkillError("正在加载 Bot 知识目录信息，请稍候再试。");
+      return;
+    }
+    if (duplicateSkillExists) {
+      setCreateSkillError(`Skill "${trimmedSkillSlug}" 已存在 (${targetSkillRel})，请更换名称或直接在左侧列表中编辑。`);
+      return;
+    }
     const safeName = trimmedSkillSlug;
-    const targetRel =
-      activeBotId && tree?.botSlug
-        ? `bots/${tree.botSlug}/skills/${safeName}/SKILL.md`
-        : `global/skills/${safeName}/SKILL.md`;
-    const starter = `---\nname: ${safeName}\ndescription: ${newSkillDesc.trim() || `${safeName} skill instructions`}\n---\n\n# ${safeName}\n\n## 使用时机\n\n- 描述何时加载此技能\n\n## 执行步骤\n\n1. \n`;
+    const targetRel = targetSkillRel;
+    const safeDescriptionYaml = JSON.stringify(newSkillDesc.trim() || `${safeName} skill instructions`);
+    const starter = `---\nname: ${safeName}\ndescription: ${safeDescriptionYaml}\n---\n\n# ${safeName}\n\n## 使用时机\n\n- 描述何时加载此技能\n\n## 执行步骤\n\n1. \n`;
+    setCreateSkillError(null);
     setCreatingSkill(true);
     try {
       const endpoint = activeBotId
@@ -795,11 +847,14 @@ export function BotKnowledgeEditor({
       setNewSkillOpen(false);
       setNewSkillName("");
       setNewSkillDesc("");
+      setCreateSkillError(null);
       await loadTree();
       setSelectedPath(targetRel);
       toast.success(`已创建技能 ${safeName}`);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "创建 Skill 失败");
+      const msg = err instanceof HubApiError ? err.message : err instanceof Error ? err.message : "创建 Skill 失败";
+      setCreateSkillError(msg);
+      setErrorBanner(msg);
     } finally {
       setCreatingSkill(false);
     }
@@ -1020,7 +1075,7 @@ export function BotKnowledgeEditor({
             data-active={workspaceMode === "files"}
             data-testid="knowledge-mode-files"
             className="nous-segmented-item"
-            onClick={() => setWorkspaceMode("files")}
+            onClick={() => void handleSwitchWorkspaceMode("files")}
             style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
             <FileText size={12} />
@@ -1033,7 +1088,7 @@ export function BotKnowledgeEditor({
             data-active={workspaceMode === "memory"}
             data-testid="knowledge-mode-memory"
             className="nous-segmented-item"
-            onClick={() => setWorkspaceMode("memory")}
+            onClick={() => void handleSwitchWorkspaceMode("memory")}
             style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
             <Brain size={12} />
@@ -1046,7 +1101,7 @@ export function BotKnowledgeEditor({
             data-active={workspaceMode === "history"}
             data-testid="knowledge-history-doctor-toggle"
             className="nous-segmented-item"
-            onClick={() => setWorkspaceMode((m) => (m === "history" ? "files" : "history"))}
+            onClick={() => void handleSwitchWorkspaceMode(workspaceMode === "history" ? "files" : "history")}
             style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
             title="查看知识库 Git 版本历史、差异对比、安全回滚与新鲜度体检"
           >
@@ -1070,6 +1125,7 @@ export function BotKnowledgeEditor({
 
       {workspaceMode === "memory" ? (
         <MemoryCardsPanel
+          key={activeBotId ?? "global"}
           hubUrl={hubUrl}
           botId={activeBotId}
           theme={theme}
@@ -1084,7 +1140,7 @@ export function BotKnowledgeEditor({
           activeFilePath={selectedPath || undefined}
           onMutated={() => {
             void loadTree({ silent: true });
-            if (selectedPathRef.current) {
+            if (selectedPathRef.current && !isDirtyRef.current) {
               void loadFile(selectedPathRef.current);
             }
           }}
@@ -1797,10 +1853,14 @@ export function BotKnowledgeEditor({
       <Dialog.Root
         open={newSkillOpen}
         onOpenChange={(open) => {
+          if (!open && creatingSkill) return;
           setNewSkillOpen(open);
           if (!open) {
             setNewSkillName("");
             setNewSkillDesc("");
+            setCreateSkillError(null);
+          } else {
+            setCreateSkillError(null);
           }
         }}
       >
@@ -1812,7 +1872,12 @@ export function BotKnowledgeEditor({
                 {isGlobalMode ? "新建全局共享 Skill" : "新建 Bot 专属 Skill"}
               </Dialog.Title>
               <Dialog.Close asChild>
-                <button type="button" className="ui-btn ui-btn-ghost ui-btn-xs" aria-label="关闭">
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  aria-label="关闭"
+                  disabled={creatingSkill}
+                >
                   <X size={15} />
                 </button>
               </Dialog.Close>
@@ -1821,20 +1886,57 @@ export function BotKnowledgeEditor({
               将自动创建标准 <code className="mono">SKILL.md</code> 模板并提交至本地知识 Git 仓库。
             </Dialog.Description>
             <form onSubmit={(e) => void handleCreateSkill(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {createSkillError && (
+                <div
+                  role="alert"
+                  data-testid="create-skill-error"
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--status-danger-bg)",
+                    color: "var(--status-danger)",
+                    fontSize: 12,
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: 6,
+                  }}
+                >
+                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{createSkillError}</span>
+                </div>
+              )}
               <div>
                 <label style={{ display: "block", fontSize: 12, fontWeight: 600, marginBottom: 4 }}>
                   Skill 标识 (slug)
                 </label>
                 <input
                   autoFocus
+                  data-testid="create-skill-slug-input"
                   className="ui-input mono"
                   placeholder="例如：release-checklist"
                   value={newSkillName}
-                  onChange={(e) => setNewSkillName(e.target.value)}
+                  {...createSkillIme.compositionProps}
+                  onKeyDown={(e) => createSkillIme.blockPostCompositionFormEnter(e)}
+                  onChange={(e) => {
+                    setNewSkillName(e.target.value);
+                    if (createSkillError) setCreateSkillError(null);
+                  }}
                 />
                 {skillSlugError ? (
                   <div style={{ fontSize: 11.5, color: "var(--status-danger)", marginTop: 4 }}>
                     {skillSlugError}
+                  </div>
+                ) : duplicateSkillExists ? (
+                  <div
+                    role="alert"
+                    data-testid="create-skill-conflict-warning"
+                    style={{ fontSize: 11.5, color: "var(--status-danger)", marginTop: 4 }}
+                  >
+                    Skill "{trimmedSkillSlug}" 已存在，请更换标识或直接在左侧文件树中编辑现有文件。
+                  </div>
+                ) : !canResolveSkillPath ? (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
+                    正在加载 Bot 目录信息，加载完成后可创建。
                   </div>
                 ) : (
                   <div style={{ fontSize: 11.5, color: "var(--text-faint)", marginTop: 4 }}>
@@ -1847,20 +1949,32 @@ export function BotKnowledgeEditor({
                   用途简介
                 </label>
                 <input
+                  data-testid="create-skill-desc-input"
                   className="ui-input"
                   placeholder="一句话描述何时触发该技能..."
                   value={newSkillDesc}
-                  onChange={(e) => setNewSkillDesc(e.target.value)}
+                  {...createSkillIme.compositionProps}
+                  onKeyDown={(e) => createSkillIme.blockPostCompositionFormEnter(e)}
+                  onChange={(e) => {
+                    setNewSkillDesc(e.target.value);
+                    if (createSkillError) setCreateSkillError(null);
+                  }}
                 />
               </div>
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-                <button type="button" className="ui-btn ui-btn-sm" onClick={() => setNewSkillOpen(false)}>
+                <button
+                  type="button"
+                  className="ui-btn ui-btn-sm"
+                  disabled={creatingSkill}
+                  onClick={() => setNewSkillOpen(false)}
+                >
                   取消
                 </button>
                 <button
                   type="submit"
+                  data-testid="create-skill-submit-btn"
                   className="ui-btn ui-btn-primary ui-btn-sm"
-                  disabled={creatingSkill || !skillSlugValid}
+                  disabled={creatingSkill || !skillSlugValid || !canResolveSkillPath || duplicateSkillExists}
                 >
                   <Plus size={13} />
                   <span>{creatingSkill ? "创建中..." : "创建并打开"}</span>

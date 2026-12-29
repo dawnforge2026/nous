@@ -48,7 +48,7 @@ const GIT_SENSITIVE_ENV_PATTERNS: readonly RegExp[] = [
   /_ACCESS_KEY($|_)/i,
 ];
 
-function buildSanitizedGitEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+export function buildSanitizedGitEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;

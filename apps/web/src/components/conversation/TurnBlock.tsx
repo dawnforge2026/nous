@@ -71,6 +71,11 @@ import {
   getTurnRollbackPreviewState,
 } from "../../lib/rollback-ux.js";
 import type { InspectorTab } from "../RightInspector.js";
+import {
+  ActiveLiveBodySlot,
+  ActiveLiveStopwatch,
+  ActiveLiveThinkingSlot,
+} from "./ActiveLiveTurnSlot.js";
 import { ArtifactGallery } from "./ArtifactGallery.js";
 import { BrowserTakeoverCard } from "./BrowserTakeoverCard.js";
 import { ChildReportCard } from "./ChildReportCard.js";
@@ -386,6 +391,10 @@ export interface ConversationTurnBlockProps {
   rollingBackTurn: number | null;
   forking?: boolean;
   runningElapsedMs: number;
+  anchoredTurnStartMs?: number | null;
+  replayedLiveThinking?: string;
+  useLiveStore?: boolean;
+  onLiveStreamFrame?: () => void;
   liveText: string;
   liveThinking: string;
   liveStreamRate?: LiveStreamRateSnapshot | null;
@@ -453,6 +462,10 @@ export function areConversationTurnBlockPropsEqual(
     prev.rollingBackTurn !== next.rollingBackTurn ||
     prev.forking !== next.forking ||
     prev.runningElapsedMs !== next.runningElapsedMs ||
+    prev.anchoredTurnStartMs !== next.anchoredTurnStartMs ||
+    prev.replayedLiveThinking !== next.replayedLiveThinking ||
+    Boolean(prev.useLiveStore) !== Boolean(next.useLiveStore) ||
+    prev.onLiveStreamFrame !== next.onLiveStreamFrame ||
     prev.liveText !== next.liveText ||
     prev.liveThinking !== next.liveThinking ||
     !areStreamRateSnapshotsEqual(prev.liveStreamRate ?? undefined, next.liveStreamRate ?? undefined) ||
@@ -560,6 +573,10 @@ function ConversationTurnBlockInner({
   rollingBackTurn,
   forking = false,
   runningElapsedMs,
+  anchoredTurnStartMs = null,
+  replayedLiveThinking = "",
+  useLiveStore = false,
+  onLiveStreamFrame,
   liveText,
   liveThinking,
   liveStreamRate = null,
@@ -1006,7 +1023,7 @@ function ConversationTurnBlockInner({
                     data-testid="fork-from-turn-btn"
                     className="ui-btn ui-btn-ghost ui-btn-xs"
                     disabled={forking}
-                    style={{ height: 20, padding: "0 5px", fontSize: 11, color: "#7c3aed" }}
+                    style={{ height: 20, padding: "0 5px", fontSize: 11, color: "var(--accent-delegation)" }}
                     onClick={() => onForkFromTurn(turn.turnIndex)}
                     title="从此轮无损分叉新会话 (Fork from here — 保留当前会话不变)"
                   >
@@ -1174,36 +1191,14 @@ function ConversationTurnBlockInner({
               </span>
             )}
             {isStreamingThisTurn ? (
-              <span
-                data-testid="single-live-stopwatch"
-                className="mono"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  fontSize: 11,
-                  color: "var(--accent-primary)",
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                <Loader2 size={12} className="animate-spin" style={{ flexShrink: 0 }} />
-                <span>
-                  {runningElapsedMs > 0 ? formatDurationHuman(runningElapsedMs) : "执行中…"}
-                </span>
-                {liveStreamRate?.active &&
-                  typeof liveStreamRate.tokensPerSec === "number" &&
-                  liveStreamRate.tokensPerSec > 0 && (
-                    <span
-                      data-testid="live-stream-rate"
-                      style={{
-                        color: "var(--text-muted)",
-                        fontVariantNumeric: "tabular-nums",
-                      }}
-                    >
-                      · {formatGenerationRate(liveStreamRate.tokensPerSec, { approximate: true })}
-                    </span>
-                  )}
-              </span>
+              <ActiveLiveStopwatch
+                sessionId={activeStreamSessionId}
+                useLiveStore={useLiveStore}
+                isRunning={isRunning}
+                anchoredTurnStartMs={anchoredTurnStartMs}
+                explicitElapsedMs={runningElapsedMs}
+                liveStreamRateOverride={liveStreamRate}
+              />
             ) : turnDurationMs > 0 ? (
               <span className="mono" style={{ fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
                 · 耗时 {formatDurationHuman(turnDurationMs)}
@@ -1231,19 +1226,25 @@ function ConversationTurnBlockInner({
             )}
           </div>
 
-          {/* 1. Thinking Block (single stable element preserving expanded state across live -> done) */}
-          {(() => {
-            const isThinkingLive = Boolean(isStreamingThisTurn && liveThinking);
-            const activeThinkingText = isThinkingLive ? liveThinking : (turn.thinkingText ?? "");
-            return activeThinkingText ? (
-              <ThinkingBlock
-                key="turn-thinking"
-                text={activeThinkingText}
-                durationMs={turn.thinkingDurationMs}
-                live={isThinkingLive}
-              />
-            ) : null;
-          })()}
+          {/* 1. Thinking Block (leaf-isolated during active streaming to avoid 60fps parent re-renders) */}
+          {isStreamingThisTurn ? (
+            <ActiveLiveThinkingSlot
+              sessionId={activeStreamSessionId}
+              useLiveStore={useLiveStore}
+              isRunning={isRunning}
+              turn={turn}
+              replayedLiveThinking={replayedLiveThinking}
+              liveThinkingOverride={liveThinking}
+              onLiveStreamFrame={onLiveStreamFrame}
+            />
+          ) : turn.thinkingText ? (
+            <ThinkingBlock
+              key="turn-thinking"
+              text={turn.thinkingText}
+              durationMs={turn.thinkingDurationMs}
+              live={false}
+            />
+          ) : null}
 
           {/* 1b. Provider Auto-Failover Banners & ACP Extension Chips (v0.9.0 Wave 2A) */}
           {turn.failovers && turn.failovers.length > 0 && (
@@ -1608,17 +1609,23 @@ function ConversationTurnBlockInner({
               </div>
             )}
 
-          {isStreamingThisTurn && liveText ? (
-            <div key="turn-assistant-body" className="nous-assistant-body">
-              <MarkdownRenderer
-                content={liveText}
-                eventId={`turn_${segmentSessionId}_${turn.turnIndex}`}
-                streaming={true}
-                theme={theme}
-                onFileClick={onOpenFile}
-                linkContext={linkContext}
-              />
-            </div>
+          {isStreamingThisTurn ? (
+            <ActiveLiveBodySlot
+              sessionId={activeStreamSessionId}
+              segmentSessionId={segmentSessionId}
+              useLiveStore={useLiveStore}
+              isRunning={isRunning}
+              turn={turn}
+              botName={bot?.name ?? "Agent"}
+              hasChronologicalBlocks={chronologicalBlocks.length > 0}
+              theme={theme}
+              onOpenFile={onOpenFile}
+              linkContext={linkContext}
+              replayedLiveThinking={replayedLiveThinking}
+              liveTextOverride={liveText}
+              liveThinkingOverride={liveThinking}
+              onLiveStreamFrame={onLiveStreamFrame}
+            />
           ) : !isStreamingThisTurn && turn.assistantFinal && extractedFinal && hasSettledFinalText ? (
             <div key="turn-assistant-body" className="nous-assistant-body">
               <MarkdownRenderer
@@ -1794,10 +1801,6 @@ function ConversationTurnBlockInner({
                   )}
                 </div>
               )}
-            </div>
-          ) : isStreamingThisTurn && !liveThinking && chronologicalBlocks.length === 0 ? (
-            <div style={{ color: "var(--text-muted)", fontSize: 13 }}>
-              {bot?.name ?? "Agent"} 正在处理任务…
             </div>
           ) : null}
 
@@ -1993,7 +1996,7 @@ function ConversationTurnBlockInner({
                         data-testid="assistant-fork-from-turn-btn"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
                         disabled={forking}
-                        style={{ color: "#7c3aed" }}
+                        style={{ color: "var(--accent-delegation)" }}
                         onClick={() => onForkFromTurn(turn.turnIndex)}
                         title="从此轮无损分叉新会话 (Fork from here — 保留原会话不受影响)"
                       >
@@ -2283,7 +2286,7 @@ function ConversationTurnBlockInner({
                   gap: 4,
                   padding: "8px 12px",
                   borderRadius: 10,
-                  border: "1px dashed var(--border-subtle)",
+                  border: "1px dashed var(--border-hairline)",
                   background: "var(--bg-subtle)",
                   color: "var(--text-muted)",
                   fontSize: 12,

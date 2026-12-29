@@ -89,6 +89,37 @@ export function isPathPlatformCompatible(platform: string, candidate: string): b
   return true;
 }
 
+export function isAbsoluteRemotePath(platform: string, rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  if (platform === "win32") {
+    return /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith("\\\\");
+  }
+  return trimmed.startsWith("/");
+}
+
+/**
+ * Returns true if `rawPath` resolves to a filesystem root (`/`, `C:\`, `C:/`, `\`, `\\`, or UNC share root `\\server\share`).
+ */
+export function isFilesystemRootPath(platform: string, rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  // Catch raw Windows/UNC root patterns regardless of declared platform
+  if (/^[a-zA-Z]:[\\/]*$/.test(trimmed)) return true;
+  if (/^\\\\(?:[^\\]+(?:\\[^\\]+)?)?[\\/]*$/.test(trimmed)) return true;
+  if (/^\/+$/.test(trimmed)) return true;
+
+  const norm = normalizeRemotePath(platform, trimmed);
+  if (!norm) return false;
+  if (platform === "win32") {
+    if (norm === "\\" || norm === "\\\\") return true;
+    if (/^[a-zA-Z]:\\?$/.test(norm)) return true;
+    if (/^\\\\[^\\]+(?:\\[^\\]+)?$/.test(norm)) return true;
+    return false;
+  }
+  return norm === "/";
+}
+
 export function slugifyBranchSegment(input: string): string {
   const clean = input
     .trim()

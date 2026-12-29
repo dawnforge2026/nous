@@ -43,10 +43,10 @@ struct SessionsListView: View {
 
     @State private var selectedFilter: SessionFilter = .all
     @State private var searchText: String = ""
-    @State private var searchHits: [SessionSearchHit] = []
+    @State private var globalSearchHits: [GlobalSearchHit] = []
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>? = nil
-    @State private var pendingHighlightTurnIndex: Int? = nil
+    @State private var inspectedSearchWorkstream: (workstreamId: String, docSlug: String?)? = nil
 
     @State private var showNewSessionSheet = false
     @State private var selectedRace: SessionRaceRecord? = nil
@@ -232,28 +232,34 @@ struct SessionsListView: View {
                 .accessibilityIdentifier("sessions-new-button")
             }
         }
-        .searchable(text: $searchText, prompt: L10n.t("Search sessions & transcripts", "搜索会话与记录"))
+        .searchable(
+            text: $searchText,
+            prompt: L10n.t(
+                "Search sessions, messages, workstreams & docs",
+                "搜索会话、消息、工作流与文档"
+            )
+        )
         .onChange(of: searchText) { _, newValue in
             searchTask?.cancel()
             let q = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty else {
-                searchHits = []
+                globalSearchHits = []
                 isSearching = false
                 return
             }
             isSearching = true
             searchTask = Task {
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                try? await Task.sleep(nanoseconds: 280_000_000)
                 guard !Task.isCancelled else { return }
-                let hits = await store.searchSessions(query: q)
+                let hits = await store.searchGlobal(query: q, limit: 30)
                 guard !Task.isCancelled else { return }
-                searchHits = hits
+                globalSearchHits = hits
                 isSearching = false
             }
         }
         .onChange(of: store.selectedSessionId) { _, nextId in
             if nextId == nil {
-                pendingHighlightTurnIndex = nil
+                store.pendingHighlightTurnIndex = nil
             }
         }
         .modifier(ConditionalSessionNavigationDestination(
@@ -261,7 +267,7 @@ struct SessionsListView: View {
             selectedSessionId: $store.selectedSessionId,
             store: store,
             startConversationAtTop: startConversationAtTop,
-            highlightTurnIndex: pendingHighlightTurnIndex
+            highlightTurnIndex: store.pendingHighlightTurnIndex
         ))
         .refreshable {
             await store.refreshActiveHub()
@@ -271,6 +277,31 @@ struct SessionsListView: View {
         }
         .sheet(item: $selectedRace) { race in
             RaceArenaSheetView(store: store, initialRace: race)
+        }
+        .sheet(isPresented: Binding(
+            get: { inspectedSearchWorkstream != nil },
+            set: { if !$0 { inspectedSearchWorkstream = nil } }
+        )) {
+            if let target = inspectedSearchWorkstream {
+                NavigationStack {
+                    WorkstreamDetailView(
+                        store: store,
+                        workstreamId: target.workstreamId,
+                        initialDocSlug: target.docSlug,
+                        onSelectSession: { sid in
+                            inspectedSearchWorkstream = nil
+                            store.selectedSessionId = sid
+                        }
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button(L10n.t("Done", "完成")) {
+                                inspectedSearchWorkstream = nil
+                            }
+                        }
+                    }
+                }
+            }
         }
         .alert(L10n.t("Rename Session", "重命名会话"), isPresented: Binding(
             get: { renamingSession != nil },
@@ -296,7 +327,7 @@ struct SessionsListView: View {
         ) {
             if let target = archivingSession {
                 Button(L10n.t("Archive Anyway", "确认归档"), role: .destructive) {
-                    Task { await store.updateSession(sessionId: target.id, archived: true) }
+                    Task { await store.archiveSession(sessionId: target.id, cancelPendingWakeups: true) }
                     archivingSession = nil
                     archivePreview = nil
                 }
@@ -612,53 +643,152 @@ struct SessionsListView: View {
         .accessibilityIdentifier(id)
     }
 
-    // MARK: - Search Results
+    // MARK: - Unified Global Search Results
 
+    @ViewBuilder
     private var searchResultsSection: some View {
-        Section(L10n.t("Search Results (\(searchHits.count))", "搜索结果 (\(searchHits.count))")) {
-            if isSearching {
+        let grouped = GroupedGlobalSearchResults(hits: globalSearchHits)
+
+        if isSearching {
+            Section(L10n.t("Global Search", "全局搜索")) {
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text(L10n.t("Searching…", "搜索中…"))
+                    Text(L10n.t("Searching sessions, messages, workstreams & docs…", "正在搜索会话、消息、工作流与文档…"))
                         .font(.footnote)
                         .foregroundStyle(NousTheme.inkSecondary)
                 }
                 .listRowBackground(NousTheme.cardBackground)
-            } else if searchHits.isEmpty {
-                Text(L10n.t("No matching sessions", "未找到匹配的会话"))
+            }
+        } else if grouped.isEmpty {
+            Section(L10n.t("Global Search", "全局搜索")) {
+                Text(L10n.t("No matching sessions, messages, workstreams, or docs", "未找到匹配的会话、消息、工作流或文档"))
                     .font(.footnote)
                     .foregroundStyle(NousTheme.inkSecondary)
                     .listRowBackground(NousTheme.cardBackground)
-            } else {
-                ForEach(searchHits) { hit in
-                    Button {
-                        Haptics.light()
-                        pendingHighlightTurnIndex = hit.turnIndex > 0 ? hit.turnIndex : nil
-                        store.selectedSessionId = hit.sessionId
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(hit.sessionTitle ?? "Session \(hit.sessionId.prefix(8))")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(NousTheme.inkPrimary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                if hit.turnIndex > 0 {
-                                    Text(L10n.t("Turn \(hit.turnIndex)", "第 \(hit.turnIndex) 轮"))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(NousTheme.inkTertiary)
-                                }
-                            }
-                            highlightedSnippet(hit.snippet, query: searchText)
-                                .font(.caption)
-                                .lineLimit(2)
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
+            }
+        } else {
+            if !grouped.sessions.isEmpty {
+                Section {
+                    ForEach(grouped.sessions) { hit in
+                        globalSearchHitRow(hit, icon: "bubble.left.and.bubble.right.fill", tint: NousTheme.accent)
                     }
-                    .buttonStyle(.plain)
-                    .listRowBackground(NousTheme.cardBackground)
+                } header: {
+                    Text(L10n.t("Sessions (\(grouped.sessions.count))", "会话 (\(grouped.sessions.count))"))
+                        .accessibilityIdentifier("global-search-section-sessions")
                 }
+            }
+
+            if !grouped.messages.isEmpty {
+                Section {
+                    ForEach(grouped.messages) { hit in
+                        globalSearchHitRow(hit, icon: "text.bubble.fill", tint: NousTheme.ok)
+                    }
+                } header: {
+                    Text(L10n.t("Messages (\(grouped.messages.count))", "消息 (\(grouped.messages.count))"))
+                        .accessibilityIdentifier("global-search-section-messages")
+                }
+            }
+
+            if !grouped.workstreams.isEmpty {
+                Section {
+                    ForEach(grouped.workstreams) { hit in
+                        globalSearchHitRow(hit, icon: "rectangle.3.group.fill", tint: NousTheme.delegation)
+                    }
+                } header: {
+                    Text(L10n.t("Workstreams (\(grouped.workstreams.count))", "工作流 (\(grouped.workstreams.count))"))
+                        .accessibilityIdentifier("global-search-section-workstreams")
+                }
+            }
+
+            if !grouped.docs.isEmpty {
+                Section {
+                    ForEach(grouped.docs) { hit in
+                        globalSearchHitRow(hit, icon: "doc.text.fill", tint: NousTheme.wakeup)
+                    }
+                } header: {
+                    Text(L10n.t("Docs (\(grouped.docs.count))", "文档 (\(grouped.docs.count))"))
+                        .accessibilityIdentifier("global-search-section-docs")
+                }
+            }
+        }
+    }
+
+    private func globalSearchHitRow(_ hit: GlobalSearchHit, icon: String, tint: Color) -> some View {
+        Button {
+            Haptics.light()
+            openGlobalSearchHit(hit)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 24, height: 24)
+                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(hit.title.isEmpty ? hit.rawId : hit.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(NousTheme.inkPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if let turn = hit.turnIndex, turn > 0 {
+                            Text(L10n.t("Turn \(turn)", "第 \(turn) 轮"))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(NousTheme.inkTertiary)
+                        } else if let slug = hit.slug, !slug.isEmpty {
+                            Text(slug)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(NousTheme.inkTertiary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    if !hit.snippet.isEmpty {
+                        highlightedSnippet(hit.snippet, query: searchText)
+                            .font(.caption)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(NousTheme.cardBackground)
+        .accessibilityIdentifier("global-search-hit-\(hit.type.rawValue)-\(hit.rawId)")
+    }
+
+    private func openGlobalSearchHit(_ hit: GlobalSearchHit) {
+        switch hit.type {
+        case .session:
+            if let sid = hit.resolvedSessionId {
+                store.pendingHighlightTurnIndex = nil
+                store.selectedSessionId = sid
+            }
+        case .message:
+            if let sid = hit.resolvedSessionId {
+                store.pendingHighlightTurnIndex = (hit.turnIndex ?? 0) > 0 ? hit.turnIndex : nil
+                store.selectedSessionId = sid
+            }
+        case .workstream:
+            if let wsId = hit.resolvedWorkstreamId {
+                if !useInlineNavigationDestination {
+                    store.selectedSessionId = nil
+                    store.selectedWorkstreamId = wsId
+                } else {
+                    inspectedSearchWorkstream = (workstreamId: wsId, docSlug: nil)
+                }
+            }
+        case .doc:
+            if let wsId = hit.resolvedWorkstreamId {
+                inspectedSearchWorkstream = (workstreamId: wsId, docSlug: hit.slug)
+            }
+        case .unknown:
+            if let sid = hit.resolvedSessionId {
+                store.pendingHighlightTurnIndex = nil
+                store.selectedSessionId = sid
             }
         }
     }
@@ -772,7 +902,7 @@ struct SessionsListView: View {
 
         Button {
             Haptics.light()
-            pendingHighlightTurnIndex = nil
+            store.pendingHighlightTurnIndex = nil
             store.selectedSessionId = session.id
         } label: {
             HStack(alignment: .top, spacing: 11) {
@@ -913,6 +1043,9 @@ struct SessionsListView: View {
 
 struct NewSessionSheetView: View {
     @Bindable var store: MultiHubStore
+    var initialBotId: String? = nil
+    var initialProjectId: String? = nil
+    var initialWorkstreamId: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedBotId: String = ""
@@ -925,7 +1058,7 @@ struct NewSessionSheetView: View {
     @State private var isCreating = false
     @State private var createErrorMessage: String? = nil
 
-    private let efforts = ["", "low", "medium", "high", "xhigh"]
+    private let efforts = ["", "low", "medium", "high", "xhigh", "max"]
 
     private var selectedBot: BotSummary? {
         store.snapshot.bots.first(where: { $0.id == selectedBotId }) ?? store.snapshot.bots.first
@@ -1087,11 +1220,19 @@ struct NewSessionSheetView: View {
                 }
             }
             .onAppear {
-                if let first = store.snapshot.bots.first {
-                    selectedBotId = first.id
-                    selectedModel = first.defaultModel
-                    selectedEffort = first.defaultEffort ?? ""
-                    selectedProjectId = first.defaultProjectId ?? ""
+                let preferredBot = initialBotId.flatMap { bid in
+                    store.snapshot.bots.first(where: { $0.id == bid })
+                } ?? store.snapshot.bots.first
+                if let bot = preferredBot {
+                    selectedBotId = bot.id
+                    selectedModel = bot.defaultModel
+                    selectedEffort = bot.defaultEffort ?? ""
+                    selectedProjectId = initialProjectId ?? bot.defaultProjectId ?? ""
+                } else if let initialProjectId {
+                    selectedProjectId = initialProjectId
+                }
+                if let initialWorkstreamId {
+                    selectedWorkstreamId = initialWorkstreamId
                 }
             }
         }

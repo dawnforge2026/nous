@@ -419,6 +419,7 @@ struct ApprovalCardView: View {
     let requireFaceId: Bool
     var store: MultiHubStore? = nil
     var onOpenSession: (() -> Void)? = nil
+    var onInspectDiff: (() -> Void)? = nil
     let onResolve: (ApprovalDecision) async -> Void
 
     @State private var isSubmitting = false
@@ -427,6 +428,7 @@ struct ApprovalCardView: View {
     @State private var isExpired = false
     @State private var didAutoRefreshOnExpiry = false
     @State private var biometricCancelledHint = false
+    @State private var showInlineDiffSheet = false
 
     private var commandText: String? {
         let preview = approval.commandPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -533,6 +535,35 @@ struct ApprovalCardView: View {
             // Command Preview Box with Crimson Danger Rail, `▶` Matched Line Highlight, Collapsible >8 Lines & Copy
             if let cmd = commandText {
                 commandPreviewBox(cmd)
+            }
+
+            // Compact Inspect Diff button for git/file-mutating L2 approvals
+            if approval.isLikelyGitOrFileMutating && (onInspectDiff != nil || store != nil) {
+                HStack {
+                    Button {
+                        Haptics.light()
+                        if let onInspectDiff {
+                            onInspectDiff()
+                        } else {
+                            showInlineDiffSheet = true
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.forwardslash.minus")
+                                .font(.caption2.weight(.semibold))
+                            Text(L10n.t("Inspect Diff", "查看变更 Diff"))
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(NousTheme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(NousTheme.accentSoft, in: Capsule())
+                        .overlay(Capsule().strokeBorder(NousTheme.accent.opacity(0.26), lineWidth: 0.75))
+                    }
+                    .buttonStyle(CalmPressButtonStyle())
+                    .accessibilityIdentifier("approval-inspect-diff-\(approval.approvalId)")
+                    Spacer()
+                }
             }
 
             if biometricCancelledHint {
@@ -706,6 +737,16 @@ struct ApprovalCardView: View {
             }
             isExpired = true
             await triggerOneTimeExpiryRefresh()
+        }
+        .sheet(isPresented: $showInlineDiffSheet) {
+            if let store {
+                let targetWorktree = store.snapshot.sessions.first(where: { $0.id == approval.sessionId })?.worktreePath
+                SessionDiffSheetView(
+                    store: store,
+                    sessionId: approval.sessionId,
+                    worktreePath: targetWorktree
+                )
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approval-card-\(approval.approvalId)")
@@ -1025,6 +1066,7 @@ struct DecisionCardView: View {
             HStack(spacing: 10) {
                 if let onDismiss {
                     Button {
+                        guard !isSubmitting else { return }
                         Haptics.light()
                         isSubmitting = true
                         Task {
@@ -1046,6 +1088,7 @@ struct DecisionCardView: View {
                 }
 
                 Button {
+                    guard !isSubmitting else { return }
                     Haptics.medium()
                     isSubmitting = true
                     let ids = Array(selectedIds)
@@ -1204,6 +1247,12 @@ private struct FailedJobRowView: View {
 
 // MARK: - Knowledge Draft Row (Expandable Markdown + Approve Bot / Global / Reject)
 
+private enum DraftReviewAction: Equatable {
+    case reject
+    case approveBot
+    case approveGlobal
+}
+
 private struct KnowledgeDraftRowView: View {
     let draft: SkillDraftSummary
     var store: MultiHubStore
@@ -1211,7 +1260,11 @@ private struct KnowledgeDraftRowView: View {
     let onReview: (Bool, String?) async -> Void
 
     @State private var isExpanded = false
-    @State private var isSubmitting = false
+    @State private var submittingAction: DraftReviewAction? = nil
+
+    private var isSubmitting: Bool {
+        submittingAction != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1297,74 +1350,104 @@ private struct KnowledgeDraftRowView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Button(role: .destructive) {
-                    submitReview(approve: false, scope: nil)
-                } label: {
-                    Text(L10n.t("Reject", "拒绝"))
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(NousTheme.danger)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    draftRejectButton
+                    Spacer(minLength: 4)
+                    draftApproveBotButton
+                    draftApproveGlobalButton
                 }
-                .buttonStyle(CalmPressButtonStyle())
-                .disabled(isSubmitting)
-                .opacity(isSubmitting ? 0.45 : 1.0)
 
-                Spacer(minLength: 0)
-
-                Button {
-                    submitReview(approve: true, scope: "bot")
-                } label: {
-                    HStack(spacing: 4) {
-                        if isSubmitting {
-                            ProgressView().controlSize(.mini).tint(.white)
-                        }
-                        Text(L10n.t("Approve (Bot)", "批准 (Bot)"))
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                FlowPillLayout(spacing: 8) {
+                    draftApproveBotButton
+                    draftApproveGlobalButton
+                    draftRejectButton
                 }
-                .buttonStyle(CalmPressButtonStyle())
-                .disabled(isSubmitting)
-                .opacity(isSubmitting ? 0.45 : 1.0)
-
-                Button {
-                    submitReview(approve: true, scope: "global")
-                } label: {
-                    Text(L10n.t("Approve (Global)", "批准 (全局)"))
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(NousTheme.delegationButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(CalmPressButtonStyle())
-                .disabled(isSubmitting)
-                .opacity(isSubmitting ? 0.45 : 1.0)
             }
         }
         .padding(.vertical, 4)
     }
 
-    private func submitReview(approve: Bool, scope: String?) {
-        guard !isSubmitting else { return }
+    private var draftRejectButton: some View {
+        Button(role: .destructive) {
+            submitReview(action: .reject, approve: false, scope: nil)
+        } label: {
+            HStack(spacing: 4) {
+                if submittingAction == .reject {
+                    ProgressView().controlSize(.mini).tint(NousTheme.danger)
+                }
+                Text(L10n.t("Reject", "拒绝"))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(NousTheme.danger)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(NousTheme.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(CalmPressButtonStyle())
+        .disabled(isSubmitting)
+        .opacity(isSubmitting ? 0.45 : 1.0)
+    }
+
+    private var draftApproveBotButton: some View {
+        Button {
+            submitReview(action: .approveBot, approve: true, scope: "bot")
+        } label: {
+            HStack(spacing: 4) {
+                if submittingAction == .approveBot {
+                    ProgressView().controlSize(.mini).tint(.white)
+                }
+                Text(L10n.t("Approve (Bot)", "批准 (Bot)"))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(NousTheme.okButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(CalmPressButtonStyle())
+        .disabled(isSubmitting)
+        .opacity(isSubmitting ? 0.45 : 1.0)
+    }
+
+    private var draftApproveGlobalButton: some View {
+        Button {
+            submitReview(action: .approveGlobal, approve: true, scope: "global")
+        } label: {
+            HStack(spacing: 4) {
+                if submittingAction == .approveGlobal {
+                    ProgressView().controlSize(.mini).tint(.white)
+                }
+                Text(L10n.t("Approve (Global)", "批准 (全局)"))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(NousTheme.delegationButtonBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(CalmPressButtonStyle())
+        .disabled(isSubmitting)
+        .opacity(isSubmitting ? 0.45 : 1.0)
+    }
+
+    private func submitReview(action: DraftReviewAction, approve: Bool, scope: String?) {
+        guard submittingAction == nil else { return }
         if approve {
             Haptics.medium()
         } else {
             Haptics.warning()
         }
-        isSubmitting = true
+        submittingAction = action
         Task {
             await onReview(approve, scope)
-            isSubmitting = false
+            submittingAction = nil
         }
     }
 }

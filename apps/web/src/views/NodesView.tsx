@@ -21,6 +21,7 @@ import {
   Tag,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import "../styles/views-v2.css";
 import {
@@ -53,6 +54,7 @@ export interface NodesViewProps {
   isMacOverlay?: boolean;
   /** Optional left clearance (px) for macOS Overlay traffic lights when sidebar is collapsed. */
   topBarLeftInset?: number;
+  onOpenCuaForNode?: (nodeId: string) => void;
   onOpenTerminalForNode?: (nodeId: string) => void;
   onOpenProject?: (projectId: string) => void;
   onOpenSession?: (sessionId: string) => void;
@@ -63,6 +65,19 @@ export function formatMemoryMb(mb: number): string {
   if (!Number.isFinite(mb) || mb < 0) return "0 MB";
   if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
   return `${Math.round(mb)} MB`;
+}
+
+export function formatEnrollCountdown(remainingSeconds: number): string {
+  if (!Number.isFinite(remainingSeconds) || remainingSeconds <= 0) {
+    return "已过期";
+  }
+  const total = Math.ceil(remainingSeconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  if (mins > 0) {
+    return `剩余 ${mins}分${String(secs).padStart(2, "0")}秒`;
+  }
+  return `剩余 ${secs}秒`;
 }
 
 export interface NodeMemoryMetricSummary {
@@ -180,6 +195,7 @@ export function NodesView({
   sessions,
   isMacOverlay = false,
   topBarLeftInset = 0,
+  onOpenCuaForNode,
   onOpenTerminalForNode,
   onOpenProject,
   onOpenSession,
@@ -191,6 +207,7 @@ export function NodesView({
   const [minting, setMinting] = useState(false);
   const [deletingNodeId, setDeletingNodeId] = useState<string | null>(null);
   const [enrollData, setEnrollData] = useState<{ token: string; expiresAt: number; wsNodeUrl: string } | null>(null);
+  const [enrollSecondsLeft, setEnrollSecondsLeft] = useState<number>(0);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [expandedCuaNodeIds, setExpandedCuaNodeIds] = useState<Record<string, boolean>>({});
   const [doctorModalNodeId, setDoctorModalNodeId] = useState<string | null>(null);
@@ -203,13 +220,62 @@ export function NodesView({
   const onRefreshNodesRef = useRef(onRefreshNodes);
   onRefreshNodesRef.current = onRefreshNodes;
 
+  // Cross-Hub isolation & monotonic sequence fencing
+  const hubUrlRef = useRef(hubUrl);
+  hubUrlRef.current = hubUrl;
+  const prevHubUrlRef = useRef(hubUrl);
+  const enrollSeqRef = useRef(0);
+  const fleetCliSeqRef = useRef(0);
+  const fleetCliCtrlRef = useRef<AbortController | null>(null);
+  const singleNodeCliSeqRef = useRef<Map<string, number>>(new Map());
+
+  // Immediately clear Hub-scoped enroll tokens, CLI reports, and doctor modal when switching Hub URLs
   useEffect(() => {
-    if (!hubUrl) return;
+    if (prevHubUrlRef.current === hubUrl) return;
+    prevHubUrlRef.current = hubUrl;
+    fleetCliCtrlRef.current?.abort();
+    fleetCliCtrlRef.current = null;
+    enrollSeqRef.current += 1;
+    fleetCliSeqRef.current += 1;
+    singleNodeCliSeqRef.current.clear();
+    setEnrollData(null);
+    setEnrollSecondsLeft(0);
+    setCopiedCmd(false);
+    setMinting(false);
+    setCliReportsByNode({});
+    setCliFleetLoading(false);
+    setCliNodeLoadingId(null);
+    setDoctorModalNodeId(null);
+  }, [hubUrl]);
+
+  // Live expiry countdown for minted enroll token
+  useEffect(() => {
+    if (!enrollData) {
+      setEnrollSecondsLeft(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const secs = Math.max(0, Math.ceil((enrollData.expiresAt - Date.now()) / 1000));
+      setEnrollSecondsLeft(secs);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
+    return () => window.clearInterval(timer);
+  }, [enrollData]);
+
+  useEffect(() => {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    fleetCliCtrlRef.current?.abort();
     const ctrl = new AbortController();
+    fleetCliCtrlRef.current = ctrl;
+    const seq = ++fleetCliSeqRef.current;
     setCliFleetLoading(true);
-    void fetchFleetCliVersions(hubUrl, { signal: ctrl.signal })
+    void fetchFleetCliVersions(targetHubUrl, { signal: ctrl.signal })
       .then((res) => {
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || seq !== fleetCliSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+          return;
+        }
         const map: Record<string, NodeCliVersionsReport> = {};
         for (const r of res.nodes) {
           if (r.nodeId) map[r.nodeId] = r;
@@ -220,15 +286,26 @@ export function NodesView({
         // Non-blocking: node list remains fully usable even if CLI audit fails
       })
       .finally(() => {
-        if (!ctrl.signal.aborted) setCliFleetLoading(false);
+        if (!ctrl.signal.aborted && seq === fleetCliSeqRef.current && hubUrlRef.current === targetHubUrl) {
+          setCliFleetLoading(false);
+        }
       });
     return () => ctrl.abort();
   }, [hubUrl]);
 
   async function handleRefreshFleetCliVersions() {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    fleetCliCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    fleetCliCtrlRef.current = ctrl;
+    const seq = ++fleetCliSeqRef.current;
     setCliFleetLoading(true);
     try {
-      const res = await fetchFleetCliVersions(hubUrl, { refresh: true });
+      const res = await fetchFleetCliVersions(targetHubUrl, { refresh: true, signal: ctrl.signal });
+      if (ctrl.signal.aborted || seq !== fleetCliSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       const map: Record<string, NodeCliVersionsReport> = {};
       for (const r of res.nodes) {
         if (r.nodeId) map[r.nodeId] = r;
@@ -240,24 +317,50 @@ export function NodesView({
         toast.success("CLI 巡检完成：已检测的 Agent CLI 均为最新");
       }
     } catch (err) {
+      if (ctrl.signal.aborted || seq !== fleetCliSeqRef.current || hubUrlRef.current !== targetHubUrl) {
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "检查 CLI 更新失败");
     } finally {
-      setCliFleetLoading(false);
+      if (!ctrl.signal.aborted && seq === fleetCliSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setCliFleetLoading(false);
+      }
     }
   }
 
   async function handleRefreshSingleNodeCliVersions(targetNodeId: string) {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    const seq = (singleNodeCliSeqRef.current.get(targetNodeId) ?? 0) + 1;
+    singleNodeCliSeqRef.current.set(targetNodeId, seq);
     setCliNodeLoadingId(targetNodeId);
     try {
-      const report = await checkNodeCliVersions(hubUrl, targetNodeId, { force: true });
+      const report = await checkNodeCliVersions(targetHubUrl, targetNodeId, { force: true });
+      if (
+        singleNodeCliSeqRef.current.get(targetNodeId) !== seq ||
+        hubUrlRef.current !== targetHubUrl
+      ) {
+        return;
+      }
       setCliReportsByNode((prev) => ({
         ...prev,
         [targetNodeId]: { ...report, nodeId: targetNodeId },
       }));
     } catch (err) {
+      if (
+        singleNodeCliSeqRef.current.get(targetNodeId) !== seq ||
+        hubUrlRef.current !== targetHubUrl
+      ) {
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "节点 CLI 检测失败");
     } finally {
-      setCliNodeLoadingId((prev) => (prev === targetNodeId ? null : prev));
+      if (
+        singleNodeCliSeqRef.current.get(targetNodeId) === seq &&
+        hubUrlRef.current === targetHubUrl
+      ) {
+        setCliNodeLoadingId((prev) => (prev === targetNodeId ? null : prev));
+      }
     }
   }
 
@@ -270,22 +373,30 @@ export function NodesView({
   }, []);
 
   async function handleMintEnrollToken() {
+    const targetHubUrl = hubUrl;
+    if (!targetHubUrl) return;
+    const seq = ++enrollSeqRef.current;
     setMinting(true);
     try {
       const res = await hubFetch<{ token: string; expiresAt: number; wsNodeUrl: string }>(
-        hubUrl,
+        targetHubUrl,
         "/api/v1/nodes/enroll-token",
         {
           method: "POST",
           body: JSON.stringify({ ttlSeconds: 600 }),
         },
       );
+      if (seq !== enrollSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
+      setCopiedCmd(false);
       setEnrollData(res);
       toast.success("已生成 10 分钟有效的新节点配对凭证");
     } catch (err) {
+      if (seq !== enrollSeqRef.current || hubUrlRef.current !== targetHubUrl) return;
       toast.error(err instanceof Error ? err.message : "生成配对凭证失败");
     } finally {
-      setMinting(false);
+      if (seq === enrollSeqRef.current && hubUrlRef.current === targetHubUrl) {
+        setMinting(false);
+      }
     }
   }
 
@@ -446,44 +557,136 @@ export function NodesView({
           </p>
 
           {/* Enroll Command Box */}
-          {enrollData && (
-            <div
-              style={{
-                border: "1px solid var(--accent-primary)",
-                borderRadius: "var(--radius-md)",
-                padding: 14,
-                background: "var(--accent-soft)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12.5, gap: 8, flexWrap: "wrap" }}>
-                <strong>在新机器上运行以下命令接入当前 Hub（10 分钟内单次有效）</strong>
-                <button type="button" className="ui-btn ui-btn-xs" onClick={() => void handleCopyCmd()}>
-                  {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
-                  <span>{copiedCmd ? "已复制" : "复制命令"}</span>
-                </button>
-              </div>
-              <pre
-                className="mono"
+          {enrollData && (() => {
+            const enrollExpired = enrollSecondsLeft <= 0;
+            return (
+              <div
+                data-testid="node-enroll-box"
                 style={{
-                  margin: 0,
-                  padding: "8px 10px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-surface)",
-                  border: "1px solid var(--border-hairline)",
-                  fontSize: 12,
-                  overflowX: "auto",
+                  border: `1px solid ${enrollExpired ? "var(--status-danger)" : "var(--accent-primary)"}`,
+                  borderRadius: "var(--radius-md)",
+                  padding: 14,
+                  background: enrollExpired ? "var(--status-danger-bg)" : "var(--accent-soft)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
                 }}
               >
-                {enrollCmd}
-              </pre>
-            </div>
-          )}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12.5, gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong>
+                      {enrollExpired
+                        ? "该节点配对凭证已过期，请重新生成"
+                        : "在新机器上运行以下命令接入当前 Hub（10 分钟内单次有效）"}
+                    </strong>
+                    <span
+                      data-testid="node-enroll-countdown"
+                      data-expired={enrollExpired ? "true" : "false"}
+                      className={`ui-badge mono ${enrollExpired ? "ui-badge-danger" : "ui-badge-ok"}`}
+                    >
+                      {formatEnrollCountdown(enrollSecondsLeft)}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {enrollExpired ? (
+                      <button
+                        type="button"
+                        className="ui-btn ui-btn-primary ui-btn-xs"
+                        disabled={minting}
+                        onClick={() => void handleMintEnrollToken()}
+                      >
+                        <KeyRound size={12} />
+                        <span>{minting ? "生成中..." : "重新生成"}</span>
+                      </button>
+                    ) : (
+                      <button type="button" className="ui-btn ui-btn-xs" onClick={() => void handleCopyCmd()}>
+                        {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copiedCmd ? "已复制" : "复制命令"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="node-enroll-dismiss-btn"
+                      className="ui-btn ui-btn-ghost ui-btn-xs"
+                      aria-label="关闭配对命令"
+                      title="关闭配对命令"
+                      onClick={() => {
+                        setEnrollData(null);
+                        setCopiedCmd(false);
+                      }}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+                <pre
+                  className="mono"
+                  style={{
+                    margin: 0,
+                    padding: "8px 10px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-hairline)",
+                    fontSize: 12,
+                    overflowX: "auto",
+                    opacity: enrollExpired ? 0.55 : 1,
+                    textDecoration: enrollExpired ? "line-through" : "none",
+                  }}
+                >
+                  {enrollCmd}
+                </pre>
+              </div>
+            );
+          })()}
 
-          {/* Equal-height balanced responsive Node Cards Grid */}
-          <div className="v2-nodes-grid" data-testid="nodes-grid">
+          {/* Equal-height balanced responsive Node Cards Grid or Empty State */}
+          {nodes.length === 0 ? (
+            <div
+              className="nous-card"
+              data-testid="nodes-empty-state"
+              style={{
+                padding: "36px 24px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                textAlign: "center",
+                gap: 10,
+              }}
+            >
+              <div
+                style={{
+                  width: 44,
+                  height: 44,
+                  borderRadius: "var(--radius-md)",
+                  background: "var(--accent-soft)",
+                  color: "var(--accent-primary)",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Server size={20} />
+              </div>
+              <div style={{ fontSize: 14.5, fontWeight: 650, color: "var(--text-primary)" }}>
+                尚未接入任何执行节点
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--text-muted)", maxWidth: 460, lineHeight: 1.6 }}>
+                在任意 macOS、Linux 或 Windows 主机上运行一次性配对命令，即可将该机器注册为 Nous 执行节点，用于代码执行、Worktree 隔离与浏览器接管。
+              </div>
+              <button
+                type="button"
+                className="ui-btn ui-btn-primary ui-btn-sm"
+                data-testid="nodes-empty-enroll-btn"
+                disabled={minting}
+                onClick={() => void handleMintEnrollToken()}
+                style={{ marginTop: 4 }}
+              >
+                <KeyRound size={14} />
+                <span>{minting ? "生成中..." : "生成新节点配对 Token"}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="v2-nodes-grid" data-testid="nodes-grid">
             {nodes.map((node) => {
               const nodeProjects = projects.filter((p) => p.nodeId === node.id);
               const activeNodeSessions = selectActiveNodeSessions(sessions, node.id);
@@ -521,6 +724,20 @@ export function NodesView({
                       </div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      {onOpenCuaForNode && (
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-primary ui-btn-xs"
+                          data-testid={`node-open-cua-btn-${node.id}`}
+                          disabled={!online}
+                          onClick={() => onOpenCuaForNode(node.id)}
+                          title={online ? "打开该节点的远程桌面 CUA 控制台" : "节点离线，无法打开远程桌面 CUA"}
+                          style={{ whiteSpace: "nowrap" }}
+                        >
+                          <Monitor size={12} />
+                          <span>远程桌面 CUA</span>
+                        </button>
+                      )}
                       {online && (
                         <button
                           type="button"
@@ -847,7 +1064,8 @@ export function NodesView({
                 </div>
               );
             })}
-          </div>
+            </div>
+          )}
         </div>
       </div>
 

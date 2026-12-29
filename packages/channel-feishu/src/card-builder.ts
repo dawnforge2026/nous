@@ -17,7 +17,10 @@ function mapButtonType(style?: OutboundAction["style"]): "primary" | "danger" | 
   return "default";
 }
 
-function buildButtonBehaviors(act: OutboundAction): Array<Record<string, unknown>> {
+function buildButtonBehaviors(
+  act: OutboundAction,
+  threadKey?: string,
+): Array<Record<string, unknown>> {
   if (typeof act.url === "string" && act.url.trim().length > 0) {
     return [
       {
@@ -32,6 +35,7 @@ function buildButtonBehaviors(act: OutboundAction): Array<Record<string, unknown
       value: {
         actionId: act.id,
         ...act.payload,
+        ...(threadKey && act.payload.threadKey === undefined ? { threadKey } : {}),
       },
     },
   ];
@@ -67,7 +71,7 @@ export function buildFeishuCard20(res: OutboundResponse): FeishuCard20 {
               text: { tag: "plain_text", content: act.label },
               type: mapButtonType(act.style),
               width: "fill",
-              behaviors: buildButtonBehaviors(act),
+              behaviors: buildButtonBehaviors(act, res.threadKey),
             },
           ],
         })),

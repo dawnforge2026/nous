@@ -346,6 +346,11 @@ struct SettingsSheetView: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                await notificationManager?.refreshAuthorizationStatus()
+                await loadExistingPushConfig()
+                await store.refreshAuxiliaryData()
+            }
             .scrollContentBackground(.hidden)
             .background(NousTheme.surface)
             .navigationTitle(L10n.t("Settings", "设置"))

@@ -1,5 +1,8 @@
 import NousCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 private enum VoiceSpeechLocale: String, CaseIterable, Identifiable {
     case zhCN = "zh-CN"
@@ -29,18 +32,27 @@ private enum VoiceDispatchTarget: String, CaseIterable, Identifiable {
 struct VoiceDispatchOverlay: View {
     @Bindable var store: MultiHubStore
     let preferredBot: BotSummary?
+    var initialBotQuery: String? = nil
     var autoStartListening: Bool = false
     let onDismiss: () -> Void
+
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var dispatcher = VoiceDispatcher()
     @State private var selectedBotId: String? = nil
     @State private var editablePrompt: String = ""
     @State private var speechLocale: VoiceSpeechLocale = AppLocale.resolve() == .zhHans ? .zhCN : .enUS
     @State private var dispatchTarget: VoiceDispatchTarget = .newSession
+    @State private var isDispatching = false
+    @State private var dispatchError: String? = nil
+    @State private var emptyAudioHint = false
 
     private var effectiveBot: BotSummary? {
         if let id = selectedBotId, let match = store.snapshot.bots.first(where: { $0.id == id }) {
             return match
+        }
+        if let query = initialBotQuery, let matched = store.resolveBot(matching: query) {
+            return matched
         }
         return dispatcher.routedResult?.targetBot ?? preferredBot ?? store.snapshot.bots.first
     }
@@ -51,12 +63,43 @@ struct VoiceDispatchOverlay: View {
     }
 
     private var canDispatch: Bool {
+        guard !isDispatching else { return false }
         let trimmed = editablePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         if dispatchTarget == .activeSession, activeSession != nil {
             return true
         }
         return effectiveBot != nil
+    }
+
+    private var localizedSpeechError: String? {
+        guard let raw = dispatcher.errorMessage, !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        if lower.contains("microphone permission") {
+            return L10n.t(
+                "Microphone permission is required for voice dispatch.",
+                "需要麦克风权限才能使用语音派单。"
+            )
+        }
+        if lower.contains("speech recognition permission") {
+            return L10n.t(
+                "Speech recognition permission is required.",
+                "需要语音识别权限才能转写语音指令。"
+            )
+        }
+        if lower.contains("unavailable for the current locale") {
+            return L10n.t(
+                "Speech recognizer is unavailable for the current locale.",
+                "当前语言暂不支持系统语音识别。"
+            )
+        }
+        if lower.contains("audio input device is unavailable") {
+            return L10n.t(
+                "Audio input device is unavailable in this environment.",
+                "当前环境未检测到可用音频输入设备。"
+            )
+        }
+        return raw
     }
 
     var body: some View {
@@ -180,16 +223,64 @@ struct VoiceDispatchOverlay: View {
                     }
                     .padding(.horizontal)
 
-                    if let err = dispatcher.errorMessage {
-                        HStack(spacing: 6) {
+                    if let err = dispatchError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(NousTheme.danger)
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(NousTheme.danger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                        }
+                        .padding(10)
+                        .calmCard(
+                            cornerRadius: 11,
+                            fill: NousTheme.danger.opacity(0.08),
+                            border: NousTheme.danger.opacity(0.28)
+                        )
+                        .padding(.horizontal)
+                        .accessibilityIdentifier("voice-dispatch-error-banner")
+                    }
+
+                    if let err = localizedSpeechError {
+                        HStack(spacing: 8) {
                             Image(systemName: "info.circle")
                                 .foregroundStyle(NousTheme.warn)
                             Text(err)
                                 .font(.caption)
                                 .foregroundStyle(NousTheme.inkSecondary)
-                            Spacer()
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            if dispatcher.permissionDenied {
+                                Button(L10n.t("Open Settings", "打开设置")) {
+                                    #if canImport(UIKit)
+                                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                                        UIApplication.shared.open(url)
+                                    }
+                                    #endif
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(NousTheme.primaryButtonBg)
+                                .controlSize(.mini)
+                                .accessibilityIdentifier("voice-open-settings-button")
+                            }
                         }
                         .padding(.horizontal)
+                    } else if emptyAudioHint {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform.slash")
+                                .foregroundStyle(NousTheme.inkTertiary)
+                            Text(L10n.t(
+                                "No speech detected — tap Speak Task to try again or edit text directly.",
+                                "未检测到语音输入，可再次点击说话或直接编辑文本。"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(NousTheme.inkSecondary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal)
+                        .accessibilityIdentifier("voice-empty-audio-hint")
                     }
                 }
                 .padding(.top, 12)
@@ -213,6 +304,21 @@ struct VoiceDispatchOverlay: View {
             .onDisappear {
                 dispatcher.cancel()
             }
+            .onChange(of: scenePhase) { _, nextPhase in
+                if nextPhase != .active && dispatcher.isListening {
+                    dispatcher.cancel()
+                }
+            }
+            .onChange(of: store.snapshot.bots) { _, _ in
+                if selectedBotId == nil, let query = initialBotQuery, let matched = store.resolveBot(matching: query) {
+                    selectedBotId = matched.id
+                }
+            }
+            .onChange(of: editablePrompt) { _, nextPrompt in
+                if !nextPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    emptyAudioHint = false
+                }
+            }
             .onChange(of: speechLocale) { _, nextLocale in
                 guard dispatcher.isListening else { return }
                 Haptics.selection()
@@ -225,17 +331,23 @@ struct VoiceDispatchOverlay: View {
                     )
                 }
             }
-            .onChange(of: dispatcher.partialTranscript) { _, _ in
+            .onChange(of: dispatcher.partialTranscript) { _, nextTranscript in
+                guard !nextTranscript.isEmpty else { return }
+                emptyAudioHint = false
+                dispatchError = nil
                 if let routed = dispatcher.routedResult {
                     editablePrompt = routed.prompt
                     if routed.matchedPrefix, let bot = routed.targetBot {
                         selectedBotId = bot.id
                     }
                 } else {
-                    editablePrompt = dispatcher.partialTranscript
+                    editablePrompt = nextTranscript
                 }
             }
             .task {
+                if selectedBotId == nil, let query = initialBotQuery, let matched = store.resolveBot(matching: query) {
+                    selectedBotId = matched.id
+                }
                 if autoStartListening && !store.isShowcaseMode {
                     await dispatcher.startListening(
                         bots: store.snapshot.bots,
@@ -271,17 +383,27 @@ struct VoiceDispatchOverlay: View {
                     )
                 }
                 .buttonStyle(CalmPressButtonStyle())
+                .disabled(isDispatching)
+                .opacity(isDispatching ? 0.45 : 1.0)
                 .accessibilityIdentifier("voice-listen-toggle-button")
 
                 Button {
                     dispatchNow()
                 } label: {
-                    Label(
-                        (dispatchTarget == .activeSession && activeSession != nil)
-                            ? L10n.t("Send", "发送到会话")
-                            : L10n.t("Dispatch", "发送任务"),
-                        systemImage: "paperplane.fill"
-                    )
+                    HStack(spacing: 6) {
+                        if isDispatching {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "paperplane.fill")
+                        }
+                        Text(
+                            (dispatchTarget == .activeSession && activeSession != nil)
+                                ? L10n.t("Send", "发送到会话")
+                                : L10n.t("Dispatch", "发送任务")
+                        )
+                    }
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
@@ -304,20 +426,28 @@ struct VoiceDispatchOverlay: View {
     }
 
     private func toggleListening() {
+        guard !isDispatching else { return }
         if dispatcher.isListening {
             Haptics.light()
             Task {
-                if let routed = await dispatcher.stopListeningAndFinalize() {
-                    editablePrompt = routed.prompt
-                    if let bot = routed.targetBot {
+                let routed = await dispatcher.stopListeningAndFinalize()
+                let spoken = routed?.prompt.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !spoken.isEmpty {
+                    emptyAudioHint = false
+                    editablePrompt = spoken
+                    if let bot = routed?.targetBot, routed?.matchedPrefix == true || selectedBotId == nil {
                         selectedBotId = bot.id
                     }
-                    if store.voiceReleaseToSend && !routed.prompt.isEmpty {
+                    if store.voiceReleaseToSend {
                         dispatchNow()
                     }
+                } else {
+                    emptyAudioHint = true
                 }
             }
         } else {
+            emptyAudioHint = false
+            dispatchError = nil
             Haptics.medium()
             Task {
                 await dispatcher.startListening(
@@ -331,25 +461,45 @@ struct VoiceDispatchOverlay: View {
     }
 
     private func dispatchNow() {
+        guard !isDispatching else { return }
         let prompt = editablePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
 
-        if dispatchTarget == .activeSession, let session = activeSession {
-            Haptics.success()
-            dispatcher.cancel()
-            onDismiss()
-            Task {
-                _ = await store.sendTurnOrSteer(sessionId: session.id, text: prompt)
-            }
-            return
-        }
+        let targetSession = (dispatchTarget == .activeSession) ? activeSession : nil
+        let targetBot = effectiveBot
+        guard targetSession != nil || targetBot != nil else { return }
 
-        guard let bot = effectiveBot else { return }
-        Haptics.success()
+        isDispatching = true
+        dispatchError = nil
+        emptyAudioHint = false
         dispatcher.cancel()
-        onDismiss()
+
         Task {
-            await store.startNewSession(botId: bot.id, title: String(prompt.prefix(48)), initialPrompt: prompt)
+            let ok: Bool
+            if let session = targetSession {
+                ok = await store.sendTurnOrSteer(sessionId: session.id, text: prompt)
+            } else if let bot = targetBot {
+                ok = await store.startNewSession(
+                    botId: bot.id,
+                    title: String(prompt.prefix(48)),
+                    initialPrompt: prompt
+                )
+            } else {
+                ok = false
+            }
+
+            isDispatching = false
+            if ok {
+                Haptics.success()
+                onDismiss()
+            } else {
+                Haptics.error()
+                dispatchError = store.lastErrorMessage
+                    ?? L10n.t(
+                        "Failed to dispatch task. Your transcript has been preserved.",
+                        "任务发送失败，已保留当前转写内容，请重试。"
+                    )
+            }
         }
     }
 }
@@ -359,11 +509,13 @@ struct AudioWaveformView: View {
     let level: Float
     let isListening: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private let barWeights: [CGFloat] = [0.35, 0.55, 0.80, 0.95, 0.72, 1.0, 0.88, 0.65, 0.92, 0.78, 0.50, 0.35]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08, paused: !isListening)) { ctx in
-            waveformBars(phase: ctx.date.timeIntervalSinceReferenceDate * 6.0)
+        TimelineView(.animation(minimumInterval: 0.08, paused: !isListening || reduceMotion)) { ctx in
+            waveformBars(phase: reduceMotion ? 0 : ctx.date.timeIntervalSinceReferenceDate * 6.0)
         }
     }
 
@@ -371,14 +523,14 @@ struct AudioWaveformView: View {
         HStack(spacing: 4) {
             ForEach(Array(barWeights.enumerated()), id: \.offset) { idx, weight in
                 let clampedLevel = CGFloat(max(Float(0.15), level))
-                let oscillation = CGFloat(0.7 + 0.3 * sin(phase + Double(idx) * 0.7))
+                let oscillation: CGFloat = reduceMotion ? 1.0 : CGFloat(0.7 + 0.3 * sin(phase + Double(idx) * 0.7))
                 let wave: CGFloat = isListening
                     ? (0.25 + 0.75 * clampedLevel * weight * oscillation)
                     : 0.14
                 Capsule()
                     .fill(isListening ? NousTheme.accent : NousTheme.hairline)
                     .frame(width: 4, height: max(5, 32 * wave))
-                    .animation(.easeOut(duration: 0.1), value: level)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: level)
             }
         }
         .frame(height: 32)

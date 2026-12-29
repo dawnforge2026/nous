@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import WebSocket from "ws";
 import {
   BrowserNetworkRequestSummarySchema,
@@ -57,13 +58,29 @@ const NAVIGATION_CAPABLE_ACTIONS = new Set<BrowserActionParams["action"]>([
   "open",
   "click",
   "dblclick",
+  "hover",
+  "fill",
+  "insert_text",
   "press",
+  "select",
+  "scroll",
+  "upload",
   "back",
   "forward",
   "reload",
   "wait",
   "dialog",
   "frame",
+]);
+
+const OBSERVATION_DOMAIN_CHECK_ACTIONS = new Set<BrowserActionParams["action"]>([
+  "snapshot",
+  "get_text",
+  "network",
+  "screenshot",
+  "errors",
+  "console",
+  "get_url",
 ]);
 
 export type BrowserGuardErrorCode =
@@ -447,8 +464,36 @@ export function redactBrowserText(text: string): string {
   return out;
 }
 
+function isBlockedCloudMetadataHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "").split("%")[0] ?? "";
+  if (!host) return false;
+  if (
+    host === "169.254.169.254" ||
+    host === "169.254.170.2" ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog" ||
+    host === "fd00:ec2::254" ||
+    host === "fd00:0ec2::254" ||
+    host === "fd00:ec2:0:0:0:0:0:254"
+  ) {
+    return true;
+  }
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  if (/^::ffff:169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) {
+    return true;
+  }
+  // IPv4-mapped IPv6 hex form of 169.254.x.x (`::ffff:a9fe:*`)
+  if (/^::ffff:a9fe:[0-9a-f]{1,4}$/.test(host)) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Enforces strict http/https scheme allowlist (plus optional `about:blank` for initial empty tab).
+ * Enforces strict http/https scheme allowlist (plus optional `about:blank` for initial empty tab)
+ * and blocks cloud instance metadata endpoints (`169.254.169.254`, `169.254.0.0/16`, `fd00:ec2::254`).
  */
 function assertSafeBrowserUrl(
   label: string,
@@ -469,6 +514,12 @@ function assertSafeBrowserUrl(
     throw new BrowserGuardError(
       "BROWSER_SCHEME_BLOCKED",
       `Disallowed URL scheme "${parsed.protocol}" for ${label}; only http: and https: are permitted.`,
+    );
+  }
+  if (isBlockedCloudMetadataHost(parsed.hostname)) {
+    throw new BrowserGuardError(
+      "BROWSER_DOMAIN_BLOCKED",
+      `Disallowed cloud metadata host "${parsed.hostname}" for ${label}.`,
     );
   }
   return safe;
@@ -1295,9 +1346,12 @@ export class BrowserBridge {
           throw err;
         }
 
-        const needsDomainContainment =
+        const isNavOrInteractiveDomainCheck =
           lease.allowedDomains.length > 0 && NAVIGATION_CAPABLE_ACTIONS.has(params.action);
-        const preActionTabs = needsDomainContainment
+        const isObservationDomainCheck =
+          lease.allowedDomains.length > 0 && OBSERVATION_DOMAIN_CHECK_ACTIONS.has(params.action);
+        const needsDomainContainment = isNavOrInteractiveDomainCheck || isObservationDomainCheck;
+        const preActionTabs = isNavOrInteractiveDomainCheck
           ? await this.tryListRawTabsForLease(lease, runOpts)
           : null;
 
@@ -1406,13 +1460,18 @@ export class BrowserBridge {
           case "fill": {
             if (!params.target) throw new Error("browser.action fill requires `target` ref/selector");
             const safeTarget = assertNonFlagArg("fill target", params.target);
-            args = observe
+            // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`
+            const fillCmd = observe
               ? ["--observe", "fill", safeTarget, "--", params.value ?? ""]
               : ["fill", safeTarget, "--", params.value ?? ""];
+            args = ["batch", "--json", "--omit-command"];
+            runOpts.stdin = JSON.stringify([fillCmd]);
             break;
           }
           case "insert_text": {
-            args = ["keyboard", "inserttext", "--", params.value ?? ""];
+            // Zero-argv secret handling: pass value via stdin `batch --json --omit-command`
+            args = ["batch", "--json", "--omit-command"];
+            runOpts.stdin = JSON.stringify([["keyboard", "inserttext", "--", params.value ?? ""]]);
             break;
           }
           case "press": {
@@ -1556,6 +1615,14 @@ export class BrowserBridge {
 
         try {
           const { stdout } = await this.runForLease(lease, args, runOpts);
+          if (
+            (params.action === "fill" || params.action === "insert_text") &&
+            this.hasBatchFailure(stdout)
+          ) {
+            throw new Error(
+              params.action === "insert_text" ? "Browser text input failed" : "Browser fill action failed",
+            );
+          }
           if (pendingUrlUpdate) {
             lease.url = pendingUrlUpdate;
           }
@@ -1628,18 +1695,10 @@ export class BrowserBridge {
             };
           }
 
-          const shouldRedactOutput =
-            params.action === "snapshot" ||
-            params.action === "get_text" ||
-            params.action === "errors" ||
-            params.action === "console" ||
-            params.action === "dialog" ||
-            observe;
-
           return {
             leaseId: lease.leaseId,
             action: params.action,
-            output: shouldRedactOutput ? redactBrowserText(stdout) : stdout,
+            output: redactBrowserText(stdout),
           };
         } catch (err) {
           if (isSessionResetError(err)) {
@@ -1671,7 +1730,10 @@ export class BrowserBridge {
               );
             }
           }
-          if (params.action === "insert_text") {
+          if (
+            (params.action === "insert_text" || params.action === "fill") &&
+            !(err instanceof BrowserGuardError)
+          ) {
             throw sanitizeInsertTextError(err, params.value ?? "");
           }
           throw err;
@@ -2048,102 +2110,117 @@ export class BrowserBridge {
     const profileDir = join(this.profilesDir, profileKey);
     mkdirSync(profileDir, { recursive: true });
 
-    const streamPort = await this.ensureUpstreamStreamPort(profileKey, profileDir);
-
-    // Re-check viewer cap after async port resolution in case concurrent connects raced
-    const racingExisting = this.streams.get(viewerKey);
-    if (racingExisting) {
-      this.closeViewerEntry(racingExisting, "replaced");
-    }
-    if (this.getProfileStreams(profileKey).length >= MAX_VIEWERS_PER_PROFILE) {
-      throw new Error(
-        `Browser stream viewer limit (${MAX_VIEWERS_PER_PROFILE}) reached for profile "${profileKey}"`,
-      );
-    }
-
-    const wsUrl = `ws://127.0.0.1:${streamPort}/?pacing=ack&maxFps=${maxFps}`;
-    const ws = this.createStreamSocket(wsUrl);
-
-    const active: ActiveStream = {
-      profileId: profileKey,
-      viewerId,
-      viewerKey,
-      ws,
-      streamPort,
-      maxFps,
-      framesForwarded: 0,
-      acksForwarded: 0,
-      closeNotified: false,
-      onFrame: opts.onFrame,
-      onEvent: opts.onEvent,
-      onClose: opts.onClose,
-    };
-
-    // Register stream and attach listeners BEFORE awaiting open so immediate frame 1,
-    // initial status/tabs events, and synchronous acks never race (`AGENTS.md` §5).
-    this.streams.set(viewerKey, active);
-
+    // Hold streamInitLocks across port resolution, `this.streams.set(...)`, and immediate listener
+    // attachment so a concurrent `stopStream` -> `disableUpstreamStream` can never disable the
+    // upstream server out from under us AND immediate server frames never race (`AGENTS.md` §5).
     let opened = false;
+    const { streamPort, wsUrl, ws, active, openPromise } = await this.withKeyedLock(
+      this.streamInitLocks,
+      profileKey,
+      async () => {
+        const port = await this.ensureUpstreamStreamPortLocked(profileKey, profileDir);
 
-    ws.on("message", (raw) => {
-      this.handleIncomingStreamMessage(active, raw);
-    });
-
-    ws.on("error", (err) => {
-      if (!opened) return;
-      const detail = err instanceof Error ? err.message : String(err);
-      this.handleStreamClosed(active, `stream_error: ${redactBrowserText(detail)}`);
-    });
-
-    ws.on("close", (code, reasonBuf) => {
-      if (!opened) {
-        if (this.streams.get(viewerKey) === active) {
-          this.streams.delete(viewerKey);
+        // Re-check viewer cap after async port resolution in case concurrent connects raced
+        const racingExisting = this.streams.get(viewerKey);
+        if (racingExisting) {
+          this.closeViewerEntry(racingExisting, "replaced");
         }
-        return;
-      }
-      const rawReason = reasonBuf?.length ? reasonBuf.toString("utf-8") : undefined;
-      const reason =
-        active.closeReason ??
-        (rawReason || (typeof code === "number" && code !== 1000 ? `closed_${code}` : "closed"));
-      this.handleStreamClosed(active, reason);
-    });
+        if (this.getProfileStreams(profileKey).length >= MAX_VIEWERS_PER_PROFILE) {
+          throw new Error(
+            `Browser stream viewer limit (${MAX_VIEWERS_PER_PROFILE}) reached for profile "${profileKey}"`,
+          );
+        }
 
+        const url = `ws://127.0.0.1:${port}/?pacing=ack&maxFps=${maxFps}`;
+        const socket = this.createStreamSocket(url);
+
+        const entry: ActiveStream = {
+          profileId: profileKey,
+          viewerId,
+          viewerKey,
+          ws: socket,
+          streamPort: port,
+          maxFps,
+          framesForwarded: 0,
+          acksForwarded: 0,
+          closeNotified: false,
+          onFrame: opts.onFrame,
+          onEvent: opts.onEvent,
+          onClose: opts.onClose,
+        };
+
+        // Register stream and attach listeners BEFORE awaiting open so immediate frame 1,
+        // initial status/tabs events, and synchronous acks never race (`AGENTS.md` §5).
+        this.streams.set(viewerKey, entry);
+
+        socket.on("message", (raw) => {
+          this.handleIncomingStreamMessage(entry, raw);
+        });
+
+        socket.on("error", (err) => {
+          if (!opened) return;
+          const detail = err instanceof Error ? err.message : String(err);
+          this.handleStreamClosed(entry, `stream_error: ${redactBrowserText(detail)}`);
+        });
+
+        socket.on("close", (code, reasonBuf) => {
+          if (!opened) {
+            if (this.streams.get(viewerKey) === entry) {
+              this.streams.delete(viewerKey);
+            }
+            return;
+          }
+          const rawReason = reasonBuf?.length ? reasonBuf.toString("utf-8") : undefined;
+          const reason =
+            entry.closeReason ??
+            (rawReason || (typeof code === "number" && code !== 1000 ? `closed_${code}` : "closed"));
+          this.handleStreamClosed(entry, reason);
+        });
+
+        const pendingOpen = new Promise<void>((resolveOpen, rejectOpen) => {
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            socket.off("open", onOpen);
+            socket.off("error", onOpenError);
+            socket.off("close", onOpenClose);
+            if (err) rejectOpen(err);
+            else resolveOpen();
+          };
+          const timer = setTimeout(
+            () => finish(new Error(`Timeout connecting to ${url}`)),
+            8000,
+          );
+          const onOpen = () => {
+            opened = true;
+            entry.onEvent?.({
+              type: "stream_ready",
+              profileId: profileKey,
+              viewerId,
+              streamPort: port,
+            });
+            finish();
+          };
+          const onOpenError = (err: Error) => finish(err);
+          const onOpenClose = () =>
+            finish(new Error(`Stream socket closed before opening (${url})`));
+
+          socket.once("open", onOpen);
+          socket.once("error", onOpenError);
+          socket.once("close", onOpenClose);
+        });
+        // Prevent unhandled rejection if caller fails before awaiting `openPromise`
+        pendingOpen.catch(() => undefined);
+
+        return { streamPort: port, wsUrl: url, ws: socket, active: entry, openPromise: pendingOpen };
+      },
+    );
+
+    void wsUrl;
     try {
-      await new Promise<void>((resolveOpen, rejectOpen) => {
-        let settled = false;
-        const finish = (err?: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          ws.off("open", onOpen);
-          ws.off("error", onOpenError);
-          ws.off("close", onOpenClose);
-          if (err) rejectOpen(err);
-          else resolveOpen();
-        };
-        const timer = setTimeout(
-          () => finish(new Error(`Timeout connecting to ${wsUrl}`)),
-          8000,
-        );
-        const onOpen = () => {
-          opened = true;
-          active.onEvent?.({
-            type: "stream_ready",
-            profileId: profileKey,
-            viewerId,
-            streamPort,
-          });
-          finish();
-        };
-        const onOpenError = (err: Error) => finish(err);
-        const onOpenClose = () =>
-          finish(new Error(`Stream socket closed before opening (${wsUrl})`));
-
-        ws.once("open", onOpen);
-        ws.once("error", onOpenError);
-        ws.once("close", onOpenClose);
-      });
+      await openPromise;
     } catch (err) {
       if (this.streams.get(viewerKey) === active) {
         this.streams.delete(viewerKey);
@@ -2673,24 +2750,24 @@ export class BrowserBridge {
     }
   }
 
-  private async ensureUpstreamStreamPort(profileKey: string, profileDir: string): Promise<number> {
-    return this.withKeyedLock(this.streamInitLocks, profileKey, async () => {
-      let status = await this.getStreamStatus(profileKey, profileDir);
-      if (!status.enabled || !status.port) {
-        await this.runForProfile(profileKey, profileDir, ["stream", "enable"]);
-        status = await this.getStreamStatus(profileKey, profileDir);
-      }
-      if (!status.port) {
-        throw new Error(`agent-browser stream failed to report port for profile ${profileKey}`);
-      }
-      return status.port;
-    });
+  private async ensureUpstreamStreamPortLocked(profileKey: string, profileDir: string): Promise<number> {
+    let status = await this.getStreamStatus(profileKey, profileDir);
+    if (!status.enabled || !status.port) {
+      await this.runForProfile(profileKey, profileDir, ["stream", "enable"]);
+      status = await this.getStreamStatus(profileKey, profileDir);
+    }
+    if (!status.port) {
+      throw new Error(`agent-browser stream failed to report port for profile ${profileKey}`);
+    }
+    return status.port;
   }
 
   private async disableUpstreamStream(profileKey: string): Promise<void> {
-    if (this.hasActiveStream(profileKey)) return;
-    const profileDir = join(this.profilesDir, profileKey);
-    await this.runForProfile(profileKey, profileDir, ["stream", "disable"]).catch(() => undefined);
+    await this.withKeyedLock(this.streamInitLocks, profileKey, async () => {
+      if (this.hasActiveStream(profileKey)) return;
+      const profileDir = join(this.profilesDir, profileKey);
+      await this.runForProfile(profileKey, profileDir, ["stream", "disable"]).catch(() => undefined);
+    });
   }
 
   private hasBatchFailure(stdout: string): boolean {
@@ -2811,6 +2888,8 @@ export class BrowserBridge {
     let stderr = "";
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let timedOut = false;
     let aborted = false;
     let killPromise: Promise<void> | null = null;
@@ -2825,13 +2904,13 @@ export class BrowserBridge {
       if (kind === "stdout") {
         if (stdoutBytes < MAX_CLI_OUTPUT_BYTES) {
           const remaining = MAX_CLI_OUTPUT_BYTES - stdoutBytes;
-          stdout += chunk.subarray(0, remaining).toString("utf-8");
-          stdoutBytes += chunk.byteLength;
+          stdout += stdoutDecoder.write(chunk.subarray(0, remaining));
+          stdoutBytes += Math.min(chunk.byteLength, remaining);
         }
       } else if (stderrBytes < MAX_CLI_OUTPUT_BYTES) {
         const remaining = MAX_CLI_OUTPUT_BYTES - stderrBytes;
-        stderr += chunk.subarray(0, remaining).toString("utf-8");
-        stderrBytes += chunk.byteLength;
+        stderr += stderrDecoder.write(chunk.subarray(0, remaining));
+        stderrBytes += Math.min(chunk.byteLength, remaining);
       }
     };
 
@@ -2859,6 +2938,9 @@ export class BrowserBridge {
           child.once("close", (code, sig) => resolveClose({ exitCode: code, signal: sig }));
         },
       );
+
+      stdout += stdoutDecoder.end();
+      stderr += stderrDecoder.end();
 
       if (killPromise) {
         await killPromise;
@@ -3087,7 +3169,11 @@ export class BrowserBridge {
         if (isKnown) continue;
 
         const tabUrl = (tab.url ?? "").trim();
-        if (tabUrl && tabUrl !== "about:blank" && !isUrlAllowedByDomains(tabUrl, lease.allowedDomains)) {
+        const isDisallowedOrOpaquePopup =
+          !tabUrl ||
+          tabUrl === "about:blank" ||
+          !isUrlAllowedByDomains(tabUrl, lease.allowedDomains);
+        if (isDisallowedOrOpaquePopup) {
           const handle = tab.targetId || tab.tabId || tab.label;
           this.activeTabBySession.delete(lease.sessionName);
           if (handle) {
@@ -3100,7 +3186,7 @@ export class BrowserBridge {
             .catch(() => undefined);
           throw new BrowserGuardError(
             "BROWSER_DOMAIN_BLOCKED",
-            `Popup tab "${redactBrowserUrl(tabUrl)}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
+            `Popup tab "${redactBrowserUrl(tabUrl || "about:blank")}" blocked (outside allowedDomains [${lease.allowedDomains.join(", ")}])`,
           );
         }
       }

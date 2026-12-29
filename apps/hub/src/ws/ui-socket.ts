@@ -4,6 +4,7 @@ import { UiWsSubscribeMessageSchema, type UiWsEphemeralMode } from "@nous/protoc
 
 export const UI_WS_PING_INTERVAL_MS = 30_000;
 export const UI_WS_MAX_BUFFERED_BYTES = 1_048_576;
+export const UI_WS_MAX_STALLED_BUFFERED_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const VIRTUAL_UI_WS_MAX_BUFFERED_BYTES = 512 * 1024; // 512 KiB
 export const VIRTUAL_UI_WS_IDLE_TIMEOUT_MS = 5 * 60_000;
 
@@ -94,26 +95,34 @@ export class UiSocketHub {
         state,
         (reply) => {
           if (ws.readyState === ws.OPEN) {
-            ws.send(reply);
+            try {
+              ws.send(reply);
+            } catch {
+              this.clients.delete(ws);
+            }
           }
         },
       );
     });
 
     const latestSyncSeq = this.getLatestSyncSeq?.();
-    ws.send(
-      JSON.stringify({
-        scope: "system",
-        event: {
-          type: "hello",
-          connectedNodes: connectedNodeIds,
-          supportsPing: true,
-          supportsSubscribe: true,
-          ...(latestSyncSeq !== undefined ? { latestSyncSeq } : {}),
-          timestamp: Date.now(),
-        },
-      }),
-    );
+    try {
+      ws.send(
+        JSON.stringify({
+          scope: "system",
+          event: {
+            type: "hello",
+            connectedNodes: connectedNodeIds,
+            supportsPing: true,
+            supportsSubscribe: true,
+            ...(latestSyncSeq !== undefined ? { latestSyncSeq } : {}),
+            timestamp: Date.now(),
+          },
+        }),
+      );
+    } catch {
+      this.clients.delete(ws);
+    }
     ws.on("close", () => {
       this.clients.delete(ws);
     });
@@ -243,8 +252,18 @@ export class UiSocketHub {
     }
 
     const raw = JSON.stringify(wirePayload);
-    for (const ws of this.clients) {
+    for (const ws of [...this.clients]) {
       if (ws.readyState !== ws.OPEN) continue;
+      if (ws.bufferedAmount > UI_WS_MAX_STALLED_BUFFERED_BYTES) {
+        // Evict stalled clients accumulating >16 MiB of unread frames to prevent Hub OOM
+        this.clients.delete(ws);
+        try {
+          ws.close(1008, "backpressure_timeout");
+        } catch {
+          // ignore
+        }
+        continue;
+      }
       if (isEphemeral && ws.bufferedAmount > UI_WS_MAX_BUFFERED_BYTES) {
         // Drop high-frequency ephemeral delta frames under socket backpressure; preserve durable events
         continue;
@@ -252,7 +271,11 @@ export class UiSocketHub {
       if (!this.shouldDeliverToClient(isEphemeral, eventSessionId, this.wsState.get(ws))) {
         continue;
       }
-      ws.send(raw);
+      try {
+        ws.send(raw);
+      } catch {
+        this.clients.delete(ws);
+      }
     }
 
     for (const [id, entry] of [...this.virtualClients.entries()]) {

@@ -83,7 +83,9 @@ export function assertPathWithinAllowedRoots(
     if (
       rel === "" ||
       (rel !== ".." &&
-        !rel.startsWith("..") &&
+        !rel.startsWith(`..${pathMod.sep}`) &&
+        !rel.startsWith("../") &&
+        !rel.startsWith("..\\") &&
         !pathMod.isAbsolute(rel) &&
         !/^[a-zA-Z]:/.test(rel))
     ) {

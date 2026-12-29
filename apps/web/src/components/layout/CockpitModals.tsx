@@ -241,6 +241,17 @@ function CockpitModalsInner({
                 subTab: route.kind === "bot" ? lastBotSubTab : "chats",
               })
             }
+            onSelectKnowledgeOrMemory={(hit) => {
+              if (hit.botId) {
+                onNavigateAndCloseDrawer({
+                  kind: "bot",
+                  botId: hit.botId,
+                  subTab: "knowledge",
+                });
+              } else {
+                onNavigateAndCloseDrawer({ kind: "settings" });
+              }
+            }}
           />
         </ErrorBoundary>
       )}

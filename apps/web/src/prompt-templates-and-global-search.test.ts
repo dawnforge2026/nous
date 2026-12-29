@@ -371,7 +371,14 @@ describe("Web Global Search Modal (Cmd/Ctrl+Shift+F)", () => {
   });
 
   it("renders accessible GlobalSearchModal with filter tabs and highlighted match snippets", () => {
-    expect(GLOBAL_SEARCH_TABS.map((t) => t.id)).toEqual(["all", "messages", "workstreams", "docs"]);
+    expect(GLOBAL_SEARCH_TABS.map((t) => t.id)).toEqual([
+      "all",
+      "messages",
+      "workstreams",
+      "docs",
+      "knowledge_memory",
+      "bookmarks",
+    ]);
 
     const html = renderToStaticMarkup(
       createElement(GlobalSearchModal, {

@@ -117,6 +117,31 @@ export interface NeedsYouDrawerKeyDownOptions {
 /**
  * Pure keyboard handler for NeedsYouDrawer:
  * - `Escape` closes the drawer (IME-safe)
+/**
+ * Detects whether another foreground modal/overlay (e.g. QuickKnowledgeCaptureModal, Radix Dialog,
+ * CommandPalette, or AlertDialog) is currently open above the NeedsYouDrawer so the drawer's
+ * capture-phase keyboard listener cleanly yields `Tab`, `Escape`, and `J`/`K`/`O` to it.
+ */
+export function hasExternalModalOverDrawer(
+  drawerEl: HTMLElement | null,
+  hasCaptureModalOpen: boolean,
+  rootDoc: Pick<Document, "querySelectorAll"> | null = typeof document !== "undefined" ? document : null,
+): boolean {
+  if (hasCaptureModalOpen) return true;
+  if (!rootDoc) return false;
+  const overlays = rootDoc.querySelectorAll(
+    '.radix-content, .cmdk-overlay, [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
+  );
+  for (const el of Array.from(overlays)) {
+    if (el !== drawerEl && !(drawerEl && el.contains(drawerEl))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure Escape / Tab / J-K-O key handler for NeedsYouDrawer so keyboard triage is cleanly testable
  * - `Tab` / `Shift+Tab` traps focus inside the drawer dialog
  * - `J` / `K` navigates triage cards and `O` opens the focused card's session when not in an input
  */
@@ -399,7 +424,7 @@ function NeedsYouDrawerInner({
   initialFilter = "all",
   onOpenSession,
   onOpenBrowserTakeover,
-  onOpenTerminal: _onOpenTerminal,
+  onOpenTerminal,
   onOpenNodes,
   onRefresh,
   onResolveApproval,
@@ -415,6 +440,7 @@ function NeedsYouDrawerInner({
   const [replyDraftById, setReplyDraftById] = useState<Record<string, string>>({});
   const [focusedCardIdx, setFocusedCardIdx] = useState<number>(-1);
   const [capturePrefill, setCapturePrefill] = useState<QuickKnowledgeCapturePrefill | null>(null);
+  const [showAllFailedJobs, setShowAllFailedJobs] = useState(false);
   const terminalIme = useImeCompositionGuard();
 
   const dialogRef = useRef<HTMLElement | null>(null);
@@ -474,6 +500,11 @@ function NeedsYouDrawerInner({
   const showFailed = (effectiveFilter === "all" || effectiveFilter === "failed" || effectiveFilter === "alerts") && failedJobs.length > 0;
   const showAlerts = showNodes || showFailed;
 
+  const visibleFailedJobs = useMemo(
+    () => (showAllFailedJobs ? failedJobs : failedJobs.slice(0, 6)),
+    [showAllFailedJobs, failedJobs],
+  );
+
   const triageCards = useMemo(() => {
     const list: Array<{ key: string; sessionId?: string }> = [];
     if (showDecisions) {
@@ -495,7 +526,7 @@ function NeedsYouDrawerInner({
       for (const n of offlineNodes) list.push({ key: `node:${n.id}` });
     }
     if (showFailed) {
-      for (const job of failedJobs.slice(0, 6)) list.push({ key: `job:${job.jobId}`, sessionId: job.sessionId });
+      for (const job of visibleFailedJobs) list.push({ key: `job:${job.jobId}`, sessionId: job.sessionId });
     }
     return list;
   }, [
@@ -512,7 +543,7 @@ function NeedsYouDrawerInner({
     showNodes,
     offlineNodes,
     showFailed,
-    failedJobs,
+    visibleFailedJobs,
   ]);
 
   const triageCardsRef = useRef(triageCards);
@@ -526,6 +557,7 @@ function NeedsYouDrawerInner({
     if (open) {
       closedByNavigationRef.current = false;
       setFocusedCardIdx(-1);
+      setShowAllFailedJobs(false);
       previousFocusRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const rafId = window.requestAnimationFrame(() => {
@@ -568,10 +600,14 @@ function NeedsYouDrawerInner({
     el?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   }, [open, focusedCardIdx, triageCards]);
 
-  // Escape dismissal, Tab focus-trap, and J/K/O keyboard triage
+  // Escape dismissal, Tab focus-trap, and J/K/O keyboard triage — suspended when foreground modal/overlay is open
+  const captureModalOpen = Boolean(capturePrefill);
   useEffect(() => {
-    if (!open || typeof window === "undefined") return;
+    if (!open || captureModalOpen || typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hasExternalModalOverDrawer(dialogRef.current, captureModalOpen)) {
+        return;
+      }
       handleNeedsYouDrawerKeyDown(e, onClose, {
         container: dialogRef.current,
         activeElement: typeof document !== "undefined" ? document.activeElement : null,
@@ -594,7 +630,7 @@ function NeedsYouDrawerInner({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose, onOpenSession]);
+  }, [open, captureModalOpen, onClose, onOpenSession]);
 
   if (!open) {
     return capturePrefill ? (
@@ -1128,6 +1164,7 @@ function NeedsYouDrawerInner({
                         type="button"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
                         onClick={() => {
+                          closedByNavigationRef.current = true;
                           onClose();
                           onOpenSession(item.sessionId);
                         }}
@@ -1202,6 +1239,7 @@ function NeedsYouDrawerInner({
                         type="button"
                         className="ui-btn ui-btn-ghost ui-btn-xs"
                         onClick={() => {
+                          closedByNavigationRef.current = true;
                           onClose();
                           onOpenSession(item.sessionId);
                         }}
@@ -1216,6 +1254,7 @@ function NeedsYouDrawerInner({
                       nodeLabel={nodeLabel}
                       cancelling={busyId === `takeover:${item.id}`}
                       onTakeover={(params) => {
+                        closedByNavigationRef.current = true;
                         onClose();
                         onOpenBrowserTakeover?.(params);
                       }}
@@ -1292,6 +1331,7 @@ function NeedsYouDrawerInner({
                             type="button"
                             className="ui-btn ui-btn-ghost ui-btn-xs"
                             onClick={() => {
+                              closedByNavigationRef.current = true;
                               onClose();
                               onOpenSession(draft.sourceSession);
                             }}
@@ -1430,6 +1470,27 @@ function NeedsYouDrawerInner({
                           {nodeLabel}
                         </span>
                       </div>
+                      {onOpenTerminal && (
+                        <button
+                          type="button"
+                          data-testid="drawer-open-terminal-btn"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          onClick={() => {
+                            closedByNavigationRef.current = true;
+                            onClose();
+                            onOpenTerminal({
+                              nodeId: item.nodeId,
+                              terminalName: terminalLabel,
+                              terminalAddress: item.terminalAddress,
+                              cwd: item.cwd,
+                            });
+                          }}
+                        >
+                          <Terminal size={11} />
+                          <span>打开终端</span>
+                          <ArrowUpRight size={11} />
+                        </button>
+                      )}
                     </div>
 
                     {item.snippet && (
@@ -1511,58 +1572,67 @@ function NeedsYouDrawerInner({
               </div>
 
               {showNodes &&
-                offlineNodes.map((n) => (
-                <div
-                  key={n.id}
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: "var(--radius-md)",
-                    padding: "9px 12px",
-                    background: "var(--bg-surface)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12.5, display: "flex", alignItems: "center", gap: 5 }}>
-                      <ServerOff size={12} color="var(--status-danger)" />
-                      <span>{formatNodeDisplay(n)}</span>
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      离线 · 最后心跳 {formatRelativeTime(n.lastHeartbeat)}
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", gap: 5 }}>
-                    <button
-                      type="button"
-                      className="ui-btn ui-btn-ghost ui-btn-xs"
-                      disabled={busyId === `offline:${n.id}`}
-                      onClick={() => void handleDismissOffline(n)}
+                offlineNodes.map((n) => {
+                  const tKey = `node:${n.id}`;
+                  return (
+                    <div
+                      key={n.id}
+                      data-testid="drawer-offline-node-card"
+                      data-triage-card="true"
+                      data-triage-key={tKey}
+                      data-triage-focused={focusedCardKey === tKey ? "true" : "false"}
+                      style={{
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-md)",
+                        padding: "9px 12px",
+                        background: "var(--bg-surface)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        ...cardFocusStyle(tKey),
+                      }}
                     >
-                      <BellOff size={11} />
-                      <span>忽略</span>
-                    </button>
-                    {onOpenNodes && (
-                      <button
-                        type="button"
-                        className="ui-btn ui-btn-xs"
-                        onClick={() => {
-                          onClose();
-                          onOpenNodes();
-                        }}
-                      >
-                        查看节点
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 600, fontSize: 12.5, display: "flex", alignItems: "center", gap: 5 }}>
+                          <ServerOff size={12} color="var(--status-danger)" />
+                          <span>{formatNodeDisplay(n)}</span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          离线 · 最后心跳 {formatRelativeTime(n.lastHeartbeat)}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 5 }}>
+                        <button
+                          type="button"
+                          className="ui-btn ui-btn-ghost ui-btn-xs"
+                          disabled={busyId === `offline:${n.id}`}
+                          onClick={() => void handleDismissOffline(n)}
+                        >
+                          <BellOff size={11} />
+                          <span>忽略</span>
+                        </button>
+                        {onOpenNodes && (
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn-xs"
+                            onClick={() => {
+                              closedByNavigationRef.current = true;
+                              onClose();
+                              onOpenNodes();
+                            }}
+                          >
+                            查看节点
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
 
               {showFailed &&
-                failedJobs.slice(0, 6).map((job) => {
+                visibleFailedJobs.map((job) => {
                   const tKey = `job:${job.jobId}`;
                   return (
                     <div
@@ -1633,6 +1703,21 @@ function NeedsYouDrawerInner({
                     </div>
                   );
                 })}
+              {showFailed && failedJobs.length > 6 && (
+                <button
+                  type="button"
+                  data-testid="drawer-failed-jobs-toggle"
+                  className="ui-btn ui-btn-ghost ui-btn-xs"
+                  style={{ alignSelf: "flex-start" }}
+                  onClick={() => setShowAllFailedJobs((v) => !v)}
+                >
+                  <span>
+                    {showAllFailedJobs
+                      ? "收起失败任务"
+                      : `展开全部 / 查看全部 (${failedJobs.length})`}
+                  </span>
+                </button>
+              )}
             </section>
           )}
         </div>
