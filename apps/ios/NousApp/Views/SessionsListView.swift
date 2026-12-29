@@ -49,6 +49,7 @@ struct SessionsListView: View {
     @State private var pendingHighlightTurnIndex: Int? = nil
 
     @State private var showNewSessionSheet = false
+    @State private var selectedRace: SessionRaceRecord? = nil
     @State private var renamingSession: SessionSummary? = nil
     @State private var renameDraft: String = ""
     @State private var deletingSession: SessionSummary? = nil
@@ -149,6 +150,13 @@ struct SessionsListView: View {
                 // Prominent actionable Needs You banner ONLY when actionable items exist
                 if store.snapshot.inbox.actionableCount > 0 {
                     needsYouBannerSection
+                }
+
+                // Compact Multi-Lane Races (Arena) section whenever active or recent Races exist
+                if !store.races.isEmpty {
+                    MultiLaneRacesBannerSection(store: store) { race in
+                        selectedRace = race
+                    }
                 }
 
                 if store.isSyncing && store.snapshot.sessions.isEmpty {
@@ -260,6 +268,9 @@ struct SessionsListView: View {
         }
         .sheet(isPresented: $showNewSessionSheet) {
             NewSessionSheetView(store: store)
+        }
+        .sheet(item: $selectedRace) { race in
+            RaceArenaSheetView(store: store, initialRace: race)
         }
         .alert(L10n.t("Rename Session", "重命名会话"), isPresented: Binding(
             get: { renamingSession != nil },

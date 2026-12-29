@@ -105,6 +105,11 @@ public final class MultiHubStore: SyncEngineDelegate {
     public private(set) var cronJobs: [CronJobRecord] = []
     public private(set) var providerCatalog: [ProviderCatalogEntry] = []
     public private(set) var pairedDevices: [ClientDeviceRecord] = []
+    public internal(set) var races: [SessionRaceRecord] = []
+    public internal(set) var activeApprovalGrants: [ApprovalGrantRecord] = []
+    public internal(set) var hubDrainStatus: HubDrainStatus? = nil
+    public internal(set) var hubLifecycleStatus: HubLifecycleStatusResponse? = nil
+    public internal(set) var isLifecycleUnsupported: Bool = false
     public private(set) var nativeCapabilitiesBySessionId: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var nativeCapabilitiesByProviderKey: [String: ProviderNativeCapabilitiesSnapshot] = [:]
     public private(set) var compactingSessionIds: Set<String> = []
@@ -186,6 +191,13 @@ public final class MultiHubStore: SyncEngineDelegate {
     public var activeHub: HubProfile? {
         guard let id = activeHubId else { return hubs.first }
         return hubs.first(where: { $0.id == id }) ?? hubs.first
+    }
+
+    internal var currentActiveEngine: SyncEngine? { activeEngine }
+    internal var sharedBiometricGuard: BiometricGuard { biometricGuard }
+
+    internal func setLastErrorMessage(_ message: String?) {
+        lastErrorMessage = message
     }
 
     public func clearError() {
@@ -678,6 +690,7 @@ public final class MultiHubStore: SyncEngineDelegate {
         if let devices = try? await engine.fetchDevices() {
             self.pairedDevices = devices
         }
+        await refreshArenaAndGovernanceAuxiliary()
     }
 
     public func removeHub(_ hubId: String) async {
@@ -2521,6 +2534,14 @@ public final class MultiHubStore: SyncEngineDelegate {
         }
     }
 
+    public func syncEngineDidReceiveRaceUpdated() {
+        guard !isShowcaseMode else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.fetchRaces()
+        }
+    }
+
     public func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {
         if let nodeId = update.nodeId, !nodeId.isEmpty {
             let pKey = Self.nativeProviderCacheKey(nodeId: nodeId, provider: update.provider)
@@ -2705,6 +2726,11 @@ public final class MultiHubStore: SyncEngineDelegate {
             activeSessionEvents = []
             activeRolloverChain = nil
             priorChapters = []
+            races = []
+            activeApprovalGrants = []
+            hubDrainStatus = nil
+            hubLifecycleStatus = nil
+            isLifecycleUnsupported = false
             connectionStatus = ConnectionStatus(badge: .offline)
             alertTracker.reset(for: activeHubId)
             onBadgeCountChanged?(0)

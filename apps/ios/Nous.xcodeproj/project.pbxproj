@@ -45,6 +45,9 @@
 		A10000262C00000100000001 /* mermaid.min.js in Resources */ = {isa = PBXBuildFile; fileRef = A20000272C00000100000001 /* mermaid.min.js */; };
 		A10000272C00000100000001 /* SvgDiagramView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000282C00000100000001 /* SvgDiagramView.swift */; };
 		A10000282C00000100000001 /* InlineVisualCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000292C00000100000001 /* InlineVisualCardView.swift */; };
+		A1000F012C00000100000001 /* RaceArenaSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F012C00000100000001 /* RaceArenaSheetView.swift */; };
+		A1000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */; };
+		A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -99,6 +102,9 @@
 		A20000272C00000100000001 /* mermaid.min.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = mermaid.min.js; sourceTree = "<group>"; };
 		A20000282C00000100000001 /* SvgDiagramView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SvgDiagramView.swift; sourceTree = "<group>"; };
 		A20000292C00000100000001 /* InlineVisualCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineVisualCardView.swift; sourceTree = "<group>"; };
+		A2000F012C00000100000001 /* RaceArenaSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RaceArenaSheetView.swift; sourceTree = "<group>"; };
+		A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActiveApprovalGrantsSectionView.swift; sourceTree = "<group>"; };
+		A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubMaintenanceSectionView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -186,6 +192,9 @@
 				A20000092C00000100000001 /* SettingsSheetView.swift */,
 				A200000A2C00000100000001 /* QRScannerSheetView.swift */,
 				A200000B2C00000100000001 /* VoiceDispatchOverlay.swift */,
+				A2000F012C00000100000001 /* RaceArenaSheetView.swift */,
+				A2000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift */,
+				A2000F032C00000100000001 /* HubMaintenanceSectionView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -367,6 +376,9 @@
 				A10000242C00000100000001 /* MermaidDiagramRenderer.swift in Sources */,
 				A10000152C00000100000001 /* OnboardingView.swift in Sources */,
 				A10000172C00000100000001 /* NousAppIntents.swift in Sources */,
+				A1000F012C00000100000001 /* RaceArenaSheetView.swift in Sources */,
+				A1000F022C00000100000001 /* ActiveApprovalGrantsSectionView.swift in Sources */,
+				A1000F032C00000100000001 /* HubMaintenanceSectionView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -8,6 +8,7 @@ private enum RootModalSheet: Identifiable {
     case voice(preferredBot: BotSummary?)
     case sessionInspector(sessionId: String)
     case filePreview(ref: ClickableFileRef, target: FilePreviewTarget)
+    case raceArena(race: SessionRaceRecord)
 
     var id: String {
         switch self {
@@ -17,6 +18,7 @@ private enum RootModalSheet: Identifiable {
         case .voice(let bot): return "voice:\(bot?.id ?? "any")"
         case .sessionInspector(let sid): return "sessionInspector:\(sid)"
         case .filePreview(let ref, _): return "filePreview:\(ref.formatted)"
+        case .raceArena(let race): return "raceArena:\(race.id)"
         }
     }
 }
@@ -47,11 +49,17 @@ struct RootCockpitView: View {
                         activeSheet = .voice(preferredBot: bot)
                     }
                 )
+                .hubDrainRibbonInset(store: store) {
+                    presentSheetSafely(.settings)
+                }
             } else {
                 TabView(selection: $store.selectedTab) {
                     NavigationStack {
                         SessionsListView(store: store, startConversationAtTop: startConversationAtTop)
                             .toolbar { topCockpitToolbar }
+                            .hubDrainRibbonInset(store: store) {
+                                presentSheetSafely(.settings)
+                            }
                             .offlineReconnectInset(store: store)
                     }
                     .tabItem {
@@ -63,6 +71,9 @@ struct RootCockpitView: View {
                     NavigationStack {
                         NeedsYouView(store: store)
                             .toolbar { topCockpitToolbar }
+                            .hubDrainRibbonInset(store: store) {
+                                presentSheetSafely(.settings)
+                            }
                             .offlineReconnectInset(store: store)
                     }
                     .tabItem {
@@ -81,6 +92,9 @@ struct RootCockpitView: View {
                             }
                         )
                         .toolbar { topCockpitToolbar }
+                        .hubDrainRibbonInset(store: store) {
+                            presentSheetSafely(.settings)
+                        }
                         .offlineReconnectInset(store: store)
                     }
                     .tabItem {
@@ -161,6 +175,8 @@ struct RootCockpitView: View {
                 SessionInspectorSheetView(store: store, sessionId: sid)
             case .filePreview(let ref, let target):
                 FilePreviewSheetView(store: store, initialRef: ref, target: target)
+            case .raceArena(let race):
+                RaceArenaSheetView(store: store, initialRace: race)
             }
         }
         .alert(
@@ -187,6 +203,10 @@ struct RootCockpitView: View {
             switch route {
             case "settings":
                 activeSheet = .settings
+            case "raceArena":
+                if let firstRace = store.races.first {
+                    activeSheet = .raceArena(race: firstRace)
+                }
             case "pairing":
                 activeSheet = .qrScanner(initialInput: store.pendingPairingUri)
             case "voice":

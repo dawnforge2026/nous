@@ -32,12 +32,14 @@ public protocol SyncEngineDelegate: AnyObject, Sendable {
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata)
     @MainActor func syncEngineDidReceiveCronUpdated()
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate)
+    @MainActor func syncEngineDidReceiveRaceUpdated()
 }
 
 public extension SyncEngineDelegate {
     @MainActor func syncEngineDidReceiveHubMetadata(_ metadata: HubBootstrapMetadata) {}
     @MainActor func syncEngineDidReceiveCronUpdated() {}
     @MainActor func syncEngineDidReceiveNativeMeta(_ update: SessionNativeMetaUpdate) {}
+    @MainActor func syncEngineDidReceiveRaceUpdated() {}
 }
 
 /// Coordinates 0ms encrypted cache hydration, monotonic `/api/v1/sync/delta` (with bounded pagination),
@@ -1412,7 +1414,7 @@ public actor SyncEngine {
         }
     }
 
-    private func executeWithRevocationGuard<T: Sendable>(
+    internal func executeWithRevocationGuard<T: Sendable>(
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
         let transport = try await resolveWithRevocationGuard()
@@ -1424,7 +1426,7 @@ public actor SyncEngine {
         }
     }
 
-    private func withTransportRetry<T: Sendable>(
+    internal func withTransportRetry<T: Sendable>(
         initialTransport: (any HubTransport)? = nil,
         _ operation: (any HubTransport) async throws -> T
     ) async throws -> T {
@@ -1749,6 +1751,11 @@ public actor SyncEngine {
                 if kind == "cron_updated" {
                     let del = delegate
                     await MainActor.run { del?.syncEngineDidReceiveCronUpdated() }
+                }
+
+                if kind == "race_updated" {
+                    let del = delegate
+                    await MainActor.run { del?.syncEngineDidReceiveRaceUpdated() }
                 }
 
                 if kind == "session_native_meta",

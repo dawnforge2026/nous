@@ -632,4 +632,106 @@ final class NousAppUITests: XCTestCase {
         XCTAssertTrue(ensureExists(previewDone, timeout: 4), "Done button should appear in FilePreviewSheetView")
         previewDone.tap()
     }
+
+    // MARK: - 11. Multi-Lane Race (Arena) Viewer, Blind-Mode Reveal & Winner Picker
+
+    func testRaceArenaBlindModeRevealAndWinnerPicker() {
+        let app = launchShowcase(route: "raceArena", theme: "light", locale: "zh-Hans")
+
+        let sheet = app.descendants(matching: .any)["race-arena-sheet"]
+        XCTAssertTrue(ensureExists(sheet, timeout: 8), "RaceArenaSheetView should present on raceArena showcase route")
+
+        // Blind Mode MUST anonymize lane titles as Lane A / Lane B before Reveal
+        let laneATitle = app.staticTexts["race-arena-lane-title-lane_a"]
+        XCTAssertTrue(ensureExists(laneATitle, timeout: 4), "Lane A title should appear")
+        XCTAssertEqual(laneATitle.label, "Lane A", "Blind Mode must display anonymized 'Lane A' before reveal")
+        XCTAssertFalse(
+            app.staticTexts["race-arena-lane-model-lane_a"].exists,
+            "Provider/model identity MUST remain hidden while Blind Mode is unrevealed"
+        )
+
+        // Tap Reveal Models button -> real model & label should appear
+        let revealButton = app.buttons["race-arena-reveal-button"]
+        XCTAssertTrue(ensureExists(revealButton, timeout: 4), "Reveal Models button should appear when blind & unrevealed")
+        revealButton.tap()
+
+        let revealedModel = app.staticTexts["race-arena-lane-model-lane_a"]
+        XCTAssertTrue(ensureExists(revealedModel, timeout: 4), "Revealing Blind Mode should display model/provider summary")
+        XCTAssertFalse(revealButton.exists, "Reveal button should disappear after models are revealed")
+
+        // Pick Winner confirmation dialog & Cancel Race button presence
+        let cancelButton = app.buttons["race-arena-cancel-button"]
+        XCTAssertTrue(cancelButton.exists, "Cancel Race button should be visible while race is running")
+
+        let pickWinnerButton = app.buttons["race-arena-pick-winner-button"]
+        XCTAssertTrue(pickWinnerButton.exists, "Pick Winner button should be visible for active lane")
+        pickWinnerButton.tap()
+
+        let confirmPick = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "选定")).firstMatch
+        XCTAssertTrue(ensureExists(confirmPick, timeout: 4), "Pick Winner confirmation dialog should appear")
+        confirmPick.tap()
+
+        let statusBanner = app.descendants(matching: .any)["race-arena-status-banner"]
+        XCTAssertTrue(ensureExists(statusBanner, timeout: 4), "Winner selected confirmation banner should appear")
+    }
+
+    // MARK: - 12. Active L2 Approval Grants Manager & Hub Drain Ribbon / Maintenance Controls
+
+    func testActiveApprovalGrantsAndHubDrainMaintenanceControls() {
+        // Part A: Hub Drain Ribbon on Root Cockpit -> Settings Hub Maintenance + 409 Active Sessions Blocking Card
+        let app = launchShowcase(route: "hubMaintenance", theme: "dark", locale: "zh-Hans")
+
+        let drainRibbon = app.buttons["hub-drain-mode-ribbon"]
+        XCTAssertTrue(ensureExists(drainRibbon, timeout: 8), "Global amber Hub Drain Mode Ribbon should appear when Hub is draining")
+        drainRibbon.tap()
+
+        let stateLabel = app.staticTexts["hub-maintenance-state-label"]
+        for _ in 0..<6 where !stateLabel.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(stateLabel, timeout: 4), "Hub Maintenance section should appear in Settings")
+
+        // Trigger Safe Restart while active job is running -> verify HTTP 409 blocking card appears
+        let safeRestartButton = app.buttons["hub-maintenance-safe-restart-button"]
+        for _ in 0..<3 where !safeRestartButton.isHittable {
+            scrollDown(app)
+        }
+        XCTAssertTrue(ensureExists(safeRestartButton, timeout: 4), "Safe Restart Hub button should appear")
+        safeRestartButton.tap()
+
+        let confirmRestart = app.buttons["验证并安全重启"]
+        XCTAssertTrue(ensureExists(confirmRestart, timeout: 4), "Safe Restart confirmation dialog should appear")
+        confirmRestart.tap()
+
+        let blockingCard = app.descendants(matching: .any)["hub-maintenance-409-blocking-card"]
+        for _ in 0..<2 where !blockingCard.exists {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            start.press(forDuration: 0.01, thenDragTo: end)
+        }
+        XCTAssertTrue(ensureExists(blockingCard, timeout: 4), "409 ACTIVE_SESSIONS_RUNNING blocking sessions card should render")
+
+        // Part B: Verify Active L2 Approval Grants inside Session Inspector & Revoke confirmation
+        app.terminate()
+        let inspectorApp = launchShowcase(route: "sessionInspector", theme: "light", locale: "en")
+
+        let grantRow = inspectorApp.descendants(matching: .any)["approval-grant-row-grant_showcase_lane_01"]
+        for _ in 0..<6 where !grantRow.exists || !grantRow.isHittable {
+            scrollDown(inspectorApp)
+        }
+        XCTAssertTrue(ensureExists(grantRow, timeout: 4), "Standing L2 Approval Grant should render inside Session Inspector")
+
+        let revokeButton = inspectorApp.buttons["approval-grant-revoke-grant_showcase_lane_01"]
+        XCTAssertTrue(ensureExists(revokeButton, timeout: 3), "1-tap Revoke button should appear on approval grant row")
+        revokeButton.tap()
+
+        let confirmRevoke = inspectorApp.buttons["Revoke Grant"]
+        XCTAssertTrue(ensureExists(confirmRevoke, timeout: 4), "Revoke confirmation dialog should appear")
+        confirmRevoke.tap()
+
+        XCTAssertTrue(
+            grantRow.waitForNonExistence(timeout: 4),
+            "Revoking an L2 approval grant should remove it from the active list"
+        )
+    }
 }
